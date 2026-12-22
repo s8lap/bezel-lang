@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-11-26, owner: all recommended answers); critiqued (pc-0219, SOUND-WITH-FIXES), revised |
+| **Status** | accepted — accepted (2026-11-26, all recommended answers); critiqued (pc-0219, SOUND-WITH-FIXES), revised |
 | **Tracking issue** | [#7426](https://github.com/s8lap/bezel-lang/issues/7426) (`spec-question`, `campaign:collection-elements`; filed at the v0.346 landing of [proposal 0207](0207-fresh-store-into-a-borrowing-collection-is-an-error.md)). The compiler half of #7426 (its question 1) is a bug under every option (§3, §9.1). [#3047](https://github.com/s8lap/bezel-lang/issues/3047) (0207's tracker, open for lint B) is where the compiler arms would go if (b) is accepted. |
 | **Target module(s)** | spec: §15.4 (the store paragraph: the position sentence, one sentence on bulk copies, one remedy sentence), §28.11 (*Borrowing collections* clause 4; *Value-copy members*, one sentence), K8.4 (the exception sentence), Appendix C.3 (one bullet). stdlib: §4 (*Value-copy members are stores*, one sentence), §4.4, §4.10 and §4.15 (one sentence or comment each). rationale: §5.28.6 (one paragraph). code-generation reference: §4.5 (one paragraph), §7.2 (two callouts). proposals: `README.md` (this row), `DECLINED.md` (three rows). guides: none. compiler: spec-ahead-of-impl, one tracker (§11). conformance: no banked case changes expectation; ten proposed cases (§10). tests: one comment to correct at landing (§6). |
 | **Written against** | spec/stdlib v0.361 at `cdd2022c7` (`origin/main`). The first draft was written against v0.360 (`bd12fe038`). Every edit anchor in §8 was re-verified verbatim against `cdd2022c7`: each occurs exactly once, and v0.361 changed none of them. This proposal composes with accepted [proposal 0212](0212-borrow-bearing-classes.md) §8.3 (stage 3), which rewrites K8.4's plain-parameter sentence. The new K8.4 text here anchors to §28.11's borrowing-collection residual, not to that sentence, so the two can land in either order. §13 gives the interaction, and §2.3's two readings must be re-read against 0212's text at graduation. |
@@ -80,7 +80,7 @@ Spec-change-process §2 keys the reopening bar on "a rationale decline record or
 
 Stated plainly, #7426 brings no new evidence of its own. Its argument ("the certain-dangle argument applies to a many-element store …") is 0207's §2 argument applied to more positions. Its one measurement is 0207 §9's `g04`.
 
-The exclusion did have one stated ground, the control's comment in §1.2, and 0207 §4.3 relies on it. That ground holds for a borrowing source, whose reads are sourced where its elements came from (§28.11, "the collection is a transit point, not a source"; `p23` is sound). It fails for an owning source, whose reads are sourced at the collection that the boundary disposes together with its elements (§28.11 *Owning collections*; `p01`). The comment's author had an `int`-element, named-parameter source in view. So if the owner reads 0207 §4.3's sentence as a decision, `p01` is new evidence against its one ground, and the bar is met either way.
+The exclusion did have one stated ground, the control's comment in §1.2, and 0207 §4.3 relies on it. That ground holds for a borrowing source, whose reads are sourced where its elements came from (§28.11, "the collection is a transit point, not a source"; `p23` is sound). It fails for an owning source, whose reads are sourced at the collection that the boundary disposes together with its elements (§28.11 *Owning collections*; `p01`). The comment's author had an `int`-element, named-parameter source in view. So if one reads 0207 §4.3's sentence as a decision, `p01` is new evidence against its one ground, and the bar is met either way.
 
 0207 also recorded a consideration that bears on scope, and it is the strongest argument for keeping the line. Its case against the v0.238 decline rested partly on the lint's track record at exactly its predicate: "The error takes that predicate unchanged" (0207 §6). No lint ever ran at the many-element positions, so the extension cannot cite such a record. §4.1 carries that argument.
 
@@ -154,7 +154,7 @@ The graduation took the admitting reading. Since §2.4, that reading separates `
 
 ### 2.4 Settled by the existing text (RULED, 2026-11-26)
 
-The coordinator ruled the draft's question 4 under the owner's delegation, as a clarification-class reading of existing text. These shapes are already rejected at v0.360/v0.361:
+The coordinator ruled the draft's question 4, as a clarification-class reading of existing text. These shapes are already rejected at v0.360/v0.361:
 
 - `ws.Add(LoadAll()[0])` (`p02`; also `ws.Add(LoadAll().First())`, `q08`). Rejected by K8.4 through `Add`'s announced retention: a borrow of a temporary at a position whose retention a declaration announces. The compiler's own K8.4 diagnostic for the binding twin `var w := Make()[0];` (`q01`, rejected) already reads "the borrow may not be bound, stored, or returned".
 - `var a := LoadAll().ToArray()` (`p03`). Rejected by §28.11 *Value-copy members* shape (i). The placed values carry what an element read from the receiver carries, a borrow sourced at the temporary; the copy is judged as a store into the destination, the binding; and K8.4 rejects the binding of such a borrow. Stdlib §4.5's snapshot paragraph states a receiver-outlives-snapshot obligation under §28.2's backstop. That paragraph is the residual for a named receiver the checker cannot compare, not for a temporary.
@@ -323,7 +323,7 @@ A mandated warning at (b)'s predicate, with acceptance unchanged. This is not vi
 3. It removes an inversion against lifetime that (a) would write down. A nested-block local and a full-expression temporary at `AddRange` take the same verdict, as they do at `Add`.
 4. The cost is small and the migration is zero. Three compiler arms in one file (arm 2b waits on the `q14` fix), no test flips, and no corpus case moves.
 
-The case for (a) (§4.1) is real. It is the right choice if the owner weighs these more heavily:
+The case for (a) (§4.1) is real. It is the right choice if these are weighed more heavily:
 - the absence of a field record at the new positions;
 - the absence of any program that writes the shapes.
 
@@ -489,7 +489,7 @@ Migration.
 - Newly warned: nothing. Ramps: none.
 - Test comment corrected: `fresh_store_warning_3364`'s `bulk_add_range_is_not_rejected` (§6).
 
-Owner decisions recorded: option (b) over (a) (§12 question 1), and questions 2–4 as ruled. Coordinator ruling recorded: §2.4, clarification class, 2026-11-26.
+Decisions recorded: option (b) over (a) (§12 question 1), and questions 2–4 as ruled. Coordinator ruling recorded: §2.4, clarification class, 2026-11-26.
 
 ### 9.1 Compiler bugs that hold under every option
 
@@ -548,9 +548,9 @@ The §9.1 bugs are filed separately and do not wait on this tracker. Two leak me
 
 ---
 
-## 12. Owner decisions (2026-11-26)
+## 12. Decisions (2026-11-26)
 
-On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
+On 2026-11-26 this proposal was accepted with every recommended answer. The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
 - 1 — (b). The fresh-store rule extends to the store positions and to temporary-sourced bulk copies (§4.2, §8.1–§8.6).
 - 2 — the residual is confirmed. Iterator calls with enumerator-owned yields stay at the backstop as a stated residual; (c) is declined.
@@ -564,7 +564,7 @@ On 2026-11-26 the owner accepted this proposal with every recommended answer ("I
 3. A span view's indexer-set. `sp[0] := new Widget("s")` (`p09`) compiles silently today. §15.4 names the indexer-set "on every collection of the borrowing family", and stdlib §4.1's family does not include span views. Recommended: covered. Under (b) it is in §8.1's list. Under (a) it is a ruling, not a clarification: it narrows the span view's admission, as §2.3 says of `Fill`. It would land with §8.7's sentences.
 4. A fresh value into a fresh result. In `new Array<Item>(3, new Item()).Count`, both values die at one boundary and nothing can read the slots. 0207 rejects the analogous temporary receiver uniformly (`new Array<W>().Add(new W())`). Under (b) the fill constructor is rejected the same way, whatever its result's landing (recommended: one verdict per position).
 
-The draft's question 4 (`p02`, `p03`) is ruled (§2.4) and is no longer an owner question.
+The draft's question 4 (`p02`, `p03`) is ruled (§2.4) and is no longer an open question.
 
 ---
 

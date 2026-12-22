@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.338 — superseded — graduated v0.338 (accepted 2026-10-13 as a delegated ruling under the owner's 2026-10-13 direction for the diet train ("Make a judgement on what should be retired based on how useful the feature is and how easy it is to write code differently to work around the absence of the feature") and the coordinator's retire/keep table, row D-D, option A, a §10 subtraction — §28.11's element-borrow use-after-removal warning (proposal 0129's lint B, v0.307) is retired: an owning-collection element borrow is valid until its slot is mutated and is not statically tracked per slot, the checked-mode backstop (§28.2) carries the hazard, and the remedies stay in the code-generation reference; lint A (§29.12) unchanged; critique round 1 applied (the deleted stdlib sentence located in §4.21 `OwningSlotMap<T>`, not §4.9; the code-generation §7.5 pair made runnable; the rationale's backstop contrast with lint A corrected; the `OwningBuffer<T>` `init` aside restored in §28.11's editorial pass; the tracker list completed); landed with the v0.338 changelog entry) |
+| **Status** | graduated-v0.338 — superseded — graduated v0.338 (accepted 2026-10-13 under the coordinator's retire/keep table, row D-D, option A, a §10 subtraction — §28.11's element-borrow use-after-removal warning (proposal 0129's lint B, v0.307) is retired: an owning-collection element borrow is valid until its slot is mutated and is not statically tracked per slot, the checked-mode backstop (§28.2) carries the hazard, and the remedies stay in the code-generation reference; lint A (§29.12) unchanged; critique round 1 applied (the deleted stdlib sentence located in §4.21 `OwningSlotMap<T>`, not §4.9; the code-generation §7.5 pair made runnable; the rationale's backstop contrast with lint A corrected; the `OwningBuffer<T>` `init` aside restored in §28.11's editorial pass; the tracker list completed); landed with the v0.338 changelog entry) |
 | **Tracking issue** | [#4603](https://github.com/s8lap/bezel-lang/issues/4603) (open, `spec-tracking`: both lints of proposal 0129; its lint-B leg is withdrawn at landing and lint A, §29.12's mutation-during-iteration warning, stays). One `spec-tracking` note is filed at landing for the five banked corpus cases (§6.2) |
 | **Target module(s)** | spec: §28.11 (*Owning collections*: the warning paragraph replaced by one sentence of posture and remedy), §28.3 (the producers table's indexer row: the parenthetical that named the warning), Appendix C.3 (the warning's bullet deleted). stdlib: §4.5 (`OwningArray<T>`, the indexer-getter sentence), §4.21 (`OwningSlotMap<T>`, *Ownership faces*: the producer-set/kill-set sentence deleted). rationale: §5.28 (one dated paragraph: *The fifth instance is retired*). code-generation reference: §4.5 (the owning-collection sentence), §4.6 (the diagnostics list), §7.5 (one Looks right pair, a run-time fault rather than a rejection). proposals folder: `DECLINED.md` (one `retired` row; the per-site-suppression row's lint count), `README.md` (this row). No guide, grammar or Appendix A change. |
 | **Written against** | spec/stdlib v0.337 at `e1a20aa44` (main). Every `old` anchor in `scratch/v0338/W2.json` (ids `W2/0181/…`) is the HEAD text; `python3 scripts/apply_doc_edits.py scratch/v0338/W2.json` dry-runs clean together with lane W2's editorial edits (42 edits, 6 files) |
-| **Origin** | The spec diet review (`scratch/diet/D2.md`, §28.11's simpler candidate D-D: "a warning (no verdict), unimplemented, 3 test files"), the owner's 2026-10-13 direction, and the coordinator's judgement (`scratch/v0338/JUDGEMENT.md`: "soundness carried by the borrow rules and checked mode; lint-level advice belongs to tooling"). Decided by lane W2 of the v0.338 train. |
+| **Origin** | The spec diet review (`scratch/diet/D2.md`, §28.11's simpler candidate D-D: "a warning (no verdict), unimplemented, 3 test files"), the 2026-10-13 retirement criterion, and the coordinator's judgement (`scratch/v0338/JUDGEMENT.md`: "soundness carried by the borrow rules and checked mode; lint-level advice belongs to tooling"). Decided by lane W2 of the v0.338 train. |
 
 Reference convention: unprefixed §-references are language-spec references at `e1a20aa44` (v0.337); "stdlib §" references are to the standard library companion; K tags are §28.3's kernel ids. Quotations are verbatim. Every program below uses only members the stdlib companion declares (`OwningArray<T>`: `Add`, the indexer, `RemoveAt`, `PopAt`, `Clear()`, stdlib §4.5). No invented API; ▲ marks proposed text. The former name of the language is not used anywhere in this document.
 
@@ -87,7 +87,7 @@ Programs that draw the warning today: none can, since no compiler emits it. Prog
 
 ### 3.2 B — the status quo (declined)
 
-Keeps 625 words and a `must warn` the compiler has never honoured, for a diagnostic whose every instance is backstopped. Declined under the criterion the owner gave: usefulness measured at zero sites, and the "workaround" for the absence of a warning is nothing at all — the program is the same program.
+Keeps 625 words and a `must warn` the compiler has never honoured, for a diagnostic whose every instance is backstopped. Declined under the retirement criterion: usefulness measured at zero sites, and the "workaround" for the absence of a warning is nothing at all — the program is the same program.
 
 ### 3.3 C — keep the shape as non-normative advice in the spec (declined)
 
@@ -115,7 +115,7 @@ Unchanged. The warning never made a program sound: its text says the program sta
 
 ### 4.3 Consistency
 
-Rationale §5.28's doctrine (a statically-certain hazard, an admission kept for recorded reasons, a normative warning naming the boundary event and the remedies) keeps four instances. The doctrine is not retired; its fifth instance is, on measured reach and on the owner's criterion, which the coordinator's table applies row by row. The other four instances are outside this proposal and are not re-examined here. One of them shares this instance's measured state: lint A (§29.12's mutation-during-iteration warning, the same proposal 0129 and tracker #4603) is also unimplemented and also moves no verdict; it differs in that the fault it names is a runtime `InvalidOperationException` raised in every build, whereas the hazard retired here is undefined behaviour in an unchecked build (§1.4). Whether lint A earns its place is a separate §10 question, not decided by this proposal.
+Rationale §5.28's doctrine (a statically-certain hazard, an admission kept for recorded reasons, a normative warning naming the boundary event and the remedies) keeps four instances. The doctrine is not retired; its fifth instance is, on measured reach and on the retirement criterion, which the coordinator's table applies row by row. The other four instances are outside this proposal and are not re-examined here. One of them shares this instance's measured state: lint A (§29.12's mutation-during-iteration warning, the same proposal 0129 and tracker #4603) is also unimplemented and also moves no verdict; it differs in that the fault it names is a runtime `InvalidOperationException` raised in every build, whereas the hazard retired here is undefined behaviour in an unchecked build (§1.4). Whether lint A earns its place is a separate §10 question, not decided by this proposal.
 
 ### 4.4 Migration (measured, §2)
 
@@ -126,11 +126,11 @@ Rationale §5.28's doctrine (a statically-certain hazard, an admission kept for 
 
 ---
 
-## 5. Decision (delegated ruling, 2026-10-13)
+## 5. Decision (2026-10-13)
 
 ### 5.0 Decision: **A** — the warning is retired
 
-Under the owner's criterion (retire when measured reach is negligible and the absence is worked around by a short, local, obvious rewrite with no loss of safety): reach is zero sites in every program set; the absence needs no rewrite at all, since the warned program is accepted both before and after; and safety is unchanged, the checked-mode backstop faulting every instance deterministically.
+Under the criterion (retire when measured reach is negligible and the absence is worked around by a short, local, obvious rewrite with no loss of safety): reach is zero sites in every program set; the absence needs no rewrite at all, since the warned program is accepted both before and after; and safety is unchanged, the checked-mode backstop faulting every instance deterministically.
 
 ### 5.1 The §10 subtraction review
 

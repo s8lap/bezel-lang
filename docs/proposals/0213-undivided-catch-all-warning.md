@@ -6,7 +6,7 @@
 | **Tracking issue** | [#8407](https://github.com/s8lap/bezel-lang/issues/8407) (proposal 0211's tracker; this proposal takes its own issue if its trigger is met) |
 | **Target documents** | spec — §31.2.3 (one paragraph: the warning), §31.2.5 (one sentence: the suppression idiom's divided spellings), Appendix C.7 (one bullet). code-generation reference — §6 (one sentence). No grammar change, no new keyword. |
 | **Written against** | spec, stdlib and rationale v0.356 (proposal 0211 graduated); measurements carried from proposal 0211 §12, taken on the v0.355 corpora |
-| **Origin** | Proposal [0211](0211-failure-marker-and-boundary-arm.md) §5.4 and §12, deferred by the owner-delegated ruling on 0211's Q11 (2026-11-10, [0211 §16](0211-failure-marker-and-boundary-arm.md#16-rulings-owner-delegated-2026-11-10)). |
+| **Origin** | Proposal [0211](0211-failure-marker-and-boundary-arm.md) §5.4 and §12, deferred by the ruling on 0211's Q11 (2026-11-10, [0211 §16](0211-failure-marker-and-boundary-arm.md#16-rulings-2026-11-10)). |
 | **Change class** | Design change ([`spec-change-process.md`](spec-change-process.md) §2): a new compile-time diagnostic. Warn-only; a promotion to an error would be a further proposal, not a ratchet of this one. |
 
 Conventions. An unprefixed § is a language-spec section at v0.356. Evidence labels as in proposal 0211: MEASURED — produced by a script under [`docs/research/error-model/probes-0211/data/`](../research/error-model/probes-0211/data/) and re-runnable; QUOTED — text of a repository document; HYPOTHESIS — a judgement or prediction.

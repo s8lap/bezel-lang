@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — accepted (2026-11-26, owner: all recommended answers); critiqued (pc-0215, SOUND-WITH-FIXES), revised |
+| **Status** | accepted — accepted (2026-11-26, all recommended answers); critiqued (pc-0215, SOUND-WITH-FIXES), revised |
 | **Tracking issue** | [#9275](https://github.com/s8lap/bezel-lang/issues/9275); related: [#8397](https://github.com/s8lap/bezel-lang/issues/8397) (ruled v0.361, the registration-lifetime residual and form 1 composing with form 3), [#9311](https://github.com/s8lap/bezel-lang/issues/9311) (ruled v0.361, bound 6 stays deferred) |
 | **Target documents** | spec §28.14 (*The `scoped` modifier*, the callee bullet's first sentence; The registration-lifetime residual, one sentence; a new paragraph *The callee's bound* before *Quiescence*; *Class- and interface-typed `scoped` parameters*, the callee-side bullet, one sentence), §28.3 axiom register (row A11), Appendix C.3 (one bullet). stdlib §6.1 (`Register`, one sentence), §6.5 (*Subscribing*, one sentence). rationale §5.26 (the A11 entry of *The axioms' reasons*, one paragraph). Guide 1 §9 (one sentence). Code-generation reference §4 (*`scoped`*, one sentence) and §7.2 (one entry). No grammar change, no new keyword, no interface-artifact (§2.8.2) change. |
 | **Written against** | spec, stdlib and rationale v0.361, `origin/main` at `cdd2022c7` (v0.361 landed). Every `old` anchor in §7 was re-verified there: each occurs exactly once. The first draft was written against the v0.361 branch at `c85ce271c`; the documents differ from `cdd2022c7` in none of the anchored passages. Section numbers are v0.361's. |
@@ -235,7 +235,7 @@ Two other readers took the opposite reading:
 
 D2 settles the question with the same severance fact the instance rule needs. It admits `=> new Account(scoped c)`, `=> tok.Register(cb)` (`p6`) and `=> new Sink().Make(q)`, all synchronous. It is the stated remedy for several rejected instance shapes.
 
-If the owner declines D2, the instance rule still stands, and §7.3's trailer lists every sentence that changes. The remedy everywhere is then "return no `owned` value: store the handle in an `owned` field of `this` (form 3), or the callback in a `scoped` field of `this`".
+If D2 is declined, the instance rule still stands, and §7.3's trailer lists every sentence that changes. The remedy everywhere is then "return no `owned` value: store the handle in an `owned` field of `this` (form 3), or the callback in a `scoped` field of `this`".
 
 ### 4.3 The class-typed half
 
@@ -425,7 +425,7 @@ old:
 >
 > The returned forward is read only as the returned call itself: a binding of it returned later, a conditional over two such calls, and a store into a `scoped` field of an object the callee constructs and returns are not read through (liftable); a `return` inside a nested closure returns that closure's value, not the callee's (*v1 admission bounds* item 6 rejects such a use in any case, and a revision lifting item 6 admits a closure-body use only where it is severed by every object of the callee's bound). A standard-library callee's bound is the one its section states: a forward to such a callee whose bound omits the receiver is not severed by `this` (stdlib [§6.1](Bezel_Standard_Library.md#sec-cancellationtoken-and-cancellationtokensource)'s `Register`, reached on `this` from an extension member); every standard-library callee whose return is `owned` states a bound that contains its returned object; and one whose bound omits the receiver is a callee whose receiver no form 4/5 resolution admits, a register obligation its section records.
 
-If the owner declines D2 (Q2), drop the closing clause "and a static method only by a returned forward" and the `Watching` line (item 3, lambda included, keeps the returned object as its bound), the static factory in ▲§7.4's parenthesis, the static spelling in ▲§7.7 and in ▲§7.11, and §8's static remedies. The remedy everywhere is then "return no `owned` value: store the handle in an `owned` field of `this` (form 3), or the callback in a `scoped` field of `this`". Q3's remedy exists only under D2. With D2 declined, Q3 is (ii) without a remedy, or deferred. If Q3 goes (i), drop "and a store into a `scoped` field of an object the callee constructs and returns" from the liftable list. If Q8 is declined, drop "or form 1 composed with its placement" and add the form-1 composition to the liftable list.
+If D2 is declined (Q2), drop the closing clause "and a static method only by a returned forward" and the `Watching` line (item 3, lambda included, keeps the returned object as its bound), the static factory in ▲§7.4's parenthesis, the static spelling in ▲§7.7 and in ▲§7.11, and §8's static remedies. The remedy everywhere is then "return no `owned` value: store the handle in an `owned` field of `this` (form 3), or the callback in a `scoped` field of `this`". Q3's remedy exists only under D2. With D2 declined, Q3 is (ii) without a remedy, or deferred. If Q3 goes (i), drop "and a store into a `scoped` field of an object the callee constructs and returns" from the liftable list. If Q8 is declined, drop "or form 1 composed with its placement" and add the form-1 composition to the liftable list.
 
 ### 7.4 Spec §28.14, *Class- and interface-typed `scoped` parameters*, the callee-side bullet
 
@@ -582,9 +582,9 @@ IDs are assigned in the landing revision's band. Each fixture declares `Counter2
 | R | `reject` | "the bound is read … at the declaration a member implements" | `m1`: an interface `Watch(scoped h): owned IEnumerable<int>;` and an implementation spelling the return unmarked that stores `_h := h` (once the compiler implements §11.2's carve; until then the case rejects on the §11.2 mismatch, so its `diagnostic:` must name the §28.14 text) |
 | S | `run` | "form 1 composed with its placement" (Q8) | a constructor `_child := new Child(h)` with `Child(scoped h)` storing it, the owner disposing `_child` in its cascade |
 
-## 10. Owner decisions (2026-11-26)
+## 10. Decisions (2026-11-26)
 
-On 2026-11-26 the owner accepted this proposal with every recommended answer ("I accept all"). The decisions are recorded below; the questions follow as they were put, with their reasoning.
+On 2026-11-26 this proposal was accepted with every recommended answer. The decisions are recorded below; the questions follow as they were put, with their reasoning.
 
 - Q1 — yes. D is adopted as the answer to #9275: the callee's bound, with "both" at an owned-return instance method, read at the implemented or overridden declaration, and with no returned-object severance at an `async` or iterator callee.
 - Q2 — yes. The static half (D2) lands with Q1: the returned-forward severance at static methods, with the returned constructor forward it needs.

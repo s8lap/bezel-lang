@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.334 — superseded — graduated v0.334 (accepted 2026-10-08 as a delegated ruling under the owner's direction "resolve and decide all known spec related issues" and the 2026-10-09 direction "resolve all findings autonomously": option (a) (SIMPLIFY C4), against the root's recommended (b) — an iterator method that declares an `owned` or move-only parameter returns a single-consumption iterable under §29.11's affine rule, the first enumerator taking the frame's parameters and an iterable from which no enumerator was produced disposing them itself; critique round 1 applied, which closed the never-enumerated transfer route, corrected the remedy and kept K6.1's lazy-query bound; landed with the v0.334 changelog entry) |
+| **Status** | graduated-v0.334 — superseded — graduated v0.334 (accepted 2026-10-08: option (a) (SIMPLIFY C4), against the root's recommended (b) — an iterator method that declares an `owned` or move-only parameter returns a single-consumption iterable under §29.11's affine rule, the first enumerator taking the frame's parameters and an iterable from which no enumerator was produced disposing them itself; critique round 1 applied, which closed the never-enumerated transfer route, corrected the remedy and kept K6.1's lazy-query bound; landed with the v0.334 changelog entry) |
 | **Tracking issue** | [#5766](https://github.com/s8lap/bezel-lang/issues/5766) (`spec-defect`: an `owned` parameter of a re-iterable iterator is disposed by the first enumerator, and a second `GetEnumerator()` re-runs the body over it); the parameter-moment half of [#5765](https://github.com/s8lap/bezel-lang/issues/5765); one `spec-tracking` compiler tracker is filed at landing (§7); [#4828](https://github.com/s8lap/bezel-lang/issues/4828) and [#4827](https://github.com/s8lap/bezel-lang/issues/4827) become implementation of this rule |
 | **Target module(s)** | spec: §29.3 (one sentence after the return-type list), §29.8 (the first paragraph; the not-moved-out paragraph; the move-only paragraph's disposal point; the Echo example's comment), §29.11 (the opening sentence; the streaming-reader parenthetical), §28.3 K6.1, Appendix C.3 (one bullet). stdlib: none. rationale: §5.12 (one dated paragraph). code-generation reference: §7.5 (one *Looks right, is rejected* pair). Guide 05: one bullet (the pin moves at the train's guide re-trace). `DECLINED.md`: two `declined-at-proposal` rows (§9) |
 | **Written against** | spec/stdlib v0.333 at `429fd72` (main). Section numbers are v0.333's. |
@@ -89,9 +89,9 @@ Newly rejected: 5 gtest programs, all the mechanism's own tests. Newly admitted:
 | C | closed for re-enumeration; nested enumerators sound | a new ownership shape (enumerable owns, enumerators borrow) and a new rejection (no `move` in a re-iterable body) | rejects §29.8's own warning-free idiom in every re-iterable iterator; changes the must-use story | 4 moving iterators re-declared or rewritten; the `using var … := move …` adoption idiom lost at `IEnumerable<T>` |
 | D | closed | one declaration rule | loses `for` over the call's result at the common shape | 87 declarations |
 
-B is the simplest sound option and the owner's stated preference (narrow a feature whose measured reach is negligible rather than add a rule). The deviation from the root's recommendation (C) is on the idiom cost: C rejects the one spelling §29.8 recommends.
+B is the simplest sound option and the stated preference (narrow a feature whose measured reach is negligible rather than add a rule). The deviation from the root's recommendation (C) is on the idiom cost: C rejects the one spelling §29.8 recommends.
 
-## 5. Decision (delegated ruling, 2026-10-08)
+## 5. Decision (2026-10-08)
 
 **Option B.** Normatively:
 
