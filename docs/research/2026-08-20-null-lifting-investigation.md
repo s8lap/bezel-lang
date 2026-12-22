@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-20 · Tracking issue: [#3294](https://github.com/s8lap/bezel-lang/issues/3294) · Written against: spec/stdlib/rationale v0.266
 
-Commissioned by the owner, who asked whether §7.11's propagation semantics are right and stated a lean toward rejecting the form — compile error or runtime fault. Three independent lanes ran in parallel: one mapping §7.11's surface and consequences inside Bezel, one gathering cross-language evidence, one designing and pricing each option. Each was briefed not to confirm the lean, and to report if propagation won. This document records what they found, where they disagreed, and the decision.
+The question: are §7.11's propagation semantics right, or should the form be rejected — compile error or runtime fault? Three independent lanes ran in parallel: one mapping §7.11's surface and consequences inside Bezel, one gathering cross-language evidence, one designing and pricing each option. Each was briefed not to confirm a lean toward rejection, and to report if propagation won. This document records what they found, where they disagreed, and the decision.
 
 ---
 
@@ -22,13 +22,13 @@ Three sub-decisions, in the order the evidence supports them:
 | Compound assignment on a nullable target | Reject, as a consequence of rejecting the underlying operator | High |
 | Arithmetic / bitwise / shift generally | Reject | High, but the weakest of the three |
 | Equality (`=` `<>`, §8.4) | Retain | Deliberate — see §6 |
-| Runtime fault (the owner's alternative) | Decline | Decisive — incoherent, see §5 |
+| Runtime fault (the proposed alternative) | Decline | Decisive — incoherent, see §5 |
 
 ---
 
 ## 2. What §7.11 actually does, and why the usual defence fails
 
-The defence of propagation — the one I gave the owner before this investigation, and the one #3294 recorded — is that Bezel is not SQL: §7.4 requires narrowing before a nullable reaches a non-nullable position, so a null cannot silently become a plausible wrong number.
+The defence of propagation — the one I gave before this investigation, and the one #3294 recorded — is that Bezel is not SQL: §7.4 requires narrowing before a nullable reaches a non-nullable position, so a null cannot silently become a plausible wrong number.
 
 **That defence is false as stated.** It holds for numbers — member access, indexing, `for` sources, `Range<T>` bounds, `Console.WriteLine(Object)`, `i += n` into a non-nullable target, and `and`/`or`/`not` were each checked and each holds the line. But the null escapes into `bool` through two total exits that require no narrowing at all:
 
@@ -88,9 +88,9 @@ The cross-language lane settled it. Relational lifting is where the evidence is 
 
 ---
 
-## 5. Why the owner's runtime-fault option is declined
+## 5. Why the runtime-fault option is declined
 
-The owner offered a runtime null-value fault as an alternative to a compile error. It is declined, and the reason is coherence rather than cost — it would need no new exception type, `NullReferenceException` fitting §31.4's admission principle.
+A runtime null-value fault was offered as an alternative to a compile error. It is declined, and the reason is coherence rather than cost — it would need no new exception type, `NullReferenceException` fitting §31.4's admission principle.
 
 **A faulting lifted operation can never yield null.** If `a + b` faults when either operand is null, its result type is `T`, not `T?` — which makes option 4 option 3 with the diagnosis moved from compile time to production. Every program it accepts, option 3 accepts or rejects at build; every program it faults on, option 3 rejects with a compiler message.
 
@@ -143,7 +143,7 @@ Also unsourced, and listed honestly: C# 2.0's LDM notes are not public, so C#'s 
 
 ## 9. Method
 
-Three Opus lanes, run in parallel, each read-only and each briefed to attack the owner's lean rather than confirm it. Sources were pinned to primary artifacts (ECMA-334 draft-v8, swift-evolution SE-0121/SE-0123, dart-lang/language NNBD spec, rust-lang `option.rs`, PostgreSQL SGML sources, Kotlin spec, ziglang langref, dotnet/fsharp `Nullable.fs`, microsoft/TypeScript `checker.ts`); where the proxy blocked a host, GitHub-hosted copies of the same artifacts were quoted instead, and every substitution is recorded in the cross-language memo.
+Three Opus lanes, run in parallel, each read-only and each briefed to attack the lean toward rejection rather than confirm it. Sources were pinned to primary artifacts (ECMA-334 draft-v8, swift-evolution SE-0121/SE-0123, dart-lang/language NNBD spec, rust-lang `option.rs`, PostgreSQL SGML sources, Kotlin spec, ziglang langref, dotnet/fsharp `Nullable.fs`, microsoft/TypeScript `checker.ts`); where the proxy blocked a host, GitHub-hosted copies of the same artifacts were quoted instead, and every substitution is recorded in the cross-language memo.
 
 No claim here rests on the compiler having been run: this container has no usable LLVM, so every implementation statement is a source read with a file and line.
 

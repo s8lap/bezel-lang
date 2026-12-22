@@ -5,7 +5,7 @@
 
 Read-only base: `docs/research/trust-report-review/head` = origin/main `293b9278c` (spec v0.349). Compiler: r35 release `bezelc 0.0.0-f6863e62`. Model: `docs/research/soundness/bzcore-l1/bzcore.py`. Everything marked MEASURED was run in this review (`probes/results.md`, `work/sweep/`, `work/bzcore_f1_v3l5.txt`); QUOTED marks text or numbers taken from the tree. Nothing under `docs/`, `tests/`, `src/` was edited; nothing was posted.
 
-## Summary for the owner
+## Summary
 
 **What is stale.** The spec's report paragraph itself is current (v0.334 restated it by clause; v0.327 added the comparer-held clause; v0.333 added 0157's transfer entry). What has drifted is around it: (1) rationale §5.31 still enumerates "field-held, collection-held and frame-held" and omits the comparer-held clause; (2) §28.11's report sentence names "a parameter-, receiver- or field-path-sourced element at its store" with no carve-out for a purely local collection — 0131 §3's silent row, which the compiler now contradicts by over-reporting; (3) the code-generation reference's §4.6 sentence omits the comparer; (4) proposal 0131's body (superseded, never meant to be rewritten) is four trains behind: no comparer-held family, no transfer entry, §3's fresh-store row is an error since v0.346 (0207), §7's line numbers are dead, §9 Q1 was never answered; (5) the README row says "seven cases" and four families. `edits.json` carries the five editorial/clarification edits (dry run clean against a private export); the proposal gets one dated currency note rather than a rewrite.
 

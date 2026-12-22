@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Exploration — not a proposal; a map of the design space against the language's actual properties |
-| Origin | Owner question 2026-07-03: which UI approaches fall out immediately, which fit; SwiftUI-style? React-meaning code? |
+| Origin | Question of 2026-07-03: which UI approaches fall out immediately, which fit; SwiftUI-style? React-meaning code? |
 | Verdict up front | One approach fits like a glove (Elm-style MVU on a dedicated UI domain, with record-tree diffing over a retained owning backend); one is a strong utility citizen (immediate mode); SwiftUI's look is approximable but its machinery falls out; React's meaning carries over minus hooks; auto-tracking reactivity and reflection-based binding fall out immediately. |
 
 ## 0. The headline Bezel-native win, before any paradigm choice

@@ -1,4 +1,4 @@
-# Fork-join gate status, 2026-09 — the Stage-2 landing gate (#1725) is not reachable; one owner decision would make it decidable
+# Fork-join gate status, 2026-09 — the Stage-2 landing gate (#1725) is not reachable; one decision would make it decidable
 
 *Supporting record (not a numbered proposal). Written against spec/stdlib v0.291 and verified 2026-09-05 by source read, no build; spec text is cited by section, anchor and quoted phrase so the record survives line drift. Companion to rationale §12.9 and proposal 0032. Tracking issue: [#1725](https://github.com/s8lap/bezel-lang/issues/1725), which stays open.*
 
@@ -10,7 +10,7 @@
 
 | # | Dependency (the issue's words) | Status at v0.291 | Evidence |
 |---|---|---|---|
-| 1 | the frozen-view / lend-span family design, "final naming checked against landed 0027's `SplitSpans` surface" | Blocked. Proposal 0027 has not graduated: `accepted — accepted (2026-07-07, delegated ruling — owner review pending)`; `SplitSpans`/`StringSplitCursor` appear nowhere in the stdlib. | `docs/proposals/0027-splitspans.md:5`; `grep -c 'SplitSpans\|StringSplitCursor' docs/Bezel_Standard_Library.md` → 0; `DECLINED.md` row Frozen span/view forms (`deferred`) |
+| 1 | the frozen-view / lend-span family design, "final naming checked against landed 0027's `SplitSpans` surface" | Blocked. Proposal 0027 has not graduated: `accepted — accepted (2026-07-07, review pending)`; `SplitSpans`/`StringSplitCursor` appear nowhere in the stdlib. | `docs/proposals/0027-splitspans.md:5`; `grep -c 'SplitSpans\|StringSplitCursor' docs/Bezel_Standard_Library.md` → 0; `DECLINED.md` row Frozen span/view forms (`deferred`) |
 | 2 | the §30.14 location-granular invariant amendment (text pinned at rationale §12.9 item 5) | Not landed, by design. §30.14's flagship sentence (anchor `sec-multiple-domains`) still reads "no mutable state is ever reachable from two domains", and it has a second carrier — §30.13's memory-model close restates it ("Beyond this enumeration there is nothing left to specify, by construction: no mutable state is ever reachable from two domains"). The pinned replacement differs in three words beyond its exception clause ("mutable memory location … accessible … two running domains"); the landing must reconcile both carriers, not paste. | spec §30.14; spec §30.13 (*Cross-domain and cross-thread visibility*, anchor `sec-cross-thread-visibility`, closing paragraph); `docs/Bezel_Design_Rationale.md:1787-1794` |
 | 3 | the fork-extent blocking-acquisition guard enumeration, including §6.11's data-owning locks | Ingredients exist, enumeration does not. `Locked<T>`/`RwLocked<T>` shipped (stdlib §6.11, v0.186); §30.12 *Thread synchronization* states the blocking family; no rule anywhere raises `InvalidOperationException` inside a fork extent. | as cited; `grep -c 'fork extent' docs/Bezel_Language_Spec.md` → 0 |
 | 4 | the sharpened rule-4-statics fork residual | Recorded, not discharged. §22.12 rule 4 (v0.291's verdict-table form: "confining its use to one domain — or ensuring its own internal synchronization — is the programmer's obligation") states the one-domain confinement obligation, and its note (a) names the locks; no fork-extent clause. Rationale §12.9 item 4 records the residual and the obligation the landing must extend. | spec §22.12 rule 4 and note (a); `docs/Bezel_Design_Rationale.md:1782-1786` |
@@ -35,11 +35,11 @@ Obligations: kernel classification (certain §28 contact); body-locality classif
 
 The issue calls the landing a "ruling-class revision". Items 1–3 and 6 add a language modifier, a §3.6 property, new stdlib types, and a memory-model edge: under process §2 that is a design change, which "must already be an accepted proposal (§6)" before a ruling-class landing. Proposal 0032 is that accepted proposal (`graduated-v0.186 — superseded`, Stage 2 "recorded design-now/ship-later"), so the framing survives only if the landing is scoped to exactly 0032's recorded Stage 2 with no new design. Any deviation — and re-scoping dependency 1 off 0027 is one — reopens §6 with a fresh proposal.
 
-## 5. The owner decision this memo asks for
+## 5. The decision this memo asks for
 
 Dependency 1 makes the gate structurally unreachable until one of two things happens, and neither is a lane's call:
 
-- (a) Sequence 0027's graduation first. 0027 has been `accepted — owner review pending` since 2026-07-07; graduating it lands `SplitSpans`/`StringSplitCursor` and gives dependency 1 its naming reference. The Stage-2 landing then follows as 0032's recorded design.
+- (a) Sequence 0027's graduation first. 0027 has been `accepted — review pending` since 2026-07-07; graduating it lands `SplitSpans`/`StringSplitCursor` and gives dependency 1 its naming reference. The Stage-2 landing then follows as 0032's recorded design.
 - (b) Re-scope dependency 1 off 0027. Design the lend-span family against the current stdlib surface alone. This is a deviation from 0032's recorded Stage 2 and therefore a new proposal under §6 — smaller than 0032 but not a ruling.
 
 Until one is chosen the gate stays where it is, the issue stays open, and nothing in this memo changes a normative document.

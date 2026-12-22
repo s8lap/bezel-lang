@@ -1,25 +1,25 @@
-> **Status:** APPROVED migration plan for the NEXT autonomous session (owner directed: retire keyword-marked serialization for type-driven Shared/Weak ser/des, #703). Drafted by workflow wf_5b01d510-057 (spec-scope + compiler-breakdown + migration/tier5-fate + adversarial-readiness + Opus), verified against current main. Companion: serialization-typedriven-703-proposal.md (design note + Appendix A co-owned-return + Appendix B owned-aliased-wire). Verdict: READY-WITH-PRECONDITIONS — 4 owner decisions (P2/P3/P4/P6, all with non-breaking recommendations) + a §5.22 rationale working-out gate before any spec text.
+> **Status:** APPROVED migration plan for the NEXT autonomous session (retire keyword-marked serialization for type-driven Shared/Weak ser/des, #703). Drafted by workflow wf_5b01d510-057 (spec-scope + compiler-breakdown + migration/tier5-fate + adversarial-readiness + Opus), verified against current main. Companion: serialization-typedriven-703-proposal.md (design note + Appendix A co-owned-return + Appendix B owned-aliased-wire). Verdict: READY-WITH-PRECONDITIONS — 4 decisions (P2/P3/P4/P6, all with non-breaking recommendations) + a §5.22 rationale working-out gate before any spec text.
 
 ---
 
-## 0. Owner decisions — recorded 2026-06-14 (CONFIRMED)
+## 0. Decisions — recorded 2026-06-14 (CONFIRMED)
 
 - P2 = REMOVE the keywords outright (not keep-as-assertion). Cascading effects now in scope:
   1. Grammar edit E4 is REQUIRED — drop `SerializedClassClause` from `ClassDecl`, remove `tree/graph/cyclic/polymorphic` from the contextual-keyword list (Appendix A).
   2. A mass test-source migration PR is required and must be sequenced BEFORE the parser/sema removal — the 190 keyword lines across 15 files (tier2/3/4, json_550, serialized_class_clause, etc.) drop the keyword and rely on field-type inference. tree-shaped (all-owned) and graph-shaped (owned+borrow back-edge) tests should infer correctly; verify each. The `serialized cyclic` (borrow-cycle) positive tests RETIRE (the unconstructable case) — cycles re-expressed via `Shared`/`Weak`.
-  3. P6 is now LIVE (it does NOT dissolve): the `polymorphic` registry loses its syntactic home under `SerializedClassClause`. Recommendation: rehome it to a class-body declaration (e.g. a `polymorphic` member-level clause listing the discriminator→type registry); the §5.22 working-out must specify the exact form. This is the one remaining design sub-decision — surface it for owner review in the §5.22 issue.
+  3. P6 is now LIVE (it does NOT dissolve): the `polymorphic` registry loses its syntactic home under `SerializedClassClause`. Recommendation: rehome it to a class-body declaration (e.g. a `polymorphic` member-level clause listing the discriminator→type registry); the §5.22 working-out must specify the exact form. This is the one remaining design sub-decision — surface it for review in the §5.22 issue.
   4. assert-and-enforce is not "mitigated" but RETIRED — with no keyword, there is no user assertion of shape; shape is solely inferred from field types. §5.22 must argue this is acceptable (the field types ARE the contract; a user who wants "no aliasing" expresses it by using `owned`/borrow, not `Shared`). The compiler can no longer catch a "declared tree that is actually a graph" because there is no declaration — but it also cannot diverge.
   - S9 becomes keyword REMOVAL + inference (larger than the demote-to-assertion form): the eligibility gate flips from "must have a clause" to "inferred from field types"; the parser/AST keyword removal lands in S9's region (after the test migration), not deferred.
 - P3 = BIND-BACK, no two-phase (recommended). Tier-5 OBSOLETE confirmed; do not merge feat-550-cyclic's binder.
 - P4 = LOCALLY-DECIDABLE return rule (recommended). `owned C` for a container holding Shared/Weak; `owned Shared<C>` only when the entry class IS the shared node.
 
-**Remaining gate items for the next session's Phase 0:** the §5.22 rationale working-out (now must also justify outright keyword removal + the assert-and-enforce retirement + the polymorphic-rehoming), and owner confirmation of P6 (the rehomed `polymorphic` syntax). P2/P3/P4 are settled above.
+**Remaining gate items for the next session's Phase 0:** the §5.22 rationale working-out (now must also justify outright keyword removal + the assert-and-enforce retirement + the polymorphic-rehoming), and confirmation of P6 (the rehomed `polymorphic` syntax). P2/P3/P4 are settled above.
 
-> **⚠️ §0 is AUTHORITATIVE and supersedes the pre-decision recommendation prose below.** §§1–3 were drafted before the owner ruled and still describe the recommended path of keeping the keyword as an optional checked assertion (a "non-breaking, no test migration" framing). That path was NOT taken. Wherever §1–3 say "keep keyword as assertion," "demote gate to optional checked assertion," "non-breaking," "the 190 keyword lines never need touching," or "P6 dissolves if P2 keeps the keyword," read instead per §0:
+> **⚠️ §0 is AUTHORITATIVE and supersedes the pre-decision recommendation prose below.** §§1–3 were drafted before the decisions of §0 and still describe the recommended path of keeping the keyword as an optional checked assertion (a "non-breaking, no test migration" framing). That path was NOT taken. Wherever §1–3 say "keep keyword as assertion," "demote gate to optional checked assertion," "non-breaking," "the 190 keyword lines never need touching," or "P6 dissolves if P2 keeps the keyword," read instead per §0:
 > - P2 = REMOVE outright → grammar edit E4 is REQUIRED (drop `SerializedClassClause` + the `tree/graph/cyclic/polymorphic` contextual keywords); E2 demotes to REMOVES the keyword.
 > - A mass test-source migration PR is REQUIRED, sequenced before the parser/sema removal (190 keyword lines / 15 files → field-type inference; `serialized cyclic` positive tests retire).
 > - assert-and-enforce is RETIRED, not mitigated (no keyword = no user shape-assertion; field types are the contract).
-> - P6 is LIVE (does not dissolve): rehome `polymorphic` to a class-body declaration — the one open sub-decision for owner review in the §5.22 issue.
+> - P6 is LIVE (does not dissolve): rehome `polymorphic` to a class-body declaration — the one open sub-decision for review in the §5.22 issue.
 > - S9 = keyword REMOVAL + inference, not demotion.
 >
 > The next session must reconcile §1–3 prose against §0 as part of the §5.22 working-out.
@@ -44,16 +44,16 @@ The design is coherent and the three hardest gating questions are genuinely reso
 
 Preconditions that MUST be discharged before any compiler code lands (in order):
 
-| # | Precondition | Owner-gated? | Resolution path |
+| # | Precondition | Decision-gated? | Resolution path |
 |---|---|---|---|
-| P1 | Rationale working-out (new §5.22) retiring three well-reasoned `serialized tree/graph/cyclic` clauses (each individually reasoned in §5.19, v0.119→v0.124, declared "complete, no undischarged obligation"). | Reasoning-first, then owner-approved | Drafted by next session as the first artifact; routed through docs workflow. CLAUDE.md mandates reasoning-first before retiring live normative text. |
-| P2 | Keyword fate decision — remove outright vs keep as optional compiler-checked assertion vs deprecate. | Owner must rule (recorded in §5.22) | Recommendation below: keep as optional compiler-checked assertion (non-breaking, preserves assert-and-enforce). |
-| P3 | Weak<T> deserialization strategy — owner-before-borrower construction of the `Shared<T>` owning tree + pointer-table bind-back for `Weak<T>`, vs full two-phase binder. | Owner must rule (recorded in §5.22) | Recommendation: bind-back, no two-phase. Feasible on current runtime; obsoletes tier-5. |
-| P4 | Recognized-factory return shape for a `Shared<T>`-rooted graph (`owned Shared<C>` vs `owned C`). | Owner must rule (stdlib §2.14 amendment) | Recommendation below: locally-decidable rule (class with `Shared<T>/Weak<T>` fields → `Deserialize` returns `owned C` the container; a class that is the `T` inside `Shared<T>` is wrapped by its caller). |
+| P1 | Rationale working-out (new §5.22) retiring three well-reasoned `serialized tree/graph/cyclic` clauses (each individually reasoned in §5.19, v0.119→v0.124, declared "complete, no undischarged obligation"). | Reasoning-first, then approval | Drafted by next session as the first artifact; routed through docs workflow. CLAUDE.md mandates reasoning-first before retiring live normative text. |
+| P2 | Keyword fate decision — remove outright vs keep as optional compiler-checked assertion vs deprecate. | Needs a ruling (recorded in §5.22) | Recommendation below: keep as optional compiler-checked assertion (non-breaking, preserves assert-and-enforce). |
+| P3 | Weak<T> deserialization strategy — owner-before-borrower construction of the `Shared<T>` owning tree + pointer-table bind-back for `Weak<T>`, vs full two-phase binder. | Needs a ruling (recorded in §5.22) | Recommendation: bind-back, no two-phase. Feasible on current runtime; obsoletes tier-5. |
+| P4 | Recognized-factory return shape for a `Shared<T>`-rooted graph (`owned Shared<C>` vs `owned C`). | Needs a ruling (stdlib §2.14 amendment) | Recommendation below: locally-decidable rule (class with `Shared<T>/Weak<T>` fields → `Deserialize` returns `owned C` the container; a class that is the `T` inside `Shared<T>` is wrapped by its caller). |
 | P5 | Weak-reachability rule — static (compile-error if `Weak<T>` target not strongly reachable) vs dynamic (`SerializationException`). | Needs working-out in §5.22 | Recommendation: static same-type ordering check in sema (S1) + a dynamic `SerializationException` backstop for the general unreachable-orphan case. |
-| P6 | Polymorphic-registry fate (the `PolymorphicClause` loses its syntactic home if `SerializedClassClause` is removed). | Owner must rule | Recommendation: if P2 keeps the keyword as an assertion, the registry keeps its home and this question dissolves. Otherwise move to a class-body declaration. |
+| P6 | Polymorphic-registry fate (the `PolymorphicClause` loses its syntactic home if `SerializedClassClause` is removed). | Needs a ruling | Recommendation: if P2 keeps the keyword as an assertion, the registry keeps its home and this question dissolves. Otherwise move to a class-body declaration. |
 
-**What is resolved vs still owner-gated:** Resolved — no-new-wire, no #689/tier-5 dependency, double-free impossibility, the `Get()`-keying invariant, tier-5 obsolescence, test-honesty mechanism. Owner-gated — P2, P3, P4, P6 (four decisions, all recordable in the §5.22 working-out and confirmable in one owner review pass). P1 and P5 are reasoning-first artifacts the session produces for that review.
+**What is resolved vs still awaiting a decision:** Resolved — no-new-wire, no #689/tier-5 dependency, double-free impossibility, the `Get()`-keying invariant, tier-5 obsolescence, test-honesty mechanism. Awaiting a decision — P2, P3, P4, P6 (four decisions, all recordable in the §5.22 working-out and confirmable in one review pass). P1 and P5 are reasoning-first artifacts the session produces for that review.
 
 The recommendation set below is chosen so that every precondition resolves non-breaking: the keyword stays valid as an assertion, the 190 existing keyword test lines never need touching, and the work stages purely additively.
 
@@ -157,7 +157,7 @@ Salvage three non-cyclic fixes from `feat-550-cyclic` as standalone PRs against 
 | Domain-locality of the returned handle — `Shared<T>` is domain-local for non-synchronized `T` (§28.13:5755). | Low (resolved) | Serialization yields external bytes, not a cross-domain message; the deserialized handle is created in the deserializing domain; the caller distributes via normal `Clone()`. State explicitly in E1/E2 that Shared-eligibility does not imply cross-domain transfer of the result. |
 | Weak-orphan — a `Weak<T>` target reachable only by `Weak` is disposed at table teardown → dangling `Weak` immediately on the deserialized graph. | Medium | P5: static same-type ordering check in S1 + a dynamic `SerializationException` backstop for the general unreachable case; specified in E3 before the feature is declared sound. |
 | JIT harness skips `checkOwnership` — a new test could "pass" because the checker is skipped yet be ownership-invalid. | Medium (test-validity) | Run new Shared/Weak tests through a `checkOwnership`-enabled harness (the #703 structural fix); write test programs ownership-clean. S9's integration test is the gate. |
-| Hard-remove cliff (if P2 chooses remove-outright) — 190 test lines + parser/sema break on day one. | High (avoidable) | Recommend P2 = retain-as-assertion, which avoids the cliff entirely. If owner insists on remove-outright, sequence a mass test-source migration PR before the parser change. |
+| Hard-remove cliff (if P2 chooses remove-outright) — 190 test lines + parser/sema break on day one. | High (avoidable) | Recommend P2 = retain-as-assertion, which avoids the cliff entirely. If the decision is to remove-outright, sequence a mass test-source migration PR before the parser change. |
 
 ---
 
@@ -167,9 +167,9 @@ A concrete ordered checklist for the next autonomous session. Gate-merge each co
 
 **Phase 0 — Precondition decisions (no code).**
 1. Draft the §5.22 rationale working-out (P1) covering the field-type-supersedes-gate argument, assert-and-enforce mitigation, `Get()`-key soundness, owned-`Shared<T>` disposal, P5 (Weak-reachability), P6 (polymorphic registry). Include the recommendations for P2 (retain-as-assertion), P3 (bind-back, no two-phase), P4 (locally-decidable `owned C` / `owned Shared<C>` criterion).
-2. Open an issue presenting P2/P3/P4/P6 with recommendations and request owner confirmation (CLAUDE.md: spec-unclear → stop and open an issue; these retire reasoned normative text). Do not write spec text until confirmed.
+2. Open an issue presenting P2/P3/P4/P6 with recommendations and request confirmation (CLAUDE.md: spec-unclear → stop and open an issue; these retire reasoned normative text). Do not write spec text until confirmed.
 
-Phase 1 — Rationale + spec via the docs workflow (after owner confirms).
+Phase 1 — Rationale + spec via the docs workflow (after confirmation).
 3. Land §5.22 + the §5.19 closing paragraph through the docs workflow (per-revision changelog, mechanical validation). Bump to v0.142.
 4. Land E1 (additive eligibility) — the upstream prerequisite for S1.
 5. Land E2, E3, E6, E7, E5 and E4 (E4 only if P2 chose remove; otherwise no grammar change), per the dependency order in §3. Cite section+revision in every edit.
@@ -192,4 +192,4 @@ Phase 1 — Rationale + spec via the docs workflow (after owner confirms).
 
 ---
 
-**Bottom line:** READY-WITH-PRECONDITIONS. Six preconditions, four of them single owner decisions confirmable in one review pass, all with non-breaking recommendations. The §5.22 rationale working-out is the gate and the session's first artifact. The roadmap is nine small additive slices with a single critical correctness landmine (`Get()`-keying), tier-5 is obsolete-not-salvage (three independent fixes excepted), the wire is unchanged, and #703's test-honesty defect dissolves structurally because Shared/Weak programs are — at last — ownership-valid by construction.
+**Bottom line:** READY-WITH-PRECONDITIONS. Six preconditions, four of them single decisions confirmable in one review pass, all with non-breaking recommendations. The §5.22 rationale working-out is the gate and the session's first artifact. The roadmap is nine small additive slices with a single critical correctness landmine (`Get()`-keying), tier-5 is obsolete-not-salvage (three independent fixes excepted), the wire is unchanged, and #703's test-honesty defect dissolves structurally because Shared/Weak programs are — at last — ownership-valid by construction.

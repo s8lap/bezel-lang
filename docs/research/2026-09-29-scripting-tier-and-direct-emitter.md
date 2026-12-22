@@ -362,7 +362,7 @@ scripting experience (no link, in-memory compile, sub-second start) and the
 release build from one backend, reuses the runtime unchanged, gets debug
 information for free, and can be validated line-for-line against the LLVM
 backend on the whole suite. Its one real cost is the dependency decision,
-which is the owner's, and which §7's probe 3 prices before it is made. Option
+which is still to be made, and which §7's probe 3 prices before it is made. Option
 B is the right second step if the in-memory C compile turns out to dominate
 script start-up, at which point the C emitter's lowering decisions transfer
 one-to-one into a native emitter and the C backend remains the oracle for it.
@@ -425,7 +425,7 @@ items it identifies — top-level statements, and a "Core minus named features"
 conformance claim — are proposals to be written, critiqued and ruled under the
 spec-change process, and this note's §2 table is their draft scope, not their
 text. It does not propose adopting an in-process C compiler; it prices that
-decision (§5.1, §7 probe 3) for the owner. And it does not claim that a direct
+decision (§5.1, §7 probe 3) still to be made. And it does not claim that a direct
 native emitter is a bad idea — only that the tree's own conventions make a C
 emitter the cheaper first step, that the release-plan hoist has to precede
 either, and that the second step is easier for having taken the first.

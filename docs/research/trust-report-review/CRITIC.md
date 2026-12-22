@@ -35,14 +35,14 @@ Base: origin/main `5a984a691` (spec v0.349; the docs are byte-identical to the r
 
 **F8 (E5).** "(a v0.349 review edit proposes it)" would be stale on landing → item (v) rewritten for the narrowed exception; "landed on 2026-10-13" → 2026-10-12 (`cd21669f8` committer date; author date 2026-10-09); "the review's issues name them" → #7465–#7471; new item (viii) for 0210. E1's citation (proposal 0138 §7, v0.327) and E4's facts (#5604; `s28_3_0162`–`0167` are 0157's cases; v0.334/0169; v0.346/0207) verified.
 
-**F9 (numbering).** 0210 had no file on main but was on the README's never-used list, reserved for the v0.346 train. At the owner's direction (2026-10-28) the proposal keeps 0210, and the never-used list drops 0210–0213: they were reserved and never allocated, so removing them leaves the numbering chronological. The pinned v0.346 changelog line stays as dated history.
+**F9 (numbering).** 0210 had no file on main but was on the README's never-used list, reserved for the v0.346 train. By a decision of 2026-10-28 the proposal keeps 0210, and the never-used list drops 0210–0213: they were reserved and never allocated, so removing them leaves the numbering chronological. The pinned v0.346 changelog line stays as dated history.
 
 **Not in scope / unchanged.** Appendix C lists no report sites (checked); Guide 01 §2's report sentence is generic and stays true; §28.8.1's "bounded afterwards by the taker" needs no change; the review's other candidates (callee-side certain dangles, always-on) stay declined on recorded grounds and get no new rows.
 
 ## What I produced
 
 - `scratch/v0350/v0350.json` — 17 edits (5 review edits, 3 of them revised, + 12 for 0210 incl. README/DECLINED), one sequence, every `old` unique at the base; `apply_doc_edits.py`: 17/17 clean. Generator: `work/build_json.py`.
-- `scratch/v0350/proposals/0210-report-a-transfer-of-a-slot-displaced-value.md` — final proposal, status `accepted — accepted (2026-10-28, delegated ruling) …`, §10 records this critique.
+- `scratch/v0350/proposals/0210-report-a-transfer-of-a-slot-displaced-value.md` — final proposal, status `accepted — accepted (2026-10-28) …`, §10 records this critique.
 - README: 0210 row in Accepted (5 columns, after 0106); never-used sentence. DECLINED: 4 `declined-at-proposal` rows (narrow the claim for every slot kill; a line at the `move`; the slot leg; reaching the residual) + 1 `deferred` (freezing the transfer, #7434 option 2, bar #7432); index size 1091 → 1096 (137 deferred, 337 declined-at-proposal).
 - `scratch/v0350/entry.md` — the v0.350 entry (v0.346 shape for the proposal, v0.349 shape for the editorial items), lists #7465–#7472, the #5702 comment, the #4602 third correction, and `{{ISSUE:0210-impl}}`.
 - `scratch/v0350/trackers.json` — the 0210 tracker (`key` `0210-impl`; labels `bug`, `ownership`, `spec-tracking`, `campaign:borrow-provenance`, all existing; campaign 9 of master-plan §3).

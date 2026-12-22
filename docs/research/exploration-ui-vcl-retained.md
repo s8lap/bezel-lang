@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Exploration — not a proposal; a feasibility map of the classic Delphi/Lazarus component model against the language's actual rules. No implementation is scheduled; sketch-only. |
-| Origin | Owner question 2026-08-11: proposal 0004 adopted Elm-style MVU — would the traditional VCL/LCL from Pascal land also be at home in Bezel? |
+| Origin | Question of 2026-08-11: proposal 0004 adopted Elm-style MVU — would the traditional VCL/LCL from Pascal land also be at home in Bezel? |
 | Written against | spec v0.245, stdlib v0.245 (2026-08-11) |
 | Lineage | exploration-ui.md row 1 ("Retained OO widget tree — substrate, not surface"); 0004's §5 backend tree is the same shape |
 | Verdict up front | Mechanically, more at home than in a GC language: VCL's Owner/Parent dual graph maps one-to-one onto Bezel's owned-fields-vs-borrowed-back-references distinction, `TComponent`'s teardown cascade is the §28.4/§28.5/§28.11 cascade with exactly-once made compile-time, and `OnClick` is stdlib §6.5's event pattern under the §28.14 form-3 admission. What does not carry over is everything VCL does with RTTI (DFM/LFM streaming, `published`) and virtual dispatch during construction. The exploration-ui.md verdict stands: substrate, not surface — sound and buildable, best positioned as the retained backend under 0004's MVU surface, as the shape of native-toolkit FFI bindings, or as a tools-tier library. |

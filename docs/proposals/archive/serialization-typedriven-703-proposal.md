@@ -1,11 +1,11 @@
-> **Status:** proposal for the owner's decision — commits no spec text, changes no code. #703 follow-on.
+> **Status:** proposal awaiting a decision — commits no spec text, changes no code. #703 follow-on.
 > Provenance: drafted by a 5-lane research workflow (wf_3d75de53-82d) over the spec, rationale, stdlib, and serialization implementation; load-bearing claims independently verified by the orchestrator (wire markers, §9.8 eligibility list, the Shared-field-ineligible behavior on main, keyword surface). One draft error (a `Shared<T>` field being “misclassified as a back-edge”) was corrected to the verified behavior (sema rejects it as ineligible first).
 
 ---
 
 # Design Note: Type-Driven Serialization — Can `Shared<T>`/`Weak<T>` Field Types Subsume the Serialized-Shape Keywords?
 
-A proposal for the owner's decision. #703 follow-on. Reasoning-first, in the style of Rationale §5.19; commits no spec text.
+A proposal awaiting a decision. #703 follow-on. Reasoning-first, in the style of Rationale §5.19; commits no spec text.
 
 ---
 
@@ -72,7 +72,7 @@ Four concrete interventions are required:
 
 **(3) Synthesis trigger is unchanged.** What triggers synthesis stays `ISerializable`/`IDeserializable` conformance (the marker-interface opt-in, mirroring auto-equality; `IDeserializable` is matched by the static `Deserialize` factory name/shape per Bezel_Standard_Library.md:542–553). The interfaces are load-bearing and the proposal does not touch them. Only the shape gate — currently the keyword — is what field types subsume.
 
-**(4) Eligibility-rule amendment.** `Shared<T>`/`Weak<T>` must be added to the §9.8 eligible-component set (recursively: `Shared<T>` eligible iff `T` is). This is a normative spec change (Bezel_Language_Spec.md:997; sema TypeResolution_Checks.cpp:2069–2144), and per CLAUDE.md spec amendments are out of scope for autonomous work — it needs the owner.
+**(4) Eligibility-rule amendment.** `Shared<T>`/`Weak<T>` must be added to the §9.8 eligible-component set (recursively: `Shared<T>` eligible iff `T` is). This is a normative spec change (Bezel_Language_Spec.md:997; sema TypeResolution_Checks.cpp:2069–2144), and per CLAUDE.md spec amendments are out of scope for autonomous work — it needs explicit human direction.
 
 What the synthesized `Serialize` does per field type: for `owned`/value, recurse inline as today; for `Shared<T>`, `get_tag` on the value pointer — assign + inline-body on first reach, emit `$ref` to the existing tag thereafter; for `Weak<T>`, `TryUpgrade`, then emit `$ref` to the (already-assigned) tag of the live target, or a null marker if dead. What the synthesized `Deserialize` does is the unresolved part — see §4(a).
 
@@ -145,22 +145,22 @@ Cross-language precedent sharpens the read. Only Java default serialization and 
 - Clean replacement: retire `tree/graph/cyclic`; infer everything from field types. Maximally unifying; incurs the source-break, the placement-principle conflict, and the loss of the tree-ness assertion (4d).
 - Non-breaking coexistence (recommended posture): keep the keywords as optional, compiler-checked assertions; add `Shared<T>`/`Weak<T>` to the eligible set as `$id`/`$ref` participants. A class with `Shared`/`Weak` fields enters graph mode automatically; writing `serialized tree` on it is a diagnosed contradiction; writing `serialized graph` is a redundant-but-honored confirmation. This closes the #703 gap, dodges the v0.118 placement conflict, preserves the aliasing assertion, and breaks nothing.
 
-**Core/Extended implications:** Serialization (§9.8) and Shared-ownership (§28.13) are separate Appendix-D Extended features with no inter-feature dependency in either direction. Any unification must be declared as a new cross-feature interaction, not as an extension of either — which is itself a design-surface decision for the owner.
+**Core/Extended implications:** Serialization (§9.8) and Shared-ownership (§28.13) are separate Appendix-D Extended features with no inter-feature dependency in either direction. Any unification must be declared as a new cross-feature interaction, not as an extension of either — which is itself a design-surface decision.
 
 ---
 
-## 7. Recommendation and the decisions only the owner can make
+## 7. Recommendation and the decisions to make
 
 **My honest read:** the kernel is right and worth pursuing — `Shared<T>` → `$id`/`$ref` is a clean, correct, de-duplicating fit onto machinery that already exists, and "the type users write for shared data cannot be serialized" is a real, unprincipled gap that #703 correctly names. But the maximal form — retiring the shape keywords — is not yet sound and is doctrinally costly. Three things block the maximal form: the co-owned `Deserialize` return type (4a, no answer in the spec), the `Weak` binding discipline (4c, no §7.9-safe construction story), and the loss of the tree-ness assertion (4d, types do not encode it). The cross-language evidence (only the GC languages get type-driven identity for free) reinforces that this fights the no-GC foundation rather than riding it.
 
 **Recommendation:** pursue the narrow, non-breaking form — keep the keywords as optional assertions; admit `Shared<T>`/`Weak<T>` into the eligible-component set as participants in the existing `$id`/`$ref` DAG path. This delivers the actual value of #703 (shared graphs become serializable without restructuring) while leaving the keywords' assertion role intact and breaking nothing. Treat full keyword retirement as a separate, later question contingent on first resolving 4a/4c in a §5.19-style working-out. Do not undertake the spec amendment autonomously — it is out of scope per CLAUDE.md.
 
-**Sharp decisions for the owner:**
+**Sharp decisions to make:**
 
 1. Scope of ambition: narrow (admit `Shared`/`Weak`, keep keywords) vs broad (retire keywords, infer shape from types)? Everything else follows from this.
 2. The co-owned `Deserialize` return type (4a) — the gating question. `owned Shared<T>` to a root? `OwnedArray<Shared<T>>`? A new wrapper? Until this is decided, no synthesis is sound. What does it mean to "own" a deserialized graph that owns itself?
 3. `Weak` target absence and dangling (4c): `SerializationException`, nullable `Weak<T>?`, or a defined dead-on-arrival `Weak`? And what is the §7.9-safe equivalent of constructor-argument injection for an owned `Weak` field?
-4. Does field-type inference satisfy the §5.19 placement criterion? The adversarial case (DAG-vs-cycle is an instance property, not a type property) says it does not cleanly — the owner must rule on whether the criterion demands an explicit assertion.
+4. Does field-type inference satisfy the §5.19 placement criterion? The adversarial case (DAG-vs-cycle is an instance property, not a type property) says it does not cleanly — a ruling is needed on whether the criterion demands an explicit assertion.
 5. Eligibility shape: `Shared<T>` eligible unconditionally, or only when `T` is serialization-eligible? (Recursive rule makes the latter mechanical, but it is a normative choice.)
 6. Wire-format compatibility: is binary/JSON backward-compat with keyword-bearing data a hard requirement? If yes, retirement needs a wire-version migration story; if no (no users), it is free.
 7. The strong/weak-intent loss (§5): is it acceptable that a round-trip cannot distinguish a cycle-breaking `Weak` from an observer `Weak`, or must the wire carry that metadata?
@@ -175,7 +175,7 @@ The discipline this project runs under says: ship the part that fits cleanly now
 
 ## The co-owned Deserialize-return contract for type-driven `Shared<T>`/`Weak<T>` serialization
 
-Working-out for the owner — analysis only, no spec text proposed. Citations are to `Bezel_Language_Spec.md` (§), `Bezel_Standard_Library.md` (stdlib §), and the rationale, all at the revision under which #703 is being considered. This is the gating question for the whole proposal; everything downstream of it is mechanical.
+Working-out — analysis only, no spec text proposed. Citations are to `Bezel_Language_Spec.md` (§), `Bezel_Standard_Library.md` (stdlib §), and the rationale, all at the revision under which #703 is being considered. This is the gating question for the whole proposal; everything downstream of it is mechanical.
 
 ---
 
@@ -303,7 +303,7 @@ There is no `Deserialized<T>` anywhere in `Bezel_Standard_Library.md` or the spe
 
 ---
 
-## 7. What is resolved vs the remaining owner sub-decisions
+## 7. What is resolved vs the remaining sub-decisions
 
 ### Resolved — sound and shippable once the spec-shape and the two small runtime/codegen changes land
 
@@ -318,11 +318,11 @@ There is no `Deserialized<T>` anywhere in `Bezel_Standard_Library.md` or the spe
 - Runtime: the tag table must hold `Shared` handles, and `bz_binder_free` (today `free(tag_ptrs); free(tag_in_progress); free(d)` — no per-element callback) must gain a per-element `bz_shared_release` loop, skipping the entry slot (the entry handle is moved to the return; null its slot before teardown). The cleanest threading is an `is_shared_table` flag on `bz_binder_t` so teardown knows it is in handle-mode vs today's raw-pointer-borrow mode.
 - Codegen: the exception cleanup branch must call `bz_shared_release` on `Shared` slots instead of `emitDisposeAndReclaim` (vtable-Dispose + free), which is wrong on a control block (§4c).
 
-### Sub-decisions that need the owner's ruling
+### Sub-decisions that need a ruling
 
 1. Recognized-factory shape (the central spec decision). The `IDeserializable` conformance is declared on `T`, but the synthesized method returns `owned Shared<T>`, not `owned T`. Is this (a) a deliberate extension of the single recognized-factory rule (§2.14) to admit `owned Shared<DeclaringType>`, or (b) a second recognized factory shape distinguished from the single-owner one? Neither needs new soundness machinery — it is a naming/spec-shape ruling.
 
-2. Explicit clause vs inference. Is the co-owned-entry case marked by a class-header clause (analogous to `serialized tree`/`graph`/`cyclic`), or inferred from the presence of `Shared<T>` field types? The type-scoped-placement principle (rationale §5.19) argues for an explicit clause — a type either serializes co-owned-at-entry for every caller or it does not — but the inference path may be mechanical enough to avoid a new clause. Owner's call.
+2. Explicit clause vs inference. Is the co-owned-entry case marked by a class-header clause (analogous to `serialized tree`/`graph`/`cyclic`), or inferred from the presence of `Shared<T>` field types? The type-scoped-placement principle (rationale §5.19) argues for an explicit clause — a type either serializes co-owned-at-entry for every caller or it does not — but the inference path may be mechanical enough to avoid a new clause. To be decided.
 
 3. The orphan-via-`Weak` rule (§4e) — static or dynamic enforcement? Static = a `Weak`-vs-`Shared` reachability shape analysis at synthesis time; dynamic = an O(N) post-teardown check that every `Weak` target's `strong` > 0 before returning. Or is there a simpler structural constraint that rules out orphans entirely (e.g. "a `Weak<T>` field may only appear in a class that also has an owned/`Shared` path to `T` among its ancestors")? This rule must exist before the feature is sound; only its form is open.
 
@@ -332,7 +332,7 @@ There is no `Deserialized<T>` anywhere in `Bezel_Standard_Library.md` or the spe
 
 ---
 
-**Bottom line for the owner:** the contract should be `Deserialize → owned Shared<T>` for a co-owned entry, `owned T` for a single-owner root, `owned Container` for a single-owner container holding a shared graph; the choice is mechanically inferable from static field types. The disposal argument is sound and exactly-once on the happy path, with double-free structurally impossible. The leaks and disposal-order divergence are inherited from in-memory `Shared<T>`, not new. The one genuinely new unsoundness is orphan-via-`Weak`, which needs a new reachability rule. The blockers to shipping are not in the disposal logic — they are (i) the upstream owned-aliased wire vocabulary, (ii) the recognized-factory spec-shape ruling, and (iii) the two small runtime/codegen changes (handle-mode `bz_binder_free` teardown, `Shared`-aware exception cleanup). Everything else is resolved.
+**Bottom line:** the contract should be `Deserialize → owned Shared<T>` for a co-owned entry, `owned T` for a single-owner root, `owned Container` for a single-owner container holding a shared graph; the choice is mechanically inferable from static field types. The disposal argument is sound and exactly-once on the happy path, with double-free structurally impossible. The leaks and disposal-order divergence are inherited from in-memory `Shared<T>`, not new. The one genuinely new unsoundness is orphan-via-`Weak`, which needs a new reachability rule. The blockers to shipping are not in the disposal logic — they are (i) the upstream owned-aliased wire vocabulary, (ii) the recognized-factory spec-shape ruling, and (iii) the two small runtime/codegen changes (handle-mode `bz_binder_free` teardown, `Shared`-aware exception cleanup). Everything else is resolved.
 
 
 ---
@@ -371,7 +371,7 @@ The one-line reason: identity de-duplication is done by raw pointer, and the de-
 
 Stronger: the dynamic "is this pointer already tagged?" branch that an aliased owned edge needs is already implemented and already running on the `owned` path in graph/cyclic mode — `get_tag` first; if 0, `assign_tag` + `write_inline_tag` + recurse; if non-zero, `write_ref_tag` (LlvmBackend_Serialization.cpp:1561-1603). The code even carries a comment that this aliased-while-owned branch "shouldn't happen for tree-structured owned edges, but handle it gracefully" (:1565). For `Shared<T>` that defensive branch stops being defensive and becomes the normal path. The skeleton is in place; what is missing is the classification that routes `Shared`/`Weak` fields into it and the read-side re-binding. No new wire token.
 
-One precision, carried forward to §3 and §6: this verdict is about the wire format. There is also a prerequisite spec-eligibility gate — `Shared<T>` and `Weak<T>` are not in §9.8's closed enumeration of serialization-eligible component types (§9.8:997). That gate must be opened by spec amendment before any of this synthesis can be reached. It is not a wire question; it is owner work, flagged in §6.
+One precision, carried forward to §3 and §6: this verdict is about the wire format. There is also a prerequisite spec-eligibility gate — `Shared<T>` and `Weak<T>` are not in §9.8's closed enumeration of serialization-eligible component types (§9.8:997). That gate must be opened by spec amendment before any of this synthesis can be reached. It is not a wire question; it needs explicit direction, flagged in §6.
 
 ---
 
@@ -394,7 +394,7 @@ The existing two categories are untouched: `owned` keyword still means static in
 
 `Weak<T>` field — always `$ref`. `TryUpgrade` to extract the underlying `T*` (a `Weak` cannot `Get()` without a live strong handle), then `get_tag(underlyingT)`; if non-zero → `write_ref_tag`; if 0 → `SerializationException` (the target was never inlined through any owning edge in this walk — the `Weak` points outside the serialized graph, or is dead). This mirrors the existing back-edge error path exactly (:1494-1511).
 
-**The inline-before-ref ordering requirement — and whether it is guaranteed.** For the `$ref` to resolve, the target must have been tagged (inlined) *before* the referencing edge is reached. For plain borrows this is guaranteed by the language: a borrow's owner outlives it and is reached first in the owning-tree DFS (§9.8:1015). For `Shared`/`Weak` it is NOT guaranteed. There is no single "the owning edge" to put first in declaration order; the canonical inliner is discovered dynamically (first `Shared`/`owned` field to reach the value wins). The adversarial case (§4) is: class A has a `Weak<B>` field, class B has a `Shared<A>` field; serialize A first, and A's `Weak<B>` fires `get_tag` on a `B` not yet seen → tag 0 → exception. The dynamic check catches it correctly, but it converts "a valid object graph" into "serializes-or-not depending on traversal order." The honest resolution is a new static eligibility rule (a `Weak<T>`'s target must be reachable first through a `Shared<T>`/`owned` field — a DAG-ordering invariant analogous to owner-before-borrower), so the failure is a clean compile-time/declaration-time diagnostic rather than a late, order-dependent runtime fault. That rule is owner spec work (§6); the dynamic guard is already present as the floor.
+**The inline-before-ref ordering requirement — and whether it is guaranteed.** For the `$ref` to resolve, the target must have been tagged (inlined) *before* the referencing edge is reached. For plain borrows this is guaranteed by the language: a borrow's owner outlives it and is reached first in the owning-tree DFS (§9.8:1015). For `Shared`/`Weak` it is NOT guaranteed. There is no single "the owning edge" to put first in declaration order; the canonical inliner is discovered dynamically (first `Shared`/`owned` field to reach the value wins). The adversarial case (§4) is: class A has a `Weak<B>` field, class B has a `Shared<A>` field; serialize A first, and A's `Weak<B>` fires `get_tag` on a `B` not yet seen → tag 0 → exception. The dynamic check catches it correctly, but it converts "a valid object graph" into "serializes-or-not depending on traversal order." The honest resolution is a new static eligibility rule (a `Weak<T>`'s target must be reachable first through a `Shared<T>`/`owned` field — a DAG-ordering invariant analogous to owner-before-borrower), so the failure is a clean compile-time/declaration-time diagnostic rather than a late, order-dependent runtime fault. That rule is spec work needing direction (§6); the dynamic guard is already present as the floor.
 
 ### 3c. Deserialize — re-bind by the *receiving* field type
 
@@ -439,11 +439,11 @@ The fork is whether the wire stays field-type-driven (minimal) or becomes self-d
 
 Reinforcing the recommendation: `Shared<T>` is domain-local and not sendable for non-synchronized `T` (§28.13). A cross-language receiver has no semantic correspondent for `Shared`/`Weak` at all, so the self-describing variant's headline benefit (cross-language round-trip) is largely undefined in the first place. The schema-evolution robustness it buys is real but narrow, and it is better addressed by a schema-versioning protocol than by minting the format's first ownership byte.
 
-So: minimal wire, type-driven reconstruction. The self-describing variant is left explicitly as the owner's call (§6) for the day cross-version diagnostic richness is judged worth the precedent.
+So: minimal wire, type-driven reconstruction. The self-describing variant is left explicitly as an open decision (§6) for the day cross-version diagnostic richness is judged worth the precedent.
 
 ---
 
-## 6. What's resolved vs owner sub-decisions
+## 6. What's resolved vs open sub-decisions
 
 **Resolved (evidence is decisive):**
 
@@ -453,11 +453,11 @@ So: minimal wire, type-driven reconstruction. The self-describing variant is lef
 - Wire richness: minimal, field-type-driven. Grounded in §5.19's placement principle and the spec's existing refusal to mark owned/borrow on the wire (§5).
 - The `Weak`-reached-before-`Shared` ordering hazard is caught today by the `tag==0 → SerializationException` guard. The floor is sound.
 
-**Owner sub-decisions (the residue — do not resolve autonomously):**
+**Open sub-decisions (the residue — do not resolve autonomously):**
 
 1. Spec eligibility amendment. `Shared<T>`/`Weak<T>` are not in §9.8's closed component-type enumeration (§9.8:997). The closed set is closed by design; admitting them — directly in the enumeration vs. via a new graph-shape clause — is a spec change requiring a rationale entry. This gates everything; it is the true upstream prerequisite.
 2. `Weak` ordering: static rule vs dynamic-only. Add a static eligibility rule (a `Weak<T>` target must be reachable first via a `Shared`/`owned` field — DAG ordering analogous to owner-before-borrower) for a clean compile-time diagnostic, or rely on the existing late runtime exception? Spec-design question (§3b, §4 case-by-implication).
 3. Deserialize identity-table format. Extend entries to `{raw T*, Shared<T> handle | null}` or run a parallel handle table, so `$ref` resolution can `Clone()`/`Downgrade()`. Changes the `bz_binder_graph_register_tag` ABI. Largest implementation decision gated here (§3c).
 4. Does a class with `Shared<T>` fields require `serialized graph` (vs `serialized tree`)? `Shared` aliasing lives outside the owning spanning tree; a `tree` assertion may be violated dynamically. Is `tree` still admissible if the programmer asserts no two handles alias one value (checked dynamically as today), or must such classes declare `graph`? Spec-scoping question.
 5. Runtime-rep prerequisites for the synthesis: the control-block layout / underlying-pointer offset for `bz_shared_get_underlying`; whether the control block is findable from the inner pointer (for `Weak` weak-count ops); whether `Clone()` is well-defined on an in-progress handle during cyclic two-phase construction (:1924-1939); and the nullable-`Shared` null guard before `get_tag`. Implementation-internal, but each must be answered before the serialize branch can be written.
-6. Self-describing wire — held in reserve. Recommended against for this revision (§5). Owner's call to revisit if cross-version/cross-language diagnostic value is later judged worth minting the format's first wire-visible ownership annotation.
+6. Self-describing wire — held in reserve. Recommended against for this revision (§5). A decision to revisit if cross-version/cross-language diagnostic value is later judged worth minting the format's first wire-visible ownership annotation.

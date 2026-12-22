@@ -1,4 +1,4 @@
-<!-- Research memo: the principled deferred-callback capture mechanism for #808 (owner-directed research replacing per-API carve-outs). Two independent Fable designs adversarially compared; grounding verified against current main. -->
+<!-- Research memo: the principled deferred-callback capture mechanism for #808 (research replacing per-API carve-outs). Two independent Fable designs adversarially compared; grounding verified against current main. -->
 
 All grounding claims verified against current main (spec headings, grammar lines, checker symbols, §24/§30.11 text, `scoped` keyword availability). Composing the memo.
 

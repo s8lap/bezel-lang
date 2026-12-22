@@ -80,7 +80,7 @@ The order is forced by two facts, both measured in the tracker:
 | 0 — Oracle repair | The five ratchets specified in [`oracle-ratchets-2026-09.md`](oracle-ratchets-2026-09.md) (#4452 step 1: #3733, #3682, #3732, #3892/#3895, #3917), plus the disposition of the one known intermittent memory bug on main, [#3460](https://github.com/s8lap/bezel-lang/issues/3460) (§1.1 below). | Until this lands, a family's "proven closed" is not proof. Ratchet first (counts cannot rise), fix second (burn the rows down). That record corrects #4452's order in one place: #3682 (the lane-side ASan leg) goes before #3733, because every later fix is verified by watching a test fail on that leg. |
 | 1 — Architectural anchors | One lane per anchor, each replacing a duplicated or ad-hoc mechanism with one authority: A (#2718 refcounted capture cell), D (#4146 CFG opacity), I1 (#4212 one substitution walker), J (#4140/#4125 one threaded cycle guard), K (#2924 the degrade disposition record), L (`NestedBodyScope` coverage ratchet). | Each anchor is filed as the root cause of a named family and is a design already written down in its issue body; the lane implements, it does not design. Anchors are sequenced before instances because instance fixes on the old mechanism are the thing #4438 shows interacting. |
 | 2 — Surviving instances | Re-measure every member of the anchored family on the post-anchor tree; fix survivors at the shared site; close the family when the members close. | A member that survives its anchor is the falsification signal (§0): it either has a second mechanism (split) or the anchor is incomplete (finish it). |
-| 3 — The remaining families and the isolated remainder | B, C, E, F, G, H, M, N — families with a clear shared site but no single design-document anchor yet — then the isolated crashes in §4. | These are one-lane-each root-cause fixes; several need an owner decision first (§5). |
+| 3 — The remaining families and the isolated remainder | B, C, E, F, G, H, M, N — families with a clear shared site but no single design-document anchor yet — then the isolated crashes in §4. | These are one-lane-each root-cause fixes; several need a decision first (§5). |
 
 Phases 0 and 1 are not serialised against each other in calendar terms — the ratchets are
 build-free Python and can be written while an anchor lane runs — but no family is declared
@@ -113,8 +113,8 @@ ones for its family.
 | #4438: lane-36's three-path release discipline is defeated by lane-31's #4210 deferred-cell-free path when both are present | #4438 body | Family A must land as one series on one tree, never as cherry-picks from parallel lanes. This is the strongest single argument for the #2718 model, which deletes the "who frees the cell" decision the two lanes disagreed about. |
 | #3561: the async proportional-veto fix is blocked behind `yield return` in an `IOwningAsyncEnumerator` body not being credited as a transfer | #3561 title | Family G; the sema credit comes first. |
 | #3460's entry condition is #2434 | #3460 body | #2434 is closed; re-measure (§1.1). |
-| #1877 (§28.9 reclamation of plain-var trivial-dispose reference types) is owner-ruled FOUNDATION requiring staged R1–R4 work; six narrow sub-fixes already shipped, further narrowing needs a ruling | #3379 body | Family M's outer boundary. Not a lane; an owner decision (§5). |
-| #2924 is deliberately not proposing to flip the twelve `internal:` Warning sites to Error | #2924 body | Family K's anchor is the *record*, not the flip; the flip is an owner decision (§5). |
+| #1877 (§28.9 reclamation of plain-var trivial-dispose reference types) is ruled FOUNDATION requiring staged R1–R4 work; six narrow sub-fixes already shipped, further narrowing needs a ruling | #3379 body | Family M's outer boundary. Not a lane; needs a decision (§5). |
+| #2924 is deliberately not proposing to flip the twelve `internal:` Warning sites to Error | #2924 body | Family K's anchor is the *record*, not the flip; the flip needs a decision (§5). |
 | #3493: making `await using`'s `DisposeAsync` dispatch dynamic needs a dispatch point that does not exist (a new fixed vtable slot, or an `IAsyncDisposable` itable lookup) — "larger than a leak fix and want their own review" | #3493 body | Family H is gated on that design choice (§5). |
 
 ---
@@ -427,7 +427,7 @@ issue was measured, which is itself the argument for the ratchet.
 
 **What the fix must cover.** The disposition record first (the anchor), then per-row: every
 site whose disposition is unsafe pointer becomes an Error (this is not the flip #2924
-declines — #2924 declines flipping the wrong-value sites; see §5 for the owner call); the
+declines — #2924 declines flipping the wrong-value sites; see §5 for the open decision); the
 #2491 four-way mirror becomes one function; and the "wrong value" members are individually
 fixed at their lowering, since they are not fallbacks but wrong code.
 
@@ -689,7 +689,7 @@ with its owner), #2624 (explicit `.Dispose()` plus scope-end leaks the pending T
 
 **Gated on (§5).** A dispatch point that does not exist: #3493 lays out the two options (a
 new fixed vtable slot, reaching every vtable, every imported module and `bz$vtable$table`; or
-an `IAsyncDisposable` itable lookup at the disposal site). The choice is an owner ruling; the
+an `IAsyncDisposable` itable lookup at the disposal site). The choice needs a ruling; the
 family is one lane once it is made.
 
 ### M — Release-eligibility predicates that answer a different question (§28.3, §28.9, §9.7)
@@ -711,7 +711,7 @@ leak), #4274, #4291 (a sealed condition that may be redundant — re-verify, not
 
 **Outer boundary (§5).** #1877 / #3379: §28.9 reclamation of plain-var trivial-dispose
 reference types is unimplemented as a mechanism (heap-collection spines and closure transients
-leak their backing), owner-ruled FOUNDATION requiring staged work; six narrow sub-fixes shipped;
+leak their backing), ruled FOUNDATION requiring staged work; six narrow sub-fixes shipped;
 any further narrowing needs a ruling. Family M's lane works inside that boundary — the
 content-blind predicates — and stops at it.
 
@@ -761,7 +761,7 @@ and are listed so they are not lost behind the families.
 
 ---
 
-## 5. Owner decisions this plan needs (in the order the phases hit them)
+## 5. Decisions this plan needs (in the order the phases hit them)
 
 None of these is a lane. Each is a ruling the tracker already asks for, restated here with what
 it unblocks.
@@ -789,7 +789,7 @@ it unblocks.
 - Spec-catch-up trackers (`impl catch-up vX`, `Spec-ahead-of-impl`, `impl tracker`,
   `[v0.184]`…): roughly a third of the open population. They are feature work sequenced by
   `implementation-roadmap-2026-07.md` and the per-revision landing comments; the current mode
-  is bug-fixing, and #4454 asks the owner whether that backlog is policy or drift.
+  is bug-fixing, and #4454 asks whether that backlog is policy or drift.
 - Stdlib proposal trackers (#1376–#1461, "Proposal 00NN"): sequenced by `master-plan-2026-07.md`.
 - Gate, build and infrastructure issues (#2100, #2117, #2323, #2441, #3222, #3673,
   #3678, #3691, #3698, #3715, #3734, #3737, #3739, #3781, #4252 and the like): real, and some
