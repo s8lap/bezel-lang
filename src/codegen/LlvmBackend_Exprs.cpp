@@ -15,6 +15,7 @@
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
+#include "sema/TypeBoundConformance.hpp"  // builtinIfaceMethodWitness
 #include "sema/ConstFold.hpp"  // fix #7271: §17.14 constant folding for the radix argument (§5.1)
 #include "llvm/Demangle/Demangle.h"  // #9543 P0.4: the census names an arm by its node class
 #include "common/AwaitScan.hpp"  // narrow #10762: forEachSyncSubExpr — the full expression's ref/out-named locals
@@ -725,20 +726,10 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         //     symbol for — a bound that DECLARES the member (a user
         //     interface) — is dispatched the ordinary way today, and this
         //     scope does not touch it;
-        //   * the TYPE DECLARES a method of that name — the lookup is by
-        //     the type's own DECLARATION (no name list), so it works for
-        //     every member the type declares, and a type that declares
-        //     none keeps the existing refusal;
-        //   * the member's arity is the CALL's arity — the required count
-        //     up to the full count (§22.5's optional parameters). §12.5's
-        //     completeness check (#10718) already requires the class to
-        //     declare the head's members with "the same arity, with its
-        //     parameter and return types matching exactly under the
-        //     interface's substitution", so the class's member IS the
-        //     bound's member as far as the call is concerned — and a
-        //     class that does not declare it is refused before codegen
-        //     ("concrete class `MyList` does not implement inherited
-        //     abstract member `Add`").
+        //   * the TYPE DECLARES the member that implements the bound's
+        //     by the matching rule of §11.2 (fix #10847). An overload of that
+        //     name is not the bound's member, whatever its place in the
+        //     class. §12.5 refuses a class that declares no match.
         const ast::Expr* boundTarget = nullptr;
         const sema::TypeRef* boundConcrete = nullptr;
         const ast::Expr* boundCallee = nullptr;
@@ -771,23 +762,11 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
                              concTy->declaration->kind ==
                                  ast::TypeDeclKind::Record)) {
                             sema::MethodSymbol* impl =
-                                findDispatchableMethodByName(
-                                    concTy->declaration, ma->member);
-                            // §22.5: a formal may carry a DEFAULT, so the
-                            // arity the dispatch can answer is a RANGE — the
-                            // required count up to the full count — not one
-                            // number.
-                            std::size_t required = 0;
-                            if (impl) {
-                                for (sema::Symbol* p : impl->params) {
-                                    auto* ps = dynamic_cast<
-                                        const sema::ParameterSymbol*>(p);
-                                    if (!ps || !ps->hasDefault) ++required;
-                                }
-                            }
-                            if (impl &&
-                                call->args.size() >= required &&
-                                call->args.size() <= impl->params.size()) {
+                                sema::builtinIfaceMethodWitness(
+                                    ctx_, concTy->declaration, ma->member,
+                                    call->args.size());
+                            if (impl && (methodFns_.count(impl) ||
+                                         vtableSlot_.count(impl))) {
                                 boundTarget = ma->target.get();
                                 boundConcrete = concTy;
                                 boundCallee = ma;

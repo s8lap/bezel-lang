@@ -442,6 +442,17 @@ enum class DeclLessBuiltinIfaceConformance { Conforms, Rejects, Defer };
 DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     SemaContext& ctx, const TypeRef* arg, const TypeRef* bound);
 
+// fix #10847 (§11.2, §14.2, v0.368): the method of the user type `decl` that
+// implements the method `member`, of `arity` parameters, of a built-in
+// interface the type lists. It is the member that MATCHES the interface's
+// declaration by §11.2, judged at the declaration of the type, so an overload
+// of the same name never stands in for it, whatever the declaration order. It
+// may be abstract: a call dispatches through it. Null when none matches.
+MethodSymbol* builtinIfaceMethodWitness(SemaContext& ctx,
+                                        const TypeSymbol* decl,
+                                        std::string_view member,
+                                        std::size_t arity);
+
 // fix #10486 / #10564 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8
 // / §2.9 / §2.19 / §9, v0.361): does this PRIMITIVE type argument conform to
 // this STDLIB-PROVIDED interface bound — `IComparable<Q>` / `IEquatable<Q>`

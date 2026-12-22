@@ -15800,11 +15800,14 @@ static void collectCandidateBuiltinBases(SemaContext& ctx,
 // then widens to the AST, because `ModuleLoader::convertMember` wires a
 // member's modifiers on BOTH sides — so an IMPORTED abstract member carries
 // the modifier too.
+static bool memberIsDeclaredWith(const MemberSymbol* m,
+                                 std::string_view modifier) {
+    return m && std::find(m->modifiers.begin(), m->modifiers.end(), modifier) !=
+                    m->modifiers.end();
+}
+
 static bool memberIsAbstractDeclaration(const MemberSymbol* m) {
-    if (!m) return false;
-    for (std::string_view mod : m->modifiers)
-        if (mod == "abstract") return true;
-    return false;
+    return memberIsDeclaredWith(m, "abstract");
 }
 
 // fix #10533 (spec §14.2 *Interface conformance* rule 2, v0.361): does the
@@ -16127,6 +16130,11 @@ static TypeRef* builtinIfacePropertyType(SemaContext& ctx,
 // `tests/sema/interface_conformance_subst_signature_2186_test.cpp` says it
 // must STAY ACCEPTED) — fix #10746's fix-forward.
 //
+// The members of the built-in interfaces are instance members, declare no type
+// parameter of their own and take no `ref` or `out` parameter, so a candidate
+// that differs in one of the three does not match (fix #10847: "the same number
+// of type parameters of its own, the same parameter modifiers").
+//
 // The `owned` modifier of a parameter and of a RETURN is NOT compared here:
 // §11.2's modifier clause is a separate axis, and the house's own
 // user-interface path compares the RETURN's type without its ownership
@@ -16135,7 +16143,16 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
                                        const BuiltinIfaceMember& req,
                                        const std::vector<TypeRef*>& subst,
                                        const MethodSymbol* ms,
-                                       const GenericSubstMap& classSubst) {
+                                       const GenericSubstMap& classSubst,
+                                       bool* viaWidening = nullptr) {
+    if (memberIsDeclaredWith(ms, "static") || !ms->genericParams.empty())
+        return false;
+    for (const Symbol* p : ms->params) {
+        const auto* ps = dynamic_cast<const ParameterSymbol*>(p);
+        if (ps && (ps->modifier == "ref" || ps->modifier == "out" ||
+                   ps->modifier == "out owned"))
+            return false;
+    }
     IfaceMemberTypeCompare cmp;
     const std::vector<BuiltinIfaceType> expectedParams =
         builtinIfaceExpectedParamsOf(req);
@@ -16160,6 +16177,8 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
                                      /*im=*/nullptr, /*impl=*/nullptr,
                                      /*interfaceSubstEmpty=*/subst.empty()))
             return false;
+        if (viaWidening && ptInst->nullable && !expected.ref->nullable)
+            *viaWidening = true;
     }
     const BuiltinIfaceType expectedReturn = builtinIfaceExpectedReturn(req);
     if (expectedReturn.kind == BuiltinIfaceType::Kind::None) return true;
@@ -16194,6 +16213,7 @@ static bool builtinIfacePropertyMatches(SemaContext& ctx,
                                          const std::vector<TypeRef*>& subst,
                                          const PropertySymbol* ps,
                                          const GenericSubstMap& classSubst) {
+    if (memberIsDeclaredWith(ps, "static")) return false;
     IfaceMemberTypeCompare cmp;
     const std::vector<BuiltinIfaceType> expectedParams =
         builtinIfaceExpectedParamsOf(req);
@@ -16246,15 +16266,21 @@ static bool builtinIfacePropertyMatches(SemaContext& ctx,
 // candidate's DECLARED member types are read AT THE CANDIDATE'S
 // INSTANTIATION — `classSubst` is that substitution (§14.1). It is EMPTY for a
 // non-generic candidate, and then the declared types are read as they are.
-static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
-                                     const CollectedBuiltinIfaceMember& req,
-                                     const GenericSubstMap& classSubst,
-                                     bool skipAbstract = false) {
-    if (!decl) return false;
+//
+// Returns the matching member, or null. A method that matches exactly is
+// preferred to one that matches only through §11.2's `T`-to-`T?` widening;
+// `viaWidening` says that the result is of the second kind.
+static MemberSymbol* candidateDeclaresMember(
+    SemaContext& ctx, const TypeSymbol* decl,
+    const CollectedBuiltinIfaceMember& req, const GenericSubstMap& classSubst,
+    bool skipAbstract = false, bool* viaWidening = nullptr) {
+    if (viaWidening) *viaWidening = false;
+    if (!decl) return nullptr;
     const BuiltinIfaceMember& member = *req.member;
-    for (const Symbol* mem : decl->members) {
+    MemberSymbol* widened = nullptr;
+    for (Symbol* mem : decl->members) {
         if (!mem) continue;
-        if (const auto* ms = dynamic_cast<const MethodSymbol*>(mem)) {
+        if (auto* ms = dynamic_cast<MethodSymbol*>(mem)) {
             if (member.isProperty) continue;
             if (skipAbstract && memberIsAbstractDeclaration(ms)) continue;
             // fix #10717 (§11.2, §14.2 rule 1, v0.361): a member MATCHES an
@@ -16287,11 +16313,13 @@ static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
             // declaration is NOT the interface's member, and the search
             // CONTINUES — a class that declares an OVERLOAD of the right
             // shape discharges the obligation through that one.
+            bool widens = false;
             if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms,
-                                           classSubst))
+                                           classSubst, &widens))
                 continue;
-            return true;
-        } else if (const auto* ps = dynamic_cast<const PropertySymbol*>(mem)) {
+            if (!widens) return ms;
+            if (!widened) widened = ms;
+        } else if (auto* ps = dynamic_cast<PropertySymbol*>(mem)) {
             if (!member.isProperty) continue;
             if (skipAbstract && memberIsAbstractDeclaration(ps)) continue;
             // fix #10717 (§11.2, v0.361): the same publicity clause, on the
@@ -16306,16 +16334,17 @@ static bool candidateDeclaresMember(SemaContext& ctx, const TypeSymbol* decl,
                 if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps,
                                                  classSubst))
                     continue;
-                return true;
+                return ps;
             }
             if (ps->isIndexer || ps->name != member.member) continue;
             if (!builtinIfacePropertyMatches(ctx, member, req.subst, ps,
                                              classSubst))
                 continue;
-            return true;
+            return ps;
         }
     }
-    return false;
+    if (viaWidening) *viaWidening = widened != nullptr;
+    return widened;
 }
 
 // fix #10687 (spec §14.2 *Interface conformance* rule 2 and
@@ -16442,11 +16471,15 @@ static bool isCompilerGeneratedDisposeMember(const BuiltinIfaceMember& m) {
 // base-class closure is walked AT EACH LEVEL'S INSTANTIATION, so a generic
 // base class's own declared member types are read at the arguments that
 // instantiate it.
-static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
-                                          const TypeSymbol* decl,
-                                          const std::vector<TypeRef*>& declArgs,
-                                          const CollectedBuiltinIfaceMember& req) {
-    if (!decl) return false;
+//
+// Returns the matching member, or null: the most derived one that matches
+// exactly, else the most derived one that matches through §11.2's widening.
+static MemberSymbol* candidateOrBaseDeclaresMember(
+    SemaContext& ctx, const TypeSymbol* decl,
+    const std::vector<TypeRef*>& declArgs,
+    const CollectedBuiltinIfaceMember& req, bool skipAbstract = true) {
+    if (!decl) return nullptr;
+    MemberSymbol* widened = nullptr;
     // THE TERMINATION ARGUMENT. The walk READS the base-type graph; it never
     // CREATES a symbol, so the graph it traverses is FIXED and FINITE, and the
     // set of class declarations it can reach is finite. The visited set admits
@@ -16483,10 +16516,16 @@ static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
         // types are read AT THE INSTANTIATION.
         const GenericSubstMap subst = genericSubstAt(cur, lvl.args);
         // The class's OWN members — matched by the house's own member
-        // predicate, with the ABSTRACT half skipped (an abstract declaration
-        // is a promise, not an implementation).
-        if (candidateDeclaresMember(ctx, cur, req, subst, /*skipAbstract=*/true))
-            return true;
+        // predicate, with the ABSTRACT half skipped where the question is
+        // conformance (an abstract declaration is a promise, not an
+        // implementation).
+        bool viaWidening = false;
+        if (MemberSymbol* m = candidateDeclaresMember(ctx, cur, req, subst,
+                                                      skipAbstract,
+                                                      &viaWidening)) {
+            if (!viaWidening) return m;
+            if (!widened) widened = m;
+        }
         if (cur->kind != ast::TypeDeclKind::Class) continue;  // sealed
         for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
             const TypeSymbol* b = cur->baseTypes[bi];
@@ -16502,7 +16541,35 @@ static bool candidateOrBaseDeclaresMember(SemaContext& ctx,
             worklist.push_back(Level{b, std::move(bargs)});
         }
     }
-    return false;
+    return widened;
+}
+
+// fix #10847 (§11.2, §14.2, v0.368): see sema/TypeBoundConformance.hpp.
+MethodSymbol* builtinIfaceMethodWitness(SemaContext& ctx,
+                                        const TypeSymbol* decl,
+                                        std::string_view member,
+                                        std::size_t arity) {
+    // §11.2: the match is judged "with its own type parameters abstract, never
+    // per instantiation", so no type argument is substituted: the empty list
+    // reads the declared types as they are, as the check of the declaration
+    // does (`builtinHeadMemberMatchesAtDeclaration`).
+    std::vector<const TypeRef*> listed;
+    collectCandidateBuiltinBases(ctx, decl, {}, listed);
+    for (const TypeRef* head : listed) {
+        std::vector<CollectedBuiltinIfaceMember> declared;
+        collectBuiltinIfaceMembers(namedLeafName(head), head->genericArgs,
+                                   declared);
+        for (const CollectedBuiltinIfaceMember& m : declared) {
+            if (m.member->isProperty || m.member->member != member ||
+                m.member->arity != arity)
+                continue;
+            if (auto* ms = dynamic_cast<MethodSymbol*>(
+                    candidateOrBaseDeclaresMember(ctx, decl, {}, m,
+                                                  /*skipAbstract=*/false)))
+                return ms;
+        }
+    }
+    return nullptr;
 }
 
 // fix #10541 (spec §11.2 / §12.5 / §14.2 rule 1, v0.363): does the class —
@@ -16553,7 +16620,7 @@ static bool builtinHeadMemberMatchesAtDeclaration(
     if (!decl || !req.member) return false;
     const BuiltinIfaceMember& member = *req.member;
     if (!member.isProperty)
-        return candidateOrBaseDeclaresMember(ctx, decl, {}, req);
+        return candidateOrBaseDeclaresMember(ctx, decl, {}, req) != nullptr;
     // The PROPERTY form — the house's own predicate (a `public` property of
     // the same name, with §11.2's type comparison).
     if (candidateOrBaseDeclaresMember(ctx, decl, {}, req)) return true;
