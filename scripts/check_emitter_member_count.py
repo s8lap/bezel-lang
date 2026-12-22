@@ -265,8 +265,14 @@ def declarator_names(decl):
             while j < len(decl) and decl[j] in ('*', '&', 'const', 'volatile'):
                 j += 1
             follows = decl[j + 1:j + 2]
+            # `(*fp)(int)` and `(&r)[3]`.
+            in_parens = (decl[j:j + 1] == ['('] and follows
+                         and follows[0] in ('*', '&')
+                         and decl[skip_group(decl, j):][:1] in (['('], ['[']))
             if not initialised:
                 names.append(last or '?')
+            elif in_parens:
+                pass
             elif not (j < len(decl) and RE_IDENT.match(decl[j])
                       and (not follows
                            or follows[0] in (',', '=', '{', '[', ':'))):
@@ -343,7 +349,11 @@ def scan_body(toks, macros, scope, found):
         after = head[skip_group(head, paren):]
         if after and RE_IDENT.match(after[0]) \
                 and after[0] not in AFTER_PARAMETERS:
-            refuse('the macro `%s`' % head[paren - 1])
+            # `MACRO(...) void f()`, or `void f() MACRO`.  A constructor also
+            # has nothing in front of its name.
+            own_name = (scope[:-2] or CLASS_NAME).split('::')[-1]
+            refuse('the macro `%s`' % (
+                head[0] if paren == 1 and head[0] != own_name else after[0]))
         name = head[paren - 1]
         if 'operator' in head[:paren]:
             name = ''.join(head[head.index('operator'):paren])
@@ -628,6 +638,11 @@ def self_test():
                  'data_members'),
                 ('int n_ = 0, m_{1};', 'int n_ = 0, m_{1}, *const more_ = &n_;',
                  'data_members'),
+                ('void (*hook_)(int) = nullptr;',
+                 'void (*hook_)(int) = nullptr, (*more_)(int);',
+                 'data_members'),
+                ('void (*hook_)(int) = nullptr;',
+                 'int (*hook_)(int), (&more_)[3];', 'data_members'),
                 ('void last();', 'void last(), more() const;', 'methods'),
                 ('void last();', 'int last(), more_;', 'data_members'),
                 ('void last();', 'int more_, last();', 'data_members')):
@@ -655,6 +670,17 @@ def self_test():
             except Unparsable:
                 continue
             fail('%r in the class was not refused' % hidden)
+        for old, new, macro in (
+                ('void last();', 'void last() AN_ATTRIBUTE;', 'AN_ATTRIBUTE'),
+                ('~Emitter();', 'Emitter() AN_ATTRIBUTE;', 'AN_ATTRIBUTE'),
+                ('void last();', 'A_MACRO(D) void last();', 'A_MACRO')):
+            try:
+                members(SAMPLE.replace(old, new, 1))
+                message = 'nothing'
+            except Unparsable as exc:
+                message = str(exc)
+            if '`%s`' % macro not in message:
+                fail('%r was refused as %r' % (new, message))
     print('check_emitter_member_count --self-test: PASS')
     return 0
 
