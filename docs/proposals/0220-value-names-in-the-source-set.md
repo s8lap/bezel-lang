@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-22, all recommended answers (§8); two non-author critique rounds, revised (§9); awaiting graduation |
+| **Status** | under-review — accepted 2026-12-22 and withdrawn to review the same day: an independent check returned NOT-READY for stage A (§10); being reworked around field paths |
 | **Tracking issue** | [#7434](https://github.com/s8lap/bezel-lang/issues/7434) (its option 2); related: [#7432](https://github.com/s8lap/bezel-lang/issues/7432) (the model extension this uses), [#7479](https://github.com/s8lap/bezel-lang/issues/7479) (the report entry this replaces in part), [#5923](https://github.com/s8lap/bezel-lang/issues/5923) (the replacing `move`) |
 | **Target documents** | spec §28.3.1 (K2, K4.3, K5's opening, K5.5, K5.6, K9.1), §28.3.9 (*Scope* clause 1), §28.3.12 (clause 3 and the zero-report exclusions), §28.7 (*Use after a dominating field write*), §28.8.1 (one sentence). rationale §5.31 (one paragraph). code-generation reference §4.6 and §7.2 (one entry each). Guide 01 (one sentence). proposal 0047 (T3's condition). No grammar change. |
 | **Written against** | spec v0.368, `origin/main` at `3e1645878` |
@@ -190,3 +190,14 @@ A second round by the same critic returned SOUND-WITH-FIXES.
 - Values from two earlier rounds of a loop share the name "older". §4 discloses the needless rejection.
 - Item 8 listed the opaque values and missed static fields, plain fields and catch bindings. It now lists what is not opaque.
 - Races on copying a borrow were not counted. They are now.
+
+## 10. The independent check (2026-12-22)
+
+A second critic returned NOT-READY for stage A. The text above is unchanged and is known to be wrong in these places.
+
+- A borrow taken from inside the moved value races with no error and no report: `var line := doc.page.First(); var p := move doc.page; Domain.Spawn(W, move p); line.M();`. §2.4's claim that one case has no line, and §6's condition for T3, are false. Confirmed on the r48 compiler: it compiles with no trust-admission line, and 5 of 8 runs raised `DisposedAccessException`.
+- After any call on the holder, moving a nested field out and reading the field again is rejected, which is the remedy §6 gives. Confirmed in the model.
+- A local passed by `ref` to unseen code, and a constructor that registers its object, race with no report.
+- §2.1's names multiply with calls and depth, and the bound for recursive classes is not stated.
+
+The rework records the field path a borrow was read through and re-sources the borrow when that path is moved out. K2 already lists a field path as a source.
