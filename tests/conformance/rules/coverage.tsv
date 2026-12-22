@@ -16,7 +16,7 @@ spec	2.6	Build phases	0	0	0	0	0	0	0	0	n/a
 spec	2.7	Name resolution for dotted names	8	0	84	0	1	18	3	62	covered
 spec	2.8	Module identity, artifact interface, and program assembly	0	0	1	0	0	0	0	1	covered
 spec	2.8.1	Module identity and closure	2	3	7	2	0	4	0	1	covered
-spec	2.8.2	The artifact interface is a semantic requirement	2	3	38	1	0	2	0	35	covered
+spec	2.8.2	The artifact interface is a semantic requirement	2	3	39	1	0	2	0	36	covered
 spec	2.8.3	Transitive dependencies and cross-artifact type identity	0	4	20	0	0	8	0	12	covered
 spec	2.8.4	Program assembly: artifact kind, entry point, one copy per process	2	2	3	0	0	0	0	3	covered
 spec	2.8.5	Non-goals of this section	0	0	0	0	0	0	0	0	n/a
@@ -97,7 +97,7 @@ spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
-spec	12.1	Members are non-virtual by default	11	1	65	5	0	19	0	41	covered
+spec	12.1	Members are non-virtual by default	11	1	66	5	0	19	0	42	covered
 spec	12.2	Hiding is not allowed	3	3	8	2	0	5	0	1	covered
 spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
@@ -117,7 +117,7 @@ spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	94	1	0	19	0	74	covered
-spec	14.2	Constraints	7	15	496	44	0	225	0	227	covered
+spec	14.2	Constraints	7	15	505	44	0	227	0	234	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	178	0	0	72	0	106	covered
@@ -293,7 +293,7 @@ spec	30.10	Standard library task helpers	11	0	13	1	0	3	0	9	covered
 spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	1	0	26	0	0	12	0	14	covered
 spec	30.12	Thread synchronization	1	1	14	3	0	6	0	5	covered
 spec	30.13	Runtime model	0	0	7	0	0	0	0	7	covered
-spec	30.14	Multiple domains and sendable types	0	1	32	10	0	11	0	11	covered
+spec	30.14	Multiple domains and sendable types	0	1	39	10	0	12	0	17	covered
 spec	30.15	Channels	5	0	15	0	0	1	0	14	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
 spec	31.1	Throwing	2	1	58	1	0	33	0	24	covered
@@ -341,7 +341,7 @@ spec	35.8	Boxing and interfaces	3	1	23	1	0	16	0	6	covered
 spec	35.9	Nullable C?	0	0	2	0	0	0	0	2	covered
 spec	35.10	default, with, and the small surface	2	1	6	0	0	4	0	2	covered
 spec	35.11	Generics	0	0	4	0	0	2	0	2	covered
-spec	35.12	Sendability	0	1	3	0	0	2	0	1	covered
+spec	35.12	Sendability	0	1	10	0	0	9	0	1	covered
 spec	35.13	FFI and serialization	0	0	1	0	0	1	0	0	covered
 stdlib	1	Conventions	19	0	13	0	0	3	0	10	covered
 stdlib	2	System (auto-imported)	0	0	0	0	0	0	0	0	n/a
