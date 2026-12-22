@@ -3950,6 +3950,12 @@ private:
                               const ast::LambdaExpr* frame);
     bool assignmentGivesOwnedValue(const ast::AssignmentStmt& as,
                                    const ast::LambdaExpr* frame);
+    // An owned value stored, inside a closure, in a captured local or parameter
+    // that its declaring body never makes owned. // per §28.3, v0.365, #10753
+    void reportOwnedStoreInCaptured(const ast::IdentifierExpr& target);
+    void reportOutOwnedStoresInCaptured(
+        const std::vector<ast::CallArgument>& args, const CalleeFormals& params,
+        const ast::Expr* callee);
     // fix #7920 (§28.3, §31.1, v0.359): `throw c` over a captured owned `c`.
     void reportCapturedThrowOperand(const ast::Expr& operand);
     // fix #8958 (§28.3 *Captured owned bindings*, §31.1 *The throw operand*,

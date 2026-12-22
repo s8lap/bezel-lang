@@ -297,14 +297,12 @@ BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
         "    sum += b!.v;\n")));
 }
 
-// ROW 14 (base-green control; an ASan leg a corpus case cannot express) — the
-// same lambda also assigns a FRESH OWNED value to another captured local `c`:
-// that store marks nothing, so `c` stays movable, while `b` (a borrow of `o`)
-// is only read. 200 iterations under ASan + LSan. Red under a wrong fix that
-// marks every captured local a lambda assigns, or that rejects the lambda's
-// stores.
+// ROW 14 — the same lambda also assigns a FRESH OWNED value to another captured
+// local `c`: a compile error since v0.365 (#10753, §28.3 *Captured owned
+// bindings*), whatever `c`'s state. Only the store into `c` is reported; the
+// borrow stored in `b` stays admitted.
 BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
-           lambda_owned_store_stays_movable_and_borrow_read_loop_asan_clean_spec_28_3_8) {
+           lambda_owned_store_in_captured_local_is_rejected_spec_28_3) {
     const std::string src =
         "module M; import System;\n"
         "class Pt\n"
@@ -329,7 +327,10 @@ BEZEL_TEST(ownership_lambda_capture_borrow_source_9859,
         "    return 2;\n"
         "  end Main;\n"
         "end Program;\n";
-    BEZEL_EXPECT_EQ(bezel::test::runUnderAsanValue(
-                        src, 0, "bezel_9859_lambda_owned_store_movable"),
-                    0);
+    const JitResult r = runAot(src);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "cannot store an owned value in captured `c` inside a closure"));
+    BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(
+        r, "in captured `b` inside a closure"));
 }

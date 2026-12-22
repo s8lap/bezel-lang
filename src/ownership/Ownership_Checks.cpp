@@ -7148,6 +7148,47 @@ void MethodOwnership::noteOwnedStoreInBody(const sema::Symbol* sym,
     ownedByDeclaringBody_.try_emplace(sym, loc);
 }
 
+// fix #10753 (§28.3 *Captured owned bindings*, v0.365): "Inside a closure,
+// storing an owned value — any owned production, a marked transfer, an
+// `out owned` result — in a captured local or parameter is a compile error
+// whatever the local's state: the obligation would arise where no body-local
+// liveness can see it". `target` is the location such a store names. A binding
+// the declaring body makes owned is `reportCapturedOwnedUse`'s.
+void MethodOwnership::reportOwnedStoreInCaptured(
+        const ast::IdentifierExpr& target) {
+    const sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym || closureScanStack_.empty()) return;
+    if (const auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
+        if (!localDeclOffset(*ls)) return;
+    } else if (!dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+        return;
+    }
+    if (lambdaDeclares(*closureScanStack_.back(), *sym) ||
+        isCapturedOwnedSymbol(sym))
+        return;
+    report(Severity::Error, target.span.begin,
+           std::string("cannot store an owned value in captured `") +
+               std::string(target.name) +
+               "` inside a closure — the obligation to dispose the value would "
+               "arise where the body that declares `" +
+               std::string(target.name) +
+               "` cannot see it (§28.3, v0.365). Return the value from the "
+               "closure under an `owned` return type and store it in the "
+               "declaring body, or store it in an `owned` field of a captured "
+               "object.");
+}
+
+// The `out owned` arguments of a call inside a closure body: the callee stores
+// an owned value in the local each one names. // per §28.3, §22.4, v0.365
+void MethodOwnership::reportOutOwnedStoresInCaptured(
+        const std::vector<ast::CallArgument>& args, const CalleeFormals& params,
+        const ast::Expr* callee) {
+    for (std::size_t pos = 0; pos < args.size(); ++pos)
+        if (args[pos].modifier == "out")
+            if (const auto* id = outOwnedRecipient(args, pos, params, callee))
+                reportOwnedStoreInCaptured(*id);
+}
+
 // fix #7920 (§28.3 *Captured owned bindings*, §31.1 *The throw operand*,
 // v0.359). §31.1: "The operand is consumed as an owned value under the
 // ownership rules", and `throw x` "is a source-visible kill — the keyword
@@ -7816,10 +7857,14 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 recordStatementOwningLiteralConsumesInCallArgs(
                     call->args,
                     calleeOrChainFormals(call->callee.get(), call->args));
-            if (insideLambda)  // fix #9715
-                reportCapturedOwnedConsumeInLiteralArgs(
-                    call->args,
-                    calleeOrChainFormals(call->callee.get(), call->args));
+            if (insideLambda) {
+                const CalleeFormals formals =
+                    calleeOrChainFormals(call->callee.get(), call->args);
+                reportCapturedOwnedConsumeInLiteralArgs(call->args,
+                                                        formals);  // fix #9715
+                reportOutOwnedStoresInCaptured(call->args, formals,
+                                               call->callee.get());
+            }
         }
         if (call->callee) {
             // §27 / §28.3 v0.184 (#1967): an IIFE — `CallExpr` whose callee is
@@ -7913,9 +7958,14 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             if (!insideLambda && stmtHasLambda_)  // fix #9687, see CallExpr
                 recordStatementOwningLiteralConsumesInCallArgs(
                     nc->args, calleeOrChainFormals(nc->callee.get(), nc->args));
-            if (insideLambda)  // fix #9715
-                reportCapturedOwnedConsumeInLiteralArgs(
-                    nc->args, calleeOrChainFormals(nc->callee.get(), nc->args));
+            if (insideLambda) {
+                const CalleeFormals formals =
+                    calleeOrChainFormals(nc->callee.get(), nc->args);
+                reportCapturedOwnedConsumeInLiteralArgs(nc->args,
+                                                        formals);  // fix #9715
+                reportOutOwnedStoresInCaptured(nc->args, formals,
+                                               nc->callee.get());
+            }
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
         for (const auto& a : nc->args)
@@ -7973,6 +8023,8 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             }
             // fix #9715: the owning-literal element is a transfer too.
             reportCapturedOwnedConsumeInLiteralArgs(ne->args, ctorParams);
+            reportOutOwnedStoresInCaptured(ne->args, ctorParams,
+                                           /*callee=*/nullptr);
         }
         for (const auto& a : ne->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
@@ -8171,8 +8223,15 @@ void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
         // Reassignment / compound assignment of a captured owned binding: §28.3
         // "assignment to it … [is a] compile error." (A plain `:=` rebind would
         // drop the still-owned value while the enclosing scope disposes it.)
-        if (insideLambda && as->target)
-            reportCapturedOwnedUse(*as->target, "assign to");
+        // An owned value stored in any OTHER captured local or parameter is an
+        // error too (#10753, v0.365).
+        if (insideLambda && as->target &&
+            !reportCapturedOwnedUse(*as->target, "assign to")) {
+            const auto* tid =
+                dynamic_cast<const ast::IdentifierExpr*>(as->target.get());
+            if (tid && assignmentGivesOwnedValue(*as, closureScanStack_.back()))
+                reportOwnedStoreInCaptured(*tid);
+        }
         // fix #9196 (§28.3 K3.1 + *Captured owned bindings*, §28.11, v0.359):
         // a store of a captured owned binding into an OWNING-COLLECTION slot
         // (`_items[key] := item;`) is the consume table's K3.1 row ("store

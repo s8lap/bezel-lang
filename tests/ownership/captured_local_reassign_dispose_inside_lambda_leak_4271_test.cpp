@@ -66,11 +66,16 @@
 // shape `handleLocalDecl` performs at method scope.
 //
 // per §27, §28.3, §28.6, v0.298, #4271.
+//
+// SINCE v0.365 (#10753, §28.3 *Captured owned bindings*) a closure may not
+// store an owned value in any captured local, so every program of this file is
+// REJECTED at `y := new Res(9)` and each row asserts that diagnostic. The
+// notes above describe the accepted form these programs had before.
 
 #include <string>
 
-#include "support/aot_support.hpp"  // runAot / runAotChecked — the AOT oracle
-#include "support/aot_result_asserts.hpp"  // checkedToolchainSkipped
+#include "support/aot_support.hpp"  // runAot — the AOT oracle
+#include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/ownership_support.hpp"
 #include "test_harness.hpp"
 
@@ -79,7 +84,6 @@ using bezel::test::JitResult;
 using bezel::test::OwnershipResult;
 using bezel::test::parseAndCheckOwnership;
 using bezel::test::runAot;
-using bezel::test::runAotChecked;
 
 namespace {
 
@@ -101,13 +105,7 @@ std::string wrap(const std::string& body) {
     return std::string(kPrelude) + body + kEpilogue;
 }
 
-// Counting prelude — pins EXACT disposal counts as a cross-check on
-// the ASan/LSan oracle. An unfixed run that LOOKS clean (no UAF,
-// but the heap block never reclaimed) still sees a destructor
-// DISPATCH (the `dispatch-only` path) — a counter sees the same
-// dispatch count. The leak signature lives in ASan/LSan alone (count
-// + `Direct leak of N byte(s)`), not the counter — so the counter is
-// a discharge-count witness, not the leak oracle.
+// The same class with a counting destructor.
 const char* kCountingPrelude =
     "module M; "
     "class Counter "
@@ -125,20 +123,24 @@ std::string wrapCounting(const std::string& body) {
     return std::string(kCountingPrelude) + body + kEpilogue;
 }
 
+const char* const kStoreRejected =
+    "cannot store an owned value in captured `y` inside a closure";
+
+void expectStoreRejected(const JitResult& r) {
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, kStoreRejected));
+}
+
 }  // namespace
 
 // ============================================================================
-// A. PRIMARY REGRESSION — the issue's exact outer-scope-capture shape,
-// loop-amplified (§R10 lane-rules / `lsan-one-shot-leak-tests-pass-vacuously`:
-// a one-shot ASan row can pass on both sides by luck of allocator reuse; 200
-// iterations gives the freed block many chances to be reused/poisoned
-// between free and the later use, AMPLIFYING the leak from 1 object to 200
-// in the leak row).
+// A. The issue's outer-scope-capture shape.
 // ============================================================================
 
 BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
-           issue_repro_outer_captured_reassign_then_dispose_loop_28_3) {
-    JitResult jr = runAotChecked(wrap(
+           outer_captured_owned_store_then_dispose_is_rejected_spec_28_3) {
+    JitResult jr = runAot(wrap(
         "var x := new Res(5); "
         "var y := x; "
         "var f := lambda(): int => do "
@@ -154,31 +156,15 @@ BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
         "end; "
         "x.Dispose(); "
         "return acc;"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // Pre-fix: seed absent; `states_` empty during body walk;
-    // AssignmentStmt arm finds no entry to update;
-    // `markExplicitDisposeReclaimIfReassignedBorrow` stamps nothing;
-    // codegen's `unwindOwnedLocalClass` returns null on the
-    // borrow-init Decl forever — `y.Dispose()` dispatch-only leaks
-    // `new Res(9)`. 200 iterations -> "Direct leak of 3200 byte(s)
-    // in 200 object(s)" (16 B x 200).  Post-fix: seed inserts the
-    // Borrowed + disposeAliasSource row before the walk, the
-    // assignment arm adopts Owned, the dispose stamps
-    // disposeReclaimsReassignedBorrow, codegen reclaims.
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    expectStoreRejected(jr);
 }
 
 // ============================================================================
-// B. OWNERSHIP-PASS POSITIVE — the fix is a codegen/dataflow-state gate, not
-// a new rejection; the issue's own repro shape must be accepted with zero
-// ownership diagnostics. The leak survives the checker (per-issue
-// verifier) — the bug is on the codegen path that runs AFTER the
-// checker accepts the program.
+// B. The ownership pass itself reports the store.
 // ============================================================================
 
 BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
-           ownership_check_stays_clean_28_3) {
+           ownership_check_rejects_the_store_spec_28_3) {
     OwnershipResult r = parseAndCheckOwnership(wrap(
         "var x := new Res(5); "
         "var y := x; "
@@ -188,22 +174,16 @@ BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
         "  return 0; "
         "end; "
         "return f();"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kStoreRejected));
 }
 
 // ============================================================================
-// C. AXIS — NESTED-LAMBDA CAPTURE. The captured local `y` is one
-// frame OUT (declared in an outer lambda body, captured by an
-// inner lambda body). The fix path includes a sibling seed site in
-// `applyUsingVarBorrowPinInLambdaBody` (Ownership.cpp ~10824) so a
-// nested-lambda capture also seeds — without it the leak survives
-// even with the outer-scope case fixed. This axis proves both seed
-// sites work.
+// C. NESTED LAMBDA. `y` is a local of the outer lambda, captured by the inner.
 // ============================================================================
 
 BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
-           axis_nested_lambda_capture_reassign_then_dispose_28_3) {
-    JitResult jr = runAotChecked(wrap(
+           nested_lambda_captured_owned_store_is_rejected_spec_28_3) {
+    JitResult jr = runAot(wrap(
         "var outer := lambda(): int => do "
         "  var x := new Res(5); "
         "  var y := x; "
@@ -221,37 +201,16 @@ BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
         "  return 0; "
         "end; "
         "return outer();"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // Pre-fix: nested-lambda seed site is the same one missing (the
-    // outer-scope fix in
-    // `applyUsingVarBorrowPinInLambdas` is necessary but NOT
-    // sufficient — `applyUsingVarBorrowPinInLambdaBody`'s sister
-    // site must also seed). Both sites ship together.  Post-fix:
-    // both seeds fire; `inner()` correctly reclaims `new Res(9)`.
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    expectStoreRejected(jr);
 }
 
 // ============================================================================
-// D. NO-AMPLIFICATION + DISPATCH-COUNT FINGERPRINT. The first 3 rows
-// loop-amplify so the LSan report quantifies the leak (200 objects
-// is unambiguous). This row runs ONCE — it pins the destructor
-// DISPATCH fingerprint (the dispatch fires regardless of the
-// reclaim gate, so both sides see 2) AND adds a non-amplified
-// row that pins the same leak. A leak in a one-shot run still
-// trips LSan (it does not need 200 objects) — the amplification
-// is for human readability of the failure, not for the oracle.
-//
-// Pinned values:
-//   pre-fix:  jr.ran == false  (LSan exit 99 — the Res(9) leaks)
-//   post-fix: jr.ran == true, exitCode == 2  (Counter.Dropped
-//             returns 2 dispatches: Res(5) + Res(9), both
-//             reclaimed)
+// D. The one-shot form over a counting destructor.
 // ============================================================================
 
 BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
-           dispatch_count_fingerprint_one_shot_28_6) {
-    JitResult jr = runAotChecked(wrapCounting(
+           one_shot_captured_owned_store_is_rejected_spec_28_3) {
+    JitResult jr = runAot(wrapCounting(
         "var x := new Res(5); "
         "var y := x; "
         "var f := lambda(): int => do "
@@ -262,16 +221,5 @@ BEZEL_TEST(captured_local_reassign_dispose_inside_lambda_leak_4271,
         "f(); "
         "x.Dispose(); "
         "return Counter.Dropped;"));
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // MEASURED POST-FIX: 2 dispatches (Res(5) reclaimed via
-    // x.Dispose(); Res(9) reclaimed via y.Dispose()), and
-    // Counter.Dropped is the return value. Pre-fix: same dispatch
-    // count (dispatch is independent of the reclaim gate), but
-    // LSan detects the leak and `jr.ran` becomes false — the
-    // harness exit-99 path triggers. The asymmetry (pre-fix
-    // `jr.ran == false`, post-fix `jr.ran == true && exitCode
-    // == 2`) pins the leak with a single iteration, independent
-    // of amplification.
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 2);
+    expectStoreRejected(jr);
 }
