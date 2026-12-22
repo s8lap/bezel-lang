@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.228 — superseded — graduated v0.228 (owner-accepted 2026-07-28; Q1–Q5 resolutions recorded in the v0.228 changelog entry) |
+| **Status** | graduated-v0.228 — superseded — graduated v0.228 (accepted 2026-07-28; Q1–Q5 resolutions recorded in the v0.228 changelog entry) |
 | **Tracking issue** | [#2242](https://github.com/s8lap/bezel-lang/issues/2242) (implementation) |
 | **Target module(s)** | stdlib only — `System` ([§2.2](../Bezel_Standard_Library.md#sec-math) `Math`, [§2.5](../Bezel_Standard_Library.md#sec-datetime-timespan-dateonly-timeonly) `TimeSpan`), `System.Text` ([§3.2](../Bezel_Standard_Library.md#sec-encoding) `Encoding`), `System.Collections.Generic` ([§4.4](../Bezel_Standard_Library.md#sec-arrayt) `Array<T>`), and the [§9.1](../Bezel_Standard_Library.md#sec-integer-types) integer primitives. No spec change, no new types, no new grammar. |
 | **Written against** | stdlib/spec v0.226 |
@@ -102,7 +102,7 @@ public static method TryParse(s: string, radix: int, out result: int): bool;
 
 **Not `pure`**: a pure member declares no `out` (spec [§22.15](../Bezel_Language_Spec.md#sec-pure-members), as recorded at §2.2's `DivRem`) — matching every existing `TryParse` in §9, which are all plain `static method`.
 
-**Considered and deferred: span radix forms.** `Parse(s: ReadOnlyStringSpan, radix)` / `TryParse(s: ReadOnlyStringSpan, radix, out)` would complete the v0.222 (#1810) span-parse family in the radix direction. Deferred to keep this item minimal; if the owner prefers the family closed in one motion, the contract is identical over the span's range (open question Q2).
+**Considered and deferred: span radix forms.** `Parse(s: ReadOnlyStringSpan, radix)` / `TryParse(s: ReadOnlyStringSpan, radix, out)` would complete the v0.222 (#1810) span-parse family in the radix direction. Deferred to keep this item minimal; if closing the family in one motion is preferred, the contract is identical over the span's range (open question Q2).
 
 ---
 

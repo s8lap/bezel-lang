@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.243 — superseded — graduated v0.243 (owner-ruled 2026-08-11, all Qs as recommended) |
+| **Status** | graduated-v0.243 — superseded — graduated v0.243 (ruled 2026-08-11, all Qs as recommended) |
 | **Tracking issue** | [#3046](https://github.com/s8lap/bezel-lang/issues/3046) |
 | **Target module(s)** | spec — §31.1 (the throw operand; the flagged ruling resolved), §31.2.1 (multi-type binding rule simplified; generic arm bound tightened), §31.2.3 (catch-all restored), §31.2.5 (the asterisk deleted), §17.12/§31.5 (wording), §22.15 (pure-throw carve-out's operand sentence), Appendix C.5 (invariant wording). stdlib — none (§2.17's hierarchy already complies). rationale — §11.3 area gains the decision record (or a new §11 subsection). guides — Guide 02 wording only (no non-`Exception` teaching exists to delete). |
 | **Written against** | spec/stdlib v0.241 |
@@ -30,7 +30,7 @@ The flagged parenthetical after the catch-dispatch sentence ("…a non-`Exceptio
 
 Read against the v0.241 text in full, §31 carries exactly these permissive-ruling artifacts:
 
-1. §31.1, the catch-dispatch paragraph. "a thrown class that does not derive from `Exception` is caught by an arm naming its type or a base of its type, and propagates past a bare `Exception` arm" — deleted with its whole parenthetical (the reporting-surface hedge and the owner-review flag). Replacement: one sentence stating that catch dispatch is purely by type (§31.2.1) and that every throwable carries the `Exception` surface of §31.4.
+1. §31.1, the catch-dispatch paragraph. "a thrown class that does not derive from `Exception` is caught by an arm naming its type or a base of its type, and propagates past a bare `Exception` arm" — deleted with its whole parenthetical (the reporting-surface hedge and the review flag). Replacement: one sentence stating that catch dispatch is purely by type (§31.2.1) and that every throwable carries the `Exception` surface of §31.4.
 
 2. §31.2.1, the multi-type binding carve. The current rule needs a special case: a mixed list (`Dog | IOException`) has a nearest common base of `Object`, and the rule rejects the binding form there with a three-line justification. With every throwable `Exception`-derived and Bezel's single inheritance, the nearest common base of any two throwable classes is itself `Exception`-derived or `Exception` — the `Object` case is unreachable. Simplified drop-in text for the binding bullet's tail:
 

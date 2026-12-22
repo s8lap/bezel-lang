@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.249 — superseded — graduated v0.249 (owner-ruled 2026-08-11; C1/C2/C3 gates passed, stage-1 prototype [#3048](https://github.com/s8lap/bezel-lang/issues/3048)): spec §30.5 scoped await-bind + §28.3/§28.10 anchors + §30.3 `.Result` lockstep + Appendix C.6; rationale §5.24 second-recorded-stretch paragraph + §12.2; Guide 4 §3. Q1 run-first (C1 7/11 strict), Q2 `const` included (sequenced behind #3074), Q3 lockstep, Q4 normative recommended-message text, Q5 fenced. (prior: under-review — drafted 2026-08-11 (owner-directed, from the elegance review)) |
+| **Status** | graduated-v0.249 — superseded — graduated v0.249 (ruled 2026-08-11; C1/C2/C3 gates passed, stage-1 prototype [#3048](https://github.com/s8lap/bezel-lang/issues/3048)): spec §30.5 scoped await-bind + §28.3/§28.10 anchors + §30.3 `.Result` lockstep + Appendix C.6; rationale §5.24 second-recorded-stretch paragraph + §12.2; Guide 4 §3. Q1 run-first (C1 7/11 strict), Q2 `const` included (sequenced behind #3074), Q3 lockstep, Q4 normative recommended-message text, Q5 fenced. (prior: under-review — drafted 2026-08-11 (from the elegance review)) |
 | **Tracking issue** | [#3048](https://github.com/s8lap/bezel-lang/issues/3048) |
 | **Target module(s)** | spec — §30.5 (consumer-side Pattern A: the scoped-bind admission and its diagnostics), §28.3 (unbound owned temporaries: one paragraph naming the pinned-slot form), §28.10 (the compiler-introduced slot rides the existing cleanup stack — one sentence), Appendix C.6 (the bare-bind invariant reworded), §30.3 (`.Result` lockstep conform — added at graduation, beyond the drafted list; §30.3's escape sentence would otherwise contradict Q3). rationale — §5.24 (the parallel bounded-stretch paragraph the `case`-scrutinee entry's template anticipates), §12.2 (one sentence). guides — Guide 04 §3 rewrite of "the compile error newcomers hit" at graduation. No grammar change (the form already parses; the change is semantic admission). |
 | **Written against** | spec/stdlib v0.241 |
@@ -87,10 +87,10 @@ The honest asymmetry with the `case` precedent, restated from 0051 §3.3 rather 
 This exact mechanism carries a recorded decline (v0.182: "auto-binding the temporary to an anonymous scope-bound slot … kept as a liftable, tracked") and a recorded study (0051 Part B), whose deliverable was adoption criteria C1–C3. Revisiting a recorded decline requires new evidence against the stated reason; this proposal's evidentiary position, stated honestly per criterion:
 
 - C1 — the shape still dominates after the flip (≥25% of Pattern A await sites are the bound-task-awaited-once shape, measured by the type-resolved protocol 0051 §3.5 fixed). Not yet measured. The v0.204 guidance flip has had six revisions and the stdlib waves to take effect; the raw directional counts at HEAD (~48 `using var t := …Async(…)` bindings in tests; the two-line pairs concentrated where Pattern A forces them) match 0051 §1.4's picture but are subject to its stated caveats. This proposal makes the C1 run its stage 0 (§8): the compiler-assisted classification, run once, attached to #3048.
-- C2 — the admission pressure recurs. The elegance review itself is the C2-shaped signal: an independent critic, reading v0.241 cold, ranked this friction first in the back-half report and identified the §30.5 admission list ("one of the longest single rules in the spec") as the cost center. Whether an owner-commissioned review's top finding satisfies C2's letter ("a further consumer-side admission is requested with enough force to be filed") is the owner's call — Q1 puts it squarely.
+- C2 — the admission pressure recurs. The elegance review itself is the C2-shaped signal: an independent critic, reading v0.241 cold, ranked this friction first in the back-half report and identified the §30.5 admission list ("one of the longest single rules in the spec") as the cost center. Whether a commissioned review's top finding satisfies C2's letter ("a further consumer-side admission is requested with enough force to be filed") is a judgement call — Q1 puts it squarely.
 - C3 — no new machinery. The design above is the §28.10 cleanup-stack slot and nothing else — no new analysis, no freeze extension, no checked-mode change; the stage-1 prototype confirms or refutes this before the docs land (§8).
 
-If C1 comes back under threshold and the owner does not waive, the decline path is 0051 §3.5's: a permanent DECLINED.md entry closing the v0.182 liftable — this proposal then converts to that record.
+If C1 comes back under threshold and the gate is not waived, the decline path is 0051 §3.5's: a permanent DECLINED.md entry closing the v0.182 liftable — this proposal then converts to that record.
 
 ## 7. The larger question, named and fenced
 
@@ -98,7 +98,7 @@ The critic's alternative — does class-typed `Task<T>` earn Pattern A's three-k
 
 ## 8. Staging
 
-1. Stage 0 — the C1 measurement (no docs change): the 0051 §3.5 protocol, compiler-assisted, results attached to #3048. Exit: owner rules Q1 with the number in hand.
+1. Stage 0 — the C1 measurement (no docs change): the 0051 §3.5 protocol, compiler-assisted, results attached to #3048. Exit: Q1 is ruled with the number in hand.
 2. Stage 1 — prototype (C3's check): the slot on the cleanup stack behind a flag; confirm zero new analyses; run the §30.5 test family under it.
 3. Stage 2 — the docs revision: §30.5 admission + diagnostics, §28.3/§28.10 sentences, C.6 rewording, §5.24's parallel paragraph, §12.2's sentence, changelog entry recording the lift of the v0.182 liftable with the gate's answers.
 4. Stage 3 — compiler conformance + tests: the spec-cited families in §9.
@@ -120,7 +120,7 @@ The critic's alternative — does class-typed `Task<T>` earn Pattern A's three-k
 
 ## 11. Open questions
 
-- Q1 — the gate. Run stage 0 and hold adoption to C1's ≥25% threshold (0051's recorded protocol), or waive the gate on the strength of the elegance-review finding plus the owner's direction? Recommendation: run stage 0 first — it is one compiler-assisted query, the threshold was fixed in advance precisely so this moment couldn't be argued past it, and a clean number closes the v0.182 liftable properly in either direction.
+- Q1 — the gate. Run stage 0 and hold adoption to C1's ≥25% threshold (0051's recorded protocol), or waive the gate on the strength of the elegance-review finding? Recommendation: run stage 0 first — it is one compiler-assisted query, the threshold was fixed in advance precisely so this moment couldn't be argued past it, and a clean number closes the v0.182 liftable properly in either direction.
 - Q2 — `const x := await E;` admitted alongside `var`? Recommendation: yes (§2; same desugaring, borrow-compatible by §21.1/§5.27).
 - Q3 — `.Result` lockstep (`var x := P().Result;`, completed-task startup code)? Recommendation: lockstep (v0.182 precedent; §30.3's machinery is already unified), stated in the same §30.5 amendment.
 - Q4 — diagnostics surface. Adopt §4's error-participation wording as normative recommended-message text (recommendation: yes); inlay hints stay non-normative tooling.

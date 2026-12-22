@@ -34,7 +34,7 @@ Two shapes are needed, matching how the data arrives: stream wrappers (compress/
 - The ownership machinery the wrapping rides on: owned fields and the disposal cascade (spec [§28.4](../Bezel_Language_Spec.md#sec-the-destructor)/[§28.5](../Bezel_Language_Spec.md#sec-owned-fields) — destructor body first, then owned-field disposal), call-site transfer markers (§22.3), detaching via a nullable owned field (spec [§28.8](../Bezel_Language_Spec.md#sec-ownership-transfer)).
 - Proposal 0006 (accepted) — the owned-wrapping stream family this proposal anchors on: `StreamReader`/`StreamWriter` take their stream `owned` (0006 Q1), `StreamWriter` establishes flush-on-dispose + `IAsyncDisposable` for the fallible-dispose case (0006 Q7), `MemoryStream` and `Stream.CopyToAsync` are the composition partners. Cited throughout as proposal surface.
 - Proposal 0011 (accepted) — the `Take*(): owned Stream` hand-off naming precedent (`TakeStandardOutput`), reused by Q4.
-- Proposal 0007 (accepted) — the owner ruling this proposal reuses directly: non-seekable streams raise `InvalidOperationException` from `Seek`/`Length`/`Position` (`NotSupportedException` was declined to keep the §31.4 taxonomy small); and the runtime-internal narrow-seam discipline (`bz_tls_*`) that §10's substrate recommendation mirrors.
+- Proposal 0007 (accepted) — the ruling this proposal reuses directly: non-seekable streams raise `InvalidOperationException` from `Seek`/`Length`/`Position` (`NotSupportedException` was declined to keep the §31.4 taxonomy small); and the runtime-internal narrow-seam discipline (`bz_tls_*`) that §10's substrate recommendation mirrors.
 
 ---
 
@@ -48,7 +48,7 @@ Two shapes are needed, matching how the data arrives: stream wrappers (compress/
 **Deferred, recorded:**
 
 - zlib (RFC 1950) — the two-byte-header + Adler-32 wrapper. Deferred as a mechanical additive (`ZlibStream`/`Zlib`) until proposal 0001 decides its HTTP `Content-Encoding: deflate` handling — that token nominally means RFC 1950 but real servers send RFC 1951, and the tolerant-reader policy belongs to the HTTP proposal, not here. Designing the type before its one consumer states its need would guess.
-- zstd — staged, not declined. Materially better ratio/speed than DEFLATE and system-packaged (`libzstd`), but it is a new dependency (a project-level decision per CLAUDE.md, distinct from the zlib question in §10) for a format none of the named v1 workloads require — HTTP baseline, `.gz` logs, and zip/PNG interop are all DEFLATE-family. Adoption criteria recorded: a named in-tree consumer (e.g. 0040 artifact storage choosing it, or HTTP `zstd` encoding demand) plus an owner dependency ruling; the §5 surface shape (paired stream factories + one-shot statics) transfers unchanged, so staging costs nothing now.
+- zstd — staged, not declined. Materially better ratio/speed than DEFLATE and system-packaged (`libzstd`), but it is a new dependency (a project-level decision per CLAUDE.md, distinct from the zlib question in §10) for a format none of the named v1 workloads require — HTTP baseline, `.gz` logs, and zip/PNG interop are all DEFLATE-family. Adoption criteria recorded: a named in-tree consumer (e.g. 0040 artifact storage choosing it, or HTTP `zstd` encoding demand) plus a dependency ruling; the §5 surface shape (paired stream factories + one-shot statics) transfers unchanged, so staging costs nothing now.
 - Brotli — deferred behind the same gate as zstd; HTTP-facing only, rides 0001/0002 demand.
 - Archive formats (zip, tar) — out of scope, a different problem (multi-entry containers, paths, the zip-slip path-traversal hazard) needing its own proposal over §7.4 `Path`/`Directory`; this module is codecs only. Recorded so the future archive item builds on `DeflateStream` rather than re-opening codec design.
 
@@ -64,7 +64,7 @@ Two shapes are needed, matching how the data arrives: stream wrappers (compress/
 - A caller holding a named owned binding writes the transfer marker and loses the binding: `GzipStream.Decompress(move fs)` — `fs` is moved-from; the caller must not also dispose it.
 - One `using var`/`await using var` on the wrapper closes wrapper state and the underlying stream — the whole point of the owned-wrapping convention (0006 Q1: "disposal chains deterministically with zero ceremony").
 
-Borrowed-inner (`leaveOpen`) construction is deferred to the same spec ruling 0006 deferred it to — the §28.14 scoped-construction generalization (owner-accepted direction, RFC #1439). When that amendment lands, a `scoped`-parameter form arrives as a non-breaking addition here exactly as 0006 §5 plans for `StreamReader`; v1 ships owned-only for the same soundness reasons 0006 Q1 records (a silently-trusted borrow field is the §28 footgun). The in-memory capture case the borrow form would serve is covered today by Q4's `TakeStream` and by the one-shot forms (Q6).
+Borrowed-inner (`leaveOpen`) construction is deferred to the same spec ruling 0006 deferred it to — the §28.14 scoped-construction generalization (accepted direction, RFC #1439). When that amendment lands, a `scoped`-parameter form arrives as a non-breaking addition here exactly as 0006 §5 plans for `StreamReader`; v1 ships owned-only for the same soundness reasons 0006 Q1 records (a silently-trusted borrow field is the §28 footgun). The in-memory capture case the borrow form would serve is covered today by Q4's `TakeStream` and by the one-shot forms (Q6).
 
 ### Q2 — Direction via named factories, not a mode-enum constructor
 
@@ -78,7 +78,7 @@ public static method Decompress(owned source: Stream): owned GzipStream;
 
 Reasons: (a) direction is not inferable from the types — both directions wrap a `Stream` — so something must carry it, and a factory name reads at the call site where a mode enum hides in an argument; (b) the invalid combination (.NET's `CompressionLevel` handed to a `Decompress`-mode stream, a runtime `ArgumentException` there) is unrepresentable here — the `Decompress` factory has no level parameter; (c) the factories mark their returns `owned`, the explicit factory-ownership discipline graduated from proposal 0048 (spec: unmarked static class returns are declaration-site errors). The parameter names state the role: the compressor wraps its destination (plaintext in via `Write`, compressed bytes pushed to the inner stream), the decompressor wraps its source (compressed bytes pulled from the inner stream, plaintext out via `Read`). Constructors are not public surface; the factories are the only entry points.
 
-A compress-direction stream is write-only (`CanWrite = true`, `CanRead = false`); a decompress-direction stream is read-only. Neither is seekable; `Seek`, `Length`, and `Position` raise `InvalidOperationException` with a reason-naming message, reusing 0007's owner ruling (2026-07-04: keep `InvalidOperationException`; `NotSupportedException` declined). Wrong-direction `Read`/`Write` raise `InvalidOperationException` under the same ruling's keep-the-taxonomy-small posture.
+A compress-direction stream is write-only (`CanWrite = true`, `CanRead = false`); a decompress-direction stream is read-only. Neither is seekable; `Seek`, `Length`, and `Position` raise `InvalidOperationException` with a reason-naming message, reusing 0007's ruling (2026-07-04: keep `InvalidOperationException`; `NotSupportedException` declined). Wrong-direction `Read`/`Write` raise `InvalidOperationException` under the same ruling's keep-the-taxonomy-small posture.
 
 ### Q3 — Disposal: finish-on-dispose, the §28.4 ordering, and the `IAsyncDisposable` edge (0006 Q7, adopted)
 
@@ -97,7 +97,7 @@ A DEFLATE stream is not merely buffered — it is unterminated until the final b
 - `Finish()` / `FinishAsync(token)` (compress direction): emits the final block and, for gzip, the CRC-32/ISIZE trailer, and flushes the inner stream. Idempotent. After `Finish`, `Write` raises `InvalidOperationException`. `Dispose`/`DisposeAsync` call it implicitly (Q3); calling it explicitly is how synchronous code observes the completion error.
 - `TakeStream(): owned Stream` — the detach: in the compress direction, finishes the member (if not already finished), then transfers the inner stream out to the caller and leaves the wrapper detached (all subsequent I/O members raise `InvalidOperationException`; disposal releases codec state only). In the decompress direction it simply detaches and hands the source back (positioned wherever the codec's read-ahead left it — stated honestly; byte-exact repositioning of an unread tail is not promised in v1). The name follows the established `Take*` = ownership-transfer-out convention (0006 `MemoryStream.TakeBytes`, 0011 `TakeStandardOutput`); the mechanics are the spec's detach-via-nullable-owned-field pattern (§28.8.1, Detaching via a nullable field, with its K9.2 field-restoration rule): the field is `owned Stream?`, `TakeStream` moves it out and leaves `null`. A second `TakeStream` raises `InvalidOperationException` — the wrapper is already detached.
 
-`TakeStream` is what covers "compress into a `MemoryStream`, then read the archive back" under owned-only wrapping — the same gap 0006 Q1 hit for `StreamWriter` (there answered by `CopyToAsync`; here the trailer makes a first-class finish-and-detach the honest answer). When the #1439 `scoped` ruling lands, the borrowed-inner form subsumes most `TakeStream` uses; the member stays (detach and borrow are different contracts). Flagged as open question Q3 for the owner.
+`TakeStream` is what covers "compress into a `MemoryStream`, then read the archive back" under owned-only wrapping — the same gap 0006 Q1 hit for `StreamWriter` (there answered by `CopyToAsync`; here the trailer makes a first-class finish-and-detach the honest answer). When the #1439 `scoped` ruling lands, the borrowed-inner form subsumes most `TakeStream` uses; the member stays (detach and borrow are different contracts). Flagged as open question Q3.
 
 ### Q5 — The decompression read contract: multi-member gzip, truncation, and strictness
 
@@ -326,9 +326,9 @@ var bytes := archive.ReadAll();                     // the compressed .gz bytes 
 
 ---
 
-## 10. Implementation substrate — the zlib question (owner-facing)
+## 10. Implementation substrate — the zlib question (needs a decision)
 
-The wrappers need an incremental (streaming) DEFLATE codec. Recommendation and the decline table, in 0007 §6.3's format; adopting any of these is a new dependency, which CLAUDE.md makes a project-level owner decision — nothing is implemented autonomously, and this is open question Q1:
+The wrappers need an incremental (streaming) DEFLATE codec. Recommendation and the decline table, in 0007 §6.3's format; adopting any of these is a new dependency, which CLAUDE.md makes a project-level decision needing explicit human direction — nothing is implemented autonomously, and this is open question Q1:
 
 | Substrate | Verdict | Reasons |
 |---|---|---|
@@ -368,9 +368,9 @@ The wrappers need an incremental (streaming) DEFLATE codec. Recommendation and t
 
 ---
 
-## 13. Open questions for the owner
+## 13. Questions to resolve
 
-1. The zlib dependency (load-bearing). Confirm system zlib behind a runtime-internal `bz_zlib_*` seam (§10) — a new dependency adoption, which is an owner-level decision per CLAUDE.md. Everything observable in this proposal is substrate-independent, but the streams cannot ship without some incremental codec ruling.
+1. The zlib dependency (load-bearing). Confirm system zlib behind a runtime-internal `bz_zlib_*` seam (§10) — a new dependency adoption, which per CLAUDE.md needs explicit human direction. Everything observable in this proposal is substrate-independent, but the streams cannot ship without some incremental codec ruling.
 2. The required cap (Q6). Confirm that one-shot `Decompress`/`TryDecompress` take `maxOutputBytes` with no default, with `long.MaxValue` as the explicit opt-out — ceremony deliberately traded for safety under §31.4's allocation-termination rule. The fallback position (a large default) is recorded as declined alternative #3.
 3. `TakeStream` in v1 (Q4). Include the finish-and-detach member now (expressible today via §28.8.1's nullable-owned-field detach; covers the compress-into-memory case), or hold the surface until the #1439 `scoped` ruling lands and reassess? Recommendation: include — detach and borrow are different contracts, and the member's mechanics reuse existing spec machinery only.
 4. Format set confirmation (§3). Confirm v1 = gzip + raw DEFLATE with zlib-format deferred to 0001's content-encoding decision, and zstd/Brotli staged behind named consumers + their own dependency rulings.
@@ -381,7 +381,7 @@ The wrappers need an incremental (streaming) DEFLATE codec. Recommendation and t
 ## 14. Relationship to existing work
 
 - Proposal 0006 (accepted) — the anchor: owned-wrapping construction (Q1 = its Q1), the fallible-dispose `IAsyncDisposable` pattern (Q3 = its Q7), `MemoryStream`/`CopyToAsync` as the composition partners in every example, and the shared deferral of borrowed-inner construction to the #1439 `scoped` ruling.
-- Proposal 0007 (accepted) — the non-seekable `InvalidOperationException` owner ruling reused by Q2; the typed fault-taxonomy discipline of §7; the narrow runtime-internal substrate-seam pattern §10 mirrors; `NetworkStream` as the domain-local precedent §6 matches.
+- Proposal 0007 (accepted) — the non-seekable `InvalidOperationException` ruling reused by Q2; the typed fault-taxonomy discipline of §7; the narrow runtime-internal substrate-seam pattern §10 mirrors; `NetworkStream` as the domain-local precedent §6 matches.
 - Proposal 0011 (accepted) — the `Take*(): owned Stream` hand-off naming Q4 reuses.
 - Proposal 0009 (accepted) — the one-shot byte-in/byte-out conventions and the `TryDecode` precedent behind `TryDecompress` (Q6).
 - Proposal 0029 (draft) — the CRC-32 kinship: the gzip trailer's CRC-32 is the same IEEE algorithm, computed internally by this module's substrate (no dependency edge on `System.IO.Hashing`); 0029 remains the user-facing checksum surface, and raw-DEFLATE users wanting integrity are pointed at it (§3).

@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.224 — superseded — graduated v0.224 (owner-accepted 2026-07-24, "I accept both proposals, let's graduate and amend the spec with them"). Landed in the normative documents: spec §19.3 (the named form joins the pattern catalog — syntax, name resolution, borrow-only binding, constant-slot `=` tests), §19.6 (the all-slots-irrefutable exhaustiveness clause), §35.5 (*Case patterns*, the named form over payload fields), Appendix A.7 (`NamedPatternList`/`NamedSlot` and the amended destructuring production), Appendix C.7 (one invariant bullet); rationale §3.14 (the `=` spelling, declined braces/`:=`); v0.224 changelog. The v1 restrictions (§5) are fixed as landed and the settled forks (§3) are not reopened; the liftables/open questions (§5) stay recorded here as future work. Impl delta tracked at [#1409](https://github.com/s8lap/bezel-lang/issues/1409) (design tracker; the impl issue is filed at this landing, sequenced after the R0 drain and the #2079 syntax catch-up family). |
+| **Status** | graduated-v0.224 — superseded — graduated v0.224 (accepted 2026-07-24). Landed in the normative documents: spec §19.3 (the named form joins the pattern catalog — syntax, name resolution, borrow-only binding, constant-slot `=` tests), §19.6 (the all-slots-irrefutable exhaustiveness clause), §35.5 (*Case patterns*, the named form over payload fields), Appendix A.7 (`NamedPatternList`/`NamedSlot` and the amended destructuring production), Appendix C.7 (one invariant bullet); rationale §3.14 (the `=` spelling, declined braces/`:=`); v0.224 changelog. The v1 restrictions (§5) are fixed as landed and the settled forks (§3) are not reopened; the liftables/open questions (§5) stay recorded here as future work. Impl delta tracked at [#1409](https://github.com/s8lap/bezel-lang/issues/1409) (design tracker; the impl issue is filed at this landing, sequenced after the R0 drain and the #2079 syntax catch-up family). |
 | **Tracking issue** | [#1409](https://github.com/s8lap/bezel-lang/issues/1409) (split from RFC [#812](https://github.com/s8lap/bezel-lang/issues/812) item 3) |
 | **Target** | Spec [§19.3](../Bezel_Language_Spec.md#sec-patterns) (the named form joins the pattern catalog: syntax, name resolution, binding), [§19.6](../Bezel_Language_Spec.md#sec-exhaustiveness) (one coverage clause), [§35.5](../Bezel_Language_Spec.md#sec-case-patterns) (*Case patterns*: the named form over payload fields), Appendix A.7 (the destructuring production — delta in §8), Appendix C.7 (one invariant bullet); rationale (new record alongside §3.8: the `=` spelling, the declined braces/`:=`); Guide 03 gains an example at graduation (revalidation pin). No stdlib change. No new tokens. |
 | **Written against** | spec v0.220 |
-| **Origin** | Owner comments on #1409 (2026-07-03): the C#-style brace sketch withdrawn under rationale §5.16's recorded no-`{}` posture; then the `:=` spelling withdrawn for `=`. Delegated ruling 2026-07-24 (full record on the issue thread). |
+| **Origin** | Comments on #1409 (2026-07-03): the C#-style brace sketch withdrawn under rationale §5.16's recorded no-`{}` posture; then the `:=` spelling withdrawn for `=`. Ruling 2026-07-24 (full record on the issue thread). |
 | **Depends on** | Nothing. Implementation is sequenced after the R0 bug-drain and the #2079 v0.207+ syntax catch-up family (§7) — this proposal's acceptance schedules nothing. |
 
 Reference convention: unprefixed §-references are language-spec references.
@@ -65,7 +65,7 @@ NamedSlot        ::= Identifier "=" AltPattern
 
 A destructure's slot list is either positional or named — the no-mixing rule (v1, liftable) is structural, not a semantic check. At least one slot is required (as today).
 
-Collision analysis (from the owner's recorded check, re-verified against v0.220):
+Collision analysis (from the recorded check, re-verified against v0.220):
 
 - `=` is not a pattern relop. `RelOpPattern` admits only `<` `>` `<=` `>=` (A.7 — a bare constant already means equals), so `=` has no reading inside a pattern today.
 - `=` cannot occur inside a slot's embedded expressions. Pattern-embedded expressions — relational operands and range bounds — parse at Shift level or tighter (A.7 `PatternBound`, `RelOpPattern Shift`); equality sits at level 11, six levels looser (§17.1). So no pattern-interior expression can swallow an `=`.
@@ -94,7 +94,7 @@ Matching `T(N1 = p1, …, Nk = pk)` proceeds:
 4. A constant slot is the equality test `scrutinee.N = c` under the slot's declared type's `=` (§8.4, null-safe; lifted per §7.11 for nullable slots). A constant slot whose declared type does not bear `=` (e.g. a non-auto-equality-bearing record, §9.2) is a compile error at the pattern — the same use-site discipline as writing the comparison out.
 5. Guard evaluation and arm selection are unchanged (§19.4).
 
-One deliberate reading in v1: a naked identifier on a named slot's right-hand side is not a binding. `Rect(Width = w)` resolves `w` at the top-level-pattern rule — a constant reference or a type test by name resolution (§19.3/A.7), so it is an equality test when `w` names a `const`. The positional shorthand ("a naked identifier binds") is scoped to positional slots, where there is no `=` to misread; directly after `=` — the interrogation operator — a silent binding would invert the reading. Bindings in named slots are spelled `var w`. (F#/OCaml spell record-pattern bindings without `var`; the divergence is deliberate and recorded — §3. Flagged for owner confirmation, §5.)
+One deliberate reading in v1: a naked identifier on a named slot's right-hand side is not a binding. `Rect(Width = w)` resolves `w` at the top-level-pattern rule — a constant reference or a type test by name resolution (§19.3/A.7), so it is an equality test when `w` names a `const`. The positional shorthand ("a naked identifier binds") is scoped to positional slots, where there is no `=` to misread; directly after `=` — the interrogation operator — a silent binding would invert the reading. Bindings in named slots are spelled `var w`. (F#/OCaml spell record-pattern bindings without `var`; the divergence is deliberate and recorded — §3. Flagged for confirmation, §5.)
 
 ### 2.4 Bindings and ownership
 
@@ -134,11 +134,11 @@ error: property `Cache` of type `Buffer` has no `=` in constant position
 
 ## 3. Alternatives considered and declined
 
-1. C#-style brace property patterns — `Rect { Width: var w }`, the original #812 sketch. Withdrawn by owner constraint (2026-07-03): `{}` never becomes a bracket kind in Bezel — rationale §5.16's recorded position confines it to string interpolation, and the cost it names (a permanent fourth bracket category for one construct) applies squarely here. Braces would also introduce a second destructure surface where the existing parentheses suffice.
-2. The `:=` spelling — `Rect(Width := var w)`, mirroring named arguments exactly. Withdrawn by owner refinement (2026-07-03): assignment reads false in interrogation position. A pattern's data flow is the reverse of construction — `new Rect(Width := 3)` puts a value in; `Rect(Width = 3)` asks whether `Width` is 3, which is what `=` means (§8.4), and the `:=`/`=` asymmetry is the construction/matching distinction rather than a break in symmetry. ML-family precedent (F# `{ X = x }`, OCaml record patterns) spells patterns with `=`. The collision check that makes `=` safe is §2.1.
+1. C#-style brace property patterns — `Rect { Width: var w }`, the original #812 sketch. Withdrawn on a constraint (2026-07-03): `{}` never becomes a bracket kind in Bezel — rationale §5.16's recorded position confines it to string interpolation, and the cost it names (a permanent fourth bracket category for one construct) applies squarely here. Braces would also introduce a second destructure surface where the existing parentheses suffice.
+2. The `:=` spelling — `Rect(Width := var w)`, mirroring named arguments exactly. Withdrawn on refinement (2026-07-03): assignment reads false in interrogation position. A pattern's data flow is the reverse of construction — `new Rect(Width := 3)` puts a value in; `Rect(Width = 3)` asks whether `Width` is 3, which is what `=` means (§8.4), and the `:=`/`=` asymmetry is the construction/matching distinction rather than a break in symmetry. ML-family precedent (F# `{ X = x }`, OCaml record patterns) spells patterns with `=`. The collision check that makes `=` safe is §2.1.
 3. Positional + named mixing in one pattern (`Rect(3, Height = var h)`). Declined for v1, structurally: mixing complicates arity/coverage analysis and reads ambiguously against the record positional order; call sites do mix (positional-then-named, §22.5), so the lift has precedent if evidence arrives. Liftable.
 4. Naked-identifier bindings in named slots (`Rect(Width = w)` binding `w`, the F#/OCaml reading). Declined for v1: directly after the equality operator, a silent binding inverts the interrogation reading, and a name that happens to resolve to a `const` would silently flip a binding into an equality test (or vice versa as constants are added) — exactly the trap the explicit `var` form removes. The positional shorthand survives unchanged where it is unambiguous.
-5. Decline the feature entirely. Declined: it would contradict the owner's recorded, actively-refined direction on #1409; the gap is real (class matching forces bind-then-access; nested property conditions force guard chains) and the cost is near-zero (no new tokens, no new ownership rule, one grammar alternative).
+5. Decline the feature entirely. Declined: it would contradict the recorded, actively-refined direction on #1409; the gap is real (class matching forces bind-then-access; nested property conditions force guard chains) and the cost is near-zero (no new tokens, no new ownership rule, one grammar alternative).
 6. Full accept with immediate implementation. Declined on roadmap grounds — R0 drain and R1 stdlib first — and because the remaining surface (A.7 wiring, §19.6 wording, class-property resolution taxonomy, getter-evaluation guarantees) deserves this proposal + critique cycle rather than a direct spec edit.
 
 ## 4. Interactions
@@ -166,7 +166,7 @@ Fixed by the ruling (part of the accept — re-litigating needs new evidence):
 4. Exhaustiveness by the all-slots-irrefutable rule; no per-property value-space analysis.
 5. Constant slots are `=` tests; non-`=`-bearing slot type in constant position is an error.
 
-Open questions for the owner (drafting-level, not re-openings):
+Questions to resolve (drafting-level, not re-openings):
 
 - Q1 — naked-identifier RHS. Confirm §2.3's reading (constant-or-type by resolution, bindings spelled `var`); the ruling fixed the slot RHS as "a full `Pattern`" without addressing the positional naked-binding shorthand. Recommended: as drafted (decline #4 in §3).
 - Q2 — owning-match named slots. Confirm the borrow-only, no-transfer reading (§2.4) — ruling-silent; the alternative (rejecting named patterns under an owning-match scrutinee outright) is stricter but forbids harmless peeking. Recommended: as drafted; a transfer-through-named-slots form is liftable later.
@@ -181,7 +181,7 @@ Spec-derived, at graduation (each test cites §19.3/§19.6 and this proposal): r
 
 ## 7. Staging and migration
 
-1. This proposal → owner review → `accepted`.
+1. This proposal → review → `accepted`.
 2. Graduation is a ruling-class landing (spec-change-process §2/§6): §19.3/§19.6/§35.5/A.7/C.7 edits, rationale record, changelog entry with Migration note, `check_docs.sh`, adversarial critique.
 3. Implementation tracker filed at graduation — "impl: named-destructure patterns `T(Prop = Pattern)` (§19.3/§19.6, proposal 0065)" — queued after the R0 drain and the #2079 v0.207+ syntax catch-up family (it touches the same pattern grammar those migrations are stabilizing). Nothing starts now.
 4. Migration: none. Purely additive syntax — `=` in a destructure slot is a parse error today, so no existing program changes meaning; corpus impact none until landing; test pins flipped: none.

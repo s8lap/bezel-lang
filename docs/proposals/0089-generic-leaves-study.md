@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| **Status** | graduated-v0.245 — superseded — graduated v0.245 (owner-ruled 2026-08-11: retire by deletion, Q1–Q4 as recommended; impl catch-up [#3055](https://github.com/s8lap/bezel-lang/issues/3055)) |
+| **Status** | graduated-v0.245 — superseded — graduated v0.245 (ruled 2026-08-11: retire by deletion, Q1–Q4 as recommended; impl catch-up [#3055](https://github.com/s8lap/bezel-lang/issues/3055)) |
 | **Tracking issue** | [#3055](https://github.com/s8lap/bezel-lang/issues/3055) |
 | **Target module(s)** | question-shaped — if ruled *retire*: spec §19.6 (the "Generic leaves: the determination rule" subsection deletes; the sealed-hierarchy bullet's generic clause shrinks to the replacement text in §5), §21.7 (one consequence sentence), Appendix C.7; rationale §8.2 (post-choices annotation) + a new decision record; compiler `src/sema/ExprTypecheck.cpp` (the determination machinery deletes); tests (the rule's family inverts to pin the new warning). If ruled keep: rationale only (§8.2 gains the re-affirmation; the study is the record). |
 | **Written against** | spec/stdlib v0.241; re-verified at v0.244 before graduation, with the drift-memo corrections applied at landing: §1's example root spelling is `closed` since v0.242 (`sealed abstract` is rejected — the argument survives the respell); the "Generic leaves" span re-anchored to spec 4071–4112; the §21.7 consequence re-derived against the v0.242-restructured totality rule (it vanishes by flow-through); the §9 rows for 0078 and 0086 read as landed (both v0.242), not pending |
-| **Origin** | The 2026-08-11 elegance review (coordinator Tier 3 item 13; back-half critic finding), owner-accepted for study. The trigger: rationale §9.6 (v0.200) itself describes the rule as "a page of machinery that exists only because class sums encode the discriminant in the runtime type," and rationale §8.2 — the rule's only rationale anchor — predates choices. |
+| **Origin** | The 2026-08-11 elegance review (coordinator Tier 3 item 13; back-half critic finding), accepted for study. The trigger: rationale §9.6 (v0.200) itself describes the rule as "a page of machinery that exists only because class sums encode the discriminant in the runtime type," and rationale §8.2 — the rule's only rationale anchor — predates choices. |
 
 Reference convention: unprefixed §-references are language spec references; rationale references are marked.
 
@@ -16,7 +16,7 @@ Reference convention: unprefixed §-references are language spec references; rat
 
 §19.6's sealed-hierarchy exhaustiveness bullet needs, for generic hierarchies, the determination rule (§19.6, "Generic leaves"): per leaf, compute the root instantiation by composing base-clause substitutions, solve for the leaf parameters against the scrutinee type under exact invariant identity, filter by constraint satisfaction, classify three ways (exempt / determined / undetermined) — with three-valued identity against rigid enclosing parameters, the §7.10 `?`-pre-image split, constraint decidability from type-parameter bounds, and a census prohibition. It is roughly two pages of the hardest text in §19 (v0.196, #1816), plus its own worked examples and two recorded rejected readings.
 
-Since v0.200, the language has a second closed-sum kind — choices (§35) — whose exhaustiveness needs none of this: "Generic choices need no determination machinery … a choice's discriminant is a name, and the problem does not arise" (§35.6). The stdlib's own `Result<T, E>` is a choice (stdlib §2.20). The question the owner accepted for study: does the determination rule still earn its spec and implementation weight, or should generic-leaf matches simply require an irrefutable arm, with choices as the steered spelling for value-shaped generic sums?
+Since v0.200, the language has a second closed-sum kind — choices (§35) — whose exhaustiveness needs none of this: "Generic choices need no determination machinery … a choice's discriminant is a name, and the problem does not arise" (§35.6). The stdlib's own `Result<T, E>` is a choice (stdlib §2.20). The question accepted for study: does the determination rule still earn its spec and implementation weight, or should generic-leaf matches simply require an irrefutable arm, with choices as the steered spelling for value-shaped generic sums?
 
 ## 1. What the rule buys
 
@@ -90,7 +90,7 @@ Greps at v0.241:
 - Runtime behavior: unchanged everywhere (§3).
 - Doc-only: rationale §8.2 annotation, the decision record, §19.6's shrinkage.
 
-## 8. Questions for the owner
+## 8. Questions to resolve
 
 - Q1 — retire the determination rule (recommended, medium confidence; §6), or keep it and re-affirm rationale §8.2 with this study as the record?
 - Q2 — if retired: confirm deletion in one revision (recommended; no users to serve a deprecation window) rather than a deprecation cycle?

@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| **Status** | accepted — stage 1 graduated v0.243 (owner-ruled 2026-08-11; stage 2 stays on the shelf, gated on the first real selector want per Q2) |
+| **Status** | accepted — stage 1 graduated v0.243 (ruled 2026-08-11; stage 2 stays on the shelf, gated on the first real selector want per Q2) |
 | **Tracking issue** | [#3054](https://github.com/s8lap/bezel-lang/issues/3054) |
-| **Target module(s)** | Stage 1 (cheap, immediate): spec §28.3 (*Factory methods and sourceless returns* — diagnostic text only), rationale §5.7 (the cliff recorded). Stage 2 (owner-gated): spec §28.3 (a `sourced` return announcement: caller-side classification row, callee-side admission), §22.1/§25 return-slot syntax, Appendix A (the return-slot productions), Appendix C.3; rationale §5.7 (the lift recorded). No stdlib signature changes in either stage. |
+| **Target module(s)** | Stage 1 (cheap, immediate): spec §28.3 (*Factory methods and sourceless returns* — diagnostic text only), rationale §5.7 (the cliff recorded). Stage 2 (gated): spec §28.3 (a `sourced` return announcement: caller-side classification row, callee-side admission), §22.1/§25 return-slot syntax, Appendix A (the return-slot productions), Appendix C.3; rationale §5.7 (the lift recorded). No stdlib signature changes in either stage. |
 | **Written against** | spec/stdlib v0.241 |
 | **Currency note** | Re-verified clean at v0.306 (2026-09-17 proposals currency sweep): §28.3's *Factory methods and sourceless returns* heading and its producers-table rows 4 and 6 still carry the declaration-site rejection stage 1 amends; rationale §5.7 is still *Factory method ownership*; and the six `(":" "owned"? Type)` return-slot productions stage 2 amends are all present in Appendix A.4/A.5 (the v0.241 line numbers cited in §2.1 are a pinned reading aid and have since moved — the v0.287/v0.288 shared-`Member` production merge did not touch the return-slot family). No tier-1 respell, no tier-2 flag. Written-against pin unchanged. |
 | **Origin** | Elegance review 2026-08-11, finding 7: `static method Pick(a: Res, b: Res): Res` is rejected at the declaration while the semantically identical `static method Pick<T>(a: T, b: T): T` compiles under the bare-type-parameter sourced-borrow rule — so the remedy for a concrete helper is to make it generic for no generic reason. Rationale §5.7 records the machinery thoroughly and the two-owners argument for the rejection is sound, but the record never confronts the resulting cliff, and the generify remedy is written down nowhere — not even in the diagnostic. |
@@ -30,7 +30,7 @@ The cliff: the signature grammar can announce "selector" only in generic vocabul
 
 Rationale §5.7 gains one recorded paragraph: the concrete-selector cliff exists, the generify remedy is the sanctioned workaround, and the announcement gap (stage 2) is the recorded liftable. This stage is deliberately shippable alone: it converts an unexplained rejection into a taught one at zero rule cost.
 
-## 2. Stage 2 — the `sourced` return announcement (designed for real, owner-gated)
+## 2. Stage 2 — the `sourced` return announcement (designed for real, gated)
 
 ### 2.1 The spelling
 
@@ -128,7 +128,7 @@ The evidence for this proposal is structurally an absence, and is reported as su
 
 ## 8. Interactions
 
-- 0090 (transfer-marker study): `sourced` is a declaration-position announcement — under 0090's reading-model split (declaration-state vs action verb) it lands cleanly on the declaration side next to `owned`-the-state, whichever way the owner rules 0090; the two proposals were checked for collision and have none (0090 never touches return-slot markers).
+- 0090 (transfer-marker study): `sourced` is a declaration-position announcement — under 0090's reading-model split (declaration-state vs action verb) it lands cleanly on the declaration side next to `owned`-the-state, whichever way 0090 is ruled; the two proposals were checked for collision and have none (0090 never touches return-slot markers).
 - 0087: no contact.
 - 0048 / rationale §5.7 (explicit factory ownership): this proposal is that lineage's next chapter — v0.201 made every static signature announced; v0.194 gave generics the selector announcement; stage 2 completes the announcement vocabulary at concrete types. The §5.7 record is amended, never contradicted: the two-owners argument is preserved verbatim as §2.3's ground.
 - §11.8 static interface members: a `sourced` static interface member is admissible by the shared production; no special rule (the classification inherits through implementation exactly as the bare-`T` rule's does). Noted so the graduation text states it.

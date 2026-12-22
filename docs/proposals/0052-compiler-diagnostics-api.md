@@ -1,6 +1,6 @@
 # 0052 - Machine-grade diagnostics and a compiler query API
 
-**Status:** accepted — accepted staged as designed (delegated, critic-gated ruling on [#2039](https://github.com/s8lap/bezel-lang/issues/2039), 2026-07-24, spec v0.220): S0 and S1 open after the R0 drain or as one coordinator-designated infra lane; S2 gated on S1 + 0040 Q1; S3 doubly gated (0040 Stage 1 + observed S2 usage). ⚠ This header read `under-review — draft` from that ruling until 2026-09-17 — the ledger lagged the tracker by eight weeks; corrected with the S0 brief below (§9).
+**Status:** accepted — accepted staged as designed (critic-gated ruling on [#2039](https://github.com/s8lap/bezel-lang/issues/2039), 2026-07-24, spec v0.220): S0 and S1 open after the R0 drain or as one coordinator-designated infra lane; S2 gated on S1 + 0040 Q1; S3 doubly gated (0040 Stage 1 + observed S2 usage). ⚠ This header read `under-review — draft` from that ruling until 2026-09-17 — the ledger lagged the tracker by eight weeks; corrected with the S0 brief below (§9).
 Tracking issue: [#2039](https://github.com/s8lap/bezel-lang/issues/2039)
 Target: Tooling only — reference-compiler surface (`bezelc` output formats, a diagnostic-code catalogue, `--explain`, a batch query mode, staged server modes). Zero normative spec change, defended in §2.1: Appendix [D](../Bezel_Language_Spec.md#appendix-d-conformance-levels)'s diagnostic-identity latitude (v0.163) is exercised, not narrowed — the code registry is reference-compiler surface, deliberately not a spec registry. No grammar change, no stdlib change.
 Written against: spec v0.197 (stdlib/rationale at the same revision), compiler @ `bf96dd6`
@@ -384,11 +384,11 @@ Each stage is independently shippable and independently useful; S0 alone retires
 8. Streaming NDJSON diagnostics in v1. Batch consumers read after exit; crash-partial output is signaled by exit status; streaming buys nothing until a long-lived server exists — it is S2/S3's concern, where LSP framing supplies it anyway.
 9. A `--fix` auto-apply mode. Writing user source moves the compiler from reporter to actor, with all the trust and idempotency questions that carries; agents and editors apply edits better, with review. The `confidence` field gives them exactly the policy signal they need. Revisit with evidence of demand, not by default.
 
-## 7. Open questions / owner decisions
+## 7. Questions to resolve
 
 - Q1 — Binary packaging (shared with 0040 Q1): `bezelc` modes vs a `bezel` umbrella binary for `--lsp`/daemon. Affects flag spelling only; lean: follow 0040's resolution.
 - Q2 — Text-format modernization sweep: keep the trailing `[BZLnnnn]` tag permanently, or run a one-time scripted lit migration to a leading `error[BZLnnnn]:` prefix (severity word included) once codes are established? Lean: keep trailing through S1; decide at S2 with usage evidence.
-- Q3 — QoI codes in the stability contract: `origin: qoi` diagnostics (reference-compiler lints not named by the spec) get registry entries under the same never-reuse rules. Confirm the owner wants QoI surface bound by the same stability promise, or a weaker one (codes stable, existence not guaranteed).
+- Q3 — QoI codes in the stability contract: `origin: qoi` diagnostics (reference-compiler lints not named by the spec) get registry entries under the same never-reuse rules. Confirm that QoI surface should be bound by the same stability promise, or a weaker one (codes stable, existence not guaranteed).
 - Q4 — Custody of the shared spec-anchor resolver once 0054 lands: owned here (`check_diags.sh`), by 0054's tool, or as a third shared script both call. Mechanical, but someone must own it.
 - Q5 — Explain-page citation policy: proposed as "landed normative docs only, never proposals" (CI-enforced). Confirm, or allow clearly-marked forward pointers to accepted-but-not-graduated proposals.
 - Q6 — S2 protocol scope: which LSP capabilities beyond the S2 subset of §5 above (if any) are in scope, and whether the custom requests ship as `experimental/` until S3.
