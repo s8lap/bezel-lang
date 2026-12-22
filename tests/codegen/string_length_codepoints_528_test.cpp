@@ -22,7 +22,6 @@
 //   * Runtime-built:       ("Ca" + "fé").Length == 4  (concat path)
 //   * Interpolation:       $"x{s}".Length where s="fé" → 3  (interpolation path)
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

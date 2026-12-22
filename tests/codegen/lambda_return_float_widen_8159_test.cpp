@@ -9,7 +9,6 @@
 // printed as 5.273905555e-315.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

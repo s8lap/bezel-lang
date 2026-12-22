@@ -17,7 +17,6 @@
 // base-valid `this` (it did before; narrowing must not break it).
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

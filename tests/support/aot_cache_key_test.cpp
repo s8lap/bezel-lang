@@ -42,9 +42,12 @@
 
 #include "support/build_paths.hpp"  // #5010: the BEZEL_*_PATH / BEZELC_PATH aliases
 #include "driver/Driver.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
+
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/SHA256.h"
 
 namespace {
 

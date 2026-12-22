@@ -41,7 +41,6 @@
 // Cite: spec §5.1, §4.6, v0.307; stdlib §4.5 / §4.8 / §4.9 / §4.10 / §4.11.
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

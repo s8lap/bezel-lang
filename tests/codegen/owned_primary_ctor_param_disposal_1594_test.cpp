@@ -42,7 +42,6 @@
 
 #include "driver/Driver.hpp"
 #include "support/aot_support.hpp"      // runAot — AOT oracle (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/unique_stem.hpp"
 

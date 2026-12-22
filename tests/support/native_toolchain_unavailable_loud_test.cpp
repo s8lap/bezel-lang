@@ -46,6 +46,7 @@
 
 #include <sys/wait.h>
 
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "test_harness.hpp"

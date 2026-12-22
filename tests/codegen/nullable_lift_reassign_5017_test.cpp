@@ -20,7 +20,6 @@
 // hasValue = 1 unconditionally and turned a null source into a present `0`.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

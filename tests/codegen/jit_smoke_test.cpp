@@ -4,7 +4,6 @@
 // exits 0 for now; real lowering arrives in CG1+.
 
 #include "support/aot_support.hpp"   // runAot — strict AOT oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

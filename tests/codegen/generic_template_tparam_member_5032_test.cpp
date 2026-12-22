@@ -107,7 +107,6 @@
 // governs the arm's semantics), v0.307.
 
 #include "support/aot_support.hpp"   // runAot — AOT: the shipping oracle
-#include "support/codegen_support.hpp"  // JitResult
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

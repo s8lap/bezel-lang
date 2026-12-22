@@ -30,7 +30,6 @@
 // whose packed return value exceeds 255 (the 8-bit exit-code ceiling) print it
 // via Console.WriteLine and assert on stdout through runAotOut.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

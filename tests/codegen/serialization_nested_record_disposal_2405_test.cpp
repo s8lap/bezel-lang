@@ -79,7 +79,6 @@
 //     file already covers the flat-record shape this fix does not change).
 
 #include "support/aot_support.hpp"   // runAotChecked — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

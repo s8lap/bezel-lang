@@ -36,7 +36,6 @@
 // which "does not crash" would pass.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

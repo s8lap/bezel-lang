@@ -16,7 +16,6 @@
 // a false inequality. The fix dispatches to a per-code-point loop when widths
 // differ.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

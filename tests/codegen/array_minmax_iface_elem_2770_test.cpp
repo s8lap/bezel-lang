@@ -76,7 +76,6 @@
 // imported interface's `baseTypeRefs` does not carry its `IComparable` base.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

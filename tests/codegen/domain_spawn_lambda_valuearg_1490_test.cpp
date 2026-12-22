@@ -31,7 +31,6 @@
 // binary, mirroring tests/codegen/domain_spawn_lambda_result_1491_test.cpp.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "native_test_harness.hpp"

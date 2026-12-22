@@ -57,7 +57,6 @@
 // after the fix they all print the expected line and exit 0.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

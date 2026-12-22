@@ -32,7 +32,6 @@
 #include <string>
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked
-#include "support/codegen_support.hpp"
 #include "support/ownership_support.hpp"
 #include "test_harness.hpp"
 

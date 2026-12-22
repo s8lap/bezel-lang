@@ -22,7 +22,6 @@
 // literals), §4.10 dedup rule: "duplicates (per T's equality contract) are
 // silently collapsed, the first textual occurrence retained".
 
-#include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

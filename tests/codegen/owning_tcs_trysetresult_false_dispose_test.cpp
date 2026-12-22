@@ -85,7 +85,6 @@
 // it prints 0 (and LSan report the leak under runAotChecked).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

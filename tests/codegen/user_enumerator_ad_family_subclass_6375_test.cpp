@@ -150,7 +150,6 @@
 // `OtherEnum` row sums `x + 1` over 1, 2, 3 = 9.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

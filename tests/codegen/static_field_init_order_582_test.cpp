@@ -17,7 +17,6 @@
 // the per-type static initialisation sequence (field-init runs first, then the
 // explicit static constructor body if one is present).
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

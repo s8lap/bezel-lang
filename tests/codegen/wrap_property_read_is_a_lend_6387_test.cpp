@@ -83,7 +83,6 @@
 // frame" on a MINT and erases it on a DECLINE — CLAIM = MINT.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

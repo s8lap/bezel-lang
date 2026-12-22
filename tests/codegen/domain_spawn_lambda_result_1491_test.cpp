@@ -19,7 +19,6 @@
 // The exit code is the int returned by `Main(): Task<int>`.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "native_test_harness.hpp"

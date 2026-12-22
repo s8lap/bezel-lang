@@ -64,7 +64,6 @@
 // tests/lit/constant_narrowing_conversion_sites_reject_2925.bzl.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

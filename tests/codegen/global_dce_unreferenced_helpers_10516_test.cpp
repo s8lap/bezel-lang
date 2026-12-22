@@ -16,6 +16,7 @@
 // executable artifact records its kind there too).
 
 #include "module/ModuleLoader.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

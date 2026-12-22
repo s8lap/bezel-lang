@@ -49,6 +49,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+#include <signal.h>
 
 #include "driver/Driver.hpp"
 #include "support/driver_run_support.hpp"

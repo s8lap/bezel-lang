@@ -24,7 +24,6 @@
 // stdlib §6.10 (v0.175, #808) / spec §30.14 / #4360.
 
 #include "support/aot_support.hpp"   // runAot
-#include "support/codegen_support.hpp"
 #include "support/run_under_asan.hpp"  // runUnderAsan
 #include "test_harness.hpp"
 #include "native_test_harness.hpp"

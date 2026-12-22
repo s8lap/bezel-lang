@@ -44,8 +44,10 @@
 #include <fstream>
 #include <string>
 
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"   // runAot — AOT test harness
 #include "test_harness.hpp"
+#include "support/scratch_dir.hpp"
 
 namespace {
 

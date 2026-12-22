@@ -27,7 +27,6 @@
 // the fix, rebuild, and confirm `126.25` matches.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

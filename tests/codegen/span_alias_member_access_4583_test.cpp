@@ -51,7 +51,6 @@
 
 #include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"         // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::diagnosticMessageContains;

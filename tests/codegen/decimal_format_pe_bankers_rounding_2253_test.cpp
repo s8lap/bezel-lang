@@ -30,7 +30,6 @@
 // (dropped digit 5 with a non-zero tail — not a tie), and F unchanged.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (strict oracle)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

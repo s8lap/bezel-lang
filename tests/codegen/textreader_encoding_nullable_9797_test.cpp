@@ -17,7 +17,6 @@
 // passed as a `TextReader` is still a separate defect (#9304).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -20,7 +20,6 @@
 // what the §22.3-applicable candidate prints.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

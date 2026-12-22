@@ -7,7 +7,6 @@
 // exercised here, both for the not-taken (no throw) and taken (throws)
 // directions. Observable via the int exit code.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

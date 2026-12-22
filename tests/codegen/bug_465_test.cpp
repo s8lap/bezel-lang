@@ -30,7 +30,6 @@
 //   §4.5 (OwningArray<T>), §28.3 / §28.10 (ownership/disposal of the owned result).
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"
@@ -55,6 +54,7 @@
 
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "codegen/LlvmBackend.hpp"
 
 using bezel::test::runAot;
 

@@ -19,7 +19,6 @@
 // class's destructor and returned as the exit code.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

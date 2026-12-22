@@ -16,7 +16,6 @@
 //
 // Tests are derived from §14 (local-type inference) and §5 (LINQ materializers).
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

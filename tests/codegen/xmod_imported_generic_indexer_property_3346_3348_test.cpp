@@ -102,7 +102,6 @@
 //         here. Follow-up at FIXME-this-PR #3355.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"
@@ -119,6 +118,14 @@
 
 #include "driver/Driver.hpp"
 #include "sema/DefiniteAssignment.hpp"
+#include "lexer/Lexer.hpp"
+#include "parser/Parser.hpp"
+#include "sema/SemaContext.hpp"
+#include "sema/SymbolCollection.hpp"
+#include "sema/TypeResolution.hpp"
+#include "sema/ExprTypecheck.hpp"
+#include "ownership/Ownership.hpp"
+#include "codegen/LlvmBackend.hpp"
 
 using bezel::test::runAot;
 

@@ -44,7 +44,6 @@
 
 #include "support/aot_support.hpp"   // runAot — AOT harness (new tests: AOT only)
 #include "support/aot_result_asserts.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -60,7 +60,6 @@
 
 #include "support/aot_result_asserts.hpp"  // checkedToolchainSkipped
 #include "support/aot_support.hpp"          // runAot
-#include "support/codegen_support.hpp"      // JitResult
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

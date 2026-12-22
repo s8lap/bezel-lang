@@ -8,7 +8,6 @@
 // and must NOT be mistaken for a negative bound. The reject side is the lit
 // rows sema_case_pattern_range__*_6916.bzl.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -19,7 +19,6 @@
 // another local (separate defect, filed as a candidate in the handback). The
 // issue's literal repros (c02, c03) run under runAot, stdout only.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
 

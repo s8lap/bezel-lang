@@ -33,7 +33,6 @@
 // only triggers when srcTs owns something (so a §28.2 cascade is in play).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

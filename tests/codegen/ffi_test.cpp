@@ -12,7 +12,6 @@
 
 #include "driver/Driver.hpp"
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "support/ownership_support.hpp" // parseAndCheckOwnership — #1718 vacuous-lint verifier
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"

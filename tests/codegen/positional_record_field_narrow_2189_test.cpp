@@ -27,7 +27,6 @@
 // REJECT guards pin that the fix does not over-narrow past positional fields.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

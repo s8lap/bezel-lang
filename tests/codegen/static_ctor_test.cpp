@@ -4,7 +4,6 @@
 // exit code. (Run order is declaration order, at the start of Main — the
 // single program root.)
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

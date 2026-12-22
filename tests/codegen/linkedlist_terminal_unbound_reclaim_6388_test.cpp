@@ -73,7 +73,6 @@
 // moment the leak is fixed. Every leak row asserts exit 0.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

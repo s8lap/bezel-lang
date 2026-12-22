@@ -20,7 +20,6 @@
 // was a compile-time §5.1 error, so without the fix `r.ran == false`).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

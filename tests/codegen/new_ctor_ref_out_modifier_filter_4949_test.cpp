@@ -39,7 +39,6 @@
 // still-open §9.3 ruling #4775 Q1.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

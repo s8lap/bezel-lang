@@ -41,7 +41,6 @@
 // since the counters are bumped strictly during `Dispose()`, before any
 // of the dispatching happens.
 
-#include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

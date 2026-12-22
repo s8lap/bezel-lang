@@ -19,7 +19,6 @@
 // accumulator off the element type per §5.1.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -44,7 +44,6 @@
 // non-null) `CallInst`.
 
 #include "support/aot_support.hpp"   // runAot — the strict AOT oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

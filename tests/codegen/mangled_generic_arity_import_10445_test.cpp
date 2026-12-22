@@ -58,7 +58,6 @@
 // `descReadableMangle` family is not module-qualified either — a different
 // defect (two modules' same-named generic types), filed separately.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <cstdio>

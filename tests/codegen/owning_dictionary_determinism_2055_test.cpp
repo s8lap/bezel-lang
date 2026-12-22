@@ -70,7 +70,6 @@
 // hash inadvertently include a boxed-field address) flips these tests red.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

@@ -57,7 +57,6 @@
 //     it also runs `runAotChecked` (the getter control uses only `runAot`).
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"          // BEZEL_TEST / BEZEL_EXPECT_*
 
 using bezel::test::runAot;

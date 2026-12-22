@@ -16,7 +16,6 @@
 // Stdlib §9.2: Float.NaN, Float.IsNaN(value: float): bool
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

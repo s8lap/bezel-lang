@@ -46,7 +46,6 @@
 // OwningBuffer — so this carve-out is load-bearing for its CALL form too.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <initializer_list>

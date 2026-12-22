@@ -40,7 +40,6 @@
 // read from one domain only. Same idiom as #2616 / #1349.
 
 #include "support/aot_support.hpp"   // runAotChecked — AOT + ASan/LSan oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

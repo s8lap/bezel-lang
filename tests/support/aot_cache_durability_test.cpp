@@ -47,8 +47,10 @@
 
 #include <unistd.h>
 
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
+#include "support/scratch_dir.hpp"
 
 namespace fs = std::filesystem;
 namespace aot = bezel::test::aot_detail;

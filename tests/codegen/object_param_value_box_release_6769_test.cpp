@@ -21,7 +21,6 @@
 // Every checked row loops 200x: a one-shot LSan row is no oracle (#4638).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

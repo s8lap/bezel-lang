@@ -15,7 +15,6 @@
 // For a USER type the call lowers to a direct call of the concrete type's
 // static member. Authority: spec §11.8 (v0.176), stdlib §2.19.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

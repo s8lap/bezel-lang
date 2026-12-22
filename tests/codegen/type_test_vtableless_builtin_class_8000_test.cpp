@@ -86,6 +86,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/wait.h>
 
 #include "support/aot_support.hpp"
 #include "support/build_paths.hpp"

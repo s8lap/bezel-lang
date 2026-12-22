@@ -43,6 +43,7 @@
 #include "sema/SymbolCollection.hpp"
 #include "sema/TypeResolution.hpp"
 #include "support/Diagnostic.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"  // #2290: aot_detail::spawnCaptured/hasSanitizerReport
 #include "test_harness.hpp"
 #include "support/unique_stem.hpp"

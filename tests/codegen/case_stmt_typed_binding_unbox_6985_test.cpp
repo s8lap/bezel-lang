@@ -8,7 +8,6 @@
 // failed IR verification (`add ptr, i32`). Expression-form twin: #746 / #738.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

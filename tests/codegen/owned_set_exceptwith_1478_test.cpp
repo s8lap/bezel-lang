@@ -26,7 +26,6 @@
 //   * `other`'s own elements are never disposed by ExceptWith (they remain
 //     owned by `other`, disposed at `other`'s own scope end — no double free).
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 // AOT MIGRATION (JIT->AOT): runs under the AOT driver (runAot) — the stricter
 // oracle (full ownership + definite-assignment pipeline). Tests whose packed

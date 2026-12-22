@@ -18,7 +18,6 @@
 // being fixed). §30.5 / §30.6, v0.240.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

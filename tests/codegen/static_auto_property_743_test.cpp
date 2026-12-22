@@ -7,7 +7,6 @@
 // global. Pre-fix no global was emitted: the getter always returned 0 and the
 // setter's store was discarded (the program below returned 0 instead of 5).
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

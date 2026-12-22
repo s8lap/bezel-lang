@@ -15,7 +15,6 @@
 // except where a row says it runs ASan without the leak check.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

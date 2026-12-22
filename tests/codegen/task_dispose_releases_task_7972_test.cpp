@@ -89,6 +89,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"    // runAot — AOT test harness
 #include "support/aot_result_asserts.hpp"
 #include "support/force_sanitize.hpp"

@@ -3,7 +3,6 @@
 // (code point, as `char` i32). Current implementation iterates bytes,
 // which is correct for ASCII strings.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

@@ -81,7 +81,6 @@
 // seen by this file alone — the #6387 rows are the other half.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

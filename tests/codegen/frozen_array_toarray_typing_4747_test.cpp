@@ -38,7 +38,6 @@
 // Cite: stdlib §4.19, §2.1; language spec §21.9, v0.307.
 
 #include "support/aot_support.hpp"  // runAot, runAotOut
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

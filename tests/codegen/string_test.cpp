@@ -6,7 +6,6 @@
 //   - `=` and `<>` intrinsic operators → content comparison via memcmp
 //   - `+` operator → malloc-backed concatenation
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

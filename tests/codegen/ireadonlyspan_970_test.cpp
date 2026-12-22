@@ -15,7 +15,6 @@
 // bounds-check against count and throw IndexOutOfRangeException at init time).
 
 #include "support/aot_support.hpp"   // runAot — AOT oracle (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include <string>
 
 using bezel::test::runAot;

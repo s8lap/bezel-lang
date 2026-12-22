@@ -21,7 +21,6 @@
 // Cite: spec §26.4 *Type-parameter binding*, §5.1, v0.361.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <cstdint>

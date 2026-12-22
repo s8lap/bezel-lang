@@ -8,7 +8,6 @@
 // cancellation is still deferred, as on a direct GetAsyncEnumerator path.)
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

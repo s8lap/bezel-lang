@@ -52,7 +52,6 @@
 // Cite: stdlib §2.4, §4.6, language spec §28.3, §28.9, v0.355.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

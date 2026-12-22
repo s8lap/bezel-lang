@@ -4,7 +4,6 @@
 // code-point indexing for multi-byte Unicode is implementation-defined
 // and deferred; the current implementation reads the i-th byte.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

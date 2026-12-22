@@ -21,6 +21,8 @@
 
 #include "native_test_harness.hpp"
 #include "support/asan_infra_failure.hpp"  // asanInfraFailures() (#4563)
+#include "support/aot_harness.hpp"
+#include "support/aot_link_mode.hpp"
 #include "support/aot_support.hpp"
 #include "support/force_sanitize.hpp"
 #include "support/results_cache.hpp"

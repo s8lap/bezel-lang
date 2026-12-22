@@ -35,7 +35,6 @@
 //   G. Control: inconsistent-but-non-mutating comparer → must succeed (no exception)
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

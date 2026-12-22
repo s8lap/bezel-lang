@@ -27,7 +27,6 @@
 // runAot returns the exit-code int from Main() (8-bit wrapped); values ≤ 255.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

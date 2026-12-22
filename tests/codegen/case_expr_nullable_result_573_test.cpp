@@ -14,7 +14,6 @@
 // constructing the struct with hasValue=1.
 
 #include "support/aot_support.hpp"   // runAot — AOT oracle (#1767 needs the verifier)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

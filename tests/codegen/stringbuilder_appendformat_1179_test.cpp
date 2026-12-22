@@ -12,7 +12,6 @@
 // StringBuilder is an owned type, so test programs bind it with `using var`
 // (§28.3); the Array<Object> args collection is likewise `using var`.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

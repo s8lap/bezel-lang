@@ -37,7 +37,6 @@
 #include "sema/TypeResolution.hpp"
 #include "support/aot_support.hpp"      // runAot — AOT oracle (JIT->AOT migration)
 #include "support/aot_result_asserts.hpp"
-#include "support/codegen_support.hpp"
 #include "support/Diagnostic.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"

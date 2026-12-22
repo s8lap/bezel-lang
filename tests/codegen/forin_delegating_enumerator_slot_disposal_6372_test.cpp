@@ -85,7 +85,6 @@
 // to 1806; `TwoClass` enumerates 10, 20, 30 and `SelfBase` 1, 2, 3.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

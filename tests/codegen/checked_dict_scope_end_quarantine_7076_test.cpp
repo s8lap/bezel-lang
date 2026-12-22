@@ -39,7 +39,6 @@
 // indexer read through the stored borrow are not guarded by the flag.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

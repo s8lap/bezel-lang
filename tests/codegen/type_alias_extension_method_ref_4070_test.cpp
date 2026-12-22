@@ -35,7 +35,6 @@
 // spelling — a single-layer (sema-only) fix; no codegen change needed.
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -9,7 +9,6 @@
 //  ret ptr %0 / %record.Pt = type { i32, i32 }".
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -32,7 +32,6 @@
 // rule 6, v0.363.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <cstdint>

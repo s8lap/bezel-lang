@@ -60,6 +60,7 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <fcntl.h>
 
 #include "driver/Driver.hpp"
 #include "support/aot_result_asserts.hpp"
@@ -67,6 +68,7 @@
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"
+#include "support/force_sanitize.hpp"
 
 using bezel::test::JitResult;
 using bezel::test::runAot;

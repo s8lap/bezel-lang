@@ -51,7 +51,6 @@
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "native_test_harness.hpp"
 #include "support/run_under_asan.hpp"
 #include "test_harness.hpp"

@@ -27,7 +27,6 @@
 // by name, extract the tag from innerVal, compare, AND with hasValue).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

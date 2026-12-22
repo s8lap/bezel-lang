@@ -2,7 +2,6 @@
 // LINQ basics (Any/All/Where/Count/ForEach/Sum/Min/Max/First/Select).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

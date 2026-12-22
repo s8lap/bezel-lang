@@ -35,7 +35,6 @@
 // Paths are unique per test (@DATA@/bzt1394s_*, a per-process dir, #5230).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/test_data_paths.hpp"
 #include "test_harness.hpp"
 

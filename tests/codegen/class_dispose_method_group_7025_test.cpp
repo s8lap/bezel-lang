@@ -47,7 +47,6 @@
 // The rows below pin that the interface receiver is untouched by this fix.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
 

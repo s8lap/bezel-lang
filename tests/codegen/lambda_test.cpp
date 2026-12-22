@@ -8,7 +8,6 @@
 // Captures (closures over outer variables) are deferred.
 
 #include "support/aot_support.hpp"   // runAot — strict AOT oracle for ported rows
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <cctype>      // std::isspace (runStdoutInt trims before std::stoll)

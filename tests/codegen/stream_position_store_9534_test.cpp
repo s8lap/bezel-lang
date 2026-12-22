@@ -21,7 +21,6 @@
 // printed no line at all (#3079).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/test_data_paths.hpp"
 #include "test_harness.hpp"
 

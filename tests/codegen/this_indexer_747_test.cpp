@@ -10,7 +10,6 @@
 // current method for a `this`/`base` receiver (mirroring lowerWith). An external
 // `c[i]` access already worked and is unaffected.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

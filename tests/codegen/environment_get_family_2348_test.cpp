@@ -54,7 +54,6 @@
 // language spec §31.4 (ArgumentException), v0.307.
 
 #include "support/aot_support.hpp"  // runAot, runAotOut
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

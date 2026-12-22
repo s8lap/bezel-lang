@@ -146,7 +146,6 @@
 #include "codegen/LlvmBackend.hpp"
 #include "driver/Driver.hpp"
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"

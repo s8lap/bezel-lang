@@ -46,7 +46,6 @@
 
 #include "support/aot_support.hpp"  // runAot, runAotChecked
 #include "support/aot_result_asserts.hpp"  // checkedToolchainSkipped
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <cstdint>

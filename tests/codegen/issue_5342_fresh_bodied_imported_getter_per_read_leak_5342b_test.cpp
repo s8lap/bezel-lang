@@ -83,6 +83,7 @@
 
 #include "codegen/LlvmBackend.hpp"
 #include "driver/Driver.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
 #include "support/driver_run_support.hpp"
 #include "support/scratch_dir.hpp"

@@ -29,7 +29,6 @@
 // ASan + LSan); `.ran` is false on any ASan report or leak.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

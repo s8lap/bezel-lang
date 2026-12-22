@@ -19,10 +19,11 @@
 #include <vector>
 
 #include "driver/Driver.hpp"
+#include "support/aot_link_mode.hpp"
 #include "support/aot_support.hpp"   // runAot
-#include "support/codegen_support.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"
+#include "support/scratch_dir.hpp"
 
 using bezel::test::runAot;
 

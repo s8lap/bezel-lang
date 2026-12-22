@@ -51,7 +51,6 @@
 #include "support/Diagnostic.hpp"
 #include "support/aot_result_asserts.hpp"   // diagnosticMessageContains
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"

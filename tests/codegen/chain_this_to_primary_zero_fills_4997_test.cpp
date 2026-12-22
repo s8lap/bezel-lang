@@ -44,7 +44,6 @@
 // sibling does not silently route through a binder that does not bind.
 
 #include "support/aot_support.hpp"   // runAot — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

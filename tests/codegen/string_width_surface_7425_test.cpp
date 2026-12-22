@@ -80,7 +80,7 @@
 // MEASURED (the base's stdout, byte for byte), not assumed.
 
 #include "support/aot_support.hpp"   // runAotChecked — AOT + ASan/LSan
-#include "support/codegen_support.hpp"
+#include "test_harness.hpp"
 
 #include <string>
 

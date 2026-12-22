@@ -21,7 +21,6 @@
 // 4) or a compile-time refusal naming `G`; it rejects a run-time trap.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/test_data_paths.hpp"
 #include "test_harness.hpp"
 

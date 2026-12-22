@@ -37,7 +37,6 @@
 // Sum<T> shape, T constrained by IRich<T> instead of INumber<T> directly,
 // rejected `total + x` while `T.Zero()` on the same line compiled fine.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

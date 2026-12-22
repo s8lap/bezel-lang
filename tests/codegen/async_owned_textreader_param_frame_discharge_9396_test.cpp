@@ -86,6 +86,7 @@
 #include <memory>
 #include <string>
 
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"   // runAotChecked — AOT + ASan/LSan oracle
 #include "support/codegen_support.hpp"   // ensureNativeTargetInitialized
 #include "test_harness.hpp"

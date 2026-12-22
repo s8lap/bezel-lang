@@ -45,7 +45,6 @@
 // Choice branches were added.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT + ASan/LSan
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

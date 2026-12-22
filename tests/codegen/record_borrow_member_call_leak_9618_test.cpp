@@ -34,7 +34,6 @@
 // AFTER the loop) pins the soundness direction: the borrowed string must not
 // be released while a kept copy still names it.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

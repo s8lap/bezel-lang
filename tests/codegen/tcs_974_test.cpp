@@ -26,6 +26,7 @@
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked (JIT->AOT migration)
 #include "test_harness.hpp"
+#include "support/codegen_support.hpp"
 
 using bezel::test::runAot;
 using bezel::test::runAotChecked;

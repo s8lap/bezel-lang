@@ -30,7 +30,6 @@
 // of the SAME range (a typed formal, an explicitly-typed generic call and the
 // inferred generic call), and every face must agree.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
 

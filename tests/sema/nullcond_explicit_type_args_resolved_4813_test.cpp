@@ -22,7 +22,6 @@
 // `b?.Ret<long>(6)` is `long?` (not convertible to `int?`, §5.1).
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

@@ -27,7 +27,6 @@
 // oracle); the 100x loop row would leak the drained array per iteration if the
 // wrapper's disposal were not registered.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
 

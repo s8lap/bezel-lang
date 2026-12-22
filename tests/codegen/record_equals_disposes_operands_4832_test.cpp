@@ -47,7 +47,6 @@
 //   equals_loop_300_no_leak_literal_control_spec_28_2  PASS  <- control
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

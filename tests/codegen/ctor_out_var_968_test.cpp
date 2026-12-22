@@ -11,7 +11,6 @@
 // (`ensureCtorOutVarSlots`) so the constructor's write is observed.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

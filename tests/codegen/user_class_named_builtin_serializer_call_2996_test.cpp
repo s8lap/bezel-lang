@@ -65,7 +65,6 @@
 // the wrong-direction outcome is the LOUD one (§11.3's contract, upheld).
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <iostream>

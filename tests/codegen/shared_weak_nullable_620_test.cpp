@@ -22,7 +22,6 @@
 //   stdlib §2.16 "Shared<T> and Weak<T>"
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "native_test_harness.hpp"
 

@@ -101,7 +101,6 @@
 // deferral this fix narrows), #8596 (the `??` right operand).
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

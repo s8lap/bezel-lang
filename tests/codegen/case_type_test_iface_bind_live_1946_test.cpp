@@ -25,7 +25,6 @@
 // PASSES WITH: exit 73 = 7 (C<string> matches) * 10 + 3 (C<int> falls to `_`).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -31,7 +31,6 @@
 // the arm for the enclosing scope's own `T` (§5.1 / §3.6 rule 2).
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

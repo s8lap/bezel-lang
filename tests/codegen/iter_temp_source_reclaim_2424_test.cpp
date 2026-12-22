@@ -99,7 +99,6 @@
 // live-object counter, not merely "doesn't crash" / "no leak reported".
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

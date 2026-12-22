@@ -82,6 +82,7 @@
 
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "support/force_sanitize.hpp"
 
 using bezel::test::runAot;
 using bezel::test::runAotChecked;

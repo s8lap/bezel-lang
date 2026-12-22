@@ -18,7 +18,6 @@
 // the expected text is the value the spec's conversions give.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

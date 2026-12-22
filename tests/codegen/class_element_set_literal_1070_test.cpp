@@ -40,7 +40,6 @@
 // do not compile at all (mapped to the -999 sentinel). All pass with the fix.
 // // per stdlib §4.10, spec §15.4, §17.5, §29 (issue #1070)
 
-#include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

@@ -29,7 +29,6 @@
 // argument stays an escape (narrow #6149).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

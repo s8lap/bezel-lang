@@ -5,7 +5,6 @@
 // INT64_MIN.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

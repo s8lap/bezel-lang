@@ -37,7 +37,6 @@
 // `3\n4294967295\n`. Then restore the fix and rebuild.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotOut;

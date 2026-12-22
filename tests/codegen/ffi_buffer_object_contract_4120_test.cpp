@@ -66,7 +66,6 @@
 
 #include "support/aot_result_asserts.hpp"  // failedAtCompileTimeWithRealLocation
 #include "support/aot_support.hpp"         // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

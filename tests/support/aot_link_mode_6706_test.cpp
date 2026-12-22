@@ -28,9 +28,11 @@
 #include <unistd.h>
 
 #include "support/aot_link_mode.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
 #include "support/scratch_dir.hpp"
 #include "test_harness.hpp"
+#include "driver/Driver.hpp"
 
 namespace {
 

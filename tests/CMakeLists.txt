@@ -72,6 +72,10 @@ set(BEZEL_TEST_ROOT_GROUP support)
 # BEZEL_TEST_ENUMERATE) compiles into EVERY binary; it is not part of any
 # group's partition.
 set(BEZEL_TEST_ENTRY ${CMAKE_CURRENT_SOURCE_DIR}/test_main.cpp)
+# The AOT harness implementation. It is compiled once and linked into EVERY
+# binary (bezel_test_harness below), so it is not part of any group's partition
+# either, although it lives in a claimed directory.
+set(BEZEL_TEST_HARNESS ${CMAKE_CURRENT_SOURCE_DIR}/support/aot_support.cpp)
 
 # ── discovery ───────────────────────────────────────────────────────────────
 set(BEZEL_TEST_CLAIMED_DIRS "")
@@ -148,6 +152,7 @@ foreach(g IN LISTS BEZEL_TEST_GROUPS)
     foreach(_d IN LISTS BEZEL_TEST_GROUP_${g}_DIRS)
         list(APPEND BEZEL_TEST_SOURCES_${g} ${_bezel_claimed_srcs_${_d}})
     endforeach()
+    list(REMOVE_ITEM BEZEL_TEST_SOURCES_${g} ${BEZEL_TEST_HARNESS})
     if(g STREQUAL BEZEL_TEST_ROOT_GROUP)
         list(APPEND BEZEL_TEST_SOURCES_${g} ${BEZEL_TEST_ROOT_SOURCES})
     endif()
@@ -155,7 +160,7 @@ foreach(g IN LISTS BEZEL_TEST_GROUPS)
 endforeach()
 
 # Invariant (1): partition completeness — no source assigned twice, and the
-# union (plus the shared entry point) is exactly the flat glob.
+# union (plus the shared entry point and the harness) is exactly the flat glob.
 set(_bezel_dedup ${_bezel_assigned})
 list(REMOVE_DUPLICATES _bezel_dedup)
 list(LENGTH _bezel_assigned _n_assigned)
@@ -167,7 +172,7 @@ if(NOT _n_assigned EQUAL _n_dedup)
         "the shard accounting would double-count. Fix the "
         "BEZEL_TEST_GROUP_<g>_DIRS lists in tests/CMakeLists.txt.")
 endif()
-set(_bezel_union ${_bezel_assigned} ${BEZEL_TEST_ENTRY})
+set(_bezel_union ${_bezel_assigned} ${BEZEL_TEST_ENTRY} ${BEZEL_TEST_HARNESS})
 list(SORT _bezel_union)
 set(_bezel_expected ${BEZEL_TEST_ALL_SOURCES})
 list(SORT _bezel_expected)
@@ -181,7 +186,8 @@ endif()
 list(LENGTH BEZEL_TEST_ALL_SOURCES BEZEL_TEST_SOURCE_COUNT)
 message(STATUS
     "Bezel: test suite auto-discovered ${BEZEL_TEST_SOURCE_COUNT} sources "
-    "(${_n_dedup} partitioned across ${BEZEL_TEST_GROUPS} + 1 shared entry point)")
+    "(${_n_dedup} partitioned across ${BEZEL_TEST_GROUPS} + 1 shared entry point "
+    "+ the AOT harness)")
 
 # ── one executable per group ────────────────────────────────────────────────
 # Everything below is identical for every group; only the source list differs.
@@ -279,7 +285,7 @@ set(BEZEL_TEST_TARGETS "")
 #
 # What each path is for (moved here from the old per-TU -D comments):
 #  - kRuntimeLibPath: libbezel_runtime.a, folded into the AOT link-cache key
-#    (support/aot_support.hpp, constraint (b)/(d)); must equal the value
+#    (support/aot_support.cpp, constraint (b)/(d)); must equal the value
 #    compiled into Driver.cpp (soundness guard in combinedIdentity()).
 #  - kCoreLibPath: libbezel_core.a, the k2 compiler identity (#2100): the
 #    bincache keys on the COMPILER archive, not the test binary.
@@ -405,9 +411,17 @@ if(BEZEL_CCACHE_RELOCATABLE)
     add_dependencies(bezel_tests_pch bezel_tests_pch_verify)
 endif()
 
+# The AOT harness, compiled once with the settings every group uses. An OBJECT
+# library, like bezel_test_build_paths, so that building one group compiles it
+# and nothing else of another group.
+add_library(bezel_test_harness OBJECT ${BEZEL_TEST_HARNESS})
+bezel_test_apply_common_compile_settings(bezel_test_harness)
+target_precompile_headers(bezel_test_harness REUSE_FROM bezel_tests_pch)
+
 function(bezel_add_test_binary group)
     set(tgt bezel_tests_${group})
     add_executable(${tgt} ${BEZEL_TEST_ENTRY} ${BEZEL_TEST_SOURCES_${group}}
+        $<TARGET_OBJECTS:bezel_test_harness>
         $<TARGET_OBJECTS:bezel_test_build_paths>)
     bezel_test_apply_common_compile_settings(${tgt})
     target_precompile_headers(${tgt} REUSE_FROM bezel_tests_pch)
@@ -433,7 +447,7 @@ function(bezel_add_test_binary group)
     # cooling the whole shared store and failing aot_cache_key's safety pin.
     # This step records the digest the link actually consumed, so the harness
     # can compare CONTENT. It runs on every link, so the record can never be
-    # stale with respect to its binary. See aot_support.hpp's LINK-TIME
+    # stale with respect to its binary. See aot_support.cpp's LINK-TIME
     # PROVENANCE comment.
     #
     # No BYPRODUCTS: `$<TARGET_FILE:${tgt}>` is rejected there ("No target

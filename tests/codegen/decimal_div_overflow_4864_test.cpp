@@ -23,7 +23,6 @@
 //   decimal.MaxValue / 10m / 0.01m                      -> 79228162514264337593543950330
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

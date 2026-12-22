@@ -66,7 +66,6 @@
 // Both LSan checks skip gracefully when no ASan toolchain is available.
 
 #include "support/aot_support.hpp"   // runAotChecked / runAotCheckedLenient
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

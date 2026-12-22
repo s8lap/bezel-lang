@@ -71,7 +71,6 @@
 // `s := s + x` sums to 6; the repeat row runs 201 fresh enumerations for 1206.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

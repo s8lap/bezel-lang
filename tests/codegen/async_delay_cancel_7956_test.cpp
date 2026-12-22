@@ -35,7 +35,6 @@
 #include <string>
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "support/run_under_asan.hpp"
 #include "test_harness.hpp"
 

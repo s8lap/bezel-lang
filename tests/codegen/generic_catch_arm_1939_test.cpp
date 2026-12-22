@@ -21,7 +21,6 @@
 // plain `is` false negative on such derived classes.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

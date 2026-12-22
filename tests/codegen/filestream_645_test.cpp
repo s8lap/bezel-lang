@@ -46,7 +46,6 @@
 // single-process run, with no concurrent build — before believing it.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked
-#include "support/codegen_support.hpp"
 #include "support/test_data_paths.hpp"  // #5230: per-process @DATA@ paths
 #include "test_harness.hpp"
 

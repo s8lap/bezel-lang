@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sys/wait.h>
+#include <filesystem>
 
 #include "support/aot_support.hpp"  // runAotChecked
 #include "support/unique_stem.hpp"  // bezel_test::unique_stem

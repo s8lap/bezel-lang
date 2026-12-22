@@ -48,7 +48,6 @@
 // disposal; the pre-fix failure (the IR verifier) does not depend on the order.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

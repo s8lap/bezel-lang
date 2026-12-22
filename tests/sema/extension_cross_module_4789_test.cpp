@@ -14,6 +14,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <sys/wait.h>
 
 #include "driver/Driver.hpp"
 #include "support/aot_support.hpp"

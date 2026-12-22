@@ -47,7 +47,6 @@
 // a declaration, so the predicate is never consulted for it).
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -3,7 +3,6 @@
 // literals (decimal + 0x/0b/0o, `_` separators) and the entry point.
 
 #include "support/aot_support.hpp"   // runAot/runAotOut — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

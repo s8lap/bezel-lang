@@ -31,7 +31,6 @@
 // detect_leaks=0 on the UAF rows, per the convention noted at asanProbe below.
 
 #include "support/aot_support.hpp"        // runAot
-#include "support/codegen_support.hpp"
 #include "support/run_under_asan.hpp"     // runUnderAsan
 #include "test_harness.hpp"
 #include "native_test_harness.hpp"

@@ -81,7 +81,6 @@
 // into `bezel_tests_codegen` automatically; --area codegen narrows the link).
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include "codegen/LlvmBackend.hpp"

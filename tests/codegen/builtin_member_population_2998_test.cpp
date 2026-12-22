@@ -67,7 +67,6 @@
 // value or crashed)", which is exactly the property that matters.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <iostream>

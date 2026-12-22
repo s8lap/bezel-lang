@@ -15,7 +15,6 @@
 // the lit/FileCheck track (tests/lit/sema/readonly_field_narrowing_2085__*).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

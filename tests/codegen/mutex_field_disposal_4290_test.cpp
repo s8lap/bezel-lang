@@ -24,7 +24,6 @@
 // stdlib §6.2 (v0.138, #647).
 
 #include "support/aot_support.hpp"   // runAot / runAotCheckedDisposal
-#include "support/codegen_support.hpp"
 #include "support/run_under_asan.hpp"  // runUnderAsan
 #include "test_harness.hpp"
 #include "native_test_harness.hpp"

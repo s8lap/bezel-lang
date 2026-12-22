@@ -57,7 +57,6 @@
 // Console.WriteLine and assert on stdout through runAotOut; the §21.9 bare-
 // discard leak test asserts an AOT compile reject.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

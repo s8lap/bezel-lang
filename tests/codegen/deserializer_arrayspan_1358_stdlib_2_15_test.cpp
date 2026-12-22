@@ -18,7 +18,6 @@
 // Bezel syntax: inequality `<>` (§17.3); byte value `byte(N)`.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/test_data_paths.hpp"  // #5230: per-process @DATA@ paths
 #include "test_harness.hpp"
 

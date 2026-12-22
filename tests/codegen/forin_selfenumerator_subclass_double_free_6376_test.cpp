@@ -75,7 +75,6 @@
 // yields exactly 1, 2, 3 and the sum is 6.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

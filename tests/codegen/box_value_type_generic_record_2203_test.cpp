@@ -12,7 +12,6 @@
 // an int tag, while `Box<W>(value: W)` requires a string for `Box<string>`.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

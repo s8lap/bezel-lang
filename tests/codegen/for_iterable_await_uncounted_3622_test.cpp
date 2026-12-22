@@ -100,6 +100,7 @@
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"
 #include "test_harness.hpp"
+#include "driver/Driver.hpp"
 
 #include <cstdio>
 #include <cstdlib>

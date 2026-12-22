@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "codegen/LlvmBackend.hpp"
+#include "support/CodegenOptions.hpp"
 
 namespace bezel {
 

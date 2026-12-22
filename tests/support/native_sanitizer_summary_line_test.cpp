@@ -60,6 +60,7 @@
 // — so the merged line stays true.
 
 #include "native_test_harness.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"  // bezel::test::aot_detail::spawnCaptured
 #include "test_harness.hpp"
 

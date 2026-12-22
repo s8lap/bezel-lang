@@ -37,7 +37,6 @@
 // state-mint namespace), #3536, #3639, #1488.
 
 #include "driver/Driver.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <atomic>

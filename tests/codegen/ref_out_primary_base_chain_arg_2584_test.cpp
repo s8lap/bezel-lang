@@ -45,7 +45,6 @@
 // (`base(n + 1)`) against a PRIMARY-CTOR base.
 
 #include "support/aot_support.hpp"   // runAot — the real bezelc AOT oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

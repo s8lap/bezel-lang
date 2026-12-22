@@ -65,6 +65,7 @@
 
 #include <cstdio>
 #include <string>
+#include <sys/wait.h>
 
 #include "driver/Driver.hpp"
 #include "support/aot_support.hpp"

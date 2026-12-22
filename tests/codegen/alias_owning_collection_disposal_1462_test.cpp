@@ -37,7 +37,6 @@
 #include "sema/SymbolCollection.hpp"
 #include "sema/TypeResolution.hpp"
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "support/Diagnostic.hpp"
 #include "support/scratch_dir.hpp"
 #include "support/unique_stem.hpp"

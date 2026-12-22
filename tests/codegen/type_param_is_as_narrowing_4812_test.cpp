@@ -46,7 +46,6 @@
 // #4768 arm, re-affirmed for the un-narrowed case).
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

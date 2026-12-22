@@ -41,7 +41,6 @@
 // silent wrong-value regression (no crash) is caught even without ASan.
 
 #include "support/aot_support.hpp"   // runAotChecked — AOT + ASan/LSan oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

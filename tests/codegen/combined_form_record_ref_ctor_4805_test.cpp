@@ -8,7 +8,6 @@
 // fallback, so an indexer-slot ref argument still bracket-copies correctly.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

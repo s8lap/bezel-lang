@@ -53,7 +53,6 @@
 // point for the class whose base `b` is reached directly.
 
 #include "support/aot_support.hpp"   // runAot — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -42,7 +42,6 @@
 // object (false-negative); WITH the fix: returns TRUE.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

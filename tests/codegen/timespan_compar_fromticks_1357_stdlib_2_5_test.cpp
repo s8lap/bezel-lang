@@ -8,7 +8,6 @@
 // Note: Bezel uses `=` for equality (not `==`), `and`/`or`/`not` for boolean ops.
 // Each test cites the stdlib section and specific behaviour it verifies.
 
-#include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

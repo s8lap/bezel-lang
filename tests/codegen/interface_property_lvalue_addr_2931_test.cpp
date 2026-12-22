@@ -63,7 +63,6 @@
 // lives in tests/module/iface_property_refarg_import_2931_test.cpp.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

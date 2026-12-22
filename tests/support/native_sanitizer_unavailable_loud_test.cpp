@@ -53,6 +53,7 @@
 // exactly as before — only the sweep demands the leg.
 
 #include "native_test_harness.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"   // bezel::test::aot_detail::spawnCaptured (#3682 e2e)
 #include "support/force_sanitize.hpp"
 #include "test_harness.hpp"

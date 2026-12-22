@@ -89,7 +89,7 @@
 #include <regex>
 #include <string>
 
-#include "support/codegen_support.hpp"   // bezel::test::JitResult
+#include "support/jit_result.hpp"   // bezel::test::JitResult
 
 namespace bezel::test {
 

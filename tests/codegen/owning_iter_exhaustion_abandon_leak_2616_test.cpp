@@ -41,7 +41,6 @@
 // issue.
 
 #include "support/aot_support.hpp"   // runAotChecked
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

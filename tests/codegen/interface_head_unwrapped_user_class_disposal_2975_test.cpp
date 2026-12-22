@@ -58,7 +58,6 @@
 // jump too, since a crashing program returns no counter at all.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

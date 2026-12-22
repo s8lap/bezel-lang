@@ -32,7 +32,6 @@
 // the asserted 1; the missing-key test would not throw KeyNotFoundException.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

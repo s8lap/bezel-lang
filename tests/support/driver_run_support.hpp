@@ -84,8 +84,8 @@
 #include <string_view>
 #include <vector>
 
-#include "codegen/LlvmBackend.hpp"      // codegen::CodegenOptions
 #include "driver/Driver.hpp"            // bezel::Driver / Dependency / CompileResult
+#include "support/CodegenOptions.hpp"   // codegen::CodegenOptions
 #include "support/force_sanitize.hpp"   // bezel::test::forceSanitizeAddress
 #include "test_harness.hpp"             // currentTestFailed() — the loud-failure channel
 

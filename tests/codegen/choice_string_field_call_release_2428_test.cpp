@@ -81,7 +81,6 @@
 //     proven dispatch predicate).
 
 #include "support/aot_support.hpp"   // runAotChecked / runAotCheckedLenient
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

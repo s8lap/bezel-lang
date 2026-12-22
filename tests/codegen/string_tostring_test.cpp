@@ -4,7 +4,6 @@
 // These are compiler intrinsics — there is no user-visible declaration in
 // user code, but the compiler emits them using snprintf under the hood.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

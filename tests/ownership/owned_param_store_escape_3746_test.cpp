@@ -71,7 +71,6 @@
 // DESTINATION — a method-scope local outlives nothing, and is still accepted.
 
 #include "support/aot_support.hpp"  // runAot — the strict AOT oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

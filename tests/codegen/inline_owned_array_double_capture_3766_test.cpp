@@ -45,7 +45,6 @@
 // as Cell.n == 1000 (2 slots × 500 iterations).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

@@ -58,7 +58,6 @@
 // PROVENANCE (a receiver-sourced borrow is admissible, §28.3 clause 2).
 
 #include "support/aot_support.hpp"  // runAot — the strict AOT oracle
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

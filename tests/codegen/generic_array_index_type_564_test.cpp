@@ -36,7 +36,6 @@
 //   §22.1 — index expression `a[i]` on `Array<T>` has element type `T`.
 
 #include "support/aot_support.hpp"      // runAot — AOT oracle (JIT->AOT migration)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

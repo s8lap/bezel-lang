@@ -8,7 +8,6 @@
 // `new Box<int>(42)` instantiates with T=int; `new Box<double>(3.14)` with T=double.
 
 #include "support/aot_support.hpp"      // runAot — AOT oracle for disposal-bearing cases
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

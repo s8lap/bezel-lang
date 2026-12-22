@@ -53,7 +53,6 @@
 // failure surface), #8639 (the widening of this arm's scope).
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

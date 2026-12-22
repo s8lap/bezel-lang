@@ -22,7 +22,6 @@
 // Most tests observe a bool via the process exit code (1 = true, 0 = false).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

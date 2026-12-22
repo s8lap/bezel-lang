@@ -18,7 +18,6 @@
 // until enumerated; these tests consume them with a for-loop or .ToArray().
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
-#include "support/codegen_support.hpp"
 #include "support/looped_main.hpp"  // loopedMain — 200-pass wrapper (#7215)
 #include "test_harness.hpp"
 

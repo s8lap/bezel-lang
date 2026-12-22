@@ -44,7 +44,6 @@
 // "compiled before the fix too" failed to compile with the verifier error.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

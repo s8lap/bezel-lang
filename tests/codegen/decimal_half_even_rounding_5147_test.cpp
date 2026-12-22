@@ -11,7 +11,6 @@
 // and quoted in each row's comment. All FAIL without the fix, PASS with it.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include <string>
 

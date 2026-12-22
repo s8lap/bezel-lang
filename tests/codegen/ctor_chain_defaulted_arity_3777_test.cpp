@@ -52,7 +52,6 @@
 // own regression grid.
 
 #include "support/aot_support.hpp"   // runAot — AOT harness (new tests: AOT only)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

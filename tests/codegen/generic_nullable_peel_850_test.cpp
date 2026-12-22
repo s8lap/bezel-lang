@@ -20,7 +20,6 @@
 // issue #850.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
-#include "support/codegen_support.hpp"
 #include "support/sema_support.hpp"
 #include "sema/ExprTypecheck.hpp"
 #include "sema/TypeResolution.hpp"

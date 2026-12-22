@@ -6,7 +6,6 @@
 // rows pin the ACCEPT side and the exact arm selection of the statement form; the
 // reject side is the lit rows sema_case_stmt_ulong_range_6988__*.bzl.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

@@ -91,7 +91,6 @@
 
 #include "support/aot_result_asserts.hpp"  // checkedToolchainSkipped
 #include "support/aot_support.hpp"   // runAotChecked — the AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

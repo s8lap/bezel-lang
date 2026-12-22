@@ -19,7 +19,6 @@
 // Spec references: §27.2 (lambda expression body), §10 (enum), §27.5 (closure).
 
 #include "support/aot_support.hpp"   // runAot — AOT verifies the module (the JIT skips verifyModule)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 // Migrated JIT->AOT: the IIFE void-body case (iife_void_body_spec_27_2) emitted

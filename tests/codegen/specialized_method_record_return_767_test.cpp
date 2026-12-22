@@ -10,7 +10,6 @@
 // under the active substitution (restricted to a bare, non-nullable type-param
 // return so nullable `T?` and direct record returns are unaffected).
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

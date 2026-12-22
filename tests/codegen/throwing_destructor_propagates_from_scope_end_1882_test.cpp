@@ -52,7 +52,6 @@
 // hunks, rebuilding, and re-running this filter.
 
 #include "support/aot_support.hpp"   // runAot / runAotChecked — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

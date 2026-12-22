@@ -43,7 +43,6 @@
 // `ran == false` and prints nothing, so no row can pass on an exit code alone.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

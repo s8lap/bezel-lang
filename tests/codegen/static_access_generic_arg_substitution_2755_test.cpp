@@ -54,7 +54,6 @@
 // `exitCode` would still be meaningful, but `r.ran` is what actually flips.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

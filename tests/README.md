@@ -49,6 +49,13 @@ fails under AOT but "worked" under JIT, the test program is almost always
 *ill-formed* (an ownership/DA violation the JIT skipped): **fix the test to be
 valid Bezel, don't work around the AOT check.**
 
+`support/aot_support.hpp` declares only what a test calls. The implementation is
+`support/aot_support.cpp` (compiled once, linked into every test binary), and the
+harness's own self-tests reach its internals through `support/aot_harness.hpp`.
+The header must not reach a `src/` front-end or codegen header, or an edit there
+recompiles the suite (`scripts/check_aot_support_includes.py`). A test that uses
+the sema, parser or ownership API, or the JIT harness, includes that header itself.
+
 ### Which helper? (all return `JitResult`: `.ran`, `.exitCode`, `.stdoutText`, `.diagnostics`)
 
 - **`runAot(src)`** — normal behavior test whose result fits an 8-bit exit code
@@ -294,7 +301,7 @@ Two mechanisms now stand between you and that:
 
 The other half of the same rule is about the **key**: every `CodegenOptions`
 bit that changes the emitted object or the link line must appear in
-`modeString()` *and* `codegenModeString()` in `tests/support/aot_support.hpp`.
+`modeString()` *and* `codegenModeString()` in `tests/support/aot_support.cpp`.
 One did not — `checkedContracts` (#4386, §22.16) — so `runAot(src)` (which
 defaults it ON) and `runAot(src, CodegenOptions{})` (the release default) keyed
 the same source identically and each served the other its binary. A

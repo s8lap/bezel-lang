@@ -70,7 +70,6 @@
 #include <string>
 
 #include "support/aot_support.hpp"   // runAot / runAotOut / runAotChecked
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

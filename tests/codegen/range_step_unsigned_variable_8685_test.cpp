@@ -37,7 +37,6 @@
 // in-row CONTROLS that catch a plausible wrong fix (a fix that zero-extends
 // EVERY step source, or one that truncates the step to 32 bits).
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "support/aot_result_asserts.hpp"
 #include "test_harness.hpp"
 

@@ -15,7 +15,6 @@
 // All three overloads (Split(char), Split(string), Split(Array<char>))
 // return owned Array<string>.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

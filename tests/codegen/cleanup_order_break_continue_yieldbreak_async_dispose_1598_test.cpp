@@ -43,7 +43,6 @@
 // stdout, not the exit status.) The remaining cases (41) round-trip as exit
 // codes.
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

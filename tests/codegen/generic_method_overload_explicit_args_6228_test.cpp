@@ -20,7 +20,6 @@
 // Expected values were derived by hand from those clauses before the fix.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

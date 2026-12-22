@@ -7,7 +7,6 @@
 // disposal exactly when the operator returns owned (a borrow-returning operator
 // is left undisposed). §25 / §28.10.
 
-#include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

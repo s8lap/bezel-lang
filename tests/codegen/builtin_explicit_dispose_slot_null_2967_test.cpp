@@ -74,7 +74,6 @@
 //   * No test here uses "exit 0" as its evidence of disposal.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

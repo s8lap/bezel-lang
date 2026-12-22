@@ -51,6 +51,7 @@
 #include <unistd.h>
 
 #include "native_test_harness.hpp"
+#include "support/aot_harness.hpp"
 #include "support/aot_support.hpp"
 #include "support/results_cache.hpp"
 #include "support/scratch_dir.hpp"

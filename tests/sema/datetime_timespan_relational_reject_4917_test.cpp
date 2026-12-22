@@ -29,7 +29,6 @@
 // Cite: stdlib §2.5 (line ~262), §25, v0.307.
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <iostream>

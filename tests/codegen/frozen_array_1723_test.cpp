@@ -29,7 +29,6 @@
 // landed).
 
 #include "support/aot_support.hpp"   // runAot — AOT compile path
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

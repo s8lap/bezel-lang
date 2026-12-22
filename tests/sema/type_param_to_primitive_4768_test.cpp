@@ -27,7 +27,6 @@
 // Cite: spec §5.1, §3.6 rule 2, §14.2, v0.307.
 
 #include "support/aot_support.hpp"  // runAot
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

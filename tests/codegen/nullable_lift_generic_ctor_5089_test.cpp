@@ -58,7 +58,6 @@
 // to T?"), §14.1 "Generic declarations", §22.7 "Constructors", v0.307.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

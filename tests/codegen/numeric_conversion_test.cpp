@@ -22,7 +22,6 @@
 // integers, e.g. `int(x * 10)` so the double 9.5 surfaces as 95.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

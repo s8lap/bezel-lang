@@ -15,7 +15,6 @@
 // parameter of a TryRead uses `out var v` (§22.4). Raises are pinned in-source.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

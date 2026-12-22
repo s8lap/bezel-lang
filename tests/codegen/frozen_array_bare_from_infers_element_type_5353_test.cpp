@@ -15,7 +15,6 @@
 // Cite: stdlib §4.19 (v0.315).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

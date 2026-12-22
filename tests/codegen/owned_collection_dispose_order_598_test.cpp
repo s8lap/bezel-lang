@@ -25,7 +25,6 @@
 // purely the 8-bit exit channel, NOT a disposal-order difference.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

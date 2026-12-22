@@ -45,7 +45,6 @@
 // actually REACH this class? Rows 5 and 6 pin that sharper predicate.
 
 #include "support/aot_support.hpp"   // runAot — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

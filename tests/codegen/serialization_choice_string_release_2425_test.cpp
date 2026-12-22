@@ -78,7 +78,6 @@
 //     a fresh construction) — filed as #2448, unrelated to this file.
 
 #include "support/aot_support.hpp"   // runAotChecked — AOT harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAotChecked;

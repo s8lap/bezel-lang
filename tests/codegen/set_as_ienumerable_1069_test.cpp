@@ -38,7 +38,6 @@
 // (SIGSEGV -> the -999 sentinel); with the fix each returns the asserted VALUE.
 // // per stdlib §4.10, §5, spec §29.2 (issue #1069)
 
-#include "support/codegen_support.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 

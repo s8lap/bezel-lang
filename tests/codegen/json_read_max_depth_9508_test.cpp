@@ -22,7 +22,6 @@
 // on r30-c1 (no read-side guard: the tight read printed "no fault").
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;

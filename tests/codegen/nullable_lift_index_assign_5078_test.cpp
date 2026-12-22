@@ -69,7 +69,6 @@
 // defect (MEASURED clean), so it exercises only the #5078 lift.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <string>

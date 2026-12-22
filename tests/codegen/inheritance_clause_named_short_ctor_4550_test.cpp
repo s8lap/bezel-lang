@@ -52,7 +52,6 @@
 // base-constructor call must not both materialize it).
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

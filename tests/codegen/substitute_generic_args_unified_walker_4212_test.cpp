@@ -19,7 +19,6 @@
 // sites so this interchangeability is byte-exact.
 
 #include "support/aot_support.hpp"         // runAot
-#include "support/codegen_support.hpp"
 #include "support/aot_result_asserts.hpp"  // failedAtCompileTimeWithRealLocation
 #include "test_harness.hpp"
 

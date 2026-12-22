@@ -11,7 +11,6 @@
 // enum so the arm common type (§20) resolves.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

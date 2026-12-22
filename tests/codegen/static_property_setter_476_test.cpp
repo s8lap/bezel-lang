@@ -13,7 +13,6 @@
 //   4. Clamping setter (validation logic) runs for static property.
 //   5. Regression: instance property setter still works.
 
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 #include "support/aot_support.hpp"
 

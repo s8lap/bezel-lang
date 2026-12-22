@@ -51,7 +51,6 @@
 // #1843/#1939 direct reified-match controls stay exactly as before.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

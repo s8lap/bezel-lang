@@ -37,7 +37,6 @@
 // outcome. All cite §19.1 / §19.6 / §21.7, v0.311.
 
 #include "support/aot_support.hpp"
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;

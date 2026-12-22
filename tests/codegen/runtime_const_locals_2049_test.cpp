@@ -17,7 +17,6 @@
 // delivered by Slices 2 and 3 respectively (separate test files).
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness
-#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 #include <cstdlib>
@@ -25,6 +24,7 @@
 #include <fstream>
 #include <string>
 #include "support/unique_stem.hpp"
+#include "driver/Driver.hpp"
 
 using bezel::test::runAot;
 
