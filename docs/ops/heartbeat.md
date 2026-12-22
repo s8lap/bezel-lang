@@ -454,3 +454,32 @@ HEARTBEAT for the R47 Bezel run (staging r30-c1; ends 2026-12-19 14:00 NZDT). ST
 6. NEVER: launch a gate, push, edit the staging worktree, run the full suite. ONE gate near the end with 100+ closures: stop dispatching producers at 2026-12-19 08:00 NZDT, drain (let lanes finish), then pregate + gate_and_push.
 7. Append a one-line tick summary to STATE.md.
 ```
+
+---
+
+## R49 (2026-12-22 → 2026-12-25) — the Emitter-split and fix instance (16 Claude lanes)
+
+**This instance continues staging ref `r30-c1` from `origin/main` `6e73e00d1`. The owner's directive of
+2026-12-22 ~16:00 NZDT sets these; everything else is the standing rule.**
+
+1. **The run ends 2026-12-25 00:00 NZDT.**
+2. **The `Emitter` split comes first**, before the agent pool starts.
+3. **The pool is 16 Claude lanes** (producers and reviewers together). No new MiniMax lane, except to
+   finish existing MiniMax work that needs an easy fix-forward.
+4. **Work:** #9543 (`campaign:uniform-plus-one`), then issues of other campaigns.
+5. **Every fix gets a thorough Claude review, and every discovered issue is filed.**
+
+The gate cadence is the standing one: **ONE gate near the end**; the heartbeat never launches it.
+
+### Paths for this instance
+
+- **Staging:** branch `r30-c1` in `/mnt/fast/worktrees/r28-staging`.
+- **Claims:** `/var/tmp/bezel-scratch/r49-coord/claims.tsv`. **Log:** `STATE.md` there.
+- **Heartbeat:** CronCreate, `13,43 * * * *`, recurring, not durable (session-only). **The run ends
+  2026-12-25 00:00 NZDT.**
+
+### The prompt, verbatim (R49)
+
+```
+R49 heartbeat (ends 2026-12-25 00:00 NZDT). Read the tail of /var/tmp/bezel-scratch/r49-coord/STATE.md and claims.tsv, check date, agents, jobserver, memory, /mnt/fast disk. PHASE 1: Emitter split only; do not start the pool until its first steps are on staging. PHASE 2: keep 16 Claude lanes (producers + reviewers, reviewers first), no new MiniMax; queued briefs first, then #9543, then other campaigns. Pick only on a final VERDICT from a finished non-author reviewer, using handback_check.sh and pick_stage.sh; file the issue material of every report; queue accepted probes for harvest. A dead lane is resumed, not redispatched. Do not launch a gate or push from this tick. Producer stop 2026-12-24 17:00; one gate about 21:30. Append one line to STATE.md.
+```
