@@ -3,6 +3,7 @@
 #include "sema/BuiltinInterfaceAncestors.hpp"  // fix #6828: the §26.5 built-in interface table, shared with codegen's cross-module generic gate
 #include "sema/EnumValues.hpp"  // enumDeclaredValues — §10.2/§17.11 (#3044)
 #include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTopLevelParam — §26.4's head argument
+#include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #10004
 #include "sema/EnumerableElem.hpp"  // fix #9899: userEnumerableElemType — the shared user-IEnumerable element recognizer (§29.2 / §14.1)
 #include "sema/Formattability.hpp"  // fix #8059: namedTypeName / isIntrinsicTemporalOrGuid — the shared stdlib-value-builtin name reader
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -451,6 +452,16 @@ void ExprTC::run(const ast::SourceFile& src) {
     // `with` whose SOURCE is a bare type parameter — §9.5's record-typed
     // source and §9.5's target rule, decided at each instantiation.
     checkDeferredWithSourceInstantiations();
+    // fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
+    // `FrozenArray<T>` element restriction over a generic METHOD's own
+    // parameter — the obligation the Resolver published on the SemaContext,
+    // discharged at each instantiation of the method (§3.6 rule 2). The
+    // chain walk runs FIRST, so a requirement that reached the method
+    // THROUGH another generic declaration is judged at the OUTER
+    // instantiation (§3.6 rule 2: "`F<R>` at each call where `Eq<R>` would
+    // be, through any chain of such declarations").
+    propagateFrozenArrayElementChains();
+    checkDeferredFrozenArrayElementInstantiations();
     // narrow #7792 fix-forward: after every body is typed, so every read of
     // such a local, and every admitted position, has been seen.
     checkTextWriterSubclassLocalReads();
@@ -1294,6 +1305,131 @@ void ExprTC::checkDeferredRefTypeBindInGenericCaseInstantiations() {
             "reference type, which pattern position never performs. Use "
             "`where " + site.param + ": class` to constrain the parameter, "
             "or box the scrutinee explicitly.");
+    }
+}
+
+// fix #10004 (§4.19 / §3.6 rule 2, v0.363): does `owner` carry a §4.19
+// `FrozenArray<T>` obligation over `param` — the one the Resolver published
+// (the declaration) or one the chain walk derived (the chain)?
+bool ExprTC::hasFrozenArrayElementObligation(const void* owner,
+                                              std::string_view param) const {
+    if (const auto* names = ctx_.frozenArrayElementParamsOfOwner(owner))
+        for (const auto& n : *names)
+            if (n == param) return true;
+    auto it = frozenArrayElementDerivedParams_.find(owner);
+    if (it == frozenArrayElementDerivedParams_.end()) return false;
+    for (const auto& n : it->second)
+        if (n == param) return true;
+    return false;
+}
+
+// fix #10004 (§4.19 / §3.6 rule 2, v0.363): the chain walk for the §4.19
+// `FrozenArray<T>` element restriction — the FrozenArray sibling of
+// `propagateTypeParamChains` (#9979).
+//
+// §3.6 rule 2 (v0.363): "a requirement reaches a declaration through a
+// substitution the same way: where a user declaration forms an instantiation
+// at a type argument that is or contains a type parameter in scope — ... a
+// call `Eq<U>(a, b)` in the body of `F<U>` — a requirement of that
+// instantiation ... is decided not at that site but at the instantiations the
+// declaration's own instantiations form by substitution ... `F<R>` at each
+// call where `Eq<R>` would be, through any chain of such declarations, the
+// diagnostic landing at the first site whose argument decides the
+// requirement".
+//
+// So a generic METHOD `F<T>` whose body calls `Eq<T>(...)` carries `Eq`'s
+// §4.19 obligation on its own `T`: the rejection lands at `F`'s call sites
+// (the OUTER instantiation), not at the inner call (whose argument is still
+// the bare parameter, undecidable there).
+void ExprTC::propagateFrozenArrayElementChains() {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& site : genericInstantiationSites_) {
+            // The chain's link: the callee's parameter is bound to the
+            // CALLER's own parameter — a bare type parameter of the
+            // enclosing method. The same shape `propagateTypeParamChains`
+            // reads.
+            const TypeRef* a = site.arg;
+            if (!a || a->kind != TypeRef::Kind::Named || a->declaration ||
+                !a->genericArgs.empty())
+                continue;
+            const std::string_view s = a->headName();
+            if (s.empty() || !site.inMethod) continue;
+            const void* key = nullptr;
+            std::string_view keyParam;
+            for (const auto& gp : site.inMethod->genericParams)
+                if (gp.name == s) {
+                    key = site.inMethod;
+                    keyParam = gp.name;
+                    break;
+                }
+            if (!key) continue;
+            // Does the CALLEE carry a §4.19 obligation over the parameter this
+            // site binds? Nothing to carry otherwise.
+            if (!hasFrozenArrayElementObligation(site.owner, site.param))
+                continue;
+            auto& v = frozenArrayElementDerivedParams_[key];
+            bool have = false;
+            for (const auto& e : v)
+                if (e == keyParam) { have = true; break; }
+            if (have) continue;
+            v.push_back(std::string(keyParam));
+            changed = true;
+        }
+    }
+}
+
+// fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
+// `FrozenArray<T>` element restriction at a generic METHOD's own parameter.
+//
+// §4.19 restricts `FrozenArray<T>`'s element type T to "sendable value types
+// and `string`", "checked at instantiation per language spec §3.6". §3.6
+// rule 2 (v0.363) decides WHERE a generic method's own parameter is checked:
+// "a use of a generic method's own parameter ... is checked at each
+// instantiation of the method, a call at explicit or inferred type arguments
+// or a method-reference formation at its type arguments (§27.6) among them."
+//
+// The Resolver sees the DECLARATION and publishes the obligation on the
+// SemaContext (`noteFrozenArrayElementParam`); this pass sees the CALL
+// sites and their type arguments, so this pass discharges it — the same
+// two-pass split the §17.11 `default(T)` obligation uses.
+//
+// The predicate is the SAME one the declaration-site check reads
+// (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
+// sites cannot give different answers for the same element type.
+void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
+    if (genericInstantiationSites_.empty()) return;
+    // One diagnostic per instantiation site: §3.6 rule 2 puts it at the
+    // instantiation that made the binding concrete. The site key is the
+    // callee plus the call's position (a method with two §4.19-carrying
+    // parameters would otherwise report twice at one call).
+    std::set<std::pair<const void*, std::uint64_t>> reported;
+    for (const auto& site : genericInstantiationSites_) {
+        // The obligation covers this parameter of this method? (the published
+        // one, or one the chain walk derived)
+        if (!hasFrozenArrayElementObligation(site.owner, site.param)) continue;
+        TypeRef* a = site.arg;
+        if (!a || a->kind == TypeRef::Kind::Error) continue;
+        // A substitution that is itself a bare type parameter (a generic body
+        // instantiating another generic with its own `T`) cannot be judged
+        // here — its own instantiation sites will be. Same guard as the
+        // #3044 join beside the `default(T)` one, sharpened to the resolver's
+        // own record (fix #8213): a spelling the resolver resolved to a
+        // CONCRETE type (`NotParam`) is decidable here, while one it never
+        // resolved (`Unknown`) may be an imported type parameter.
+        if (a->kind == TypeRef::Kind::Named && !a->declaration &&
+            a->typeParam != TypeRef::TypeParamBinding::NotParam)
+            continue;
+        if (frozenArrayElementVerdict(a, ctx_) !=
+            FrozenArrayElement::Ineligible)
+            continue;
+        if (!reported.insert({site.owner,
+                             (static_cast<std::uint64_t>(site.loc.line) << 32) |
+                                 site.loc.column})
+                 .second)
+            continue;
+        reportFrozenArrayElementRejected(ctx_, site.loc);
     }
 }
 

@@ -4317,15 +4317,33 @@ void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
 // method the name denotes the METHOD's parameter, whose bindings
 // `instantiations_` knows nothing about. Validating the method's `T`
 // against the type's would be a FALSE REJECT, so such a site is skipped.
+//
+// fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the METHOD's own
+// parameter is not skipped — it is checked against the METHOD's own
+// instantiations, which is where §3.6 rule 2 puts it ("a use of a generic
+// method's own parameter ... is checked at each instantiation of the
+// method"). `instantiations_` records generic TYPE instantiations only, so
+// the obligation is PUBLISHED (SemaContext::noteFrozenArrayElementParam)
+// for the ExprTC pass, which sees the method's call sites and their type
+// arguments, to discharge at each instantiation site.
 void Resolver::recordFrozenArrayElementSite(const TypeRef* el,
                                             const ast::Type* site) {
     if (!el || !el->isResolvedTypeParam()) return;
+    std::string_view paramName = el->headName();
+    if (paramName.empty()) return;
+    // fix #10004 (§4.19 / §3.6 rule 2, v0.363): the name denotes the
+    // METHOD's own parameter here (it shadows the enclosing type's — #2742),
+    // and §3.6 rule 2 checks that use at each instantiation of the METHOD.
+    if (nameBoundByCurrentMethod(paramName)) {
+        if (currentMethodDecl_)
+            ctx_.noteFrozenArrayElementParam(currentMethodDecl_,
+                                              std::string(paramName));
+        return;
+    }
     // The parameter must be bound by the ENCLOSING TYPE: without an
     // enclosing type there is no instantiation to re-check against, and
     // `instantiations_` would never bind this name.
     if (!currentOuterType_) return;
-    std::string_view paramName = el->headName();
-    if (paramName.empty()) return;
     // Is the name one the enclosing type binds at all? A name the type does
     // not bind is not its parameter, and there is nothing to re-check.
     bool boundByType = false;
@@ -4333,8 +4351,6 @@ void Resolver::recordFrozenArrayElementSite(const TypeRef* el,
         if (gp && gp->name == paramName) { boundByType = true; break; }
     }
     if (!boundByType) return;
-    // A method that binds the same name shadows the type's — skip it.
-    if (nameBoundByCurrentMethod(paramName)) return;
     frozenArrayElementSites_.push_back(
         {paramName, site, currentOuterType_});
 }

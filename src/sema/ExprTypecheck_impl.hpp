@@ -2357,6 +2357,62 @@ private:
     // (§19.3 / §12.7 / #5156).
     void checkDeferredRefTypeBindInGenericCaseInstantiations();
 
+    // fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
+    // `FrozenArray<T>` element restriction over a generic METHOD's OWN
+    // parameter.
+    //
+    // §4.19 restricts `FrozenArray<T>`'s element type T to "sendable value
+    // types and `string`", "checked at instantiation per language spec
+    // §3.6". §3.6 rule 2 (v0.363) decides WHERE a generic method's own
+    // parameter is checked: "a use of a generic method's own parameter ... is
+    // checked at each instantiation of the method, a call at explicit or
+    // inferred type arguments or a method-reference formation at its type
+    // arguments (§27.6) among them."
+    //
+    // The Resolver sees the DECLARATION (the `FrozenArray<T>` spelling over
+    // the method's own parameter) and PUBLISHES the obligation on the
+    // SemaContext (`noteFrozenArrayElementParam`, keyed on the declaring
+    // ast::MethodDecl); only this pass sees the call sites and their type
+    // arguments, so this pass discharges it — the same two-pass split the
+    // §17.11 `default(T)` obligation uses (`noteUnconstrainedDefaultParam`).
+    //
+    // The join walks `genericInstantiationSites_` — the same site set the
+    // §17.11 / §17.4 / §12.7 / §19.3 joins read — and re-runs the SAME
+    // predicate the declaration-site check reads (`frozenArrayElementVerdict`,
+    // sema/FrozenArrayElement.hpp), so the two sites cannot give different
+    // answers for the same element type.
+    void checkDeferredFrozenArrayElementInstantiations();
+
+    // fix #10004 (§3.6 rule 2, v0.363): the DERIVED §4.19 obligations.
+    //
+    // §3.6 rule 2 (v0.363): "a requirement reaches a declaration through a
+    // substitution the same way: where a user declaration forms an
+    // instantiation at a type argument that is or contains a type parameter
+    // in scope — ... a call `Eq<U>(a, b)` in the body of `F<U>` — a
+    // requirement of that instantiation ... is decided not at that site but at
+    // the instantiations the declaration's own instantiations form by
+    // substitution ... `F<R>` at each call where `Eq<R>` would be, THROUGH ANY
+    // CHAIN OF SUCH DECLARATIONS".
+    //
+    // So a generic METHOD `F<T>` whose body calls `Eq<T>(...)` carries `Eq`'s
+    // §4.19 obligation on its own `T`, and the rejection lands at `F`'s call
+    // sites — the OUTER instantiation, the one whose argument decides the
+    // requirement. The FrozenArray sibling of `propagateTypeParamChains`
+    // (#9979), which does the same walk for the §9.5/§17.4/§12.7
+    // obligations.
+    //
+    // Keyed on the enclosing owner (the ast::MethodDecl whose body holds the
+    // call) and the parameter it binds — the same key shape the
+    // `asTargetTypeParamUses_` family uses.
+    std::unordered_map<const void*, std::vector<std::string>>
+        frozenArrayElementDerivedParams_;
+    // The §3.6-rule-2 chain walk for the §4.19 obligation.
+    void propagateFrozenArrayElementChains();
+    // Does `owner` carry a §4.19 obligation over `param` — the published one
+    // (the Resolver's) or a derived one (the chain walk's)?
+    bool hasFrozenArrayElementObligation(const void* owner,
+                                          std::string_view param) const;
+
     // fix #5146 (§12.7/§8.6, v0.309): the generic-carrier half of "Value-typed
     // operands". `v: T` tested with `as` against a CONCRETE REFERENCE target
     // (`v as IShape`) is decided per instantiation (§3.6 rule 2): a reference

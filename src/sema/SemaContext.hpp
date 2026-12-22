@@ -1164,6 +1164,39 @@ public:
         return it == unconstrainedDefaultParamsByOwner_.end() ? nullptr
                                                               : &it->second;
     }
+    // fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the type
+    // parameters of a generic METHOD whose OWN parameter is used as
+    // `FrozenArray<T>`'s element type.
+    //
+    // §3.6 rule 2 (v0.363): "a use of a generic method's own parameter ... is
+    // checked at each instantiation of the method, a call at explicit or
+    // inferred type arguments or a method-reference formation at its type
+    // arguments (§27.6) among them." So the obligation belongs to the
+    // METHOD's instantiations, not to its declaration — and the two halves
+    // live in two passes: the Resolver sees the declaration (the
+    // `FrozenArray<T>` spelling over the method's own parameter) while only
+    // the ExprTC pass sees the call sites and their type arguments. The
+    // Resolver PUBLISHES the obligation here (keyed on the declaring
+    // ast::MethodDecl, the key the ExprTC pass's generic-method
+    // instantiation sites use) and the ExprTC pass discharges it at each
+    // instantiation site.
+    //
+    // Same shape as `noteUnconstrainedDefaultParam` above (the §17.11
+    // `default(T)` obligation, which the same two passes split the same
+    // way).
+    void noteFrozenArrayElementParam(const void* ownerDecl,
+                                      std::string param) {
+        auto& v = frozenArrayElementParamsByOwner_[ownerDecl];
+        for (const auto& e : v)
+            if (e == param) return;
+        v.push_back(std::move(param));
+    }
+    const std::vector<std::string>*
+    frozenArrayElementParamsOfOwner(const void* ownerDecl) const {
+        auto it = frozenArrayElementParamsByOwner_.find(ownerDecl);
+        return it == frozenArrayElementParamsByOwner_.end() ? nullptr
+                                                            : &it->second;
+    }
     void setImportedUnconstrainedDefaultParams(const Symbol* ms,
                                                std::vector<std::string> names) {
         importedUnconstrainedDefaultParams_[ms] = std::move(names);
@@ -1753,6 +1786,12 @@ private:
     // fix #6947
     std::unordered_map<const void*, std::vector<std::string>>
         unconstrainedDefaultParamsByOwner_;
+    // fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
+    // `FrozenArray<T>` element restriction over a generic METHOD's own
+    // parameter - published by the Resolver, discharged by the ExprTC pass
+    // at the method's instantiation sites.
+    std::unordered_map<const void*, std::vector<std::string>>
+        frozenArrayElementParamsByOwner_;
     std::unordered_map<const Symbol*, std::vector<std::string>>
         importedUnconstrainedDefaultParams_;
     std::vector<std::unique_ptr<std::string>> internedStrings_;
