@@ -1,6 +1,7 @@
 #include "codegen/SymbolQueries.hpp"
 
 #include <cstddef>
+#include <vector>
 
 namespace bezel::codegen::symbol_queries {
 
@@ -26,6 +27,27 @@ bool isStaticMethod(const sema::MethodSymbol* ms) {
         if (mod == "static") return true;
     }
     return false;
+}
+
+ConstructorChoice constructorByArity(const sema::TypeSymbol* type,
+                                     std::size_t argCount) {
+    std::vector<const ast::ConstructorDecl*> decls;
+    std::vector<const sema::ConstructorSymbol*> symbols;
+    for (const sema::Symbol* m : type->members) {
+        auto* cs = dynamic_cast<const sema::ConstructorSymbol*>(m);
+        if (!cs || cs->isStatic) continue;
+        symbols.push_back(cs);
+        // SEAM-ACCESSOR: an imported constructor is answered by its symbol.
+        if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl))
+            decls.push_back(cd);
+    }
+    if (decls.size() == 1) return {decls[0], nullptr};
+    for (auto* cd : decls)
+        if (cd->params.size() == argCount) return {cd, nullptr};
+    if (symbols.size() == 1) return {nullptr, symbols[0]};
+    for (auto* cs : symbols)
+        if (cs->params.size() == argCount) return {nullptr, cs};
+    return {};
 }
 
 }  // namespace bezel::codegen::symbol_queries

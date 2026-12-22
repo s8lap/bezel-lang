@@ -1,5 +1,6 @@
 #include <llvm/ADT/ScopeExit.h>
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ExprQueries.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 
@@ -194,12 +195,13 @@ bool Emitter::forInBuiltinEnumeratorNeedsFrameSlot(const ast::ForStmt& fs) {
 // walks would be exactly the duplicated-classification-predicate shape that
 // keeps generating defects here, so they share one.
 void Emitter::computeFrameCapturedLocals(
-    const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    const std::vector<std::unique_ptr<ast::Stmt>>& body,
+    const ast::Expr* exprBody) {
     frameCapturedLocals_.clear();
     frameCapturedParams_.clear();
     frameLocalPreBoxTy_.clear();   // fix #3484 follow-up; filled by collectSuspendLocals
     std::vector<const ast::LambdaExpr*> lambdas;
-    collectAllLambdas(body, lambdas);
+    collectAllLambdas(body, lambdas, exprBody);
     for (const ast::LambdaExpr* lam : lambdas) {
         std::unordered_set<const sema::Symbol*> caps;
         collectCapturedSyms(*lam, caps);
@@ -565,71 +567,31 @@ void Emitter::collectSuspendLocals(
 
 
 namespace {
-// fix #3981 (§22.3/§22.4/§28.9, v0.294) — see the declaration comment
-// (LlvmBackend_impl.hpp) for WHY collectSuspendLocals above cannot also
-// answer this. Full statement + expression descent, mirroring
-// LambdaCollector's coverage (LlvmBackend_Layout.cpp) — an inline `out var x`
-// recipient can be buried at any expression position a CallExpr/NewExpr
-// reaches (a LocalDecl initializer, a bare ExpressionStmt, an `if` condition,
-// ...), not just the handful of statement shapes collectSuspendLocals
-// switches on.
+// §22.4: one inline `out var x` / `out using var x` argument, at `pos` of
+// `call` or, when that is null, of `creation`.
+struct InlineOutSite {
+    const ast::IdentifierExpr* recipient = nullptr;
+    const ast::CallExpr* call = nullptr;
+    const ast::NewExpr* creation = nullptr;
+    std::size_t pos = 0;
+    bool isUsing = false;
+};
+
+// Full statement and expression descent, mirroring LambdaCollector's coverage
+// (LlvmBackend_Layout.cpp): an inline `out var x` can sit at any expression
+// position that a call or `new` reaches (a LocalDecl initializer, an
+// ExpressionStmt, an `if` condition, ...), not only in the statement shapes
+// that collectSuspendLocals switches on.
 //
-// THE DEFECT THIS CLOSES. `ensureOutVarSlots` / `ensureCtorOutVarSlots`
-// (LlvmBackend_Calls2.cpp) allocate an inline out-family recipient's storage
-// with a bare `entryAlloca` — a stack slot local to ONE MoveNext/resume-fn
-// ACTIVATION — and register it for a SCOPE-END disposal (a `string` release
-// for plain `out var`; a `sharedHandle`/`dynamicDispose` for `out using var`)
-// that the yield/await handler may defer to a LATER activation (the one that
-// resumes past the suspend). Fix #2817 already solved exactly this for a
-// plain `var` string LOCAL by giving every LocalDecl a frame field
-// (collectSuspendLocals) so the per-suspend spill/restore (smAllocaToField_)
-// carries its value across; an inline out-var recipient never got the same
-// treatment because it is not a LocalDecl for collectSuspendLocals to find.
-// Without a frame field the recipient's alloca is silently RESET to its null
-// default by the resuming activation before the deferred disposal runs — the
-// disposal then fires against null (a documented no-op for every release/
-// dispose kind this backend has) and the real pointer this activation
-// actually produced is unreachable: leaked, not corrupted. Measured on the
-// issue's own `out var` repro: 20500 B / 1000 allocations at 500 iterations
-// under ASan/LSan; measured independently on an `out using var` sibling
-// (`OwningStack<T>.TryPop`) in the same venue: 8000 B / 500 allocations.
+// The pre-declared `out x` form is not an InlineOutSite: `x` is a LocalDecl,
+// which collectSuspendLocals gives its frame field.
 //
-// CONSERVATIVELY BROAD ON PURPOSE, SAFELY SO. Every inline `out var` /
-// `out using var` recipient found here gets a reserved PTR-WIDE field — not
-// just a `string`-typed `out var` one — because narrowing the `out var` half
-// to "provably string" would require re-deriving the callee/formal-type
-// lookup `registerOutVarStringRelease`'s own gate 2 already owns (CLAUDE.md
-// rule 6: do not grow a second, drifting classification predicate). This is
-// safe, not merely convenient: reserving a field does nothing by itself —
-// only `mapSuspendLocalSlot` wires a reservation into `smAllocaToField_`, the
-// map the per-suspend spill/restore loop actually iterates, and this fix
-// calls `mapSuspendLocalSlot` from exactly four places: inside
-// `registerOutVarStringRelease` / `registerCtorOutVarStringRelease`, each
-// AFTER their own gate 2 has confirmed the recipient's FORMAL is non-nullable
-// `string` (therefore `ptr`-width); and inside `ensureOutVarSlots` /
-// `ensureCtorOutVarSlots`'s own `out using var` arms, which unconditionally
-// allocate `entryAlloca(ptrTy())` for that form regardless of callee (§22.4:
-// `out using var` is accepted only against an `out owned` class/interface
-// parameter — never a value type). A non-`out using var`, non-confirmed-
-// string `out var` recipient's reserved field is therefore permanently
-// UNWIRED and untouched by the spill/restore loop — inert struct padding,
-// never read or written — so a value-typed `out var` recipient (e.g. a
-// `Dictionary<K,V>.TryGetValue` value out-param, which can be wider than a
-// pointer) can never suffer the #461-class overflow a mismatched frame-field
-// width would otherwise risk.
-//
-// NOT collected here: the retired `out owned var` spelling (Bezel_For_Code_
-// Generation.md §22.4: "There is no `out owned var` spelling (retired
-// v0.289)" — dead modifier text no parser emits any more) and the pre-
-// declared `out owned` / bare `out` (isOutOwnedArgPosition) forms, which bind
-// an ALREADY-EXISTING LocalDecl's own slot — collectSuspendLocals already
-// frame-backs that slot for the same reason it frame-backs any other local.
 // fix #5275 (§22.3 / §28.9, v0.313): RefArgSite (the `ref`-argument site record
 // the two new collectors below produce) is declared in LlvmBackend_impl.hpp, next
 // to the two Emitter members that pass it across translation units.
 struct OutVarSlotCollector {
-    std::vector<std::pair<const ast::Node*, llvm::Type*>>& out;
-    llvm::Type* fieldTy;
+    // When set, collects every inline `out` declaration.
+    std::vector<InlineOutSite>* inlineOuts = nullptr;
     // fix #5253 (§22.3, v0.313): when set, ALSO collect every pre-declared
     // `out` argument that is a bare identifier (§22.3: the callee definitely
     // assigns it, writing the caller's own binding through the pointer). Null
@@ -769,27 +731,27 @@ struct OutVarSlotCollector {
                     site.named = anyNamed;
                     refArgSites->push_back(site);
                 }
-            // fix #3981: "out var" (registerOutVarStringRelease /
-            // registerCtorOutVarStringRelease's `string` disposal) and
-            // "out using var" (ensureOutVarSlots' / ensureCtorOutVarSlots'
-            // unconditional sharedHandle/dynamicDispose) are the two inline
-            // out-family forms this backend still allocates a bare
-            // entryAlloca(ptrTy()) for and may register a deferrable scope-end
-            // disposal on. ("out owned var" was retired at v0.289 — Bezel_For_
-            // Code_Generation.md §22.4 — so it is not collected here; the
-            // pre-declared "out owned"/"out" forms bind a LocalDecl's OWN slot,
-            // which collectSuspendLocals already frame-backs.)
-            if (a.modifier != "out var" && a.modifier != "out using var")
-                continue;
-            if (auto* id =
-                    dynamic_cast<const ast::IdentifierExpr*>(a.value.get()))
-                out.push_back({id, fieldTy});
+        }
+    }
+
+    // The inline `out` declarations among `args`, the arguments of `call` or
+    // of `creation`.
+    void considerInlineOuts(const std::vector<ast::CallArgument>& args,
+                            const ast::CallExpr* call,
+                            const ast::NewExpr* creation) {
+        if (!inlineOuts) return;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            const bool isUsing = args[i].modifier == "out using var";
+            if (!isUsing && args[i].modifier != "out var") continue;
+            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                    args[i].value.get()))
+                inlineOuts->push_back({id, call, creation, i, isUsing});
         }
     }
 
     // Mirrors LambdaCollector's expression descent (LlvmBackend_Layout.cpp)
     // exactly, with one deliberate difference: a CallExpr/NewExpr's own
-    // argument list is inspected for an `out var` recipient (considerArgs)
+    // argument list is inspected for an `out var` recipient (considerInlineOuts)
     // before descending into each argument value.
     void expr(const ast::Expr* e) {
         if (!e) return;
@@ -826,6 +788,7 @@ struct OutVarSlotCollector {
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
             expr(c->callee.get());
             considerArgs(c->args, c->callee.get());
+            considerInlineOuts(c->args, c, /*creation=*/nullptr);
             for (auto& a : c->args) expr(a.value.get());
             return; }
         if (auto* c = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
@@ -862,6 +825,7 @@ struct OutVarSlotCollector {
             return; }
         if (auto* n = dynamic_cast<const ast::NewExpr*>(e)) {
             considerArgs(n->args, /*callee=*/nullptr);
+            considerInlineOuts(n->args, /*call=*/nullptr, n);
             for (auto& a : n->args) expr(a.value.get());
             return; }
         if (auto* w = dynamic_cast<const ast::WithExpr*>(e)) {
@@ -1007,12 +971,39 @@ struct OutVarSlotCollector {
 
 
 void Emitter::collectOutVarSuspendLocals(
-        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        const ast::Expr* exprBody,
         std::vector<std::pair<const ast::Node*, llvm::Type*>>& out) {
-    OutVarSlotCollector c{out, ptrTy()};
+    std::vector<InlineOutSite> inlineOuts;
     std::vector<const ast::BindingPattern*> caseBps;
+    OutVarSlotCollector c;
+    c.inlineOuts = &inlineOuts;
     c.caseExprBindings = &caseBps;
-    for (auto& s : body) c.stmt(s.get());
+    for (auto& s : stmts) c.stmt(s.get());
+    c.expr(exprBody);
+    for (const InlineOutSite& site : inlineOuts) {
+        const sema::TypeRef* type = nullptr;
+        if (site.isUsing) {
+            // §22.4: only a class or interface parameter takes `out using
+            // var`. Its slot, like suspendLocalSlotTy without a type, is a
+            // pointer.
+        } else if (site.call) {
+            type = inlineOutRecipientType(*site.call, site.pos);
+        } else {
+            const sema::TypeRef* created =
+                site.creation->type ? ctx_.resolvedType(*site.creation->type)
+                                    : ctx_.exprType(*site.creation);
+            type = expr_queries::inlineOutRecipientType(
+                *site.creation, created, site.pos, ctx_);
+        }
+        // Without a type (a call through a function value, #11022) the slot has
+        // one of the fallback types, at most 8 bytes wide, and the field is a
+        // pointer. A captured recipient needs its field for the holder of its
+        // capture cell (§27.5) too.
+        out.push_back({site.recipient,
+                       suspendLocalSlotTy(site.recipient, /*declType=*/nullptr,
+                                          /*init=*/nullptr, type)});
+    }
     reserveCaseBindingSlots(caseBps, out);  // #7006
 }
 
@@ -1037,8 +1028,7 @@ void Emitter::collectOutVarSuspendLocals(
 void Emitter::collectByRefArgIdents(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<const ast::IdentifierExpr*>& out) {
-    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
-    OutVarSlotCollector c{unused, ptrTy()};
+    OutVarSlotCollector c;
     c.byRefArgs = &out;
     for (auto& s : body) c.stmt(s.get());
 }
@@ -1053,8 +1043,7 @@ void Emitter::collectByRefArgIdents(
 void Emitter::collectRefArgSites(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<RefArgSite>& out) {
-    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
-    OutVarSlotCollector c{unused, ptrTy()};
+    OutVarSlotCollector c;
     c.refArgSites = &out;
     for (auto& s : body) c.stmt(s.get());
 }
@@ -1069,9 +1058,8 @@ void Emitter::collectOverwritingArgIdents(
         std::vector<RefArgSite>* refSitesOut,
         std::vector<const ast::MemberAccessExpr*>* thisFieldsOut,
         std::vector<const ast::AssignmentStmt*>* nestedAssignsOut) {
-    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
     std::vector<RefArgSite> refs;
-    OutVarSlotCollector c{unused, ptrTy()};
+    OutVarSlotCollector c;
     c.byRefArgs = &out;
     c.refArgSites = &refs;
     c.thisFieldOutArgs = thisFieldsOut;
@@ -1101,16 +1089,7 @@ void profileRefFormalWrites(const sema::SemaContext& ctx,
                                      const std::vector<std::unique_ptr<ast::Stmt>>& body,
                                      const ast::Expr* exprBody,
                                      bool& assigned, bool& onward, bool& captured) {
-    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
-    // `fieldTy` is null here and MUST stay unread on this path: it is read by
-    // exactly one line of the collector — the `out var` / `out using var`
-    // frame-reservation push in considerArgs — and write-profile mode never
-    // takes it (it reads neither `out`/`out using var` modifier, and
-    // `refArgSites` / `byRefArgs` are both null). A free function has no
-    // `ptrTy()` to offer, and the alternative — making this an Emitter member
-    // just to reach it — is what the declaration comment in
-    // LlvmBackend_impl.hpp rules out.
-    OutVarSlotCollector c{unused, /*fieldTy=*/nullptr};
+    OutVarSlotCollector c;
     c.scanCtx = &ctx;
     c.writeTarget = sym;
     for (auto& s : body) c.stmt(s.get());
@@ -1127,9 +1106,7 @@ bool profileRefFormalMayWrite(const sema::SemaContext& ctx,
                               const std::vector<std::unique_ptr<ast::Stmt>>& body,
                               const ast::Expr* exprBody,
                               std::vector<RefArgSite>& onwardRefSites) {
-    std::vector<std::pair<const ast::Node*, llvm::Type*>> unused;
-    // `fieldTy` stays unread, for the reason profileRefFormalWrites gives.
-    OutVarSlotCollector c{unused, /*fieldTy=*/nullptr};
+    OutVarSlotCollector c;
     c.scanCtx = &ctx;
     c.writeTarget = sym;
     c.mayWriteProfile = true;
@@ -1138,29 +1115,6 @@ bool profileRefFormalMayWrite(const sema::SemaContext& ctx,
     c.expr(exprBody);
     return c.targetAssigned || c.targetCaptured || c.targetOnwardWrite ||
            c.targetOtherWrite;
-}
-
-
-// fix #4041 (§22.3/§22.4/§28.9/§30.1/§30.6, v0.294): EXPRESSION-bodied
-// overload for the fourth state-machine frame venue, `emitAsyncLambda`'s
-// `lam.exprBody` arm. That arm has no statement list at all — a single
-// `Expression` is the whole body — so the statement-descent overload above
-// cannot be reused directly; this one starts `OutVarSlotCollector`'s walk at
-// `expr()` instead of `stmt()`. Confirmed reachable, not merely theoretical:
-// `(if W.Make(s, out var n) and await T() then n.Length else 0)` is an
-// accepted expression-bodied async lambda body — the out-var's scope-carrying
-// short-circuit (§22.4) composes with an `await` inside a `(if …)` expression
-// atom (§20; unlike the `(var …)` binding atom, §17.15/v0.216, `(if …)` does
-// not reject `await`) — and SEGVs identically to the block-bodied shape
-// without this collector's reservation.
-void Emitter::collectOutVarSuspendLocals(
-        const ast::Expr* body,
-        std::vector<std::pair<const ast::Node*, llvm::Type*>>& out) {
-    OutVarSlotCollector c{out, ptrTy()};
-    std::vector<const ast::BindingPattern*> caseBps;
-    c.caseExprBindings = &caseBps;
-    c.expr(body);
-    reserveCaseBindingSlots(caseBps, out);  // #7006
 }
 
 
@@ -1216,14 +1170,8 @@ Emitter::StateMachineFrame Emitter::buildStateMachineFrame(
     // captured (cell-boxed) so collectSuspendLocals plans ptr-typed fields.
     computeFrameCapturedLocals(body);
     collectSuspendLocals(body, frame.bodyLocals);
-    // fix #3981 (§22.3/§22.4/§28.9, v0.294): reserve a field for every inline
-    // `out var` recipient too — collectSuspendLocals cannot see one (see its
-    // declaration comment and collectOutVarSuspendLocals's own comment for
-    // why). Appended after the LocalDecl/ForStmt fields collectSuspendLocals
-    // already planned; nothing downstream indexes into bodyLocals by a fixed
-    // offset before this point, only by walking frame.localFields, so the
-    // append order is not load-bearing.
-    collectOutVarSuspendLocals(body, frame.bodyLocals);
+    // §22.4: an inline `out var` recipient is a local of the body too.
+    collectOutVarSuspendLocals(body, /*exprBody=*/nullptr, frame.bodyLocals);
 
     // Build state struct type:
     //   { ptr vtable, i32 state, captures..., locals..., extraTrailing... }
@@ -1268,30 +1216,7 @@ Emitter::StateMachineFrame Emitter::buildStateMachineFrame(
         (void)ty;
         if (frame.localPreBoxFields.count(node)) continue;
         auto pit = frameLocalPreBoxTy_.find(node);
-        if (pit == frameLocalPreBoxTy_.end()) {
-            // fix #9742 (§22.4 / §27.5 / §29.3, v0.360): an inline `out var`
-            // recipient (collectOutVarSuspendLocals' IdentifierExpr entry) a
-            // lambda captures gets the same pre-boxing field, keyed by the
-            // recipient's declaration node as lowerLambda looks it up. A
-            // capture that boxes once per pass (a capture inside a loop the
-            // recipient is declared outside of) seeds each pass's cell from
-            // the pre-boxing slot, so that slot must survive a `yield` too.
-            // Pointer-wide: mapCapturedOutVarSuspendLocal frame-backs only a
-            // recipient whose slot fits a pointer, and only such a one is
-            // ever moved (a narrower slot spills into it as into its own).
-            auto* id = dynamic_cast<const ast::IdentifierExpr*>(node);
-            auto* loc = id ? dynamic_cast<const sema::LocalSymbol*>(
-                                 ctx_.exprSymbol(*id))
-                           : nullptr;
-            if (!loc || !loc->decl ||
-                !frameCapturedLocals_.count(
-                    static_cast<const void*>(loc->decl)) ||
-                frame.localPreBoxFields.count(loc->decl))
-                continue;
-            frame.localPreBoxFields[loc->decl] = (unsigned)fields.size();
-            fields.push_back(ptrTy());
-            continue;
-        }
+        if (pit == frameLocalPreBoxTy_.end()) continue;
         frame.localPreBoxFields[node] = (unsigned)fields.size();
         fields.push_back(pit->second);
     }
@@ -4309,30 +4234,6 @@ bool Emitter::isVtableBackedAsyncEnumeratorType(const sema::TypeRef* rt) {
 bool Emitter::isVtableBackedIteratorFrameType(const sema::TypeRef* rt) {
     return isVtableBackedIEnumerableType(rt) ||
            isVtableBackedAsyncEnumeratorType(rt);
-}
-
-// fix #9742 (§22.4 / §27.5 / §29.3, v0.360): an inline plain `out var`
-// recipient a lambda of this state-machine body captures is a variable
-// of the body like any local, and must survive a suspension. Its frame
-// field (`collectOutVarSuspendLocals`, pointer-wide) was wired only by
-// `registerOutVarStringRelease`, which declines a captured recipient, so
-// the slot, and after the capture its cell holder (lowerLambda moves the
-// field onto the holder, #1377), lived in ONE activation of MoveNext:
-// the next activation read a null holder (SEGV). Wire the field for a
-// captured recipient whose slot fits it (the field is pointer-wide, and
-// so is buildStateMachineFrame's pre-box field; a wider value recipient
-// keeps its unwired field, as before).
-void Emitter::mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
-                                            const sema::LocalSymbol* loc,
-                                            llvm::AllocaInst* slot) {
-    if (!smStateStruct_ || !id || !loc || !loc->decl || !slot) return;
-    const llvm::DataLayout& dl = module_->getDataLayout();
-    if (dl.getTypeAllocSize(slot->getAllocatedType()) >
-        dl.getTypeAllocSize(ptrTy()))
-        return;
-    if (!frameCapturedLocals_.count(static_cast<const void*>(loc->decl)))
-        return;
-    mapSuspendLocalSlot(id, slot);
 }
 
 // fix #2891 (§31.2 "`try`/`catch`/`finally`" / §30.1 "`async` methods" /

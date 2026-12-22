@@ -14854,8 +14854,10 @@ void Emitter::mapSuspendLocalSlot(const ast::Node* declNode,
                                   llvm::AllocaInst* slot) {
     if (!smStateStruct_ || !smSelf_ || !slot) return;
     auto fit = smLocalFields_.find(declNode);
-    if (fit != smLocalFields_.end())
-        smAllocaToField_[slot] = fit->second;
+    if (fit == smLocalFields_.end()) return;
+    auto preBox = smLocalPreBoxField_.find(declNode);
+    smAllocaToField_[slot] =
+        preBox != smLocalPreBoxField_.end() ? preBox->second : fit->second;
 }
 
 // fix #2935 (stdlib closed surfaces; language spec §3/#605, v0.240) — see the

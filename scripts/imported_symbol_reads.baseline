@@ -38,7 +38,7 @@
 #         silent "no" across a module boundary.
 20   src/codegen/LlvmBackend_Assign.cpp
 1    src/codegen/LlvmBackend_Async.cpp
-31   src/codegen/LlvmBackend_Calls2.cpp
+29   src/codegen/LlvmBackend_Calls2.cpp
 6    src/codegen/LlvmBackend_DispatchTables.cpp
 15   src/codegen/LlvmBackend_Disposal.cpp
 11   src/codegen/LlvmBackend_EscapeAnalysis.cpp

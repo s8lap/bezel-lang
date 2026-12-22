@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ExprQueries.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -4226,6 +4227,45 @@ bool Emitter::isOutOwnedArgPosition(const ast::CallExpr& call, std::size_t pos) 
     return false;
 }
 
+const sema::TypeRef* Emitter::inlineOutRecipientType(const ast::CallExpr& call,
+                                                     std::size_t pos) {
+    auto* id =
+        dynamic_cast<const ast::IdentifierExpr*>(call.args[pos].value.get());
+    auto* loc = id ? dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id))
+                   : nullptr;
+    auto* ms =
+        dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+    if (loc && loc->declType) {
+        // The recipient's own type comes first. A generic callee's formal
+        // (`out r: T`, `out r: T?`) names a type parameter that has no
+        // binding here (§14.2, #1303, #1469), and a builtin `Try*` has no
+        // formal to read (§22.4, #5263).
+        //
+        // §11.8 (v0.176, #807): `T.TryParse(s, out var v)`, a static
+        // interface member through a constrained type parameter. Sema gave the
+        // recipient the call site's own parameter without the `?`, which the
+        // active substitution binds.
+        if (ms && ms->parent &&
+            ms->parent->kind == ast::TypeDeclKind::Interface &&
+            symbol_queries::isStaticMethod(ms))
+            return resolveTypeParamRef(loc->declType);
+        return loc->declType;
+    }
+    // Sema left the recipient untyped: the callee's `out` parameter. It is
+    // what the callee's signature is built from, for an imported method too
+    // (§2.5, #2657).
+    if (ms)
+        return pos < ms->params.size() ? paramTypeOf(ms->params[pos]) : nullptr;
+    // stdlib §4.8: `TryGetValue` gives the dictionary's value type.
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+    if (ma && ma->target && ma->member == "TryGetValue") {
+        const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+        if (isDictTypeName(recvTy) && recvTy->genericArgs.size() >= 2)
+            return recvTy->genericArgs[1];
+    }
+    return nullptr;
+}
+
 void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
     // Try to resolve the called method so we know its parameter types.
     // For primitive static calls (int.TryParse, double.TryParse, etc.)
@@ -4294,13 +4334,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
                     // deferred past a suspend the same way the string
                     // release can; without a frame field, `outSlot`'s
                     // per-activation alloca is reset before the deferred
-                    // disposal reads it. Unconditionally safe: `outSlot` is
-                    // ALWAYS `ptr`-width here (entryAlloca(ptrTy()) a few lines
-                    // above), matching the field width
-                    // collectOutVarSuspendLocals reserves for an `out using var`
-                    // recipient, regardless of which disposal kind (or none, on
-                    // the erased-marker value-substitution path) ends up
-                    // registered below.
+                    // disposal reads it.
                     mapSuspendLocalSlot(id2, outSlot);
                     // §28.1 (v0.196, #1860): at a value/runtime-managed
                     // substitution the `out owned T` marker is erased, so the
@@ -4482,112 +4516,10 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         auto* loc = dynamic_cast<sema::LocalSymbol*>(sym);
         if (loc && loc->decl && locals_.count(loc->decl)) { pos++; continue; }
         if (locals_.count(id)) { pos++; continue; }
-        // Determine slot type:
-        // 1. From the sema-resolved method parameter at position `pos`.
-        // 2. From the callee primitive type (for double/float TryParse).
-        // 3. Default to i32.
         llvm::Type* slotTy = i32();
-        if (ms && ms->parent &&
-            ms->parent->kind == ast::TypeDeclKind::Interface &&
-            symbol_queries::isStaticMethod(ms) && loc && loc->declType) {
-            // §11.8 (v0.176, #807): `T.TryParse(s, out var v)` — a static
-            // interface member through a constrained type parameter. Sema
-            // typed the LOCAL from the call site (interface `T?` substituted
-            // to the call-site parameter, nullable stripped); the interface's
-            // own declared `T?` node would lower to the wrong slot shape here
-            // (a `{i8,T}` wrapper where the callee writes the bare value).
-            // Resolve the local's type through the active substitution.
-            slotTy = lowerTypeRef(resolveTypeParamRef(loc->declType));
-        } else if (ms && loc && loc->declType &&
-                   isNullableValueTy(loc->declType)) {
-            // §14.2 / §7.10 (#1469): a GENERIC method's `out T?` value parameter.
-            // Sema (typeCall, ExprTypecheck_Calls.cpp) resolved the out-var local
-            // to the concrete nullable value companion (`long?`/`int?`/…) via the
-            // call's type argument. The formal parameter type `T?` would lower
-            // HERE with the i32 placeholder (genericSubst_ is not active during
-            // slot creation), sizing the slot as {i8,i32} — correct only when the
-            // instantiation is `int`; for `long?`/`bool?`/`double?`/an enum the
-            // specialized callee writes a wider/narrower {i8,T} struct into the
-            // undersized slot, dropping the value (garbage on read-back). Size the
-            // slot from the sema-resolved concrete local type instead.
-            slotTy = lowerTypeRef(loc->declType);
-        } else if (ms) {
-            // §22.4 / #1303: prefer the sema-resolved concrete local type
-            // (loc->declType). For a GENERIC method's `out r: T`, sema
-            // (typeCall, ExprTypecheck_Calls.cpp) resolved the local to the
-            // substituted concrete type (int/string/long/…) via the call's
-            // type argument; the formal parameter type `T` lowers HERE with
-            // the i32 placeholder (genericSubst_ is not active during slot
-            // creation) — correct only for the int instantiation, and WRONG
-            // for a reference type (string → ptr), a wider value type
-            // (long → i64), or a record/enum, sizing the slot undersized so
-            // the specialized callee's write corrupts it (a malformed-IR GEP
-            // on the read-back). For a non-generic method loc->declType is
-            // the parameter's own concrete type, so this is a no-op there.
-            // Fall back to the formal parameter only when sema left the
-            // local untyped (loc == null / declType unset).
-            if (loc && loc->declType) {
-                slotTy = lowerTypeRef(loc->declType);
-            } else {
-                auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-                if (md && pos < md->params.size() && md->params[pos].type) {
-                    sema::TypeRef* pt =
-                        ctx_.resolvedType(*md->params[pos].type);
-                    if (pt) slotTy = lowerTypeRef(pt);
-                } else if (!md && pos < ms->params.size()) {
-                    // fix #2657 (§22.4 / §2.5, v0.236): an IMPORTED method has
-                    // NO `ast::MethodDecl` — `Loader::convertMember` builds one
-                    // with a null `decl` whose formals are `ParameterSymbol`s
-                    // carrying `resolvedDeclType` (ModuleLoader.cpp:940 —
-                    // `m->params = convertParams(mm.params, scope);` — and
-                    // `Loader::convertParams`, ModuleLoader.cpp:558 —
-                    // `p->resolvedDeclType = convert(mp.type);`).
-                    // Without this arm the cascade fell
-                    // all the way through to the `i32()` DEFAULT at the top of
-                    // this function: a 4-byte integer alloca standing in for
-                    // whatever the imported callee's out parameter really is,
-                    // so `out n: string` had the callee write 8 bytes through a
-                    // 4-byte stack slot (observed SIGSEGV) and `out n: bool`
-                    // produced malformed IR (`br i32`).
-                    //   The companion sema half of this fix
-                    // (ExprTypecheck_Exprs.cpp, `formalOutParamType2`) now sets
-                    // `loc->declType` for this same shape, so in practice the
-                    // FIRST arm above takes it and this one is a belt: it is
-                    // kept because a mis-sized out-var slot is a WILD WRITE by
-                    // the callee, the failure mode #2639 recorded as the reason
-                    // its own two halves had to ship together. Reading the
-                    // imported symbol's parameter type makes the caller's slot
-                    // and the callee's own signature — which
-                    // declareImportedMethod builds from the SAME
-                    // `resolvedDeclType` — derive from one source, so they
-                    // cannot disagree on width. It can only fire where the old
-                    // code produced the bare `i32()` default, so a callee WITH
-                    // an `ast::MethodDecl` is bit-identical.
-                    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(
-                            ms->params[pos]))
-                        if (ps->resolvedDeclType)
-                            slotTy = lowerTypeRef(ps->resolvedDeclType);
-                }
-            }
-        } else if (loc && loc->declType) {
-            // fix #5263 / #5271 (§22.4, v0.313): checked BEFORE the
-            // callPrimTy name ladder below — the recipient's sema type IS the
-            // callee's `out` parameter type, for every builtin family alike:
-            // the primitive TryParse tower, Convert.TryTo* (stdlib §2.3),
-            // DateTime/DateOnly/TimeOnly/Guid.TryParse, Math.DivRem
-            // (ExprTypecheck_Exprs.cpp types them from the stdlib signature),
-            // and the #1336 collection Trys. The ladder is now only the
-            // fallback for a recipient sema left untyped; it had no arm for
-            // decimal (a 16-byte value written through the i32 default, #5271)
-            // and never reached a non-primitive receiver at all (#5263).
-            // v0.171 (#1336): a BUILTIN collection Try's inline `out var x` has
-            // no MethodDecl; sema typed the local `T?`/`V?` (the borrowing
-            // TryPop/TryDequeue/TryPeek/TryGetValue family). Lower that nullable
-            // type so the slot is the tagged `{i8,T}` struct for a value
-            // instantiation (a class instantiation stays a nullable pointer);
-            // the false-path null-store and value writeback then land correctly.
-            slotTy = lowerTypeRef(loc->declType);
-        } else if (callPrimTy != sema::PrimitiveType::None) {
+        if (const sema::TypeRef* recipTy = inlineOutRecipientType(call, pos)) {
+            slotTy = lowerTypeRef(recipTy);
+        } else if (!ms && callPrimTy != sema::PrimitiveType::None) {
             using P = sema::PrimitiveType;
             // For TryParse, the out result is the same primitive type.
             if (callPrimTy == P::Double) slotTy = llvm::Type::getDoubleTy(llvm_);
@@ -4595,19 +4527,6 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
             else if (callPrimTy == P::Long || callPrimTy == P::ULong) slotTy = i64();
             // §9.4 / issue #654: bool.TryParse out-slot is i1 (Bool lowers to i1).
             else if (callPrimTy == P::Bool) slotTy = i1();
-            else slotTy = i32();
-        } else if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get())) {
-            // §3: collection instance calls (e.g. dict.TryGetValue).
-            // Infer out-param type from the collection's generic args.
-            if (ma->target) {
-                auto* recvTy = ctx_.exprType(*ma->target);
-                const auto& m = ma->member;
-                if (isDictTypeName(recvTy) && m == "TryGetValue" &&
-                    recvTy->genericArgs.size() >= 2 && recvTy->genericArgs[1]) {
-                    // Value type = second generic arg of Dictionary<K,V>
-                    slotTy = lowerTypeRef(recvTy->genericArgs[1]);
-                }
-            }
         }
         llvm::AllocaInst* slot = entryAlloca(slotTy);
         // §7.9 "Default initialization" / §22.4 (v0.235, #2395): a plain
@@ -4725,15 +4644,15 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         if (loc && loc->decl) locals_[loc->decl] = slot;
         noteInlineOutVarSlot(slot,  // fix #9691, #9717
                              loc ? loc->decl : nullptr);
-        mapCapturedOutVarSuspendLocal(id, loc, slot);  // fix #9742
+        mapSuspendLocalSlot(id, slot);  // §29.3 / §30
         registerOutVarStringRelease(*id, loc, ms, pos, slot);
         if (!ms) registerBuiltinOutVarStringRelease(call, *id, pos, slot);
         // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): a closure recipient
         // filled through a firing callee store owns the reference that store
         // took (see `closureOutVarReleaseEligible_`); release it at scope end
         // and null the slot (the entry-block slot is reused by the next
-        // iteration's store, which releases what it displaces). Not across a
-        // suspend point: there the slot is per-activation (a leak at worst).
+        // iteration's store, which releases what it displaces). A
+        // state-machine body has its own arm below.
         // §28.9 (v0.361): a function-typed recipient is a local like any
         // other: its slot owns the reference the callee's store adopted.
         const bool fnRecipient =
@@ -4758,29 +4677,6 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         } else if (fnRecipient && ms && smStateStruct_ && loc->decl) {
             fnRecipientsWithoutOwner_.insert(
                 static_cast<const void*>(loc->decl));
-            // fix #10264 (§22.4 / §29.3 / §28.9, v0.361): the recipient of an
-            // inline `out var` in a STATE-MACHINE body is a variable of that
-            // body (§22.4: "The variable's scope is the enclosing block, from
-            // the call onward"), so §29.3's translation into the equivalent
-            // `IEnumerator<T>` state machine must carry it across a `yield`
-            // exactly as it carries any other local of the body
-            // (collectSuspendLocals gives every LocalDecl a frame field; the
-            // yield handler spills it into the frame and the next activation
-            // restores it — LlvmBackend_Stmts.cpp's yield spill).
-            //
-            // The frame field for this recipient is ALREADY RESERVED:
-            // collectOutVarSuspendLocals pushes a pointer-wide field for every
-            // inline `out var` / `out using var` recipient (fix #3981), and
-            // mapCapturedOutVarSuspendLocal (fix #9742) wires it for the
-            // CAPTURED twin. An UNCAPTURED recipient's field stayed
-            // unwired, so `slot`'s alloca was local to ONE MoveNext
-            // activation: the next activation read a fresh (null) slot, and
-            // the function value the callee stored was gone — the issue's
-            // SEGV (a read of address 8 in `bz$iter$M.Program$Gen$MoveNext`).
-            // Wire the field for the function-typed recipient, whose slot is
-            // pointer-wide (`() -> int` lowers to a pointer), exactly as the
-            // field's width.
-            mapSuspendLocalSlot(id, slot);
             // fix #10264 (§28.9, v0.361): "every reference to a function value
             // is given back exactly once". The slot holds the +1 the CALLEE's
             // store adopted (§22.3's copy-out), and the recipient is a local of
@@ -4840,16 +4736,12 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         //
         // `outOwnedRecipients_` so an explicit `x?.Dispose()` RECLAIMS the heap
         // block (and nulls the slot) instead of only dispatching the
-        // destructor, which would leak the block; and `mapSuspendLocalSlot` so
-        // a disposal deferred past a suspend (the #3981 hazard the `out using
-        // var` arm above already guards) finds the recipient's value in the
-        // frame field rather than a reset per-activation alloca.
+        // destructor, which would leak the block.
         if (loc && isOutOwnedArgPosition(call, pos)) {
             const void* declKey =
                 loc->decl ? static_cast<const void*>(loc->decl)
                           : static_cast<const void*>(id);
             outOwnedRecipients_.insert(declKey);
-            mapSuspendLocalSlot(id, slot);
             // §28.1 (v0.196, #1860): at a value/runtime-managed substitution
             // the `out owned T` marker is ERASED — the recipient owns nothing,
             // so register no disposal (dynamic-disposing the erased value as an
@@ -4978,7 +4870,6 @@ void Emitter::registerBuiltinOutVarStringRelease(const ast::CallExpr& call,
     if (!isBuiltinTryOutStringSlot(call.callee.get(), pos, ctx_)) return;
     outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
     if (!outVarStringReleaseEligible(&id)) return;                 // gate 4
-    mapSuspendLocalSlot(&id, slot);
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
@@ -5025,22 +4916,6 @@ void Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
     // admits a `string?` reassign target only when its slot owns its value.
     outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
     if (!outVarStringReleaseEligible(&id)) return;                 // gate 4
-    // fix #3981 (§22.3/§22.4/§28.9, v0.294): inside a suspend-crossing body
-    // (a sync/async iterator or an async method), this disposal can be
-    // DEFERRED past a suspend point — the yield/await handler snapshots it
-    // and drains it on a LATER activation (§29.7's "one bind, one release,
-    // per element", possibly in different activations). Without a frame
-    // field, `slot`'s alloca is local to THIS activation and is silently
-    // reset by the next one, so the deferred release fires against null (a
-    // no-op) and the real pointer this activation produced leaks — measured
-    // 20500 B / 1000 allocations at 500 iterations (issue #3981). Every gate
-    // above just confirmed the FORMAL is non-nullable `string` — `ptr`-width
-    // — which is exactly the field width collectOutVarSuspendLocals reserved
-    // for this recipient (LlvmBackend_Iterators.cpp), so this is safe to wire
-    // unconditionally: outside a state machine, or when no field was
-    // reserved (a plain method body — collectOutVarSuspendLocals never ran),
-    // mapSuspendLocalSlot is a no-op.
-    mapSuspendLocalSlot(&id, slot);
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
@@ -5178,15 +5053,6 @@ void Emitter::registerCtorOutVarStringRelease(
     // admits a `string?` reassign target only when its slot owns its value.
     outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
     if (!outVarStringReleaseEligible(&id)) return;                 // gate 4
-    // fix #3981 (§22.3/§22.4/§28.9, v0.294): constructor-call sibling of the
-    // wiring added to registerOutVarStringRelease above — see that function's
-    // comment for the full mechanism (a suspend-crossing body can defer this
-    // disposal past a suspend point; without a frame field the recipient's
-    // per-activation alloca is reset first, losing the real pointer). Safe
-    // unconditionally for the same reason: gate 2 just confirmed the FORMAL
-    // is non-nullable `string`, matching the `ptr`-width field
-    // collectOutVarSuspendLocals reserved for this recipient.
-    mapSuspendLocalSlot(&id, slot);
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
@@ -5259,51 +5125,12 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                                     const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
         return;
-    // Resolve the matching constructor decl (single, or arity match) for the
-    // out-parameter types — mirrors checkNewExprArgs / the sema out-var path.
-    const ast::ConstructorDecl* ctorDecl = nullptr;
-    std::vector<const ast::ConstructorDecl*> cds;
-    // fix #2639 (§2.5 import resolution / §22.4, v0.236): an IMPORTED
-    // constructor has NO `ast::ConstructorDecl`; `Loader::convertMember`'s
-    // `MetaMemberKind::Constructor` arm, ModuleLoader.cpp:1192 —
-    // `case MetaMemberKind::Constructor: {` — reconstructs each one into a
-    // `sema::ConstructorSymbol` from the artifact's metadata
-    // whose `params` are `ParameterSymbol`s carrying an already-resolved
-    // `resolvedDeclType` (there is no syntactic ast::Type to attach). The
-    // `dynamic_cast<const ast::ConstructorDecl*>(cs->decl)` filter below
-    // therefore drops every imported constructor, leaving `ctorDecl` null,
-    // `pt` null, and `slotTy` at its `i32()` DEFAULT — a 4-byte integer alloca
-    // standing in for whatever the parameter's real type is. For
-    // `out n: string` the imported callee would then write an 8-byte pointer
-    // through a 4-byte stack slot. (That write was unreachable until the
-    // companion fix in LlvmBackend_Exprs2.cpp — the imported-`new` path
-    // skipped the whole ctor call for any by-ref argument, so the slot was
-    // mis-sized but never written. It is reachable now, which is exactly why
-    // this half must land in the SAME change.) Track the SYMBOL alongside the
-    // decl and fall back to it, using the same "single, else arity match"
-    // rule so local behaviour is bit-identical.
-    std::vector<const sema::ConstructorSymbol*> css;
-    for (sema::Symbol* m : rt->declaration->members)
-        if (auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m))
-            if (!cs->isStatic) {
-                css.push_back(cs);
-                if (auto* cd =
-                        dynamic_cast<const ast::ConstructorDecl*>(cs->decl))
-                    cds.push_back(cd);
-            }
-    if (cds.size() == 1)
-        ctorDecl = cds[0];
-    else
-        for (auto* cd : cds)
-            if (cd->params.size() == ne.args.size()) { ctorDecl = cd; break; }
-    const sema::ConstructorSymbol* ctorSym = nullptr;
-    if (!ctorDecl) {
-        if (css.size() == 1)
-            ctorSym = css[0];
-        else
-            for (auto* cs : css)
-                if (cs->params.size() == ne.args.size()) { ctorSym = cs; break; }
-    }
+    // The constructor whose `out` parameters type the recipients. An imported
+    // one has only its symbol (§2.5, #2639).
+    const symbol_queries::ConstructorChoice ctor =
+        symbol_queries::constructorByArity(rt->declaration, ne.args.size());
+    const ast::ConstructorDecl* ctorDecl = ctor.decl;
+    const sema::ConstructorSymbol* ctorSym = ctor.symbol;
 
     std::size_t pos = 0;
     for (const auto& a : ne.args) {
@@ -5477,24 +5304,9 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         auto* loc = dynamic_cast<sema::LocalSymbol*>(sym);
         if ((loc && loc->decl && locals_.count(loc->decl)) ||
             locals_.count(id)) { pos++; continue; }
-        llvm::Type* slotTy = i32();
-        sema::TypeRef* pt = nullptr;
-        if (ctorDecl && pos < ctorDecl->params.size() &&
-            ctorDecl->params[pos].type) {
-            pt = ctx_.resolvedType(*ctorDecl->params[pos].type);
-        } else if (ctorSym && pos < ctorSym->params.size()) {
-            // fix #2639: the IMPORTED constructor's parameter type, read from
-            // the reconstructed ParameterSymbol (see the ctorSym resolution at
-            // the top of this function). `resolvedDeclType` is the same field
-            // `declareImportedCtor` (LlvmBackend_Setup.cpp:2714) uses to build
-            // the callee's own signature, so the caller's slot and the
-            // callee's formal are now derived from ONE source and cannot
-            // disagree on width.
-            if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(
-                    ctorSym->params[pos]))
-                pt = ps->resolvedDeclType;
-        }
-        if (pt) slotTy = lowerTypeRef(pt);
+        const sema::TypeRef* pt =
+            expr_queries::inlineOutRecipientType(ne, rt, pos, ctx_);
+        llvm::Type* slotTy = pt ? lowerTypeRef(pt) : i32();
         llvm::AllocaInst* slot = entryAlloca(slotTy);
         // §7.9 "Default initialization" / §22.4 (v0.235, #2402 mirroring
         // #2395): the constructor analogue of ensureOutVarSlots' own fix —
@@ -5563,7 +5375,7 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         if (loc && loc->decl) locals_[loc->decl] = slot;
         noteInlineOutVarSlot(slot,  // fix #9691, #9717
                              loc ? loc->decl : nullptr);
-        mapCapturedOutVarSuspendLocal(id, loc, slot);  // fix #9742
+        mapSuspendLocalSlot(id, slot);  // §29.3 / §30
         // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268): constructor sibling
         // of the #2641 method-call string release. The `out owned var` (above)
         // and `out using var` (above) arms already register a scope-end
@@ -5652,16 +5464,6 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                 // disposal below finds null) rather than only dispatching the
                 // destructor.
                 outOwnedRecipients_.insert(declKey);
-                // `OutVarSlotCollector::considerArgs` reserves a ptr-wide frame
-                // field for EVERY `out var` recipient it meets (NewExpr
-                // arguments included), so this wiring is the same the method
-                // arm's does and the field it names is ptr-wide — which is
-                // also what `slotTy` is here, because a genuine `out owned`
-                // formal is a class/interface parameter (§22.4 / §28.1) and
-                // `lowerTypeRef` of one is a pointer. Only reached when the
-                // `outOwnedRecipientDisposes` conjunct below holds, so a
-                // value-substituted formal never wires a field.
-                //
                 // §28.1 (v0.196, #1860): at a value/runtime-managed
                 // substitution the `out owned T` marker is ERASED — the
                 // recipient owns nothing, so register NOTHING. This is the
@@ -5679,12 +5481,6 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
                     !emittingDisposerBody_ &&
                     outOwnedRecipientDisposes(recipTy) &&
                     !unwindIneligible_.count(declKey)) {
-                    // mapSuspendLocalSlot is INSIDE this gate, unlike the
-                    // method arm's (which calls it before its own predicate).
-                    // Same reasoning: only a ptr-wide slot may be wired to a
-                    // ptr-wide frame field, and only a genuine class/interface
-                    // recipient reaches here.
-                    mapSuspendLocalSlot(id, slot);
                     // The same TWO-WAY choice the `out owned var` arm above
                     // makes, and the same one ensureOutVarSlots' twin makes —
                     // do not invent a third shape:

@@ -9104,9 +9104,10 @@ void Emitter::collectCapturedSyms(
 // lambda bodies). Each distinct node is one closure env.
 void Emitter::collectAllLambdas(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        std::vector<const ast::LambdaExpr*>& out) {
+        std::vector<const ast::LambdaExpr*>& out, const ast::Expr* exprBody) {
     LambdaCollector lc{out, /*descend=*/true};
     for (auto& s : body) lc.stmt(s.get());
+    lc.expr(exprBody);
 }
 
 

@@ -15706,34 +15706,22 @@ private:
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<std::pair<const ast::Node*, llvm::Type*>>& out);
 
-    // fix #3981 (§22.3/§22.4/§28.9/§28.11/§28.13, v0.294): companion to
-    // collectSuspendLocals above for a recipient collectSuspendLocals
-    // structurally cannot see — an inline `out var x` / `out using var x`
-    // recipient is not a LocalDecl/LocalConstDecl/ForStmt at all
-    // (collectSuspendLocals switches on STATEMENT KIND and never looks inside
-    // a statement's own EXPRESSION tree), so a full expression descent is
-    // needed to find one buried in a CallExpr/NewExpr argument list. Reserves
-    // a PTR-WIDE field per recipient found (both forms always allocate their
-    // slot as `ptr` — the `out var` string case via registerOutVarString-
-    // Release/registerCtorOutVarStringRelease, the `out using var` case
-    // unconditionally in ensureOutVarSlots/ensureCtorOutVarSlots; see the
-    // definition for why over-collecting a non-string `out var` recipient
-    // here is inert, not unsafe). Does not descend into a nested LambdaExpr's
-    // body: that body compiles as its own function with its own suspend/frame
-    // domain, if any. See collectOutVarSuspendLocals's definition
-    // (LlvmBackend_Iterators.cpp) for the full mechanism this closes.
+    // §22.4, §29.3, §30: companion to collectSuspendLocals for the locals
+    // that a statement walk cannot see, because an expression declares them: an
+    // inline `out var x` / `out using var x` recipient and a
+    // case-EXPRESSION binding (#7006). Each gets a frame field of its own slot's
+    // type, or a pointer-wide one when sema gives the recipient no type. Walks `stmts` and then `exprBody` (null for a block body), and does
+    // not enter a nested lambda, whose body has a frame of its own.
     void collectOutVarSuspendLocals(
-        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        const ast::Expr* exprBody,
         std::vector<std::pair<const ast::Node*, llvm::Type*>>& out);
-
-    // fix #4041 (§22.3/§22.4/§28.9/§30.1/§30.6, v0.294): EXPRESSION-bodied
-    // overload of the above, for `emitAsyncLambda`'s `lam.exprBody` arm (a
-    // single `Expression`, no statement list) — see the definition
-    // (LlvmBackend_Iterators.cpp) for why this arm is reachable, not
-    // hypothetical.
-    void collectOutVarSuspendLocals(
-        const ast::Expr* body,
-        std::vector<std::pair<const ast::Node*, llvm::Type*>>& out);
+    // §22.4: the type of the variable that the inline `out` argument at `pos`
+    // of `call` declares, under the active substitution. The one source for the
+    // recipient's slot and for its frame field, so that the two agree. Null when
+    // neither the recipient nor the callee has a type.
+    const sema::TypeRef* inlineOutRecipientType(const ast::CallExpr& call,
+                                                std::size_t pos);
     // #7006 (§30.2, §19.3): case-pattern bindings -> frame-field reservations.
     void reserveCaseBindingSlots(
         const std::vector<const ast::BindingPattern*>& bps,
@@ -15806,13 +15794,10 @@ private:
     // does this inline; the early-return initializer paths (heap-collection
     // literal, dict literal, inline-array literal) must call this so a collection
     // built from a `[...]` LITERAL and held across an await round-trips too.
+    // A local that a lambda captures has two fields: its own, for the capture
+    // cell's holder, and the pre-boxing field, of the local's type (§27.5). Its
+    // slot holds the value, so the slot takes the pre-boxing field.
     void mapSuspendLocalSlot(const ast::Node* declNode, llvm::AllocaInst* slot);
-    // Give an inline `out var` recipient that a lambda captures its field in
-    // the state-machine frame, so that it survives a suspension (§22.4,
-    // §29.3).
-    void mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
-                                       const sema::LocalSymbol* loc,
-                                       llvm::AllocaInst* slot);
     // In a state-machine body: is the inline `out` slot used only by the call
     // that declares it, so that a capture may make its cell the only storage
     // (§22.4, §27.5)?
@@ -23706,10 +23691,12 @@ private:
     // §27.5 / #672: collect EVERY LambdaExpr in a statement list, descending
     // into nested lambda bodies (unlike LambdaCollector, which stops at the
     // outermost). Each distinct lambda node corresponds to one closure env, so
-    // the caller can count how many envs capture a given local.
+    // the caller can count how many envs capture a given local. `exprBody` is
+    // the body of an expression-bodied callable.
     void collectAllLambdas(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        std::vector<const ast::LambdaExpr*>& out);
+        std::vector<const ast::LambdaExpr*>& out,
+        const ast::Expr* exprBody = nullptr);
 
     // §27.5 / §30 (#808 exposure; pre-existing spill-width bug): the LOCAL DECL
     // NODES (LocalDecl* / ForStmt*) captured by ANY lambda in the CURRENT
@@ -23741,7 +23728,8 @@ private:
     // over every lambda in `body` (the name is historical: #808 needed only the
     // locals half).
     void computeFrameCapturedLocals(
-        const std::vector<std::unique_ptr<ast::Stmt>>& body);
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        const ast::Expr* exprBody = nullptr);
 
     // §27.5 / #754: does any closure in `fs.body` capture the for-loop variable?
     // Finds the outermost LambdaExprs in the body and runs collectCapturedSyms on

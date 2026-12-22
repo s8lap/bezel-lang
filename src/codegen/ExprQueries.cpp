@@ -1,5 +1,7 @@
 #include "codegen/ExprQueries.hpp"
 
+#include "codegen/SymbolQueries.hpp"
+
 namespace bezel::codegen::expr_queries {
 
 // fix #5173 / §28.11 (v0.315): TRUE when every element source of a collection
@@ -226,6 +228,26 @@ bool calleeResolvedBySema(const ast::CallExpr& call,
                           const sema::SemaContext& ctx) {
     if (!call.callee) return false;
     return ctx.exprSymbol(*call.callee) != nullptr;
+}
+
+const sema::TypeRef* inlineOutRecipientType(const ast::NewExpr& creation,
+                                            const sema::TypeRef* created,
+                                            std::size_t pos,
+                                            const sema::SemaContext& ctx) {
+    if (!created || !created->declaration) return nullptr;
+    const symbol_queries::ConstructorChoice ctor =
+        symbol_queries::constructorByArity(created->declaration,
+                                           creation.args.size());
+    if (ctor.decl && pos < ctor.decl->params.size() &&
+        ctor.decl->params[pos].type)
+        return ctx.resolvedType(*ctor.decl->params[pos].type);
+    // An imported constructor: `declareImportedCtor` builds the callee's
+    // signature from this same type (§2.5).
+    if (ctor.symbol && pos < ctor.symbol->params.size())
+        if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(
+                ctor.symbol->params[pos]))
+            return ps->resolvedDeclType;
+    return nullptr;
 }
 
 }  // namespace bezel::codegen::expr_queries

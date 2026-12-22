@@ -3614,8 +3614,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // through the previous pass's cell (a closure's assignment, a re-passed
         // `out g` / `ref g`) had left naming a released value. A
         // state-machine body takes it too (fix #9742): both the holder and the
-        // pre-boxing slot are frame-backed there (mapCapturedOutVarSuspendLocal,
-        // buildStateMachineFrame's pre-box field), as for the declared twin —
+        // pre-boxing slot are frame-backed there (mapSuspendLocalSlot), as for
+        // the declared twin —
         // but only while no pre-capture access needs the redirect that body
         // declines (fix-forward #9742,
         // inlineOutSlotTouchedOnlyByItsDeclaration).
@@ -3867,7 +3867,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         if (newSlot != slot) {
             auto smit = smAllocaToField_.find(slot);
             if (smit != smAllocaToField_.end()) {
-                unsigned fieldIdx = smit->second;
+                // The holder takes the local's own field. A slot that
+                // mapSuspendLocalSlot mapped is already at the pre-boxing one.
+                auto own = smLocalFields_.find(decl);
+                unsigned fieldIdx =
+                    own != smLocalFields_.end() ? own->second : smit->second;
                 smAllocaToField_.erase(smit);
                 smAllocaToField_[newSlot] = fieldIdx;
                 // fix #3484 follow-up (§27.5 / §30.1, v0.283): that MOVE leaves
