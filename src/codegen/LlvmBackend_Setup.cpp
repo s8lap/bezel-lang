@@ -1471,7 +1471,7 @@ llvm::Constant* Emitter::constInitForExpr(const ast::Expr* e, llvm::Type* ty) {
                     }
                     uint32_t dec[4] = {0, 0, 0, 0};
                     bz_decimal_parse_cstr(digits.c_str(), dec, nullptr, nullptr);
-                    llvm::StructType* dst = decimalStructType();
+                    llvm::StructType* dst = runtimeTypes_.decimalStructType();
                     return llvm::ConstantStruct::get(dst, {
                         llvm::ConstantInt::get(i32(), dec[0]),
                         llvm::ConstantInt::get(i32(), dec[1]),
@@ -1538,9 +1538,9 @@ llvm::Constant* Emitter::lowerStringLiteralConst(std::string_view text, bool ver
     llvm::Constant* widC = llvm::ConstantInt::get(i8Ty, width);
     // #422: constant global literal — SENTINEL rc (never retained/freed).
     llvm::Constant* strVal = llvm::ConstantStruct::get(
-        stringType(), {dataGV, lenC, widC, stringRcSentinel()});
+        runtimeTypes_.stringType(), {dataGV, lenC, widC, stringRcSentinel()});
     auto* strGV = new llvm::GlobalVariable(
-        *module_, stringType(), /*isConstant=*/true,
+        *module_, runtimeTypes_.stringType(), /*isConstant=*/true,
         llvm::GlobalValue::PrivateLinkage, strVal,
         ".bz.str." + std::to_string(id));
     return strGV;  // Constant pointer to the bz_string struct
@@ -15160,6 +15160,7 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
     : ctx_(ctx), llvm_(llvmCtx),
       module_(std::make_unique<llvm::Module>("bezel", llvmCtx)),
       runtime_(*module_),
+      runtimeTypes_(llvmCtx),
       builder_(llvmCtx),
       checkedDisposal_(opts.checkedDisposal),
       checkedContracts_(opts.checkedContracts),

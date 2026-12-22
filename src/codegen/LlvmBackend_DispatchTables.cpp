@@ -7534,7 +7534,7 @@ llvm::GlobalVariable* Emitter::valueBuiltinBoxVtableFor(const char* name) {
         // fix #8288 (stdlib §2.6 `Guid: IComparable<Guid>, IEquatable<Guid>`,
         // v0.357): Guid's payload is the `{i64,i64}` struct; its order is the
         // runtime's `bz_guid_compare` (a memcmp over the 16 canonical bytes).
-        const bool isGuidVb = nmv == "Guid" && payloadTy == guidStructType();
+        const bool isGuidVb = nmv == "Guid" && payloadTy == runtimeTypes_.guidStructType();
         if (((temporal && payloadTy->isIntegerTy()) || isGuidVb) &&
             (haveCmp || haveEq)) {
             auto* cmpFn = llvm::Function::Create(
@@ -9442,7 +9442,7 @@ llvm::GlobalVariable* Emitter::ensureSpanBoxVtable(llvm::Type* elemTy,
     }
     llvm::GlobalVariable* irsDesc = descIt->second;
 
-    auto* spanSt = arraySpanStructType();  // {ptr, i32, i32}
+    auto* spanSt = runtimeTypes_.arraySpanStructType();  // {ptr, i32, i32}
 
     // Helper: build a standalone function body. Receives a builder already
     // positioned at the entry BB. Returns {src, start, len} from box arg 0.
@@ -10557,7 +10557,7 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
         llvm::Value* pptr = builder_.CreateGEP(
             ptrTy(), box, {builder_.getInt32(2)}, "rngts.pptr");
         llvm::Value* payload =
-            builder_.CreateLoad(rangeStructType(), pptr, "rngts.payload");
+            builder_.CreateLoad(runtimeTypes_.rangeStructType(), pptr, "rngts.payload");
         builder_.CreateRet(emitRangeToString(payload, elemTy));
     }
 
@@ -10636,7 +10636,7 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
         // storage words. The {i64, i64, i64, i8} struct is uniform across
         // every Range<T> (start/end/step are always i64, flags is i8), so
         // a generic field-by-field read works without per-T code.
-        llvm::Type* payloadTy = rangeStructType();
+        llvm::Type* payloadTy = runtimeTypes_.rangeStructType();
         llvm::Value* sp = builder_.CreateGEP(
             ptrTy(), self, {builder_.getInt32(2)}, "rngeq.sp");
         llvm::Value* op = builder_.CreateGEP(
@@ -10679,7 +10679,7 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
         llvm::Value* pptr = builder_.CreateGEP(
             ptrTy(), self, {builder_.getInt32(2)}, "rngh.pptr");
         llvm::Value* payload = builder_.CreateLoad(
-            rangeStructType(), pptr, "rngh.payload");
+            runtimeTypes_.rangeStructType(), pptr, "rngh.payload");
         // The storage hash itself is emitRangeStorageHash's (above), shared
         // with the direct `r.GetHashCode()` call so the boxed and unboxed
         // answers cannot drift (fix #4126).

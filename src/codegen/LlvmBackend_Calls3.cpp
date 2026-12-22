@@ -2538,7 +2538,7 @@ llvm::Function* Emitter::buildSelectManyTrampoline(llvm::Type* elemTy,
         // enumerator the runtime drains. (Open-ended selector ranges yield empty
         // via bz_lazy_from_range — the per-element trampoline has no unwind
         // context to raise InvalidOperationException; the receiver path does.)
-        auto* rty = rangeStructType();
+        auto* rty = runtimeTypes_.rangeStructType();
         auto* clTy = llvm::FunctionType::get(rty, {ptrTy(), elemTy}, false);
         llvm::Value* rv = builder_.CreateCall(clTy, fnPtr, {envPtr, elem}, "fs.rng");
         llvm::Value* start = builder_.CreateExtractValue(rv, {0u}, "fs.rs");
@@ -8177,7 +8177,7 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
     if (rcn == "ReadOnlyStringSpan") {
         llvm::Value* spanVal = lowerExpr(*ma->target);
         if (!spanVal) return nullptr;
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         auto* spanSlot = entryAlloca(spanSt);
         builder_.CreateStore(spanVal, spanSlot);
         auto fSrc = [&] { return builder_.CreateLoad(ptrTy(),
@@ -8440,7 +8440,7 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
     if (!spanVal) return nullptr;
 
     // Spill the span value to an alloca once so repeated GEPs are stable.
-    auto* spanSt = arraySpanStructType();
+    auto* spanSt = runtimeTypes_.arraySpanStructType();
     auto* spanSlot = entryAlloca(spanSt);
     builder_.CreateStore(spanVal, spanSlot);
     auto loadSource = [&]() {

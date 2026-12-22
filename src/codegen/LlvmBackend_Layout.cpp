@@ -23,7 +23,7 @@ llvm::Type* Emitter::lowerPrimitive(sema::PrimitiveType p) {
                                        return i32();
         // §4.4 fix #521: decimal is a 128-bit value type { i32 lo, i32 mid, i32 hi, i32 flags }.
         // Layout is .NET-compatible: 96-bit mantissa (lo/mid/hi) + scale + sign in flags.
-        case P::Decimal:               return decimalStructType();
+        case P::Decimal:               return runtimeTypes_.decimalStructType();
         // CG27a (§4.6): string is a reference type — pointer to bz_string.
         case P::String:                return ptrTy();
         // §8.1: Object is the universal reference root — every reference type
@@ -212,7 +212,7 @@ llvm::Value* Emitter::emitImplicitOne(llvm::Type* t) {
     if (t->isFloatingPointTy()) return llvm::ConstantFP::get(t, 1.0);
     // §6.4: `decimal` is a STRUCT-typed primitive — `ConstantInt::get` does not
     // build a constant of that type at all.
-    if (t == decimalStructType()) return emitDecimalOne();
+    if (t == runtimeTypes_.decimalStructType()) return emitDecimalOne();
     if (t->isIntegerTy()) return llvm::ConstantInt::get(t, 1);
     // §7.11 (#2888): for a nullable value LHS the implicit `1` is the BARE
     // payload `1`, not a wrapped `T?`. §7.11, verbatim: "A mixed expression in
@@ -634,12 +634,12 @@ llvm::Value* Emitter::emitCompoundOp(const std::string& op, llvm::Value* l,
     // which covers both a `decimal?` RHS and a nullable-INT RHS.
     if (llvm::Type* payTy = nullableValuePayloadTy(l->getType())) {
         llvm::Type* nty = l->getType();
-        const bool decimalPayload = (payTy == decimalStructType());
+        const bool decimalPayload = (payTy == runtimeTypes_.decimalStructType());
         llvm::Value* lTag = nullablePrimHasValue(l);   // i1
         llvm::Value* lPay = nullablePrimValue(l);      // payTy
         const bool rNullable =
             decimalPayload ? (r->getType()->isStructTy() &&
-                              r->getType() != decimalStructType())
+                              r->getType() != runtimeTypes_.decimalStructType())
                            : r->getType()->isStructTy();
         llvm::Value* rTag = rNullable ? nullablePrimHasValue(r)
                                       : builder_.getTrue();
@@ -657,8 +657,8 @@ llvm::Value* Emitter::emitCompoundOp(const std::string& op, llvm::Value* l,
             // payload of an `int?` RHS — #2149) §5.1-converts to `decimal`; a
             // decimal RHS is used as-is. §6.2 admits no decimal/binary-float
             // mixing, so sema has already rejected anything else.
-            rPay = coerceNumericToType(rPay, decimalStructType(), rUns);
-            if (rPay->getType() == decimalStructType())
+            rPay = coerceNumericToType(rPay, runtimeTypes_.decimalStructType(), rUns);
+            if (rPay->getType() == runtimeTypes_.decimalStructType())
                 pay = emitDecimalArith(op, lPay, rPay);
         } else {
             // §5.1 widening of the RHS payload to the LHS payload width
@@ -772,9 +772,9 @@ llvm::Value* Emitter::emitCompoundOp(const std::string& op, llvm::Value* l,
     // slot. If the RHS is still not a decimal afterwards, DECLINE (a diagnostic
     // beats malformed IR); §6.2 admits no decimal/binary-float mixing, so sema
     // has already rejected any program that could reach that.
-    if (l->getType() == decimalStructType()) {
-        r = coerceNumericToType(r, decimalStructType(), rUns);
-        if (r->getType() != decimalStructType()) return nullptr;
+    if (l->getType() == runtimeTypes_.decimalStructType()) {
+        r = coerceNumericToType(r, runtimeTypes_.decimalStructType(), rUns);
+        if (r->getType() != runtimeTypes_.decimalStructType()) return nullptr;
         return emitDecimalArith(op, l, r);
     }
     // fix #8245 (stdlib §2.5, v0.355; §6.6): the COMPOUND form of stdlib
@@ -1491,7 +1491,7 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
             // Using i64 for start/end (independent of T's width) keeps the
             // struct layout uniform across Range<int>/Range<long>/etc.
             if (rt->declaration && rt->declaration->isBuiltinRangeSym()) {
-                return rangeStructType();
+                return runtimeTypes_.rangeStructType();
             }
             // §3 stdlib: collection and IO built-in classes (no user TypeDecl).
             // All are heap-allocated opaque pointers to runtime structs.
@@ -1500,7 +1500,7 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
             if (!rt->declaration && rt->astNode && rt->astNode->name &&
                 !rt->astNode->name->parts.empty() &&
                 rt->headName() == "Guid") {
-                return guidStructType();
+                return runtimeTypes_.guidStructType();
             }
             // §4.15 (#549) / §4.14 (#779): ArraySpan/ReadOnlyArraySpan (borrowing)
             // and Span/ReadOnlySpan (owning) are value structs
@@ -1514,7 +1514,7 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
                  // §3.3 (#883): ReadOnlyStringSpan shares the {ptr,i32,i32} shape
                  // (field 0 is a string pointer, not an array pointer).
                  rt->headName() == "ReadOnlyStringSpan")) {
-                return arraySpanStructType();
+                return runtimeTypes_.arraySpanStructType();
             }
             // §2.15 / issue #687: JsonOptions is a compiler-known value record.
             // { i1 Indented, i32 IndentWidth, i1 AllowTrailingCommas,
@@ -1522,7 +1522,7 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
             if (!rt->declaration && rt->astNode && rt->astNode->name &&
                 !rt->astNode->name->parts.empty() &&
                 rt->headName() == "JsonOptions") {
-                return jsonOptionsStructType();
+                return runtimeTypes_.jsonOptionsStructType();
             }
             if (!rt->declaration && rt->astNode && rt->astNode->name &&
                 !rt->astNode->name->parts.empty()) {
@@ -1563,7 +1563,7 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
             // fix #7948: an imported user `record Guid` is a RECORD, not the
             // built-in's 128-bit value struct — same discriminator as above.
             if (rt->declaration && builtinTypeName(rt) == "Guid") {
-                return guidStructType();
+                return runtimeTypes_.guidStructType();
             }
             // §2.5 / §29.3 (issue #495): imported TypeRefs for builtin stdlib
             // types (IEnumerable<T>, Array<T>, Task, etc.) carry the type name
@@ -1583,13 +1583,13 @@ llvm::Type* Emitter::lowerTypeRef(const sema::TypeRef* rt) {
                 // C-boundary reference types — mirror the astNode arm at
                 // line ~944-945 (IntPtr/UIntPtr → i64()).
                 if (n == "IntPtr" || n == "UIntPtr") return i64();
-                if (n == "Guid")  return guidStructType();
-                if (n == "Range") return rangeStructType();
+                if (n == "Guid")  return runtimeTypes_.guidStructType();
+                if (n == "Range") return runtimeTypes_.rangeStructType();
                 // §4.15 (#549) / §4.14 (#779) / §3.3 (#883): span value structs.
                 if (n == "ArraySpan" || n == "ReadOnlyArraySpan" ||
                     n == "Span" || n == "ReadOnlySpan" ||
                     n == "ReadOnlyStringSpan")
-                    return arraySpanStructType();
+                    return runtimeTypes_.arraySpanStructType();
                 // Heap-pointer types — all stdlib collection/interface/task names.
                 // #1414 stage 3: the shared set lives in the registry (one home,
                 // snapshot-pinned). The FFI class names are an imported-path-only
@@ -11998,7 +11998,7 @@ bool Emitter::isObjectMemberMethodRef(const ast::Expr* e) const {
 // receiver across separate evaluations) from a record receiver (which must NOT,
 // having no identity), so the kind is tagged at the cell and dispatched on by
 // bz_closure_value_equals / bz_closure_same.
-Emitter::FnValKind Emitter::closureKindForMethod(sema::MethodSymbol* ms,
+FnValKind Emitter::closureKindForMethod(sema::MethodSymbol* ms,
                                                  bool extRef) {
     // Static, or an UNBOUND extension reference (receiver is the function's
     // first parameter, never captured in env): no receiver to match — same fn.
@@ -12065,7 +12065,7 @@ llvm::Value* Emitter::buildMethodClosureCell(llvm::Function* thunk,
     // the cache), so each reference still has its own rc/lifetime; equality is
     // by the cell's { fn, receiver-in-env } value (bz_event_remove_closure).
     uint64_t cellSz =
-        module_->getDataLayout().getTypeAllocSize(closureCellType());
+        module_->getDataLayout().getTypeAllocSize(runtimeTypes_.closureCellType());
     llvm::Value* closureObj = builder_.CreateCall(
         callocFn(), {builder_.getInt64(1), builder_.getInt64((int64_t)cellSz)});
     builder_.CreateStore(thunk, closureObj);
@@ -12702,7 +12702,7 @@ void Emitter::propertyThunkSubstKey(const sema::PropertySymbol* ps,
 // value. A static property (no receiver captured) is FVK_FN_ONLY; a class /
 // interface receiver is FVK_FN_PLUS_RECV; a record receiver is FVK_REF_IDENTITY
 // (no identity — equals only itself). Mirrors closureKindForMethod.
-Emitter::FnValKind Emitter::closureKindForProperty(sema::PropertySymbol* ps,
+FnValKind Emitter::closureKindForProperty(sema::PropertySymbol* ps,
                                                    llvm::Value* receiverVal) {
     // A static property reference has no receiver (receiverVal is null and the
     // thunk's env is null) — §27.6: "() -> PropertyType for static properties".
@@ -12749,7 +12749,7 @@ llvm::Value* Emitter::buildPropertyClosureCell(llvm::Function* thunk,
     // the same no-retain, no-envdtor contract buildMethodClosureCell already
     // relies on for a record method-reference receiver.
     uint64_t cellSz =
-        module_->getDataLayout().getTypeAllocSize(closureCellType());
+        module_->getDataLayout().getTypeAllocSize(runtimeTypes_.closureCellType());
     llvm::Value* closureObj = builder_.CreateCall(
         callocFn(), {builder_.getInt64(1), builder_.getInt64((int64_t)cellSz)});
     builder_.CreateStore(thunk, closureObj);
@@ -13154,9 +13154,9 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
     if (fieldTy && fieldTy->kind == K::Primitive &&
         fieldTy->primitive == sema::PrimitiveType::Decimal &&
         !fieldTy->nullable &&
-        l->getType() == decimalStructType() && r->getType() == decimalStructType()) {
-        llvm::AllocaInst* aSlot = entryAlloca(decimalStructType());
-        llvm::AllocaInst* bSlot = entryAlloca(decimalStructType());
+        l->getType() == runtimeTypes_.decimalStructType() && r->getType() == runtimeTypes_.decimalStructType()) {
+        llvm::AllocaInst* aSlot = entryAlloca(runtimeTypes_.decimalStructType());
+        llvm::AllocaInst* bSlot = entryAlloca(runtimeTypes_.decimalStructType());
         builder_.CreateStore(l, aSlot);
         builder_.CreateStore(r, bSlot);
         auto* cmpFn = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});

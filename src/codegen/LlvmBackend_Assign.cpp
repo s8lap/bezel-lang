@@ -1320,7 +1320,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         // trunc (same soundness story as the Array<string> indexer fix above;
         // checkIndexArgNullability already rejects the un-narrowed form).
         idx = unwrapNarrowedNullableOperand(idx, ix.indices[0].value.get());
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(spanSt);
         builder_.CreateStore(spanVal, slot);
         llvm::Value* src  = builder_.CreateLoad(ptrTy(),
@@ -1383,7 +1383,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         // checkIndexArgNullability already rejects the un-narrowed form).
         idx = unwrapNarrowedNullableOperand(idx, ix.indices[0].value.get());
         // Unpack span fields.
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(spanSt);
         builder_.CreateStore(spanVal, slot);
         llvm::Value* src  = builder_.CreateLoad(ptrTy(),
@@ -1976,7 +1976,7 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
             return nullptr;  // value-typed Span: plain read, not an owning move
         llvm::Value* spanVal = lowerExpr(*ix.target);
         if (!spanVal) return nullptr;
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(spanSt);
         builder_.CreateStore(spanVal, slot);
         llvm::Value* src  = builder_.CreateLoad(ptrTy(),
@@ -2380,7 +2380,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         // trunc (same soundness story as the Span<…> indexer-get fix above;
         // checkIndexArgNullability already rejects the un-narrowed form).
         idx = unwrapNarrowedNullableOperand(idx, ix.indices[0].value.get());
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(spanSt);
         builder_.CreateStore(spanVal, slot);
         llvm::Value* src  = builder_.CreateLoad(ptrTy(),

@@ -14,7 +14,7 @@ namespace bezel::codegen {
 // lower layers, and those before it on its own line. What it needs from above
 // arrives as a value or a callback, never as an `Emitter&`.
 //
-//   1    IrContext, RuntimeFunctions
+//   1    IrContext, RuntimeFunctions, RuntimeTypes
 //   2    expr_queries, symbol_queries, type_identity, TypeInstantiator,
 //        WitnessResolver
 //   top  Emitter: everything that has no class of its own yet

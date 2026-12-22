@@ -6325,7 +6325,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // alloca'd slot (pointer-based ABI, same as all other decimal ops).
             // Selector form: closure returns decimal struct by value (LLVM IR ABI).
             // No-selector form: element is loaded as decimal struct directly.
-            llvm::StructType* decTy = decimalStructType();
+            llvm::StructType* decTy = runtimeTypes_.decimalStructType();
             bool isDecimalSum = (elemTy == decTy);
             // If the selector returns decimal, also use the decimal path.
             if (!isDecimalSum && selRetRef &&
@@ -6922,7 +6922,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     }
 
             // Detect decimal selector or decimal element type.
-            llvm::StructType* decTy = decimalStructType();
+            llvm::StructType* decTy = runtimeTypes_.decimalStructType();
             // fix #686: also detect nullable-decimal element type ({i8,decimal}).
             auto* nullDecTyAvg = nullablePrimStructTy(sema::PrimitiveType::Decimal);
             bool isNullableDecElemAvg = (elemTy == nullDecTyAvg);
@@ -7231,7 +7231,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             };
 
             // Detect decimal element type (no selector case: stdlib §5.1 T: IComparable<T>).
-            llvm::StructType* decTy = decimalStructType();
+            llvm::StructType* decTy = runtimeTypes_.decimalStructType();
             // fix #686: also handle decimal selector with nullable-decimal elements.
             auto* nullDecTyMM = nullablePrimStructTy(sema::PrimitiveType::Decimal);
             bool isNullableDecElemMM = (elemTy == nullDecTyMM);
@@ -7873,7 +7873,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // runtime's `bz_guid_t` (`{ uint64_t lo; uint64_t hi; }`) reads.
                 // The accumulator therefore holds the winner's own 16 bytes and
                 // the result is the winner's own value, not a pointer to it.
-                if (elemIsGuid && elemTy == guidStructType()) {
+                if (elemIsGuid && elemTy == runtimeTypes_.guidStructType()) {
                     // The guard in the `if` makes the arm fail CLOSED: an
                     // element that lowered to anything else would make the
                     // 16-byte `bz_guid_compare` read the wrong bytes, so the
@@ -8536,7 +8536,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (uIsStr) {   // #9558: see the block above
                         llvm::Value* rcv = builder_.CreateLoad(
                             i64(),
-                            builder_.CreateStructGEP(stringType(), mmResult, 3),
+                            builder_.CreateStructGEP(runtimeTypes_.stringType(), mmResult, 3),
                             "mm.rc");
                         auto* relBB = llvm::BasicBlock::Create(llvm_, "mm.rel",
                                                                currentFn_);
@@ -9041,7 +9041,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (uIsValueRecord && !call.args.empty()) {
                 retTyRef = uRef;
                 accLLTy = lowerTypeRef(uRef);
-                if (!accLLTy) accLLTy = uIsGuid ? guidStructType() : i64();
+                if (!accLLTy) accLLTy = uIsGuid ? runtimeTypes_.guidStructType() : i64();
             }
             llvm::Value* closure = call.args.empty() ? nullptr
                 : lowerLinqLambda(call.args[0].value.get(), retTyRef);
@@ -17201,14 +17201,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* kdata = builder_.CreateLoad(ptrTy(), dataSlot, "sd.kd");
                 llvm::Value* klen  = builder_.CreateLoad(i64(), lenSlot, "sd.kl");
                 llvm::Value* kwid  = builder_.CreateLoad(i8Ty, wSlot, "sd.kw");
-                uint64_t strSz = module_->getDataLayout().getTypeAllocSize(stringType());
+                uint64_t strSz = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
                 auto* callocFn  = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
                 llvm::Value* strObj = builder_.CreateCall(callocFn,
                     {builder_.getInt64(1), builder_.getInt64((int64_t)strSz)});
-                builder_.CreateStore(kdata, builder_.CreateStructGEP(stringType(), strObj, 0));
-                builder_.CreateStore(klen,  builder_.CreateStructGEP(stringType(), strObj, 1));
+                builder_.CreateStore(kdata, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 0));
+                builder_.CreateStore(klen,  builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 1));
                 builder_.CreateStore(kwid,
-                    builder_.CreateStructGEP(stringType(), strObj, 2));
+                    builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 2));
                 initStringRc(strObj);
                 return strObj;
             }
@@ -18278,7 +18278,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             recvTy->kind == sema::TypeRef::Kind::Primitive &&
             recvTy->primitive == P::Decimal;
         if (isDec) {
-            llvm::StructType* dst = decimalStructType();
+            llvm::StructType* dst = runtimeTypes_.decimalStructType();
             const auto& mname = ma->member;
 
             // fix #10683 (spec §7.2 / §7.4 / §22.6 / §4.4, stdlib §9.3,
@@ -18472,7 +18472,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             recvTy->kind == sema::TypeRef::Kind::Named &&
             builtinTypeName(recvTy) == "Guid";
         if (isGuid) {
-            llvm::StructType* gst = guidStructType();
+            llvm::StructType* gst = runtimeTypes_.guidStructType();
             const auto& mname = ma->member;
 
             llvm::Value* recvVal = lowerExpr(*ma->target);
@@ -19254,12 +19254,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateCall(memcpyFn, {dataCopy, rawPtr, rawLen});
             llvm::Value* end = builder_.CreateGEP(i8Ty, dataCopy, rawLen);
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 0), end);
-            uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(stringType());
+            uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
             llvm::Value* strObj = builder_.CreateCall(mallocFn, {builder_.getInt64(strBytes)});
-            builder_.CreateStore(dataCopy, builder_.CreateStructGEP(stringType(), strObj, 0));
-            builder_.CreateStore(rawLen, builder_.CreateStructGEP(stringType(), strObj, 1));
+            builder_.CreateStore(dataCopy, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 0));
+            builder_.CreateStore(rawLen, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 1));
             builder_.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(llvm_), 1),
-                builder_.CreateStructGEP(stringType(), strObj, 2));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 2));
                 initStringRc(strObj);  // #422: producer's reference, rc := 1
             auto* okEnd = builder_.GetInsertBlock();
             builder_.CreateBr(endBB);
@@ -19541,16 +19541,16 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* vend = builder_.CreateGEP(i8Ty, vdata, vlen);
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 0), vend);
             uint64_t strBytes =
-                module_->getDataLayout().getTypeAllocSize(stringType());
+                module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
             llvm::Value* vstr = builder_.CreateCall(mallocFn,
                                                      {builder_.getInt64(strBytes)},
                                                      "env.vars.vstr");
             builder_.CreateStore(vdata,
-                                 builder_.CreateStructGEP(stringType(), vstr, 0));
+                                 builder_.CreateStructGEP(runtimeTypes_.stringType(), vstr, 0));
             builder_.CreateStore(vlen,
-                                 builder_.CreateStructGEP(stringType(), vstr, 1));
+                                 builder_.CreateStructGEP(runtimeTypes_.stringType(), vstr, 1));
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 1),
-                                 builder_.CreateStructGEP(stringType(), vstr, 2));
+                                 builder_.CreateStructGEP(runtimeTypes_.stringType(), vstr, 2));
             initStringRc(vstr);  // #422: producer's reference, rc := 1
             auto* setStrFn = runtime_.declare(
                 "bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
@@ -20059,7 +20059,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (m == "ToDecimal") {
                 llvm::Value* arg = lowerExpr(*call.args[0].value);
                 if (!arg) return nullptr;
-                llvm::StructType* dst = decimalStructType();
+                llvm::StructType* dst = runtimeTypes_.decimalStructType();
                 llvm::AllocaInst* slot = entryAlloca(dst);
                 auto getOVE = [&]() -> llvm::Value* {
                     auto vit = builtinVtable_.find("OverflowException");
@@ -20393,7 +20393,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             call.args[0].value && (call.args[1].value || call.args[1].isDiscard)) {
             llvm::Value* strVal = lowerExpr(*call.args[0].value);
             if (!strVal) return nullptr;
-            llvm::StructType* dst = decimalStructType();
+            llvm::StructType* dst = runtimeTypes_.decimalStructType();
             llvm::AllocaInst* slotDec = entryAlloca(dst);
             auto* fn = runtime_.declare("bz_decimal_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* okDec = builder_.CreateCall(fn, {strVal, slotDec}, "trydec.ok");
@@ -20743,15 +20743,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* nulPtr = builder_.CreateGEP(i8Ty, dataCopy, len64);
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 0), nulPtr);
             uint64_t strBytes =
-                module_->getDataLayout().getTypeAllocSize(stringType());
+                module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
             llvm::Value* strObj =
                 builder_.CreateCall(mallocFn, {builder_.getInt64(strBytes)}, "rd.obj");
             builder_.CreateStore(dataCopy,
-                builder_.CreateStructGEP(stringType(), strObj, 0));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 0));
             builder_.CreateStore(len64,
-                builder_.CreateStructGEP(stringType(), strObj, 1));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 1));
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 1),
-                builder_.CreateStructGEP(stringType(), strObj, 2));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 2));
                 initStringRc(strObj);  // #422: producer's reference, rc := 1
             return strObj;
         }
@@ -21368,7 +21368,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // fix #6974: an integer or char operand reaches a decimal T through
             // the same §5.1 widening the `decimal(x)` cast and the binary
             // operators use (emitIntToDecimal honours unsigned sources).
-            if (dst == decimalStructType()) {
+            if (dst == runtimeTypes_.decimalStructType()) {
                 if (!src->isIntegerTy()) return v;
                 llvm::AllocaInst* slot = entryAlloca(dst);
                 emitIntToDecimal(v, st && st->kind == sema::TypeRef::Kind::Primitive
@@ -21608,7 +21608,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // Fails CLOSED: a null result falls through to #2786's guard, which
         // reports a spec-cited Error, rather than to the aborting SIToFP.
         auto emitDecCmp = [&](llvm::Value* a, llvm::Value* b) -> llvm::Value* {
-            llvm::StructType* dst = decimalStructType();
+            llvm::StructType* dst = runtimeTypes_.decimalStructType();
             if (!a || !b || !dst || a->getType() != dst || b->getType() != dst)
                 return nullptr;
             llvm::AllocaInst* aSlot = entryAlloca(dst);
@@ -21657,7 +21657,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // struct, so a mixed call can never compare an i32 with a struct.
         auto emitGuidCmp = [&](llvm::Value* a, llvm::Value* b)
                 -> llvm::Value* {
-            llvm::StructType* gst = guidStructType();
+            llvm::StructType* gst = runtimeTypes_.guidStructType();
             if (!a || !b || !gst) return nullptr;
             auto slotOf = [&](llvm::Value* v) -> llvm::AllocaInst* {
                 if (v->getType()->isPointerTy())
@@ -21908,7 +21908,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // runtime negation when x < 0, else x itself. bz_decimal_neg is
                 // the helper unary `-` already uses, and it cannot overflow:
                 // decimal's range is symmetric about zero (stdlib §9.3).
-                if (arg->getType() == decimalStructType()) {
+                if (arg->getType() == runtimeTypes_.decimalStructType()) {
                     // fix #6647 (stdlib §2.2, §5.1, v0.345): the `decimal`
                     // payload can only be consumed as a `decimal`; fail closed
                     // rather than emit a struct the consumer reads as another
@@ -21965,7 +21965,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // decimal is a STRUCT, so the integer compare below is ill-typed
                 // for it. The sign is bz_decimal_cmp against zero, normalised to
                 // -1/0/+1 the way the integer path normalises its compares.
-                if (arg->getType() == decimalStructType()) {
+                if (arg->getType() == runtimeTypes_.decimalStructType()) {
                     llvm::Value* cmp = emitDecCmp(
                         arg, llvm::Constant::getNullValue(arg->getType()));
                     if (!cmp) return nullptr;
@@ -22047,7 +22047,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // below would `sitofp` it. The integral value is computed by the
                 // runtime, exactly, and cannot fault (decimal's range endpoints
                 // are integral).
-                if (arg->getType() == decimalStructType() &&
+                if (arg->getType() == runtimeTypes_.decimalStructType() &&
                     (m == "Floor" || m == "Ceiling" || m == "Truncate")) {
                     // fix #6647 (stdlib §2.2, §5.1, v0.345): the `decimal`
                     // payload can only be consumed as a `decimal`; fail closed
@@ -23743,7 +23743,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     // All runtime functions take a pointer to the struct.
     // ---------------------------------------------------------------------------
     if (cls == "Decimal" || cls == "decimal") {  // §5: both spellings (spec L243)
-        llvm::StructType* dst = decimalStructType();
+        llvm::StructType* dst = runtimeTypes_.decimalStructType();
 
         // Helper: allocate a decimal-sized alloca slot.
         auto makeDecSlot = [&]() -> llvm::AllocaInst* {
@@ -24009,7 +24009,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     // functions take a bz_guid_t* (ptr) so the value is passed by reference.
     // ---------------------------------------------------------------------------
     if (cls == "Guid") {
-        llvm::StructType* gst = guidStructType();
+        llvm::StructType* gst = runtimeTypes_.guidStructType();
 
         // Helper: allocate a Guid-sized alloca slot and return its address (ptr).
         auto makeGuidSlot = [&]() -> llvm::AllocaInst* {
@@ -24122,7 +24122,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Type* et = nullptr;
             std::vector<AccessorRefArg> outArgs;
             llvm::Value* outAddr = resolveBuiltinOutArg(
-                call.args[1], guidStructType(), et, outArgs);
+                call.args[1], runtimeTypes_.guidStructType(), et, outArgs);
             if (!outAddr) {
                 emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
                 return nullptr;
@@ -24167,7 +24167,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // fresh +1 string producer argument is released here (the same
             // shape Guid.Parse / Guid.TryParse release).
             if (isPlusOneStringProducer(parseArg)) emitStringRelease(strVal);
-            llvm::Value* val = builder_.CreateLoad(guidStructType(), slot, "guid.pon.val");
+            llvm::Value* val = builder_.CreateLoad(runtimeTypes_.guidStructType(), slot, "guid.pon.val");
             sema::TypeRef guidTy = builtinValueTypeRef(ctx_, "Guid", true);
             llvm::StructType* st = nullableValueStructTy(&guidTy);
             llvm::Value* wrapped = wrapNullableValue(&guidTy, val);
@@ -24650,15 +24650,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     auto ptrToStr = [&](llvm::Value* ptr, llvm::Value* lenVal) -> llvm::Value* {
         // Build a bz.string from a malloc'd C string (ptr, len, width=1).
         // #422: allocate the full header size (now 32 bytes incl. rc).
-        uint64_t sobjSz = module_->getDataLayout().getTypeAllocSize(stringType());
+        uint64_t sobjSz = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
         auto* sobj = builder_.CreateCall(
             callocFn(), {builder_.getInt64(1), builder_.getInt64((int64_t)sobjSz)});
         builder_.CreateStore(ptr,
-            builder_.CreateStructGEP(stringType(), sobj, 0));
+            builder_.CreateStructGEP(runtimeTypes_.stringType(), sobj, 0));
         builder_.CreateStore(lenVal,
-            builder_.CreateStructGEP(stringType(), sobj, 1));
+            builder_.CreateStructGEP(runtimeTypes_.stringType(), sobj, 1));
         builder_.CreateStore(builder_.getInt8(1),
-            builder_.CreateStructGEP(stringType(), sobj, 2));
+            builder_.CreateStructGEP(runtimeTypes_.stringType(), sobj, 2));
         initStringRc(sobj);  // #422: producer's reference, rc := 1
         return sobj;
     };
@@ -25074,7 +25074,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             auto* memcpyFn3 = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
             auto* callocFn4 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
             auto* i8Ty3 = llvm::Type::getInt8Ty(llvm_);
-            uint64_t strSz3 = module_->getDataLayout().getTypeAllocSize(stringType());
+            uint64_t strSz3 = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
             auto* idxSlotG = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlotG);
             auto* cG = llvm::BasicBlock::Create(llvm_, "gf.c", currentFn_);
@@ -25103,10 +25103,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty3, 0), nulPtrG);
             llvm::Value* strObjG = builder_.CreateCall(callocFn4,
                 {builder_.getInt64(1), builder_.getInt64(strSz3)});
-            builder_.CreateStore(dataCpG, builder_.CreateStructGEP(stringType(), strObjG, 0));
-            builder_.CreateStore(lenG, builder_.CreateStructGEP(stringType(), strObjG, 1));
+            builder_.CreateStore(dataCpG, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObjG, 0));
+            builder_.CreateStore(lenG, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObjG, 1));
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty3, 1),
-                builder_.CreateStructGEP(stringType(), strObjG, 2));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObjG, 2));
                 initStringRc(strObjG);  // #422: producer's reference, rc := 1
             auto* slotG = entryAlloca(ptrTy());
             builder_.CreateStore(strObjG, slotG);

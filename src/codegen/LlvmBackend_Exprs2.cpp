@@ -417,14 +417,14 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
                         r = builder_.CreateIntCast(
                             r, primVal->getType(),
                             /*isSigned=*/!isUnsignedTargetExpr(*bin.right));
-                    } else if (primVal->getType() == decimalStructType()) {
+                    } else if (primVal->getType() == runtimeTypes_.decimalStructType()) {
                         const sema::TypeRef* rt = ctx_.exprType(*bin.right);
                         sema::PrimitiveType rp =
                             (rt && rt->kind == sema::TypeRef::Kind::Primitive)
                                 ? rt->primitive : sema::PrimitiveType::Int;
-                        llvm::AllocaInst* dslot = entryAlloca(decimalStructType());
+                        llvm::AllocaInst* dslot = entryAlloca(runtimeTypes_.decimalStructType());
                         emitIntToDecimal(r, rp, dslot);
-                        r = builder_.CreateLoad(decimalStructType(), dslot,
+                        r = builder_.CreateLoad(runtimeTypes_.decimalStructType(), dslot,
                                                 "coal.dec.rhs");
                     }
                 }
@@ -860,7 +860,7 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
     if (op == "-") {
         // §4.4 fix #521: decimal negation — flip bit 31 of flags (sign bit).
         if (auto* st = llvm::dyn_cast<llvm::StructType>(v->getType())) {
-            if (st == decimalStructType()) {
+            if (st == runtimeTypes_.decimalStructType()) {
                 llvm::AllocaInst* slot = entryAlloca(st);
                 llvm::AllocaInst* out  = entryAlloca(st);
                 builder_.CreateStore(v, slot);
@@ -7638,7 +7638,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
     // and env (off 8) keep their offsets; getTypeAllocSize is the single source
     // of truth for the size so the rc/envdtor/kind stores never overflow.
     uint64_t cellSz =
-        module_->getDataLayout().getTypeAllocSize(closureCellType());
+        module_->getDataLayout().getTypeAllocSize(runtimeTypes_.closureCellType());
     llvm::Value* closureObj = builder_.CreateCall(
         callocFn(), {builder_.getInt64(1), builder_.getInt64((int64_t)cellSz)});
     // Store fn_ptr at offset 0.
@@ -8068,7 +8068,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // Store envdtor fn ptr at cell field 3 (off 24).
             builder_.CreateStore(
                 dtorFn,
-                builder_.CreateStructGEP(closureCellType(), closureObj, 3));
+                builder_.CreateStructGEP(runtimeTypes_.closureCellType(), closureObj, 3));
         }
     }
 
@@ -8177,7 +8177,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
         // §5.1's admissibility of the replacement value is checked at sema
         // (the `with` arm of ExprTypecheck_Exprs.cpp), so the value that
         // reaches here has the DECLARED component type.
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         const std::string_view spanHead = rt->headName();
         // A §7.4-nullable span source lowers to the tagged `{i8 hasValue,
         // span}` carrier; the copy is built from the PAYLOAD and re-wrapped
@@ -13785,7 +13785,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             // Fields: {i1 Indented, i32 IndentWidth, i1 AllowTrailingCommas,
             //          i1 IgnoreUnknownFields, i32 MaxDepth}
             if (colName == "JsonOptions") {
-                auto* st = jsonOptionsStructType();
+                auto* st = runtimeTypes_.jsonOptionsStructType();
                 llvm::Value* v = llvm::UndefValue::get(st);
                 // Defaults per stdlib §2.15: Indented=false, IndentWidth=2,
                 // AllowTrailingCommas=false, IgnoreUnknownFields=false, MaxDepth=64.
@@ -16708,7 +16708,7 @@ llvm::Value* Emitter::emitDecimalArith(const std::string& op,
                                        llvm::Value* lhs, llvm::Value* rhs) {
     if (!(op == "+" || op == "-" || op == "*" || op == "/" || op == "mod"))
         return nullptr;
-    llvm::StructType* dst = decimalStructType();
+    llvm::StructType* dst = runtimeTypes_.decimalStructType();
     if (op == "/" || op == "mod") {
         llvm::Value* lo  = builder_.CreateExtractValue(rhs, {0u});
         llvm::Value* mid = builder_.CreateExtractValue(rhs, {1u});
@@ -16740,10 +16740,10 @@ llvm::Value* Emitter::emitDecimalArith(const std::string& op,
 
 // A bare %bz.decimal value of 1 (for decimal `++`/`--`).
 llvm::Value* Emitter::emitDecimalOne() {
-    llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+    llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
     emitIntToDecimal(llvm::ConstantInt::get(i32(), 1),
                      sema::PrimitiveType::Int, slot);
-    return builder_.CreateLoad(decimalStructType(), slot, "dec.one");
+    return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "dec.one");
 }
 
 llvm::Value* Emitter::coerceNumericToType(llvm::Value* v,
@@ -16777,7 +16777,7 @@ llvm::Value* Emitter::coerceNumericToType(llvm::Value* v,
     // bits into the 16-byte decimal struct (which produced a misrepresented
     // value that failed equality with a decimal literal).
     if (srcTy->isIntegerTy() && !srcTy->isIntegerTy(1) &&
-        targetTy == decimalStructType()) {
+        targetTy == runtimeTypes_.decimalStructType()) {
         using P = sema::PrimitiveType;
         llvm::Value* iv = v;
         P sp;
@@ -16790,9 +16790,9 @@ llvm::Value* Emitter::coerceNumericToType(llvm::Value* v,
         } else {
             sp = srcUnsigned ? P::ULong : P::Long;
         }
-        llvm::AllocaInst* out = entryAlloca(decimalStructType());
+        llvm::AllocaInst* out = entryAlloca(runtimeTypes_.decimalStructType());
         emitIntToDecimal(iv, sp, out);
-        return builder_.CreateLoad(decimalStructType(), out);
+        return builder_.CreateLoad(runtimeTypes_.decimalStructType(), out);
     }
     return v;  // no §5.1 numeric widening applies — leave the value as is.
 }
@@ -16963,7 +16963,7 @@ llvm::Value* Emitter::lowerPrimCastScalar(sema::PrimitiveType targetPt,
 llvm::Value* Emitter::lowerDecimalToInteger(sema::PrimitiveType target,
                                              llvm::Value* decValue) {
     using P = sema::PrimitiveType;
-    llvm::Type* decTy = decimalStructType();
+    llvm::Type* decTy = runtimeTypes_.decimalStructType();
     llvm::Type* dstTy = lowerPrimitive(target);
     llvm::AllocaInst* srcSlot = entryAlloca(decTy);
     builder_.CreateStore(decValue, srcSlot);
@@ -17131,7 +17131,7 @@ llvm::Value* Emitter::lowerConversion(sema::PrimitiveType target,
             if (rt->kind == sema::TypeRef::Kind::Primitive)
                 srcPrim = rt->primitive;
 
-        llvm::StructType* decTy = decimalStructType();
+        llvm::StructType* decTy = runtimeTypes_.decimalStructType();
 
         // Helper: get OverflowException vtable pointer (may be null if not set up yet).
         auto getOVEVtable = [&]() -> llvm::Value* {
@@ -21266,7 +21266,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
     // (returns -1/0/+1), and reduces it to the i1 pattern result for the op.
     auto decCmp = [&](llvm::Value* lhs, llvm::Value* rhs,
                       std::string_view op) -> llvm::Value* {
-        llvm::StructType* dst = decimalStructType();
+        llvm::StructType* dst = runtimeTypes_.decimalStructType();
         llvm::AllocaInst* aSlot = entryAlloca(dst);
         llvm::AllocaInst* bSlot = entryAlloca(dst);
         builder_.CreateStore(lhs, aSlot);
@@ -21311,7 +21311,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
             if (neg) digits.insert(digits.begin(), '-');  // sign via the parser
             uint32_t d[4] = {0, 0, 0, 0};
             bz_decimal_parse_cstr(digits.c_str(), d, nullptr, nullptr);
-            llvm::StructType* dst = decimalStructType();
+            llvm::StructType* dst = runtimeTypes_.decimalStructType();
             return llvm::ConstantStruct::get(dst, {
                 llvm::ConstantInt::get(i32(), d[0]),
                 llvm::ConstantInt::get(i32(), d[1]),
@@ -21321,11 +21321,11 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // Non-literal operand: lower normally and coerce to a decimal struct.
         llvm::Value* v = lowerExpr(e);
         if (!v) return nullptr;
-        if (v->getType() == decimalStructType()) return v;  // already decimal
+        if (v->getType() == runtimeTypes_.decimalStructType()) return v;  // already decimal
         if (v->getType()->isIntegerTy() && !v->getType()->isIntegerTy(1)) {
-            llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+            llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
             emitIntToDecimal(v, sema::PrimitiveType::Int, slot);  // §5.1 widen
-            return builder_.CreateLoad(decimalStructType(), slot, "dec.op");
+            return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "dec.op");
         }
         return v;  // last resort (should not occur for a decimal operand)
     };
@@ -21523,7 +21523,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 // emitEquals would ICmp two 128-bit structs (illegal IR / abort).
                 // decOperand lowers the constant as a decimal (a decimal literal
                 // lacking a sema exprType would otherwise default to double).
-                if (innerVal->getType() == decimalStructType()) {
+                if (innerVal->getType() == runtimeTypes_.decimalStructType()) {
                     llvm::Value* dop = decOperand(*c);
                     if (!dop) return nullptr;
                     llvm::Value* match = builder_.CreateAnd(
@@ -21741,7 +21741,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 // §19.3 (#1152): a `decimal?` value compares via bz_decimal_cmp;
                 // bounds are lowered via decOperand (a decimal literal lacking a
                 // sema exprType would otherwise default to double).
-                bool dec = innerVal->getType() == decimalStructType();
+                bool dec = innerVal->getType() == runtimeTypes_.decimalStructType();
                 llvm::Value* geL = builder_.getInt1(true);
                 if (range->lo) {
                     llvm::Value* lo = dec ? decOperand(*range->lo)
@@ -21790,7 +21790,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
             // ICmp on the 128-bit struct operands would abort the compiler.
             // decOperand lowers the bound as a decimal (a decimal literal lacking
             // a sema exprType would otherwise default to double).
-            if (innerVal->getType() == decimalStructType()) {
+            if (innerVal->getType() == runtimeTypes_.decimalStructType()) {
                 llvm::Value* dop = rp->expr ? decOperand(*rp->expr) : nullptr;
                 if (!dop) return nullptr;
                 return builder_.CreateAnd(hasVal, decCmp(innerVal, dop, rp->op),
@@ -22283,7 +22283,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
             // emitEquals would ICmp two 128-bit structs (illegal IR / abort).
             // The constant is lowered via decOperand so a decimal literal that
             // lacks a sema exprType does not default to double.
-            if (scrut->getType() == decimalStructType()) {
+            if (scrut->getType() == runtimeTypes_.decimalStructType()) {
                 llvm::Value* dop = decOperand(*c);
                 if (!dop) return nullptr;
                 any = builder_.CreateOr(any, decCmp(scrut, dop, "="));
@@ -22409,7 +22409,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // on the 128-bit struct operands would abort the compiler. decOperand
         // lowers the bound as a decimal (a decimal literal that lacks a sema
         // exprType would otherwise default to double).
-        if (scrut->getType() == decimalStructType()) {
+        if (scrut->getType() == runtimeTypes_.decimalStructType()) {
             llvm::Value* dop = rp->expr ? decOperand(*rp->expr) : nullptr;
             if (!dop) return nullptr;
             return decCmp(scrut, dop, rp->op);
@@ -22489,7 +22489,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
             // ICmp on the 128-bit struct operands would abort the compiler. The
             // bounds are lowered via decOperand so a decimal literal that lacks
             // a sema exprType does not default to double.
-            bool dec = scrut->getType() == decimalStructType();
+            bool dec = scrut->getType() == runtimeTypes_.decimalStructType();
             // §19.3: range patterns — use FP comparisons for float scrutinees.
             // fix #5220 / §19.3 / §4.6 (spec v0.313 line 511, v0.313 line 502):
             // for a `string` scrutinee the bound comparison is the §4.6

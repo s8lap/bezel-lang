@@ -4227,8 +4227,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // a scalar, so a narrowed-nullable RHS never got its turn. Widen
                 // here — a no-op when `rhs` is already `decimal` (same-type
                 // `decimal?` narrowed RHS, or the ordinary pre-widened case).
-                if (elemTy == decimalStructType()) {
-                    rhs = coerceNumericToType(rhs, decimalStructType(),
+                if (elemTy == runtimeTypes_.decimalStructType()) {
+                    rhs = coerceNumericToType(rhs, runtimeTypes_.decimalStructType(),
                                               isUnsignedTargetExpr(*as->value));
                     llvm::Value* cur = builder_.CreateLoad(elemTy, addr);
                     if (llvm::Value* res = emitDecimalArith(op, cur, rhs)) {
@@ -4380,7 +4380,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     emitInvariantCheck(invRecv4682, invCls4682);
             };
             if (addr) {
-                if (elemTy == decimalStructType()) {
+                if (elemTy == runtimeTypes_.decimalStructType()) {
                     // §6.4 (sweep #6): decimal `d++` / `d--`. decimal is a
                     // Kind::Primitive struct; the integer path below would build
                     // ConstantInt of a struct type and feed it to an integer
@@ -12315,13 +12315,13 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
                 llvm::Value* spanGep = builder_.CreateGEP(
                     llvm::Type::getInt8Ty(llvm_), boxPtr,
                     builder_.getInt64(16), "irs.spanp");
-                spanVal = builder_.CreateLoad(arraySpanStructType(), spanGep,
+                spanVal = builder_.CreateLoad(runtimeTypes_.arraySpanStructType(), spanGep,
                                               "irs.span");
             } else {
                 spanVal = lowerExpr(*fs.iterable);
                 if (!spanVal) return false;
             }
-            auto* spanSt = arraySpanStructType();
+            auto* spanSt = runtimeTypes_.arraySpanStructType();
             auto* spanSlot = entryAlloca(spanSt);
             builder_.CreateStore(spanVal, spanSlot);
             llvm::Value* src  = builder_.CreateLoad(ptrTy(),
@@ -13293,7 +13293,7 @@ std::pair<llvm::Value*, llvm::Value*> Emitter::decodeDictStringKeyAt(
     auto* memcpyFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
     auto* callocFn = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-    uint64_t strSz = module_->getDataLayout().getTypeAllocSize(stringType());
+    uint64_t strSz = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
     llvm::Value* kpPtr = builder_.CreateGEP(ptrTy(), keysArr, idx);
     llvm::Value* kp    = builder_.CreateLoad(ptrTy(), kpPtr);
     llvm::Value* lpPtr = builder_.CreateGEP(i64(), lensArr, idx);
@@ -13330,11 +13330,11 @@ std::pair<llvm::Value*, llvm::Value*> Emitter::decodeDictStringKeyAt(
     llvm::Value* strObj = builder_.CreateCall(callocFn,
         {builder_.getInt64(1), builder_.getInt64((int64_t)strSz)});
     builder_.CreateStore(dataCpy,
-        builder_.CreateStructGEP(stringType(), strObj, 0));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 0));
     builder_.CreateStore(kl,
-        builder_.CreateStructGEP(stringType(), strObj, 1));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 1));
     builder_.CreateStore(kwB,
-        builder_.CreateStructGEP(stringType(), strObj, 2));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 2));
     initStringRc(strObj);
     strObj = builder_.CreateSelect(keyAbsent,
                                    llvm::ConstantPointerNull::get(ptrTy()),
@@ -14485,7 +14485,7 @@ bool Emitter::lowerDictDrainFor(const ast::ForStmt& fs) {
             // lowerDictEntryFor's string-key decode.
             auto* callocFn  = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
             auto* i8Ty      = llvm::Type::getInt8Ty(llvm_);
-            uint64_t strSz  = module_->getDataLayout().getTypeAllocSize(stringType());
+            uint64_t strSz  = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
             // rawKeyPtr is char*; key_len_out holds the CODE-POINT count and
             // key_w_out the storage width (fix #4499). The comment here used to
             // read "the byte length" — that was the #4499 defect stated in a
@@ -14502,11 +14502,11 @@ bool Emitter::lowerDictDrainFor(const ast::ForStmt& fs) {
             llvm::Value* strObj = builder_.CreateCall(callocFn,
                 {builder_.getInt64(1), builder_.getInt64((int64_t)strSz)});
             builder_.CreateStore(rawKeyPtr,
-                builder_.CreateStructGEP(stringType(), strObj, 0));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 0));
             builder_.CreateStore(kl,
-                builder_.CreateStructGEP(stringType(), strObj, 1));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 1));
             builder_.CreateStore(kw,
-                builder_.CreateStructGEP(stringType(), strObj, 2));
+                builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 2));
             initStringRc(strObj);
             keyDecoded = strObj;
         } else if (useGen) {

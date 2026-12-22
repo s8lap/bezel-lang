@@ -31,6 +31,7 @@
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend.hpp"
 #include "codegen/RuntimeFunctions.hpp"
+#include "codegen/RuntimeTypes.hpp"
 #include "codegen/SlotSubst.hpp"
 #include "codegen/SymbolQueries.hpp"
 #include "codegen/LlvmBackend_FnSlotSink.hpp"  // #9543: the function-value slot SINK KINDS and their one pairing predicate
@@ -1837,6 +1838,7 @@ private:
     llvm::LLVMContext& llvm_;
     std::unique_ptr<llvm::Module> module_;
     RuntimeFunctions runtime_;
+    RuntimeTypes runtimeTypes_;
     // Sequence numbers for the backend-synthesized internal functions and
     // types (`lam$N`, `thunk$N`, `async.lambda.N`, ...). PER EMITTER, i.e. per
     // compilation, so the emitted names — and therefore the object bytes — are
@@ -5795,29 +5797,6 @@ private:
     std::unordered_map<const sema::ExternDeclSymbol*, llvm::Function*>
         externFns_;
 
-    // CG27a: string runtime — %bz_string = { ptr, i64 } (data, length).
-    // Literals are materialized as private global constants; concatenation
-    // allocates via malloc/memcpy. All string variables are ptr-typed (§4.6).
-    llvm::StructType* stringStructTy_ = nullptr;
-    // §4.4 (fix #521): decimal value struct { i32 lo32, i32 mid32, i32 hi32, i32 flags }.
-    llvm::StructType* decimalStructTy_ = nullptr;
-    // per stdlib §2.6: Guid value-type struct { i64 lo, i64 hi }.
-    llvm::StructType* guidStructTy_ = nullptr;
-    // fix #499 / §9.8: Range<T> value struct { i64 start, i64 end, i64 step, i8 flags }.
-    // flags bit 0 = IsEndInclusive (1 = inclusive `..`, 0 = half-open `..<`).
-    llvm::StructType* rangeStructTy_ = nullptr;
-    // §4.15: ArraySpan<T>/ReadOnlyArraySpan<T> value struct { ptr source, i32 start, i32 length }.
-    // Both writable and read-only spans share the same LLVM layout (per §4.15).
-    llvm::StructType* arraySpanStructTy_ = nullptr;
-    // §2.15 / issue #687: JsonOptions value struct
-    // { i1 Indented, i32 IndentWidth, i1 AllowTrailingCommas,
-    //   i1 IgnoreUnknownFields, i32 MaxDepth }.
-    llvm::StructType* jsonOptionsStructTy_ = nullptr;
-    // #422 / #672 / §27.5 / §28.9: the closure-cell type
-    // { ptr fn, ptr env, i64 rc, ptr envdtor }.
-    // envdtor (field 3, off 24) is a per-lambda typed disposal function emitted
-    // beside the trampoline (#672 foundation); null = no env disposal (back-compat).
-    llvm::StructType* closureCellTy_ = nullptr;
     // fix #5978: per-module function-type descriptors, keyed by
     // fnSigIdentityKey; and the cell the most recent producer built, consumed
     // by the forming expression's `lowerExpr` frame. A WeakVH, so an erased
@@ -6986,70 +6965,6 @@ private:
         return false;
     }
 
-    // §4.6: lazily get (or create) the %bz_string struct type.
-    // Layout: { ptr data, i64 length, i8 width, i64 rc }
-    //   data  : pointer to the code-point array (elements are width bytes each)
-    //   length: number of Unicode code points (NOT bytes)
-    //   width : bytes per code point — 1 (≤U+00FF), 2 (≤U+FFFF), or 4 (full)
-    //   rc    : #422 reference count — 1 at every heap producer (the producer's
-    //           reference); SENTINEL (INT64_MAX) on literal/global strings so
-    //           retain/release are no-ops and a constant is never freed. Field 3
-    //           was appended AFTER width so fields 0/1/2 keep their StructGEP
-    //           indices and the runtime's raw byte offsets (0/8/16) are unmoved.
-    // This is the Python PEP 393 / Bezel §4.6 "per-string storage width" model.
-    llvm::StructType* stringType() {
-        if (!stringStructTy_)
-            stringStructTy_ = llvm::StructType::create(
-                llvm_, {ptrTy(), i64(), llvm::Type::getInt8Ty(llvm_), i64()},
-                "bz.string");
-        return stringStructTy_;
-    }
-
-    // per stdlib §2.6: Guid is a 128-bit value type represented as { i64 lo, i64 hi }.
-    // Passed by pointer to runtime functions (bz_guid_t*); in LLVM IR a Guid-typed
-    // §4.4 (fix #521): decimal value struct { i32 lo32, i32 mid32, i32 hi32, i32 flags }.
-    // .NET-compatible layout: 96-bit mantissa (lo/mid/hi) + scale (bits 16..23 of flags)
-    // + sign (bit 31 of flags).  16 bytes total.  All runtime functions receive a ptr.
-    llvm::StructType* decimalStructType() {
-        if (!decimalStructTy_)
-            decimalStructTy_ = llvm::StructType::create(
-                llvm_, {i32(), i32(), i32(), i32()}, "bz.decimal");
-        return decimalStructTy_;
-    }
-
-    // local is stored in an alloca of guidStructType(), and the address is passed to
-    // the runtime call.
-    llvm::StructType* guidStructType() {
-        if (!guidStructTy_)
-            guidStructTy_ = llvm::StructType::create(
-                llvm_, {i64(), i64()}, "bz.guid");
-        return guidStructTy_;
-    }
-
-    // fix #499 / §9.8: Range<T> value struct { i64 start, i64 end, i64 step, i8 flags }.
-    // Field layout:
-    //   0: i64  start  (lo bound; 0 if open-ended on the low side)
-    //   1: i64  end    (hi bound; 0 if open-ended on the high side)
-    //   2: i64  step   (default 1; signed; negative means descending — §16.4)
-    //   3: i8   flags  (bit 0 = IsEndInclusive; bit 1 = startOpen; bit 2 = endOpen)
-    llvm::StructType* rangeStructType() {
-        if (!rangeStructTy_)
-            rangeStructTy_ = llvm::StructType::create(
-                llvm_,
-                {i64(), i64(), i64(), llvm::Type::getInt8Ty(llvm_)},
-                "bz.range");
-        return rangeStructTy_;
-    }
-
-    // §4.15: ArraySpan<T>/ReadOnlyArraySpan<T> value struct { ptr source, i32 start, i32 length }.
-    // The element type T determines only the element-access stride, not the struct layout.
-    llvm::StructType* arraySpanStructType() {
-        if (!arraySpanStructTy_)
-            arraySpanStructTy_ = llvm::StructType::create(
-                llvm_, {ptrTy(), i32(), i32()}, "bz.arrayspan");
-        return arraySpanStructTy_;
-    }
-
     // §4.14 / §4.15: test whether a TypeRef is one of the span-like value types
     // that share the bz.arrayspan layout { ptr source, i32 start, i32 length }.
     // Covers the borrowing spans over Array<T> (ArraySpan/ReadOnlyArraySpan,
@@ -7130,7 +7045,7 @@ private:
 
     // §4.15: extract the `Source` array pointer (field 0) from a lowered span struct value.
     llvm::Value* spanSource(llvm::Value* spanVal) {
-        auto* st = arraySpanStructType();
+        auto* st = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(spanVal, slot);
         llvm::Value* ptr = builder_.CreateLoad(ptrTy(),
@@ -7140,7 +7055,7 @@ private:
 
     // §4.15: extract the `Start` offset (field 1) from a lowered span struct value, as i32.
     llvm::Value* spanStart(llvm::Value* spanVal) {
-        auto* st = arraySpanStructType();
+        auto* st = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(spanVal, slot);
         return builder_.CreateLoad(i32(), builder_.CreateStructGEP(st, slot, 1));
@@ -7148,7 +7063,7 @@ private:
 
     // §4.15: extract the `Length` field (field 2) from a lowered span struct value, as i32.
     llvm::Value* spanLength(llvm::Value* spanVal) {
-        auto* st = arraySpanStructType();
+        auto* st = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(spanVal, slot);
         return builder_.CreateLoad(i32(), builder_.CreateStructGEP(st, slot, 2));
@@ -7157,7 +7072,7 @@ private:
     // §4.15: build an ArraySpan struct value { source, start, length }.
     llvm::Value* buildArraySpan(llvm::Value* source, llvm::Value* start,
                                 llvm::Value* length) {
-        auto* st = arraySpanStructType();
+        auto* st = runtimeTypes_.arraySpanStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(llvm::ConstantAggregateZero::get(st), slot);
         builder_.CreateStore(source, builder_.CreateStructGEP(st, slot, 0));
@@ -7166,25 +7081,11 @@ private:
         return builder_.CreateLoad(st, slot, "span.val");
     }
 
-    // §2.15 / issue #687: JsonOptions value struct.
-    // Layout: { i1 Indented, i32 IndentWidth, i1 AllowTrailingCommas,
-    //           i1 IgnoreUnknownFields, i32 MaxDepth }
-    // Field indices:  0=Indented, 1=IndentWidth, 2=AllowTrailingCommas,
-    //                 3=IgnoreUnknownFields, 4=MaxDepth
-    llvm::StructType* jsonOptionsStructType() {
-        if (!jsonOptionsStructTy_)
-            jsonOptionsStructTy_ = llvm::StructType::create(
-                llvm_,
-                {i1(), i32(), i1(), i1(), i32()},
-                "bz.json_options");
-        return jsonOptionsStructTy_;
-    }
-
     // §2.15 / #687: helpers to extract the individual JsonOptions fields from
     // a lowered JsonOptions struct value (held in a register or an alloca slot).
     // Each helper stores the struct into a temp alloca and GEPs the field.
     llvm::Value* jsonOptIndented(llvm::Value* opts) {
-        auto* st = jsonOptionsStructType();
+        auto* st = runtimeTypes_.jsonOptionsStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(opts, slot);
         llvm::Value* v = builder_.CreateLoad(i1(),
@@ -7192,14 +7093,14 @@ private:
         return builder_.CreateZExt(v, i8(), "jopt.indented8");
     }
     llvm::Value* jsonOptIndentWidth(llvm::Value* opts) {
-        auto* st = jsonOptionsStructType();
+        auto* st = runtimeTypes_.jsonOptionsStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(opts, slot);
         return builder_.CreateLoad(i32(),
             builder_.CreateStructGEP(st, slot, 1), "jopt.iwidth");
     }
     llvm::Value* jsonOptAllowTrailing(llvm::Value* opts) {
-        auto* st = jsonOptionsStructType();
+        auto* st = runtimeTypes_.jsonOptionsStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(opts, slot);
         llvm::Value* v = builder_.CreateLoad(i1(),
@@ -7207,7 +7108,7 @@ private:
         return builder_.CreateZExt(v, i8(), "jopt.trailing8");
     }
     llvm::Value* jsonOptIgnoreUnknown(llvm::Value* opts) {
-        auto* st = jsonOptionsStructType();
+        auto* st = runtimeTypes_.jsonOptionsStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(opts, slot);
         llvm::Value* v = builder_.CreateLoad(i1(),
@@ -7215,7 +7116,7 @@ private:
         return builder_.CreateZExt(v, i8(), "jopt.ignunk8");
     }
     llvm::Value* jsonOptMaxDepth(llvm::Value* opts) {
-        auto* st = jsonOptionsStructType();
+        auto* st = runtimeTypes_.jsonOptionsStructType();
         auto* slot = entryAlloca(st);
         builder_.CreateStore(opts, slot);
         return builder_.CreateLoad(i32(),
@@ -7262,7 +7163,7 @@ private:
     // load when no co-owner exists.
     void initStringRc(llvm::Value* strObj) {
         builder_.CreateStore(llvm::ConstantInt::get(i64(), 1),
-                             builder_.CreateStructGEP(stringType(), strObj, 3));
+                             builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 3));
         builder_.CreateCall(runtime_.declare("bz_string_born",
                                              llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                             {strObj});
@@ -7492,44 +7393,6 @@ private:
         return pinned;
     }
 
-    // #422 / #672 / §27.5 / §28.9 / §27.7.1 (#1544) / #4475 (§28.2): the
-    // closure-cell heap layout —
-    //   { ptr fn (off 0), ptr env (off 8), i64 rc (off 16), ptr envdtor (off 24),
-    //     i64 kind (off 32), i8 disposed (off 40) }
-    //   = 48 bytes (LLVM may pad the tail to 8-byte alignment = 48 bytes),
-    // followed (fix #5978) by the OBJECT-VIEW header
-    //   { ptr vtable (off 48, field 6), ptr sig (off 56, field 7) } = 64 bytes.
-    // A function value held at `Object` is the address of field 6, whose word
-    // 0 is the runtime's shared `bz_fnval_vtable` and whose word 1 is the
-    // descriptor of the function type the value was formed at (see
-    // fnValToObjectView / fnSigDescriptorFor below, and
-    // bezel_runtime_internal.hpp's BZ_CLOSURE_OBJVIEW_OFFSET, which must agree
-    // with field 6's offset). A function-TYPED reference is still the cell
-    // base, so no reader of fields 0-5 changes.
-    // fn (off 0) and env (off 8) keep the offsets the existing closure-call sites
-    // use (fn at offset 0, env at GEP index 1); rc (field index 2, off 16) is
-    // unchanged; envdtor (field index 3, off 24) is the #672 typed env-disposer;
-    // kind (field index 4, off 32) is the §27.7.1 FnValKind tag, consulted only
-    // by bz_closure_value_equals / bz_closure_same (never by retain/release).
-    // The values MUST agree with bezel_runtime_internal.hpp's BZ_FVK_*
-    // constants. disposed (field index 5, off 40, #4475) is the §28.2
-    // use-after-dispose flag: 0 by default (calloc zero-fill), set to 1 by
-    // bz_closure_mark_disposed on an explicit `c.Dispose()` (codegen only,
-    // under --checked-disposal), read at the closure-invoke guard site.
-    // Every closure-cell producer calloc's this size and stores rc := 1,
-    // envdtor := null, kind := the producer-appropriate FnValKind, and
-    // disposed := 0 (calloc zero-fill; explicit initClosureDisposed() is
-    // provided as documentation).
-    enum FnValKind : int64_t {
-        // Lambda or value-shaped-receiver (record/enum/primitive) ref: equals
-        // only itself (reference identity on the cell). §27.7.1 first & third.
-        FVK_REF_IDENTITY = 0,
-        // Class/interface-receiver method/property ref: same fn + same receiver.
-        // §27.7.1 second ("guaranteed equal" across re-evaluations).
-        FVK_FN_PLUS_RECV = 1,
-        // Static / unbound-extension method/property ref: same fn. §27.7.1 second.
-        FVK_FN_ONLY = 2,
-    };
     // fix #9883 / #10165 / #10166 / #10167 (§27.7.1, v0.361): a symbol that
     // is a pure function of `key`, `prefix` + `key` with every byte outside
     // [0-9A-Za-z_.] hex-escaped as `$hh` (the `btd$builtin$` spelling), so it
@@ -7562,22 +7425,12 @@ private:
     // overloads sharing one symbol stem stay two keys.
     std::string methodRefIdentityKey(sema::MethodSymbol* ms);
 
-    llvm::StructType* closureCellType() {
-        if (!closureCellTy_)
-            closureCellTy_ = llvm::StructType::create(
-                llvm_,
-                {ptrTy(), ptrTy(), i64(), ptrTy(), i64(),
-                 llvm::Type::getInt8Ty(llvm_), ptrTy(), ptrTy()},
-                "bz.closure");
-        return closureCellTy_;
-    }
-
     // #422: store rc := 1 into a freshly calloc'd closure cell (field index 2).
     // The producer holds the first reference (§28.9 runtime-managed lifetime).
     void initClosureRc(llvm::Value* cellObj) {
         builder_.CreateStore(
             llvm::ConstantInt::get(i64(), 1),
-            builder_.CreateStructGEP(closureCellType(), cellObj, 2));
+            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 2));
     }
 
     // #672: store envdtor := null into a freshly calloc'd closure cell (field 3).
@@ -7589,7 +7442,7 @@ private:
     void initClosureEnvdtor(llvm::Value* cellObj) {
         builder_.CreateStore(
             llvm::ConstantPointerNull::get(ptrTy()),
-            builder_.CreateStructGEP(closureCellType(), cellObj, 3));
+            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 3));
     }
 
     // §27.7.1 (#1544): store the function-value KIND tag into a freshly calloc'd
@@ -7600,7 +7453,7 @@ private:
     void initClosureKind(llvm::Value* cellObj, FnValKind kind) {
         builder_.CreateStore(
             llvm::ConstantInt::get(i64(), static_cast<int64_t>(kind)),
-            builder_.CreateStructGEP(closureCellType(), cellObj, 4));
+            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 4));
     }
 
     // fix #5978 (§8.1 "function types reaching `Object` ... via their
@@ -7636,10 +7489,10 @@ private:
     void initClosureObjectHeader(llvm::Value* cellObj) {
         builder_.CreateStore(
             fnValVtable(),
-            builder_.CreateStructGEP(closureCellType(), cellObj, 6));
+            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 6));
         builder_.CreateStore(
             fnSigDescriptorFor(nullptr),
-            builder_.CreateStructGEP(closureCellType(), cellObj, 7));
+            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 7));
         lastFreshFnCell_ = cellObj;
     }
 
@@ -7652,7 +7505,7 @@ private:
             return;
         builder_.CreateStore(
             fnSigDescriptorFor(formedTy),
-            builder_.CreateStructGEP(closureCellType(), cellObj, 7));
+            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 7));
     }
 
     // fix #5978 (§8.1, v0.338): a function-typed reference (the cell base)
@@ -8613,20 +8466,20 @@ private:
 
     // Load the data pointer (field 0) from a bz_string pointer.
     llvm::Value* loadStringData(llvm::Value* strPtr) {
-        llvm::Value* p = builder_.CreateStructGEP(stringType(), strPtr, 0);
+        llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 0);
         return builder_.CreateLoad(ptrTy(), p, "str.data");
     }
 
     // Load the code-point count (field 1) from a bz_string pointer.
     llvm::Value* loadStringLen(llvm::Value* strPtr) {
-        llvm::Value* p = builder_.CreateStructGEP(stringType(), strPtr, 1);
+        llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 1);
         return builder_.CreateLoad(i64(), p, "str.len");
     }
 
     // Load the per-code-point byte width (field 2) from a bz_string pointer.
     llvm::Value* loadStringWidth(llvm::Value* strPtr) {
         auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-        llvm::Value* p = builder_.CreateStructGEP(stringType(), strPtr, 2);
+        llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 2);
         return builder_.CreateLoad(i8Ty, p, "str.width");
     }
 
@@ -8657,8 +8510,8 @@ private:
     // and it makes the absent-key encoding identical at every string-key site
     // rather than dependent on each site's ability to recover `K`.
     llvm::Value* dictStringKeyOperand(llvm::Value* strPtr) {
-        llvm::Value* absent = entryAlloca(stringType());
-        builder_.CreateStore(llvm::Constant::getNullValue(stringType()), absent);
+        llvm::Value* absent = entryAlloca(runtimeTypes_.stringType());
+        builder_.CreateStore(llvm::Constant::getNullValue(runtimeTypes_.stringType()), absent);
         return builder_.CreateSelect(builder_.CreateIsNull(strPtr, "key.absent"),
                                      absent, strPtr, "key.sel");
     }
@@ -9663,7 +9516,7 @@ private:
         if (st->getElementType(0) != nullablePrimHasValTy()) return nullptr;
         llvm::Type* pay = st->getElementType(1);
         if (pay->isIntegerTy() || pay->isFloatingPointTy() ||
-            pay == decimalStructType())
+            pay == runtimeTypes_.decimalStructType())
             return pay;
         return nullptr;
     }
@@ -14036,72 +13889,6 @@ private:
     llvm::Value* emitStringGuardedIsA(llvm::Value* scrut,
                                       llvm::GlobalVariable* desc,
                                       const sema::TypeRef* scrutTy);
-
-    // §31.4 (v0.162/v0.163) built-in exception object layout. A directly-
-    // constructed built-in exception (rt->declaration == null) is a single
-    // calloc'd block whose slots are, at these fixed byte offsets:
-    //   [0]  vtable ptr
-    //   [8]  Message      — bz_string*  (null → "")
-    //   [16] InnerException — TypeInitializationException only (§22.13); other
-    //        types leave it null. Kept at its historical offset so the TIE
-    //        wrapper and the InnerException getter are unchanged.
-    //   [24] CauseChain   — bz_array_t* of ExceptionInfo (null → empty), the
-    //        #811 snapshot built by the (message, cause) constructor.
-    //   [32] ParamName    — bz_string* (ArgumentException; null when absent).
-    //   [40] SupersededChain — bz_array_t* of ExceptionInfo (null → empty),
-    //        the §31.2 record-before-drop chain: every exception this one
-    //        SUPERSEDED, earliest first (§31.4). Runtime-populated exactly as
-    //        StackTrace is — no constructor populates or accepts it.
-    // The block is a uniform kExcObjSize bytes for every built-in exception so
-    // the base-Exception getters (CauseChain at 24) read a valid slot on any of
-    // them; calloc zeroes the unused slots. Growing (never moving) the block
-    // keeps every existing read (Message@8, InnerException@16) intact.
-    //
-    // fix #3261 (§31.2 / §31.4, v0.357): the SupersededChain slot is ADDED at
-    // 40, so the block grows 40 → 48 bytes. Growing (never moving) keeps every
-    // existing offset intact — the same discipline the InnerException slot's
-    // addition used. A user class deriving from a built-in exception mirrors
-    // the SAME header (classStruct / LlvmBackend_Layout.cpp), so its
-    // SupersededChain lands at byte 40 too and its disposed flag moves from
-    // slot 5 to slot 6.
-    // fix #2337 (stdlib §2.15 Errors, v0.360): SerializationException's
-    // declared fault-location surface `Offset: long?` / `Line: int?` /
-    // `Column: int?` is ADDED at 48 / 56 / 60 (block 48 → 64). Each slot holds
-    // the value's non-null encoding — Offset+1 (an i64; offsets are >= 0) and
-    // the 1-based Line / Column (i32s) — so calloc's zero is `null`, which is
-    // what every non-SerializationException instance and every write-side
-    // SerializationException carries. User subclasses mirror both 8-byte slots
-    // and their disposed flag moves from slot 6 to slot 8.
-    //
-    // fix #10389 (§28.2 / §31.4, v0.361): the per-instance DISPOSED FLAG is
-    // ADDED at byte 64, so the block grows 64 → 72 bytes. §28.2 requires it
-    // ("idempotent disposal implies a per-instance disposed flag … the check
-    // itself is a flag test on member entry"), and the uniform built-in
-    // exception block had NO such byte at all — the flag existed only for a
-    // USER class (disposedFlagIndex: slot 1, or slot 8 for a class deriving
-    // from a built-in exception), so no member entry on a directly-constructed
-    // built-in exception could be guarded. Growing (never moving) keeps every
-    // existing offset intact, the same discipline the InnerException,
-    // SupersededChain and SerializationException slot additions used.
-    //
-    // BYTE 64 IS ALSO WHERE A USER SUBCLASS'S FLAG ALREADY IS. `classStruct`
-    // (LlvmBackend_Layout.cpp) mirrors the header as [1]Message [2]Inner
-    // [3]Cause [4]Param [5]Superseded [6]Offset(i64) [7]Line+Column(i64)
-    // and then the flag at slot 8 — i.e. at byte 8*8 = 64. So the two
-    // layouts agree on the flag's byte, and one guard reads it for both a
-    // built-in exception and a user subclass reached through a built-in-typed
-    // receiver. The block's own size grows to 72 so the flag byte is INSIDE
-    // the allocation (calloc zeroes it: 0 = not disposed).
-    static constexpr int64_t kExcObjSize        = 72;
-    static constexpr int64_t kExcMsgOffset      = 8;
-    static constexpr int64_t kExcInnerOffset    = 16;
-    static constexpr int64_t kExcCauseOffset    = 24;
-    static constexpr int64_t kExcParamOffset    = 32;
-    static constexpr int64_t kExcSupersededOffset = 40;
-    static constexpr int64_t kExcSerOffsetOffset  = 48;  // i64, Offset+1
-    static constexpr int64_t kExcSerLineOffset    = 56;  // i32, Line
-    static constexpr int64_t kExcSerColumnOffset  = 60;  // i32, Column
-    static constexpr int64_t kExcDisposedOffset  = 64;  // i8, §28.2 flag
 
     // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY backstop for
     // a BUILT-IN exception receiver — the flag test on member entry that

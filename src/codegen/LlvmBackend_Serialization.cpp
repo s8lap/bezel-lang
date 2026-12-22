@@ -691,7 +691,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
             // §2.14 / #665: WriteDecimal — pass the 16-byte {i32×4} struct by
             // pointer to bz_binser_write_decimal (wire format: 4×u32 LE).
             // Spill the struct value to an alloca so we can pass its address.
-            llvm::AllocaInst* decSlot = entryAlloca(decimalStructType());
+            llvm::AllocaInst* decSlot = entryAlloca(runtimeTypes_.decimalStructType());
             builder_.CreateStore(val, decSlot);
             auto* fn = runtime_.declare("bz_binser_write_decimal", voidTy,
                                         {ptrTy(), ptrTy()});
@@ -1925,7 +1925,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             emitPendingCheck();
             // decPtr is a ptr to a 16-byte {i32×4} struct on the runtime stack.
             // Load the decimal value via the pointer.
-            llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+            llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
             {
                 // Load from runtime-returned ptr only if non-null; otherwise
                 // leave the alloca zero-initialised (default(decimal) = 0).
@@ -1936,12 +1936,12 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 builder_.CreateCondBr(isNull, endBB, loadBB);
                 builder_.SetInsertPoint(loadBB);
                 llvm::Value* decVal = builder_.CreateLoad(
-                    decimalStructType(), decPtr, "deser.decv");
+                    runtimeTypes_.decimalStructType(), decPtr, "deser.decv");
                 builder_.CreateStore(decVal, slot);
                 builder_.CreateBr(endBB);
                 builder_.SetInsertPoint(endBB);
             }
-            return builder_.CreateLoad(decimalStructType(), slot, "deser.dec");
+            return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "deser.dec");
         }
         case sema::PrimitiveType::String: {
             auto* fn = runtime_.declare("bz_binder_read_string", ptrTy(), {ptrTy()});
@@ -5157,9 +5157,9 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         // converted their argument to the §2.14 parameter's type; this one did
         // not, so the write surface was the one member §5.1's table reached
         // without a conversion.
-        llvm::Value* dec = agentConvertArg(v, decimalStructType(),
+        llvm::Value* dec = agentConvertArg(v, runtimeTypes_.decimalStructType(),
                                             isUnsignedTargetExpr(*call.args[0].value));
-        llvm::AllocaInst* decSlot = entryAlloca(decimalStructType());
+        llvm::AllocaInst* decSlot = entryAlloca(runtimeTypes_.decimalStructType());
         // The slot is written only when the value IS a decimal struct — the
         // shape check the arm always had, now applied to the CONVERTED value.
         // A source §5.1 does not admit (the CONCRETE receiver's call site is
@@ -5170,7 +5170,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         // `store double` into a `%bz.decimal` alloca — the module verifier
         // rejects that shape).  That hole is a SEPARATE defect (the missing
         // §5.1 check on the concrete receiver), reported as issue material.
-        if (dec->getType() == decimalStructType())
+        if (dec->getType() == runtimeTypes_.decimalStructType())
             builder_.CreateStore(dec, decSlot);
         auto* fn = runtime_.declare("bz_binser_write_decimal", voidTy,
                                     {ptrTy(), ptrTy()});
@@ -5243,9 +5243,9 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
         auto* fn = runtime_.declare("bz_binder_read_decimal", ptrTy(), {ptrTy()});
         llvm::Value* decPtr = builder_.CreateCall(fn, {der}, "der.decptr");
         emitPendingCheck();
-        llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+        llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
         builder_.CreateStore(
-            llvm::Constant::getNullValue(decimalStructType()), slot);
+            llvm::Constant::getNullValue(runtimeTypes_.decimalStructType()), slot);
         llvm::Value* isNull = builder_.CreateICmpEQ(
             decPtr, llvm::ConstantPointerNull::get(ptrTy()), "der.dec.null");
         auto* loadBB = llvm::BasicBlock::Create(llvm_, "der.dec.load", currentFn_);
@@ -5253,10 +5253,10 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
         builder_.CreateCondBr(isNull, endBB, loadBB);
         builder_.SetInsertPoint(loadBB);
         builder_.CreateStore(
-            builder_.CreateLoad(decimalStructType(), decPtr, "der.decv"), slot);
+            builder_.CreateLoad(runtimeTypes_.decimalStructType(), decPtr, "der.decv"), slot);
         builder_.CreateBr(endBB);
         builder_.SetInsertPoint(endBB);
-        return builder_.CreateLoad(decimalStructType(), slot, "der.dec");
+        return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "der.dec");
     }
     if (methodName == "ReadBool" && call.args.empty()) {
         auto* fn = runtime_.declare("bz_binder_read_bool", i8(), {ptrTy()});

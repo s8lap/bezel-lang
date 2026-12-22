@@ -2096,7 +2096,7 @@ llvm::Value* Emitter::lowerFloatLiteralAtType(
         // Call the runtime parse function directly (declared at top of file).
         uint32_t dec[4] = {0, 0, 0, 0};
         bz_decimal_parse_cstr(digits.c_str(), dec, nullptr, nullptr);
-        llvm::StructType* dst = decimalStructType();
+        llvm::StructType* dst = runtimeTypes_.decimalStructType();
         return llvm::ConstantStruct::get(dst, {
             llvm::ConstantInt::get(i32(), dec[0]),
             llvm::ConstantInt::get(i32(), dec[1]),
@@ -3726,7 +3726,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // handled elsewhere and bypass this; this path only fires when the RangeExpr
     // is lowered as a general expression (initializer of a local, etc.).
     if (auto* re = dynamic_cast<const ast::RangeExpr*>(&e)) {
-        auto* sty = rangeStructType();
+        auto* sty = runtimeTypes_.rangeStructType();
         // fix #10744 (§16.1, §5.1, v0.361): an UNSIGNED endpoint that §5.1
         // WIDENS to the range's element type (`u: uint` at a `Range<long>`
         // declared location) is zero-extended into the i64 slot — a
@@ -4778,7 +4778,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     lowerExpr(*call->args[0].value);
                                 if (!fmtVal) return nullptr;
                                 llvm::AllocaInst* dslot =
-                                    entryAlloca(decimalStructType());
+                                    entryAlloca(runtimeTypes_.decimalStructType());
                                 builder_.CreateStore(recv, dslot);
                                 auto* fn = runtime_.declare("bz_decimal_to_string_fmt",
                                                             ptrTy(), {ptrTy(), ptrTy()});
@@ -5001,16 +5001,16 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     builder_.CreateStore(
                                         llvm::ConstantInt::get(i8Ty, 0), np);
                                     uint64_t strBytes = module_->getDataLayout()
-                                        .getTypeAllocSize(stringType());
+                                        .getTypeAllocSize(runtimeTypes_.stringType());
                                     llvm::Value* so = builder_.CreateCall(
                                         mallocFn, {builder_.getInt64(strBytes)}, "ts.obj");
                                     builder_.CreateStore(
-                                        dc, builder_.CreateStructGEP(stringType(), so, 0));
+                                        dc, builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 0));
                                     builder_.CreateStore(
-                                        written, builder_.CreateStructGEP(stringType(), so, 1));
+                                        written, builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 1));
                                     builder_.CreateStore(
                                         llvm::ConstantInt::get(i8Ty, 1),
-                                        builder_.CreateStructGEP(stringType(), so, 2));
+                                        builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 2));
                                     initStringRc(so);  // #422: producer's reference, rc := 1
                                     return so;
                                 };
@@ -5059,16 +5059,16 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     for (llvm::Value* a : args) renderArgs.push_back(a);
                                     builder_.CreateCall(snpFn, renderArgs, "ts.xrender");
                                     uint64_t strBytes = module_->getDataLayout()
-                                        .getTypeAllocSize(stringType());
+                                        .getTypeAllocSize(runtimeTypes_.stringType());
                                     llvm::Value* so = builder_.CreateCall(
                                         mallocFn, {builder_.getInt64(strBytes)}, "ts.xobj");
                                     builder_.CreateStore(
-                                        dc, builder_.CreateStructGEP(stringType(), so, 0));
+                                        dc, builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 0));
                                     builder_.CreateStore(
-                                        l64, builder_.CreateStructGEP(stringType(), so, 1));
+                                        l64, builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 1));
                                     builder_.CreateStore(
                                         llvm::ConstantInt::get(i8Ty, 1),
-                                        builder_.CreateStructGEP(stringType(), so, 2));
+                                        builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 2));
                                     initStringRc(so);  // #422: producer's reference, rc := 1
                                     return so;
                                 };
@@ -6077,19 +6077,19 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                         builder_.CreateStore(
                                             llvm::ConstantInt::get(i8Ty, 0), np3);
                                         uint64_t sBytes2 = module_->getDataLayout()
-                                            .getTypeAllocSize(stringType());
+                                            .getTypeAllocSize(runtimeTypes_.stringType());
                                         llvm::Value* so2 = builder_.CreateCall(
                                             mallocFn2,
                                             {builder_.getInt64(sBytes2)}, "bn2.o");
                                         builder_.CreateStore(
                                             dc2,
-                                            builder_.CreateStructGEP(stringType(), so2, 0));
+                                            builder_.CreateStructGEP(runtimeTypes_.stringType(), so2, 0));
                                         builder_.CreateStore(
                                             phiLen,
-                                            builder_.CreateStructGEP(stringType(), so2, 1));
+                                            builder_.CreateStructGEP(runtimeTypes_.stringType(), so2, 1));
                                         builder_.CreateStore(
                                             llvm::ConstantInt::get(i8Ty, 1),
-                                            builder_.CreateStructGEP(stringType(), so2, 2));
+                                            builder_.CreateStructGEP(runtimeTypes_.stringType(), so2, 2));
                                         initStringRc(so2);
                                         // fix #7286: the binary rendering is
                                         // one arm of the radix dispatch, so
@@ -6670,7 +6670,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         // lowerPrimCastScalar still handles it, and this lane does
                         // not implement a conversion the spec forbids.
                         const bool decPayload =
-                            payload->getType() == decimalStructType();
+                            payload->getType() == runtimeTypes_.decimalStructType();
                         const bool decToInt =
                             decPayload && targetPt != P::Bool &&
                             ncdDstTy->isIntegerTy();
@@ -7060,7 +7060,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // The env block's address: the cell's env slot (index 1).
             llvm::Value* envPtr = builder_.CreateLoad(
                 ptrTy(),
-                builder_.CreateStructGEP(closureCellType(), cell, 1),
+                builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cell, 1),
                 "mref.env");
             // The per-shape env disposer: ONE function per receiver type
             // (the env's layout is the receiver's struct for every
@@ -7112,7 +7112,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // … and the env disposer drops it at the cell's last drop.
                 builder_.CreateStore(
                     dtorFn,
-                    builder_.CreateStructGEP(closureCellType(), cell, 3));
+                    builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cell, 3));
             }
         }
         };
@@ -9852,13 +9852,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         llvm::Value* len = builder_.CreateCall(strlenFn, {raw});
                         // Build bz.string from malloc'd C string (raw, len)
                         auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
-                        uint64_t strSz = module_->getDataLayout().getTypeAllocSize(stringType());
+                        uint64_t strSz = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
                         llvm::Value* strObj = builder_.CreateCall(callocFn2,
                             {builder_.getInt64(1), builder_.getInt64(strSz)});
-                        builder_.CreateStore(raw, builder_.CreateStructGEP(stringType(), strObj, 0));
-                        builder_.CreateStore(len, builder_.CreateStructGEP(stringType(), strObj, 1));
+                        builder_.CreateStore(raw, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 0));
+                        builder_.CreateStore(len, builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 1));
                         builder_.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(llvm_), 1),
-                            builder_.CreateStructGEP(stringType(), strObj, 2));
+                            builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 2));
                             initStringRc(strObj);  // #422: producer's reference, rc := 1
                         return strObj;
                     }
@@ -10293,10 +10293,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         llvm::Value* ov = lowerExpr(*ma->target);
                         if (!ov) return nullptr;
                         llvm::Value* payload =
-                            unwrapNarrowedNullable(ov, jsonOptionsStructType());
+                            unwrapNarrowedNullable(ov, runtimeTypes_.jsonOptionsStructType());
                         if (payload != ov) {
                             ov = payload;   // the tagged box -> its payload
-                        } else if (ov->getType() != jsonOptionsStructType()) {
+                        } else if (ov->getType() != runtimeTypes_.jsonOptionsStructType()) {
                             // Neither the tagged box nor the bare payload —
                             // decline rather than extract a component out of
                             // an aggregate this arm does not recognise.
@@ -10463,11 +10463,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 }
                 // stdlib §2.6: Guid.Empty — the all-zero Guid (static readonly property).
                 if (builtinRecv2 && id2->name == "Guid" && ma->member == "Empty") {
-                    return llvm::ConstantAggregateZero::get(guidStructType());
+                    return llvm::ConstantAggregateZero::get(runtimeTypes_.guidStructType());
                 }
                 // stdlib §9.3 / fix #521: Decimal static constants.
                 if (id2->name == "Decimal" || id2->name == "decimal") {  // §5: both spellings (spec L243)
-                    llvm::StructType* dst = decimalStructType();
+                    llvm::StructType* dst = runtimeTypes_.decimalStructType();
                     const auto& mbr = ma->member;
                     if (mbr == "Zero")
                         return llvm::ConstantAggregateZero::get(dst);
@@ -12283,18 +12283,18 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     llvm::Value* kwid =
                                         builder_.CreateLoad(i8Ty2, wSlot, "sp.kw");
                                     uint64_t strSz2 = module_->getDataLayout()
-                                        .getTypeAllocSize(stringType());
+                                        .getTypeAllocSize(runtimeTypes_.stringType());
                                     auto* callocFn2 = runtime_.declare("calloc", ptrTy(),
                                         {i64(), i64()});
                                     llvm::Value* sObj = builder_.CreateCall(
                                         callocFn2, {builder_.getInt64(1),
                                                     builder_.getInt64((int64_t)strSz2)});
                                     builder_.CreateStore(kdata,
-                                        builder_.CreateStructGEP(stringType(),sObj,0));
+                                        builder_.CreateStructGEP(runtimeTypes_.stringType(),sObj,0));
                                     builder_.CreateStore(klen,
-                                        builder_.CreateStructGEP(stringType(),sObj,1));
+                                        builder_.CreateStructGEP(runtimeTypes_.stringType(),sObj,1));
                                     builder_.CreateStore(kwid,
-                                        builder_.CreateStructGEP(stringType(),sObj,2));
+                                        builder_.CreateStructGEP(runtimeTypes_.stringType(),sObj,2));
                                     initStringRc(sObj);
                                     return sObj;
                                 }
@@ -15150,7 +15150,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 if (isInterfaceInstanceMethod(emitMs))
                     builder_.CreateStore(
                         boxReceiverEnvdtor(),
-                        builder_.CreateStructGEP(closureCellType(), cell, 3));
+                        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cell, 3));
             }
             // fix #7518 (§27.6 / §28.9, v0.355): a bound reference over a
             // `string` receiver captures the receiver BY COPY — §27.6: "by
@@ -15194,7 +15194,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         *module_, llvm_, llvm::Type::getVoidTy(llvm_), ptrTy(),
                         runtime_.declare("bz_string_release",
                                          llvm::Type::getVoidTy(llvm_), {ptrTy()})),
-                    builder_.CreateStructGEP(closureCellType(), cell, 3));
+                    builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cell, 3));
             }
             // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the capture
             // ownership — the receiver's payload is retained and the cell's
@@ -18175,7 +18175,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             (rTy && rTy->kind == sema::TypeRef::Kind::Primitive &&
              rTy->primitive == P::Decimal && rTy->nullable && !rUnwrapped);
         if (!eitherNullableDecimal && (lDec || rDec || resDec)) {
-            llvm::StructType* dst = decimalStructType();
+            llvm::StructType* dst = runtimeTypes_.decimalStructType();
             // Helper: promote value to decimal struct (alloca + runtime call).
             auto toDecSlot = [&](llvm::Value* v,
                                  const sema::TypeRef* ty) -> llvm::Value* {

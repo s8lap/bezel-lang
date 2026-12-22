@@ -124,7 +124,7 @@ llvm::Value* Emitter::erasedCollBackingIsTakeReversed(
     llvm::Value* nameStr = builder_.CreateLoad(ptrTy(), nameSlot);
     // nameStr[0] — the NUL-terminated C data of the rendered name.
     llvm::Value* nameData = builder_.CreateLoad(
-        ptrTy(), builder_.CreateStructGEP(stringType(), nameStr, 0));
+        ptrTy(), builder_.CreateStructGEP(runtimeTypes_.stringType(), nameStr, 0));
     auto* strncmpFn = runtime_.declare("strncmp", i32(), {ptrTy(), ptrTy(), i64()});
     llvm::Value* isFamily = nullptr;
     for (const char* head : {"Stack", "OwningStack"}) {

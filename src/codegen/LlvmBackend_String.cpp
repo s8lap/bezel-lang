@@ -202,16 +202,16 @@ llvm::Value* Emitter::emitStringSliceBytes(llvm::Value* self,
     llvm::Value* termPtr = builder_.CreateGEP(i8Ty, newData, byteLen, "slc.term");
     builder_.CreateCall(memsetFn, {termPtr, builder_.getInt32(0), width});
 
-    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(stringType());
+    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
     llvm::Value* newStr =
         builder_.CreateCall(mallocFn, {builder_.getInt64(strBytes)}, "slc.obj");
     builder_.CreateStore(newData,
-                         builder_.CreateStructGEP(stringType(), newStr, 0));
+                         builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 0));
     builder_.CreateStore(subLen,
-                         builder_.CreateStructGEP(stringType(), newStr, 1));
+                         builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 1));
     // Preserve the source width (§4.6 per-string storage width).
     builder_.CreateStore(builder_.CreateTrunc(width, i8Ty, "slc.w8"),
-                         builder_.CreateStructGEP(stringType(), newStr, 2));
+                         builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 2));
     initStringRc(newStr);  // #422: producer's reference, rc := 1
     return newStr;
 }
@@ -401,9 +401,9 @@ llvm::Value* Emitter::lowerStringLiteral(std::string_view text, bool verbatim) {
     // it the SENTINEL rc so bz_string_retain/release are no-ops and it is never
     // freed (§4.6 / recorded decision: statics carry a sentinel rc).
     llvm::Constant* strVal = llvm::ConstantStruct::get(
-        stringType(), {dataGV, lenC, widC, stringRcSentinel()});
+        runtimeTypes_.stringType(), {dataGV, lenC, widC, stringRcSentinel()});
     auto* strGV = new llvm::GlobalVariable(
-        *module_, stringType(), /*isConstant=*/true,
+        *module_, runtimeTypes_.stringType(), /*isConstant=*/true,
         llvm::GlobalValue::PrivateLinkage, strVal,
         ".bz.str." + std::to_string(id));
     return strGV;
@@ -639,12 +639,12 @@ llvm::Value* Emitter::emitStringConcat(llvm::Value* l, llvm::Value* r) {
     }
     builder_.CreateCall(memsetFn, {nulPtr, builder_.getInt32(0), maxW64});
     // Build the bz_string object.
-    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(stringType());
+    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
     llvm::Value* newStr = builder_.CreateCall(
         mallocFn, {builder_.getInt64(strBytes)}, "str.obj");
-    builder_.CreateStore(newData, builder_.CreateStructGEP(stringType(), newStr, 0));
-    builder_.CreateStore(total,   builder_.CreateStructGEP(stringType(), newStr, 1));
-    builder_.CreateStore(maxW8,   builder_.CreateStructGEP(stringType(), newStr, 2));
+    builder_.CreateStore(newData, builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 0));
+    builder_.CreateStore(total,   builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 1));
+    builder_.CreateStore(maxW8,   builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 2));
     initStringRc(newStr);  // #422: producer's reference, rc := 1
     return newStr;
 }
@@ -779,7 +779,7 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
                 return emitAlwaysFormatException();
             }
             if (bn == "Guid") {
-                llvm::StructType* gst = guidStructType();
+                llvm::StructType* gst = runtimeTypes_.guidStructType();
                 llvm::AllocaInst* slot = entryAlloca(gst);
                 llvm::Value* gv = val;
                 if (gv->getType()->isPointerTy())
@@ -843,7 +843,7 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
         if (!specOk)
             return emitAlwaysFormatException();  // §2.18 strict-fault
         llvm::Value* fmtStr = lowerStringLiteral("\"" + spec + "\"", false);
-        llvm::AllocaInst* dslot = entryAlloca(decimalStructType());
+        llvm::AllocaInst* dslot = entryAlloca(runtimeTypes_.decimalStructType());
         builder_.CreateStore(val, dslot);
         auto* fn = runtime_.declare("bz_decimal_to_string_fmt", ptrTy(),
                                     {ptrTy(), ptrTy()});
@@ -916,7 +916,7 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
         }
         if (!strVal || !strVal->getType()->isPointerTy()) return nullptr;
         llvm::Value* datPtr = builder_.CreateLoad(
-            ptrTy(), builder_.CreateStructGEP(stringType(), strVal, 0));
+            ptrTy(), builder_.CreateStructGEP(runtimeTypes_.stringType(), strVal, 0));
         llvm::Value* padded = emitSnprintfToString(snpFmt, datPtr);
         // fix #2661 (§18.5 / §28.9, v0.252): DISCHARGE the intermediate render.
         // `emitSnprintfToString` byte-copies `datPtr` into a fresh rc=1 string,
@@ -1142,7 +1142,7 @@ llvm::Value* Emitter::emitAlignOnly(llvm::Value* strVal, const std::string& spec
         ? ("%-" + std::to_string(w) + "s")
         : ("%" + std::to_string(w) + "s");
     llvm::Value* datPtr = builder_.CreateLoad(
-        ptrTy(), builder_.CreateStructGEP(stringType(), strVal, 0));
+        ptrTy(), builder_.CreateStructGEP(runtimeTypes_.stringType(), strVal, 0));
     return emitSnprintfToString(snpFmt, datPtr);
 }
 
@@ -1231,12 +1231,12 @@ llvm::Value* Emitter::emitSnprintfToString(const std::string& fmt,
     llvm::Value* dSz = builder_.CreateAdd(l64, builder_.getInt64(1));
     llvm::Value* dc = builder_.CreateCall(mallocFn, {dSz});
     builder_.CreateCall(snpFn, {dc, dSz, fmtGV, val});
-    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(stringType());
+    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
     llvm::Value* so = builder_.CreateCall(mallocFn, {builder_.getInt64(strBytes)});
-    builder_.CreateStore(dc, builder_.CreateStructGEP(stringType(), so, 0));
-    builder_.CreateStore(l64, builder_.CreateStructGEP(stringType(), so, 1));
+    builder_.CreateStore(dc, builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 0));
+    builder_.CreateStore(l64, builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 1));
     builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 1),
-                         builder_.CreateStructGEP(stringType(), so, 2));
+                         builder_.CreateStructGEP(runtimeTypes_.stringType(), so, 2));
                          initStringRc(so);  // #422: producer's reference, rc := 1
     return so;
 }
@@ -1264,7 +1264,7 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
 
     // §4.4 / fix #521: decimal.ToString() → call bz_decimal_to_string.
     if (prim == P::Decimal) {
-        llvm::StructType* dst = decimalStructType();
+        llvm::StructType* dst = runtimeTypes_.decimalStructType();
         llvm::AllocaInst* slot = entryAlloca(dst);
         builder_.CreateStore(val, slot);
         auto* fn = runtime_.declare("bz_decimal_to_string", ptrTy(), {ptrTy()});
@@ -1390,15 +1390,15 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
     builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 0), endPtr);
 
     // Build the bz_string object.
-    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(stringType());
+    uint64_t strBytes = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
     llvm::Value* newStr = builder_.CreateCall(
         mallocFn, {builder_.getInt64(strBytes)}, "str.ts.obj");
     builder_.CreateStore(dataCopy,
-        builder_.CreateStructGEP(stringType(), newStr, 0));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 0));
     builder_.CreateStore(builder_.CreateSExt(written, i64()),
-        builder_.CreateStructGEP(stringType(), newStr, 1));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 1));
     builder_.CreateStore(llvm::ConstantInt::get(llvm::Type::getInt8Ty(llvm_), 1),
-        builder_.CreateStructGEP(stringType(), newStr, 2));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), newStr, 2));
         initStringRc(newStr);  // #422: producer's reference, rc := 1
     return newStr;
 }
@@ -3516,15 +3516,15 @@ llvm::Value* Emitter::emitStringBuilderToString(llvm::Value* sb) {
     // #422: allocate the full header size (now 32 bytes incl. rc), not
     // a hardcoded 24 — writing rc into field 3 of a 24-byte block would
     // overflow. getTypeAllocSize is the single source of truth.
-    uint64_t sobjSz = module_->getDataLayout().getTypeAllocSize(stringType());
+    uint64_t sobjSz = module_->getDataLayout().getTypeAllocSize(runtimeTypes_.stringType());
     auto* sobj = builder_.CreateCall(
         callocFn(), {builder_.getInt64(1), builder_.getInt64((int64_t)sobjSz)});
     builder_.CreateStore(data,
-        builder_.CreateStructGEP(stringType(), sobj, 0));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), sobj, 0));
     builder_.CreateStore(len,
-        builder_.CreateStructGEP(stringType(), sobj, 1));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), sobj, 1));
     builder_.CreateStore(width,
-        builder_.CreateStructGEP(stringType(), sobj, 2));
+        builder_.CreateStructGEP(runtimeTypes_.stringType(), sobj, 2));
     initStringRc(sobj);  // #422: producer's reference, rc := 1
     return sobj;
 }
@@ -3989,7 +3989,7 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
             return builder_.CreateCall(fn, {ms}, "to.str");
         }
         if (bn == "Guid") {
-            llvm::StructType* gst = guidStructType();
+            llvm::StructType* gst = runtimeTypes_.guidStructType();
             llvm::AllocaInst* slot = entryAlloca(gst);
             llvm::Value* gv = val;
             if (gv->getType()->isPointerTy())
@@ -5485,7 +5485,7 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
     if (fieldTy && fieldTy->kind == sema::TypeRef::Kind::Primitive &&
         fieldTy->primitive == sema::PrimitiveType::Decimal &&
         !fieldTy->nullable) {
-        llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+        llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
         builder_.CreateStore(val, slot);
         auto* hashFn = runtime_.declare("bz_decimal_hash", i32(), {ptrTy()});
         return builder_.CreateCall(hashFn, {slot}, "dec.hash");

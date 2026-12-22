@@ -702,7 +702,7 @@ llvm::Value* Emitter::tryLowerEncodingCall(const ast::CallExpr& call) {
         llvm::Value* strPtr  = lowerExpr(*call.args[strArgIdx].value);
         llvm::Value* spanVal = lowerExpr(*call.args[spanArgIdx].value);
         if (!strPtr || !spanVal) return nullptr;
-        if (spanVal->getType() != arraySpanStructType()) {
+        if (spanVal->getType() != runtimeTypes_.arraySpanStructType()) {
             // The static type did not settle (or settled on something this
             // arm cannot write through): the value is not a `bz.arrayspan`,
             // so it cannot be a span. Refuse rather than write through it.
@@ -724,7 +724,7 @@ llvm::Value* Emitter::tryLowerEncodingCall(const ast::CallExpr& call) {
             guardRel(isFail, "FormatException");
         }
         // Unpack span struct { ptr source, i32 start, i32 length }.
-        auto* spanSt = arraySpanStructType();
+        auto* spanSt = runtimeTypes_.arraySpanStructType();
         auto* spanSlot = entryAlloca(spanSt);
         builder_.CreateStore(spanVal, spanSlot);
         llvm::Value* spanSrc = builder_.CreateLoad(ptrTy(),
@@ -1451,9 +1451,9 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         const bool one = (m == "One");
         if (pt == P::Decimal) {
             if (one) return emitDecimalOne();
-            llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+            llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
             emitIntToDecimal(builder_.getInt32(0), P::Int, slot);
-            return builder_.CreateLoad(decimalStructType(), slot, "dec.zero");
+            return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "dec.zero");
         }
         llvm::Type* t = lowerPrimitive(pt);
         if (t->isFloatingPointTy())
@@ -1488,7 +1488,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
                      : builder_.CreateSExt(by, i64(), "step.by64");
         if (pt == P::Decimal) {
             // decimal: promote `by` and add via the runtime (§6.4 semantics).
-            llvm::StructType* dst = decimalStructType();
+            llvm::StructType* dst = runtimeTypes_.decimalStructType();
             llvm::AllocaInst* bySlot = entryAlloca(dst);
             emitIntToDecimal(by, P::Long, bySlot);
             llvm::AllocaInst* aSlot = entryAlloca(dst);
@@ -1761,7 +1761,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* target = outAddr;
         llvm::AllocaInst* decScratch = nullptr;
         if (decNullable) {
-            decScratch = entryAlloca(decimalStructType());
+            decScratch = entryAlloca(runtimeTypes_.decimalStructType());
             target = decScratch;
         }
         llvm::Value* r = builder_.CreateCall(fn, {win.str, target}, "dectp.r");
@@ -1769,7 +1769,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
             builder_.CreateICmpNE(r, builder_.getInt32(0), "dectp.ok");
         if (decScratch) {
             llvm::Value* dv =
-                builder_.CreateLoad(decimalStructType(), decScratch, "dectp.v");
+                builder_.CreateLoad(runtimeTypes_.decimalStructType(), decScratch, "dectp.v");
             storeTryParseOut(outAddr, et, dv, okDec);
         }
         // #5296: drop the window materialization. Safe here — bz_decimal_try_parse
@@ -1806,12 +1806,12 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         // The runtime writes the parsed decimal through the pointer it is
         // given (the Try form's out slot); a scratch slot plays that role
         // here, and the value it holds becomes the *OrNull tier's present arm.
-        llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+        llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
         llvm::Value* r = builder_.CreateCall(fn, {win.str, slot}, "decpon.r");
         llvm::Value* ok = builder_.CreateICmpNE(
             r, builder_.getInt32(0), "decpon.ok");
         llvm::Value* dv = builder_.CreateLoad(
-            decimalStructType(), slot, "decpon.v");
+            runtimeTypes_.decimalStructType(), slot, "decpon.v");
         // The nullable primitive companion struct {i8 hasVal, decimal value}
         // (spec §7.2 / stdlib §9.3): the null arm is {0, 0} and the present
         // arm is {1, the parsed decimal}.
@@ -3590,7 +3590,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
             // bz.string).  A bare span struct would reach the IR verifier as an
             // integer-typed value and crash (#5354 A3).
             auto win = parseWindow(arg);
-            llvm::AllocaInst* slot = entryAlloca(decimalStructType());
+            llvm::AllocaInst* slot = entryAlloca(runtimeTypes_.decimalStructType());
             auto vt = [&](const char* n) -> llvm::Value* {
                 auto it = builtinVtable_.find(n);
                 if (it == builtinVtable_.end())
@@ -3605,7 +3605,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
             emitPendingCheck();
             // Release the materialized window on the normal (non-throw) exit.
             if (win.owned) emitStringRelease(win.owned);
-            return builder_.CreateLoad(decimalStructType(), slot, "dec.parsed");
+            return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "dec.parsed");
         }
         // If the argument is a string, use atoi/atoll/atof.
         auto* argTy = ctx_.exprType(*call.args[0].value);
@@ -6795,7 +6795,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
             // hash site already use — rather than re-deriving the runtime
             // call here, so a decimal's boxed and unboxed `GetHashCode()`
             // can never disagree.
-            if (recv->getType() == decimalStructType())
+            if (recv->getType() == runtimeTypes_.decimalStructType())
                 return emitValueHashCode(recv, recvTy);
             // §8.3-style: the value itself as an i32 hash (bit-pattern for FP).
             if (recv->getType()->isDoubleTy())
@@ -6833,7 +6833,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         // record/enum/choice receiver below already uses — so this stays
         // the fourth face of one rule (§8.1's universal `Equals`) rather
         // than a new dispatch site.
-        if (recv->getType() == decimalStructType()) {
+        if (recv->getType() == runtimeTypes_.decimalStructType()) {
             const ast::Expr& argE = *call.args[0].value;
             const sema::TypeRef* at = resolveTypeParamRef(ctx_.exprType(argE));
             bool argIsDecimal = at && !at->nullable &&
@@ -6842,7 +6842,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
             if (!argIsDecimal)
                 return lowerValueSemUniversalEquals(recvTy, recv, call);
             llvm::Value* other = lowerExpr(argE);
-            if (!other || other->getType() != decimalStructType())
+            if (!other || other->getType() != runtimeTypes_.decimalStructType())
                 return nullptr;
             return emitValueEquality(recv, other, recvTy);
         }
@@ -6922,7 +6922,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
     // identity. ToString keeps its own working path (emitRangeToString).
     if (isRangeType(recvTy) && !recvTy->nullable &&
         (isEquals || isGetHashCode)) {
-        llvm::StructType* rst = rangeStructType();
+        llvm::StructType* rst = runtimeTypes_.rangeStructType();
         if (recv->getType()->isPointerTy())
             recv = builder_.CreateLoad(rst, recv, "rng.recv");
         if (recv->getType() != rst) return nullptr;
@@ -12838,7 +12838,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     recvV, "ReadToEnd", [&]() {
                         return emitTextReaderReadToEnd(
                             builder_, module_.get(), llvm_, currentFn_,
-                            stringType());
+                            runtimeTypes_.stringType());
                     });
                 if (text) {
                     // fix #8383 (§7.4): the RESULT is a `string` — stamp it so
