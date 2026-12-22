@@ -1,0 +1,23 @@
+# features=locals,fields,params,calls,kept vars=3 len=3 after=new a / new b / swap a b
+        4  freeze: accepted, every run FAULTs
+             e.g. new a / new b / swap a b / fbrw c a / fst a / use c
+       16  freeze: accepted, may FAULT
+             e.g. new a / new b / swap a b / peek c / asg a / use c
+        2  freeze: reported transfer, may race
+             e.g. new a / new b / swap a b / peek c / send a / use c
+       20  freeze: reported transfer, never races
+             e.g. new a / new b / swap a b / par c / send a / fst c
+        4  full: accepted, every run FAULTs
+             e.g. new a / new b / swap a b / fbrw c a / fst a / use c
+       16  full: accepted, may FAULT
+             e.g. new a / new b / swap a b / peek c / asg a / use c
+        2  full: reported transfer, may race
+             e.g. new a / new b / swap a b / peek c / send a / use c
+       20  full: reported transfer, never races
+             e.g. new a / new b / swap a b / par c / send a / fst c
+    28344  programs
+    14744  today: accepted
+       16  today: accepted, may FAULT
+             e.g. new a / new b / swap a b / peek c / asg a / use c
+        2  today: accepted, may RACE
+             e.g. new a / new b / swap a b / peek c / send a / use c

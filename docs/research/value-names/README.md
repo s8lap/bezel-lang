@@ -2,7 +2,7 @@
 
 The model half is `docs/research/soundness/bzcore-l1/bzcore.py` with the switch `K5_names` (off by default: the
 self-test and the recorded fields sweep are unchanged) and `examples/value_names.py`, whose outputs are
-`out/value_names_*.txt` there. `python3 -I examples/value_names.py shapes` checks the 17 worked shapes.
+`out/value_names_*.txt` there. `python3 -I examples/value_names.py shapes` checks the 32 worked shapes.
 
 The probes here were compiled with the r48 prerelease (25714df8) under `--checked-disposal
 --report-trust-admissions` and run 12 times each. They use a nullable field and the bare `move a.f`, because
@@ -14,7 +14,7 @@ its auto-drop warning for `W` in all of them and no trust-admission line in any.
 | `v1_direct` | yes | reads an object another domain owns; exit 0 | rejected |
 | `v2_alias` | yes | the same | rejected |
 | `v3_holder_alias` | yes | the same | rejected |
-| `v4_two_params` | yes | the same | rejected |
+| `v4_two_params` | yes | the same | reported |
 | `v5_take` | yes | the same | reported |
 | `v6_getter` | yes | the same | reported |
 | `v7_overwrite_alias` | yes | `DisposedAccessException`, every run | rejected (stage B) |

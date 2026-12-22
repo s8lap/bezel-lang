@@ -1,7 +1,7 @@
 # features=locals,fields,params,calls vars=3 len=4 after=new a / fbrw b a
-      926  freeze: accepted, every run FAULTs
+     1058  freeze: accepted, every run FAULTs
              e.g. new a / fbrw b a / fst a / use b
-     1818  freeze: accepted, may FAULT
+     2076  freeze: accepted, may FAULT
              e.g. new a / fbrw b a / fst a / use b
        52  freeze: newly rejected, every run bad
              e.g. new a / fbrw b a / fmove c a / asg c / use b
@@ -9,29 +9,29 @@
              e.g. new a / fbrw b a / fmove c a / fstm a c / use b
         2  freeze: newly rejected, some run bad
              e.g. new a / fbrw b a / call a / fmove c a / fstm a c / use b
-       21  freeze: reported transfer, may race
+       22  freeze: reported transfer, may race
              e.g. new a / fbrw b a / take c a / send c / use b
-       21  freeze: reported transfer, never races
+       25  freeze: reported transfer, never races
              e.g. new a / fbrw b a / take c a / fstm a c / use b
-       90  full: accepted, every run FAULTs
+      181  full: accepted, every run FAULTs
              e.g. new a / fbrw b a / call a / fst a / use b
-      982  full: accepted, may FAULT
+     1199  full: accepted, may FAULT
              e.g. new a / fbrw b a / call a / use b
-      255  full: newly rejected, copies a dead borrow
+      236  full: newly rejected, copies a dead borrow
              e.g. new a / fbrw b a / fst a / brw c b
-      888  full: newly rejected, every run bad
+      929  full: newly rejected, every run bad
              e.g. new a / fbrw b a / fst a / use b
        18  full: newly rejected, needless (puts the value back)
              e.g. new a / fbrw b a / fmove c a / fstm a c / use b
         2  full: newly rejected, some run bad
              e.g. new a / fbrw b a / call a / fmove c a / fstm a c / use b
-       21  full: reported transfer, may race
+       22  full: reported transfer, may race
              e.g. new a / fbrw b a / take c a / send c / use b
-       21  full: reported transfer, never races
+       25  full: reported transfer, never races
              e.g. new a / fbrw b a / take c a / fstm a c / use b
-   182192  programs
-    21091  today: accepted
-     1852  today: accepted, may FAULT
+   210432  programs
+    24984  today: accepted
+     2110  today: accepted, may FAULT
              e.g. new a / fbrw b a / fst a / use b
-       42  today: accepted, may RACE
+       43  today: accepted, may RACE
              e.g. new a / fbrw b a / take c a / send c / use b
