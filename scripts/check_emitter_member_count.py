@@ -25,8 +25,13 @@ literals, preprocessor lines and what a function body declares.
 
 A macro used where a member is declared is expanded if it is a list macro
 (`#define LIST(X) X(a, b) X(c, d)`) inside a nested type: one member per entry.
-Any other use of a macro the header defines, and any macro used directly in the
-class, is refused (exit 2), because what it declares cannot be counted.
+Any other use of a macro the header defines, except in a constructor's
+initialiser list, is refused (exit 2), because what it declares cannot be
+counted.  So are `#include` inside the class and `NAME(...)` in front of a
+declaration, which is a macro of another header.
+
+NOT SEEN: members Emitter inherits, so a new base class passes; and a macro of
+another header that is used without parentheses, which reads as a type name.
 
 BUILD-FREE: the header is read as text.
 
@@ -70,9 +75,10 @@ RE_LEXEME = re.compile(
 RE_PREPROCESSOR = re.compile(r'^[ \t]*#(?:\\\n|[^\n])*', re.MULTILINE)
 RE_TOKEN = re.compile(r'[A-Za-z_]\w*|\d[\w\'.]*|::|->|<=>|\S')
 RE_IDENT = re.compile(r'[A-Za-z_]\w*\Z')
-# A function-like macro: its name, its parameters and its (continued) body.
-RE_MACRO = re.compile(r'^[ \t]*#[ \t]*define[ \t]+(\w+)\(([^)\n]*)\)'
+# A macro: its name, its parameters if it is function-like, its (continued) body.
+RE_MACRO = re.compile(r'^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\(([^)\n]*)\))?'
                       r'((?:\\\n|[^\n])*)', re.MULTILINE)
+RE_INCLUDE = re.compile(r'[ \t]*#[ \t]*include')
 
 ACCESS = ('public', 'protected', 'private')
 SPECIFIERS = ('static', 'const', 'constexpr', 'constinit', 'inline', 'mutable',
@@ -82,6 +88,9 @@ NOT_MEMBERS = ('using', 'typedef', 'friend', 'static_assert')
 # A `(` after one of these does not start a parameter list.
 PAREN_OPERATORS = ('decltype', 'alignas', 'noexcept', 'sizeof',
                    '__attribute__', 'explicit')
+# The names that may follow a parameter list.
+AFTER_PARAMETERS = ('const', 'volatile', 'noexcept', 'override', 'final',
+                    'requires', 'try', '__attribute__')
 
 
 class Unparsable(Exception):
@@ -98,8 +107,10 @@ def blank_lexemes(text):
 
 
 def clean(text):
-    """Blank comments, literals and preprocessor lines."""
-    return RE_PREPROCESSOR.sub('', blank_lexemes(text))
+    """Blank comments, literals and preprocessor lines; an #include leaves `#`."""
+    return RE_PREPROCESSOR.sub(
+        lambda m: '#' if RE_INCLUDE.match(m.group(0)) else '',
+        blank_lexemes(text))
 
 
 def list_entries(param, body):
@@ -121,9 +132,9 @@ def list_entries(param, body):
     return names or None
 
 
-def function_macros(text):
-    """-> {name: entry names, or None} of the header's function-like macros."""
-    return {m.group(1): list_entries(m.group(2).strip(), m.group(3))
+def header_macros(text):
+    """-> {name: a list macro's entry names, else None} of the header's macros."""
+    return {m.group(1): m.group(2) and list_entries(m.group(2).strip(), m.group(3))
             for m in RE_MACRO.finditer(blank_lexemes(text))}
 
 
@@ -251,13 +262,14 @@ def declarator_names(decl):
             # Inside an initialiser, `a<b, c>` has commas too: only a comma
             # that is followed by a declarator ends this one.
             j = i + 1
-            while j < len(decl) and decl[j] in ('*', '&'):
+            while j < len(decl) and decl[j] in ('*', '&', 'const', 'volatile'):
                 j += 1
             follows = decl[j + 1:j + 2]
             if not initialised:
                 names.append(last or '?')
             elif not (j < len(decl) and RE_IDENT.match(decl[j])
-                      and (not follows or follows[0] in (',', '=', '{', '['))):
+                      and (not follows
+                           or follows[0] in (',', '=', '{', '[', ':'))):
                 i += 1
                 continue
             initialised = False
@@ -267,6 +279,27 @@ def declarator_names(decl):
     if not initialised and last:
         names.append(last)
     return names
+
+
+def split_at_commas(decl):
+    """The parts of `decl` between the commas that are outside any group."""
+    parts = [[]]
+    i = 0
+    while i < len(decl):
+        end = skip_group(decl, i) if decl[i] in ('(', '[', '{', '<') else i + 1
+        if decl[i] == ',':
+            parts.append([])
+        else:
+            parts[-1] += decl[i:end]
+        i = end
+    return parts
+
+
+def in_initialiser_list(decl):
+    """Is the end of `decl` inside a constructor's initialiser list?"""
+    head = strip_prefix(decl)
+    paren = function_paren(head)
+    return paren is not None and ':' in head[skip_group(head, paren):]
 
 
 def type_key_and_name(decl):
@@ -302,22 +335,47 @@ def scan_body(toks, macros, scope, found):
     nested_type = False   # past the body of a nested type, at its declarators
     i = 0
 
-    def method(paren):
-        name = decl[paren - 1]
-        if 'operator' in decl[:paren]:
-            name = ''.join(decl[decl.index('operator'):paren])
-        elif decl[paren - 2:paren - 1] == ['~']:
+    def refuse(what):
+        raise Unparsable('%s may declare members of %s: this checker cannot '
+                         'count them' % (what, scope[:-2] or CLASS_NAME))
+
+    def method(head, paren):
+        after = head[skip_group(head, paren):]
+        if after and RE_IDENT.match(after[0]) \
+                and after[0] not in AFTER_PARAMETERS:
+            refuse('the macro `%s`' % head[paren - 1])
+        name = head[paren - 1]
+        if 'operator' in head[:paren]:
+            name = ''.join(head[head.index('operator'):paren])
+        elif head[paren - 2:paren - 1] == ['~']:
             name = '~' + name
         found[method_key].append(scope + name)
 
+    def declarators(head):
+        """One declaration may declare several functions and data members."""
+        paren = function_paren(head)
+        if paren is None:
+            data(declarator_names(head))
+            return
+        close = skip_group(head, paren)
+        before = [head[:paren]]
+        if 'operator' not in before[0]:
+            before = split_at_commas(before[0])
+        for part in before[:-1]:
+            data(declarator_names(part))
+        first, *rest = split_at_commas(head[close:])
+        method(before[-1] + head[paren:close] + first, len(before[-1]))
+        for part in rest:
+            declarators(part)
+
     while i < len(toks):
         t = toks[i]
-        if t in macros and not decl:
-            if not scope or macros[t] is None \
+        if t == '#':
+            refuse('an #include')
+        if t in macros and not in_initialiser_list(decl):
+            if decl or not scope or not macros[t] \
                     or toks[i + 1:i + 2] != ['(']:
-                raise Unparsable(
-                    'the macro `%s` declares members of %s: this checker '
-                    'cannot count them' % (t, scope[:-2] or CLASS_NAME))
+                refuse('the macro `%s`' % t)
             data(macros[t])
             i = skip_group(toks, i + 1)
             continue
@@ -330,12 +388,7 @@ def scan_body(toks, macros, scope, found):
             elif head and head[0] not in NOT_MEMBERS and is_type_head(decl):
                 nested(decl)   # a forward declaration
             elif head and head[0] not in NOT_MEMBERS:
-                paren = function_paren(head)
-                if paren is None:
-                    data(declarator_names(head))
-                else:
-                    decl = head
-                    method(paren)
+                declarators(head)
             decl, nested_type = [], False
         elif t == '{':
             end = skip_group(toks, i)
@@ -353,8 +406,7 @@ def scan_body(toks, macros, scope, found):
                     decl += ['{', '}']
                 else:
                     if head[0] != 'friend':
-                        decl = head
-                        method(paren)
+                        method(head, paren)
                     decl = []
             else:
                 decl += ['{', '}']
@@ -376,12 +428,10 @@ def scan_body(toks, macros, scope, found):
                          % (scope[:-2] or 'class ' + CLASS_NAME))
 
 
-def members(text, macros=None):
+def members(text):
     """-> {counter: [names]} of class Emitter."""
-    if macros is None:
-        macros = function_macros(text)
     found = {key: [] for key in COUNTERS}
-    scan_body(class_tokens(text), macros, '', found)
+    scan_body(class_tokens(text), header_macros(text), '', found)
     return found
 
 
@@ -459,6 +509,7 @@ SAMPLE = r'''
     /* a comment over
        two lines */ \
     X(int, fromMacro_)
+#define SAMPLE_FIELDS int a_; int b_;
 class Emitter;
 class Emitter {
 #define SAMPLE_IN_CLASS(X) \
@@ -564,18 +615,27 @@ def self_test():
                 ('    struct { int f_; } added_;\n',
                  ['data_members', 'nested_types', 'nested_members'])):
             expect(tree(extra), counters, extra)
-        # New state inside a nested type that already exists.
-        for old, new in (
-                ('int inner_;\n        void', 'int inner_, more_;\n        void'),
-                ('int inner_;\n        void', 'int inner_; void g();\n        void'),
-                ('    X(int, fromMacro_)',
-                 '    X(int, fromMacro_) X(int, more_)')):
+        # New state inside a nested type that already exists, and one more
+        # declarator in a declaration that already exists.
+        for old, new, counter in (
+                ('int inner_;\n        void', 'int inner_, more_;\n        void',
+                 'nested_members'),
+                ('int inner_;\n        void', 'int inner_; void g();\n        void',
+                 'nested_members'),
+                ('    X(int, fromMacro_)', '    X(int, fromMacro_) X(int, more_)',
+                 'nested_members'),
+                ('int n_ = 0, m_{1};', 'int n_ : 3, m_ : 4, more_ : 5;',
+                 'data_members'),
+                ('int n_ = 0, m_{1};', 'int n_ = 0, m_{1}, *const more_ = &n_;',
+                 'data_members'),
+                ('void last();', 'void last(), more() const;', 'methods'),
+                ('void last();', 'int last(), more_;', 'data_members'),
+                ('void last();', 'int more_, last();', 'data_members')):
             if old not in SAMPLE:
                 fail('the sample lost %r' % old)
             header.write_text(SAMPLE.replace(old, new, 1), encoding='utf-8')
             counts = {k: len(v) for k, v in measure(root).items()}
-            expect(rises(counts, read_baseline(baseline)), ['nested_members'],
-                   new)
+            expect(rises(counts, read_baseline(baseline)), [counter], new)
         if tree('    // void c();\n    static_assert(true, "struct S {};");\n'):
             fail('a comment or a string was counted')
         if update(root, baseline, force=True)[0] != 0:
@@ -585,13 +645,16 @@ def self_test():
         if update(root, baseline)[0] != 0 \
                 or read_baseline(baseline)['methods'] != 9:
             fail('--update did not bank a fall')
-        try:
-            members(SAMPLE.replace('private:\n',
-                                   'private:\n    SAMPLE_LIST(D)\n'))
-        except Unparsable:
-            pass
-        else:
-            fail('a macro used directly in the class was not refused')
+        for hidden in ('    SAMPLE_LIST(D)\n', '    static SAMPLE_LIST(D)\n',
+                       '    SAMPLE_FIELDS\n', '    mutable SAMPLE_FIELDS\n',
+                       '    FROM_ANOTHER_HEADER(D)\n',
+                       '#include "members.inc"\n'):
+            try:
+                members(SAMPLE.replace('    void last();\n',
+                                       hidden + '    void last();\n'))
+            except Unparsable:
+                continue
+            fail('%r in the class was not refused' % hidden)
     print('check_emitter_member_count --self-test: PASS')
     return 0
 

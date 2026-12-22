@@ -1214,9 +1214,9 @@ say "ownership-machinery phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_ownershipmachin
 
 # ── EMITTER MEMBER-COUNT PHASE (R49) ────────────────────────────────────────
 # Every member of class Emitter is visible to every codegen file, so a new one
-# rebuilds all of them.  A RISE in the number of methods or data members is
-# RED; a new member goes to the class or helper that uses it
-# (docs/ops/lane-contract.md, item 7b).
+# rebuilds all of them.  A RISE in the number of methods, data members, nested
+# types or members of nested types is RED; a new member goes to the class or
+# helper that uses it (docs/ops/lane-contract.md, item 7b).
 #
 # BUILD-FREE SOURCE ratchet: it reads the header as text.
 say "emitter-member-count phase: self-test + member ratchet (R49)"
@@ -1230,8 +1230,8 @@ if ! python3 scripts/check_emitter_member_count.py --self-test \
 fi
 if ! python3 scripts/check_emitter_member_count.py --strict \
       >> "$LOGDIR/${TAG}_emittermembers.log" 2>&1; then
-  say "CYCLE FAILURE: class Emitter gained a method or a data member, or the"
-  say "  header could not be counted. See $LOGDIR/${TAG}_emittermembers.log"
+  say "CYCLE FAILURE: class Emitter gained a method, a data member, a nested"
+  say "  type or a member of one, or the header could not be counted. See $LOGDIR/${TAG}_emittermembers.log"
   sed -n '/check_emitter_member_count:/,$p' "$LOGDIR/${TAG}_emittermembers.log" \
     2>/dev/null | head -40 | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
   exit 1
