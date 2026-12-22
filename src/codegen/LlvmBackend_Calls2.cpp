@@ -38497,4 +38497,359 @@ llvm::Value* Emitter::lowerUniversalEqualsDispatch(llvm::Value* recv,
     return r;
 }
 
+void Emitter::noteInlineOutVarSlot(llvm::AllocaInst* slot, const void* declNode) {
+    if (!slot) return;
+    loopBodyDeclaredSlots_.insert(slot);
+    inlineOutVarSlots_.insert(slot);
+    if (declNode && !disposeStack_.empty()) {
+        recordDeclScopeDepth(declNode);
+        // fix #9798 (§22.4, v0.360): an `if`-condition recipient belongs
+        // to the ENCLOSING block, not to lowerIf's condition scope.
+        if (inIfCondOutScope())
+            declScopeDepth_[declNode] = ifCondEnclosingDepth_;
+        if (whileCondFn_ && whileCondFn_ == currentFn_ &&
+            whileCondEnclosingDepth_ == disposeStack_.size()) {
+            declScopeDepth_[declNode] = disposeStack_.size() + 1;
+            whileCondOutVars_.push_back({declNode, slot});
+            whileCondOutVarEnclosingDepth_[slot] = disposeStack_.size();
+        }
+    }
+}
+
+bool Emitter::inIfCondOutScope() const {
+    return ifCondFn_ && ifCondFn_ == currentFn_ &&
+           ifCondEnclosingDepth_ >= 1 &&
+           disposeStack_.size() == ifCondEnclosingDepth_ + 1;
+}
+
+std::vector<Emitter::Disposal>& Emitter::outVarDisposeScope() {
+    return inIfCondOutScope() ? disposeStack_[ifCondEnclosingDepth_ - 1]
+                              : disposeStack_.back();
+}
+
+bool Emitter::isChainCallResultHandedOff(const ast::CallExpr* call) const {
+    if (chainCallResultHandedOff_ == call) return true;
+    for (const ast::CallExpr* c : chainCallArmsHandedOff_)
+        if (c == call) return true;
+    return false;
+}
+
+Emitter::IfaceBoundCallScope::IfaceBoundCallScope(Emitter& em, const ast::CallExpr* call)
+    : e(em), saved(em.ifaceBoundCall_) { e.ifaceBoundCall_ = call; }
+
+bool Emitter::isRawBytesFfiType(const ast::Type* t) {
+    return t && t->kind == ast::TypeKind::Named && t->name &&
+           t->name->parts.size() == 1 &&
+           t->name->parts.front() == "RawBytes";
+}
+
+bool Emitter::isByRefMod(std::string_view m) {
+    return m == "ref" || m == "out" || m == "out var" ||
+           m == "out owned" || m == "out owned var" || m == "out using var";
+}
+
+void Emitter::storeTryOutNull(llvm::Value* outAddr, llvm::Type* outTy) {
+    builder_.CreateStore(llvm::Constant::getNullValue(outTy), outAddr);
+}
+
+void Emitter::storeTryOutValue(llvm::Value* outAddr, llvm::Type* outTy,
+                               llvm::Value* raw, bool isValTy) {
+    if (isValTy && outTy && outTy->isStructTy()) {
+        auto* nst = llvm::cast<llvm::StructType>(outTy);
+        raw = reinterpretToType(raw, nst->getElementType(1));
+        llvm::Value* res = builder_.CreateInsertValue(
+            llvm::UndefValue::get(nst),
+            llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
+        res = builder_.CreateInsertValue(res, raw, {1u});
+        builder_.CreateStore(res, outAddr);
+    } else {
+        builder_.CreateStore(raw, outAddr);
+    }
+}
+
+llvm::Value* Emitter::emitFloatParseOverflow(llvm::Value* data, llvm::Value* val) {
+    auto* i8 = llvm::Type::getInt8Ty(llvm_);
+    llvm::Value* c0 = builder_.CreateLoad(i8, data, "fpo.c0");
+    llvm::Value* signed_ = builder_.CreateOr(
+        builder_.CreateICmpEQ(c0, llvm::ConstantInt::get(i8, '+')),
+        builder_.CreateICmpEQ(c0, llvm::ConstantInt::get(i8, '-')), "fpo.sg");
+    llvm::Value* off = builder_.CreateZExt(signed_, i64(), "fpo.off");
+    llvm::Value* cp = builder_.CreateGEP(i8, data, {off}, "fpo.cp");
+    llvm::Value* c = builder_.CreateLoad(i8, cp, "fpo.c");
+    llvm::Value* isDigit = builder_.CreateICmpULT(
+        builder_.CreateSub(c, llvm::ConstantInt::get(i8, '0')),
+        llvm::ConstantInt::get(i8, 10), "fpo.dig");
+    llvm::Value* spellsFinite = builder_.CreateOr(
+        isDigit, builder_.CreateICmpEQ(c, llvm::ConstantInt::get(i8, '.')),
+        "fpo.fin");
+    llvm::Type* ty = val->getType();
+    llvm::Value* isInf = builder_.CreateOr(
+        builder_.CreateFCmpOEQ(val, llvm::ConstantFP::getInfinity(ty, false)),
+        builder_.CreateFCmpOEQ(val, llvm::ConstantFP::getInfinity(ty, true)),
+        "fpo.inf");
+    return builder_.CreateAnd(spellsFinite, isInf, "fpo.ovf");
+}
+
+bool Emitter::isStringSpanValue(llvm::Value* v) {
+    if (!v || !v->getType()->isStructTy()) return false;
+    auto* st = llvm::cast<llvm::StructType>(v->getType());
+    if (st->getNumElements() != 3) return false;
+    return st->getElementType(0)->isPointerTy() &&
+           st->getElementType(1)->isIntegerTy(32) &&
+           st->getElementType(2)->isIntegerTy(32);
+}
+
+Emitter::ParseWindow Emitter::parseWindow(llvm::Value* v) {
+    ParseWindow w;
+    w.isSpan = isStringSpanValue(v);
+    if (!w.isSpan) {
+        // A `string`: its own buffer, and the string itself for the
+        // width-aware decimal entry.
+        w.data = loadStringData(v);
+        w.str = v;
+        return w;
+    }
+    // The span is a struct VALUE here, so the fields are ExtractValue, not
+    // the StructGEP+Load pair the §3.3 member-call arm uses on its slot.
+    llvm::Value* src = builder_.CreateExtractValue(v, {0u}, "pw.src");
+    llvm::Value* start = builder_.CreateExtractValue(v, {1u}, "pw.st");
+    llvm::Value* len = builder_.CreateExtractValue(v, {2u}, "pw.len");
+    auto* fn = runtime_.declare("bz_str_substring", ptrTy(), {ptrTy(), i64(), i64()});
+    // A fresh +1 string (rc := 1); the caller releases it after the parse.
+    w.str = builder_.CreateCall(
+        fn, {src, builder_.CreateSExt(start, i64(), "pw.st64"),
+             builder_.CreateSExt(len, i64(), "pw.len64s")}, "pw.str");
+    w.owned = w.str;
+    auto* i8t = llvm::Type::getInt8Ty(llvm_);
+    // Width-1 result: its bytes are the window's code points, NUL-
+    // terminated. Wider: the window carries a non-Latin-1 code point, so
+    // it is not a valid input to any of these ASCII grammars — hand the
+    // byte-oriented parsers an empty string, which they reject on their
+    // own "must advance" test.
+    llvm::Value* latin1 = builder_.CreateICmpEQ(
+        loadStringWidth(w.str), llvm::ConstantInt::get(i8t, 1), "pw.l1");
+    w.data = builder_.CreateSelect(
+        latin1, loadStringData(w.str), emptyCString(), "pw.data");
+    return w;
+}
+
+llvm::Value* Emitter::emptyCString() {
+    // Same shape as the "true"/"false" literals the bool.TryParse arm
+    // builds: a ConstantDataArray global, used as a value it decays to a
+    // pointer to its first element — which is what the byte parsers take.
+    llvm::Constant* emptyStr =
+        llvm::ConstantDataArray::getString(llvm_, "", /*AddNull=*/true);
+    return new llvm::GlobalVariable(
+        *module_, emptyStr->getType(), true,
+        llvm::GlobalValue::PrivateLinkage, emptyStr, ".bz.pw.empty");
+}
+
+void Emitter::storeTryParseOut(llvm::Value* outAddr, llvm::Type* et,
+                               llvm::Value* value, llvm::Value* ok) {
+    if (auto* st = et ? llvm::dyn_cast<llvm::StructType>(et) : nullptr) {
+        if (st->getNumElements() == 2 &&
+            st->getElementType(0) == nullablePrimHasValTy()) {
+            llvm::Type* innerTy = st->getElementType(1);
+            // Layout-identical record/struct mismatch (monomorphized body)
+            // then any residual numeric-width mismatch — both no-ops when the
+            // parsed value already has the companion's inner type.
+            value = reinterpretToType(value, innerTy);
+            if (value->getType() != innerTy)
+                value = coerceNumericToType(value, innerTy);
+            llvm::Value* hv =
+                builder_.CreateZExt(ok, nullablePrimHasValTy(), "tryp.hv");
+            llvm::Value* nv = builder_.CreateInsertValue(
+                llvm::UndefValue::get(st), hv, {0u});
+            nv = builder_.CreateInsertValue(nv, value, {1u}, "tryp.nv");
+            builder_.CreateStore(nv, outAddr);
+            return;
+        }
+    }
+    builder_.CreateStore(value, outAddr);
+}
+
+bool Emitter::tryOutIsNullableValue(const sema::TypeRef* recvTy,
+                                    std::size_t genericIdx) {
+    if (!recvTy || recvTy->genericArgs.size() <= genericIdx ||
+        !recvTy->genericArgs[genericIdx])
+        return false;
+    sema::TypeRef nn = *recvTy->genericArgs[genericIdx];
+    nn.nullable = true;
+    return isNullableValueTy(&nn);
+}
+
+const sema::TypeRef* Emitter::universalEqualsFormalTy() {
+    if (!universalEqualsFormalTy_) {
+        sema::TypeRef* t = ctx_.makeTypeRef();
+        t->kind = sema::TypeRef::Kind::Primitive;
+        t->primitive = sema::PrimitiveType::Object;
+        t->nullable = true;  // §8.1 declares `other: Object?`
+        universalEqualsFormalTy_ = t;
+    }
+    return universalEqualsFormalTy_;
+}
+
+llvm::Value* Emitter::lowerUniversalEqualsArg(const ast::Expr& argExpr,
+                                              llvm::Value** freshMint) {
+    llvm::Value* savedBoxMint = lastBoxMint_;
+    lastBoxMint_ = nullptr;
+    llvm::Value* other = lowerExpr(argExpr);
+    // The save/clear/restore around `boxForTarget` is #2952's discipline:
+    // it keeps THIS argument's mint from leaking into a sibling
+    // `boxForTarget`, or a previous mint into this one.
+    other = boxForTarget(other, universalEqualsFormalTy(), &argExpr);
+    // fix #3480: hand back the box MINTED DURING THIS ARGUMENT'S lowering,
+    // if any — the mint-identity test #2865 established, reused here. It
+    // is the caller's decision whether discharging it is admissible (see
+    // `lowerUniversalEqualsDispatch`); this helper only reports the fact.
+    if (freshMint)
+        *freshMint = (other && lastBoxMint_ && other == lastBoxMint_)
+                         ? other : nullptr;
+    lastBoxMint_ = savedBoxMint;
+    return other;
+}
+
+bool Emitter::isKnownBoxReceiverExpr(const ast::Expr* recv) {
+    // Arm (a) reads `pureBoxBindings_`, which describes the body
+    // `collectBoxReleaseEligible` last ran over; the same token check
+    // `lowerLocalDecl` applies to `boxReleaseEligible_`.
+    return knownBoxReceiverShape(recv,
+                                 currentFn_ == boxReleaseEligibleFn_);
+}
+
+bool Emitter::primitiveEqualsArgSameFamily(const sema::TypeRef* argTy,
+                                           bool argNullable,
+                                           sema::PrimitiveType recvPrim) {
+    using P = sema::PrimitiveType;
+    auto isFP = [](P p) { return p == P::Double || p == P::Float; };
+    auto isInt = [](P p) {
+        return p == P::Int || p == P::Long || p == P::Short ||
+               p == P::SByte || p == P::Char || p == P::Bool ||
+               p == P::UInt || p == P::ULong || p == P::UShort ||
+               p == P::Byte;
+    };
+    if (argNullable || !argTy ||
+        argTy->kind != sema::TypeRef::Kind::Primitive)
+        return false;
+    if (isFP(recvPrim)) return isFP(argTy->primitive);
+    if (isInt(recvPrim)) return isInt(argTy->primitive);
+    return false;   // §9.3's `decimal` and every other primitive
+}
+
+bool Emitter::equalsArgSettlesFalse(const sema::TypeRef* at,
+                                    const sema::TypeSymbol* ts) {
+    if (!at || !ts || at->nullable) return false;
+    using K = sema::TypeRef::Kind;
+    if (at->kind == K::Unit) return true;                  // §4.7
+    if (at->kind == K::Primitive)                          // `string` too
+        return at->primitive != sema::PrimitiveType::Object;
+    if (at->kind == K::Named && at->declaration &&
+        at->declaration != ts) {
+        auto k = at->declaration->kind;
+        return k == ast::TypeDeclKind::Record ||
+               k == ast::TypeDeclKind::Enum ||
+               k == ast::TypeDeclKind::Choice;
+    }
+    return false;
+}
+
+bool Emitter::equalsArgIsOwnTypeOrUnresolved(const sema::TypeRef* at,
+                                             const sema::TypeSymbol* ts) {
+    using K = sema::TypeRef::Kind;
+    return !at || (!at->nullable && at->kind == K::Named &&
+                   (at->declaration == ts || !at->declaration));
+}
+
+bool Emitter::inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const {
+    if (!slot || !currentFn_ || slot->getFunction() != currentFn_)
+        return false;
+    const llvm::BasicBlock* entry = &currentFn_->getEntryBlock();
+    const std::unordered_set<const llvm::User*>* preLoop = nullptr;
+    std::unordered_set<const llvm::User*> preLoopLive;
+    auto snapIt = inlineOutPreLoopUsers_.find(slot);
+    auto epochIt = outerLoopEpoch_.find(currentFn_);
+    if (snapIt != inlineOutPreLoopUsers_.end() &&
+        epochIt != outerLoopEpoch_.end() && !loopStack_.empty() &&
+        snapIt->second.fn == currentFn_ &&
+        snapIt->second.epoch == epochIt->second) {
+        // A WeakVH is null once its instruction is erased, so an address
+        // a later instruction reuses is never mistaken for a pre-loop user.
+        for (const llvm::WeakVH& vh : snapIt->second.users)
+            if (const llvm::Value* v = vh)
+                preLoopLive.insert(llvm::cast<llvm::User>(v));
+        preLoop = &preLoopLive;
+    }
+    bool onlyDeclaration = true;
+    bool onlyPreLoop = preLoop != nullptr;
+    unsigned calls = 0;
+    for (const llvm::User* u : slot->users()) {
+        auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
+        if (!inst || inst->getFunction() != currentFn_) return false;
+        if (inst->getParent() == entry) continue;
+        if (onlyPreLoop && !preLoop->count(u)) onlyPreLoop = false;
+        auto* cb = llvm::dyn_cast<llvm::CallBase>(inst);
+        if (!cb) {
+            onlyDeclaration = false;
+        } else if (!(cb->getCalledFunction() &&
+                     cb->getCalledFunction()->isIntrinsic()) &&
+                   ++calls > 1) {
+            onlyDeclaration = false;
+        }
+        if (!onlyDeclaration && !onlyPreLoop) return false;
+    }
+    return true;
+}
+
+bool Emitter::outOwnedRecipientDisposes(const sema::TypeRef* rt) const {
+    auto genuineHeapObligation = [](const sema::TypeRef* t) {
+        if (!t) return false;
+        if (t->kind == sema::TypeRef::Kind::Primitive)
+            return t->primitive == sema::PrimitiveType::Object;
+        if (t->kind != sema::TypeRef::Kind::Named || !t->declaration)
+            return false;
+        if (t->declaration->isValueBuiltin) return false;  // value type
+        return t->declaration->kind == ast::TypeDeclKind::Class ||
+               t->declaration->kind == ast::TypeDeclKind::Interface;
+    };
+    return genuineHeapObligation(rt) ||
+           genuineHeapObligation(resolveTypeParamRef(rt));
+}
+
+Emitter::IrFootprint Emitter::irFootprint() {
+    IrFootprint f;
+    f.bb = builder_.GetInsertBlock();
+    if (f.bb) {
+        llvm::BasicBlock::iterator ip = builder_.GetInsertPoint();
+        if (ip != f.bb->begin()) f.prev = &*std::prev(ip);
+    }
+    return f;
+}
+
+bool Emitter::emittedSideEffectSince(const IrFootprint& since) {
+    llvm::BasicBlock* bb = builder_.GetInsertBlock();
+    if (!bb || bb != since.bb) return true;  // a new block: real work
+    llvm::BasicBlock::iterator ip = builder_.GetInsertPoint();
+    unsigned budget = 512;
+    while (ip != bb->begin()) {
+        --ip;
+        const llvm::Instruction* i = &*ip;
+        if (i == since.prev) return false;  // reached the snapshot
+        // #4602 (§28.2, v0.338): a checked-disposal escape mark is
+        // bookkeeping lowerExpr appends to the RECEIVER's value, not
+        // member dispatch, so it must not read as "an arm handled it".
+        // Measured: without this skip, checked builds lost the #4193
+        // bogus-getter-receiver rejection.
+        if (auto* ci = llvm::dyn_cast<llvm::CallInst>(i))
+            if (const llvm::Function* cf = ci->getCalledFunction())
+                if (cf->getName().starts_with("bz_cd_mark_escaped"))
+                    continue;
+        if (i->mayHaveSideEffects()) return true;
+        if (--budget == 0) return true;  // give up conservatively
+    }
+    // The top of the block was reached without meeting the snapshot point:
+    // either the snapshot WAS the top (nothing side-effecting found — a
+    // definite "no"), or the block was rewritten underneath us (unknown).
+    return since.prev != nullptr;
+}
+
 }  // namespace bezel::codegen

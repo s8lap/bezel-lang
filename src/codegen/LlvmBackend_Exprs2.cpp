@@ -23816,5 +23816,453 @@ bool Emitter::receiverIsUserType(const ast::Expr& recv) {
     return sema::isUserDeclaredTypeSym(ctx_.exprSymbol(recv));
 }
 
+bool Emitter::cellOwnerScopeIndex(const void* key, std::size_t& idxOut) const {
+    auto it = cellOwnerScope_.find(key);
+    if (it == cellOwnerScope_.end() || it->second.first != currentFn_)
+        return false;
+    if (it->second.second >= disposeStack_.size()) return false;
+    idxOut = it->second.second;
+    return true;
+}
+
+llvm::Value* Emitter::jsonOptIndented(llvm::Value* opts) {
+    auto* st = runtimeTypes_.jsonOptionsStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(opts, slot);
+    llvm::Value* v = builder_.CreateLoad(i1(),
+        builder_.CreateStructGEP(st, slot, 0), "jopt.indented");
+    return builder_.CreateZExt(v, i8(), "jopt.indented8");
+}
+
+llvm::Value* Emitter::jsonOptIndentWidth(llvm::Value* opts) {
+    auto* st = runtimeTypes_.jsonOptionsStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(opts, slot);
+    return builder_.CreateLoad(i32(),
+        builder_.CreateStructGEP(st, slot, 1), "jopt.iwidth");
+}
+
+llvm::Value* Emitter::jsonOptAllowTrailing(llvm::Value* opts) {
+    auto* st = runtimeTypes_.jsonOptionsStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(opts, slot);
+    llvm::Value* v = builder_.CreateLoad(i1(),
+        builder_.CreateStructGEP(st, slot, 2), "jopt.trailing");
+    return builder_.CreateZExt(v, i8(), "jopt.trailing8");
+}
+
+llvm::Value* Emitter::jsonOptIgnoreUnknown(llvm::Value* opts) {
+    auto* st = runtimeTypes_.jsonOptionsStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(opts, slot);
+    llvm::Value* v = builder_.CreateLoad(i1(),
+        builder_.CreateStructGEP(st, slot, 3), "jopt.ignunk");
+    return builder_.CreateZExt(v, i8(), "jopt.ignunk8");
+}
+
+llvm::Value* Emitter::jsonOptMaxDepth(llvm::Value* opts) {
+    auto* st = runtimeTypes_.jsonOptionsStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(opts, slot);
+    return builder_.CreateLoad(i32(),
+        builder_.CreateStructGEP(st, slot, 4), "jopt.maxdepth");
+}
+
+void Emitter::initClosureRc(llvm::Value* cellObj) {
+    builder_.CreateStore(
+        llvm::ConstantInt::get(i64(), 1),
+        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 2));
+}
+
+void Emitter::initClosureEnvdtor(llvm::Value* cellObj) {
+    builder_.CreateStore(
+        llvm::ConstantPointerNull::get(ptrTy()),
+        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 3));
+}
+
+void Emitter::initClosureKind(llvm::Value* cellObj, FnValKind kind) {
+    builder_.CreateStore(
+        llvm::ConstantInt::get(i64(), static_cast<int64_t>(kind)),
+        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 4));
+}
+
+void Emitter::initClosureObjectHeader(llvm::Value* cellObj) {
+    builder_.CreateStore(
+        fnValVtable(),
+        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 6));
+    builder_.CreateStore(
+        fnSigDescriptorFor(nullptr),
+        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 7));
+    lastFreshFnCell_ = cellObj;
+}
+
+llvm::Value* Emitter::dictStringKeyOperand(llvm::Value* strPtr) {
+    llvm::Value* absent = entryAlloca(runtimeTypes_.stringType());
+    builder_.CreateStore(llvm::Constant::getNullValue(runtimeTypes_.stringType()), absent);
+    return builder_.CreateSelect(builder_.CreateIsNull(strPtr, "key.absent"),
+                                 absent, strPtr, "key.sel");
+}
+
+llvm::Value* Emitter::coerceDictKeyToKeyType(llvm::Value* k,
+                                             const sema::TypeRef* keyTy,
+                                             const ast::Expr* keyExpr) {
+    if (!k || !keyTy || keyTy->nullable) return k;
+    if (keyTy->kind != sema::TypeRef::Kind::Primitive) return k;
+    llvm::Type* srcTy = k->getType();
+    if (!srcTy->isIntegerTy() || !srcTy->isIntegerTy(1))
+        if (!srcTy->isIntegerTy() && !srcTy->isFloatingPointTy())
+            return k;
+    llvm::Type* want = lowerTypeRef(keyTy);
+    if (!want || want == srcTy) return k;
+    // int → float/double and float → double (§5.1): SIToFP vs UIToFP is
+    // picked from the SOURCE's signedness (issue #410), not the target's.
+    bool srcUns = keyExpr && isUnsignedTargetExpr(*keyExpr);
+    return coerceNumericToType(k, want, srcUns);
+}
+
+llvm::Value* Emitter::coerceNumericToTargetType(llvm::Value* ev,
+                                                 const sema::TypeRef* targetRef,
+                                                 const ast::Expr* targetExpr) {
+    if (!ev || !targetRef) return ev;
+    llvm::Type* want = lowerTypeRef(targetRef);
+    if (!want || ev->getType() == want) return ev;
+    return coerceNumericToType(ev, want,
+                               targetExpr && isUnsignedTargetExpr(*targetExpr));
+}
+
+llvm::Value* Emitter::coerceDictValueToValueType(llvm::Value* v,
+                                                  const sema::TypeRef* valTy,
+                                                  const ast::Expr* valueExpr) {
+    if (!v || !valTy) return v;
+    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a bare pointer at a
+    // `CancellationToken?` value slot is a token (the None token's null
+    // handle included), so it reaches the slot as the PRESENT carrier;
+    // the `null` literal was already lifted to the absent one.
+    if (valTy->nullable && v->getType()->isPointerTy() &&
+        isNullableValueTy(valTy)) {
+        llvm::StructType* st = nullableValueStructTy(valTy);
+        if (st && st->getNumElements() == 2 &&
+            st->getElementType(1) == v->getType())
+            return liftBarePointerToNullableValue(valTy, v);
+    }
+    if (valTy->nullable) return v;
+    // §14.1: inside a monomorphized generic body the dictionary's V is
+    // still the PLACEHOLDER type parameter (`T`), so it is resolved
+    // through the ACTIVE substitution before the target's LLVM type is
+    // read — the same resolution `genericBackingType` does for the key
+    // / element slot (fix #567).
+    return coerceNumericToTargetType(v, resolveTypeParamRef(valTy),
+                                     valueExpr);
+}
+
+llvm::Value* Emitter::coerceNumericToNullablePayload(llvm::Value* v,
+                                                      const sema::TypeRef* nvTy,
+                                                      const ast::Expr* srcExpr) {
+    if (!v || !nvTy) return v;
+    llvm::StructType* st = nullableValueStructTy(nvTy);
+    if (!st || v->getType() == st) return v;
+    if (!(v->getType()->isIntegerTy() || v->getType()->isFloatingPointTy()))
+        return v;
+    llvm::Type* payload = st->getElementType(1);
+    if (!payload || v->getType() == payload) return v;
+    return coerceNumericToType(v, payload,
+                               srcExpr && isUnsignedTargetExpr(*srcExpr));
+}
+
+llvm::Value* Emitter::coerceArrayElementToElementType(llvm::Value* v,
+                                                       const sema::TypeRef* elemRef,
+                                                       const ast::Expr* elemExpr) {
+    if (!v || !elemRef) return v;
+    // A NULLABLE-VALUE element occupies the tagged `{i8 hasValue; T}`
+    // carrier (§17.5), so §5.1's widening applies to the CARRIER'S
+    // PAYLOAD — the same rule the indexer setter applies (fix #5005's
+    // `S → T → T?` widening). The carrier itself is lifted by the call
+    // site (`ensureNullableElem` / the indexer setter's own block), so
+    // this returns the widened PAYLOAD value.
+    //
+    // The element's nullable-VALUE type comes from the ONE resolver
+    // (`nullableElemValueType`, fix #10497), the same one the carrier lift
+    // (`ensureNullableElementValue`) and the indexer-set lift use, so the
+    // payload rule and the carrier rule resolve a `T?` element the SAME
+    // way and cannot disagree.
+    sema::TypeRef nvBuf;
+    const sema::TypeRef* nvTy = nullableElemValueType(elemRef, nvBuf);
+    if (nvTy)
+        return coerceNumericToNullablePayload(v, nvTy, elemExpr);
+    // §14.1: inside a monomorphized generic body the collection's element
+    // type is still the PLACEHOLDER type parameter (`T`), so it is
+    // resolved through the ACTIVE substitution before the target's LLVM
+    // type is read — the same resolution the dictionary's VALUE slot does
+    // (fix #10556) and `genericBackingType` does for the element slot
+    // (fix #567).
+    return coerceNumericToTargetType(v, resolveTypeParamRef(elemRef),
+                                     elemExpr);
+}
+
+void Emitter::emitIntToDecimal(llvm::Value* v, sema::PrimitiveType p,
+                               llvm::Value* outSlot) {
+    using P = sema::PrimitiveType;
+    auto* voidTy = llvm::Type::getVoidTy(llvm_);
+    if (v->getType()->isIntegerTy(64)) {
+        const char* fn = (p == P::ULong) ? "bz_decimal_from_uint64"
+                                         : "bz_decimal_from_int64";
+        builder_.CreateCall(runtime_.declare(fn, voidTy, {i64(), ptrTy()}),
+                            {v, outSlot});
+        return;
+    }
+    if (p == P::UInt) {
+        llvm::Value* v64 = builder_.CreateZExt(v, i64());
+        builder_.CreateCall(
+            runtime_.declare("bz_decimal_from_int64", voidTy, {i64(), ptrTy()}),
+            {v64, outSlot});
+        return;
+    }
+    llvm::Value* v32 = v;
+    if (!v->getType()->isIntegerTy(32)) {
+        bool uns = (p == P::Byte || p == P::UShort || p == P::Char);
+        v32 = uns ? builder_.CreateZExt(v, i32())
+                  : builder_.CreateSExt(v, i32());
+    }
+    builder_.CreateCall(
+        runtime_.declare("bz_decimal_from_int32", voidTy, {i32(), ptrTy()}),
+        {v32, outSlot});
+}
+
+llvm::Value* Emitter::coerceToNullableSlot(llvm::Type* elemTy, llvm::Value* v,
+                                           bool srcUnsigned) {
+    auto* st = elemTy ? llvm::dyn_cast<llvm::StructType>(elemTy) : nullptr;
+    if (!st || st->getNumElements() != 2 ||
+        st->getElementType(0) != nullablePrimHasValTy() || !v ||
+        v->getType() == elemTy)
+        return v;
+    if (v->getType()->isPointerTy() &&
+        llvm::isa<llvm::ConstantPointerNull>(v))
+        return llvm::ConstantAggregateZero::get(elemTy);
+    llvm::Value* inner = v;
+    if ((inner->getType()->isIntegerTy() ||
+         inner->getType()->isFloatingPointTy()) &&
+        inner->getType() != st->getElementType(1))
+        inner = coerceNumericToType(inner, st->getElementType(1),
+                                    srcUnsigned);
+    if (inner->getType() == st->getElementType(1)) {
+        llvm::Value* res = builder_.CreateInsertValue(
+            llvm::UndefValue::get(elemTy),
+            llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
+        return builder_.CreateInsertValue(res, inner, {1u});
+    }
+    return v;
+}
+
+llvm::Value* Emitter::ensureNullableElementValue(const sema::TypeRef* elemTyRef,
+                                                 llvm::Value* v) {
+    if (!elemTyRef || !v) return v;
+    sema::TypeRef nvBuf;
+    // fix #10497 (§7.2 / §14.1 / §3.6, v0.361): the element's
+    // nullable-VALUE type comes from the ONE resolver
+    // (nullableElemValueType), so this lift and the indexer-set lift
+    // (LlvmBackend_Assign.cpp) resolve the `T?` element the SAME way.
+    const sema::TypeRef* nvTy = nullableElemValueType(elemTyRef, nvBuf);
+    if (!nvTy) return v;
+    llvm::StructType* expected = nullableValueStructTy(nvTy);
+    if (!expected || v->getType() == expected) return v;
+    // (b) a bare pointer: the null literal → the null tagged struct, a
+    // token handle → the present one (fix #8298).
+    if (v->getType()->isPointerTy())
+        return liftBarePointerToNullableValue(nvTy, v);
+    // (a) inner scalar/struct value → {hasValue=1, v}.
+    return wrapNullableValue(nvTy, v);
+}
+
+llvm::Value* Emitter::liftBarePointerToNullableValue(const sema::TypeRef* nvTy,
+                                                     llvm::Value* v) {
+    llvm::StructType* st = nullableValueStructTy(nvTy);
+    if (st && st->getNumElements() == 2 &&
+        st->getElementType(1) == v->getType() &&
+        !llvm::isa<llvm::ConstantPointerNull>(v))
+        return wrapNullableValue(nvTy, v);
+    return nullableValueNull(nvTy);
+}
+
+bool Emitter::isCancellationTokenValueTy(const sema::TypeRef* t) {
+    return t && !t->nullable && builtinTypeName(t) == "CancellationToken";
+}
+
+llvm::Value* Emitter::noneTokenHandle() {
+    static constexpr const char* kName = "bz.ctoken.none";
+    auto* gv = module_->getNamedGlobal(kName);
+    if (!gv) {
+        gv = new llvm::GlobalVariable(
+            *module_, ptrTy(), /*isConstant=*/true,
+            llvm::GlobalValue::PrivateLinkage,
+            llvm::ConstantPointerNull::get(ptrTy()), kName);
+    }
+    return builder_.CreateLoad(ptrTy(), gv, "ctoken.none");
+}
+
+llvm::Value* Emitter::liftNullableValueToSlot(llvm::Value* v, llvm::Type* slotTy,
+                                             bool srcUnsigned) {
+    auto isTagged = [this](llvm::Type* t) {
+        auto* st = llvm::dyn_cast<llvm::StructType>(t);
+        return st && st->isLiteral() && st->getNumElements() == 2 &&
+               st->getElementType(0) == nullablePrimHasValTy();
+    };
+    if (!v || !slotTy || v->getType() == slotTy ||
+        !isTagged(v->getType()) || !isTagged(slotTy))
+        return v;
+    llvm::Type* want = slotPayloadTy(slotTy);
+    llvm::Value* srcInner =
+        builder_.CreateExtractValue(v, {1u}, "lift.in");
+    llvm::Value* conv =
+        coerceNumericToType(srcInner, want, srcUnsigned);
+    if (conv->getType() != want) return v;
+    llvm::Value* hasVal =
+        builder_.CreateExtractValue(v, {0u}, "lift.has");
+    llvm::Value* res = builder_.CreateInsertValue(
+        llvm::UndefValue::get(slotTy), hasVal, {0u});
+    return builder_.CreateInsertValue(res, conv, {1u}, "lift.wrap");
+}
+
+llvm::Value* Emitter::wrapTextWriterArgForNullableFormal(const sema::TypeRef* formalTy,
+                                                         llvm::Value* v) {
+    if (!v || !formalTy || !formalTy->nullable ||
+        !isBuiltinTextWriterTypeRef(formalTy))
+        return v;
+    auto* st = llvm::dyn_cast<llvm::StructType>(lowerTypeRef(formalTy));
+    if (!st || st->getNumElements() != 2 ||
+        st->getElementType(0) != nullablePrimHasValTy() ||
+        st->getElementType(1) != i32() || v->getType() == st)
+        return v;
+    if (v->getType()->isPointerTy() && llvm::isa<llvm::ConstantPointerNull>(v))
+        return llvm::ConstantAggregateZero::get(st);
+    if (!v->getType()->isIntegerTy(32)) return v;
+    llvm::Value* res = builder_.CreateInsertValue(
+        llvm::UndefValue::get(st),
+        llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
+    return builder_.CreateInsertValue(res, v, {1u});
+}
+
+llvm::Value* Emitter::wrapNullableValue(const sema::TypeRef* rt, llvm::Value* val) {
+    auto* st = nullableValueStructTy(rt);
+    // fix #569 / §14.1 / #460: inside a monomorphized body the value slot may
+    // be a SPECIALIZED record struct (`record.Pt$spec0`) while `val` is the
+    // unspecialized `record.Pt` (or vice versa) — layout-identical but a
+    // distinct named LLVM type, which insertvalue rejects. Reinterpret `val`
+    // to the slot type via an alloca round-trip when the layouts match.
+    val = reinterpretToType(val, st->getElementType(1));
+    llvm::Value* res = builder_.CreateInsertValue(
+        llvm::UndefValue::get(st),
+        llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
+    return builder_.CreateInsertValue(res, val, {1u});
+}
+
+llvm::Value* Emitter::wrapNullableGetterResult(const sema::TypeRef* declTy,
+                                               llvm::Value* v) {
+    if (!v || !declTy || !isNullableValueTy(declTy)) return v;
+    auto* expectedSt = nullableValueStructTy(declTy);
+    if (v->getType() == expectedSt) return v;  // already wrapped
+    if (v->getType()->isPointerTy() &&
+        llvm::isa<llvm::ConstantPointerNull>(v))
+        return nullableValueNull(declTy);
+    llvm::Type* payloadTy = expectedSt->getElementType(1);
+    if (v->getType() != payloadTy)
+        v = coerceNumericToType(v, payloadTy);
+    if (v->getType() == payloadTy)
+        v = wrapNullableValue(declTy, v);
+    return v;
+}
+
+llvm::Value* Emitter::reinterpretToType(llvm::Value* v, llvm::Type* want) {
+    if (!v || !want || v->getType() == want) return v;
+    auto* vSt = llvm::dyn_cast<llvm::StructType>(v->getType());
+    auto* wSt = llvm::dyn_cast<llvm::StructType>(want);
+    if (vSt && wSt && vSt->isLayoutIdentical(wSt)) {
+        llvm::AllocaInst* tmp = entryAlloca(vSt);
+        builder_.CreateStore(v, tmp);
+        return builder_.CreateLoad(wSt, tmp, "nv.reinterp");
+    }
+    return v;
+}
+
+llvm::Value* Emitter::nullablePrimHasValue(llvm::Value* nv) {
+    llvm::Value* hv8 = builder_.CreateExtractValue(nv, {0u}, "has.val8");
+    return builder_.CreateICmpNE(hv8,
+        llvm::ConstantInt::get(nullablePrimHasValTy(), 0), "has.val");
+}
+
+llvm::Value* Emitter::nullablePrimValue(llvm::Value* nv) {
+    return builder_.CreateExtractValue(nv, {1u}, "nv.val");
+}
+
+llvm::Value* Emitter::unwrapNarrowedNullable(llvm::Value* v, llvm::Type* targetTy) {
+    if (!v || !targetTy) return v;
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(v->getType()))
+        if (st->getNumElements() == 2 &&
+            st->getElementType(0) == nullablePrimHasValTy() &&
+            st->getElementType(1) == targetTy)
+            return nullablePrimValue(v);
+    return v;
+}
+
+llvm::Value* Emitter::unwrapNarrowedNullableOperand(llvm::Value* v,
+                                                    const sema::TypeRef* ty) {
+    if (!v || !ty) return v;
+    auto* st = llvm::dyn_cast<llvm::StructType>(v->getType());
+    if (!st || st->getNumElements() != 2 ||
+        st->getElementType(0) != nullablePrimHasValTy())
+        return v;
+    if (!isNullablePrimTy(ty)) return v;
+    return nullablePrimValue(v);
+}
+
+llvm::Value* Emitter::unwrapNarrowedNullableOperand(llvm::Value* v,
+                                                    const ast::Expr* e) {
+    if (!v || !e) return v;
+    return unwrapNarrowedNullableOperand(v, ctx_.exprType(*e));
+}
+
+bool Emitter::isRangeToIEnumerableCoercion(const sema::TypeRef* src,
+                                           const sema::TypeRef* dst) {
+    return isRangeType(src) && !src->nullable &&
+           isVtableBackedIEnumerableType(dst);
+}
+
+Emitter::PendingLambdaCellsScope::PendingLambdaCellsScope(Emitter& e)
+    : e_(e), saved_(std::move(e.lastLambdaCapturedCells_)) {
+    e_.lastLambdaCapturedCells_.clear();
+}
+
+void Emitter::PendingLambdaCellsScope::restore() {
+    if (!active_) return;
+    e_.lastLambdaCapturedCells_ = std::move(saved_);
+    active_ = false;
+}
+
+Emitter::FnCell Emitter::fnCellKind(const void* key, std::size_t ownerIdx) const {
+    if (protoOwnedFnDecls_.count(key) || fnRecipientsWithoutOwner_.count(key))
+        return FnCell::Inherits;
+    std::size_t idx = ownerIdx;
+    if (idx == static_cast<std::size_t>(-1) && !cellOwnerScopeIndex(key, idx))
+        return FnCell::Unreleased;
+    return idx < disposeStack_.size() ? FnCell::Seeded : FnCell::Unreleased;
+}
+
+std::size_t Emitter::fnCellOwnerScopeIdx(const void* decl) const {
+    auto pf = declScopeDepthFn_.find(decl);
+    auto dd = declScopeDepth_.find(decl);
+    if (pf != declScopeDepthFn_.end() && pf->second == currentFn_ &&
+        dd != declScopeDepth_.end() && dd->second > 0)
+        return dd->second - 1;
+    return static_cast<std::size_t>(-1);
+}
+
+void Emitter::syncCellToOrigSlot(llvm::AllocaInst* newSlot, llvm::Value* val) {
+    auto it = cellVarSyncSlot_.find(newSlot);
+    if (it != cellVarSyncSlot_.end() && it->second)
+        builder_.CreateStore(val, it->second);
+}
+
+llvm::Value* Emitter::coerceNumericToType(llvm::Value* v, llvm::Type* targetTy) {
+    return coerceNumericToType(v, targetTy, /*srcUnsigned=*/false);
+}
 
 }  // namespace bezel::codegen

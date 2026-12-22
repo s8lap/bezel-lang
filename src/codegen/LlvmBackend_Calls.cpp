@@ -26741,5 +26741,112 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     return nullptr;
 }
 
+bool Emitter::isSpanLikeTypeName(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (!rt->astNode || !rt->astNode->name || rt->astNode->name->parts.empty())
+        return false;
+    auto n = rt->headName();
+    return n == "ArraySpan" || n == "ReadOnlyArraySpan" ||
+           n == "Span" || n == "ReadOnlySpan";
+}
+
+bool Emitter::isIReadOnlySpanType(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    if (rt->declaration && rt->declaration->name == "IReadOnlySpan")
+        return true;
+    if (rt->astNode && rt->astNode->name &&
+        !rt->astNode->name->parts.empty() &&
+        rt->astNode->name->parts[0] == "IReadOnlySpan")
+        return true;
+    return false;
+}
+
+bool Emitter::isOwningSpanTypeName(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (!rt->astNode || !rt->astNode->name || rt->astNode->name->parts.empty())
+        return false;
+    return rt->headName() == "Span";
+}
+
+llvm::Value* Emitter::spanSource(llvm::Value* spanVal) {
+    auto* st = runtimeTypes_.arraySpanStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(spanVal, slot);
+    llvm::Value* ptr = builder_.CreateLoad(ptrTy(),
+        builder_.CreateStructGEP(st, slot, 0));
+    return ptr;
+}
+
+llvm::Value* Emitter::spanStart(llvm::Value* spanVal) {
+    auto* st = runtimeTypes_.arraySpanStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(spanVal, slot);
+    return builder_.CreateLoad(i32(), builder_.CreateStructGEP(st, slot, 1));
+}
+
+llvm::Value* Emitter::spanLength(llvm::Value* spanVal) {
+    auto* st = runtimeTypes_.arraySpanStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(spanVal, slot);
+    return builder_.CreateLoad(i32(), builder_.CreateStructGEP(st, slot, 2));
+}
+
+llvm::Value* Emitter::buildArraySpan(llvm::Value* source, llvm::Value* start,
+                                     llvm::Value* length) {
+    auto* st = runtimeTypes_.arraySpanStructType();
+    auto* slot = entryAlloca(st);
+    builder_.CreateStore(llvm::ConstantAggregateZero::get(st), slot);
+    builder_.CreateStore(source, builder_.CreateStructGEP(st, slot, 0));
+    builder_.CreateStore(start,  builder_.CreateStructGEP(st, slot, 1));
+    builder_.CreateStore(length, builder_.CreateStructGEP(st, slot, 2));
+    return builder_.CreateLoad(st, slot, "span.val");
+}
+
+llvm::Value* Emitter::dtTicksOf(llvm::Value* v) {
+    return builder_.CreateAnd(v, builder_.getInt64(kDtTicksMask), "dt.ticks");
+}
+
+llvm::Value* Emitter::dtKindBitsOf(llvm::Value* v) {
+    return builder_.CreateAnd(v, builder_.getInt64(~kDtTicksMask), "dt.kindbits");
+}
+
+llvm::Value* Emitter::dtKindBitsConst(unsigned k) {
+    return builder_.getInt64(static_cast<std::int64_t>(
+        static_cast<std::uint64_t>(k) << 62));
+}
+
+llvm::Value* Emitter::dtKindBitsFromEnum(llvm::Value* kindEnum) {
+    llvm::Value* k = builder_.CreateZExtOrTrunc(kindEnum, i64());
+    return builder_.CreateShl(k, 62, "dt.kindbits.enum");
+}
+
+llvm::Value* Emitter::dtCompose(llvm::Value* ticks, llvm::Value* kindBits) {
+    return builder_.CreateOr(dtTicksOf(ticks), kindBits, "dt.compose");
+}
+
+bool Emitter::isDateTimeValueRef(const sema::TypeRef* t) const {
+    if (!t) return false;
+    t = resolveTypeParamRef(t);
+    return t && !t->nullable && builtinTypeName(t) == "DateTime";
+}
+
+sema::MethodSymbol* Emitter::selfComparableIfaceCompareTo(
+        const sema::TypeRef* elemTR) {
+    const sema::TypeSymbol* icmpSym =
+        ctx_.builtinInterfaceSym("IComparable");
+    if (!sema::selfComparableIface(ctx_, elemTR, icmpSym)) return nullptr;
+    // The `CompareTo` member is declared on `IComparable` — reached
+    // through the chain or directly, it is the SAME member and the SAME
+    // itable slot.
+    for (sema::Symbol* m : icmpSym->members) {
+        auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+        if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "CompareTo" &&
+            ms->params.size() == 1)
+            return ms;
+    }
+    return nullptr;
+}
 
 }  // namespace bezel::codegen

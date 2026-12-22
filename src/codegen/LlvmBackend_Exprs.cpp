@@ -19396,4 +19396,74 @@ llvm::Value* Emitter::emitRangeContains(llvm::Value* rv, llvm::Value* x,
                               "rc.res");
 }
 
+bool Emitter::isRangeType(const sema::TypeRef* rt) {
+    return rt &&
+           rt->kind == sema::TypeRef::Kind::Named &&
+           rt->declaration &&
+           rt->declaration->isBuiltinRangeSym();
+}
+
+llvm::Value* Emitter::loadRangeStruct(const ast::Expr& target) {
+    llvm::Value* v = lowerExpr(target);
+    if (!v) return nullptr;
+    // lowerExpr for a local of range type returns the struct value directly.
+    return v;
+}
+
+Emitter::ComputedGetterInlineScope::ComputedGetterInlineScope(Emitter& e, sema::PropertySymbol* ps,
+                                                              bool selfReceiver,
+                          bool receiverSubstInstalled)
+    : e_(e), self_(e, selfReceiver ? ps : nullptr),
+      recv_(e, ps ? ps->parent : nullptr) {
+    if ((self_.installed_ || receiverSubstInstalled) && ps &&
+        ps->parent && !e_.thisReceiverFrames_.empty())
+        e_.thisReceiverFrames_.back().substIsOwn = true;
+    e_.computedGetterInlining_.push_back(ps);
+}
+
+bool Emitter::isThisOrBaseExpr(const ast::Expr& e) {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e);
+    return id && (id->name == "this" || id->name == "base");
+}
+
+const sema::TypeSymbol* Emitter::memberOwner(const sema::Symbol* sym) {
+    if (auto* ms = dynamic_cast<const sema::MemberSymbol*>(sym))
+        return ms->parent;
+    return nullptr;
+}
+
+const sema::TypeRef* Emitter::concreteReceiverType(const sema::TypeRef* recvTy) const {
+    if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
+        recvTy->declaration)
+        return recvTy;
+    if (!recvTy->astNode || !recvTy->astNode->name ||
+        recvTy->astNode->name->parts.size() != 1)
+        return recvTy;
+    auto sit = substSemaFind(recvTy);
+    if (sit == genericSubstSemaTy_.end() || !sit->second) return recvTy;
+    return sit->second;
+}
+
+bool Emitter::isExcSerLocationMember(std::string_view m) {
+    return m == "Offset" || m == "Line" || m == "Column";
+}
+
+bool Emitter::isInheritedExcSurfaceAccess(const ast::MemberAccessExpr* ma) const {
+    if (!ma || !ma->target) return false;
+    // #6757 (§3.6 rule 2 / §14.2): a bare type-parameter receiver resolves
+    // through the active substitution before the tests below.
+    const sema::TypeRef* rtt =
+        resolveTypeParamRef(ctx_.exprType(*ma->target));
+    if (isBuiltinExceptionTypeRef(rtt)) return true;
+    if (ctx_.exprSymbol(*ma) != nullptr) return false;
+    if (rtt) {
+        return rtt->kind == sema::TypeRef::Kind::Named &&
+               rtt->declaration != nullptr &&
+               hasBuiltinExceptionBase(rtt->declaration);
+    }
+    // No receiver type: only `this` / `base`, and only when sema typed the
+    // access (which it does exactly when it resolved it as inherited).
+    return isThisOrBaseExpr(*ma->target) && ctx_.exprType(*ma) != nullptr;
+}
+
 }  // namespace bezel::codegen

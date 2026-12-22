@@ -1318,4 +1318,308 @@ llvm::CallInst* Emitter::newLlistValueRead(
     return found;
 }
 
+bool Emitter::protoRecordAdopt(const ManagedValue& mv, const ast::Expr* e) {
+    llvm::Value* v = mv.value();
+    if (!protoUniformFn() || !v || !e) return false;
+    // #10028 (§28.9 / §9.7, v0.361): `e` is a component argument the
+    // closure-release walk admitted for a record local it releases at
+    // scope end (`recordTakenFnArgs_`), although it is neither a +1
+    // producer nor a function-typed local read: a BORROWED read (an
+    // element, a field). The component takes a reference of
+    // its own here, at the destination, so the source may let its value
+    // go while the record still names it; `recordTakenFnArgsDone_` tells
+    // the registration that the component does hold +1. Only in the body
+    // the walk analysed, and only where a scope is open for the release
+    // that pairs it.
+    const bool admitted =
+        currentFn_ == recordClosureReleaseEligibleFn_ &&
+        !disposeStack_.empty() && recordTakenFnArgs_.count(e) != 0;
+    if (forwardIfParked(mv)) {
+        if (admitted) recordTakenFnArgsDone_.insert(e);
+        return true;
+    }
+    if (!v->getType()->isPointerTy() || !protoFnType(ctx_.exprType(*e)))
+        return false;
+    // a join of +1 arms (each arm's temp drops its own), or a local that
+    // releases its own reference at scope end: the cell is a bare alias
+    // that nothing gives back, so it keeps a reference (a leak, never a
+    // dangling cell).
+    if (isPlusOneClosureProducer(e) || isOwnedFnLocalRead(e)) {
+        retainFnValue(mv);
+        if (admitted) recordTakenFnArgsDone_.insert(e);
+        return true;
+    }
+    if (admitted) {
+        retainFnValue(mv);
+        confirmFnSlotReadTaken(v);
+        recordTakenFnArgsDone_.insert(e);
+        return true;
+    }
+    return false;
+}
+
+bool Emitter::keepFnValueAtObjectSlot(const ManagedValue& mv,
+                                      const sema::TypeRef* slotTy,
+                                      const ast::Expr* e) {
+    llvm::Value* v = mv.value();
+    if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy))
+        return false;
+    e = fnObjectViewSource(e);
+    if (!isFnValuedExpr(*e)) return false;
+    // A join one of whose arms owns its value (`h.F ?? lambda …`,
+    // `n ?? f`) is not that arm's slot: it keeps a reference of its own.
+    if (!mv.parked() && fnJoinKeepsItsValue(*e)) {
+        if (v->getType()->isPointerTy()) {
+            retainFnValue(mv);
+            return true;
+        }
+        return false;
+    }
+    // The keep forwards a producer's cleanup: the reference is the
+    // keep's now, and the `Object` slot the value is then stored in
+    // takes it over from the keep (takeProducerReference).
+    const bool took = protoRecordAdopt(mv, e);
+    if (took && mv.parked()) fnRefsHeldByObjectKeep_.insert(mv.cleanup().id);
+    return took;
+}
+
+bool Emitter::takeProducerReference(const ManagedValue& mv) {
+    if (!mv.parked()) return false;
+    if (fnRefsHeldByObjectKeep_.erase(mv.cleanup().id)) return true;
+    (void)forward(mv);
+    return true;
+}
+
+void Emitter::keepFnValueAtObjectFormal(const ManagedValue& mv,
+                                        const sema::TypeRef* formalTy,
+                                        const ast::Expr* e, const ast::Member* callee,
+                                        std::size_t pi) {
+    if (!protoUniformFn() || !resolvesToObject(formalTy)) return;
+    if (objectFormalBorrowsFnValue(callee, pi)) return;
+    keepFnValueAtObjectSlot(mv, formalTy, e);
+}
+
+void Emitter::keepFnValueAtObjectScan(const ManagedValue& mv,
+                                      const sema::TypeRef* slotTy,
+                                      const ast::Expr* e, bool giveBack) {
+    llvm::Value* v = mv.value();
+    if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
+    e = fnObjectViewSource(e);
+    if (!isFnValuedExpr(*e)) return;
+    if (isOwnedFnLocalRead(e) &&
+        (fnLocalReleasedBeforeTheFlip(e) || fnLocalAlwaysReturned(e)))
+        return;
+    // fix #10670 (§28.9 / §28.11, v0.361): the reference of its own the
+    // scan keep takes is the SLOT's when the member STORES the argument
+    // (the store's own take adopts it); where nothing is stored — a
+    // compare-only member, a `TryAdd` on a present element or key, a
+    // duplicate `Add` — no store adopts it, and the CALL SITE gives it
+    // back after the call (`emitObjFnScanKeepGiveBack`, the runtime's
+    // `bz_objfn_scan_keep_end`). Before this the reference was never
+    // given back: one closure leaked per call.
+    if (!keepFnValueAtObjectSlot(mv, slotTy, e)) return;
+    if (giveBack) emitObjFnScanKeepTake(v);
+}
+
+bool Emitter::fnLocalAlwaysReturned(const ast::Expr* e) const {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    auto* loc = id ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id))
+                   : nullptr;
+    return loc && loc->decl &&
+           fnLocalsAlwaysReturned_.count(
+               static_cast<const void*>(loc->decl)) != 0;
+}
+
+void Emitter::keepFnValueAtObjectReturn(const ManagedValue& mv,
+                                        const sema::TypeRef* retTy,
+                                        const ast::Expr* e) {
+    llvm::Value* v = mv.value();
+    if (!protoUniformFn() || !v || !e || !retTy) return;
+    // The `Object` return slot is the slot the `return` already handed
+    // the producer's reference to (fnRefsHandedToCaller_): it holds it.
+    if (mv.parked() && fnRefsHandedToCaller_.count(mv.cleanup().id))
+        return;
+    if (!mv.parked() && v->getType()->isPointerTy() &&
+        dynamic_cast<const ast::IdentifierExpr*>(e)) {
+        const sema::TypeRef* t = resolveTypeParamRef(retTy);
+        if (t && t->kind == sema::TypeRef::Kind::Primitive &&
+            t->primitive == sema::PrimitiveType::Object &&
+            isFnValuedExpr(*e))
+            retainFnValue(mv);
+        return;
+    }
+    keepFnValueAtObjectSlot(mv, retTy, e);
+}
+
+void Emitter::forwardIntoHeapSlot(const ManagedValue& mv, const ast::Expr* e) {
+    llvm::Value* v = mv.value();
+    if (!protoUniformFn() || !v) return;
+    if (mv.parked() ||
+        (e && v->getType()->isPointerTy() &&
+         protoFnType(ctx_.exprType(*e))))
+        (void)forward(mv);
+}
+
+bool Emitter::isOwnedFnLocalRead(const ast::Expr* e) const {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    if (!id) return false;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    return loc && loc->decl &&
+           protoOwnedFnDecls_.count(static_cast<const void*>(loc->decl));
+}
+
+bool Emitter::fnLocalReleasedBeforeTheFlip(const ast::Expr* e) const {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
+    if (!id || closureReleaseEligibleFn_ != currentFn_) return false;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl) return false;
+    const void* key = static_cast<const void*>(loc->decl);
+    if (closureReassignedLocals_.count(key)) return false;
+    return closureReleaseEligible_.count(key) != 0 ||
+           closureEscapingScopeEndRelease_.count(key) != 0;
+}
+
+bool Emitter::isFunctionElementSlotType(const sema::TypeRef* el) const {
+    return isFunctionElementTypeRef(el);
+}
+
+bool Emitter::isFunctionElementTypeRef(const sema::TypeRef* rt) const {
+    const sema::TypeRef* r = resolveTypeParamRef(rt);
+    return r && r->kind == sema::TypeRef::Kind::Function;
+}
+
+bool Emitter::isFunctionSlotPairedCollectionName(std::string_view collName) {
+    return isFnSlotSinkPaired(fnSlotSinkForCollectionHead(collName));
+}
+
+bool Emitter::isFnSlotPaired(FnSlotSink kind, const sema::TypeRef* slotTy) const {
+    if (!isFnSlotSinkPaired(kind)) return false;
+    return isFunctionElementSlotType(slotTy);
+}
+
+bool Emitter::isFunctionElementSlotPaired(std::string_view collName,
+                                          const sema::TypeRef* el) const {
+    return isFnSlotPaired(fnSlotSinkForCollectionHead(collName), el);
+}
+
+bool Emitter::isFunctionElementSlotPaired(const sema::TypeRef* collTy,
+                                          const sema::TypeRef* el) const {
+    return isFunctionElementSlotPaired(slotCollectionHead(collTy), el);
+}
+
+bool Emitter::isDictFnValueSlotPaired(const sema::TypeRef* dictTy) const {
+    if (!dictTy) return false;
+    const FnSlotSink kind =
+        fnSlotSinkForDictionaryHead(slotCollectionHead(dictTy));
+    const std::size_t a = fnSlotSinkElementTypeArg(kind);
+    if (a >= dictTy->genericArgs.size()) return false;
+    return isFnSlotPaired(kind, dictTy->genericArgs[a]);
+}
+
+void Emitter::emitFunctionElementSlotRetain(const ManagedValue& mv,
+                                            const ast::Expr* arg) {
+    emitFnSlotTake(mv, arg);
+}
+
+void Emitter::stampOwningElemDisposer(llvm::Value* arr,
+                                      const sema::TypeRef* elemTy,
+                                      bool owning) {
+    if (!arr || !owning) return;
+    // #816: inside a specialized body the element may still be a generic
+    // parameter — resolve it so elementPolicyFor can build the thunk (a
+    // no-op outside a substitution).
+    llvm::Function* d =
+        elementPolicyFor(resolveTypeParamRef(elemTy), /*owningFamily=*/true)
+            .disposerThunk;
+    if (!d) return;   // value/unknown elements: nothing to run
+    auto* setFn = runtime_.declare("bz_array_set_elem_disposer",
+                                   llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), ptrTy()});
+    builder_.CreateCall(setFn, {arr, d});
+}
+
+void Emitter::stampOwningLlistElemDisposer(llvm::Value* list,
+                                           const sema::TypeRef* elemTy,
+                                           bool owning) {
+    if (!list || !owning) return;
+    llvm::Function* d =
+        elementPolicyFor(resolveTypeParamRef(elemTy), /*owningFamily=*/true)
+            .disposerThunk;
+    if (!d) return;   // value/unknown elements: nothing to run
+    auto* setFn = runtime_.declare("bz_llist_set_elem_disposer",
+                                   llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), ptrTy()});
+    builder_.CreateCall(setFn, {list, d});
+}
+
+bool Emitter::isStringElementTypeRef(const sema::TypeRef* rt) const {
+    return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+           rt->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isStringElementTypeRefResolved(const sema::TypeRef* rt) const {
+    const sema::TypeRef* r = resolveTypeParamRef(rt);
+    return r && r->kind == sema::TypeRef::Kind::Primitive &&
+           r->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isSlotReferencePairedCollectionName(std::string_view n) {
+    return n == "Array" || n == "LinkedList" || n == "FrozenArray";
+}
+
+const sema::TypeRef* Emitter::slotStringTestElementType(
+        const sema::TypeRef* collTy, const sema::TypeRef* el) const {
+    if (isSlotReferencePairedCollectionName(slotCollectionHead(collTy)))
+        return resolveTypeParamRef(el);
+    return el;
+}
+
+std::string_view Emitter::slotCollectionHead(const sema::TypeRef* collTy) {
+    if (!collTy) return {};
+    std::string_view h = collTy->headName();
+    return h.empty() ? builtinTypeName(collTy) : h;
+}
+
+bool Emitter::isUnboundTempStringElement(const sema::TypeRef* collTy,
+                                         const sema::TypeRef* declEl) const {
+    const sema::TypeRef* el = slotStringTestElementType(collTy, declEl);
+    if (!el || el->kind != sema::TypeRef::Kind::Primitive ||
+        el->primitive != sema::PrimitiveType::String)
+        return false;
+    const std::string_view head = slotCollectionHead(collTy);
+    return !el->nullable || isSlotReferencePairedCollectionName(head);
+}
+
+bool Emitter::isStringElementSlotPaired(std::string_view collName,
+                                        const sema::TypeRef* el) const {
+    if (isSlotReferencePairedCollectionName(collName))
+        return isStringElementTypeRefResolved(el);
+    return isStringElementTypeRef(el);
+}
+
+bool Emitter::isStringElementSlotPaired(const sema::TypeRef* collTy,
+                                        const sema::TypeRef* el) const {
+    // fix-forward #9100 (v0.359): `slotCollectionHead`, not `headName` —
+    // the astNode-less factory-result shape has an empty `headName`.
+    return isStringElementSlotPaired(slotCollectionHead(collTy), el);
+}
+
+bool Emitter::isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (rt->headName() != "DictionaryEntry") return false;
+    if (rt->genericArgs.size() < 2 || !rt->genericArgs[0]) return false;
+    const sema::TypeRef* kt = rt->genericArgs[0];
+    return kt->kind == sema::TypeRef::Kind::Primitive &&
+           kt->primitive == sema::PrimitiveType::String && !kt->nullable;
+}
+
+bool Emitter::isDrainedEntryTypeRef(const sema::TypeRef* rt) const {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (rt->headName() != "DrainedEntry") return false;
+    return rt->genericArgs.size() >= 2 && rt->genericArgs[0] &&
+           rt->genericArgs[1];
+}
+
 } // namespace bezel::codegen

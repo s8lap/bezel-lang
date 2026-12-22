@@ -18759,5 +18759,838 @@ void Emitter::retainGenericThunkResultIdentity(const sema::MethodSymbol* ms,
     }
 }
 
+bool Emitter::elementDisposerRunsUserCode(const llvm::Value* disposer) const {
+    return disposer != nullptr && elementDisposerThunk_ != nullptr &&
+           disposer == static_cast<const llvm::Value*>(
+                           elementDisposerThunk_);
+}
+
+llvm::Value* Emitter::disposerEntryExcHere() const {
+    if (!emittingDisposerBody_ || !disposerEntryExc_) return nullptr;
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(disposerEntryExc_))
+        if (inst->getFunction() != currentFn_) return nullptr;
+    return disposerEntryExc_;
+}
+
+llvm::AllocaInst* Emitter::allocCleanupSlot() {
+    llvm::BasicBlock& entry = currentFn_->getEntryBlock();
+    llvm::IRBuilder<> tmp(&entry, entry.begin());
+    auto* a = tmp.CreateAlloca(ptrTy());
+    // A sync iterator's Dispose body publishes the state struct with no
+    // frame self (emitDisposeBody): its allocas are plain stack slots,
+    // never frame-spilled, so they take the entry-block init (§29.7).
+    if (!smStateStruct_ || !smSelf_) {
+        tmp.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), a);
+    }
+    if (smStateStruct_) keepSlotInFrame(a);
+    return a;
+}
+
+void Emitter::keepSlotInFrame(llvm::AllocaInst* a) {
+    if (std::find(asyncHandlerSpillSlots_.begin(),
+                  asyncHandlerSpillSlots_.end(),
+                  a) == asyncHandlerSpillSlots_.end())
+        asyncHandlerSpillSlots_.push_back(a);
+}
+
+bool Emitter::forwardIfParked(const ManagedValue& mv) {
+    if (!mv.parked()) return false;
+    deactivateCleanup(mv.cleanup());
+    return true;
+}
+
+CleanupHandle Emitter::cleanupOfSlot(const llvm::AllocaInst* slot) const {
+    auto it = cleanupBySlot_.find(slot);
+    return it == cleanupBySlot_.end() ? CleanupHandle{} : it->second;
+}
+
+ManagedValue Emitter::fnValueRef(llvm::Value* v) {
+    if (!v || !v->getType()->isPointerTy()) return ManagedValue::trivial(v);
+    return ManagedValue::borrowed(v, RcKind::Closure);
+}
+
+ManagedValue Emitter::managedAs(const ManagedValue& mv, llvm::Value* v) const {
+    return v && mv.value() == v ? mv : fnValueRef(v);
+}
+
+ManagedValue Emitter::followManaged(const ManagedValue& mv, llvm::Value* v) const {
+    ManagedValue r = fnValueRef(v);
+    if (v && mv.value() == v)
+        r = mv;
+    else if (v && mv.value() && lastFnView_.first == mv.value() &&
+             lastFnView_.second == v)
+        r = mv.rebased(v);
+    else if (v && lastManaged_ && lastManaged_->value() == v &&
+             lastManaged_->kind() == RcKind::Closure)
+        r = *lastManaged_;
+    return r;
+}
+
+void Emitter::noteJoinResult(const ManagedValue& mv) {
+    if (mv.value() && mv.kind() == RcKind::Closure &&
+        (mv.parked() || mv.adopts()))
+        lastManaged_ = mv;
+}
+
+ManagedValue Emitter::lowerFnValue(const ast::Expr& e) {
+    llvm::Value* v = lowerExpr(e);
+    return followManaged(ManagedValue{}, v);
+}
+
+llvm::Value* Emitter::ownedResult(llvm::Value* v, RcKind k) {
+    declared_ = DeclaredResult{v, k, Ownership::Owned, nullptr};
+    return v;
+}
+
+llvm::Value* Emitter::borrowedResult(llvm::Value* v, RcKind k,
+                                     const sema::Symbol* slotRoot) {
+    declared_ = DeclaredResult{v, k,
+                               k == RcKind::None ? Ownership::Trivial
+                                                 : Ownership::Borrowed,
+                               slotRoot};
+    return v;
+}
+
+Emitter::CleanupBranchScope::CleanupBranchScope(Emitter& x)
+    : CleanupLedger::Region(x.cleanupLedger_) {}
+
+Emitter::CleanupTestChain::CleanupTestChain(Emitter& x)
+    : CleanupLedger::TestChain(x.cleanupLedger_) {}
+
+void Emitter::emitCellReleaseClosure(llvm::Value* cell) {
+    if (!cell) return;
+    auto* fn = runtime_.declare("bz_cell_release_closure",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(fn, {cell});
+}
+
+Emitter::FullExprScope::FullExprScope(Emitter& x, const ast::Node& r)
+    : e(x), root(r), mark(x.protoFnTemps_.size()),
+      savedFn(x.protoStmtFn_), savedIdx(x.protoStmtScopeIdx_),
+      savedLoc(x.fullExprLoc_) {
+    e.fullExprLoc_ = r.span.begin;
+    e.protoStmtFn_ = e.currentFn_;
+    e.protoStmtScopeIdx_ =
+        e.disposeStack_.empty() ? 0 : e.disposeStack_.size() - 1;
+}
+
+Emitter::FullExprScope::~FullExprScope() {
+    e.emitFullExprCleanups(mark);
+    e.protoStmtFn_ = savedFn;
+    e.protoStmtScopeIdx_ = savedIdx;
+    e.fullExprLoc_ = savedLoc;
+}
+
+Emitter::RootCleanupScope::RootCleanupScope(Emitter& x)
+    : e(x), open(x.currentFn_ && x.disposeStack_.empty()),
+      fnTempMark(x.protoFnTemps_.size()) {
+    if (open) e.disposeStack_.emplace_back();
+}
+
+void Emitter::emitRecordStringFieldReleases_impl(llvm::Value* recAddr,
+                                                 const sema::TypeRef* tr) {
+    // #9543 step P0.3: the release of the record's component plan.
+    if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
+        !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return;
+    emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::String,
+                   LeafOp::Release);
+}
+
+void Emitter::emitRecordStringFieldRetains_impl(llvm::Value* recAddr,
+                                                 const sema::TypeRef* tr) {
+    // #9543 step P0.3: the copy of the record's component plan.
+    if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
+        !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return;
+    emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::String,
+                   LeafOp::Retain);
+}
+
+bool Emitter::isOwnedBuiltinExceptionField(const sema::FieldSymbol* fs) {
+    // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
+    // typed as a BUILTIN exception (e.g. `owned e: Exception`, referenced
+    // in a body position). Mirrors isOwnedReferenceField's posParam
+    // branch (#1543); capturedOwnedPrimaryParamType is defined further
+    // below, alongside isCapturedOwnedPrimaryParam — forward-declared use
+    // here is fine since this is a member function of the same class.
+    if (fs->posParam)
+        return isBuiltinExceptionTypeRef(capturedOwnedPrimaryParamType(fs));
+    if (!hasOwnedModifier(fs)) return false;
+    // #662 foundation B: imported field — type from importedMemberType.
+    if (!fs->decl)
+        return isBuiltinExceptionTypeRef(ctx_.importedMemberType(fs));
+    auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+    if (!fd || !fd->type) return false;
+    return isBuiltinExceptionTypeRef(ctx_.resolvedType(*fd->type));
+}
+
+bool Emitter::isOwnedFfiBufferField(const sema::FieldSymbol* fs,
+                                    bool* isRawBytes) const {
+    if (isRawBytes) *isRawBytes = false;
+    // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
+    // typed as a §10 FFI buffer. Mirrors isOwnedReferenceField /
+    // isOwnedBuiltinExceptionField / isOwnedIteratorInterfaceField's
+    // posParam branch — capturedOwnedPrimaryParamType is defined further
+    // below, alongside isCapturedOwnedPrimaryParam; forward-declared use
+    // here is fine since this is a member function of the same class.
+    if (fs->posParam) {
+        const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
+        if (!isFfiBufferTypeRef(pt)) return false;
+        if (isRawBytes) *isRawBytes = (builtinTypeName(pt) == "RawBytes");
+        return true;
+    }
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = declaredFieldTypeRef(fs);
+    if (!isFfiBufferTypeRef(rt)) return false;
+    if (isRawBytes) *isRawBytes = (builtinTypeName(rt) == "RawBytes");
+    return true;
+}
+
+bool Emitter::isOwnedIteratorInterfaceField(const sema::FieldSymbol* fs) {
+    // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
+    // typed as IEnumerable<T>/IOwningEnumerable<T>. Mirrors isOwnedReference
+    // Field's posParam branch (#1543); capturedOwnedPrimaryParamType is
+    // defined further below (forward-declared use is fine — same class).
+    if (fs->posParam)
+        return isVtableBackedIteratorFrameType(
+            capturedOwnedPrimaryParamType(fs));
+    if (!hasOwnedModifier(fs)) return false;
+    // #662 foundation B: imported field — type from importedMemberType.
+    if (!fs->decl)
+        return isVtableBackedIteratorFrameType(ctx_.importedMemberType(fs));
+    auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+    if (!fd || !fd->type) return false;
+    return isVtableBackedIteratorFrameType(ctx_.resolvedType(*fd->type));
+}
+
+llvm::Value* Emitter::elementDisposerArg(const sema::TypeRef* elemTy,
+                                         bool owningFamily) {
+    llvm::Function* thunk = elementPolicyFor(elemTy, owningFamily).disposerThunk;
+    return thunk ? llvm::cast<llvm::Value>(thunk)
+                 : llvm::ConstantPointerNull::get(ptrTy());
+}
+
+void Emitter::emitArrayRetainStringsIfStringArray(const sema::TypeRef* collTy,
+                                                  llvm::Value* arr) {
+    if (!arr || !collTy) return;
+    // fix-forward #6776 (§2.5, v0.340): an IMPORTED `Array<string>`
+    // (astNode-less, head in `importedName`) must be retained too. A
+    // syntax-backed TypeRef keeps its literal `parts[0]` read.
+    std::string_view cn =
+        collTy->astNode
+            ? (collTy->astNode->name && !collTy->astNode->name->parts.empty()
+                   ? collTy->astNode->name->parts[0]
+                   : std::string_view{})
+            : collTy->headName();
+    if (cn != "Array" && cn != "Stack" && cn != "Queue") return;
+    if (collTy->genericArgs.empty() || !collTy->genericArgs[0]) return;
+    const sema::TypeRef* el = collTy->genericArgs[0];
+    // fix #9064 / §3.6 / §28.9 / §28.11 (v0.359): a `string?` element is
+    // the same §28.11 *runtime-managed reference* row as a `string` one
+    // (§3.6's *Nullable forms* rule reads the element category of `V?` as
+    // `V`, nullability stripped), so a copied / materialized `Array<string?>`
+    // co-owns a +1 per element exactly as `Array<string>` does — matching
+    // the per-element release its later free/dispose issues. `null` is the
+    // null-safe retain no-op. The `!nullable` gate that excluded it left
+    // the copied array ALIASING its source's strings (no +1 of its own).
+    // per §28.11 v0.135: RuntimeManaged AND specifically `string` (not fn type).
+    ElementPolicy pol = elementPolicyFor(el, /*owningFamily=*/false);
+    if (pol.cat != ElementPolicy::Category::RuntimeManaged) return;
+    // fix #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the bulk retain
+    // is the TAKE half of the pair (the copy's free is the release half),
+    // so it must read the SAME element type the release reads: the
+    // SUBSTITUTED one for the ARRAY family (the kind whose slot lifecycle
+    // is paired), the declaration-site one for the kinds whose removal
+    // path does not release (the STACK / QUEUE, issue #8453).
+    if (!isStringElementSlotPaired(cn, el)) return;
+    auto* fn = runtime_.declare("bz_array_retain_strings",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(fn, {arr});
+}
+
+void Emitter::emitArrayRetainClosuresIfFunctionArray(const sema::TypeRef* collTy,
+                                                     llvm::Value* arr) {
+    if (!arr || !collTy) return;
+    if (collTy->genericArgs.empty() || !collTy->genericArgs[0]) return;
+    const sema::TypeRef* el = collTy->genericArgs[0];
+    // fix-forward #9104: the one paired-kind test (every array-backed head).
+    if (!isFunctionElementSlotPaired(collTy, el)) return;
+    auto* fn = runtime_.declare("bz_array_retain_closures",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    builder_.CreateCall(fn, {arr});
+}
+
+bool Emitter::hasOwnedModifier(const sema::FieldSymbol* fs) {
+    for (auto mod : fs->modifiers) {
+        if (mod == "owned") return true;
+    }
+    return false;
+}
+
+const sema::TypeRef* Emitter::ownedTypeParamConcreteType(const sema::FieldSymbol* fs) {
+    if (!hasOwnedModifier(fs)) return nullptr;
+    if (genericSubstSemaTy_.empty()) return nullptr;
+    // #662 foundation B / §28.5: imported field — type in importedMemberType.
+    if (!fs->decl) {
+        const sema::TypeRef* rt = ctx_.importedMemberType(fs);
+        if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
+            rt->declaration != nullptr)
+            return nullptr;
+        // The param name rides importedName for loader-reconstructed TypeRefs
+        // whose declaration is null (generic-param references have no user
+        // TypeSymbol, so lookupNamed returns null and the loader records the
+        // raw name in importedName — see ModuleLoader.cpp convert(), §2.5).
+        if (rt->importedName.empty()) return nullptr;
+        auto it = genericSubstSemaTy_.find(rt->importedName);
+        return it != genericSubstSemaTy_.end() ? it->second : nullptr;
+    }
+    auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+    if (!fd || !fd->type) return nullptr;
+    auto* rt = ctx_.resolvedType(*fd->type);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
+        rt->declaration != nullptr)
+        return nullptr;
+    if (!rt->astNode || !rt->astNode->name ||
+        rt->astNode->name->parts.size() != 1)
+        return nullptr;
+    if (!mayNameBoundTypeParam(rt)) return nullptr;  // fix #8174 (§14.1)
+    auto it = genericSubstSemaTy_.find(rt->astNode->name->parts[0]);
+    return it != genericSubstSemaTy_.end() ? it->second : nullptr;
+}
+
+bool Emitter::isOwnedTypeParamFieldShape(const sema::FieldSymbol* fs) {
+    if (!hasOwnedModifier(fs)) return false;
+    if (!fs->parent) return false;
+    // #662 foundation B: imported field — type and param name from side table.
+    if (!fs->decl) {
+        const sema::TypeRef* rt = ctx_.importedMemberType(fs);
+        if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
+            rt->declaration != nullptr || rt->importedName.empty() ||
+            !rt->genericArgs.empty())
+            return false;
+        std::string_view pname = rt->importedName;
+        for (const sema::Symbol* gp : fs->parent->genericParams)
+            if (gp && gp->name == pname) return true;
+        return false;
+    }
+    auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+    if (!fd || !fd->type) return false;
+    const ast::Type* ty = fd->type.get();
+    if (!ty->name || ty->name->parts.size() != 1 ||
+        !ty->genericArgs.empty())
+        return false;
+    std::string_view pname = ty->name->parts[0];
+    for (const sema::Symbol* gp : fs->parent->genericParams)
+        if (gp && gp->name == pname) return true;
+    return false;
+}
+
+bool Emitter::isOwnedTypeParamCollectionField(const sema::FieldSymbol* fs) {
+    const sema::TypeRef* collTy = ownedCollectionFieldType(fs);
+    if (!collTy || !collTy->astNode || !collTy->astNode->name ||
+        collTy->astNode->name->parts.empty())
+        return false;
+    // Owning families (name prefixed "Owning") dispose their elements.
+    if (!common::isOwningPrefixedName(collTy->astNode->name->parts[0])) return false;
+    // OwningDictionary owns its V value (genericArgs[1]); the ordered/set
+    // families own their single element (genericArgs[0]).
+    bool isDict = isDictTypeName(collTy);
+    const sema::TypeRef* elem =
+        isDict ? (collTy->genericArgs.size() > 1 ? collTy->genericArgs[1]
+                                                 : nullptr)
+               : (!collTy->genericArgs.empty() ? collTy->genericArgs[0]
+                                                : nullptr);
+    if (!elem || elem->kind != sema::TypeRef::Kind::Named ||
+        elem->declaration)
+        return false;
+    std::string_view pname;
+    if (elem->astNode && elem->astNode->name &&
+        elem->astNode->name->parts.size() == 1)
+        pname = elem->astNode->name->parts[0];
+    else if (!elem->importedName.empty())
+        pname = elem->importedName;
+    else
+        return false;
+    if (!fs->parent) return false;
+    for (const sema::Symbol* gp : fs->parent->genericParams)
+        if (gp && gp->name == pname) return true;
+    return false;
+}
+
+bool Emitter::isCapturedOwnedPrimaryParam(const sema::FieldSymbol* fs) {
+    return common::isCapturedOwnedPrimaryParam(fs);
+}
+
+const sema::TypeRef* Emitter::capturedOwnedPrimaryParamType(
+    const sema::FieldSymbol* fs) const {
+    if (!isCapturedOwnedPrimaryParam(fs) || !fs->posParam->type)
+        return nullptr;
+    return ctx_.resolvedType(*fs->posParam->type);
+}
+
+bool Emitter::isOwnedObjectField(const sema::FieldSymbol* fs) {
+    if (fs->posParam) {
+        // §22.10 (v0.180): a captured `owned` primary-ctor parameter. Its
+        // type rides `posParam->type` (fs->decl is the owning TypeDecl,
+        // not a FieldDecl) — the same source `isOwnedReferenceField`'s own
+        // posParam branch reads, and the same helper
+        // (`capturedOwnedPrimaryParamType`) the Shared/Weak / collection
+        // owned-field predicates read.
+        const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
+        return pt && pt->kind == sema::TypeRef::Kind::Primitive &&
+               pt->primitive == sema::PrimitiveType::Object;
+    }
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = declaredFieldTypeRef(fs);
+    if (!rt) return false;
+    if (rt->kind == sema::TypeRef::Kind::Primitive)
+        return rt->primitive == sema::PrimitiveType::Object;
+    // (b) §28.5: a generic type-parameter field — classify by the concrete
+    // substituted type of the current instantiation.
+    if (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration) {
+        const sema::TypeRef* concr = ownedTypeParamConcreteType(fs);
+        return concr && concr->kind == sema::TypeRef::Kind::Primitive &&
+               concr->primitive == sema::PrimitiveType::Object;
+    }
+    return false;
+}
+
+const sema::TypeRef* Emitter::declaredFieldTypeRef(const sema::FieldSymbol* fs) const {
+    if (!fs->decl) return ctx_.importedMemberType(fs);
+    // SEAM-ACCESSOR: the both-sources accessor; the `!fs->decl` arm above
+    // answers the imported case, so this FieldDecl read is local-only.
+    auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+    if (!fd || !fd->type) return nullptr;
+    return ctx_.resolvedType(*fd->type);
+}
+
+bool Emitter::isDisposableInterfaceHeadType(const sema::TypeRef* t) {
+    if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+    if (t->declaration) return false;
+    std::string_view n = builtinTypeName(t);
+    return n == "IDisposable" || n == "IAsyncDisposable";
+}
+
+bool Emitter::isOwnedReferenceField(const sema::FieldSymbol* fs) {
+    // §22.10 (v0.180): a captured `owned` primary-ctor parameter. Its type
+    // rides `posParam->type` (fs->decl is the owning TypeDecl, not a
+    // FieldDecl), so the FieldDecl-based extraction below never matches it.
+    if (fs->posParam) {
+        if (!isCapturedOwnedPrimaryParam(fs) || !fs->posParam->type)
+            return false;
+        const sema::TypeRef* pt = ctx_.resolvedType(*fs->posParam->type);
+        if (!pt || pt->kind != sema::TypeRef::Kind::Named)
+            return false;
+        // fix #7987 (§28.1 / §28.4 step 2 / §28.5, v0.357): the captured
+        // `owned` primary-ctor parameter typed at a declaration-less
+        // disposal head (`class H(owned d: IDisposable)`) — the capture
+        // field is an owned field of the class, so §28.4 step 2 disposes
+        // it exactly like a declared one. Before this arm the capture slot
+        // was skipped (the `!pt->declaration` test below rejected it) and
+        // the value leaked. The OTHER declaration-less params (a generic
+        // param / Shared / a collection) keep the pre-existing narrower
+        // obligation — never a double-free, at worst the pre-v0.180 leak.
+        if (!pt->declaration) return isDisposableInterfaceHeadType(pt);
+        auto pk = pt->declaration->kind;
+        return pk == ast::TypeDeclKind::Class ||
+               pk == ast::TypeDeclKind::Interface;
+    }
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = declaredFieldTypeRef(fs);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    // fix #7987 (§28.1 / §28.4 step 2 / §28.5, v0.357): an `owned` field
+    // whose declared type is the declaration-less built-in interface head
+    // `IDisposable` / `IAsyncDisposable`. §28.5 admits the marker on an
+    // interface-typed field and §28.4 step 2 disposes it; the head has no
+    // TypeDecl, so the `rt->declaration` test below rejected it and the
+    // field was SKIPPED by `emitOwnedFieldDisposals` — the value leaked and
+    // its destructor never ran (#7987). The discharge is the class-vtable
+    // slot-2 dynamic dispatch, the same path a user-class-typed owned field
+    // takes (see isDisposableInterfaceHeadType's comment).
+    if (!rt->declaration && isDisposableInterfaceHeadType(rt)) return true;
+    // (b) §28.5: a generic type-parameter field — classify by the concrete
+    // substituted type of the current instantiation.
+    if (!rt->declaration) {
+        const sema::TypeRef* concr = ownedTypeParamConcreteType(fs);
+        if (!concr || concr->kind != sema::TypeRef::Kind::Named)
+            return false;
+        // §28.5 (#937): a type param substituting to a heap COLLECTION is
+        // disposed by the collection path (ownedCollectionFieldType), which
+        // frees the backing AND cascades into class elements — NOT here,
+        // which would free the backing but leak the elements. Defer to it.
+        if (isCollectionTypeName(concr) || isLinkedListTypeName(concr) ||
+            isDictTypeName(concr))
+            return false;
+        // fix #7987: the substitution may itself be a declaration-less
+        // disposal head (`owned _f: T` instantiated at `T = IDisposable`),
+        // which §28.5's per-instantiation rule classifies the same way.
+        if (!concr->declaration) return isDisposableInterfaceHeadType(concr);
+        auto ck = concr->declaration->kind;
+        return ck == ast::TypeDeclKind::Class ||
+               ck == ast::TypeDeclKind::Interface;
+    }
+    // (a) the ordinary class- or interface-typed owned field.
+    auto k = rt->declaration->kind;
+    return k == ast::TypeDeclKind::Class || k == ast::TypeDeclKind::Interface;
+}
+
+bool Emitter::isOwnedSharedWeakField(const sema::FieldSymbol* fs,
+                                     bool* isWeak) const {
+    // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter of
+    // Shared<T>/Weak<T> type. Mirrors isOwnedReferenceField's posParam
+    // branch (#1543) — Shared/Weak are compiler-known builtins with no
+    // user TypeDecl, so `declaration` is null and the name comes from
+    // astNode (a local field's posParam type is always locally resolved,
+    // never an imported side-table lookup).
+    if (fs->posParam) {
+        const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
+        if (!pt || pt->kind != sema::TypeRef::Kind::Named || pt->declaration)
+            return false;
+        if (!pt->astNode || !pt->astNode->name ||
+            pt->astNode->name->parts.empty())
+            return false;
+        std::string_view n = pt->astNode->name->parts[0];
+        if (n == "Shared") { if (isWeak) *isWeak = false; return true; }
+        if (n == "Weak")   { if (isWeak) *isWeak = true;  return true; }
+        return false;
+    }
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = declaredFieldTypeRef(fs);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    if (rt->declaration) return false;  // user TypeDecl — not a builtin
+    // Local (non-imported) field: name via astNode.
+    std::string_view n;
+    if (!fs->decl) {
+        // Imported field: loader sets importedName when declaration is null.
+        n = rt->importedName;
+    } else {
+        if (!rt->astNode || !rt->astNode->name ||
+            rt->astNode->name->parts.empty()) return false;
+        n = rt->astNode->name->parts[0];
+    }
+    if (n == "Shared") { if (isWeak) *isWeak = false; return true; }
+    if (n == "Weak")   { if (isWeak) *isWeak = true;  return true; }
+    return false;
+}
+
+bool Emitter::isOwnedSubscriptionField(const sema::FieldSymbol* fs) const {
+    // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter of
+    // Subscription type. Mirrors isOwnedReferenceField's posParam branch
+    // (#1543).
+    if (fs->posParam) return isSubscriptionType(capturedOwnedPrimaryParamType(fs));
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = declaredFieldTypeRef(fs);
+    return isSubscriptionType(rt);
+}
+
+bool Emitter::isOwnedEventSourceField(const sema::FieldSymbol* fs) const {
+    if (fs->posParam) {
+        const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
+        return isEventSourceTypeName(pt);
+    }
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = declaredFieldTypeRef(fs);
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (isEventSourceTypeName(rt)) return true;
+    // #662 foundation B: an IMPORTED field has no astNode; the type name
+    // rides importedName (isEventSourceTypeName inspects astNode only).
+    if (!fs->decl) {
+        std::string_view n = rt->importedName;
+        return n == "EventSource" || n == "AsyncEventSource";
+    }
+    return false;
+}
+
+bool Emitter::isOwnedSharedEventSourceField(const sema::FieldSymbol* fs) const {
+    if (fs->posParam) {
+        const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
+        return isSharedEventSourceTypeName(pt);
+    }
+    if (!hasOwnedModifier(fs)) return false;
+    const sema::TypeRef* rt = nullptr;
+    if (!fs->decl) {
+        rt = ctx_.importedMemberType(fs);
+    } else {
+        // SEAM-ACCESSOR: this IS the both-sources accessor for "what is
+        // this owned field's type?" — the IMPORTED arm is the branch
+        // directly above (`ctx_.importedMemberType(fs)`), and this arm is
+        // reached only when `fs->decl` is non-null, i.e. a locally
+        // declared field, which is exactly where the AST is the correct
+        // and only source. Consulting both sources is the point of it.
+        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+        if (!fd || !fd->type) return false;
+        rt = ctx_.resolvedType(*fd->type);
+    }
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (isSharedEventSourceTypeName(rt)) return true;
+    // #662 foundation B twin: an IMPORTED field has no astNode; the type
+    // name rides importedName.
+    if (!fs->decl) {
+        return rt->importedName == "SharedEventSource";
+    }
+    return false;
+}
+
+const sema::TypeRef* Emitter::owningInlineArrayFieldType(
+    const sema::FieldSymbol* fs) {
+    if (!fs) return nullptr;
+    if (fs->posParam) return nullptr;
+    const sema::TypeRef* rt = nullptr;
+    if (!fs->decl) {
+        rt = ctx_.importedMemberType(fs);
+    } else {
+        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+        if (!fd || !fd->type) return nullptr;
+        rt = ctx_.resolvedType(*fd->type);
+    }
+    if (!rt || rt->kind != sema::TypeRef::Kind::InlineArray ||
+        !rt->arrayOwned)
+        return nullptr;
+    return rt;
+}
+
+void Emitter::nullMovedFieldStorage(llvm::Value* addr, llvm::Type* fty) {
+    if (!addr || !fty) return;
+    if (fty->isPointerTy()) {
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                             addr);
+        return;
+    }
+    auto* arrTy = llvm::dyn_cast<llvm::ArrayType>(fty);
+    if (!arrTy) return;
+    if (!arrTy->getElementType()->isPointerTy()) return;
+    unsigned n = arrTy->getNumElements();
+    for (unsigned i = 0; i < n; ++i) {
+        llvm::Value* slot = builder_.CreateInBoundsGEP(
+            arrTy, addr, {builder_.getInt32(0), builder_.getInt32(i)},
+            "mv.nullslot");
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                             slot);
+    }
+}
+
+const sema::TypeRef* Emitter::ownedCollectionFieldType(const sema::FieldSymbol* fs) {
+    // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
+    // of a concretely-typed owning-collection (e.g. `owned v: OwningArray
+    // <Cell>`). Mirrors isOwnedReferenceField's posParam branch (#1543).
+    // Unlike the FieldDecl path below, no type-PARAMETER substitution
+    // resolution is attempted here (a bare `owned v: T` captured param
+    // where T substitutes to a collection is the generic-param case,
+    // tracked separately — #1594 piece 1, not a double-free either way).
+    if (fs->posParam) {
+        const sema::TypeRef* rt = capturedOwnedPrimaryParamType(fs);
+        if (isCollectionTypeName(rt)) return rt;
+        if (isLinkedListTypeName(rt)) return rt;
+        if (isDictTypeName(rt)) return rt;
+        // #2603: an owned IList<T>/IReadOnlyList<T> captured primary-ctor
+        // parameter is array-backed + borrowing (issue #401) — same path as
+        // the FieldDecl arm below. #2606: IOwningList<T> (owning) is also
+        // admitted; collIsOwning at the disposal sites marks it owning.
+        if (isBorrowingListInterfaceName(rt)) return rt;
+        if (isOwningListInterfaceName(rt)) return rt;
+        return nullptr;
+    }
+    if (!hasOwnedModifier(fs)) return nullptr;
+    const sema::TypeRef* rt = nullptr;
+    // #662 foundation B: imported field — type from importedMemberType.
+    if (!fs->decl) {
+        rt = ctx_.importedMemberType(fs);
+    } else {
+        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+        if (!fd || !fd->type) return nullptr;
+        rt = ctx_.resolvedType(*fd->type);
+    }
+    // §28.5 (#937): an owned type-PARAMETER field (`owned _v: T`) whose
+    // concrete instantiation is a heap collection (`T = OwningArray<Cell>`)
+    // is a collection field — it must free its backing AND cascade disposal
+    // into its class elements. Resolve the bare type param to its concrete
+    // substituted type (only when a per-instantiation substitution is
+    // active) and classify on THAT; returning the concrete (not the bare
+    // `T`) gives emitOwnedFieldDisposals the right name + genericArgs for
+    // the element disposer. Without this the field falls to
+    // isOwnedReferenceField (or to nothing) and its elements leak.
+    if (rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration) {
+        if (const sema::TypeRef* concr = ownedTypeParamConcreteType(fs))
+            rt = concr;
+    }
+    if (isCollectionTypeName(rt)) return rt;
+    // per §4.6/§4.7: owned LinkedList<T>/OwningLinkedList<T> fields are also
+    // heap collections — freed via bz_llist_free, not bz_array_free; but
+    // they are identified here so emitOwnedFieldDisposals handles them.
+    if (isLinkedListTypeName(rt)) return rt;
+    // §28.5/§28.11, #893 #894: owned Dictionary<K,V>/OwningDictionary<K,V>
+    // fields are heap-backed (bz_dict_t*) and must be freed via bz_dict_free.
+    // They own their V values for the OwningDictionary case; emitOwnedFieldDisposals
+    // and lowerOwnedCollectionFieldStore detect isDict and use genericArgs[1].
+    if (isDictTypeName(rt)) return rt;
+    // #2603 / §28.9 / issue #401: an owned IList<T> / IReadOnlyList<T> field
+    // is array-backed (same bz_array_t* as Array<T>) and borrowing, so it
+    // routes through the SAME collection-disposal path as owned Array<T> —
+    // emitOwnedFieldDisposals / lowerOwnedCollectionFieldStore free its
+    // backing via bz_array_free with the element disposer from
+    // elementPolicyFor (stringElementReleaseThunk for a string element).
+    // isCollectionTypeName only admits CONCRETE builtin names, so the
+    // borrowing list interfaces must be admitted explicitly. #2606: an
+    // owned IOwningList<T> field is the OWNING sibling — array-backed (same
+    // bz_array_t* as OwningArray<T>, the only implementer per stdlib §4.5)
+    // and owning, so it routes through the same path with collIsOwning=TRUE
+    // (the disposal sites consult isOwningListInterfaceName to mark it
+    // owning, since isOwningPrefixedName("IOwningList") is false). All
+    // three helpers require declaration==nullptr, so a user class literally
+    // named IList/IOwningList keeps the existing class-instance path.
+    if (isBorrowingListInterfaceName(rt)) return rt;
+    if (isOwningListInterfaceName(rt)) return rt;
+    return nullptr;
+}
+
+bool Emitter::isStringStorageMember(const sema::Symbol* m) {
+    const sema::TypeRef* rt = recordMemberType(m);
+    return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+           rt->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isTypeParamBoundToString(const sema::TypeRef* rt) const {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    const sema::TypeRef* r = resolveTypeParamRef(rt);
+    return r && r != rt && r->kind == sema::TypeRef::Kind::Primitive &&
+           r->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isTypeParamStringStorageMember(const sema::Symbol* m) {
+    return isTypeParamBoundToString(recordMemberType(m));
+}
+
+bool Emitter::isTypeParamBoundToFunction(const sema::TypeRef* rt) const {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    const sema::TypeRef* r = resolveTypeParamRef(rt);
+    return r && r != rt && r->kind == sema::TypeRef::Kind::Function;
+}
+
+bool Emitter::isTypeParamFunctionStorageMember(const sema::Symbol* m) {
+    return isTypeParamBoundToFunction(recordMemberType(m));
+}
+
+bool Emitter::isClosureStorageMemberResolved(const sema::Symbol* m) {
+    const sema::TypeRef* rt = recordMemberTypeResolved(m);
+    return rt && rt->kind == sema::TypeRef::Kind::Function;
+}
+
+bool Emitter::isStringStorageMemberResolved(const sema::Symbol* m) {
+    const sema::TypeRef* rt = recordMemberTypeResolved(m);
+    return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+           rt->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isClosureStorageMember(const sema::Symbol* m) {
+    const sema::TypeRef* rt = recordMemberType(m);
+    return rt && rt->kind == sema::TypeRef::Kind::Function;
+}
+
+bool Emitter::recordHasStringFields(const sema::TypeRef* tr) {
+    std::unordered_set<const sema::TypeRef*> seen;
+    return recordHasStringFieldsOnPath(tr, seen);
+}
+
+bool Emitter::recordHasStringFieldsOnPath(
+        const sema::TypeRef* tr,
+        std::unordered_set<const sema::TypeRef*>& seen) {
+    // #9543 step P0.3: the string reach of the record's component plan;
+    // `seen` is the plan's path guard.
+    if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return false;
+    return buildComponentPlan(tr, nullptr, seen).stringReach;
+}
+
+bool Emitter::recordHasClosureFields(const sema::TypeRef* tr) {
+    std::unordered_set<const sema::TypeRef*> seen;
+    return recordHasClosureFieldsOnPath(tr, seen);
+}
+
+bool Emitter::recordHasClosureFieldsOnPath(
+        const sema::TypeRef* tr,
+        std::unordered_set<const sema::TypeRef*>& seen) {
+    // #9543 step P0.3: the closure reach of the record's component plan.
+    if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration ||
+        tr->declaration->kind != ast::TypeDeclKind::Record)
+        return false;
+    return buildComponentPlan(tr, nullptr, seen).closureReach;
+}
+
+void Emitter::emitChoiceStringFieldReleases(llvm::Value* choiceAddr,
+                                            const sema::TypeSymbol* choiceTy) {
+    emitChoiceStringFieldReleases_impl(choiceAddr, choiceTy);
+}
+
+void Emitter::emitInlineArrayStringReleases(llvm::Value* arrAddr,
+                                            const sema::TypeRef* arrayTy,
+                                            bool admitNullableString) {
+    emitInlineArrayStringReleases_impl(arrAddr, arrayTy,
+                                       admitNullableString);
+}
+
+void Emitter::emitChoiceStringFieldRetains(llvm::Value* choiceAddr,
+                                            const sema::TypeSymbol* choiceTy) {
+    emitChoiceStringFieldRetains_impl(choiceAddr, choiceTy);
+}
+
+void Emitter::emitInlineArrayStringRetains(llvm::Value* arrAddr,
+                                            const sema::TypeRef* arrayTy) {
+    emitInlineArrayStringRetains_impl(arrAddr, arrayTy);
+}
+
+bool Emitter::isRecordWithStringFieldsTypeRef(const sema::TypeRef* tr) {
+    if (!tr || tr->nullable ||
+        tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
+        return false;
+    return recordHasStringFields(tr);
+}
+
+void Emitter::emitRecordStringFieldReleases(llvm::Value* recAddr,
+                                            const sema::TypeRef* tr) {
+    emitRecordStringFieldReleases_impl(recAddr, tr);
+}
+
+bool Emitter::isRecordWithClosureFieldsTypeRef(const sema::TypeRef* tr) {
+    if (!tr || tr->nullable ||
+        tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
+        return false;
+    return recordHasClosureFields(tr);
+}
+
+bool Emitter::isRetainableRecordClosureCopy(const ast::Node* copyDecl) {
+    return retainableRecordClosureCopyType(copyDecl) != nullptr;
+}
+
+Emitter::FreshChoiceComponentAdmission::FreshChoiceComponentAdmission(const Emitter& e)
+    : em(e), saved(e.admitFreshChoiceComponent_) {
+    em.admitFreshChoiceComponent_ = true;
+}
+
+Emitter::FreshChoiceComponentAdmission::~FreshChoiceComponentAdmission() {
+    em.admitFreshChoiceComponent_ = saved;
+}
+
+Emitter::K8BoundaryHold::K8BoundaryHold(Emitter& m, const ast::Expr* e)
+    : em(m), saved(m.k8HeldFullExpr_) {
+    em.k8HeldFullExpr_ = e;
+}
+
+Emitter::K8BoundaryHold::~K8BoundaryHold() {
+    em.k8HeldFullExpr_ = saved;
+    em.flushHeldK8RecvTemps();
+}
+
+bool Emitter::condBoundaryOpenInCurrentFn() const {
+    return !condBoundaryFns_.empty() &&
+           condBoundaryFns_.back() == currentFn_;
+}
 
 }  // namespace bezel::codegen

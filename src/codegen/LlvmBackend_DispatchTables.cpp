@@ -11450,4 +11450,809 @@ llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
     return fn;
 }
 
+Emitter::ThunkUnwindIsolation::ThunkUnwindIsolation(Emitter& em)
+    : e(em), disposeStack(std::move(em.disposeStack_)),
+      unwindTarget(em.unwindTarget_), propagateBB(em.propagateBB_),
+      currentCaughtExc(em.currentCaughtExc_),
+      unwindScopeDepth(em.unwindScopeDepth_), diverged(em.diverged_) {
+    em.disposeStack_.clear();
+    em.unwindTarget_ = nullptr;
+    em.propagateBB_ = nullptr;
+    em.currentCaughtExc_ = nullptr;
+    em.unwindScopeDepth_ = 0;
+    em.diverged_ = false;
+}
+
+Emitter::ThunkUnwindIsolation::~ThunkUnwindIsolation() {
+    e.disposeStack_ = std::move(disposeStack);
+    e.unwindTarget_ = unwindTarget;
+    e.propagateBB_ = propagateBB;
+    e.currentCaughtExc_ = currentCaughtExc;
+    e.unwindScopeDepth_ = unwindScopeDepth;
+    e.diverged_ = diverged;
+}
+
+llvm::Function* Emitter::ensurePositionalFieldGetterFn(const sema::TypeSymbol* cls,
+                                                       const sema::FieldSymbol* fs) {
+    if (auto it = posFieldGetterFns_.find(fs);
+        it != posFieldGetterFns_.end())
+        return it->second;
+    llvm::StructType* rst = classStruct(cls);
+    auto idxIt = fieldIndex_.find(const_cast<sema::FieldSymbol*>(fs));
+    if (!rst || idxIt == fieldIndex_.end()) return nullptr;
+    llvm::Type* retTy = rst->getElementType(idxIt->second);
+    auto* fnTy = llvm::FunctionType::get(retTy, {ptrTy()}, false);
+    auto* fn = llvm::Function::Create(
+        fnTy, llvm::GlobalValue::InternalLinkage,
+        "bz$posfield$" + std::string(cls->name) + "$" +
+            std::string(fs->name) + "$get",
+        *module_);
+    posFieldGetterFns_[fs] = fn;
+    auto* entryBB = llvm::BasicBlock::Create(llvm_, "entry", fn);
+    auto* savedFn = currentFn_;
+    auto savedBB = builder_.GetInsertBlock();
+    auto savedIP = savedBB ? builder_.GetInsertPoint()
+                           : decltype(savedBB->begin()){};
+    currentFn_ = fn;
+    builder_.SetInsertPoint(entryBB);
+    llvm::Value* thisPtr = &*fn->args().begin();
+    llvm::Value* slot =
+        builder_.CreateStructGEP(rst, thisPtr, idxIt->second);
+    builder_.CreateRet(builder_.CreateLoad(retTy, slot));
+    currentFn_ = savedFn;
+    if (savedBB) builder_.SetInsertPoint(savedBB, savedIP);
+    return fn;
+}
+
+bool Emitter::callableInfo(const sema::MethodSymbol* ms, CallableInfo& out) {
+    if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
+        out = {md, &md->params, md->returnType.get(), md->bodyKind,
+               md->exprBody.get(), &md->stmts};
+        return true;
+    }
+    if (auto* od = dynamic_cast<const ast::OperatorDecl*>(ms->decl)) {
+        out = {nullptr, &od->params, od->returnType.get(), od->bodyKind,
+               od->exprBody.get(), &od->stmts};
+        return true;
+    }
+    return false;
+}
+
+bool Emitter::isVirtual(const sema::MethodSymbol* ms) {
+    for (auto mod : ms->modifiers) {
+        if (mod == "virtual" || mod == "override" || mod == "abstract")
+            return true;
+    }
+    return false;
+}
+
+bool Emitter::isVtableSlotPlaceholder(const sema::MethodSymbol* ms) {
+    for (auto mod : ms->modifiers) {
+        if (mod == "vslot") return true;
+    }
+    return false;
+}
+
+bool Emitter::isVirtualProperty(const sema::PropertySymbol* ps) {
+    if (!ps || ps->isIndexer) return false;
+    for (auto mod : ps->modifiers) {
+        if (mod == "static") return false;
+        if (mod == "virtual" || mod == "override" || mod == "abstract")
+            return true;
+    }
+    // An interface property is implicitly virtual (§13 / §23).
+    return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
+}
+
+bool Emitter::isVirtualIndexer(const sema::PropertySymbol* ps) const {
+    if (!ps || !ps->isIndexer) return false;
+    for (auto mod : ps->modifiers) {
+        if (mod == "static") return false;
+        if (mod == "virtual" || mod == "override" || mod == "abstract")
+            return true;
+    }
+    return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
+}
+
+bool Emitter::indexerCandidateWireable(const sema::PropertySymbol* ps) const {
+    if (!ps) return false;
+    if (dynamic_cast<const ast::PropertyDecl*>(ps->decl)) return true;
+    if (ps->decl) return false;  // defensive: not a PropertyDecl either
+    for (auto mod : ps->modifiers)
+        if (mod == "abstract") return false;
+    return !(ps->parent &&
+             ps->parent->kind == ast::TypeDeclKind::Interface);
+}
+
+bool Emitter::propertyHasSetter(const sema::PropertySymbol* ps) {
+    auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+    if (!pd) return ctx_.importedPropertyHasSetter(ps);
+    if (pd->bodyKind == ast::PropertyBodyKind::Expression) return false;
+    if (pd->bodyKind == ast::PropertyBodyKind::Auto) {
+        // Auto-property: read-write unless readonly OR abstract. (Auto-
+        // properties are not virtual unless on an interface, but interfaces
+        // don't carry an Auto body — they use the abstract/block form —
+        // so this branch is effectively for completeness.) An abstract
+        // auto-property (`public abstract property X: T;`) is implicitly
+        // get-only by §12.5 — "abstract on a member declares it without
+        // a body" — so it has no setter to dispatch through. The wire
+        // bit (`MetaMember::hasSetter` at ModuleMetadataBuilder.cpp)
+        // already carries this exclusion — added in this commit so the
+        // LOCAL path and the IMPORTED path answer identically, the same
+        // symmetric guarantee #2478's body already documents for
+        // `isAutoProperty`. Without the symmetric local exclusion the
+        // vtable layout for a class hierarchy with an abstract auto-
+        // property DIVERGES between the local-compile and the
+        // import-this-base path — the local path leaves a setter slot
+        // allocated (and the override in the derived class inserts a
+        // setter-named override-key mirroring the slot), the imported
+        // path doesn't, and the override's `propSetSlot_[ps] = ...`
+        // ends up indexing into the imported-class's vt at the wrong
+        // offset — the #3190 abstract-root case.
+        for (auto mod : pd->modifiers)
+            if (mod == "readonly") return false;
+        for (auto mod : pd->modifiers)
+            if (mod == "abstract") return false;
+        return true;
+    }
+    // Block form: a set accessor present.
+    for (const auto& a : pd->accessors)
+        if (a.isSet) return true;
+    return false;
+}
+
+std::string_view Emitter::spec85BuiltinModuleName(const sema::TypeSymbol* ts) {
+    if (!ts) return {};
+    // `ts->moduleName` is the user-side path for declared classes
+    // (#1488); a synthetic builtin (`ts->decl == nullptr`, the shape
+    // `SemaContext::builtinClassSym` builds) has an empty `moduleName`,
+    // so the table below is the only authority for it. An IMPORTED user
+    // class has `ts->decl == nullptr` BUT a populated `moduleName`
+    // (#2997), and the `moduleName.empty()` guard above routes THAT
+    // shape through `spec85QualifiedTypeName`'s ordinary user-class
+    // path — never through this lookup.
+    if (!ts->moduleName.empty()) return {};
+    // `name` is the simple identifier; for a generic INSTANTIATION the
+    // head symbol's `name` is the declaration's bare name ("Array",
+    // "Dictionary", …), which is what the table keys on.
+    std::string_view n(ts->name);
+    // Keyword aliases and interface heads have no module path here.
+    if (common::isKeywordAliasBuiltinName(n)) return {};
+    return common::builtinClassModulePathOf(n);
+}
+
+std::string Emitter::spec85BuiltinQualifiedName(const sema::TypeSymbol* ts) {
+    if (!ts) return "";
+    std::string_view mod = spec85BuiltinModuleName(ts);
+    if (mod.empty()) return std::string(ts->name);
+    return std::string(mod) + "." + std::string(ts->name);
+}
+
+std::string Emitter::spec85TypeRefQualifiedName(const sema::TypeRef* rt) {
+    if (!rt) return "";
+    using K = sema::TypeRef::Kind;
+    switch (rt->kind) {
+        case K::Named: {
+            // The head name: prefer the declaration's QUALIFIED name
+            // (handles the builtin-class case via
+            // `spec85BuiltinModuleName`, and — fix #3832 (§8.5 / §11.6,
+            // v0.291; stdlib §2.13 rule 1) — a NESTED type's enclosing
+            // path via `TypeSymbol::qualifiedTypeName()`, which degrades
+            // to the bare name for a top-level declaration); fall back to
+            // the astNode's head when the declaration is null
+            // (transparent alias, aliasResolvedHead, importedName, …).
+            std::string head;
+            std::string_view mod;
+            if (rt->declaration) {
+                head = rt->declaration->qualifiedTypeName();
+                // #2934 user-class path: `declaration->moduleName` is
+                // populated for a real (local or imported) TypeSymbol,
+                // and is empty for a synthetic builtin (sema-built).
+                // `spec85BuiltinModuleName` is the table lookup that
+                // fills the empty case via `common::BuiltinRegistry`.
+                if (!rt->declaration->moduleName.empty())
+                    mod = rt->declaration->moduleName;
+                else
+                    mod = spec85BuiltinModuleName(rt->declaration);
+            } else {
+                // No declaration: keyword-aliased primitive, transparent
+                // alias, or imported-name fallback. The keyword alias
+                // renders lowercase per §2.13 rule 2; everything else
+                // uses the resolved head name as-is.
+                std::string_view n = !rt->aliasResolvedHead.empty()
+                                          ? rt->aliasResolvedHead
+                                      : !rt->importedName.empty()
+                                          ? rt->importedName
+                                      : rt->headName();
+                if (common::isKeywordAliasBuiltinName(n)) {
+                    // Rule 2: keyword IS the canonical name, in BOTH
+                    // Name and FullName — render the keyword directly.
+                    // Generic args on a keyword-aliased primitive
+                    // (`Array<int>`) are the HEAD's args, not the
+                    // keyword's; this case has none (`int` has no
+                    // generic parameters, and the spec erases
+                    // top-level nullability at reification).
+                    return std::string(n);
+                }
+                head = std::string(n);
+                // fix #3119 (stdlib §2.13 rule 1): a synthetic
+                // builtin (`declaration == nullptr`) used as a
+                // GENERIC ARGUMENT (e.g. `Dictionary<string,
+                // Array<int>>`) still carries its module path. The
+                // declaration is null on this shape (no user
+                // TypeSymbol), so `spec85BuiltinModuleName(ts)` —
+                // which takes a `TypeSymbol*` — does not apply
+                // directly; consult the same `common::BuiltinRegistry`
+                // table by the resolved head name. The keyword-
+                // alias branch above already returned, so a non-empty
+                // `n` here is a reserved built-in CLASS head (or a
+                // user class through the imported-name path, which
+                // is non-empty in `common::builtinClassModulePathOf`
+                // and is the same spelling the local-side fix uses).
+                mod = common::builtinClassModulePathOf(n);
+            }
+            std::string r = mod.empty() ? head : (std::string(mod) + "." + head);
+            // Rule 3: a generic INSTANTIATION renders "<arg1, arg2, …>".
+            // Top-level nullability is erased at reification (the
+            // contract this rendering implements), so we never add a
+            // trailing "?" here for a top-level nullable form — that
+            // shape is unreachable (sema rejects `typeof(T?)` and
+            // `GetType()` over a null is undefined). Nullability INSIDE
+            // a composite IS part of identity and renders.
+            if (!rt->genericArgs.empty()) {
+                r += "<";
+                for (std::size_t i = 0; i < rt->genericArgs.size(); ++i) {
+                    if (i) r += ", ";
+                    r += spec85TypeRefQualifiedName(rt->genericArgs[i]);
+                }
+                r += ">";
+            }
+            return r;
+        }
+        case K::InlineArray: {
+            // Rule 4: "[N]T" or "[N owned]T?". The element TypeRef
+            // recurses through this helper, so a "[N]List<int>" element
+            // renders as "[N]List<int>".
+            std::string r;
+            r += "[";
+            r += std::to_string(rt->arraySizeValue);
+            if (rt->arrayOwned) r += " owned";
+            r += "]";
+            if (rt->arrayElement) r += spec85TypeRefQualifiedName(rt->arrayElement);
+            if (rt->nullable) r += "?";
+            return r;
+        }
+        case K::Function: {
+            // Rule 5: "(A, B) -> R" — components joined by ", " with
+            // one space around "->"; modifiers (`owned`/borrow kinds) as
+            // written; unit is "()"; function type has no module of its
+            // own (Name and FullName differ only through components).
+            std::string r = "(";
+            for (std::size_t i = 0; i < rt->funcParams.size(); ++i) {
+                if (i) r += ", ";
+                r += spec85TypeRefQualifiedName(rt->funcParams[i].type);
+            }
+            r += ") -> ";
+            r += spec85TypeRefQualifiedName(rt->funcReturn);
+            return r;
+        }
+        case K::Unit:
+            return "()";   // Rule 6.
+        case K::Primitive: {
+            // §2.13 rule 2 + rule 3: a primitive type argument renders
+            // as its lowercase keyword (`int`, `string`, …). The
+            // primitive TypeRef carries the kind as an enum (`primitive`,
+            // `nullable`); the keyword spelling is `common::
+            // primitiveBuiltinSpelling` (mirrors the sema-private
+            // `primitiveSpelling`). Nullability INSIDE a composite is
+            // part of identity and renders as a trailing `?` — a
+            // top-level nullable form is reified to its underlying type
+            // (§17.10), so this surface is unreachable in the top-
+            // level position; inside `<…>` it can appear.
+            std::string rp;
+            if (rt->primitive == sema::PrimitiveType::Object) {
+                rp = "System.Object";
+            } else {
+                rp = std::string(common::primitiveBuiltinSpelling(
+                    static_cast<int>(rt->primitive)));
+            }
+            if (rt->nullable) rp += "?";
+            return rp;
+        }
+        case K::Error:
+            return "";
+    }
+    return "";
+}
+
+std::string Emitter::spec85QualifiedTypeName(const sema::TypeSymbol* ts) {
+    if (!ts) return "";
+    // per §8.5 / stdlib §2.13 rule 1 (v0.350, issue #7680): a stdlib enum the
+    // driver injects as a prelude declaration (DayOfWeek / DateTimeKind in
+    // stdlib §2.5 `System`; SeekOrigin / FileMode / FileAccess in §7 `System.IO`)
+    // is parsed INTO the user's module, so `moduleName` is the user's
+    // module ("M.DayOfWeek"). Its qualified name is its stdlib module's.
+    if (ts->isSynthesizedPrelude && ts->kind == ast::TypeDeclKind::Enum) {
+        bool io = ts->name == "SeekOrigin" || ts->name == "FileMode" ||
+                  ts->name == "FileAccess";
+        return std::string(io ? "System.IO." : "System.") +
+               ts->qualifiedTypeName();
+    }
+    if (ts->moduleName.empty()) {
+        // Synthetic builtin population — the table lookup fills the
+        // module path for a reserved built-in class; everything else
+        // (keyword aliases, interface heads, imported user classes with
+        // a populated moduleName are not in this branch) keeps the
+        // pre-#3119 bare-name fallback.
+        std::string_view mod = spec85BuiltinModuleName(ts);
+        if (mod.empty()) return ts->qualifiedTypeName();
+        return std::string(mod) + "." + ts->qualifiedTypeName();
+    }
+    return ts->moduleName + "." + ts->qualifiedTypeName();
+}
+
+bool Emitter::recordIsPositional(const sema::TypeSymbol* rec) const {
+    return sema::recordIsPositional(rec);
+}
+
+bool Emitter::recordIsAutoBearing(const sema::TypeSymbol* rec) const {
+    if (!rec || rec->kind != ast::TypeDeclKind::Record) return false;
+    return recordIsPositional(rec) ||
+           sema::isAutoEqualityBearingBodyRecord(rec, ctx_);
+}
+
+bool Emitter::spec85NameOnlyDefaultIsQualified(const sema::TypeSymbol* ts) const {
+    if (!ts) return false;
+    if (ts->kind == ast::TypeDeclKind::Class ||
+        ts->kind == ast::TypeDeclKind::Enum)
+        return true;
+    if (ts->kind != ast::TypeDeclKind::Record) return false;
+    if (recordIsPositional(ts)) return false;
+    return !sema::isAutoEqualityBearingBodyRecord(ts, ctx_);
+}
+
+std::string Emitter::spec85NameOnlyDefaultSpelling(const sema::TypeSymbol* ts) const {
+    if (!ts) return "";
+    return spec85NameOnlyDefaultIsQualified(ts)
+               ? spec85QualifiedTypeName(ts)
+               : std::string(ts->name);
+}
+
+sema::PropertySymbol* Emitter::classPropertyByName(const sema::TypeSymbol* cls,
+                                                   std::string_view name) {
+    for (const sema::TypeSymbol* t = cls; t;) {
+        for (sema::Symbol* m : t->members) {
+            auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
+            if (!ps || ps->isIndexer || ps->name != name) continue;
+            bool isStatic = false;
+            for (auto mod : ps->modifiers)
+                if (mod == "static") { isStatic = true; break; }
+            if (!isStatic) return ps;
+        }
+        t = symbol_queries::baseClassOf(t);
+    }
+    return nullptr;
+}
+
+std::string Emitter::slotHeadSpelling(const sema::TypeRef* tr, bool indexerKey) {
+    if (!tr) return "?";
+    if (tr->kind == sema::TypeRef::Kind::Primitive) {
+        switch (tr->primitive) {
+            case sema::PrimitiveType::Bool:    return "bool";
+            case sema::PrimitiveType::Char:    return "char";
+            case sema::PrimitiveType::String:  return "string";
+            case sema::PrimitiveType::Byte:    return "byte";
+            case sema::PrimitiveType::SByte:   return "sbyte";
+            case sema::PrimitiveType::Short:   return "short";
+            case sema::PrimitiveType::UShort:  return "ushort";
+            case sema::PrimitiveType::Int:     return "int";
+            case sema::PrimitiveType::UInt:    return "uint";
+            case sema::PrimitiveType::Long:    return "long";
+            case sema::PrimitiveType::ULong:   return "ulong";
+            case sema::PrimitiveType::Float:   return "float";
+            case sema::PrimitiveType::Double:  return "double";
+            case sema::PrimitiveType::Decimal: return "decimal";
+            case sema::PrimitiveType::Object:  return "Object";
+            default:                           return "?";
+        }
+    }
+    if (!indexerKey && tr->kind == sema::TypeRef::Kind::Named &&
+        tr->declaration && !tr->declaration->name.empty()) {
+        std::string s(tr->declaration->moduleName);
+        s += ".";
+        s += std::string(tr->declaration->name);
+        return s;
+    }
+    std::string_view h = tr->headName();
+    return h.empty() ? std::string("?") : std::string(h);
+}
+
+std::string Emitter::slotSubstitutedParam(const sema::TypeRef* tr, const SlotSubst* subst,
+                                          bool indexerKey) {
+    if (!subst) return "";
+    SlotResolved r = resolveSlotParam(tr, subst, 0);
+    if (r.type == tr) return "";
+    std::string key = slotGenericArgSuffix(r.type, subst, r.frame);
+    key += slotHeadSpelling(r.type, indexerKey);
+    key += ".";
+    return key;
+}
+
+std::string Emitter::methodSlotKey(const sema::MethodSymbol* ms,
+                                   const SlotSubst* subst) {
+    std::string key(ms->name);
+    key += "#";
+    key += std::to_string(ms->params.size());
+    // Local declaration: walk the ast::MethodDecl's params (which carry
+    // the parameter `ast::Type*` directly). Imported/abstracted method:
+    // the AST is null (ModuleLoader reconstructs ParameterSymbols with
+    // `resolvedDeclType`); fall back to that side. Either path produces
+    // the same spelling for a type written identically in source, so a
+    // local override and an imported base method land on the same key.
+    //
+    // SEAM-DEBT: #5202 this class3 read already falls back correctly on
+    // the imported side (the `else` arm below walks ms->params,
+    // populated on both local and imported paths) rather than answering
+    // wrong, but a pure symbol-side read (no AST cast) needs a new
+    // parameter-type-spelling channel on ParameterSymbol — out of scope
+    // for this fix per the audit's "land a family whole" rule.
+    if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
+        // fix #5251 follow-up (§12.1 / §2.8.3 rule 4, v0.313): resolve
+        // each AST parameter type via `ctx_.resolvedType` to get the sema
+        // TypeRef, then spell Named types as `moduleName.name.` — the same
+        // identity the imported path uses. Previously this path spelled bare
+        // name parts (e.g. "Sq." for `Sq`), while the imported path spelled
+        // the resolved declaration's qualified identity (e.g. "SA.Sq."), so
+        // the two paths produced different keys for the same type and slot
+        // sharing broke across the local/imported boundary.
+        for (const auto& p : md->params) {
+            key += "#";
+            const sema::TypeRef* ptr = p.type ? ctx_.resolvedType(*p.type) : nullptr;
+            // fix #6075: a bare base type parameter bound by `subst` is
+            // spelled as its argument (see buildVtable).
+            if (std::string sp = slotSubstitutedParam(ptr, subst, false); !sp.empty()) {
+                key += sp;
+                continue;
+            }
+            key += slotGenericArgSuffix(ptr, subst, 0);
+            if (p.type) {
+                const sema::TypeRef* tr = ctx_.resolvedType(*p.type);
+                if (tr && tr->kind == sema::TypeRef::Kind::Primitive) {
+                    switch (tr->primitive) {
+                        case sema::PrimitiveType::Bool:    key += "bool";    break;
+                        case sema::PrimitiveType::Char:    key += "char";    break;
+                        case sema::PrimitiveType::String:  key += "string";  break;
+                        case sema::PrimitiveType::Byte:    key += "byte";    break;
+                        case sema::PrimitiveType::SByte:   key += "sbyte";   break;
+                        case sema::PrimitiveType::Short:   key += "short";   break;
+                        case sema::PrimitiveType::UShort:  key += "ushort";  break;
+                        case sema::PrimitiveType::Int:     key += "int";     break;
+                        case sema::PrimitiveType::UInt:    key += "uint";    break;
+                        case sema::PrimitiveType::Long:    key += "long";    break;
+                        case sema::PrimitiveType::ULong:   key += "ulong";   break;
+                        case sema::PrimitiveType::Float:   key += "float";   break;
+                        case sema::PrimitiveType::Double:   key += "double";  break;
+                        case sema::PrimitiveType::Decimal: key += "decimal"; break;
+                        case sema::PrimitiveType::Object:  key += "Object";  break;
+                        default:                           key += "?";       break;
+                    }
+                    key += ".";
+                } else if (tr && tr->kind == sema::TypeRef::Kind::Named &&
+                           tr->declaration &&
+                           !tr->declaration->name.empty()) {
+                    key += std::string(tr->declaration->moduleName);
+                    key += ".";
+                    key += std::string(tr->declaration->name);
+                    key += ".";
+                } else if (tr && !tr->headName().empty()) {
+                    for (auto part : tr->headName()) key += part;
+                    key += ".";
+                } else if (p.type && p.type->name && !p.type->name->parts.empty()) {
+                    // fix-forward #5251 follow-up: ctx_.resolvedType can
+                    // return nullptr (see SemaContext.hpp:122-125 — nullptr
+                    // when the type is not in the resolution cache), so the
+                    // `tr` arm must null-check before reading `headName()`.
+                    // On the unresolved fallback, spell the bare AST the way
+                    // the pre-#5251 path did (concatenated parts, then "."; or
+                    // "?" when there are no parts), so an unresolved param
+                    // keys exactly as before. (§12.1 / §2.8.3 rule 4, v0.313)
+                    for (auto part : p.type->name->parts) {
+                        key += std::string(part);
+                        key += ".";
+                    }
+                } else {
+                    key += "?";
+                }
+            } else {
+                key += "?";
+            }
+        }
+    } else {
+        for (sema::Symbol* p : ms->params) {
+            key += "#";
+            auto* pps = dynamic_cast<sema::ParameterSymbol*>(p);
+            sema::TypeRef* tr = pps ? pps->resolvedDeclType : nullptr;
+            // fix #6075: the imported side of the same substitution.
+            if (std::string sp = slotSubstitutedParam(tr, subst, false); !sp.empty()) {
+                key += sp;
+                continue;
+            }
+            key += slotGenericArgSuffix(tr, subst, 0);
+            if (!tr) {
+                key += "?";
+            } else if (tr->kind == sema::TypeRef::Kind::Primitive) {
+                // #2545 lesson (see indexerSlotKey): an imported
+                // parameter's primitive TypeRef has no AST `parts`; map
+                // the PrimitiveType enum to the same lowercase spelling
+                // the local-AST path produces, so the imported base and
+                // the local override agree.
+                switch (tr->primitive) {
+                    case sema::PrimitiveType::Bool:    key += "bool";    break;
+                    case sema::PrimitiveType::Char:    key += "char";    break;
+                    case sema::PrimitiveType::String:  key += "string";  break;
+                    case sema::PrimitiveType::Byte:    key += "byte";    break;
+                    case sema::PrimitiveType::SByte:   key += "sbyte";   break;
+                    case sema::PrimitiveType::Short:   key += "short";   break;
+                    case sema::PrimitiveType::UShort:  key += "ushort";  break;
+                    case sema::PrimitiveType::Int:     key += "int";     break;
+                    case sema::PrimitiveType::UInt:    key += "uint";    break;
+                    case sema::PrimitiveType::Long:    key += "long";    break;
+                    case sema::PrimitiveType::ULong:   key += "ulong";   break;
+                    case sema::PrimitiveType::Float:   key += "float";   break;
+                    case sema::PrimitiveType::Double:  key += "double";  break;
+                    case sema::PrimitiveType::Decimal: key += "decimal"; break;
+                    case sema::PrimitiveType::Object:  key += "Object";  break;
+                    default:                           key += "?";       break;
+                }
+                key += ".";
+            } else if (tr->kind == sema::TypeRef::Kind::Named &&
+                       tr->declaration &&
+                       !tr->declaration->name.empty()) {
+                // fix #5214 (§12.1 / §2.8.3 rule 4, v0.313): an imported
+                // parameter whose type is a USER type has `declaration`
+                // set and no AST node, so `headName()` is empty and the
+                // key read `?` — while the local-AST path (and the
+                // exporting module's own layout) spell the type's name.
+                // MEASURED on e2aa55d0: an importer's `override Take(s:
+                // Sq)` keyed `Take#1#Sq.` against the imported base's
+                // `Take#1#?`, took a FRESH slot, and the base slot kept
+                // the base body (8 for 12); an imported override of an
+                // imported virtual generic method (`SB.BDrv.VB(b: Box<T>)`
+                // over `SA.GA.VB`) likewise lost the base slot in a third
+                // module. Spell the declared name, as the AST path does
+                // for an unqualified reference.
+                //
+                // fix #5251 (§12.1 / §2.8.3 rule 4, v0.313): using only
+                // `declaration->name` (e.g. "Item") means two distinct
+                // modules each exporting a class named `Item` produce
+                // IDENTICAL keys ("Take#1#Item.") for their respective
+                // overloads, so the vtable assigns them the SAME slot.
+                // Resolve by also including the declaring module name, per
+                // §2.8.3 rule 4's program-wide type identity: spell
+                // `moduleName.name.` so A5.Item and B5.Item produce
+                // distinct keys "Take#1#A5.Item." and "Take#1#B5.Item.".
+                // An override written as `override Take(x: A5.Item)` has
+                // the same TypeRef and produces the same key, so it
+                // correctly reuses the base's slot.
+                //
+                // The `if (!moduleName.empty())` guard was wrong: a type
+                // symbol's moduleName is ALWAYS set (populated in
+                // SymbolCollection.cpp during type collection), so the bare
+                // name path was NEVER taken for any user type — the bug was
+                // NOT the missing qualifier but the guard itself blocking
+                // the correct qualified spelling. Unconditionally spell the
+                // qualifier so importer overrides and inherited overrides
+                // both produce keys that match the base declaration's key.
+                key += std::string(tr->declaration->moduleName);
+                key += ".";
+                key += std::string(tr->declaration->name);
+                key += ".";
+            } else if (!tr->headName().empty()) {
+                for (auto part : tr->headName()) key += part;
+                key += ".";
+            } else {
+                key += "?";
+            }
+        }
+    }
+    return key;
+}
+
+std::string Emitter::slotGenericArgSuffix(const sema::TypeRef* tr,
+                                          const SlotSubst* subst,
+                                          std::size_t frame) {
+    if (!tr || tr->genericArgs.empty()) return "";
+    std::string s = "<";
+    for (const sema::TypeRef* orig : tr->genericArgs) {
+        if (orig) {
+            // fix #6075: an argument that is a base type parameter bound by
+            // `subst` is spelled as what it is bound to, at any depth.
+            SlotResolved r = resolveSlotParam(orig, subst, frame);
+            const sema::TypeRef* a = r.type;
+            std::string_view h = a->headName();
+            if (h.empty() && a->kind == sema::TypeRef::Kind::Primitive) {
+                // A primitive argument (`Array<int>`) has no syntactic head
+                // name on an imported side; spell it as the primitive key.
+                std::string p = slotHeadSpelling(a, false);
+                s += p;
+            } else {
+                s += h.empty() ? std::string("?") : std::string(h);
+            }
+            if (orig->nullable || a->nullable) s += "?";
+            s += slotGenericArgSuffix(a, subst, r.frame);
+        } else {
+            s += "?";
+        }
+        s += ",";
+    }
+    s += ">";
+    return s;
+}
+
+std::string Emitter::indexerSlotKey(const sema::PropertySymbol* ps,
+                                    const SlotSubst* subst) {
+    std::string key(ps->name);  // ".this"
+    // fix #2545 (§23.4 / §12.1 / §2.8.2 clause 1, v0.236): an abstract
+    // IMPORTED indexer has no ast::PropertyDecl (ModuleLoader's Indexer
+    // case reconstructs `indexerParams` as ParameterSymbols with
+    // `resolvedDeclType`), but the key MUST still include the index-param
+    // TYPE spellings — otherwise the abstract base's key (just ".this")
+    // does NOT match the derived class's override key (".this#int."), and
+    // `buildVtable` invokes the existing assignSlot override reuse exactly
+    // once (key match) so the override gets a NEW slot (slot 8) instead of
+    // reusing the base's (slot 6). The vtable then has BOTH slots — the
+    // base's abstract slot is null (no body), and the override is at a
+    // different offset. The cross-module dispatch through the base slot
+    // lands on null, segfaulting the abstract-typed `b[i]` call. Read
+    // the parameter types from the reconstructed side tables (the same
+    // mirror of #2414's `indexerParamType` fallback) when the AST is
+    // absent, so the abstract base and the concrete derived class's
+    // overrides share the same key across the chain.
+    if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl)) {
+        for (const auto& p : pd->indexerParams) {
+            key += "#";
+            // #6041 (§27.8 / §12.1, v0.338): a type alias is a pure synonym,
+            // so an alias-spelled index parameter (`[e: EA]` with
+            // `type EA := Exception`) keys as its resolved head, not as the
+            // alias name. Spelled-name keys made `[e: EA]` on a base and
+            // `[e: Exception]` on its override differ, so the override got
+            // a new slot and the base body was dispatched. aliasResolvedHead
+            // is the sanctioned alias-transparent head (TypeRef::headName).
+            const sema::TypeRef* atr = p.type ? ctx_.resolvedType(*p.type) : nullptr;
+            // fix #6075: a bare base type parameter bound by `subst` is
+            // spelled as its argument (see buildVtable).
+            if (std::string sp = slotSubstitutedParam(atr, subst, true); !sp.empty()) {
+                key += sp;
+                continue;
+            }
+            key += slotGenericArgSuffix(atr, subst, 0);  // #6074
+            if (atr && !atr->aliasResolvedHead.empty()) {
+                key += std::string(atr->aliasResolvedHead);
+                key += ".";
+            } else if (p.type && p.type->name && !p.type->name->parts.empty()) {
+                for (auto part : p.type->name->parts) {
+                    key += std::string(part);
+                    key += ".";
+                }
+            } else {
+                key += "?";
+            }
+        }
+    } else {
+        for (sema::Symbol* p : ps->indexerParams) {
+            key += "#";
+            auto* pps = dynamic_cast<sema::ParameterSymbol*>(p);
+            sema::TypeRef* tr = pps ? pps->resolvedDeclType : nullptr;
+            // fix #6075: the imported side of the same substitution.
+            if (std::string sp = slotSubstitutedParam(tr, subst, true); !sp.empty()) {
+                key += sp;
+                continue;
+            }
+            key += slotGenericArgSuffix(tr, subst, 0);
+            if (!tr) {
+                key += "?";
+            } else if (tr->kind == sema::TypeRef::Kind::Primitive) {
+                // #2545: an imported indexer parameter's type is
+                // reconstructed as a Primitive TypeRef (no AST, no
+                // imports). Map the PrimitiveType enum to the same
+                // lowercase spelling the local AST `parts` iteration
+                // produces above (the source-keyed spelling — case
+                // matters, e.g. "int" vs "Int"), so the abstract base's
+                // key matches the derived class's override key.
+                switch (tr->primitive) {
+                    case sema::PrimitiveType::Bool:    key += "bool";    break;
+                    case sema::PrimitiveType::Char:    key += "char";    break;
+                    case sema::PrimitiveType::String:  key += "string";  break;
+                    case sema::PrimitiveType::Byte:    key += "byte";    break;
+                    case sema::PrimitiveType::SByte:   key += "sbyte";   break;
+                    case sema::PrimitiveType::Short:   key += "short";   break;
+                    case sema::PrimitiveType::UShort:  key += "ushort";  break;
+                    case sema::PrimitiveType::Int:     key += "int";     break;
+                    case sema::PrimitiveType::UInt:    key += "uint";    break;
+                    case sema::PrimitiveType::Long:    key += "long";    break;
+                    case sema::PrimitiveType::ULong:   key += "ulong";   break;
+                    case sema::PrimitiveType::Float:   key += "float";   break;
+                    case sema::PrimitiveType::Double:  key += "double";  break;
+                    case sema::PrimitiveType::Decimal: key += "decimal"; break;
+                    case sema::PrimitiveType::Object:  key += "Object";  break;
+                    default:                           key += "?";       break;
+                }
+                key += ".";
+            } else if (!tr->headName().empty()) {
+                // headName() returns the alias-transparent head for a
+                // Named type (the underlying builtin head for an alias,
+                // the use-site syntactic head for a local Named type, the
+                // metadata importedName for an imported type). The local
+                // AST path above iterates over parts with "." separators;
+                // for an imported/abstracted key this single-head
+                // shorthand is enough (the override's key, computed
+                // locally with the same shape, ends in the same head).
+                for (auto part : tr->headName()) {
+                    key += part;
+                }
+                key += ".";
+            } else {
+                key += "?";
+            }
+        }
+    }
+    return key;
+}
+
+sema::PropertySymbol* Emitter::classIndexerMatching(const sema::TypeSymbol* cls,
+                                                    const sema::PropertySymbol* proto) {
+    if (!proto) return nullptr;
+    const std::string want = indexerSlotKey(proto);
+    for (const sema::TypeSymbol* t = cls; t;) {
+        for (sema::Symbol* m : t->members) {
+            auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
+            if (!ps || !ps->isIndexer) continue;
+            bool isStatic = false;
+            for (auto mod : ps->modifiers)
+                if (mod == "static") { isStatic = true; break; }
+            if (isStatic || indexerSlotKey(ps) != want) continue;
+            if (!indexerCandidateWireable(ps)) continue;  // keep searching up
+            return ps;
+        }
+        t = symbol_queries::baseClassOf(t);
+    }
+    return nullptr;
+}
+
+sema::FieldSymbol* Emitter::classPositionalFieldProperty(const sema::TypeSymbol* cls,
+                                                         std::string_view name) {
+    for (const sema::TypeSymbol* t = cls; t;) {
+        for (sema::Symbol* m : t->members) {
+            auto* fs = dynamic_cast<sema::FieldSymbol*>(m);
+            if (!fs || fs->posParam == nullptr || fs->name != name) continue;
+            bool isStatic = false;
+            for (auto mod : fs->modifiers)
+                if (mod == "static") { isStatic = true; break; }
+            if (!isStatic) return fs;
+        }
+        t = symbol_queries::baseClassOf(t);
+    }
+    return nullptr;
+}
+
+const sema::EventSymbol* Emitter::classEventByName(const sema::TypeSymbol* cls,
+                                                   std::string_view name) {
+    for (const sema::TypeSymbol* t = cls; t;) {
+        for (sema::Symbol* m : t->members) {
+            auto* es = dynamic_cast<sema::EventSymbol*>(m);
+            if (!es || es->name != name) continue;
+            // fix #2421 (§24/§2.8.2): eventIsStatic/eventIsAsync, not
+            // the bare decl-dependent bits — an event inherited from an
+            // IMPORTED base (decl-null) was silently never resolved here,
+            // so the implementing class's itable got a null accessor for a
+            // sync imported-base event the exporter did lay out.
+            if (!eventIsStatic(es) && !eventIsAsync(es) &&
+                fieldIndex_.count(es))
+                return es;
+        }
+        t = symbol_queries::baseClassOf(t);
+    }
+    return nullptr;
+}
+
 }  // namespace bezel::codegen

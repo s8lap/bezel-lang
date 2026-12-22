@@ -13397,4 +13397,49 @@ const sema::TypeSymbol* Emitter::classOfLocal(const ast::LocalDecl* ld) {
     return nullptr;
 }
 
+void Emitter::recordDeclScopeDepth(const void* declNode) {
+    declScopeDepth_[declNode]   = disposeStack_.size();
+    declScopeDepthFn_[declNode] = currentFn_;
+}
+
+bool Emitter::declScopeDisposeIndex(const void* declNode,
+                                    std::size_t& idxOut) const {
+    auto fnIt = declScopeDepthFn_.find(declNode);
+    if (fnIt == declScopeDepthFn_.end() || fnIt->second != currentFn_)
+        return false;
+    auto it = declScopeDepth_.find(declNode);
+    if (it == declScopeDepth_.end()) return false;
+    if (it->second < 1 || it->second > disposeStack_.size()) return false;
+    idxOut = it->second - 1;
+    return true;
+}
+
+bool Emitter::declScopeDepthFromOtherFn(const void* declNode) const {
+    auto fnIt = declScopeDepthFn_.find(declNode);
+    return fnIt != declScopeDepthFn_.end() && fnIt->second != currentFn_;
+}
+
+llvm::AllocaInst* Emitter::entryAlloca(llvm::Type* ty) {
+    llvm::BasicBlock& entry = currentFn_->getEntryBlock();
+    llvm::IRBuilder<> tmp(&entry, entry.begin());
+    ty = unitStorageTy(ty);  // fix #3527: one spelling, asked not re-derived
+    return tmp.CreateAlloca(ty);
+}
+
+void Emitter::zeroInitEntrySlot(llvm::AllocaInst* slot) {
+    if (!slot) return;
+    llvm::BasicBlock* entry = &currentFn_->getEntryBlock();
+    // The slot must be an ENTRY-BLOCK alloca (`entryAlloca` puts it
+    // there), so a store in the entry block dominates every use of it.
+    if (slot->getParent() != entry) return;
+    // The zero store goes immediately after the alloca; when the alloca is
+    // the last instruction of the block, the store is appended at the end
+    // of it — still inside the entry block, and still dominating.
+    llvm::Instruction* after = slot->getNextNode();
+    llvm::IRBuilder<> tmp(
+        entry, after ? llvm::BasicBlock::iterator(after) : entry->end());
+    tmp.CreateStore(llvm::Constant::getNullValue(slot->getAllocatedType()),
+                    slot);
+}
+
 }  // namespace bezel::codegen

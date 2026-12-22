@@ -6362,4 +6362,9 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
     return nullptr;
 }
 
+Emitter::SerializationDiagScope::SerializationDiagScope(Emitter* em, const sema::TypeSymbol* t)
+    : e(em), saved(em->serializationDiagType_) {
+    e->serializationDiagType_ = t;
+}
+
 } // namespace bezel::codegen

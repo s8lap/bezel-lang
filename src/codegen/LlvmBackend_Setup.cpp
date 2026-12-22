@@ -15220,4 +15220,1228 @@ bool Emitter::bindRangeElemToEnumerableParam(
     return true;
 }
 
+std::unique_ptr<llvm::Module> Emitter::run() {
+    // CG8: build every class's instance layout first (so field
+    // access and `new` see field indices). CG6: declare all static
+    // method functions, then emit bodies.
+    // #405 / §31.4: build the built-in exception vtables/descriptors BEFORE
+    // declareStructs — class layout (lowerTypeRef) consults builtinVtable_ to
+    // lower a built-in-exception-typed field to a pointer (it is a reference
+    // type, §31.1), so the set must already be populated. setupBuiltin
+    // Exceptions only creates module globals + the shared no-op dispose; it
+    // depends on nothing declared later.
+    setupBuiltinExceptions();  // CG22
+    setupBuiltinObject();      // CG22 / fix #5340
+    declareStructs();
+    declareStatics();
+    declareFunctions();
+    // #510 / §10 / CG30: computeEnumValues must run BEFORE declareVtables
+    // so that enumValue_ is populated when declareVtables calls
+    // ensurePropertyAccessorFn to emit virtual/interface property accessor
+    // bodies. An arrow getter `=> Enum.Member` calls lowerExpr →
+    // enumConstant() which consults enumValue_; if enumValue_ is empty
+    // (because computeEnumValues had not run yet) enumConstant() returns
+    // nullptr and the body emits `ret i32 0` regardless of the accessor's
+    // declared value — Bug2 of #510. computeEnumValues depends only on
+    // ctx_.symbols() (populated by sema before codegen), so moving it here
+    // is safe; it has no dependency on methodFns_, vtables_, or any other
+    // codegen state that declareVtables or declareFunctions populates.
+    computeEnumValues();  // CG30 — moved before declareVtables (fix #510)
+    // #429 (box RETURN + FIELD-STORE category) / §8.6 / §28.9, reordered
+    // here by fix #2500 (§23.3/§28.9): determine, BEFORE any caller of
+    // ensurePropertyAccessorFn runs —
+    //   (a) which locally-compiled methods always return boxable value
+    //       sources (boxReturnMethods_) — callers of these treat the result
+    //       as a +1 box producer and may release it at scope end;
+    //   (b) which Object/interface-typed CLASS fields ONLY receive boxable
+    //       value stores across the entire class (boxStorageFields_) —
+    //       emitDisposerCore releases these fields via bz_box_release.
+    // Both analyses depend only on ctx_ (sema, resolved before codegen),
+    // fieldIndex_ (declareStructs above), and methodFns_/ctorFns_
+    // (declareFunctions above) — none on vtables or late codegen state — so
+    // moving them here (before declareVtables/emitExportedPropertySetters,
+    // the two earliest ensurePropertyAccessorFn callers) is sound. This is
+    // required so that ensurePropertyAccessorFn's auto-SETTER body can
+    // consult isBoxStorageMember to decide whether to retain/release a
+    // box-typed backing field (the box twin of #2490's string/closure ARC):
+    // the body is built ONCE on first request and memoized, and before this
+    // reorder both first-call sites ran ahead of collectBoxStorageFields,
+    // leaving boxStorageFields_ empty at the point the setter body needed
+    // it (the ordering hazard #2500 documents). The analyses STILL satisfy
+    // their original "before the method body loop" obligation (that loop is
+    // well below), so collectBoxReleaseEligible's isPlusOneBoxProducer ->
+    // isUserMethodBoxReturnCall continues to see a populated
+    // boxReturnMethods_, and the disposer (emitted after all method bodies)
+    // sees a fully-populated boxStorageFields_.
+    collectBoxReturnMethods();
+    // fix #2879: the STRING twin of boxReturnMethods_. Must run before
+    // any caller of isUserMethodObjectStringReturnCall — currently the
+    // Console.WriteLine / Debug.WriteLine path (tryLowerConsoleCall) and
+    // the §18.5 interpolation hole path (appendPart in
+    // LlvmBackend_Exprs.cpp). The pre-pass depends only on ctx_ and
+    // methodFns_, both populated above, so placing it next to its box
+    // sibling is sound (and isUserMethodObjectStringReturnCall is
+    // consulted only at emission time below).
+    collectObjectStringReturnMethods();
+    collectBoxStorageFields();
+    gDynFnvalStorageFields = &dynFnvalStorageFields_;  // fix #9061
+    // fix #8214 (§28.9 / §4.6 / §8.6, v0.355): the OBJECT-STRING STORAGE
+    // twin of collectBoxStorageFields above. Must run BEFORE the
+    // method-body emission loop (the store site consults the set) and
+    // BEFORE collectStringReleaseEligible (the string-escape walk consults
+    // it to keep the source's scope-end release armed). It depends only on
+    // ctx_ (sema, resolved before codegen), fieldIndex_ (declareStructs
+    // above) and methodFns_/ctorFns_ (declareFunctions above) — none on
+    // vtables or late codegen state — so placing it here is sound, exactly
+    // as for its box sibling.
+    collectObjectStringStorageFields();
+    declareVtables();  // CG17: after functions exist (needs fn ptrs)
+    // fix #2864 (§8.6 "Boxing" / §23.2 / §2.5, v0.240): MOVED UP from just
+    // below `emitExportedIndexer*` to here. §8.6's box vtables/descriptors
+    // must exist BEFORE any emitter that lowers a user accessor BODY, or
+    // `boxValue`'s `boxVtableFor` returns null, `boxForTarget` is a silent
+    // no-op, and the body `ret`s a raw `i32` from the `ptr`-returning
+    // accessor — "Function return type does not match operand type of return
+    // inst!", a hard build failure on `public property Q: Object => 5;`
+    // (#2864's repro, both the expression and the `get => do … end;` block
+    // spelling). The four `emitExported{Property,Indexer}{Getters,Setters}`
+    // calls below are exactly such emitters: each wraps
+    // `ensurePropertyAccessorFn`/`ensureIndexer{Getter,Setter}Fn`, whose
+    // bodies are lowered on first request and memoized.
+    //
+    // ⚠ THIS IS AS EARLY AS IT CAN GO, and the limit is MEASURED, not
+    // assumed. Moving the call one step further — inside `declareVtables()`
+    // between its Pass C and Pass D, which would also close the remaining
+    // VIRTUAL/vtable face (#2759, whose accessor bodies are lowered by
+    // Pass D itself) — compiles #2759's repro but REGRESSES a working
+    // program to a SIGSEGV: `setupBoxDescriptors`'s own Pass C calls
+    // `ensurePropertyAccessorFn`/`ensureIndexerGetterFn` for a RECORD's
+    // interface-satisfying accessors, and a body lowered before Pass D runs
+    // ahead of the `vtables_[ts]` globals Pass D creates, so `emitVtableInit`
+    // (LlvmBackend_Setup.cpp — `if (auto* vt = specializedVtableFor(t))`)
+    // silently SKIPS the vptr store for any `new C()` in that body and the
+    // object carries a null vtable word. Reproduced: a `record R(a) : IP`
+    // whose `get => do using var h := new Helper(a*3); return h.v; end;`
+    // returns 21 on the parent commit and segfaults (exit 139) with the
+    // call moved before Pass D. Trading a build failure for a silent null
+    // vptr is the wrong direction, so #2759 stays open and its pinned test
+    // (`expr_getter_object_boxing_2761_test.cpp`) stays red-on-fix.
+    //
+    // `setupBoxDescriptors` itself only needs `descArray_` FILLED for
+    // classes/interfaces (declareVtables Pass C) plus `methodFns_`
+    // (declareFunctions) — nothing the four calls below produce — so the
+    // dependency direction is one-way and this placement is the correct one.
+    setupBoxDescriptors();  // §8.6: after descArray_/vtable globals exist
+    // §2.5 / §22.9 (issue #503): emit ExternalLinkage getter stubs for
+    // non-virtual public properties (exporter side). After declareVtables so
+    // propGetSlot_ is populated; virtual properties are skipped.
+    emitExportedPropertyGetters();
+    // fix #2400: the SETTER twin — emit ExternalLinkage setter stubs for
+    // non-virtual public properties WITH a setter (exporter side). Same
+    // ordering requirement as the getter call above (propSetSlot_ populated).
+    emitExportedPropertySetters();
+    // fix #8438 (§28.9 / §2.4, v0.357): the store thunks of the dynamic
+    // box-storage fields an importer can write. After
+    // collectBoxStorageFields (the classification) and the vtable setup
+    // (the run-time box test reads the shared box Dispose slot).
+    emitExportedBoxFieldStoreThunks();
+    // fix #2885 (§22.12/§22.13/§23, v0.240): the STATIC-property accessor
+    // stubs — the shape the two calls above skip entirely. Same ordering
+    // requirement and same reason (ensurePropertyAccessorFn builds the
+    // bodies; ensureInitFns_ is already populated by declareFunctions, so a
+    // static accessor body's own static-field access still emits its
+    // §22.13 init guard).
+    emitExportedStaticPropertyAccessors();
+    // fix #2414: the INDEXER analogs of the two calls immediately above —
+    // same ordering requirement (propGetSlot_/propSetSlot_ populated by
+    // declareVtables, which also runs buildVtable's isVirtualIndexer gate).
+    // Gated on `!isMainModule_` (§33.1/§33.6: a main-module executable is
+    // never itself an importable artifact, so nothing can ever call a
+    // cross-module indexer-accessor symbol emitted for one) — UNLIKE
+    // emitExportedPropertyGetters/-Setters just above, which run
+    // unconditionally. This gate is deliberate, not just an optimization:
+    // probing this fix live turned up is_transitive_generic_2192's
+    // `is_transitive2_reified_int_matches_2192_14_1` — a single-module,
+    // no-indexer, no-import executable-build test — flipping from a
+    // reproducible PASS to a reproducible FAIL whenever
+    // emitExportedIndexerGetters/-Setters were called unconditionally
+    // (bisected: commenting out just these two calls fixed it; the two
+    // functions' own loops provably never entered their `isIndexer`
+    // branch for that program, ruled out by both a stderr trace and a
+    // file-write trace that logged zero indexer members across every
+    // class it visited — yet the *mere execution* of the enclosing
+    // no-op-outcome loop, even wrapped in nothing but dynamic_casts and
+    // a vector walk, changed the unrelated test's result). That is the
+    // signature of a pre-existing, latent memory-safety bug elsewhere in
+    // the reified-generic descriptor/`is`-check machinery being exposed
+    // by an incidental codegen-layout shift, not a logic error in the
+    // code added here — filed as its own issue (see this fix's PR/commit
+    // description) since chasing the root cause is a separate, larger
+    // undertaking. Restricting these two calls to library builds
+    // (already semantically correct — see above) happens to sidestep
+    // the trigger entirely: this exact executable-build program takes
+    // isMainModule_ == true, so the calls below never fire for it, while
+    // every #2414 cross-module test (which compiles the exporting side
+    // with `-c` / `compileObject`, isMainModule_ == false) is unaffected.
+    if (!isMainModule_) {
+        emitExportedIndexerGetters();
+        emitExportedIndexerSetters();
+    }
+    // fix #2387 / fix #2400 / fix #2414: declareImportedPropertyGetters /
+    // declareImportedPropertySetters / declareImportedIndexerGetters /
+    // declareImportedIndexerSetters (importer-side external getter/setter
+    // stubs) now run INSIDE declareVtables() itself, between the buildVtable
+    // loops and Pass D — see the call site there for why.
+    // fix #2864: setupBoxDescriptors() used to be called here; it now runs
+    // immediately after declareVtables() (see the call site above for why).
+    declareExterns();  // CG26
+    // collectBoxReturnMethods()/collectBoxStorageFields() now run BEFORE
+    // declareVtables() (see the call site just above computeEnumValues) so
+    // that ensurePropertyAccessorFn — invoked from declareVtables (Pass D)
+    // and emitExportedPropertySetters — sees a populated boxStorageFields_
+    // for the auto-setter body's box-ARC branch (fix #2500).
+    // fix #3020 (#1608): methodFns_/ctorFns_/disposerFns_ are POINTER-KEYED
+    // unordered_maps. A pointer-keyed map's bucket order varies with the key
+    // address, which varies across processes/forks (different heap layout
+    // under ASLR), so emitting these bodies in iteration order made the
+    // rodata global order — and therefore the GNU build-id — vary run to run.
+    // Sort by the LLVM function name (a stable, deterministic string), the
+    // established precedent of accessorSpecTagFor (LlvmBackend_Setup.cpp:5883,
+    // "an iteration-order-dependent key would make [output] vary run to run").
+    {
+        std::vector<std::pair<sema::MethodSymbol*, llvm::Function*>> sorted(
+            methodFns_.begin(), methodFns_.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.second->getName() < b.second->getName();
+                  });
+        for (auto& [sym, fn] : sorted) {
+            emitFunctionBody(sym, fn);
+        }
+        // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): publish
+        // every local method's own store-discipline mask, so the metadata
+        // builder ships each exported method's choice to its importers.
+        // A caller that cannot see the callee's body — an IMPORTED callee
+        // — must mirror that choice exactly, and a disagreement is a
+        // refcount soundness bug (the non-author review of 4f4a34741
+        // measured it as REGRESSION R1). The sweep runs here, after every
+        // body is emitted, so it covers the methods the loop above never
+        // reached as well.
+        publishLocalRefParamStoreMasks();
+    }
+    emittingGenericTemplateBody_ = false;  // #817: don't leak into ctors/etc.
+    // fix #4933 (§11.2 / §14.1, v0.307): after every method body exists and
+    // with no caller substitution active, re-point the erased itable slots
+    // of a non-generic class over a concrete generic base.
+    patchConcreteDerivedGenericBaseItables();
+    // fix #6377 (§14.1 / §12.1 / §23.4, v0.338): the CLASS-VTABLE twin —
+    // #4933 above repairs the ITABLE slots, which its repro could only
+    // reach through an interface; a virtual member inherited from a
+    // generic base also dispatches through the class's OWN vtable, and
+    // that slot was left on the erased template.
+    patchConcreteDerivedGenericBaseVtableAccessors();
+    {
+        std::vector<std::pair<sema::ConstructorSymbol*, llvm::Function*>>
+            sorted(ctorFns_.begin(), ctorFns_.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.second->getName() < b.second->getName();
+                  });
+        for (auto& [sym, fn] : sorted) {
+        // §2.5 / §14 (issue #328 item 1, fix #711): an IMPORTED class's
+        // ctorFns_ entry is an EXTERNAL declaration — the DEFINING module
+        // owns `bz$<Type>$ctor` and emitted its body there. Skip it, exactly
+        // as the disposer loop below skips imported disposers. Without this,
+        // an imported GENERIC class whose ctor body was exported (#662
+        // Foundation C, so `cs->decl != nullptr`) had a second definition of
+        // the template symbol emitted importer-side by declareImportedCtor +
+        // this loop → `multiple definition of bz$Container$ctor` at link.
+        // That standalone copy is also DEAD: every use of an imported
+        // generic ctor goes through the per-instantiation inline path
+        // (lowerNew / emitChainCall → inlineCtorBody with genericSubst_
+        // active), never a call to the unspecialized template symbol.
+        if (ctx_.isImported(sym)) continue;
+        emitConstructorBody(sym, fn);
+        }
+    }
+    // fix #9499 (§22.7 / §22.8, v0.360): emit the compiled
+    // PER-INSTANTIATION constructors — the escape from the generic
+    // constructor-body inlining re-entrancy (a generic class whose
+    // constructor body constructs an instance of its OWN class used to make
+    // the compiler recurse forever and die with a SIGSEGV).
+    //
+    // AFTER the ctorFns_ loop above, so the compiled per-instantiation
+    // bodies are lowered alongside every other constructor body. The
+    // worklist re-reads its size on every iteration, so a compiled
+    // constructor created while this loop runs (a constructor body that
+    // asks for one while it is being lowered) is emitted as well.
+    emitInstCtorBodies();
+    for (auto& e : staticCtors_) {
+        emitStaticConstructorBody(e.cs, e.type, e.fn);
+    }
+    {
+        std::vector<std::pair<const sema::TypeSymbol*, llvm::Function*>>
+            sorted(disposerFns_.begin(), disposerFns_.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.second->getName() < b.second->getName();
+                  });
+        for (auto& [ts, fn] : sorted) {
+            // §2.5 (issue #328 item 1): an IMPORTED class's disposerFns_ entry is
+            // an EXTERNAL declaration (the exporter holds the body); skip it.
+            if (ctx_.isImported(ts)) continue;
+            emitDisposerBody(ts, fn);
+        }
+    }
+    // fix #3470 / §28.12 step 2: emit the physical-reclamation-only disposer
+    // for each class that got one (declareFunctions gates the population).
+    // Emitted HERE, in the same post-lowering pass as the ordinary
+    // disposers, so no caller's `genericSubst_` is active — the field
+    // classification and base-chain resolution inside see exactly what
+    // emitDisposerBody sees. Same deterministic name sort as above (#3020).
+    {
+        std::vector<std::pair<const sema::TypeSymbol*, llvm::Function*>>
+            sorted(disposerReclaimFns_.begin(), disposerReclaimFns_.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) {
+                      return a.second->getName() < b.second->getName();
+                  });
+        for (auto& [ts, fn] : sorted) emitDisposerReclaimBody(ts, fn);
+    }
+    // §2.5 / §22.8 (issue #328 item 2+3): emit the exported
+    // `bz$<Type>$init` body for every public non-generic class declared in
+    // THIS module. (An IMPORTED type's entry in initFns_ is an external
+    // declaration — emitInstanceInitFunction is a no-op for it: imported
+    // types are never declared with a local init body here, only via
+    // declareImportedInit at the `new` site.)
+    for (const auto& sym : ctx_.symbols()) {
+        auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
+        if (ts && initFns_.count(ts)) emitInstanceInitFunction(ts);
+    }
+    // fix #4597 (§22.16, v0.306): lower the §22.16 unchecked faces every
+    // loop above minted at its `this`-receiver call sites. Here, and not
+    // inside the methodFns_ loop, because a face is minted DURING a body's
+    // lowering (so the loop's own iteration is already in flight) and
+    // because a ctor, disposer or init body's `this`-receiver call mints
+    // one too. Before finalizeVtableTable() for the reason stated there —
+    // every body must be lowered before allVtables_ is closed.
+    emitPendingUncheckedFaces();
+    // #1843 / §8.6 #417: now that every method/ctor/disposer/init body has
+    // been lowered, allVtables_ holds every vtable an object can carry —
+    // including the per-monomorphization vt$C$specN created lazily above.
+    // Materialize the real bz$vtable$table (bz_obj_is_string's whitelist).
+    finalizeVtableTable();
+    // FINDING [3]: malformed IR (e.g. a block with two terminators) reached
+    // the optimizer as a segfault because nothing checked the IR after
+    // emission. The module verifier turns such a defect into a printed
+    // report instead of a crash deep in an LLVM pass.
+    //
+    // The corpus-surfaced malformed-IR defects this verifier originally
+    // flagged (bz_string_split arg-count mismatch; dead unterminated
+    // ine.null/env.null blocks; the rt.inc continue-target with no
+    // terminator; the void-handler lambda defined as i32 / case+conditional
+    // all-arms-diverge join blocks) are now FIXED, so the full test suite is
+    // verifier-clean. The verifier therefore runs unconditionally in
+    // ASSERT builds (!NDEBUG) — early detection of any future malformed-IR
+    // regression — and remains opt-in via BEZEL_VERIFY_IR in release builds.
+    // It stays NON-FATAL here (report-and-continue): the JIT test path uses
+    // emitModule directly and is more lenient than the AOT file-emission
+    // path. The AOT boundary (emitObjectFile) runs the verifier independently
+    // and returns false on failure, so the driver exits non-zero (#506).
+    // fix #3484 (§27.5, v0.283): every function body is complete, so the
+    // dominance question boxedStorage deferred can now be answered against
+    // the finished CFGs. Must run BEFORE the verifier — it is what makes the
+    // exposed capture-cell holder reads well-defined.
+    fixupCapturedCellHolderReads();
+    // fix #8743: after every fixup that can add a use of an await result.
+    retargetUnobservedObjectAwaitReads();
+#ifndef NDEBUG
+    bool wantVerify = true;
+#else
+    bool wantVerify = std::getenv("BEZEL_VERIFY_IR") != nullptr;
+#endif
+    if (module_ && wantVerify &&
+        llvm::verifyModule(*module_, &llvm::errs())) {
+        llvm::errs() << "bezel codegen: IR verification failed "
+                        "(malformed IR emitted; see report above)\n";
+    }
+    // #628 (part 1): any Error-severity diagnostic emitted during codegen
+    // (e.g. "not yet implemented: codegen for this for statement", `typeof`,
+    // `GetType`, `await` in a catch guard) must abort emission — return
+    // nullptr so the caller sees a failed module and produces no binary.
+    // The diagnostic was already printed; the module may be partially built
+    // and must not be handed to the AOT/JIT paths.
+    if (ctx_.diagnostics().hasErrors()) return nullptr;
+    return std::move(module_);
+}
+
+bool Emitter::staticInitBaked(const sema::Symbol* m) const {
+    auto it = staticInitBaked_.find(m);
+    return it != staticInitBaked_.end() && it->second;
+}
+
+bool Emitter::isMain(sema::MethodSymbol* ms) const {
+    return isMainModule_ && sema::isQualifyingMain(*ms);
+}
+
+bool Emitter::isStaticField(const sema::FieldSymbol* fs) {
+    for (auto mod : fs->modifiers) {
+        if (mod == "static") return true;
+    }
+    return false;
+}
+
+bool Emitter::isStaticProperty(const sema::PropertySymbol* ps) {
+    if (!ps) return false;
+    for (auto mod : ps->modifiers)
+        if (mod == "static") return true;
+    return false;
+}
+
+bool Emitter::isStaticAutoProperty(const sema::Symbol* m) {
+    auto* ps = dynamic_cast<const sema::PropertySymbol*>(m);
+    if (!ps || ps->isIndexer) return false;
+    auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+    if (!pd || pd->isIndexer ||
+        pd->bodyKind != ast::PropertyBodyKind::Auto)
+        return false;
+    for (auto mod : ps->modifiers)
+        if (mod == "static") return true;
+    return false;
+}
+
+bool Emitter::eventIsStatic(const sema::EventSymbol* es) {
+    if (!es) return false;
+    if (auto* ed = dynamic_cast<const ast::EventDecl*>(es->decl))
+        return ed->isStatic;
+    if (es->decl != nullptr) return false;  // non-EventDecl decl
+    return ctx_.importedEventIsStatic(es);
+}
+
+bool Emitter::eventIsAsync(const sema::EventSymbol* es) {
+    if (!es) return false;
+    if (auto* ed = dynamic_cast<const ast::EventDecl*>(es->decl))
+        return ed->isAsync;
+    if (es->decl != nullptr) return false;  // non-EventDecl decl
+    return ctx_.importedEventIsAsync(es);
+}
+
+sema::TypeRef* Emitter::paramTypeOf(sema::Symbol* p) {
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(p);
+    if (!ps) return nullptr;
+    if (ps->resolvedDeclType) return ps->resolvedDeclType;
+    return ps->declType ? ctx_.resolvedType(*ps->declType) : nullptr;
+}
+
+void Emitter::noteCdNonClassThisFn(const sema::TypeSymbol* t, llvm::Function* fn) {
+    if (t && fn && (t->kind == ast::TypeDeclKind::Record ||
+                    t->kind == ast::TypeDeclKind::Enum ||
+                    t->kind == ast::TypeDeclKind::Choice))
+        cdNonClassThisFns_.insert(fn);
+}
+
+sema::ConstructorSymbol* Emitter::ctorByArity(const sema::TypeSymbol* cls,
+                                              std::size_t n,
+                                              const sema::ConstructorSymbol* exclude) {
+    if (!cls) return nullptr;
+    for (sema::Symbol* m : cls->members) {
+        auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
+        if (!cs || cs->isStatic || cs == exclude) continue;
+        if (cs->params.size() == n) return cs;
+    }
+    return nullptr;
+}
+
+sema::ConstructorSymbol* Emitter::ctorForArgs(
+    const sema::TypeSymbol* cls,
+    const std::vector<ast::CallArgument>& args,
+    const sema::ConstructorSymbol* exclude,
+    bool chainCall) {
+    if (!cls) return nullptr;
+    // fix #4853 (§22.6 "Implicit conversions and tie-breaking" / §22.7,
+    // v0.307): when sema's §22.6 resolution already SELECTED this `new`
+    // site's constructor (`ExprTC::checkNewExprArgs` publishes it, keyed
+    // by the address of `NewExpr::args` — see
+    // `SemaContext::setResolvedNewCtor`), lower that constructor. The
+    // search below is a proxy that cannot express §22.6's exact-match
+    // ranking; re-deriving the choice with it picked the first declared
+    // candidate in the argument's type class — `(a: Animal)` over an
+    // exact `(d: Dog)`, and a `(n: int)` constructor, INAPPLICABLE under
+    // §5.1, for a `long` argument (silent truncation). Adopted only when
+    // it is a non-static constructor of `cls` itself and not `exclude`;
+    // any other shape keeps the proxy. Never consulted for a chain call,
+    // whose argument vector is not a `new` site's.
+    if (!chainCall) {
+        if (sema::ConstructorSymbol* rc = ctx_.resolvedNewCtor(&args)) {
+            if (!rc->isStatic && rc != exclude) {
+                for (sema::Symbol* m : cls->members)
+                    if (m == rc) return rc;
+            }
+        }
+        // fix #10672 (§22.6 *The argument's static type* / §22.7 /
+        // §22.10, v0.361): a target with BOTH a §22.10 PRIMARY
+        // constructor and DECLARED ones (the COMBINED form) is ranked by
+        // §22.6 over all of them together — the primary is a
+        // constructor (§22.7), so it is a candidate at `new C(...)` like
+        // any body constructor. Sema's own ranking of that set publishes
+        // its answer (`SemaContext::setNewCtorSelection`, written by
+        // `ExprTC::resolvePrimaryBodyCtorOverload`); the proxy below
+        // re-derives the choice from the argument's DECLARED type, so a
+        // §7.4-narrowed `int?` argument — whose §22.6 STATIC type is
+        // `int` — read as `int?` and selected the DECLARED `(x: int?)`
+        // constructor over the exact PRIMARY `(X: int)`.
+        //
+        // Adopt sema's answer: the PRIMARY is the invoked constructor, so
+        // this proxy must report "no explicit constructor matches" —
+        // which is exactly what a null return means to every caller
+        // (`directPrimaryNew`, `lowerNew`'s ctor-call section,
+        // `emitChainCall`'s primary arm, and — for a RECORD — the §9.1
+        // positional fast path in `buildRecordValue`).
+        //
+        // fix #10682 (§9.1 / §9.3 / §22.6, v0.362): the RECORD half of
+        // the consult above. A RECORD's generated PRIMARY is a
+        // constructor of the record, and §9.3 puts it in the SAME
+        // candidate set as the body's DECLARED constructors:
+        //
+        //   §9.1: "For each positional record, the compiler generates: A
+        //   primary constructor whose parameters are the positional
+        //   fields, in declaration order."
+        //   §9.3: "The auto-generated members are present and the body
+        //   adds further members", and the body's constructor conflict
+        //   rule is §22.6's OVERLOAD IDENTITY — "the body may not
+        //   declare a constructor with the same parameter list as the
+        //   auto-generated primary constructor, in §11.3's clash sense
+        //   (§22.6's overload identity)". A rule that judges the two
+        //   against ONE overload identity judges them by §22.6's
+        //   ranking, and §22.6 ranks "constructors" (§22.7: "Multiple
+        //   constructors are permitted"), not classes only.
+        //
+        // So the record's §22.6 winner is the invoked constructor, and
+        // §22.6 *The argument's static type* decides it: "a read of a
+        // binding §7.4 has narrowed non-null is of its non-nullable
+        // type ... so ... `F(x: T)` beside `F(x: T?)` on a narrowed `T?`
+        // argument selects `F(T)`" — the record's generated `(X: int)`
+        // is EXACT at a §7.4-narrowed `int?` argument and the declared
+        // `(x: int?)` only converts.
+        //
+        // The record's OWN lowering path reads a null `ctorForArgs`
+        // answer as "the PRIMARY is the invoked constructor" too, and
+        // for the same reason the class path does: `buildRecordValue`'s
+        // §9.1 positional fast path IS the generated primary — the
+        // primary's parameters ARE the positional fields, and the fast
+        // path stores each argument into its positional field
+        // (`Emitter::buildRecordValue`, LlvmBackend_Exprs2.cpp). The
+        // fast path is reached exactly when no EXPLICIT constructor
+        // claims the call (`explicitCs == nullptr`), the call's arity
+        // is the positional-field count, and the record's body storage
+        // admits it (#4039's widening, #4058's refinement).
+        //
+        // The VALUE half needs no separate work here: sema already
+        // publishes the §22.6-static-typed read for a primary winner
+        // (`ExprTC::resolvePrimaryBodyCtorOverload` publishes
+        // `SemaContext::markNarrowedValueRead` for every argument bound
+        // to a non-nullable primary parameter whose own type is
+        // nullable), and `Emitter::lowerExpr`'s #6674 arm extracts the
+        // payload for a published read — so the fast path's
+        // `lowerExpr` of the narrowed argument stores the VALUE, not
+        // the `{i8 hasValue; T}` carrier.
+        //
+        // Only a LOCAL target reaches here with a published selection: an
+        // imported class's or record's `new` is lowered by
+        // `checkImportedNewExprArgs`, which does not run this ranking
+        // (`resolvePrimaryBodyCtorOverload` needs the local
+        // `ast::TypeDecl`, which an imported type does not have), so
+        // the table holds no entry for it and the proxy keeps its
+        // answer.
+        if ((cls->kind == ast::TypeDeclKind::Class ||
+             cls->kind == ast::TypeDeclKind::Record) &&
+            ctx_.newCtorSelection(&args) ==
+                sema::SemaContext::NewCtorSelection::Primary)
+            return nullptr;
+    }
+    // fix #3760 (§22.10 / §12.8 / §22.8, v0.287): a SINGLE explicit
+    // constructor whose arity matches the chain call still has to
+    // type-match the call's positional args before we can adopt it as
+    // the chain target. The pre-#3760 path returned the only arity-
+    // match unconditionally, which let `this(int)` from a (a, b) ctor
+    // in `class C(x: int)` bind to an arity-1 (s: string) sibling
+    // whose first param is a string and the call's first arg is an
+    // int. The (s) ctor then chains `this(int, int)` back to the (a,
+    // b) ctor, and the two form a closed loop — overflow at run time.
+    // The fix factors the type-class check (the same one the >1
+    // branch below already runs) into a small lambda that the ==1
+    // arm also consults, so a single sibling whose types disagree
+    // with the call's args is REJECTED and the caller falls through
+    // to the §22.10 primary arm (line 12189) when the class has one,
+    // or to the default-arity fill arm otherwise.
+    auto typeClassOf = [&](const sema::TypeRef* t) -> int {
+        if (!t) return -1;
+        using P = sema::PrimitiveType;
+        // Nullable-vs-non-nullable compatibility (fix #3760, follow-up):
+        // a non-nullable primitive VALUE (`int`) and its `?` form (`int?`)
+        // are the same typeClass for ctor-selection purposes — a primitive
+        // is a value, not a reference, and `T?` at `T = int` admits an
+        // `int` argument silently. Returning 3 for nullable primitives
+        // here would reject `new B<int>(5)` against `constructor(u: T?)`
+        // (the #3501 N6 control), where the arg class is 1 and the param
+        // class would be 3 — the only arity-match in the class, so my
+        // ==1 arm would null-out `ctorForArgs` and the call would be
+        // silently dropped.
+        //
+        // For NAMED types the nullable flag still matters: a `T?` named
+        // reference can carry null and an arg of a non-nullable named
+        // type is fine, but a non-null `T` (nullable=false) cannot accept
+        // an arg whose declared type is `T?`. The pre-#3760 >1 arm
+        // encoded this by mapping `nullable=true` to class 3 and the
+        // non-nullable named to class 3 too (kind == Named → 3), so the
+        // both-named case agreed; this fix keeps that behaviour for
+        // NAMED while flattening the primitive nullability. (Both named
+        // forms resolve to class 3, so the nullable distinction is moot
+        // for the class returned — `isNullable` is unused above; the
+        // comment is kept so the next reader knows why the primitive
+        // branch below diverged from the pre-#3760 nullable-early
+        // shortcut.)
+        (void)t->nullable;  // see NAMED branch — nullable is informational only
+        if (t->kind == sema::TypeRef::Kind::Function) return 3;
+        if (t->kind == sema::TypeRef::Kind::Primitive) {
+            switch (t->primitive) {
+            case P::Bool:   return 0;
+            case P::Char:   return 1; // char is i32 in LLVM
+            case P::Int:   case P::Long:   case P::Byte:
+            case P::SByte: case P::Short:  case P::UShort:
+            case P::UInt:  case P::ULong:  return 1;
+            case P::Float:  return 2;
+            case P::Double: case P::Decimal: return 2;
+            // fix #4822 (§5.1 / §22.6 stage 3, v0.307): `string` is its
+            // OWN class, not the Named class 3. No class, record or
+            // interface value converts to `string` (§5.1), and `string`
+            // converts to no Named type but `IComparable<string>` /
+            // `IEquatable<string>` (the relaxed pass's boxing arm). Filed
+            // under 3, a class-typed argument "matched" a `string`
+            // parameter: `new H(sq)` picked `(s: string)` over the
+            // applicable `(s: IShape, k: int := 2)` and read the `Sq`
+            // object as a string.
+            case P::String: return 4; // regardless of nullable
+            default: return -1;
+            }
+        }
+        if (t->kind == sema::TypeRef::Kind::Named) {
+            // A `T` generic parameter is referenced through a TypeRef
+            // whose `declaration` is a GenericParamSymbol — a Symbol,
+            // not a TypeSymbol. `dynamic_cast<TypeSymbol*>` returns
+            // null on a generic parameter, so the call below reports
+            // `-1` for "unknown / don't care" and the type-class check
+            // accepts any arg type — the same fallback the >1 branch
+            // already relied on for these shapes pre-#3760. Without
+            // this, `base(n)` from `class IntBox: Box<int>` chains to
+            // `Box<T>::constructor(v: T)` and the typeClass verdict
+            // (`Named` → 3 vs `Int` → 1) rejects the only arity-match,
+            // so the call is silently dropped.
+            if (dynamic_cast<const sema::TypeSymbol*>(t->declaration))
+                return 3;  // named: class 3 either way
+            return -1;
+        }
+        return -1;
+    };
+    // fix #4790 (§22.5 "Optional parameters and named arguments" / §22.6
+    // stage 3, v0.307): the parameter TYPE at slot `pi` of `cs`, resolved
+    // the same both-sources way #3760's original `localParamType` always
+    // has — the local AST when `cs` carries an `ast::ConstructorDecl`
+    // (`cd->params[pi].type`, resolved via `ctx_.resolvedType`), falling
+    // back to the imported `ParameterSymbol::resolvedDeclType`/`declType`.
+    // Pulled out of `ctorTypeMatches` (which used to nest an identical
+    // lambda, capturing its OWN `cs` parameter) so the generalized
+    // defaulted-candidate check below — over a constructor whose arity
+    // EXCEEDS the call's argument count, a shape `ctorTypeMatches` itself
+    // refuses outright via its `cs->params.size() != args.size()` guard —
+    // can ask the identical question about a DIFFERENT `cs`.
+    auto paramTypeAt = [&](sema::ConstructorSymbol* cs,
+                           std::size_t pi) -> const sema::TypeRef* {
+        if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl)) {
+            if (pi < cd->params.size() && cd->params[pi].type)
+                return ctx_.resolvedType(*cd->params[pi].type);
+        }
+        if (pi < cs->params.size()) {
+            auto* ps = dynamic_cast<sema::ParameterSymbol*>(cs->params[pi]);
+            // Prefer the already-resolved `resolvedDeclType` (filled
+            // by sema for an inferred-typed lambda param) when
+            // available; fall back to resolving `declType` (the AST
+            // type). `ps->declType` is `const ast::Type*` here —
+            // ParameterSymbol's own field shadows the inherited
+            // `Symbol::declType` (a `sema::TypeRef*`).
+            if (ps) {
+                if (ps->resolvedDeclType) return ps->resolvedDeclType;
+                if (ps->declType) return ctx_.resolvedType(*ps->declType);
+            }
+        }
+        return nullptr;
+    };
+    // fix #4790 (§22.6 stage 3, v0.307): does call argument `arg`
+    // type-match parameter slot `pi` of `cs`? The exact per-argument rule
+    // `ctorTypeMatches` applied inline before this fix (the #3760
+    // null-vs-nullable follow-up; the #4046 §5.1 int-family→floating
+    // widening) — pulled out so the exact-arity check and the
+    // generalized defaulted-candidate check below apply IDENTICALLY.
+    // #4790's own defect was these two disagreeing: the exact-arity arm
+    // type-checked a bound argument and the defaulted-fill arm
+    // (`argsCanFill`/`argsCanFillSymbolic`, below) never did.
+    //
+    // fix #4790 rework (§5.1 / §14.2 clause 5 / §22.6 stages 3 + 5,
+    // v0.307): the class comparison below is a RANKING proxy, not a model
+    // of §5.1. Used alone as an applicability gate (as the first #4790
+    // commit did) it made `ctorForArgs` return null for calls sema had
+    // accepted through a §5.1 conversion it does not model — a primitive
+    // boxed into the builtin interface it conforms to (`new C(5)` against
+    // `constructor(v: IComparable<int>, k: int := 7)`), or `null` into a
+    // type-parameter slot (`new Box<string?>(null)` against
+    // `constructor(v: T, k: int := 9)`) — and the `new` silently
+    // zero-filled the object. The search therefore runs in two passes
+    // (`relaxedPass`, below): the STRICT pass is the class comparison,
+    // which keeps every same-class candidate ahead of a converting one
+    // (§22.6 stage 5's exact-match preference: `(n: int)` still beats a
+    // sibling `(v: IComparable<int>)` for `new C(5)` whatever their
+    // declaration order); only when it finds nothing does the RELAXED
+    // pass also admit the §5.1 conversions the class proxy cannot see.
+    //
+    // fix #4853 (§22.6 stage 5 "exact beats converting" / §5.1, v0.307):
+    // two tiers now run BEFORE that strict pass, for every call sema did
+    // not resolve for us (a chain call, a class with a §22.10 primary, an
+    // imported class, an undecidable overload set):
+    //   * `Exact` — a candidate is admitted only when every supplied
+    //     argument's static type IS its parameter type. Such a candidate
+    //     is better-or-equal at every position than any other applicable
+    //     one, so it is §22.6's winner (the three arms' order supplies the
+    //     defaulted-arity tie-break among exact candidates);
+    //   * `NoNarrow` — the class proxy minus a numeric pair that is not a
+    //     §5.1 widening (`long` → `int`, `double` → `float`), so a
+    //     converting candidate §5.1 admits outranks one it does not.
+    // The later tiers keep the pre-#4853 verdicts (the `Proxy` tier also
+    // admits an integer CONSTANT narrowed by value, which the proxy cannot
+    // tell from a run-time narrowing), so these tiers only ever change
+    // WHICH admitted candidate is chosen, never whether one is.
+    enum class Tier { Exact, NoNarrow, Proxy, Relaxed };
+    Tier tier = Tier::Proxy;
+    bool relaxedPass = false;
+    // fix #4853: exact static-type identity for the `Exact` tier —
+    // deliberately narrower than `sema::typeRefEqual` (which compares a
+    // Named ref by `declaration` alone, so every generic parameter and
+    // builtin head compares equal): a primitive pair, or a non-generic
+    // Named pair with the same resolved declaration, same nullability.
+    // Anything else is "not provably exact" and waits for a later tier.
+    auto exactType = [](const sema::TypeRef* a,
+                        const sema::TypeRef* b) -> bool {
+        if (!a || !b || a->kind != b->kind || a->nullable != b->nullable)
+            return false;
+        if (a->kind == sema::TypeRef::Kind::Primitive)
+            return a->primitive != sema::PrimitiveType::None &&
+                   a->primitive == b->primitive;
+        if (a->kind == sema::TypeRef::Kind::Named)
+            return a->declaration && a->declaration == b->declaration &&
+                   a->genericArgs.empty() && b->genericArgs.empty();
+        return false;
+    };
+    auto isNumericPrim = [](const sema::TypeRef* t) -> bool {
+        if (!t || t->kind != sema::TypeRef::Kind::Primitive) return false;
+        using P = sema::PrimitiveType;
+        switch (t->primitive) {
+        case P::SByte: case P::Byte: case P::Short: case P::UShort:
+        case P::Int:   case P::UInt: case P::Long:  case P::ULong:
+        case P::Char:  case P::Float: case P::Double: case P::Decimal:
+            return true;
+        default:
+            return false;
+        }
+    };
+    // §14.2 clause 5 / §5.1 / stdlib §9.1–§9.5 (v0.307): a primitive
+    // value boxes into the builtin `IComparable<P>` / `IEquatable<P>` at
+    // its own type exactly (non-nullable type argument; `bool` has
+    // `IEquatable<bool>` only). The codegen spelling of sema's
+    // `ExprTC::primitiveBoxesIntoBuiltinIface` (ExprTypecheck.cpp), which
+    // is private to sema's typechecker.
+    auto primitiveBoxesInto = [](const sema::TypeRef* from,
+                                 const sema::TypeRef* to) -> bool {
+        if (!from || !to || from->kind != sema::TypeRef::Kind::Primitive ||
+            from->nullable || to->kind != sema::TypeRef::Kind::Named ||
+            !to->declaration ||
+            to->declaration->kind != ast::TypeDeclKind::Interface ||
+            !to->declaration->isSynthesizedBuiltinInterface ||
+            to->genericArgs.size() != 1 || !to->genericArgs[0])
+            return false;
+        const bool isCmp = to->declaration->name == "IComparable";
+        const bool isEq = to->declaration->name == "IEquatable";
+        if (!isCmp && !isEq) return false;
+        if (from->primitive == sema::PrimitiveType::Object) return false;
+        if (isCmp && from->primitive == sema::PrimitiveType::Bool)
+            return false;
+        const sema::TypeRef* targ = to->genericArgs[0];
+        return targ->kind == sema::TypeRef::Kind::Primitive &&
+               !targ->nullable && targ->primitive == from->primitive;
+    };
+    // Does argument expression `argExpr` type-match a slot of type
+    // `paramTy`? Shared by the explicit-constructor slots
+    // (`slotTypeMatches`) and the §22.10 primary-parameter slots
+    // (`primaryStrictlyApplicable`, below).
+    auto argMatchesParamType = [&](const ast::Expr* argExpr,
+                                   const sema::TypeRef* paramTy) -> bool {
+        if (!argExpr) return true;
+        auto* argTy = ctx_.exprType(*argExpr);
+        bool argIsNull =
+            dynamic_cast<const ast::NullLiteralExpr*>(argExpr) != nullptr;
+        // fix #4853: the `Exact` tier admits identity only (a `null`
+        // literal is never exact — it converts).
+        if (tier == Tier::Exact)
+            return !argIsNull && exactType(argTy, paramTy);
+        int paramCls = typeClassOf(paramTy);
+        // fix #3760 follow-up: a `null` arg against a NULLABLE param is a
+        // valid match — a `null` literal carries no typeClass information
+        // of its own, so a bare class comparison would reject `new
+        // B(null)` against `constructor(n: int?)` even though the
+        // parameter clearly admits null.
+        //
+        // fix #4790 rework (§5.1 / §7, v0.307): `null` also converts to
+        // every REFERENCE slot class (Named/function 3, `string` 4 — the
+        // pre-rework verdict, unchanged) and to a TYPE-PARAMETER slot
+        // (class -1: `T` is instantiated at a nullable type for sema to
+        // have accepted the call — `new Box<string?>(null)`). The
+        // pre-rework `argCls == paramCls` compared null's 3 against the
+        // type parameter's -1 and rejected the only candidate. Only a
+        // non-nullable value-primitive slot (bool/integral/floating)
+        // rejects it.
+        if (argIsNull) {
+            if (paramTy && paramTy->nullable) return true;  // null -> nullable param
+            return paramCls == 3 || paramCls == 4 || paramCls == -1;
+        }
+        int argCls = typeClassOf(argTy);
+        // Relaxed pass only: the §5.1 / §14.2 clause 5 boxing conversion
+        // the class proxy files under a mismatch (primitive 0/1/2/4 vs
+        // interface 3).
+        if (relaxedPass && primitiveBoxesInto(argTy, paramTy)) return true;
+        if (argCls != -1 && paramCls != -1 && argCls != paramCls) {
+            // fix #4046 (§5.1, v0.294): the §5.1 implicit-conversion
+            // table admits `int` → `float`/`double`/`decimal` (and every
+            // other integer-typed source → the same three floating-class
+            // targets), so an integer-typed ARGUMENT against a
+            // floating-typed PARAMETER is a legal source position; every
+            // other class mismatch (including the reverse, decimal arg
+            // against int param) is rejected.
+            if (argCls == 1 && paramCls == 2) return true;
+            return false;
+        }
+        // fix #4853 (§5.1, v0.307): the `NoNarrow` tier rejects a numeric
+        // pair that is neither identity nor a §5.1 widening-table row.
+        if (tier == Tier::NoNarrow && isNumericPrim(argTy) &&
+            isNumericPrim(paramTy) &&
+            argTy->primitive != paramTy->primitive &&
+            !sema::primitiveImplicitlyWidens(argTy->primitive,
+                                             paramTy->primitive))
+            return false;
+        return true;
+    };
+    // fix #5081 (§22.3 / §22.6, v0.307): scoped opt-in read by
+    // `slotTypeMatches` below — when true, it enforces ref/out
+    // applicability for a NEW-site call too, not only a chain call. Set
+    // (and reset) only around the arity>1 arm further down; see the fix
+    // #4924 comment just below for why the check exists at all, and the
+    // fix #5081 comment at that arm for the scoping rationale.
+    bool enforceRefOutAtNewSite = false;
+    // fix #4924 (§22.3 / §22.6, v0.307): at a `this(...)` / `base(...)`
+    // chain call (`chainCall`) the call-site `ref`/`out` modifier is part
+    // of APPLICABILITY — a `ref` formal is filled only by a `ref`
+    // argument, an `out` formal only by an `out`-family one, any other
+    // formal only by an argument with neither. Without it, `this(n, 5)`
+    // beside `(ref y: int, x: int)` and `(y: long, x: int)` took the FIRST
+    // type-class match, the inapplicable `ref` overload (printed `R5,3`,
+    // not `V5,3`). The predicate is sema's own (`callSiteRefOutMatches`,
+    // the one #4905's chain-call check uses), so the pick is always a
+    // candidate that check admits: it accepts a chain only when some
+    // binding candidate, or the modifier-free primary list, matches.
+    // Every return of `searchOnce` goes through this per-slot check.
+    //
+    // fix #5081 (§22.3 / §22.6, v0.307): a `new`-site call has the SAME
+    // gap when TWO OR MORE explicit constructors share the call's arity
+    // (`enforceRefOutAtNewSite`, applied at that arm below only) — such a
+    // call reaches this proxy tier only when sema declined to resolve it
+    // (a call-site `ref`/`out` modifier on one of its own arguments makes
+    // `ExprTC::checkNewExprArgs` return early), so this ranking is the
+    // ONLY thing that picks among the candidates. It is deliberately NOT
+    // extended to the arity==1 arm just below it, or to the §22.10
+    // primary-vs-explicit-ctor interaction (`primaryStrictlyApplicable`):
+    // a combined-form record's single explicit constructor competing
+    // with its auto-generated primary (#4805) turns on the still-open
+    // §9.3 "same parameter list" ruling (#4775 Q1), and applying the
+    // filter there would flip the pinned row
+    // `rec_ref_ctor_4805.combined_form_literal_arg_rejects_clean_22_3`
+    // from reject to accept — out of scope here; see #5081's issue text.
+    auto slotTypeMatches = [&](sema::ConstructorSymbol* cs, std::size_t pi,
+                               const ast::CallArgument& arg) -> bool {
+        if ((chainCall || enforceRefOutAtNewSite) &&
+            !sema::callSiteRefOutMatches(
+                arg.modifier, sema::formalParamModifier(*cs, pi)))
+            return false;
+        return argMatchesParamType(arg.value.get(), paramTypeAt(cs, pi));
+    };
+    auto ctorTypeMatches = [&](sema::ConstructorSymbol* cs) -> bool {
+        if (cs->params.size() != args.size()) return false;
+        // fix #4722 (b) (§22.5 "Optional parameters and named arguments"
+        // / §9.3 / §22.6, v0.307): compare each argument against the
+        // parameter it BINDS to, not the parameter at its call-site
+        // index. §22.5 binds a positional argument to the next
+        // positional slot and a named argument to the parameter of that
+        // name, "in any order after positional arguments". The pre-fix
+        // check paired `args[i]` with `params[i]`, so `new P(n := 4,
+        // label := "abc")` against `constructor(label: string, n: int)`
+        // compared the int `4` with `label: string`, rejected the only
+        // candidate sema had accepted, and the `new` failed to lower (or
+        // — through `lowerLocalDecl`'s #2434 fallback — silently
+        // zero-filled the record). A name that matches no parameter, or
+        // a slot bound twice, makes the candidate inapplicable, the same
+        // answer `argsCanFill`/`argsCanFillSymbolic` give.
+        std::vector<std::size_t> boundParam(args.size());
+        {
+            std::vector<bool> filled(args.size(), false);
+            std::size_t pos = 0;
+            for (std::size_t ai = 0; ai < args.size(); ++ai) {
+                std::size_t idx = args.size();
+                if (args[ai].name.empty()) {
+                    idx = pos++;
+                } else {
+                    for (std::size_t j = 0; j < args.size(); ++j)
+                        if (sema::formalParamName(*cs, j) == args[ai].name) {
+                            idx = j;
+                            break;
+                        }
+                }
+                if (idx >= args.size() || filled[idx]) return false;
+                filled[idx] = true;
+                boundParam[ai] = idx;
+            }
+        }
+        // fix #4790: per-slot type check factored into `slotTypeMatches`
+        // above (was inlined here; #3760 / #4046's rules unchanged).
+        for (std::size_t pi = 0; pi < args.size(); ++pi) {
+            if (!slotTypeMatches(cs, boundParam[pi], args[pi])) return false;
+        }
+        return true;
+    };
+    // fix #4790 (§22.5 stage 1 + §22.6 stage 3, v0.307): is `cs`
+    // APPLICABLE to `args` when its arity may EXCEED `args.size()` (the
+    // rest defaulted)? Every argument must bind to a distinct slot (the
+    // same rule `argsCanFillSymbolic`/`argsCanFill` check), every unbound
+    // slot must have a default, and every BOUND slot's argument must
+    // type-match (`slotTypeMatches` above) — the rule sema's own
+    // `bindArgsToParams` + `resolveOverload` pipeline applies
+    // (ExprTypecheck_Calls.cpp). Before this fix the defaulted-candidate
+    // search (the trailing loop below) checked binding only, so a
+    // same-named, WRONG-typed candidate at a DIFFERENT arity could shadow
+    // an applicable defaulted sibling (silent zero-fill, #4790 repro A:
+    // `new C(x := 5)` against `constructor(x: string)` beside
+    // `constructor(x: int, y: int := 0)`) or, with three equal-arity
+    // siblings, get selected outright over the correct one (IR-verifier
+    // failure, #4790 repro D).
+    auto ctorApplicableWithDefaults =
+            [&](sema::ConstructorSymbol* cs) -> bool {
+        const std::size_t n = sema::formalParamCount(*cs);
+        std::vector<int> argForSlot(n, -1);
+        std::vector<bool> filled(n, false);
+        std::size_t pos = 0;
+        for (std::size_t ai = 0; ai < args.size(); ++ai) {
+            std::size_t idx;
+            if (args[ai].name.empty()) {
+                if (pos >= n) return false;
+                idx = pos++;
+            } else {
+                idx = n;
+                for (std::size_t j = 0; j < n; ++j)
+                    if (sema::formalParamName(*cs, j) == args[ai].name) {
+                        idx = j;
+                        break;
+                    }
+                if (idx >= n) return false;
+            }
+            if (filled[idx]) return false;
+            filled[idx] = true;
+            argForSlot[idx] = static_cast<int>(ai);
+        }
+        for (std::size_t j = 0; j < n; ++j)
+            if (!filled[j] && !sema::formalParamHasDefault(*cs, j))
+                return false;
+        for (std::size_t j = 0; j < n; ++j) {
+            if (argForSlot[j] < 0) continue;  // defaulted: nothing supplied
+            if (!slotTypeMatches(
+                    cs, j, args[static_cast<std::size_t>(argForSlot[j])]))
+                return false;
+        }
+        return true;
+    };
+    // fix #4790 rework (§22.10 / §22.5, v0.307): is the §22.10 PRIMARY
+    // constructor applicable to `args` at the strict tier? Bound like
+    // `ctorApplicableWithDefaults` over the positional-field view
+    // (`recordPositionalFieldSymbols`, both sources — a local `posParam`
+    // or #2516's synthetic imported one), each bound slot type-checked
+    // against `storageComponentType` (null → unknown → admitted).
+    auto primaryStrictlyApplicable = [&]() -> bool {
+        // fix #4924 (§22.3, v0.307): a primary parameter is never
+        // `ref`/`out`, so under a chain call a `ref`/`out` argument makes
+        // the primary inapplicable — the modifier-free primary list
+        // #4905's sema check matches against. Checked over EVERY argument
+        // up front: both bind-primary exits (the #4852 short-circuit in
+        // `searchOnce` and the post-strict check below it) go through this
+        // lambda, and with a defaulted tail on the explicit sibling
+        // (`constructor(ref y: int, k: int := 7)` vs `class B(p: int)`) the
+        // `ref` argument is otherwise bound to slot `p` and type-matches.
+        if (chainCall)
+            for (const ast::CallArgument& a : args)
+                if (!sema::callSiteRefOutMatches(a.modifier, ""))
+                    return false;
+        const std::vector<const sema::Symbol*> pf =
+            sema::recordPositionalFieldSymbols(cls);
+        const std::size_t n = pf.size();
+        auto paramOf = [&](std::size_t j) -> const ast::Param* {
+            auto* fs = dynamic_cast<const sema::FieldSymbol*>(pf[j]);
+            return fs ? fs->posParam : nullptr;
+        };
+        std::vector<int> argForSlot(n, -1);
+        std::size_t pos = 0;
+        for (std::size_t ai = 0; ai < args.size(); ++ai) {
+            std::size_t idx = n;
+            if (args[ai].name.empty()) {
+                idx = pos++;
+            } else {
+                for (std::size_t j = 0; j < n; ++j)
+                    if (pf[j] && pf[j]->name == args[ai].name) {
+                        idx = j;
+                        break;
+                    }
+            }
+            if (idx >= n || argForSlot[idx] >= 0) return false;
+            argForSlot[idx] = static_cast<int>(ai);
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+            if (argForSlot[j] >= 0) {
+                const std::size_t ai = static_cast<std::size_t>(argForSlot[j]);
+                if (!argMatchesParamType(
+                        args[ai].value.get(),
+                        pf[j] ? sema::storageComponentType(pf[j], ctx_)
+                              : nullptr))
+                    return false;
+                continue;
+            }
+            const ast::Param* pp = paramOf(j);
+            if (!pp || (!pp->defaultValue && pp->defaultText.empty()))
+                return false;
+        }
+        return true;
+    };
+    // fix #4790 rework: ONE search, run up to twice (strict, then
+    // relaxed — see `relaxedPass` above). Its three arms are unchanged.
+    auto searchOnce = [&]() -> sema::ConstructorSymbol* {
+        // If exactly one constructor matches by arity, use it directly —
+        // but ONLY after the type check above confirms its params agree
+        // with the call's args (the #3760 fix).
+        //
+        // fix #4779 (§22.5 "Optional parameters and named arguments" / §22.6
+        // stage 1, v0.307): an equal-arity candidate is not thereby
+        // applicable. A named argument that names none of its parameters
+        // leaves it INAPPLICABLE — §22.5 binding precedes arity-equal type
+        // matching — so resolution continues to the defaulted candidates in
+        // the fill loop below.
+        //
+        // fix #4790 (§22.5 / §22.6 stages 1 + 3, v0.307): #4779 still kept
+        // #3760's null for a candidate whose names DO bind but whose type
+        // classes disagree, returning IMMEDIATELY instead of continuing —
+        // which was wrong whenever a DEFAULTED sibling also binds these
+        // names: `new C(x := 5)` against `constructor(x: string)` beside
+        // `constructor(x: int, y: int := 0)` bound `x` to the arity-1
+        // sibling's own `x` (names agree), failed the type check (int vs
+        // string), and returned null right here — the `new` silently
+        // zero-filled the object, never reaching the applicable defaulted
+        // sibling below. A type mismatch now ALWAYS falls through, whether or
+        // not the names bind, to the search below — which applies the
+        // IDENTICAL type check (`ctorApplicableWithDefaults`) to every other
+        // candidate, so the #3760 self-chain scenario (no OTHER candidate
+        // applies either) still ends in null, exactly as before.
+        if (ctorArityCount(cls, args.size(), exclude) == 1) {
+            if (auto* exact = ctorByArity(cls, args.size(), exclude)) {
+                if (ctorTypeMatches(exact)) return exact;
+            }
+        }
+        // Multiple constructors with same arity: resolve by LLVM type
+        // matching. Lower each arg, check if the lowered type matches
+        // the constructor's parameter type. Use the sema type of each
+        // arg (ptr for class/string, i32 for int, etc.) to discriminate.
+        if (ctorArityCount(cls, args.size(), exclude) > 1) {
+            // Collect candidate ctors with matching arity.
+            std::vector<sema::ConstructorSymbol*> candidates;
+            for (sema::Symbol* m : cls->members) {
+                auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
+                if (!cs || cs->isStatic || cs == exclude) continue;
+                if (cs->params.size() == args.size()) candidates.push_back(cs);
+            }
+            // For each candidate, check if positional arg sema types are
+            // compatible with param sema types. The same `ctorTypeMatches`
+            // helper the ==1 arm uses (#3760) — sharing keeps the two paths
+            // from drifting on what "type match" means.
+            //
+            // fix #5081 (§22.3 / §22.6, v0.307): enforce ref/out
+            // applicability here too (`enforceRefOutAtNewSite`, see the
+            // declaration above) — a `new`-site call with 2+ same-arity
+            // explicit candidates reaches this arm only when sema
+            // declined to resolve it, so this loop is the only ranking
+            // that ever runs for it. Pre-fix it ignored ref/out entirely,
+            // so `new J(ref n, 6)` against `constructor(ref y: int, x:
+            // int)` / `constructor(y: long, x: int)` picked whichever
+            // candidate's TYPES matched first by declaration order
+            // (`V6,3` with the value ctor declared first, `R6,3` with it
+            // declared second) — silent wrong code, since only the `ref`
+            // candidate is ever applicable to a `ref`-modified argument.
+            enforceRefOutAtNewSite = true;
+            sema::ConstructorSymbol* refOutRanked = nullptr;
+            for (auto* cs : candidates) {
+                if (ctorTypeMatches(cs)) { refOutRanked = cs; break; }
+            }
+            enforceRefOutAtNewSite = false;
+            if (refOutRanked) return refOutRanked;
+            // fix #4790 (§22.5 / §22.6 stage 3, v0.307): #4779's own
+            // fallback here — "first candidate that binds by NAME" — is
+            // REMOVED. It had the identical defect the ==1 arm had above:
+            // binding without a type check. Three equal-arity siblings
+            // `(z: int)`, `(x: string)`, and (at a DIFFERENT arity)
+            // `(x: int, y: int := 0)`: `new C(x := 5)` fell through both
+            // loops above (no perfect type match at arity 1) and this
+            // fallback adopted `(x: string)` — binds `x` by name, but the
+            // caller passed an `int` — which the caller then lowered as if
+            // it were a `string` slot: `bezelc: codegen error: IR
+            // verification failed` (repro D). No fallback belongs here at
+            // all: resolution falls through to the defaulted-fill search
+            // below, which performs the SAME name-binding test this fallback
+            // did (`ctorApplicableWithDefaults`) PLUS the type check it
+            // lacked.
+        }
+        // fix #4852 (§22.6 "defaulted-arity tie-break", v0.307): the loop
+        // just below is the ONLY one of `searchOnce`'s three arms that can
+        // select a candidate which fills one or more §22.5 defaults — the
+        // ==1 and >1 arms above only ever return a candidate whose OWN
+        // arity equals `args.size()` exactly, so they fill none. When the
+        // class also has a §22.10 primary constructor whose own arity
+        // equals `args.size()` exactly (so it fills no default either) and
+        // which is strictly applicable, §22.6's tie-break prefers the
+        // primary over anything this loop could only reach by filling a
+        // default — it is trivially "better-or-equal at every
+        // supplied-argument position" since it needs none of them
+        // defaulted. Consulting `primaryStrictlyApplicable` only after
+        // `searchOnce()` returns null (as the #4790 rework originally had
+        // it, further down in `ctorForArgs`) never reaches this rule once
+        // this loop already has a defaulted hit in hand: `class C(x:
+        // int)` with `constructor(x: int, k: int := 7) this(x + 100);` —
+        // `new C(5)` reached this loop, matched the sibling via
+        // `ctorApplicableWithDefaults` (k defaulted), and returned it,
+        // printing 105 where the primary's 5 is correct (#4852). This also
+        // corrects the identical mis-selection when no OTHER sibling is
+        // present (`ctorArityCount` never even reaches 1, so only this
+        // loop ever runs) — a pre-existing instance of the same gap; see
+        // #4838 (record primary vs. body ctor).
+        if (cls->hasPositionalFields &&
+            sema::recordPositionalFieldSymbols(cls).size() ==
+                args.size() &&
+            primaryStrictlyApplicable())
+            return nullptr;
+        for (sema::Symbol* m : cls->members) {
+            auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
+            if (!cs || cs->isStatic || cs == exclude) continue;  // fix #3777
+            // fix #3082 (§22.5 / §2.8.2, v0.244): the previous `dynamic_cast
+            // <ast::ConstructorDecl*>` gate made this fallback unreachable for
+            // every IMPORTED constructor (the #2374 shape — the dep never
+            // ships the AST), so an imported constructor with a default
+            // parameter, called with fewer arguments, returned null here and
+            // the ctor-arg call was never emitted. Lift the gate: a local
+            // ctor still uses the AST-level `argsCanFill` (its `cd->params`
+            // carries the real `ast::Expr` defaults, which a `Param`-list
+            // binder can reference); an imported ctor uses the
+            // `ParameterSymbol`-level predicate `formalParamHasDefault` over
+            // `argsCanFillSymbolic`, the per-slot counterpart that reads
+            // `ParameterSymbol::hasDefault` (fix #3178 carried the predicate
+            // off the wire). Both rules admit an omitted trailing default
+            // and reject every other shape the same way the call site does.
+            //
+            // fix #4790 (§22.5 / §22.6 stage 3, v0.307): `argsCanFill`/
+            // `argsCanFillSymbolic` alone answer only §22.5 binding —
+            // whether names/positions fill every slot with the rest
+            // defaulted. Neither ever checked whether a BOUND slot's
+            // argument type-matches, so a same-named, wrong-typed candidate
+            // passed this gate exactly like one that both binds AND
+            // type-matches (#4790's repro A/D — see `ctorApplicableWithDefaults`
+            // above). ANDing it in re-derives the identical §22.5 binding (so
+            // this loop's verdict is unchanged for any candidate the bind
+            // check alone already rejected) and adds the §22.6 stage-3 check
+            // `ctorTypeMatches` already applies at exact arity.
+            if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl)) {
+                if (argsCanFill(cd->params, args) &&
+                    ctorApplicableWithDefaults(cs))
+                    return cs;
+                continue;
+            }
+            if (argsCanFillSymbolic(*cs, args) &&
+                ctorApplicableWithDefaults(cs))
+                return cs;
+        }
+        return nullptr;
+    };
+    // fix #4853: the `Exact` and `NoNarrow` tiers are skipped for a `new`
+    // site whose arguments carry a call-site `ref`/`out` (or a discard):
+    // those modifiers are checked per slot only for a chain call
+    // (`slotTypeMatches`, #4924; the `new`-site half awaits #4949), so a
+    // tier that preferred a type-exact candidate could newly prefer one
+    // whose modifiers do not match. Such a call keeps the pre-#4853 pick.
+    bool anyModifier = false;
+    for (const ast::CallArgument& a : args)
+        if (!a.modifier.empty() || a.isDiscard) anyModifier = true;
+    for (Tier t : {Tier::Exact, Tier::NoNarrow, Tier::Proxy}) {
+        if (t != Tier::Proxy && anyModifier && !chainCall) continue;
+        tier = t;
+        if (sema::ConstructorSymbol* hit = searchOnce()) return hit;
+        // fix #4790 rework (§22.10 / §22.6 stage 5, v0.307): for a class
+        // with a §22.10 primary constructor a null result MEANS "the call
+        // binds the primary" (`directPrimaryNew`, `emitChainCall`'s
+        // primary arm) — the primary has no `ConstructorSymbol` of its
+        // own. When the primary is applicable to these arguments at the
+        // STRICT tier, it outranks any explicit constructor the relaxed
+        // pass could only reach through a boxing conversion (§22.6 stage 5
+        // exact-match preference), so the strict null stands. fix #4853:
+        // the same holds tier by tier — a primary exact where every
+        // explicit candidate converts wins at the `Exact` tier.
+        if (cls->hasPositionalFields && primaryStrictlyApplicable())
+            return nullptr;
+    }
+    tier = Tier::Proxy;
+    relaxedPass = true;
+    sema::ConstructorSymbol* relaxed = searchOnce();
+    relaxedPass = false;
+    return relaxed;
+}
+
+bool Emitter::hasEnsuresClause(const sema::MethodSymbol* ms) {
+    // SEAM-DEBT: #5253 an imported callee has no decl; answers the conservative "yes" (no release)
+    auto* md = ms ? dynamic_cast<const ast::MethodDecl*>(ms->decl) : nullptr;
+    if (!md) return true;  // unknown: conservatively "yes" (no release)
+    for (const auto& c : md->contractClauses)
+        if (c.kind == ast::ContractClause::Kind::Ensures) return true;
+    return false;
+}
+
+bool Emitter::hasEnsuresClause(const ast::ConstructorDecl* cd) {
+    if (!cd) return true;  // unknown: conservatively "yes" (no release)
+    for (const auto& c : cd->contractClauses)
+        if (c.kind == ast::ContractClause::Kind::Ensures) return true;
+    return false;
+}
+
+bool Emitter::arrowBodyLoweredAsUnit(const ast::Expr* body,
+                                     const ast::Type* declRet) const {
+    if (declRet)
+        return !sema::ascribedReturnTypeProducesValue(
+            resolveTypeParamRef(ctx_.resolvedType(*declRet)));
+    if (!dynamic_cast<const ast::CallExpr*>(body)) return false;
+    return lastCallHandledWithoutValue_;
+}
+
 }  // namespace bezel::codegen

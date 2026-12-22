@@ -28761,5 +28761,98 @@ void Emitter::scanRecordFnLocalStoreAliasSafe(
     }
 }
 
+std::size_t Emitter::capturedParamDeclScopeDepthHere() const {
+    return capturedParamDeclScopeFn_ &&
+                   capturedParamDeclScopeFn_ == currentFn_
+               ? capturedParamDeclScopeDepth_
+               : 1;
+}
+
+Emitter::CapturedParamScopeDepth::CapturedParamScopeDepth(Emitter* e, std::size_t depth)
+    : self(e), saved(e->capturedParamDeclScopeDepth_),
+      savedFn(e->capturedParamDeclScopeFn_) {
+    e->capturedParamDeclScopeDepth_ = depth;
+    e->capturedParamDeclScopeFn_ = e->currentFn_;
+}
+
+Emitter::CapturedParamScopeDepth::~CapturedParamScopeDepth() {
+    self->capturedParamDeclScopeDepth_ = saved;
+    self->capturedParamDeclScopeFn_ = savedFn;
+}
+
+llvm::AllocaInst* Emitter::bindInlinedParam(llvm::Value* v) {
+    auto* slot = entryAlloca(v->getType());
+    noteInlinedParamBind(slot, builder_.CreateStore(v, slot));
+    return slot;
+}
+
+llvm::AllocaInst* Emitter::bindInlinedParam(const sema::Symbol* param,
+                                            llvm::Value* v) {
+    auto* slot = bindInlinedParam(v);
+    paramSlots_[param] = slot;
+    return slot;
+}
+
+void Emitter::noteInlinedParamBind(llvm::AllocaInst* slot, llvm::StoreInst* store) {
+    inlinedParamBinds_[slot] = {llvm::WeakVH(store), loopStack_.size()};
+}
+
+llvm::StoreInst* Emitter::inlinedParamBindStore(const llvm::AllocaInst* slot,
+                                                std::size_t* loopDepth) const {
+    auto it = inlinedParamBinds_.find(slot);
+    if (it == inlinedParamBinds_.end()) return nullptr;
+    auto* si = llvm::dyn_cast_or_null<llvm::StoreInst>(
+        static_cast<llvm::Value*>(it->second.bindStore));
+    if (!si || si->getPointerOperand() != slot ||
+        si->getFunction() != currentFn_)
+        return nullptr;
+    if (loopDepth) *loopDepth = it->second.loopDepth;
+    return si;
+}
+
+unsigned Emitter::accessorSpecTagNow() const {
+    if (accessorSpecTag_ == 0) return 0;
+    if (genericSubst_ != accessorSpecSubst_) return 0;
+    if (genericSubstSemaTy_ != accessorSpecSubstSema_) return 0;
+    return accessorSpecTag_;
+}
+
+Emitter::ThisReceiverScope::ThisReceiverScope(Emitter& e, const sema::TypeSymbol* ts,
+                                              const sema::TypeRef* direct)
+    : e_(e), depth_(e.thisReceiverFrames_.size()) {
+    // fix-forward #10459: a body of the SAME class lowered inside a
+    // body whose substitution is that class's own (`substIsOwn`) —
+    // a nested getter, an indexer accessor — runs under a
+    // substitution of that class too.
+    const bool own = ts && !direct && e_.selfSubstOwner() == ts;
+    e_.thisReceiverFrames_.push_back({e_.currentFn_, ts, direct, own});
+}
+
+void Emitter::ThisReceiverScope::close() {
+    if (closed_) return;
+    closed_ = true;
+    if (e_.thisReceiverFrames_.size() > depth_)
+        e_.thisReceiverFrames_.resize(depth_);
+}
+
+Emitter::InlinedSetterStringScope::InlinedSetterStringScope(
+    Emitter& e, const std::vector<std::unique_ptr<ast::Stmt>>& body)
+    : e_(e), sets_(e) {
+    if (body.empty() || e.currentFn_ != e.stringReleaseEligibleFn_)
+        return;
+    analysed_ = true;
+    savedBody_ = e.stringReleaseAnalyzedBody_;
+    savedSpan_ = e.ctorSpanBorrowDecl_;
+    savedRecord_ = e.ctorRecordBorrowDecl_;
+    e.collectStringReleaseEligible(body);
+}
+
+Emitter::InlinedSetterStringScope::~InlinedSetterStringScope() {
+    if (!analysed_) return;
+    e_.stringReleaseAnalyzedBody_ = savedBody_;
+    e_.ctorSpanBorrowDecl_ = std::move(savedSpan_);
+    e_.ctorRecordBorrowDecl_ = std::move(savedRecord_);
+    // `sets_` restores the five string sets and the token.
+}
 
 }  // namespace bezel::codegen

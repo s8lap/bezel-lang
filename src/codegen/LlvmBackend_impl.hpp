@@ -1466,360 +1466,7 @@ public:
             const CodegenOptions& opts = {});
     ~Emitter();
 
-    std::unique_ptr<llvm::Module> run() {
-        // CG8: build every class's instance layout first (so field
-        // access and `new` see field indices). CG6: declare all static
-        // method functions, then emit bodies.
-        // #405 / §31.4: build the built-in exception vtables/descriptors BEFORE
-        // declareStructs — class layout (lowerTypeRef) consults builtinVtable_ to
-        // lower a built-in-exception-typed field to a pointer (it is a reference
-        // type, §31.1), so the set must already be populated. setupBuiltin
-        // Exceptions only creates module globals + the shared no-op dispose; it
-        // depends on nothing declared later.
-        setupBuiltinExceptions();  // CG22
-        setupBuiltinObject();      // CG22 / fix #5340
-        declareStructs();
-        declareStatics();
-        declareFunctions();
-        // #510 / §10 / CG30: computeEnumValues must run BEFORE declareVtables
-        // so that enumValue_ is populated when declareVtables calls
-        // ensurePropertyAccessorFn to emit virtual/interface property accessor
-        // bodies. An arrow getter `=> Enum.Member` calls lowerExpr →
-        // enumConstant() which consults enumValue_; if enumValue_ is empty
-        // (because computeEnumValues had not run yet) enumConstant() returns
-        // nullptr and the body emits `ret i32 0` regardless of the accessor's
-        // declared value — Bug2 of #510. computeEnumValues depends only on
-        // ctx_.symbols() (populated by sema before codegen), so moving it here
-        // is safe; it has no dependency on methodFns_, vtables_, or any other
-        // codegen state that declareVtables or declareFunctions populates.
-        computeEnumValues();  // CG30 — moved before declareVtables (fix #510)
-        // #429 (box RETURN + FIELD-STORE category) / §8.6 / §28.9, reordered
-        // here by fix #2500 (§23.3/§28.9): determine, BEFORE any caller of
-        // ensurePropertyAccessorFn runs —
-        //   (a) which locally-compiled methods always return boxable value
-        //       sources (boxReturnMethods_) — callers of these treat the result
-        //       as a +1 box producer and may release it at scope end;
-        //   (b) which Object/interface-typed CLASS fields ONLY receive boxable
-        //       value stores across the entire class (boxStorageFields_) —
-        //       emitDisposerCore releases these fields via bz_box_release.
-        // Both analyses depend only on ctx_ (sema, resolved before codegen),
-        // fieldIndex_ (declareStructs above), and methodFns_/ctorFns_
-        // (declareFunctions above) — none on vtables or late codegen state — so
-        // moving them here (before declareVtables/emitExportedPropertySetters,
-        // the two earliest ensurePropertyAccessorFn callers) is sound. This is
-        // required so that ensurePropertyAccessorFn's auto-SETTER body can
-        // consult isBoxStorageMember to decide whether to retain/release a
-        // box-typed backing field (the box twin of #2490's string/closure ARC):
-        // the body is built ONCE on first request and memoized, and before this
-        // reorder both first-call sites ran ahead of collectBoxStorageFields,
-        // leaving boxStorageFields_ empty at the point the setter body needed
-        // it (the ordering hazard #2500 documents). The analyses STILL satisfy
-        // their original "before the method body loop" obligation (that loop is
-        // well below), so collectBoxReleaseEligible's isPlusOneBoxProducer ->
-        // isUserMethodBoxReturnCall continues to see a populated
-        // boxReturnMethods_, and the disposer (emitted after all method bodies)
-        // sees a fully-populated boxStorageFields_.
-        collectBoxReturnMethods();
-        // fix #2879: the STRING twin of boxReturnMethods_. Must run before
-        // any caller of isUserMethodObjectStringReturnCall — currently the
-        // Console.WriteLine / Debug.WriteLine path (tryLowerConsoleCall) and
-        // the §18.5 interpolation hole path (appendPart in
-        // LlvmBackend_Exprs.cpp). The pre-pass depends only on ctx_ and
-        // methodFns_, both populated above, so placing it next to its box
-        // sibling is sound (and isUserMethodObjectStringReturnCall is
-        // consulted only at emission time below).
-        collectObjectStringReturnMethods();
-        collectBoxStorageFields();
-        gDynFnvalStorageFields = &dynFnvalStorageFields_;  // fix #9061
-        // fix #8214 (§28.9 / §4.6 / §8.6, v0.355): the OBJECT-STRING STORAGE
-        // twin of collectBoxStorageFields above. Must run BEFORE the
-        // method-body emission loop (the store site consults the set) and
-        // BEFORE collectStringReleaseEligible (the string-escape walk consults
-        // it to keep the source's scope-end release armed). It depends only on
-        // ctx_ (sema, resolved before codegen), fieldIndex_ (declareStructs
-        // above) and methodFns_/ctorFns_ (declareFunctions above) — none on
-        // vtables or late codegen state — so placing it here is sound, exactly
-        // as for its box sibling.
-        collectObjectStringStorageFields();
-        declareVtables();  // CG17: after functions exist (needs fn ptrs)
-        // fix #2864 (§8.6 "Boxing" / §23.2 / §2.5, v0.240): MOVED UP from just
-        // below `emitExportedIndexer*` to here. §8.6's box vtables/descriptors
-        // must exist BEFORE any emitter that lowers a user accessor BODY, or
-        // `boxValue`'s `boxVtableFor` returns null, `boxForTarget` is a silent
-        // no-op, and the body `ret`s a raw `i32` from the `ptr`-returning
-        // accessor — "Function return type does not match operand type of return
-        // inst!", a hard build failure on `public property Q: Object => 5;`
-        // (#2864's repro, both the expression and the `get => do … end;` block
-        // spelling). The four `emitExported{Property,Indexer}{Getters,Setters}`
-        // calls below are exactly such emitters: each wraps
-        // `ensurePropertyAccessorFn`/`ensureIndexer{Getter,Setter}Fn`, whose
-        // bodies are lowered on first request and memoized.
-        //
-        // ⚠ THIS IS AS EARLY AS IT CAN GO, and the limit is MEASURED, not
-        // assumed. Moving the call one step further — inside `declareVtables()`
-        // between its Pass C and Pass D, which would also close the remaining
-        // VIRTUAL/vtable face (#2759, whose accessor bodies are lowered by
-        // Pass D itself) — compiles #2759's repro but REGRESSES a working
-        // program to a SIGSEGV: `setupBoxDescriptors`'s own Pass C calls
-        // `ensurePropertyAccessorFn`/`ensureIndexerGetterFn` for a RECORD's
-        // interface-satisfying accessors, and a body lowered before Pass D runs
-        // ahead of the `vtables_[ts]` globals Pass D creates, so `emitVtableInit`
-        // (LlvmBackend_Setup.cpp — `if (auto* vt = specializedVtableFor(t))`)
-        // silently SKIPS the vptr store for any `new C()` in that body and the
-        // object carries a null vtable word. Reproduced: a `record R(a) : IP`
-        // whose `get => do using var h := new Helper(a*3); return h.v; end;`
-        // returns 21 on the parent commit and segfaults (exit 139) with the
-        // call moved before Pass D. Trading a build failure for a silent null
-        // vptr is the wrong direction, so #2759 stays open and its pinned test
-        // (`expr_getter_object_boxing_2761_test.cpp`) stays red-on-fix.
-        //
-        // `setupBoxDescriptors` itself only needs `descArray_` FILLED for
-        // classes/interfaces (declareVtables Pass C) plus `methodFns_`
-        // (declareFunctions) — nothing the four calls below produce — so the
-        // dependency direction is one-way and this placement is the correct one.
-        setupBoxDescriptors();  // §8.6: after descArray_/vtable globals exist
-        // §2.5 / §22.9 (issue #503): emit ExternalLinkage getter stubs for
-        // non-virtual public properties (exporter side). After declareVtables so
-        // propGetSlot_ is populated; virtual properties are skipped.
-        emitExportedPropertyGetters();
-        // fix #2400: the SETTER twin — emit ExternalLinkage setter stubs for
-        // non-virtual public properties WITH a setter (exporter side). Same
-        // ordering requirement as the getter call above (propSetSlot_ populated).
-        emitExportedPropertySetters();
-        // fix #8438 (§28.9 / §2.4, v0.357): the store thunks of the dynamic
-        // box-storage fields an importer can write. After
-        // collectBoxStorageFields (the classification) and the vtable setup
-        // (the run-time box test reads the shared box Dispose slot).
-        emitExportedBoxFieldStoreThunks();
-        // fix #2885 (§22.12/§22.13/§23, v0.240): the STATIC-property accessor
-        // stubs — the shape the two calls above skip entirely. Same ordering
-        // requirement and same reason (ensurePropertyAccessorFn builds the
-        // bodies; ensureInitFns_ is already populated by declareFunctions, so a
-        // static accessor body's own static-field access still emits its
-        // §22.13 init guard).
-        emitExportedStaticPropertyAccessors();
-        // fix #2414: the INDEXER analogs of the two calls immediately above —
-        // same ordering requirement (propGetSlot_/propSetSlot_ populated by
-        // declareVtables, which also runs buildVtable's isVirtualIndexer gate).
-        // Gated on `!isMainModule_` (§33.1/§33.6: a main-module executable is
-        // never itself an importable artifact, so nothing can ever call a
-        // cross-module indexer-accessor symbol emitted for one) — UNLIKE
-        // emitExportedPropertyGetters/-Setters just above, which run
-        // unconditionally. This gate is deliberate, not just an optimization:
-        // probing this fix live turned up is_transitive_generic_2192's
-        // `is_transitive2_reified_int_matches_2192_14_1` — a single-module,
-        // no-indexer, no-import executable-build test — flipping from a
-        // reproducible PASS to a reproducible FAIL whenever
-        // emitExportedIndexerGetters/-Setters were called unconditionally
-        // (bisected: commenting out just these two calls fixed it; the two
-        // functions' own loops provably never entered their `isIndexer`
-        // branch for that program, ruled out by both a stderr trace and a
-        // file-write trace that logged zero indexer members across every
-        // class it visited — yet the *mere execution* of the enclosing
-        // no-op-outcome loop, even wrapped in nothing but dynamic_casts and
-        // a vector walk, changed the unrelated test's result). That is the
-        // signature of a pre-existing, latent memory-safety bug elsewhere in
-        // the reified-generic descriptor/`is`-check machinery being exposed
-        // by an incidental codegen-layout shift, not a logic error in the
-        // code added here — filed as its own issue (see this fix's PR/commit
-        // description) since chasing the root cause is a separate, larger
-        // undertaking. Restricting these two calls to library builds
-        // (already semantically correct — see above) happens to sidestep
-        // the trigger entirely: this exact executable-build program takes
-        // isMainModule_ == true, so the calls below never fire for it, while
-        // every #2414 cross-module test (which compiles the exporting side
-        // with `-c` / `compileObject`, isMainModule_ == false) is unaffected.
-        if (!isMainModule_) {
-            emitExportedIndexerGetters();
-            emitExportedIndexerSetters();
-        }
-        // fix #2387 / fix #2400 / fix #2414: declareImportedPropertyGetters /
-        // declareImportedPropertySetters / declareImportedIndexerGetters /
-        // declareImportedIndexerSetters (importer-side external getter/setter
-        // stubs) now run INSIDE declareVtables() itself, between the buildVtable
-        // loops and Pass D — see the call site there for why.
-        // fix #2864: setupBoxDescriptors() used to be called here; it now runs
-        // immediately after declareVtables() (see the call site above for why).
-        declareExterns();  // CG26
-        // collectBoxReturnMethods()/collectBoxStorageFields() now run BEFORE
-        // declareVtables() (see the call site just above computeEnumValues) so
-        // that ensurePropertyAccessorFn — invoked from declareVtables (Pass D)
-        // and emitExportedPropertySetters — sees a populated boxStorageFields_
-        // for the auto-setter body's box-ARC branch (fix #2500).
-        // fix #3020 (#1608): methodFns_/ctorFns_/disposerFns_ are POINTER-KEYED
-        // unordered_maps. A pointer-keyed map's bucket order varies with the key
-        // address, which varies across processes/forks (different heap layout
-        // under ASLR), so emitting these bodies in iteration order made the
-        // rodata global order — and therefore the GNU build-id — vary run to run.
-        // Sort by the LLVM function name (a stable, deterministic string), the
-        // established precedent of accessorSpecTagFor (LlvmBackend_Setup.cpp:5883,
-        // "an iteration-order-dependent key would make [output] vary run to run").
-        {
-            std::vector<std::pair<sema::MethodSymbol*, llvm::Function*>> sorted(
-                methodFns_.begin(), methodFns_.end());
-            std::sort(sorted.begin(), sorted.end(),
-                      [](const auto& a, const auto& b) {
-                          return a.second->getName() < b.second->getName();
-                      });
-            for (auto& [sym, fn] : sorted) {
-                emitFunctionBody(sym, fn);
-            }
-            // fix-forward #9457 (§22.3 / §28.3 / §28.9, v0.360): publish
-            // every local method's own store-discipline mask, so the metadata
-            // builder ships each exported method's choice to its importers.
-            // A caller that cannot see the callee's body — an IMPORTED callee
-            // — must mirror that choice exactly, and a disagreement is a
-            // refcount soundness bug (the non-author review of 4f4a34741
-            // measured it as REGRESSION R1). The sweep runs here, after every
-            // body is emitted, so it covers the methods the loop above never
-            // reached as well.
-            publishLocalRefParamStoreMasks();
-        }
-        emittingGenericTemplateBody_ = false;  // #817: don't leak into ctors/etc.
-        // fix #4933 (§11.2 / §14.1, v0.307): after every method body exists and
-        // with no caller substitution active, re-point the erased itable slots
-        // of a non-generic class over a concrete generic base.
-        patchConcreteDerivedGenericBaseItables();
-        // fix #6377 (§14.1 / §12.1 / §23.4, v0.338): the CLASS-VTABLE twin —
-        // #4933 above repairs the ITABLE slots, which its repro could only
-        // reach through an interface; a virtual member inherited from a
-        // generic base also dispatches through the class's OWN vtable, and
-        // that slot was left on the erased template.
-        patchConcreteDerivedGenericBaseVtableAccessors();
-        {
-            std::vector<std::pair<sema::ConstructorSymbol*, llvm::Function*>>
-                sorted(ctorFns_.begin(), ctorFns_.end());
-            std::sort(sorted.begin(), sorted.end(),
-                      [](const auto& a, const auto& b) {
-                          return a.second->getName() < b.second->getName();
-                      });
-            for (auto& [sym, fn] : sorted) {
-            // §2.5 / §14 (issue #328 item 1, fix #711): an IMPORTED class's
-            // ctorFns_ entry is an EXTERNAL declaration — the DEFINING module
-            // owns `bz$<Type>$ctor` and emitted its body there. Skip it, exactly
-            // as the disposer loop below skips imported disposers. Without this,
-            // an imported GENERIC class whose ctor body was exported (#662
-            // Foundation C, so `cs->decl != nullptr`) had a second definition of
-            // the template symbol emitted importer-side by declareImportedCtor +
-            // this loop → `multiple definition of bz$Container$ctor` at link.
-            // That standalone copy is also DEAD: every use of an imported
-            // generic ctor goes through the per-instantiation inline path
-            // (lowerNew / emitChainCall → inlineCtorBody with genericSubst_
-            // active), never a call to the unspecialized template symbol.
-            if (ctx_.isImported(sym)) continue;
-            emitConstructorBody(sym, fn);
-            }
-        }
-        // fix #9499 (§22.7 / §22.8, v0.360): emit the compiled
-        // PER-INSTANTIATION constructors — the escape from the generic
-        // constructor-body inlining re-entrancy (a generic class whose
-        // constructor body constructs an instance of its OWN class used to make
-        // the compiler recurse forever and die with a SIGSEGV).
-        //
-        // AFTER the ctorFns_ loop above, so the compiled per-instantiation
-        // bodies are lowered alongside every other constructor body. The
-        // worklist re-reads its size on every iteration, so a compiled
-        // constructor created while this loop runs (a constructor body that
-        // asks for one while it is being lowered) is emitted as well.
-        emitInstCtorBodies();
-        for (auto& e : staticCtors_) {
-            emitStaticConstructorBody(e.cs, e.type, e.fn);
-        }
-        {
-            std::vector<std::pair<const sema::TypeSymbol*, llvm::Function*>>
-                sorted(disposerFns_.begin(), disposerFns_.end());
-            std::sort(sorted.begin(), sorted.end(),
-                      [](const auto& a, const auto& b) {
-                          return a.second->getName() < b.second->getName();
-                      });
-            for (auto& [ts, fn] : sorted) {
-                // §2.5 (issue #328 item 1): an IMPORTED class's disposerFns_ entry is
-                // an EXTERNAL declaration (the exporter holds the body); skip it.
-                if (ctx_.isImported(ts)) continue;
-                emitDisposerBody(ts, fn);
-            }
-        }
-        // fix #3470 / §28.12 step 2: emit the physical-reclamation-only disposer
-        // for each class that got one (declareFunctions gates the population).
-        // Emitted HERE, in the same post-lowering pass as the ordinary
-        // disposers, so no caller's `genericSubst_` is active — the field
-        // classification and base-chain resolution inside see exactly what
-        // emitDisposerBody sees. Same deterministic name sort as above (#3020).
-        {
-            std::vector<std::pair<const sema::TypeSymbol*, llvm::Function*>>
-                sorted(disposerReclaimFns_.begin(), disposerReclaimFns_.end());
-            std::sort(sorted.begin(), sorted.end(),
-                      [](const auto& a, const auto& b) {
-                          return a.second->getName() < b.second->getName();
-                      });
-            for (auto& [ts, fn] : sorted) emitDisposerReclaimBody(ts, fn);
-        }
-        // §2.5 / §22.8 (issue #328 item 2+3): emit the exported
-        // `bz$<Type>$init` body for every public non-generic class declared in
-        // THIS module. (An IMPORTED type's entry in initFns_ is an external
-        // declaration — emitInstanceInitFunction is a no-op for it: imported
-        // types are never declared with a local init body here, only via
-        // declareImportedInit at the `new` site.)
-        for (const auto& sym : ctx_.symbols()) {
-            auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
-            if (ts && initFns_.count(ts)) emitInstanceInitFunction(ts);
-        }
-        // fix #4597 (§22.16, v0.306): lower the §22.16 unchecked faces every
-        // loop above minted at its `this`-receiver call sites. Here, and not
-        // inside the methodFns_ loop, because a face is minted DURING a body's
-        // lowering (so the loop's own iteration is already in flight) and
-        // because a ctor, disposer or init body's `this`-receiver call mints
-        // one too. Before finalizeVtableTable() for the reason stated there —
-        // every body must be lowered before allVtables_ is closed.
-        emitPendingUncheckedFaces();
-        // #1843 / §8.6 #417: now that every method/ctor/disposer/init body has
-        // been lowered, allVtables_ holds every vtable an object can carry —
-        // including the per-monomorphization vt$C$specN created lazily above.
-        // Materialize the real bz$vtable$table (bz_obj_is_string's whitelist).
-        finalizeVtableTable();
-        // FINDING [3]: malformed IR (e.g. a block with two terminators) reached
-        // the optimizer as a segfault because nothing checked the IR after
-        // emission. The module verifier turns such a defect into a printed
-        // report instead of a crash deep in an LLVM pass.
-        //
-        // The corpus-surfaced malformed-IR defects this verifier originally
-        // flagged (bz_string_split arg-count mismatch; dead unterminated
-        // ine.null/env.null blocks; the rt.inc continue-target with no
-        // terminator; the void-handler lambda defined as i32 / case+conditional
-        // all-arms-diverge join blocks) are now FIXED, so the full test suite is
-        // verifier-clean. The verifier therefore runs unconditionally in
-        // ASSERT builds (!NDEBUG) — early detection of any future malformed-IR
-        // regression — and remains opt-in via BEZEL_VERIFY_IR in release builds.
-        // It stays NON-FATAL here (report-and-continue): the JIT test path uses
-        // emitModule directly and is more lenient than the AOT file-emission
-        // path. The AOT boundary (emitObjectFile) runs the verifier independently
-        // and returns false on failure, so the driver exits non-zero (#506).
-        // fix #3484 (§27.5, v0.283): every function body is complete, so the
-        // dominance question boxedStorage deferred can now be answered against
-        // the finished CFGs. Must run BEFORE the verifier — it is what makes the
-        // exposed capture-cell holder reads well-defined.
-        fixupCapturedCellHolderReads();
-        // fix #8743: after every fixup that can add a use of an await result.
-        retargetUnobservedObjectAwaitReads();
-#ifndef NDEBUG
-        bool wantVerify = true;
-#else
-        bool wantVerify = std::getenv("BEZEL_VERIFY_IR") != nullptr;
-#endif
-        if (module_ && wantVerify &&
-            llvm::verifyModule(*module_, &llvm::errs())) {
-            llvm::errs() << "bezel codegen: IR verification failed "
-                            "(malformed IR emitted; see report above)\n";
-        }
-        // #628 (part 1): any Error-severity diagnostic emitted during codegen
-        // (e.g. "not yet implemented: codegen for this for statement", `typeof`,
-        // `GetType`, `await` in a catch guard) must abort emission — return
-        // nullptr so the caller sees a failed module and produces no binary.
-        // The diagnostic was already printed; the module may be partially built
-        // and must not be handed to the AOT/JIT paths.
-        if (ctx_.diagnostics().hasErrors()) return nullptr;
-        return std::move(module_);
-    }
+    std::unique_ptr<llvm::Module> run();
 
     // fix #9056 (§28.14 / §28.9, v0.359): does the CALLER of method `ms`
     // release a `+1` closure producer it passes at a `scoped` formal once the
@@ -1912,10 +1559,7 @@ private:
     struct SerializationDiagScope {
         Emitter* e;
         const sema::TypeSymbol* saved;
-        SerializationDiagScope(Emitter* em, const sema::TypeSymbol* t)
-            : e(em), saved(em->serializationDiagType_) {
-            e->serializationDiagType_ = t;
-        }
+        SerializationDiagScope(Emitter* em, const sema::TypeSymbol* t);
         ~SerializationDiagScope() { e->serializationDiagType_ = saved; }
     };
     // §8.6: the declared return-type node of the method currently being
@@ -1964,13 +1608,7 @@ private:
     // specialisation, the ensures epilogue) — so this is strictly additive and
     // changes nothing that already fires. It falls back to the accessor node
     // only inside the accessor function that registered it.
-    const ast::Type* returnReprTypeNode() const {
-        if (currentReturnTypeNode_) return currentReturnTypeNode_;
-        if (accessorReturnTypeNode_ && accessorReturnTypeFn_ &&
-            currentFn_ == accessorReturnTypeFn_)
-            return accessorReturnTypeNode_;
-        return nullptr;
-    }
+    const ast::Type* returnReprTypeNode() const;
     // §22.16 (v0.203, #2053) Slice 4b: the ensures single-exit epilogue state
     // for the method/ctor currently being emitted. When `ensuresFn_` is
     // non-null, `emitReturn(fn, v)` redirects the return into
@@ -2104,24 +1742,7 @@ private:
     // body is lowered (see `whileCondOutVars_`), because the recipient is
     // still in scope after the loop (§22.4 "the enclosing block, from the
     // call onward").
-    void noteInlineOutVarSlot(llvm::AllocaInst* slot, const void* declNode) {
-        if (!slot) return;
-        loopBodyDeclaredSlots_.insert(slot);
-        inlineOutVarSlots_.insert(slot);
-        if (declNode && !disposeStack_.empty()) {
-            recordDeclScopeDepth(declNode);
-            // fix #9798 (§22.4, v0.360): an `if`-condition recipient belongs
-            // to the ENCLOSING block, not to lowerIf's condition scope.
-            if (inIfCondOutScope())
-                declScopeDepth_[declNode] = ifCondEnclosingDepth_;
-            if (whileCondFn_ && whileCondFn_ == currentFn_ &&
-                whileCondEnclosingDepth_ == disposeStack_.size()) {
-                declScopeDepth_[declNode] = disposeStack_.size() + 1;
-                whileCondOutVars_.push_back({declNode, slot});
-                whileCondOutVarEnclosingDepth_[slot] = disposeStack_.size();
-            }
-        }
-    }
+    void noteInlineOutVarSlot(llvm::AllocaInst* slot, const void* declNode);
     // fix #9798 (§22.4, v0.360): the `if` / `elif` condition being lowered
     // right now. `ifCondFn_` is the body it is lowered in, so a lambda body
     // lowered on demand inside the condition does not match.
@@ -2131,11 +1752,7 @@ private:
     // `lowerIf`.
     llvm::Function* ifCondFn_ = nullptr;
     std::size_t ifCondEnclosingDepth_ = 0;
-    bool inIfCondOutScope() const {
-        return ifCondFn_ && ifCondFn_ == currentFn_ &&
-               ifCondEnclosingDepth_ >= 1 &&
-               disposeStack_.size() == ifCondEnclosingDepth_ + 1;
-    }
+    bool inIfCondOutScope() const;
     // fix-forward #9717 (§22.4 / §27.5 / §28.9, v0.360): the `while`
     // condition being lowered right now. `whileCondFn_` is the body it is
     // lowered in, so a lambda body lowered on demand inside the condition
@@ -2703,12 +2320,7 @@ private:
     // other — every body-switching site sets `currentFn_`, so no site has to
     // remember to reset the threshold.
     llvm::Function* capturedParamDeclScopeFn_ = nullptr;
-    std::size_t capturedParamDeclScopeDepthHere() const {
-        return capturedParamDeclScopeFn_ &&
-                       capturedParamDeclScopeFn_ == currentFn_
-                   ? capturedParamDeclScopeDepth_
-                   : 1;
-    }
+    std::size_t capturedParamDeclScopeDepthHere() const;
     // fix #8765 (§27.5 / §28.9, v0.359): RAII for
     // `capturedParamDeclScopeDepth_`. An INLINED constructor body declares
     // ITS parameters in the scope it opens for its own body, so the depth is
@@ -2720,16 +2332,8 @@ private:
         Emitter* self;
         std::size_t saved;
         llvm::Function* savedFn;
-        CapturedParamScopeDepth(Emitter* e, std::size_t depth)
-            : self(e), saved(e->capturedParamDeclScopeDepth_),
-              savedFn(e->capturedParamDeclScopeFn_) {
-            e->capturedParamDeclScopeDepth_ = depth;
-            e->capturedParamDeclScopeFn_ = e->currentFn_;
-        }
-        ~CapturedParamScopeDepth() {
-            self->capturedParamDeclScopeDepth_ = saved;
-            self->capturedParamDeclScopeFn_ = savedFn;
-        }
+        CapturedParamScopeDepth(Emitter* e, std::size_t depth);
+        ~CapturedParamScopeDepth();
         CapturedParamScopeDepth(const CapturedParamScopeDepth&) = delete;
         CapturedParamScopeDepth& operator=(const CapturedParamScopeDepth&) =
             delete;
@@ -2767,39 +2371,19 @@ private:
     // fresh entry-block slot holding `v`, and record it (see above). The
     // caller files the slot where the body looks the parameter up
     // (`paramSlots_`, or `locals_` for a setter's `value`).
-    llvm::AllocaInst* bindInlinedParam(llvm::Value* v) {
-        auto* slot = entryAlloca(v->getType());
-        noteInlinedParamBind(slot, builder_.CreateStore(v, slot));
-        return slot;
-    }
+    llvm::AllocaInst* bindInlinedParam(llvm::Value* v);
     llvm::AllocaInst* bindInlinedParam(const sema::Symbol* param,
-                                       llvm::Value* v) {
-        auto* slot = bindInlinedParam(v);
-        paramSlots_[param] = slot;
-        return slot;
-    }
+                                       llvm::Value* v);
     // fix #9702: record `store` — just emitted, at the current loop depth —
     // as the binding of the inlined-body parameter slot `slot`. For a slot
     // whose binding store is emitted before the body's own bindings are made
     // (lowerIndexerCompoundCore spills each index once, for both accessors).
-    void noteInlinedParamBind(llvm::AllocaInst* slot, llvm::StoreInst* store) {
-        inlinedParamBinds_[slot] = {llvm::WeakVH(store), loopStack_.size()};
-    }
+    void noteInlinedParamBind(llvm::AllocaInst* slot, llvm::StoreInst* store);
     // fix #9659: the binding store and loop depth recorded for `slot`, or
     // nullptr when `slot` is not a live inlined-body parameter slot of the
     // function being emitted.
     llvm::StoreInst* inlinedParamBindStore(const llvm::AllocaInst* slot,
-                                           std::size_t* loopDepth) const {
-        auto it = inlinedParamBinds_.find(slot);
-        if (it == inlinedParamBinds_.end()) return nullptr;
-        auto* si = llvm::dyn_cast_or_null<llvm::StoreInst>(
-            static_cast<llvm::Value*>(it->second.bindStore));
-        if (!si || si->getPointerOperand() != slot ||
-            si->getFunction() != currentFn_)
-            return nullptr;
-        if (loopDepth) *loopDepth = it->second.loopDepth;
-        return si;
-    }
+                                           std::size_t* loopDepth) const;
     // fix #9659 / #9702: null a guarded `holder` at an inlined parameter's
     // binding when that binding sits inside a caller loop (lowerLambda).
     void resetInlinedParamHolderAtBind(
@@ -2820,10 +2404,7 @@ private:
     // that depth indexes. Every `declScopeDepth_` write goes through here — the
     // pairing is the invariant, and a site that set one without the other would
     // reintroduce exactly the cross-body mis-indexing this fixes.
-    void recordDeclScopeDepth(const void* declNode) {
-        declScopeDepth_[declNode]   = disposeStack_.size();
-        declScopeDepthFn_[declNode] = currentFn_;
-    }
+    void recordDeclScopeDepth(const void* declNode);
     // fix #4526 (§27.5 / §28.3 / §28.9, v0.306): the ONE sanctioned way to
     // turn a recorded declaration depth into a `disposeStack_` INDEX. #4523
     // proved the hazard is reachable rather than theoretical and closed the
@@ -2844,16 +2425,7 @@ private:
     // as it stands; routing it through here would change its meaning rather
     // than tighten it.
     bool declScopeDisposeIndex(const void* declNode,
-                               std::size_t& idxOut) const {
-        auto fnIt = declScopeDepthFn_.find(declNode);
-        if (fnIt == declScopeDepthFn_.end() || fnIt->second != currentFn_)
-            return false;
-        auto it = declScopeDepth_.find(declNode);
-        if (it == declScopeDepth_.end()) return false;
-        if (it->second < 1 || it->second > disposeStack_.size()) return false;
-        idxOut = it->second - 1;
-        return true;
-    }
+                               std::size_t& idxOut) const;
     // fix #4526: was this local's depth recorded while lowering a DIFFERENT
     // body? Deliberately distinct from `!declScopeDisposeIndex(...)`, which is
     // also true for "never recorded" and "out of range": a consumer whose
@@ -2861,10 +2433,7 @@ private:
     // refuse only when the recorded depth positively belongs to another
     // frame — because for such a local no scope of THIS body is a correct
     // place to dispose it, not even the innermost one.
-    bool declScopeDepthFromOtherFn(const void* declNode) const {
-        auto fnIt = declScopeDepthFn_.find(declNode);
-        return fnIt != declScopeDepthFn_.end() && fnIt->second != currentFn_;
-    }
+    bool declScopeDepthFromOtherFn(const void* declNode) const;
     // fix #7611 (§27.5 / §28.9, v0.359): the declaring frame's scope for the
     // two capture cells `declScopeDepth_` does not record, so that #4509's
     // frame release (`Disposal::cellRelease`) has a scope to go in:
@@ -2877,14 +2446,7 @@ private:
     // same-body and range proof as declScopeDisposeIndex.
     std::unordered_map<const void*, std::pair<llvm::Function*, std::size_t>>
         cellOwnerScope_;
-    bool cellOwnerScopeIndex(const void* key, std::size_t& idxOut) const {
-        auto it = cellOwnerScope_.find(key);
-        if (it == cellOwnerScope_.end() || it->second.first != currentFn_)
-            return false;
-        if (it->second.second >= disposeStack_.size()) return false;
-        idxOut = it->second.second;
-        return true;
-    }
+    bool cellOwnerScopeIndex(const void* key, std::size_t& idxOut) const;
     // fix #4523 (§27.5 / §28.9, v0.306): #4509's per-DECL decision, made once
     // and obeyed everywhere.
     //
@@ -3077,14 +2639,7 @@ private:
     };
     std::unordered_map<const ast::Expr*, PinnedValue> exprValueOverride_;
     // Pin `v` for `e`: with the result register's reading of it.
-    void pinExprValue(const ast::Expr* e, llvm::Value* v) {
-        PinnedValue p;
-        p.v = v;
-        if (v && lastManaged_ && lastManaged_->value() == v &&
-            lastManaged_->kind() == RcKind::Closure)
-            p.mv = lastManaged_;
-        exprValueOverride_[e] = p;
-    }
+    void pinExprValue(const ast::Expr* e, llvm::Value* v);
     // §27.6 (v0.184, #1758): owns the synthetic `Type.Member(args…)` call trees
     // built for primitive-intrinsic thunk bodies. Kept alive for the whole
     // compilation so the exprType entries set on their argument nodes never
@@ -4526,10 +4081,7 @@ private:
     // that inside an `if` condition (`inIfCondOutScope`) it is the ENCLOSING
     // block's: "The variable's scope is the enclosing block, from the call
     // onward ... after the call".
-    std::vector<Disposal>& outVarDisposeScope() {
-        return inIfCondOutScope() ? disposeStack_[ifCondEnclosingDepth_ - 1]
-                                  : disposeStack_.back();
-    }
+    std::vector<Disposal>& outVarDisposeScope();
     // §28.3 (line 4910): owned parameters of the current function awaiting
     // unwind-disposal registration. bindParameters collects them (no dispose
     // scope is open yet); lowerScopedBlock registers them into the function-body
@@ -4619,12 +4171,7 @@ private:
     unsigned conditionalOperandDepth_ = 0;
     // fix #9270: is `call` the chain call a destination handed off — the node
     // itself, or one in an arm of a handed-off conditional expression?
-    bool isChainCallResultHandedOff(const ast::CallExpr* call) const {
-        if (chainCallResultHandedOff_ == call) return true;
-        for (const ast::CallExpr* c : chainCallArmsHandedOff_)
-            if (c == call) return true;
-        return false;
-    }
+    bool isChainCallResultHandedOff(const ast::CallExpr* call) const;
     // fix #9270 / #9340: the chain calls in the ARMS of the conditional
     // expression `e`, in the arms of an expression-position `case`, or in the
     // right operand of a `??` (a postfix `!` peeled, nested ones followed).
@@ -5122,26 +4669,8 @@ private:
         llvm::Value* currentCaughtExc;
         std::size_t unwindScopeDepth;
         bool diverged;
-        explicit ThunkUnwindIsolation(Emitter& em)
-            : e(em), disposeStack(std::move(em.disposeStack_)),
-              unwindTarget(em.unwindTarget_), propagateBB(em.propagateBB_),
-              currentCaughtExc(em.currentCaughtExc_),
-              unwindScopeDepth(em.unwindScopeDepth_), diverged(em.diverged_) {
-            em.disposeStack_.clear();
-            em.unwindTarget_ = nullptr;
-            em.propagateBB_ = nullptr;
-            em.currentCaughtExc_ = nullptr;
-            em.unwindScopeDepth_ = 0;
-            em.diverged_ = false;
-        }
-        ~ThunkUnwindIsolation() {
-            e.disposeStack_ = std::move(disposeStack);
-            e.unwindTarget_ = unwindTarget;
-            e.propagateBB_ = propagateBB;
-            e.currentCaughtExc_ = currentCaughtExc;
-            e.unwindScopeDepth_ = unwindScopeDepth;
-            e.diverged_ = diverged;
-        }
+        explicit ThunkUnwindIsolation(Emitter& em);
+        ~ThunkUnwindIsolation();
         ThunkUnwindIsolation(const ThunkUnwindIsolation&) = delete;
         ThunkUnwindIsolation& operator=(const ThunkUnwindIsolation&) = delete;
     };
@@ -5195,11 +4724,7 @@ private:
     // destructor by a longer path and answer false. See
     // `userCodeDisposalCount_` for the full enumeration and for why
     // undercounting is the safe direction.
-    bool elementDisposerRunsUserCode(const llvm::Value* disposer) const {
-        return disposer != nullptr && elementDisposerThunk_ != nullptr &&
-               disposer == static_cast<const llvm::Value*>(
-                               elementDisposerThunk_);
-    }
+    bool elementDisposerRunsUserCode(const llvm::Value* disposer) const;
     // CG22: per-built-in-exception-type descriptor and vtable globals
     // (§31.4 hierarchy), keyed by type name (built-in exception types have
     // no user TypeSymbol). A shared no-op Dispose serves all of them.
@@ -5519,20 +5044,12 @@ private:
     void pushErasedRefScopeForType(const sema::TypeSymbol* ts);
 
     // fix #6870: pop the innermost scope.
-    void popErasedRefScope() {
-        if (!erasedRefScopes_.empty()) erasedRefScopes_.pop_back();
-    }
+    void popErasedRefScope();
 
     // fix #6870: is `name` a type parameter that erases as a reference in the
     // current erased template? The innermost scope that DECLARES the name
     // decides; a name no scope declares is not a type parameter in scope.
-    bool typeParamErasedAsReference(std::string_view name) const {
-        for (auto it = erasedRefScopes_.rbegin(); it != erasedRefScopes_.rend(); ++it) {
-            auto f = it->find(name);
-            if (f != it->end()) return f->second;
-        }
-        return false;
-    }
+    bool typeParamErasedAsReference(std::string_view name) const;
 
     // #383 / §28.8.1: true while emitting a class's compiler-generated Dispose
     // (a destructor body). A `using var u := move this._f;` inside a destructor
@@ -5588,12 +5105,7 @@ private:
     // Gate on the LLVM property actually needed (same defining function), not on
     // an enumeration of the emitters that can nest, so a future nested emitter
     // cannot reopen this.
-    llvm::Value* disposerEntryExcHere() const {
-        if (!emittingDisposerBody_ || !disposerEntryExc_) return nullptr;
-        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(disposerEntryExc_))
-            if (inst->getFunction() != currentFn_) return nullptr;
-        return disposerEntryExc_;
-    }
+    llvm::Value* disposerEntryExcHere() const;
 
     // Block-form property getter functions (§22.9 `get => do...end;`).
     // Keyed by PropertyDecl so the same getter function is reused across
@@ -5634,36 +5146,7 @@ private:
     // backing an interface property. Returns null if the field has no struct
     // slot. Mirrors ensurePropertyBlockGetter's function-creation boilerplate.
     llvm::Function* ensurePositionalFieldGetterFn(const sema::TypeSymbol* cls,
-                                                  const sema::FieldSymbol* fs) {
-        if (auto it = posFieldGetterFns_.find(fs);
-            it != posFieldGetterFns_.end())
-            return it->second;
-        llvm::StructType* rst = classStruct(cls);
-        auto idxIt = fieldIndex_.find(const_cast<sema::FieldSymbol*>(fs));
-        if (!rst || idxIt == fieldIndex_.end()) return nullptr;
-        llvm::Type* retTy = rst->getElementType(idxIt->second);
-        auto* fnTy = llvm::FunctionType::get(retTy, {ptrTy()}, false);
-        auto* fn = llvm::Function::Create(
-            fnTy, llvm::GlobalValue::InternalLinkage,
-            "bz$posfield$" + std::string(cls->name) + "$" +
-                std::string(fs->name) + "$get",
-            *module_);
-        posFieldGetterFns_[fs] = fn;
-        auto* entryBB = llvm::BasicBlock::Create(llvm_, "entry", fn);
-        auto* savedFn = currentFn_;
-        auto savedBB = builder_.GetInsertBlock();
-        auto savedIP = savedBB ? builder_.GetInsertPoint()
-                               : decltype(savedBB->begin()){};
-        currentFn_ = fn;
-        builder_.SetInsertPoint(entryBB);
-        llvm::Value* thisPtr = &*fn->args().begin();
-        llvm::Value* slot =
-            builder_.CreateStructGEP(rst, thisPtr, idxIt->second);
-        builder_.CreateRet(builder_.CreateLoad(retTy, slot));
-        currentFn_ = savedFn;
-        if (savedBB) builder_.SetInsertPoint(savedBB, savedIP);
-        return fn;
-    }
+                                                  const sema::FieldSymbol* fs);
 
     // #730 / §23.4 / §13: standalone indexer accessor functions used for
     // INTERFACE-typed indexer dispatch (`(arr: IFoo)[i]`). The getter has the
@@ -5841,10 +5324,7 @@ private:
     // The recorded bake decision for `m` (a static field or static
     // auto-property).  False when the member is absent from the record — an
     // imported member, whose initializer the DEFINING module runs.
-    bool staticInitBaked(const sema::Symbol* m) const {
-        auto it = staticInitBaked_.find(m);
-        return it != staticInitBaked_.end() && it->second;
-    }
+    bool staticInitBaked(const sema::Symbol* m) const;
 
     // §22.12 / #536: per-instantiation static-field globals for generic classes.
     // When a static field's parent class has generic params and genericSubst_ is
@@ -6046,12 +5526,7 @@ private:
     std::unordered_map<std::string_view, llvm::Type*> accessorSpecSubst_;
     std::unordered_map<std::string_view, const sema::TypeRef*>
         accessorSpecSubstSema_;
-    unsigned accessorSpecTagNow() const {
-        if (accessorSpecTag_ == 0) return 0;
-        if (genericSubst_ != accessorSpecSubst_) return 0;
-        if (genericSubstSemaTy_ != accessorSpecSubstSema_) return 0;
-        return accessorSpecTag_;
-    }
+    unsigned accessorSpecTagNow() const;
     // Canonicalizes (target class, LLVM type vector, per-type identity keys) to
     // a tag. Identity keys are `typeRefIdentityKey`'s RECURSIVE structural
     // encoding, for #1947's reason: erased LLVM types alone conflate `Box<A>`
@@ -6222,8 +5697,7 @@ private:
     struct IfaceBoundCallScope {
         Emitter& e;
         const ast::CallExpr* saved;
-        IfaceBoundCallScope(Emitter& em, const ast::CallExpr* call)
-            : e(em), saved(em.ifaceBoundCall_) { e.ifaceBoundCall_ = call; }
+        IfaceBoundCallScope(Emitter& em, const ast::CallExpr* call);
         ~IfaceBoundCallScope() { e.ifaceBoundCall_ = saved; }
         IfaceBoundCallScope(const IfaceBoundCallScope&) = delete;
         IfaceBoundCallScope& operator=(const IfaceBoundCallScope&) = delete;
@@ -6507,20 +5981,10 @@ private:
     // slots (pointer, then length), so both the extern declaration
     // (declareExterns) and the call site (lowerExternCall) special-case it —
     // shared here so the two stay in lockstep.
-    static bool isRawBytesFfiType(const ast::Type* t) {
-        return t && t->kind == ast::TypeKind::Named && t->name &&
-               t->name->parts.size() == 1 &&
-               t->name->parts.front() == "RawBytes";
-    }
+    static bool isRawBytesFfiType(const ast::Type* t);
     // CG22: zero / signed-minimum constants matching an integer value's type.
-    llvm::Constant* zeroLike(llvm::Value* v) {
-        return llvm::ConstantInt::get(v->getType(), 0);
-    }
-    llvm::Constant* minIntLike(llvm::Value* v) {
-        unsigned bits = v->getType()->getIntegerBitWidth();
-        return llvm::ConstantInt::get(
-            v->getContext(), llvm::APInt::getSignedMinValue(bits));
-    }
+    llvm::Constant* zeroLike(llvm::Value* v);
+    llvm::Constant* minIntLike(llvm::Value* v);
 
     // Create an alloca in the function's entry block (the conventional
     // home for locals, so they dominate all uses once control flow lands).
@@ -6543,12 +6007,7 @@ private:
     // Callers that must also make the caller/callee SIGNATURE agree still use
     // `lowerParamType`; this is the backstop that keeps a missed one from being
     // a trap.
-    llvm::AllocaInst* entryAlloca(llvm::Type* ty) {
-        llvm::BasicBlock& entry = currentFn_->getEntryBlock();
-        llvm::IRBuilder<> tmp(&entry, entry.begin());
-        ty = unitStorageTy(ty);  // fix #3527: one spelling, asked not re-derived
-        return tmp.CreateAlloca(ty);
-    }
+    llvm::AllocaInst* entryAlloca(llvm::Type* ty);
 
     // fix #2733: an entry-block pointer alloca that is ALSO null-initialized in
     // the entry block, so it dominates every path — including one that reaches a
@@ -6578,30 +6037,13 @@ private:
     // it: a slot that skips the entry-block init above and is NOT promoted
     // reads uninitialised stack on a path that never ran its store, and on the
     // resumed invocation after a suspension.
-    llvm::AllocaInst* allocCleanupSlot() {
-        llvm::BasicBlock& entry = currentFn_->getEntryBlock();
-        llvm::IRBuilder<> tmp(&entry, entry.begin());
-        auto* a = tmp.CreateAlloca(ptrTy());
-        // A sync iterator's Dispose body publishes the state struct with no
-        // frame self (emitDisposeBody): its allocas are plain stack slots,
-        // never frame-spilled, so they take the entry-block init (§29.7).
-        if (!smStateStruct_ || !smSelf_) {
-            tmp.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), a);
-        }
-        if (smStateStruct_) keepSlotInFrame(a);
-        return a;
-    }
+    llvm::AllocaInst* allocCleanupSlot();
     // Register an entry-block alloca of a state-machine body for promotion
     // into the frame (`asyncHandlerSpillSlots_`), once. Every promotion goes
     // through here; `allocCleanupSlot` is the caller for cleanup slots, and the
     // handler-context and loop slots of `lowerTry` and the loops call it for
     // the slots they keep across a suspension.
-    void keepSlotInFrame(llvm::AllocaInst* a) {
-        if (std::find(asyncHandlerSpillSlots_.begin(),
-                      asyncHandlerSpillSlots_.end(),
-                      a) == asyncHandlerSpillSlots_.end())
-            asyncHandlerSpillSlots_.push_back(a);
-    }
+    void keepSlotInFrame(llvm::AllocaInst* a);
 
     // fix #9009 (§28.3.11, v0.359): ZERO-INITIALISE an EXISTING entry-block
     // alloca, IN the entry block, so the zeroing dominates every path —
@@ -6620,30 +6062,13 @@ private:
     // The zero store is placed immediately AFTER the alloca (`entryAlloca`
     // puts it at the top of the entry block), so it dominates every use of
     // the slot: the entry block dominates the whole function.
-    void zeroInitEntrySlot(llvm::AllocaInst* slot) {
-        if (!slot) return;
-        llvm::BasicBlock* entry = &currentFn_->getEntryBlock();
-        // The slot must be an ENTRY-BLOCK alloca (`entryAlloca` puts it
-        // there), so a store in the entry block dominates every use of it.
-        if (slot->getParent() != entry) return;
-        // The zero store goes immediately after the alloca; when the alloca is
-        // the last instruction of the block, the store is appended at the end
-        // of it — still inside the entry block, and still dominating.
-        llvm::Instruction* after = slot->getNextNode();
-        llvm::IRBuilder<> tmp(
-            entry, after ? llvm::BasicBlock::iterator(after) : entry->end());
-        tmp.CreateStore(llvm::Constant::getNullValue(slot->getAllocatedType()),
-                        slot);
-    }
+    void zeroInitEntrySlot(llvm::AllocaInst* slot);
 
     // CG50: a `ref` / `out` parameter is passed by reference (its LLVM type
     // is a pointer to the value type, and the caller passes an address).
     // v0.160: `out owned var` replaces the former bare `out owned` call-site
     // form (§22.4); both are by-reference. per §22.4
-    static bool isByRefMod(std::string_view m) {
-        return m == "ref" || m == "out" || m == "out var" ||
-               m == "out owned" || m == "out owned var" || m == "out using var";
-    }
+    static bool isByRefMod(std::string_view m);
 
     // §25: the callable's parameters / return / body, abstracting over a
     // MethodDecl vs an OperatorDecl (an operator overload's symbol points at
@@ -6667,19 +6092,7 @@ private:
         const ast::Expr* exprBody = nullptr;
         const std::vector<std::unique_ptr<ast::Stmt>>* stmts = nullptr;
     };
-    static bool callableInfo(const sema::MethodSymbol* ms, CallableInfo& out) {
-        if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-            out = {md, &md->params, md->returnType.get(), md->bodyKind,
-                   md->exprBody.get(), &md->stmts};
-            return true;
-        }
-        if (auto* od = dynamic_cast<const ast::OperatorDecl*>(ms->decl)) {
-            out = {nullptr, &od->params, od->returnType.get(), od->bodyKind,
-                   od->exprBody.get(), &od->stmts};
-            return true;
-        }
-        return false;
-    }
+    static bool callableInfo(const sema::MethodSymbol* ms, CallableInfo& out);
 
     // per §33.1/§2.4 (#1563): a static `Main` is the native process entry
     // point only when this compilation unit IS the executable's main module
@@ -6700,16 +6113,9 @@ private:
     // malformed IR, and a non-qualifying `Main` declared before the real
     // entry point took the process entry over (§33.2: "a method named `Main`
     // with a non-qualifying signature is an ordinary method").
-    bool isMain(sema::MethodSymbol* ms) const {
-        return isMainModule_ && sema::isQualifyingMain(*ms);
-    }
+    bool isMain(sema::MethodSymbol* ms) const;
 
-    static bool isStaticField(const sema::FieldSymbol* fs) {
-        for (auto mod : fs->modifiers) {
-            if (mod == "static") return true;
-        }
-        return false;
-    }
+    static bool isStaticField(const sema::FieldSymbol* fs);
 
     // §9.2 "The `equality skip` clause" (v0.307) / fix #4643, cross-module
     // follow-up: true when the record-storage member is removed from the
@@ -6729,19 +6135,11 @@ private:
     // (measured: `True` in-module, `False` across the boundary, on both `=`
     // and `GetHashCode`). `sema::memberEqualitySkip` reads the symbol bit both
     // collectors fill, so the two sides answer from one source.
-    static bool memberHasEqualitySkip(const sema::Symbol* m) {
-        return sema::memberEqualitySkip(m);
-    }
+    static bool memberHasEqualitySkip(const sema::Symbol* m);
 
     // CG17: a method participates in virtual dispatch if it is `virtual`,
     // `override`, or `abstract` (all imply a vtable slot; §12.1/§12.5).
-    static bool isVirtual(const sema::MethodSymbol* ms) {
-        for (auto mod : ms->modifiers) {
-            if (mod == "virtual" || mod == "override" || mod == "abstract")
-                return true;
-        }
-        return false;
-    }
+    static bool isVirtual(const sema::MethodSymbol* ms);
 
     // fix #10785 (§12.1 / §2.8.2 / §2.8.3 rule 4, v0.363): this IMPORTED
     // method is a VTABLE-SLOT PLACEHOLDER — the exporter carried it to hold
@@ -6753,12 +6151,7 @@ private:
     // exporter's own `this.M(...)` reads on a consumer's derived instance.
     // `declareImportedFunctions` therefore declares it under the exporter's
     // linkage name with an opaque function type, lowering no signature type.
-    static bool isVtableSlotPlaceholder(const sema::MethodSymbol* ms) {
-        for (auto mod : ms->modifiers) {
-            if (mod == "vslot") return true;
-        }
-        return false;
-    }
+    static bool isVtableSlotPlaceholder(const sema::MethodSymbol* ms);
 
     // #481 / §12.1 / §12.5: a PROPERTY participates in virtual dispatch if it
     // is `virtual`, `override`, or `abstract`. A property declared on an
@@ -6766,16 +6159,7 @@ private:
     // method — §13 / §23). Static and indexer properties are excluded here
     // (indexers dispatch via their own §22.10 path; this gates plain
     // get/set properties). Returns false for a null symbol.
-    bool isVirtualProperty(const sema::PropertySymbol* ps) {
-        if (!ps || ps->isIndexer) return false;
-        for (auto mod : ps->modifiers) {
-            if (mod == "static") return false;
-            if (mod == "virtual" || mod == "override" || mod == "abstract")
-                return true;
-        }
-        // An interface property is implicitly virtual (§13 / §23).
-        return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
-    }
+    bool isVirtualProperty(const sema::PropertySymbol* ps);
 
     // fix #2885 (§22.12/§22.13/§23, v0.240): a STATIC property — one whose
     // accessors run with no receiver (§22.12: "Static methods, properties,
@@ -6784,12 +6168,7 @@ private:
     // declare gate and every call site cannot drift apart (the drift between
     // `emitExportedPropertySetters`' static skip and
     // `declareImportedPropertySetters`' lack of one is exactly what #2885 is).
-    static bool isStaticProperty(const sema::PropertySymbol* ps) {
-        if (!ps) return false;
-        for (auto mod : ps->modifiers)
-            if (mod == "static") return true;
-        return false;
-    }
+    static bool isStaticProperty(const sema::PropertySymbol* ps);
 
     // #1080 / §23.4: a virtual/override/abstract (or interface) INDEXER needs a
     // vtable slot so `base[i]` and `this[i]` dispatch to the most-derived getter
@@ -6798,15 +6177,7 @@ private:
     // #2449: marked `const` (pure predicate over `ps`, no Emitter state
     // touched) so the const `findIndexer`/`indexerCandidateWireable` below
     // can call it.
-    bool isVirtualIndexer(const sema::PropertySymbol* ps) const {
-        if (!ps || !ps->isIndexer) return false;
-        for (auto mod : ps->modifiers) {
-            if (mod == "static") return false;
-            if (mod == "virtual" || mod == "override" || mod == "abstract")
-                return true;
-        }
-        return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
-    }
+    bool isVirtualIndexer(const sema::PropertySymbol* ps) const;
 
     // #2449 (§11.2/§23.4, v0.235): can `ps` actually be installed as an
     // interface-indexer itable slot? A LOCAL indexer (real `ast::PropertyDecl`)
@@ -6841,15 +6212,7 @@ private:
     // the sema gate. An interface-declared indexer is still excluded
     // too (interfaces themselves don't satisfy interface obligations
     // through class receivers).
-    bool indexerCandidateWireable(const sema::PropertySymbol* ps) const {
-        if (!ps) return false;
-        if (dynamic_cast<const ast::PropertyDecl*>(ps->decl)) return true;
-        if (ps->decl) return false;  // defensive: not a PropertyDecl either
-        for (auto mod : ps->modifiers)
-            if (mod == "abstract") return false;
-        return !(ps->parent &&
-                 ps->parent->kind == ast::TypeDeclKind::Interface);
-    }
+    bool indexerCandidateWireable(const sema::PropertySymbol* ps) const;
 
     // #481 / §23: does this property declare a setter? An auto-property without
     // a `readonly`/`private set` restriction has both; an expression-bodied or
@@ -6886,42 +6249,7 @@ private:
     // setter exists to find), planting the #2387 null-itable-slot SIGSEGV
     // shape on any write attempt. The real hasSetter bit (computed at EXPORT
     // time from the actual PropertyDecl shape) has no such ambiguity.
-    bool propertyHasSetter(const sema::PropertySymbol* ps) {
-        auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
-        if (!pd) return ctx_.importedPropertyHasSetter(ps);
-        if (pd->bodyKind == ast::PropertyBodyKind::Expression) return false;
-        if (pd->bodyKind == ast::PropertyBodyKind::Auto) {
-            // Auto-property: read-write unless readonly OR abstract. (Auto-
-            // properties are not virtual unless on an interface, but interfaces
-            // don't carry an Auto body — they use the abstract/block form —
-            // so this branch is effectively for completeness.) An abstract
-            // auto-property (`public abstract property X: T;`) is implicitly
-            // get-only by §12.5 — "abstract on a member declares it without
-            // a body" — so it has no setter to dispatch through. The wire
-            // bit (`MetaMember::hasSetter` at ModuleMetadataBuilder.cpp)
-            // already carries this exclusion — added in this commit so the
-            // LOCAL path and the IMPORTED path answer identically, the same
-            // symmetric guarantee #2478's body already documents for
-            // `isAutoProperty`. Without the symmetric local exclusion the
-            // vtable layout for a class hierarchy with an abstract auto-
-            // property DIVERGES between the local-compile and the
-            // import-this-base path — the local path leaves a setter slot
-            // allocated (and the override in the derived class inserts a
-            // setter-named override-key mirroring the slot), the imported
-            // path doesn't, and the override's `propSetSlot_[ps] = ...`
-            // ends up indexing into the imported-class's vt at the wrong
-            // offset — the #3190 abstract-root case.
-            for (auto mod : pd->modifiers)
-                if (mod == "readonly") return false;
-            for (auto mod : pd->modifiers)
-                if (mod == "abstract") return false;
-            return true;
-        }
-        // Block form: a set accessor present.
-        for (const auto& a : pd->accessors)
-            if (a.isSet) return true;
-        return false;
-    }
+    bool propertyHasSetter(const sema::PropertySymbol* ps);
 
     // CG24: a primitive type's LLVM representation. Bool→i1, Float→f32,
     // Double→f64; the integer types are all i32 until CG25 widens them.
@@ -6931,23 +6259,11 @@ private:
     // matching LLVM integer type / signedness. The enum representation is the
     // underlying integer; these route every enum-value site to the correct
     // width instead of the historical hardcoded i32.
-    sema::PrimitiveType enumUnderlyingPrim(const sema::TypeSymbol* enumTy) {
-        if (enumTy && enumTy->enumUnderlyingType)
-            return enumTy->enumUnderlyingType->primitive;
-        return sema::PrimitiveType::Int;
-    }
-    llvm::Type* enumLlvmType(const sema::TypeSymbol* enumTy) {
-        return lowerPrimitive(enumUnderlyingPrim(enumTy));
-    }
-    bool enumIsUnsigned(const sema::TypeSymbol* enumTy) {
-        return isUnsignedPrim(enumUnderlyingPrim(enumTy));
-    }
+    sema::PrimitiveType enumUnderlyingPrim(const sema::TypeSymbol* enumTy);
+    llvm::Type* enumLlvmType(const sema::TypeSymbol* enumTy);
+    bool enumIsUnsigned(const sema::TypeSymbol* enumTy);
     // The owning enum TypeSymbol of an enum-constant symbol, or null.
-    const sema::TypeSymbol* enumOfConstant(const sema::Symbol* m) {
-        if (auto* ec = dynamic_cast<const sema::EnumConstantSymbol*>(m))
-            return ec->parent;
-        return nullptr;
-    }
+    const sema::TypeSymbol* enumOfConstant(const sema::Symbol* m);
 
     // per §8.4/§10.3 (#1189): the signedness of a resolved TypeRef. An enum is
     // represented by its underlying integer (§10.3), so a Named-kind TypeRef
@@ -6957,15 +6273,7 @@ private:
     // (byte/ushort/uint/ulong) select the unsigned predicate (icmp ult) instead
     // of the signed one (icmp slt), which read values above the signed midpoint
     // as negative.
-    bool typeRefIsUnsigned(const sema::TypeRef* rt) {
-        if (!rt) return false;
-        if (rt->kind == sema::TypeRef::Kind::Primitive)
-            return isUnsignedPrim(rt->primitive);
-        if (rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
-            rt->declaration->kind == ast::TypeDeclKind::Enum)
-            return enumIsUnsigned(rt->declaration);
-        return false;
-    }
+    bool typeRefIsUnsigned(const sema::TypeRef* rt);
 
     // §4.14 / §4.15: test whether a TypeRef is one of the span-like value types
     // that share the bz.arrayspan layout { ptr source, i32 start, i32 length }.
@@ -6990,15 +6298,7 @@ private:
     // existing astNode/importedName reads otherwise, so a non-alias ref is
     // unaffected. Same class of read fix #4570 applied one layer up, in sema's
     // namedTypeSimpleName.
-    static bool isSpanLikeTypeName(const sema::TypeRef* rt) {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (!rt->astNode || !rt->astNode->name || rt->astNode->name->parts.empty())
-            return false;
-        auto n = rt->headName();
-        return n == "ArraySpan" || n == "ReadOnlyArraySpan" ||
-               n == "Span" || n == "ReadOnlySpan";
-    }
+    static bool isSpanLikeTypeName(const sema::TypeRef* rt);
 
     // §4.16 / §29.2 (#970/#1262): the synthesized IReadOnlySpan<T> builtin
     // interface — a span boxed into { vtable, rc, bz.arrayspan } (arrayspan at
@@ -7020,16 +6320,7 @@ private:
     // as `astNode->name->parts[0]` rather than switched to `headName()`,
     // since a change with no FAIL-WITHOUT repro is not a provable fix (see
     // #4583's discussion of this exact predicate).
-    static bool isIReadOnlySpanType(const sema::TypeRef* rt) {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-        if (rt->declaration && rt->declaration->name == "IReadOnlySpan")
-            return true;
-        if (rt->astNode && rt->astNode->name &&
-            !rt->astNode->name->parts.empty() &&
-            rt->astNode->name->parts[0] == "IReadOnlySpan")
-            return true;
-        return false;
-    }
+    static bool isIReadOnlySpanType(const sema::TypeRef* rt);
 
     // §4.14 (#779): test whether a TypeRef is the OWNING `Span<T>` over an
     // OwningBuffer<T> (its slots own their class-typed elements). `ReadOnlySpan<T>`
@@ -7037,102 +6328,33 @@ private:
     //
     // fix #4583 (§27.8, v0.306): same alias-blind read as isSpanLikeTypeName
     // above — see that comment.
-    static bool isOwningSpanTypeName(const sema::TypeRef* rt) {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (!rt->astNode || !rt->astNode->name || rt->astNode->name->parts.empty())
-            return false;
-        return rt->headName() == "Span";
-    }
+    static bool isOwningSpanTypeName(const sema::TypeRef* rt);
 
     // §4.15: extract the `Source` array pointer (field 0) from a lowered span struct value.
-    llvm::Value* spanSource(llvm::Value* spanVal) {
-        auto* st = runtimeTypes_.arraySpanStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(spanVal, slot);
-        llvm::Value* ptr = builder_.CreateLoad(ptrTy(),
-            builder_.CreateStructGEP(st, slot, 0));
-        return ptr;
-    }
+    llvm::Value* spanSource(llvm::Value* spanVal);
 
     // §4.15: extract the `Start` offset (field 1) from a lowered span struct value, as i32.
-    llvm::Value* spanStart(llvm::Value* spanVal) {
-        auto* st = runtimeTypes_.arraySpanStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(spanVal, slot);
-        return builder_.CreateLoad(i32(), builder_.CreateStructGEP(st, slot, 1));
-    }
+    llvm::Value* spanStart(llvm::Value* spanVal);
 
     // §4.15: extract the `Length` field (field 2) from a lowered span struct value, as i32.
-    llvm::Value* spanLength(llvm::Value* spanVal) {
-        auto* st = runtimeTypes_.arraySpanStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(spanVal, slot);
-        return builder_.CreateLoad(i32(), builder_.CreateStructGEP(st, slot, 2));
-    }
+    llvm::Value* spanLength(llvm::Value* spanVal);
 
     // §4.15: build an ArraySpan struct value { source, start, length }.
     llvm::Value* buildArraySpan(llvm::Value* source, llvm::Value* start,
-                                llvm::Value* length) {
-        auto* st = runtimeTypes_.arraySpanStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(llvm::ConstantAggregateZero::get(st), slot);
-        builder_.CreateStore(source, builder_.CreateStructGEP(st, slot, 0));
-        builder_.CreateStore(start,  builder_.CreateStructGEP(st, slot, 1));
-        builder_.CreateStore(length, builder_.CreateStructGEP(st, slot, 2));
-        return builder_.CreateLoad(st, slot, "span.val");
-    }
+                                llvm::Value* length);
 
     // §2.15 / #687: helpers to extract the individual JsonOptions fields from
     // a lowered JsonOptions struct value (held in a register or an alloca slot).
     // Each helper stores the struct into a temp alloca and GEPs the field.
-    llvm::Value* jsonOptIndented(llvm::Value* opts) {
-        auto* st = runtimeTypes_.jsonOptionsStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(opts, slot);
-        llvm::Value* v = builder_.CreateLoad(i1(),
-            builder_.CreateStructGEP(st, slot, 0), "jopt.indented");
-        return builder_.CreateZExt(v, i8(), "jopt.indented8");
-    }
-    llvm::Value* jsonOptIndentWidth(llvm::Value* opts) {
-        auto* st = runtimeTypes_.jsonOptionsStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(opts, slot);
-        return builder_.CreateLoad(i32(),
-            builder_.CreateStructGEP(st, slot, 1), "jopt.iwidth");
-    }
-    llvm::Value* jsonOptAllowTrailing(llvm::Value* opts) {
-        auto* st = runtimeTypes_.jsonOptionsStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(opts, slot);
-        llvm::Value* v = builder_.CreateLoad(i1(),
-            builder_.CreateStructGEP(st, slot, 2), "jopt.trailing");
-        return builder_.CreateZExt(v, i8(), "jopt.trailing8");
-    }
-    llvm::Value* jsonOptIgnoreUnknown(llvm::Value* opts) {
-        auto* st = runtimeTypes_.jsonOptionsStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(opts, slot);
-        llvm::Value* v = builder_.CreateLoad(i1(),
-            builder_.CreateStructGEP(st, slot, 3), "jopt.ignunk");
-        return builder_.CreateZExt(v, i8(), "jopt.ignunk8");
-    }
-    llvm::Value* jsonOptMaxDepth(llvm::Value* opts) {
-        auto* st = runtimeTypes_.jsonOptionsStructType();
-        auto* slot = entryAlloca(st);
-        builder_.CreateStore(opts, slot);
-        return builder_.CreateLoad(i32(),
-            builder_.CreateStructGEP(st, slot, 4), "jopt.maxdepth");
-    }
+    llvm::Value* jsonOptIndented(llvm::Value* opts);
+    llvm::Value* jsonOptIndentWidth(llvm::Value* opts);
+    llvm::Value* jsonOptAllowTrailing(llvm::Value* opts);
+    llvm::Value* jsonOptIgnoreUnknown(llvm::Value* opts);
+    llvm::Value* jsonOptMaxDepth(llvm::Value* opts);
 
     // fix #499 / §9.8: test whether a TypeRef is a Range type (set by sema
     // when visiting a RangeExpr or declared as `Range<T>`).
-    static bool isRangeType(const sema::TypeRef* rt) {
-        return rt &&
-               rt->kind == sema::TypeRef::Kind::Named &&
-               rt->declaration &&
-               rt->declaration->isBuiltinRangeSym();
-    }
+    static bool isRangeType(const sema::TypeRef* rt);
 
     // fix #499 / §9.8: load the Range struct from the slot of a range-typed
     // expression (an IdentifierExpr whose lsym->declType is Range). Returns
@@ -7141,18 +6363,11 @@ private:
                                    bool xUnsigned, const sema::TypeRef* rangeTy,
                                    const ast::RangeExpr* lit = nullptr);
 
-    llvm::Value* loadRangeStruct(const ast::Expr& target) {
-        llvm::Value* v = lowerExpr(target);
-        if (!v) return nullptr;
-        // lowerExpr for a local of range type returns the struct value directly.
-        return v;
-    }
+    llvm::Value* loadRangeStruct(const ast::Expr& target);
 
     // #422: the sentinel rc value for static/literal strings (matches the
     // runtime's BZ_STRING_RC_SENTINEL). retain/release no-op on it.
-    llvm::Constant* stringRcSentinel() {
-        return llvm::ConstantInt::get(i64(), 0x7FFFFFFFFFFFFFFFLL);
-    }
+    llvm::Constant* stringRcSentinel();
 
     // #422: store rc := 1 into a freshly malloc'd bz_string header (field 3).
     // Every heap producer in codegen calls this so the value carries the
@@ -7163,13 +6378,7 @@ private:
     // addresses a co-owning array consults before it takes a reference; the
     // allocator may have handed back an address in that set. One relaxed
     // load when no co-owner exists.
-    void initStringRc(llvm::Value* strObj) {
-        builder_.CreateStore(llvm::ConstantInt::get(i64(), 1),
-                             builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 3));
-        builder_.CreateCall(runtime_.declare("bz_string_born",
-                                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
-                            {strObj});
-    }
+    void initStringRc(llvm::Value* strObj);
 
     // fix #8648 (§17.5, §28.9, v0.357): a membership / search query over a
     // collection — `c.Contains(x)`, `x in c`, `c.IndexOf(x)`,
@@ -7193,10 +6402,7 @@ private:
     // no-ops on null (bezel_runtime_refcounting.cpp:117, :125), so pinning a
     // `string?` argument is exactly as safe as pinning a `string` one — a
     // null argument retains and releases nothing.
-    static bool isStringPinFormalType(const sema::TypeRef* pty) {
-        return pty && pty->kind == sema::TypeRef::Kind::Primitive &&
-               pty->primitive == sema::PrimitiveType::String;
-    }
+    static bool isStringPinFormalType(const sema::TypeRef* pty);
 
     // fix #7798 (§28.9 / §29.3 / §29.4 / §9.4, v0.350): is frame capture `cap`
     // of iterator `ms` a `string` / `string?` the ITERATOR frame (sync or
@@ -7215,19 +6421,7 @@ private:
     // one).
     bool isIteratorFrameStringPinCapture(const sema::MethodSymbol* ms,
                                          sema::Symbol* cap,
-                                         llvm::Type* fieldTy) {
-        if (!fieldTy || !fieldTy->isPointerTy()) return false;
-        if (!cap) {
-            if (!ms || !isExtensionMethod(ms) || !ms->extensionDecl ||
-                !ms->extensionDecl->targetType)
-                return false;
-            return isStringPinFormalType(
-                ctx_.resolvedType(*ms->extensionDecl->targetType));
-        }
-        auto* ps = dynamic_cast<sema::ParameterSymbol*>(cap);
-        if (!ps || !ps->modifier.empty()) return false;
-        return isStringPinFormalType(resolveTypeParamRef(paramTypeOf(ps)));
-    }
+                                         llvm::Type* fieldTy);
 
     // fix #5244 / #5262 (§4.6 / §28.9, v0.313): the CALLER-SIDE PIN, shared by
     // every call shape that can hand a borrowed by-value string to a callee
@@ -7295,23 +6489,7 @@ private:
     // is injective in `key` and two modules that compute one key name one
     // symbol.
     static std::string escapedSymbol(std::string_view prefix,
-                                     std::string_view key) {
-        std::string sym(prefix);
-        static const char* const hex = "0123456789abcdef";
-        for (unsigned char c : key) {
-            const bool plain = (c >= '0' && c <= '9') ||
-                               (c >= 'a' && c <= 'z') ||
-                               (c >= 'A' && c <= 'Z') || c == '_' || c == '.';
-            if (plain) {
-                sym += static_cast<char>(c);
-            } else {
-                sym += '$';
-                sym += hex[c >> 4];
-                sym += hex[c & 15];
-            }
-        }
-        return sym;
-    }
+                                     std::string_view key);
 
     // fix #9883 / #10165 / #10166 (§27.7.1, v0.361): the cross-module key of
     // the METHOD a non-generic method reference denotes — its link symbol
@@ -7323,11 +6501,7 @@ private:
 
     // #422: store rc := 1 into a freshly calloc'd closure cell (field index 2).
     // The producer holds the first reference (§28.9 runtime-managed lifetime).
-    void initClosureRc(llvm::Value* cellObj) {
-        builder_.CreateStore(
-            llvm::ConstantInt::get(i64(), 1),
-            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 2));
-    }
+    void initClosureRc(llvm::Value* cellObj);
 
     // #672: store envdtor := null into a freshly calloc'd closure cell (field 3).
     // Foundation: all producers start with a null envdtor (no env disposal yet).
@@ -7335,22 +6509,14 @@ private:
     // owned captures.  callocFn zero-fills the allocation so this is technically
     // redundant, but the explicit store makes the intent clear and guards against
     // any future switch away from calloc.
-    void initClosureEnvdtor(llvm::Value* cellObj) {
-        builder_.CreateStore(
-            llvm::ConstantPointerNull::get(ptrTy()),
-            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 3));
-    }
+    void initClosureEnvdtor(llvm::Value* cellObj);
 
     // §27.7.1 (#1544): store the function-value KIND tag into a freshly calloc'd
     // closure cell (field index 4, off 32). Records which equality rule the value
     // obeys so bz_closure_value_equals / bz_closure_same can dispatch on it. The
     // default (calloc zero) is FVK_REF_IDENTITY; this explicit store documents the
     // producer's intent and pins the value independently of the allocator.
-    void initClosureKind(llvm::Value* cellObj, FnValKind kind) {
-        builder_.CreateStore(
-            llvm::ConstantInt::get(i64(), static_cast<int64_t>(kind)),
-            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 4));
-    }
+    void initClosureKind(llvm::Value* cellObj, FnValKind kind);
 
     // fix #5978 (§8.1 "function types reaching `Object` ... via their
     // reference-type heap representation" / §12.7 *Function-typed targets*,
@@ -7358,10 +6524,7 @@ private:
     // `Object`. It is defined once, in the runtime (bezel_runtime_events.cpp),
     // so its address is the same in every module and `bz_obj_is_string`
     // recognises it without any per-module `bz$vtable$table` entry.
-    llvm::Constant* fnValVtable() {
-        return module_->getOrInsertGlobal(
-            "bz_fnval_vtable", llvm::ArrayType::get(ptrTy(), 6));
-    }
+    llvm::Constant* fnValVtable();
 
     // §12.7 *Function-typed targets* / §27.1 (v0.338): the IDENTITY key of a
     // function type — "slot types, modifiers and return type; parameter names
@@ -7382,27 +6545,13 @@ private:
     // cell (fields 6 and 7) and publish the cell as the freshest formation, so
     // the `lowerExpr` frame of the FORMING expression can replace the
     // placeholder descriptor with the one of the type it was formed at.
-    void initClosureObjectHeader(llvm::Value* cellObj) {
-        builder_.CreateStore(
-            fnValVtable(),
-            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 6));
-        builder_.CreateStore(
-            fnSigDescriptorFor(nullptr),
-            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 7));
-        lastFreshFnCell_ = cellObj;
-    }
+    void initClosureObjectHeader(llvm::Value* cellObj);
 
     // §12.7 *Function-typed targets* (v0.338): "A function value's own type is
     // the type it was formed at". Called by `lowerExpr` on the forming
     // expression's own frame, where `formedTy` is that expression's type.
     void stampFnValFormedType(llvm::Value* cellObj,
-                              const sema::TypeRef* formedTy) {
-        if (!formedTy || formedTy->kind != sema::TypeRef::Kind::Function)
-            return;
-        builder_.CreateStore(
-            fnSigDescriptorFor(formedTy),
-            builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 7));
-    }
+                              const sema::TypeRef* formedTy);
 
     // fix #5978 (§8.1, v0.338): a function-typed reference (the cell base)
     // -> the reference an `Object` slot holds (the cell's object-view header).
@@ -7410,35 +6559,14 @@ private:
     // positions run `boxForTarget` twice over one argument.
     // The last `Object` view conversion: (cell, view).
     std::pair<const llvm::Value*, const llvm::Value*> lastFnView_{};
-    llvm::Value* fnValToObjectView(llvm::Value* cell) {
-        llvm::Value* view = builder_.CreateCall(
-            runtime_.declare("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
-            "fnval.obj");
-        // The view of a statement temp's value is the same reference: a slot
-        // that takes the view takes the temp's reference (`forward`), so the
-        // result register follows the conversion (`followManaged`).
-        if (lastManaged_ && lastManaged_->value() == cell)
-            lastManaged_ = lastManaged_->rebased(view);
-        // A consumer that lowered more since the cell was produced follows
-        // the conversion from its own value (`followManaged`).
-        lastFnView_ = {cell, view};
-        return view;
-    }
+    llvm::Value* fnValToObjectView(llvm::Value* cell);
     // The function-source half of `boxForTarget`, for the placements that do
     // not route through it (a positional record field, a choice payload): a
     // no-op unless `init` is function-typed and `declTy` is `Object`, both
     // read through the active monomorphization.
     llvm::Value* fnValForObjectTarget(llvm::Value* v,
                                       const sema::TypeRef* declTy,
-                                      const ast::Expr* init) {
-        if (!v || !declTy || !init || !v->getType()->isPointerTy()) return v;
-        const sema::TypeRef* t = resolveTypeParamRef(declTy);
-        if (!t || t->kind != sema::TypeRef::Kind::Primitive ||
-            t->primitive != sema::PrimitiveType::Object)
-            return v;
-        if (!isFnValuedExpr(*init)) return v;
-        return fnValToObjectView(v);
-    }
+                                      const ast::Expr* init);
     // fix #5978 (§8.1 / §27.7.1 "is an ordinary key", v0.338): the
     // conversion sites that are decided by POSITION rather than by a store
     // helper. A parent expression/statement records, for each operand that
@@ -7467,18 +6595,8 @@ private:
     std::unordered_set<const ast::Expr*> fnAtObjectScanGiveBack_;
     void noteFnAtObject(const ast::Expr* e, const sema::TypeRef* target,
                         bool namedSlot = false, bool scanned = false,
-                        bool giveBack = false) {
-        if (e && target && namedSlot) fnAtObjectKeep_.insert(e);
-        if (e && target && scanned) fnAtObjectScan_.insert(e);
-        if (e && target && scanned && giveBack)
-            fnAtObjectScanGiveBack_.insert(e);
-        if (e && target) fnAtObject_[e] = target;
-    }
-    bool resolvesToObject(const sema::TypeRef* t) {
-        t = t ? resolveTypeParamRef(t) : nullptr;
-        return t && t->kind == sema::TypeRef::Kind::Primitive &&
-               t->primitive == sema::PrimitiveType::Object;
-    }
+                        bool giveBack = false);
+    bool resolvesToObject(const sema::TypeRef* t);
     // Is `e` a function value (or null) on EVERY path that produces it? Its
     // static type says so except for `a ?? b`, which sema types by its left
     // operand without checking the right one against it (§7.7; #6214): with a
@@ -7487,32 +6605,10 @@ private:
     // expression is never converted. A right operand that yields no value
     // (`throw`, §17.12) or the null the conversion preserves (`null`) leaves
     // the whole a function value.
-    bool isFnValuedExpr(const ast::Expr& e) {
-        const sema::TypeRef* s = resolveTypeParamRef(ctx_.exprType(e));
-        if (!s || s->kind != sema::TypeRef::Kind::Function) return false;
-        if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&e))
-            if (bin->op == "??" && bin->left && bin->right) {
-                const ast::Expr* r = bin->right.get();
-                const bool rightKeeps =
-                    dynamic_cast<const ast::ThrowExpr*>(r) ||
-                    dynamic_cast<const ast::NullLiteralExpr*>(r) ||
-                    isFnValuedExpr(*r);
-                return rightKeeps && isFnValuedExpr(*bin->left);
-            }
-        return true;
-    }
+    bool isFnValuedExpr(const ast::Expr& e);
     // The function-valued operand an explicit `x as Object` views (§8.1),
     // else `e` itself: the explicit conversion is the implicit one, spelled.
-    const ast::Expr* fnObjectViewSource(const ast::Expr* e) {
-        while (auto* te = dynamic_cast<const ast::TypeTestExpr*>(e)) {
-            if (te->op != "as" || !te->operand || !te->testType ||
-                !resolvesToObject(ctx_.resolvedType(*te->testType)) ||
-                !isFnValuedExpr(*te->operand))
-                break;
-            e = te->operand.get();
-        }
-        return e;
-    }
+    const ast::Expr* fnObjectViewSource(const ast::Expr* e);
     // The arms of a `??` / `if`-expression join that own the value they
     // yield: a statement temp (a fresh producer, §28.3.11 K8.1), or a local
     // that releases its own reference at its scope end (§28.9). `heldLocal`:
@@ -7522,39 +6618,11 @@ private:
     // a reference of its own there, so its release says nothing (`underIf`).
     struct FnJoinArms { bool temp = false, local = false, heldLocal = false; };
     bool fnJoinArms(const ast::Expr& e, FnJoinArms& out,
-                    bool underIf = false) const {
-        const ast::Expr* arms[2] = {nullptr, nullptr};
-        if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&e)) {
-            if (bin->op != "??") return false;
-            arms[0] = bin->left.get();
-            arms[1] = bin->right.get();
-        } else if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
-            arms[0] = c->thenValue.get();
-            arms[1] = c->elseValue.get();
-            underIf = true;
-        } else {
-            return false;
-        }
-        for (const ast::Expr* arm : arms) {
-            if (!arm || fnJoinArms(*arm, out, underIf)) continue;
-            if (fnOwnedRvalues_.count(arm)) {  // declared +1 (step F1)
-                out.temp = true;
-            } else if (isOwnedFnLocalRead(arm)) {
-                out.local = true;
-                if (underIf || !fnLocalReleasedBeforeTheFlip(arm))
-                    out.heldLocal = true;
-            }
-        }
-        return true;
-    }
+                    bool underIf = false) const;
     // Must an uncounted `Object` slot bound to the join `e` keep a reference
     // of its own? With a local arm the pre-#9543 walk decides (it followed
     // the join's reader); a join of temps alone is always kept.
-    bool fnJoinKeepsItsValue(const ast::Expr& e) const {
-        FnJoinArms arms;
-        return fnJoinArms(e, arms) &&
-               (arms.local ? arms.heldLocal : arms.temp);
-    }
+    bool fnJoinKeepsItsValue(const ast::Expr& e) const;
     const sema::TypeRef* fnObjSiteReceiver(const sema::TypeRef* t,
                                            std::string_view& head);
     void noteFnAtObjectArgs(const sema::TypeRef* recv, std::string_view member,
@@ -7574,11 +6642,7 @@ private:
     void noteFnAtObjectStmt(const ast::Stmt& s);
     // The inverse: an `Object`-typed reference known to hold a function value
     // (or null) -> the cell base every invocation site expects.
-    llvm::Value* fnValFromObjectView(llvm::Value* obj) {
-        return builder_.CreateCall(
-            runtime_.declare("bz_fnval_from_object", ptrTy(), {ptrTy()}), {obj},
-            "fnval.cell");
-    }
+    llvm::Value* fnValFromObjectView(llvm::Value* obj);
 
     // ---- #9543 (§28.9, v0.361): uniform +1 function values ----
     // Every function-value slot (local, field, element, capture cell,
@@ -7625,42 +6689,19 @@ private:
     void deactivateCleanup(const CleanupHandle& h);
     // Forward the cleanup that owns `mv`, if one does. Returns whether a
     // cleanup owned it.
-    bool forwardIfParked(const ManagedValue& mv) {
-        if (!mv.parked()) return false;
-        deactivateCleanup(mv.cleanup());
-        return true;
-    }
-    CleanupHandle cleanupOfSlot(const llvm::AllocaInst* slot) const {
-        auto it = cleanupBySlot_.find(slot);
-        return it == cleanupBySlot_.end() ? CleanupHandle{} : it->second;
-    }
+    bool forwardIfParked(const ManagedValue& mv);
+    CleanupHandle cleanupOfSlot(const llvm::AllocaInst* slot) const;
     // A function value no cleanup is known to own: Borrowed, or Trivial for
     // a value that is not a reference.
-    static ManagedValue fnValueRef(llvm::Value* v) {
-        if (!v || !v->getType()->isPointerTy()) return ManagedValue::trivial(v);
-        return ManagedValue::borrowed(v, RcKind::Closure);
-    }
+    static ManagedValue fnValueRef(llvm::Value* v);
     // `mv` when it is still the value `v` (no conversion produced another
     // value since it was lowered); otherwise `v` is a reference of its own
     // that no cleanup owns.
-    ManagedValue managedAs(const ManagedValue& mv, llvm::Value* v) const {
-        return v && mv.value() == v ? mv : fnValueRef(v);
-    }
+    ManagedValue managedAs(const ManagedValue& mv, llvm::Value* v) const;
     // `mv` after a conversion that produced `v` from it: the conversion
     // that keeps the reference (`fnValToObjectView`) moved the result
     // register to `v`.
-    ManagedValue followManaged(const ManagedValue& mv, llvm::Value* v) const {
-        ManagedValue r = fnValueRef(v);
-        if (v && mv.value() == v)
-            r = mv;
-        else if (v && mv.value() && lastFnView_.first == mv.value() &&
-                 lastFnView_.second == v)
-            r = mv.rebased(v);
-        else if (v && lastManaged_ && lastManaged_->value() == v &&
-                 lastManaged_->kind() == RcKind::Closure)
-            r = *lastManaged_;
-        return r;
-    }
+    ManagedValue followManaged(const ManagedValue& mv, llvm::Value* v) const;
     // The take of a function value into a slot that holds +1: a reference
     // no cleanup releases any more is adopted, any other is retained.
     void retainFnValue(const ManagedValue& mv);
@@ -7672,18 +6713,11 @@ private:
     llvm::Value* joinPhi_ = nullptr;
     std::vector<ManagedValue> joinArms_;
     // The one arm that reached a join is its result: the register names it.
-    void noteJoinResult(const ManagedValue& mv) {
-        if (mv.value() && mv.kind() == RcKind::Closure &&
-            (mv.parked() || mv.adopts()))
-            lastManaged_ = mv;
-    }
+    void noteJoinResult(const ManagedValue& mv);
     // Lower `e` and read the result register for its value: a parked
     // function value with the handle of its cleanup, else a reference no
     // cleanup owns.
-    ManagedValue lowerFnValue(const ast::Expr& e) {
-        llvm::Value* v = lowerExpr(e);
-        return followManaged(ManagedValue{}, v);
-    }
+    ManagedValue lowerFnValue(const ast::Expr& e);
     // Use at +0, valid until the enclosing full expression ends.
     llvm::Value* borrow(const ManagedValue& mv);
     // Take a +1: an Owned value's cleanup is switched off (checked: at most
@@ -7716,18 +6750,9 @@ private:
         const sema::Symbol* slotRoot = nullptr;
     };
     std::optional<DeclaredResult> declared_;
-    llvm::Value* ownedResult(llvm::Value* v, RcKind k) {
-        declared_ = DeclaredResult{v, k, Ownership::Owned, nullptr};
-        return v;
-    }
+    llvm::Value* ownedResult(llvm::Value* v, RcKind k);
     llvm::Value* borrowedResult(llvm::Value* v, RcKind k,
-                                const sema::Symbol* slotRoot = nullptr) {
-        declared_ = DeclaredResult{v, k,
-                                   k == RcKind::None ? Ownership::Trivial
-                                                     : Ownership::Borrowed,
-                                   slotRoot};
-        return v;
-    }
+                                const sema::Symbol* slotRoot = nullptr);
     // The uniform-mode reading of the value `lowerExpr` just returned, kept
     // for `lowerManaged`: set only for a DECLARED result outside a legacy
     // consumer (an Owned one already parked on a cleanup), and for a function
@@ -7844,15 +6869,13 @@ private:
     // arms of a conditional); `CleanupLedger::Region`. Call `nextArm()`
     // between two arms.
     struct CleanupBranchScope : CleanupLedger::Region {
-        explicit CleanupBranchScope(Emitter& x)
-            : CleanupLedger::Region(x.cleanupLedger_) {}
+        explicit CleanupBranchScope(Emitter& x);
     };
     // The regions of a test chain (`if` / `elif`, the arms of a `case`):
     // `afterTest()` once test k is lowered, `afterBody()` once body k is;
     // `CleanupLedger::TestChain`.
     struct CleanupTestChain : CleanupLedger::TestChain {
-        explicit CleanupTestChain(Emitter& x)
-            : CleanupLedger::TestChain(x.cleanupLedger_) {}
+        explicit CleanupTestChain(Emitter& x);
     };
     // #9543: a slot the old scheme TRANSFERS a +1 producer into (record
     // component) adopts the temp's reference: the temp slot is nulled.
@@ -7862,45 +6885,7 @@ private:
     // or a producer's is retained. Returns whether a reference of its OWN was
     // taken (the store's, the slot's): fix #10670 (§28.9, v0.361) reads the
     // answer to know whether a pending scan keep is worth taking.
-    bool protoRecordAdopt(const ManagedValue& mv, const ast::Expr* e) {
-        llvm::Value* v = mv.value();
-        if (!protoUniformFn() || !v || !e) return false;
-        // #10028 (§28.9 / §9.7, v0.361): `e` is a component argument the
-        // closure-release walk admitted for a record local it releases at
-        // scope end (`recordTakenFnArgs_`), although it is neither a +1
-        // producer nor a function-typed local read: a BORROWED read (an
-        // element, a field). The component takes a reference of
-        // its own here, at the destination, so the source may let its value
-        // go while the record still names it; `recordTakenFnArgsDone_` tells
-        // the registration that the component does hold +1. Only in the body
-        // the walk analysed, and only where a scope is open for the release
-        // that pairs it.
-        const bool admitted =
-            currentFn_ == recordClosureReleaseEligibleFn_ &&
-            !disposeStack_.empty() && recordTakenFnArgs_.count(e) != 0;
-        if (forwardIfParked(mv)) {
-            if (admitted) recordTakenFnArgsDone_.insert(e);
-            return true;
-        }
-        if (!v->getType()->isPointerTy() || !protoFnType(ctx_.exprType(*e)))
-            return false;
-        // a join of +1 arms (each arm's temp drops its own), or a local that
-        // releases its own reference at scope end: the cell is a bare alias
-        // that nothing gives back, so it keeps a reference (a leak, never a
-        // dangling cell).
-        if (isPlusOneClosureProducer(e) || isOwnedFnLocalRead(e)) {
-            retainFnValue(mv);
-            if (admitted) recordTakenFnArgsDone_.insert(e);
-            return true;
-        }
-        if (admitted) {
-            retainFnValue(mv);
-            confirmFnSlotReadTaken(v);
-            recordTakenFnArgsDone_.insert(e);
-            return true;
-        }
-        return false;
-    }
+    bool protoRecordAdopt(const ManagedValue& mv, const ast::Expr* e);
     // §28.9 (v0.361): an `Object` slot the program names (a parameter, a
     // local, a field, a return value) is NOT a counted slot yet: a store from
     // `Object` to `Object` takes no reference, so no release can be paired
@@ -7914,40 +6899,14 @@ private:
     // scan keep is worth taking.
     bool keepFnValueAtObjectSlot(const ManagedValue& mv,
                                  const sema::TypeRef* slotTy,
-                                 const ast::Expr* e) {
-        llvm::Value* v = mv.value();
-        if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy))
-            return false;
-        e = fnObjectViewSource(e);
-        if (!isFnValuedExpr(*e)) return false;
-        // A join one of whose arms owns its value (`h.F ?? lambda …`,
-        // `n ?? f`) is not that arm's slot: it keeps a reference of its own.
-        if (!mv.parked() && fnJoinKeepsItsValue(*e)) {
-            if (v->getType()->isPointerTy()) {
-                retainFnValue(mv);
-                return true;
-            }
-            return false;
-        }
-        // The keep forwards a producer's cleanup: the reference is the
-        // keep's now, and the `Object` slot the value is then stored in
-        // takes it over from the keep (takeProducerReference).
-        const bool took = protoRecordAdopt(mv, e);
-        if (took && mv.parked()) fnRefsHeldByObjectKeep_.insert(mv.cleanup().id);
-        return took;
-    }
+                                 const ast::Expr* e);
     // The cleanups an `Object`-position keep forwarded (keepFnValueAtObjectSlot).
     std::unordered_set<std::uint32_t> fnRefsHeldByObjectKeep_;
     // The take of a producer's reference by an `Object`-slot store handoff:
     // the reference an `Object`-position keep already took for the same
     // value is handed over to the slot; otherwise the slot forwards the
     // producer's cleanup. Returns whether `v` is a producer's value.
-    bool takeProducerReference(const ManagedValue& mv) {
-        if (!mv.parked()) return false;
-        if (fnRefsHeldByObjectKeep_.erase(mv.cleanup().id)) return true;
-        (void)forward(mv);
-        return true;
-    }
+    bool takeProducerReference(const ManagedValue& mv);
     // The cleanups a `return` handed to the caller: lowerStmt's return arm
     // forwards a returned statement temp, so the return slot holds its +1.
     std::unordered_set<std::uint32_t> fnRefsHandedToCaller_;
@@ -7955,11 +6914,7 @@ private:
     void keepFnValueAtObjectFormal(const ManagedValue& mv,
                                    const sema::TypeRef* formalTy,
                                    const ast::Expr* e, const ast::Member* callee,
-                                   std::size_t pi) {
-        if (!protoUniformFn() || !resolvesToObject(formalTy)) return;
-        if (objectFormalBorrowsFnValue(callee, pi)) return;
-        keepFnValueAtObjectSlot(mv, formalTy, e);
-    }
+                                   std::size_t pi);
     // fix #10254 (§28.9 / §8.1, v0.361): a local bound from a READ of a kept
     // dynamic function-value field (`var l := sp.last;`) is a counted
     // `Object` slot: it retains the value it binds when that value is a
@@ -8002,84 +6957,29 @@ private:
     // reference is what keeps the value alive.
     void keepFnValueAtObjectScan(const ManagedValue& mv,
                                  const sema::TypeRef* slotTy,
-                                 const ast::Expr* e, bool giveBack = false) {
-        llvm::Value* v = mv.value();
-        if (!protoUniformFn() || !v || !e || !resolvesToObject(slotTy)) return;
-        e = fnObjectViewSource(e);
-        if (!isFnValuedExpr(*e)) return;
-        if (isOwnedFnLocalRead(e) &&
-            (fnLocalReleasedBeforeTheFlip(e) || fnLocalAlwaysReturned(e)))
-            return;
-        // fix #10670 (§28.9 / §28.11, v0.361): the reference of its own the
-        // scan keep takes is the SLOT's when the member STORES the argument
-        // (the store's own take adopts it); where nothing is stored — a
-        // compare-only member, a `TryAdd` on a present element or key, a
-        // duplicate `Add` — no store adopts it, and the CALL SITE gives it
-        // back after the call (`emitObjFnScanKeepGiveBack`, the runtime's
-        // `bz_objfn_scan_keep_end`). Before this the reference was never
-        // given back: one closure leaked per call.
-        if (!keepFnValueAtObjectSlot(mv, slotTy, e)) return;
-        if (giveBack) emitObjFnScanKeepTake(v);
-    }
+                                 const ast::Expr* e, bool giveBack = false);
     // The locals EVERY `return` of their body names: such a local's reference
     // leaves with the return, as it did before #9543. A fact of the AST, so
     // the record is insert-only.
     std::unordered_set<const void*> fnLocalsAlwaysReturned_;
-    bool fnLocalAlwaysReturned(const ast::Expr* e) const {
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-        auto* loc = id ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id))
-                       : nullptr;
-        return loc && loc->decl &&
-               fnLocalsAlwaysReturned_.count(
-                   static_cast<const void*>(loc->decl)) != 0;
-    }
+    bool fnLocalAlwaysReturned(const ast::Expr* e) const;
     // The same for a returned `Object`, which outlives the frame: a bare
     // name is kept whatever holds it here (the `v` of
     // `Pass<T>(v: T): Object => v` at a function `T` is the caller's
     // statement temp).
     void keepFnValueAtObjectReturn(const ManagedValue& mv,
                                    const sema::TypeRef* retTy,
-                                   const ast::Expr* e) {
-        llvm::Value* v = mv.value();
-        if (!protoUniformFn() || !v || !e || !retTy) return;
-        // The `Object` return slot is the slot the `return` already handed
-        // the producer's reference to (fnRefsHandedToCaller_): it holds it.
-        if (mv.parked() && fnRefsHandedToCaller_.count(mv.cleanup().id))
-            return;
-        if (!mv.parked() && v->getType()->isPointerTy() &&
-            dynamic_cast<const ast::IdentifierExpr*>(e)) {
-            const sema::TypeRef* t = resolveTypeParamRef(retTy);
-            if (t && t->kind == sema::TypeRef::Kind::Primitive &&
-                t->primitive == sema::PrimitiveType::Object &&
-                isFnValuedExpr(*e))
-                retainFnValue(mv);
-            return;
-        }
-        keepFnValueAtObjectSlot(mv, retTy, e);
-    }
+                                   const ast::Expr* e);
     // a store into a +1 heap slot whose base lowering MOVED the value in: a
     // temp's +1 is forwarded, anything else that is a
     // function value (a +0 param / a +1 local that keeps its own scope-end
     // release) is retained.
-    void forwardIntoHeapSlot(const ManagedValue& mv, const ast::Expr* e) {
-        llvm::Value* v = mv.value();
-        if (!protoUniformFn() || !v) return;
-        if (mv.parked() ||
-            (e && v->getType()->isPointerTy() &&
-             protoFnType(ctx_.exprType(*e))))
-            (void)forward(mv);
-    }
+    void forwardIntoHeapSlot(const ManagedValue& mv, const ast::Expr* e);
     // Is `e` a bare function-typed LOCAL of this function, whose slot owns a
     // reference it releases at its scope end (§28.9)? A sink whose give-back
     // follows the lend rule (LlvmBackend_FnSlotSink.hpp) re-counts the
     // reference its store took for such a source as one the value always had.
-    bool isOwnedFnLocalRead(const ast::Expr* e) const {
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-        if (!id) return false;
-        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-        return loc && loc->decl &&
-               protoOwnedFnDecls_.count(static_cast<const void*>(loc->decl));
-    }
+    bool isOwnedFnLocalRead(const ast::Expr* e) const;
     // An `Object` local is not a counted slot (keepFnValueAtObjectSlot), so
     // an `Object` alias of a function local still asks the pre-#9543 walk
     // whether the alias can carry the value past the local's scope: where
@@ -8087,16 +6987,7 @@ private:
     // borrow. The one question the uncounted `Object` local leaves open.
     // A local the body REASSIGNS releases its old value at the assignment
     // (§28.9, v0.361), so an alias of it is never a borrow (#8863).
-    bool fnLocalReleasedBeforeTheFlip(const ast::Expr* e) const {
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
-        if (!id || closureReleaseEligibleFn_ != currentFn_) return false;
-        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-        if (!loc || !loc->decl) return false;
-        const void* key = static_cast<const void*>(loc->decl);
-        if (closureReassignedLocals_.count(key)) return false;
-        return closureReleaseEligible_.count(key) != 0 ||
-               closureEscapingScopeEndRelease_.count(key) != 0;
-    }
+    bool fnLocalReleasedBeforeTheFlip(const ast::Expr* e) const;
     std::unordered_set<const void*> closureReassignedLocals_;
     struct ProtoFnTemp {
         llvm::AllocaInst* slot = nullptr;
@@ -8116,9 +7007,7 @@ private:
     // holds the +1 the callee stored and no frame scope releases it, so the
     // capture cell takes that reference over instead of seeding its own.
     std::unordered_set<const void*> fnRecipientsWithoutOwner_;
-    static bool protoFnType(const sema::TypeRef* t) {
-        return t && t->kind == sema::TypeRef::Kind::Function;
-    }
+    static bool protoFnType(const sema::TypeRef* t);
     void protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
                           llvm::Value* cell,
                           std::size_t ownerIdx = static_cast<std::size_t>(-1));
@@ -8130,12 +7019,7 @@ private:
     // #9543 step F1: the expressions whose last lowering produced a
     // DECLARED +1 function value (parked on a cleanup by `lowerExpr`).
     std::unordered_set<const ast::Expr*> fnOwnedRvalues_;
-    void emitCellReleaseClosure(llvm::Value* cell) {
-        if (!cell) return;
-        auto* fn = runtime_.declare("bz_cell_release_closure",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {cell});
-    }
+    void emitCellReleaseClosure(llvm::Value* cell);
     // RAII: one full expression (§28.3.11 K8.1, v0.361). The cleanups pushed while it is open are registered
     // at its own `disposeStack_` scope, so an inner arm or block scope that
     // closes inside the expression does not release them early; its
@@ -8150,23 +7034,10 @@ private:
         llvm::Function* savedFn;
         std::size_t savedIdx;
         SourceLocation savedLoc;
-        FullExprScope(Emitter& x, const ast::Node& r)
-            : e(x), root(r), mark(x.protoFnTemps_.size()),
-              savedFn(x.protoStmtFn_), savedIdx(x.protoStmtScopeIdx_),
-              savedLoc(x.fullExprLoc_) {
-            e.fullExprLoc_ = r.span.begin;
-            e.protoStmtFn_ = e.currentFn_;
-            e.protoStmtScopeIdx_ =
-                e.disposeStack_.empty() ? 0 : e.disposeStack_.size() - 1;
-        }
+        FullExprScope(Emitter& x, const ast::Node& r);
         FullExprScope(const FullExprScope&) = delete;
         FullExprScope& operator=(const FullExprScope&) = delete;
-        ~FullExprScope() {
-            e.emitFullExprCleanups(mark);
-            e.protoStmtFn_ = savedFn;
-            e.protoStmtScopeIdx_ = savedIdx;
-            e.fullExprLoc_ = savedLoc;
-        }
+        ~FullExprScope();
     };
     // RAII: the root cleanup scope of a full expression that no scope
     // encloses (design note 2.4 and section 5 rule 6, #9543 step P0.2): a
@@ -8180,11 +7051,7 @@ private:
         Emitter& e;
         bool open;
         std::size_t fnTempMark;
-        explicit RootCleanupScope(Emitter& x)
-            : e(x), open(x.currentFn_ && x.disposeStack_.empty()),
-              fnTempMark(x.protoFnTemps_.size()) {
-            if (open) e.disposeStack_.emplace_back();
-        }
+        explicit RootCleanupScope(Emitter& x);
         RootCleanupScope(const RootCleanupScope&) = delete;
         RootCleanupScope& operator=(const RootCleanupScope&) = delete;
         ~RootCleanupScope() { close(ManagedValue{}); }
@@ -8253,15 +7120,7 @@ private:
     // leaked (measured: 13090 B / 600 allocations at 300 loop iterations,
     // issue #3945's own repro).
     void emitRecordStringFieldReleases_impl(llvm::Value* recAddr,
-                                            const sema::TypeRef* tr) {
-        // #9543 step P0.3: the release of the record's component plan.
-        if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
-            !tr->declaration ||
-            tr->declaration->kind != ast::TypeDeclKind::Record)
-            return;
-        emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::String,
-                       LeafOp::Release);
-    }
+                                            const sema::TypeRef* tr);
 
     // fix #3974 (§9.7 / §28.9 / stdlib §4.8, v0.294): the box-MINT-SIDE
     // counterpart to emitRecordStringFieldReleases_impl. Walks V's string
@@ -8292,34 +7151,16 @@ private:
     // strings, recurse with the same field GEP. The null-pointer literal
     // case is excluded by `isStringStorageMemberResolved`'s own gate.
     void emitRecordStringFieldRetains_impl(llvm::Value* recAddr,
-                                            const sema::TypeRef* tr) {
-        // #9543 step P0.3: the copy of the record's component plan.
-        if (!recAddr || !tr || tr->kind != sema::TypeRef::Kind::Named ||
-            !tr->declaration ||
-            tr->declaration->kind != ast::TypeDeclKind::Record)
-            return;
-        emitPlanLeaves(recAddr, componentPlanOf(tr), RcKind::String,
-                       LeafOp::Retain);
-    }
+                                            const sema::TypeRef* tr);
 
     // Load the data pointer (field 0) from a bz_string pointer.
-    llvm::Value* loadStringData(llvm::Value* strPtr) {
-        llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 0);
-        return builder_.CreateLoad(ptrTy(), p, "str.data");
-    }
+    llvm::Value* loadStringData(llvm::Value* strPtr);
 
     // Load the code-point count (field 1) from a bz_string pointer.
-    llvm::Value* loadStringLen(llvm::Value* strPtr) {
-        llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 1);
-        return builder_.CreateLoad(i64(), p, "str.len");
-    }
+    llvm::Value* loadStringLen(llvm::Value* strPtr);
 
     // Load the per-code-point byte width (field 2) from a bz_string pointer.
-    llvm::Value* loadStringWidth(llvm::Value* strPtr) {
-        auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-        llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 2);
-        return builder_.CreateLoad(i8Ty, p, "str.width");
-    }
+    llvm::Value* loadStringWidth(llvm::Value* strPtr);
 
     // fix #6540 (spec §8.4 / §3.6, v0.338): a DICTIONARY KEY operand that is
     // safe to read the (data, length, width) triple from when the key may be
@@ -8347,12 +7188,7 @@ private:
     // non-nullable `Dictionary<string, V>` the branch is dead and folds away,
     // and it makes the absent-key encoding identical at every string-key site
     // rather than dependent on each site's ability to recover `K`.
-    llvm::Value* dictStringKeyOperand(llvm::Value* strPtr) {
-        llvm::Value* absent = entryAlloca(runtimeTypes_.stringType());
-        builder_.CreateStore(llvm::Constant::getNullValue(runtimeTypes_.stringType()), absent);
-        return builder_.CreateSelect(builder_.CreateIsNull(strPtr, "key.absent"),
-                                     absent, strPtr, "key.sel");
-    }
+    llvm::Value* dictStringKeyOperand(llvm::Value* strPtr);
 
     // fix #6541 (spec §5.1, v0.338): a GENERIC (non-string) collection KEY
     // value converted to the KEY TYPE's own representation before it is spilled
@@ -8394,20 +7230,7 @@ private:
     // widening its reach is a separate call.
     llvm::Value* coerceDictKeyToKeyType(llvm::Value* k,
                                         const sema::TypeRef* keyTy,
-                                        const ast::Expr* keyExpr) {
-        if (!k || !keyTy || keyTy->nullable) return k;
-        if (keyTy->kind != sema::TypeRef::Kind::Primitive) return k;
-        llvm::Type* srcTy = k->getType();
-        if (!srcTy->isIntegerTy() || !srcTy->isIntegerTy(1))
-            if (!srcTy->isIntegerTy() && !srcTy->isFloatingPointTy())
-                return k;
-        llvm::Type* want = lowerTypeRef(keyTy);
-        if (!want || want == srcTy) return k;
-        // int → float/double and float → double (§5.1): SIToFP vs UIToFP is
-        // picked from the SOURCE's signedness (issue #410), not the target's.
-        bool srcUns = keyExpr && isUnsignedTargetExpr(*keyExpr);
-        return coerceNumericToType(k, want, srcUns);
-    }
+                                        const ast::Expr* keyExpr);
 
     // fix #10535 / #10556 (§5.1, v0.361): §5.1's implicit numeric conversion
     // to a TARGET type — the ONE numeric widening every collection slot
@@ -8432,13 +7255,7 @@ private:
     // ["a": -1]` stored the ZERO-EXTENDED `int` and read back 4294967295).
     llvm::Value* coerceNumericToTargetType(llvm::Value* ev,
                                             const sema::TypeRef* targetRef,
-                                            const ast::Expr* targetExpr) {
-        if (!ev || !targetRef) return ev;
-        llvm::Type* want = lowerTypeRef(targetRef);
-        if (!want || ev->getType() == want) return ev;
-        return coerceNumericToType(ev, want,
-                                   targetExpr && isUnsignedTargetExpr(*targetExpr));
-    }
+                                            const ast::Expr* targetExpr);
 
     // fix #10556 (§5.1, v0.361): the dictionary's VALUE slot's twin of
     // `coerceDictKeyToKeyType` above — §5.1's implicit numeric conversion to
@@ -8476,28 +7293,7 @@ private:
     // codegen.
     llvm::Value* coerceDictValueToValueType(llvm::Value* v,
                                              const sema::TypeRef* valTy,
-                                             const ast::Expr* valueExpr) {
-        if (!v || !valTy) return v;
-        // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a bare pointer at a
-        // `CancellationToken?` value slot is a token (the None token's null
-        // handle included), so it reaches the slot as the PRESENT carrier;
-        // the `null` literal was already lifted to the absent one.
-        if (valTy->nullable && v->getType()->isPointerTy() &&
-            isNullableValueTy(valTy)) {
-            llvm::StructType* st = nullableValueStructTy(valTy);
-            if (st && st->getNumElements() == 2 &&
-                st->getElementType(1) == v->getType())
-                return liftBarePointerToNullableValue(valTy, v);
-        }
-        if (valTy->nullable) return v;
-        // §14.1: inside a monomorphized generic body the dictionary's V is
-        // still the PLACEHOLDER type parameter (`T`), so it is resolved
-        // through the ACTIVE substitution before the target's LLVM type is
-        // read — the same resolution `genericBackingType` does for the key
-        // / element slot (fix #567).
-        return coerceNumericToTargetType(v, resolveTypeParamRef(valTy),
-                                         valueExpr);
-    }
+                                             const ast::Expr* valueExpr);
 
     // fix #10570 (§5.1, v0.361): §5.1's numeric widening to a NULLABLE-VALUE
     // slot's PAYLOAD width — the inner `T` of the tagged `{i8 hasValue; T}`
@@ -8520,17 +7316,7 @@ private:
     // for a carrier this helper cannot resolve.
     llvm::Value* coerceNumericToNullablePayload(llvm::Value* v,
                                                  const sema::TypeRef* nvTy,
-                                                 const ast::Expr* srcExpr) {
-        if (!v || !nvTy) return v;
-        llvm::StructType* st = nullableValueStructTy(nvTy);
-        if (!st || v->getType() == st) return v;
-        if (!(v->getType()->isIntegerTy() || v->getType()->isFloatingPointTy()))
-            return v;
-        llvm::Type* payload = st->getElementType(1);
-        if (!payload || v->getType() == payload) return v;
-        return coerceNumericToType(v, payload,
-                                   srcExpr && isUnsignedTargetExpr(*srcExpr));
-    }
+                                                 const ast::Expr* srcExpr);
 
     // fix #10570 (§5.1, v0.361): the ONE conversion an ARRAY-BACKED
     // collection's ELEMENT undergoes before it is stored into the element
@@ -8567,33 +7353,7 @@ private:
     // pair is a no-op.
     llvm::Value* coerceArrayElementToElementType(llvm::Value* v,
                                                   const sema::TypeRef* elemRef,
-                                                  const ast::Expr* elemExpr) {
-        if (!v || !elemRef) return v;
-        // A NULLABLE-VALUE element occupies the tagged `{i8 hasValue; T}`
-        // carrier (§17.5), so §5.1's widening applies to the CARRIER'S
-        // PAYLOAD — the same rule the indexer setter applies (fix #5005's
-        // `S → T → T?` widening). The carrier itself is lifted by the call
-        // site (`ensureNullableElem` / the indexer setter's own block), so
-        // this returns the widened PAYLOAD value.
-        //
-        // The element's nullable-VALUE type comes from the ONE resolver
-        // (`nullableElemValueType`, fix #10497), the same one the carrier lift
-        // (`ensureNullableElementValue`) and the indexer-set lift use, so the
-        // payload rule and the carrier rule resolve a `T?` element the SAME
-        // way and cannot disagree.
-        sema::TypeRef nvBuf;
-        const sema::TypeRef* nvTy = nullableElemValueType(elemRef, nvBuf);
-        if (nvTy)
-            return coerceNumericToNullablePayload(v, nvTy, elemExpr);
-        // §14.1: inside a monomorphized generic body the collection's element
-        // type is still the PLACEHOLDER type parameter (`T`), so it is
-        // resolved through the ACTIVE substitution before the target's LLVM
-        // type is read — the same resolution the dictionary's VALUE slot does
-        // (fix #10556) and `genericBackingType` does for the element slot
-        // (fix #567).
-        return coerceNumericToTargetType(v, resolveTypeParamRef(elemRef),
-                                         elemExpr);
-    }
+                                                  const ast::Expr* elemExpr);
 
     // fix #10023 (spec §17.5, stdlib §4.8, v0.361): §4.8's ENTRY-SHAPED
     // `Dictionary<K, V>` members — the `ICollection<DictionaryEntry<K, V>>`
@@ -8618,11 +7378,7 @@ private:
                                     const sema::TypeRef* recvTy);
 
     // Return the total byte size of the string data (len * width).
-    llvm::Value* loadStringByteSize(llvm::Value* strPtr) {
-        llvm::Value* len = loadStringLen(strPtr);
-        llvm::Value* w = builder_.CreateZExt(loadStringWidth(strPtr), i64(), "str.w64");
-        return builder_.CreateMul(len, w, "str.bytesize");
-    }
+    llvm::Value* loadStringByteSize(llvm::Value* strPtr);
 
     // Load the code point at position idx (i64) as i32. Runtime-dispatches on
     // width so that all three widths are handled correctly.
@@ -9166,38 +7922,22 @@ private:
     // COMPOUND arm in LlvmBackend_Layout.cpp).
     static constexpr std::int64_t kDateTimeMaxTicks = 3155378975999999999LL;
     // The tick count with the kind bits cleared.
-    llvm::Value* dtTicksOf(llvm::Value* v) {
-        return builder_.CreateAnd(v, builder_.getInt64(kDtTicksMask), "dt.ticks");
-    }
+    llvm::Value* dtTicksOf(llvm::Value* v);
     // The kind bits, still in place (bits 62..63).
-    llvm::Value* dtKindBitsOf(llvm::Value* v) {
-        return builder_.CreateAnd(v, builder_.getInt64(~kDtTicksMask), "dt.kindbits");
-    }
+    llvm::Value* dtKindBitsOf(llvm::Value* v);
     // Kind bits for the constant kind `k` (0 Unspecified, 1 Utc, 2 Local).
-    llvm::Value* dtKindBitsConst(unsigned k) {
-        return builder_.getInt64(static_cast<std::int64_t>(
-            static_cast<std::uint64_t>(k) << 62));
-    }
+    llvm::Value* dtKindBitsConst(unsigned k);
     // Kind bits from a DateTimeKind enum value (any integer width).
-    llvm::Value* dtKindBitsFromEnum(llvm::Value* kindEnum) {
-        llvm::Value* k = builder_.CreateZExtOrTrunc(kindEnum, i64());
-        return builder_.CreateShl(k, 62, "dt.kindbits.enum");
-    }
+    llvm::Value* dtKindBitsFromEnum(llvm::Value* kindEnum);
     // ticks (already masked) combined with kind bits.
-    llvm::Value* dtCompose(llvm::Value* ticks, llvm::Value* kindBits) {
-        return builder_.CreateOr(dtTicksOf(ticks), kindBits, "dt.compose");
-    }
+    llvm::Value* dtCompose(llvm::Value* ticks, llvm::Value* kindBits);
     // per stdlib §2.5 ("CompareTo = tick order (Kind not normalized, matching
     // .NET)"; interim coordinator decision recorded on #7764): DateTime
     // equality, hashing and ordering run on the TICK COUNT, so the kind bits
     // never take part. True for a non-nullable DateTime TypeRef, seen through
     // an active type-parameter binding. Every equality / hash / comparator
     // builder that would otherwise compare the raw i64 word consults this.
-    bool isDateTimeValueRef(const sema::TypeRef* t) const {
-        if (!t) return false;
-        t = resolveTypeParamRef(t);
-        return t && !t->nullable && builtinTypeName(t) == "DateTime";
-    }
+    bool isDateTimeValueRef(const sema::TypeRef* t) const;
 
     // §6.6/§5.2 (#1961): is the compound-assignment/increment target a `char`
     // lvalue? A `char` LHS desugars `c OP= e` to `c := char(c OP e)`, so the
@@ -9348,16 +8088,7 @@ private:
     // an integer / floating-point / `%bz.decimal` scalar is what emitCompoundOp
     // and emitDecimalArith can actually operate on; a nullable record, choice
     // or Guid payload (an aggregate) yields null and takes no lifted path.
-    llvm::Type* nullableValuePayloadTy(llvm::Type* t) {
-        auto* st = llvm::dyn_cast_or_null<llvm::StructType>(t);
-        if (!st || !st->isLiteral() || st->getNumElements() != 2) return nullptr;
-        if (st->getElementType(0) != nullablePrimHasValTy()) return nullptr;
-        llvm::Type* pay = st->getElementType(1);
-        if (pay->isIntegerTy() || pay->isFloatingPointTy() ||
-            pay == runtimeTypes_.decimalStructType())
-            return pay;
-        return nullptr;
-    }
+    llvm::Type* nullableValuePayloadTy(llvm::Type* t);
 
     // §17.6 (#2888): the ONE definition of the implicit right operand of
     // `x++` / `x--` — §17.6, verbatim: "For built-in numeric types, `x++` is
@@ -9404,9 +8135,7 @@ private:
     llvm::Type* nullablePrimHasValTy() { return llvm::Type::getInt8Ty(llvm_); }
     llvm::StructType* nullablePrimStructTy(sema::PrimitiveType pt);
     // Constant null for a nullable primitive: {i8 0, primType 0}
-    llvm::Constant* nullablePrimNull(sema::PrimitiveType pt) {
-        return llvm::ConstantAggregateZero::get(nullablePrimStructTy(pt));
-    }
+    llvm::Constant* nullablePrimNull(sema::PrimitiveType pt);
     // Wrap a primitive value into a nullable: {i8 1, value}
     llvm::Value* wrapNullablePrim(sema::PrimitiveType pt, llvm::Value* val);
     // per §10 / issue #364: is rt a NULLABLE ENUM (a nullable Named TypeRef
@@ -9566,9 +8295,7 @@ private:
     // already recorded for the unit LOCAL slot. Keeping the two-element shape
     // (rather than a tag-only `{i8}`) is what makes the family's existing
     // element-1 reads well-typed for `()?` too. // per §4.7
-    bool isNullableUnitTy(const sema::TypeRef* rt) {
-        return rt && rt->kind == sema::TypeRef::Kind::Unit && rt->nullable;
-    }
+    bool isNullableUnitTy(const sema::TypeRef* rt);
     // fix #1619 / #3095 / §4.7: the one-byte placeholder a UNIT-typed storage
     // slot occupies. `()` lowers to LLVM `void`, which is a valid function
     // RETURN type and not a valid `alloca` / parameter / struct-member type; a
@@ -9668,9 +8395,7 @@ private:
     // Keep this inventory honest when you add a call: an enumeration that
     // claims completeness it does not have is worse than no enumeration, because
     // the next reader stops looking.
-    llvm::Type* unitStorageTy(llvm::Type* ty) {
-        return (ty && ty->isVoidTy()) ? unitPlaceholderTy() : ty;
-    }
+    llvm::Type* unitStorageTy(llvm::Type* ty);
     // A nullable VALUE type — a value primitive (isNullablePrimTy), an enum
     // (isNullableEnumTy), a record (isNullableRecordTy), a CHOICE
     // (isNullableChoiceTy, fix #2447), a value-builtin
@@ -9684,28 +8409,12 @@ private:
     // DateOnly/TimeOnly, {i64,i64} for Guid — or unit's inert placeholder
     // byte). All null/wrap/value-semantics sites key off this combined
     // predicate.
-    bool isNullableValueTy(const sema::TypeRef* rt) {
-        return isNullablePrimTy(rt) || isNullableEnumTy(rt) ||
-               isNullableRecordTy(rt) || isNullableChoiceTy(rt) ||
-               isNullableValueBuiltinTy(rt) ||
-               isNullableValueStructBuiltinTy(rt) || isNullableUnitTy(rt) ||
-               // fix #8232 (stdlib §4.8 / §5, v0.355): the NULLABLE
-               // `DictionaryEntry<K, V>` (synthetic or written) -- §5's
-               // `ElementAtOrNull` forms its `T?` at a dictionary's element
-               // type, and that type has no declaration. See the predicate's
-               // own declaration for why it needs its own term.
-               isNullableDictEntryTy(rt) ||
-               isNullableTextWriterTy(rt) || isNullableI32BuiltinTy(rt);
-    }
+    bool isNullableValueTy(const sema::TypeRef* rt);
     // fix #9797 (stdlib §7.4 / §3.2): `TextReader?` and `Encoding?`, the
     // nullable forms of two built-ins whose non-nullable value is already the
     // i32 (the TextReader descriptor, the Encoding kind tag, fix #7001). A
     // family member of isNullableValueTy, as `TextWriter?` is.
-    bool isNullableI32BuiltinTy(const sema::TypeRef* rt) {
-        return rt && rt->nullable && rt->kind == sema::TypeRef::Kind::Named &&
-               !rt->declaration &&
-               (rt->headName() == "TextReader" || rt->headName() == "Encoding");
-    }
+    bool isNullableI32BuiltinTy(const sema::TypeRef* rt);
     // narrow #7792 (stdlib §2.1 / §7.4, v0.355): `TextWriter?` — the nullable
     // form of the built-in `TextWriter`, whose value is the i32 descriptor of
     // a standard stream (isBuiltinTextWriterTypeRef). It lowers to the same
@@ -9720,30 +8429,21 @@ private:
     // then wrote through descriptor 0 (standard input) instead of the right
     // operand. MEASURED on 1021a84f: `var n: TextWriter? := null;
     // (n ?? Console.Error).WriteLine("ce");` wrote `ce` to fd 0.
-    bool isNullableTextWriterTy(const sema::TypeRef* rt) {
-        return rt && rt->nullable && isBuiltinTextWriterTypeRef(rt);
-    }
+    bool isNullableTextWriterTy(const sema::TypeRef* rt);
     // The tagged struct for a nullable value type (prim, enum, or record). For
     // an enum the value slot is the underlying integer (i32 — CG44); for a record
     // (§9.4 / issue #416) it is the bare record struct (recordStruct). Defined in
     // LlvmBackend_Layout.cpp where recordStruct is available.
     llvm::StructType* nullableValueStructTy(const sema::TypeRef* rt);
     // Constant null for a nullable value type: {i8 0, T 0}.
-    llvm::Constant* nullableValueNull(const sema::TypeRef* rt) {
-        return llvm::ConstantAggregateZero::get(nullableValueStructTy(rt));
-    }
+    llvm::Constant* nullableValueNull(const sema::TypeRef* rt);
     // fix #3095 / §4.7 (v0.252): the PRESENT value of `()?` — `{i8 1, i8 0}`.
     // A Constant rather than an `insertvalue` pair so it is equally usable at a
     // field/global initializer and mid-body; the payload byte is inert (there
     // is exactly one unit value, so nothing distinguishes byte patterns — see
     // isNullableUnitTy). The `null` value is nullableValueNull's all-zero
     // constant, exactly as for every other nullable value type.
-    llvm::Constant* nullableUnitPresent(const sema::TypeRef* rt) {
-        auto* st = nullableValueStructTy(rt);
-        return llvm::ConstantStruct::get(
-            st, {llvm::ConstantInt::get(nullablePrimHasValTy(), 1),
-                 llvm::ConstantInt::get(unitPlaceholderTy(), 0)});
-    }
+    llvm::Constant* nullableUnitPresent(const sema::TypeRef* rt);
     // Wrap a plain value (primitive or enum integer) into a nullable: {i8 1, v}.
     // §5.1 / §5.2 (#743): materialize the bz_decimal for an integer source into
     // `outSlot`, honouring UNSIGNED source types. A `ulong` above long.MaxValue
@@ -9752,33 +8452,7 @@ private:
     // positive) before from_int64. byte/ushort/char are always < int.MaxValue,
     // so the signed i32 path is exact for them.
     void emitIntToDecimal(llvm::Value* v, sema::PrimitiveType p,
-                          llvm::Value* outSlot) {
-        using P = sema::PrimitiveType;
-        auto* voidTy = llvm::Type::getVoidTy(llvm_);
-        if (v->getType()->isIntegerTy(64)) {
-            const char* fn = (p == P::ULong) ? "bz_decimal_from_uint64"
-                                             : "bz_decimal_from_int64";
-            builder_.CreateCall(runtime_.declare(fn, voidTy, {i64(), ptrTy()}),
-                                {v, outSlot});
-            return;
-        }
-        if (p == P::UInt) {
-            llvm::Value* v64 = builder_.CreateZExt(v, i64());
-            builder_.CreateCall(
-                runtime_.declare("bz_decimal_from_int64", voidTy, {i64(), ptrTy()}),
-                {v64, outSlot});
-            return;
-        }
-        llvm::Value* v32 = v;
-        if (!v->getType()->isIntegerTy(32)) {
-            bool uns = (p == P::Byte || p == P::UShort || p == P::Char);
-            v32 = uns ? builder_.CreateZExt(v, i32())
-                      : builder_.CreateSExt(v, i32());
-        }
-        builder_.CreateCall(
-            runtime_.declare("bz_decimal_from_int32", voidTy, {i32(), ptrTy()}),
-            {v32, outSlot});
-    }
+                          llvm::Value* outSlot);
     // #813 / §15.1: wrap a bare inner value (or a null literal) into a
     // nullable-value slot struct `{i8 hasValue, T value}` when the destination
     // LLVM slot type IS such a struct and `v` is not already that struct. This
@@ -9807,29 +8481,7 @@ private:
     // `false` (signed widen) for the many call sites with no natural source
     // expression to derive it from; a caller that has one should pass it.
     llvm::Value* coerceToNullableSlot(llvm::Type* elemTy, llvm::Value* v,
-                                      bool srcUnsigned = false) {
-        auto* st = elemTy ? llvm::dyn_cast<llvm::StructType>(elemTy) : nullptr;
-        if (!st || st->getNumElements() != 2 ||
-            st->getElementType(0) != nullablePrimHasValTy() || !v ||
-            v->getType() == elemTy)
-            return v;
-        if (v->getType()->isPointerTy() &&
-            llvm::isa<llvm::ConstantPointerNull>(v))
-            return llvm::ConstantAggregateZero::get(elemTy);
-        llvm::Value* inner = v;
-        if ((inner->getType()->isIntegerTy() ||
-             inner->getType()->isFloatingPointTy()) &&
-            inner->getType() != st->getElementType(1))
-            inner = coerceNumericToType(inner, st->getElementType(1),
-                                        srcUnsigned);
-        if (inner->getType() == st->getElementType(1)) {
-            llvm::Value* res = builder_.CreateInsertValue(
-                llvm::UndefValue::get(elemTy),
-                llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
-            return builder_.CreateInsertValue(res, inner, {1u});
-        }
-        return v;
-    }
+                                      bool srcUnsigned = false);
 
     // fix #10497 / §7.2 / §14.1 / §3.6 (v0.361): the ONE resolver for a
     // COLLECTION ELEMENT's nullable-VALUE type AT THE CURRENT INSTANTIATION.
@@ -9863,19 +8515,7 @@ private:
     // element, or a parameter with no active binding (the erased template
     // body, whose placeholder carrier `lowerTypeRef` already fixes).
     const sema::TypeRef* nullableElemValueType(const sema::TypeRef* elemTyRef,
-                                                sema::TypeRef& buf) {
-        if (!elemTyRef) return nullptr;
-        if (isNullableValueTy(elemTyRef)) return elemTyRef;
-        // fix #569 / §14.1: a BARE nullable type parameter (`T?`) inside a
-        // monomorphized body — resolve it through the active substitution.
-        if (elemTyRef->nullable &&
-            elemTyRef->kind == sema::TypeRef::Kind::Named &&
-            !elemTyRef->declaration && !genericSubstSemaTy_.empty() &&
-            nullableTypeParamConcrete(elemTyRef, buf) &&
-            isNullableValueTy(&buf))
-            return &buf;
-        return nullptr;
-    }
+                                                sema::TypeRef& buf);
 
     // fix #455 / §4.5, extracted for fix #4579 (§4.6 / §7.2, v0.306): lift a
     // lowered element value `v` into the tagged `{i8 hasValue, T value}` struct
@@ -9896,24 +8536,7 @@ private:
     // second spelling of one rule that narrow #4553 and fix #4571 each declined
     // to introduce in `emitRemoveElementEquality`.
     llvm::Value* ensureNullableElementValue(const sema::TypeRef* elemTyRef,
-                                            llvm::Value* v) {
-        if (!elemTyRef || !v) return v;
-        sema::TypeRef nvBuf;
-        // fix #10497 (§7.2 / §14.1 / §3.6, v0.361): the element's
-        // nullable-VALUE type comes from the ONE resolver
-        // (nullableElemValueType), so this lift and the indexer-set lift
-        // (LlvmBackend_Assign.cpp) resolve the `T?` element the SAME way.
-        const sema::TypeRef* nvTy = nullableElemValueType(elemTyRef, nvBuf);
-        if (!nvTy) return v;
-        llvm::StructType* expected = nullableValueStructTy(nvTy);
-        if (!expected || v->getType() == expected) return v;
-        // (b) a bare pointer: the null literal → the null tagged struct, a
-        // token handle → the present one (fix #8298).
-        if (v->getType()->isPointerTy())
-            return liftBarePointerToNullableValue(nvTy, v);
-        // (a) inner scalar/struct value → {hasValue=1, v}.
-        return wrapNullableValue(nvTy, v);
-    }
+                                            llvm::Value* v);
 
     // fix #8298 (stdlib §6.1, spec §7.2, v0.363): lift a bare POINTER `v` into
     // the tagged carrier of the nullable VALUE type `nvTy`. For every payload
@@ -9927,14 +8550,7 @@ private:
     // a runtime value (`noneTokenHandle`), so it is a present token here and
     // at every `isa<ConstantPointerNull>` carrier-wrap site.
     llvm::Value* liftBarePointerToNullableValue(const sema::TypeRef* nvTy,
-                                                llvm::Value* v) {
-        llvm::StructType* st = nullableValueStructTy(nvTy);
-        if (st && st->getNumElements() == 2 &&
-            st->getElementType(1) == v->getType() &&
-            !llvm::isa<llvm::ConstantPointerNull>(v))
-            return wrapNullableValue(nvTy, v);
-        return nullableValueNull(nvTy);
-    }
+                                                llvm::Value* v);
 
     // fix #8298 (stdlib §6.1, spec §7.2, v0.363): `isCancellationTokenValueTy`
     // is the non-nullable built-in token, a VALUE type whose LLVM value is a
@@ -9946,21 +8562,9 @@ private:
     // from a private constant global holding null is the null handle at run
     // time (the optimiser folds it) while staying distinct from the literal
     // at every compile-time carrier decision.
-    bool isCancellationTokenValueTy(const sema::TypeRef* t) {
-        return t && !t->nullable && builtinTypeName(t) == "CancellationToken";
-    }
+    bool isCancellationTokenValueTy(const sema::TypeRef* t);
 
-    llvm::Value* noneTokenHandle() {
-        static constexpr const char* kName = "bz.ctoken.none";
-        auto* gv = module_->getNamedGlobal(kName);
-        if (!gv) {
-            gv = new llvm::GlobalVariable(
-                *module_, ptrTy(), /*isConstant=*/true,
-                llvm::GlobalValue::PrivateLinkage,
-                llvm::ConstantPointerNull::get(ptrTy()), kName);
-        }
-        return builder_.CreateLoad(ptrTy(), gv, "ctoken.none");
-    }
+    llvm::Value* noneTokenHandle();
 
     // fix #5017 / #5078 (§5.1 "Nullable conversions", v0.307): lift a
     // NULLABLE-VALUE-typed value `v` — the tagged `{i8 hasValue; S}` struct a
@@ -9984,27 +8588,7 @@ private:
     // before ever reaching the shared preamble where #5017's fix lives, so it
     // needs its own call site to the same logic.
     llvm::Value* liftNullableValueToSlot(llvm::Value* v, llvm::Type* slotTy,
-                                        bool srcUnsigned) {
-        auto isTagged = [this](llvm::Type* t) {
-            auto* st = llvm::dyn_cast<llvm::StructType>(t);
-            return st && st->isLiteral() && st->getNumElements() == 2 &&
-                   st->getElementType(0) == nullablePrimHasValTy();
-        };
-        if (!v || !slotTy || v->getType() == slotTy ||
-            !isTagged(v->getType()) || !isTagged(slotTy))
-            return v;
-        llvm::Type* want = slotPayloadTy(slotTy);
-        llvm::Value* srcInner =
-            builder_.CreateExtractValue(v, {1u}, "lift.in");
-        llvm::Value* conv =
-            coerceNumericToType(srcInner, want, srcUnsigned);
-        if (conv->getType() != want) return v;
-        llvm::Value* hasVal =
-            builder_.CreateExtractValue(v, {0u}, "lift.has");
-        llvm::Value* res = builder_.CreateInsertValue(
-            llvm::UndefValue::get(slotTy), hasVal, {0u});
-        return builder_.CreateInsertValue(res, conv, {1u}, "lift.wrap");
-    }
+                                        bool srcUnsigned);
 
     // v0.171 (#1336) — the Try-convention writeback. Every extraction
     // `TryX(out item: T?)` builtin must assign the out slot on BOTH exit paths
@@ -10018,23 +8602,9 @@ private:
     //   storeTryOutValue — write the present form, wrapping a raw non-nullable
     //                       value into `{i8 1, T}` when the slot is the tagged
     //                       struct, else storing the raw value/pointer directly.
-    void storeTryOutNull(llvm::Value* outAddr, llvm::Type* outTy) {
-        builder_.CreateStore(llvm::Constant::getNullValue(outTy), outAddr);
-    }
+    void storeTryOutNull(llvm::Value* outAddr, llvm::Type* outTy);
     void storeTryOutValue(llvm::Value* outAddr, llvm::Type* outTy,
-                          llvm::Value* raw, bool isValTy) {
-        if (isValTy && outTy && outTy->isStructTy()) {
-            auto* nst = llvm::cast<llvm::StructType>(outTy);
-            raw = reinterpretToType(raw, nst->getElementType(1));
-            llvm::Value* res = builder_.CreateInsertValue(
-                llvm::UndefValue::get(nst),
-                llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
-            res = builder_.CreateInsertValue(res, raw, {1u});
-            builder_.CreateStore(res, outAddr);
-        } else {
-            builder_.CreateStore(raw, outAddr);
-        }
-    }
+                          llvm::Value* raw, bool isValTy);
     // stdlib §9.2 / §2.3 (v0.313, #5198): i1 true iff a binary-float parse of the
     // C string `data` yielded a non-finite `val` (double or float) although the
     // input spells a finite number (first char after an optional sign is a digit
@@ -10042,28 +8612,7 @@ private:
     // OverflowException, TryParse / TryToDouble return false. An "inf" / "nan"
     // spelling is excluded (their acceptance is #4890's); underflow is in range,
     // so errno == ERANGE is deliberately not consulted.
-    llvm::Value* emitFloatParseOverflow(llvm::Value* data, llvm::Value* val) {
-        auto* i8 = llvm::Type::getInt8Ty(llvm_);
-        llvm::Value* c0 = builder_.CreateLoad(i8, data, "fpo.c0");
-        llvm::Value* signed_ = builder_.CreateOr(
-            builder_.CreateICmpEQ(c0, llvm::ConstantInt::get(i8, '+')),
-            builder_.CreateICmpEQ(c0, llvm::ConstantInt::get(i8, '-')), "fpo.sg");
-        llvm::Value* off = builder_.CreateZExt(signed_, i64(), "fpo.off");
-        llvm::Value* cp = builder_.CreateGEP(i8, data, {off}, "fpo.cp");
-        llvm::Value* c = builder_.CreateLoad(i8, cp, "fpo.c");
-        llvm::Value* isDigit = builder_.CreateICmpULT(
-            builder_.CreateSub(c, llvm::ConstantInt::get(i8, '0')),
-            llvm::ConstantInt::get(i8, 10), "fpo.dig");
-        llvm::Value* spellsFinite = builder_.CreateOr(
-            isDigit, builder_.CreateICmpEQ(c, llvm::ConstantInt::get(i8, '.')),
-            "fpo.fin");
-        llvm::Type* ty = val->getType();
-        llvm::Value* isInf = builder_.CreateOr(
-            builder_.CreateFCmpOEQ(val, llvm::ConstantFP::getInfinity(ty, false)),
-            builder_.CreateFCmpOEQ(val, llvm::ConstantFP::getInfinity(ty, true)),
-            "fpo.inf");
-        return builder_.CreateAnd(spellsFinite, isInf, "fpo.ovf");
-    }
+    llvm::Value* emitFloatParseOverflow(llvm::Value* data, llvm::Value* val);
 
     // stdlib §9.1 / §9.2 / §9.3 (v0.313, #1810, #5296): the `Parse` /
     // `TryParse` SPAN overloads. `ReadOnlyStringSpan` (stdlib §3.3) is the
@@ -10092,14 +8641,7 @@ private:
     // by the Parse/TryParse arms to pick the span path over the string one
     // (#5296). A genuine `string` operand is always a pointer, never a
     // 3-field struct, so the shape test discriminates the two exactly.
-    static bool isStringSpanValue(llvm::Value* v) {
-        if (!v || !v->getType()->isStructTy()) return false;
-        auto* st = llvm::cast<llvm::StructType>(v->getType());
-        if (st->getNumElements() != 3) return false;
-        return st->getElementType(0)->isPointerTy() &&
-               st->getElementType(1)->isIntegerTy(32) &&
-               st->getElementType(2)->isIntegerTy(32);
-    }
+    static bool isStringSpanValue(llvm::Value* v);
     struct ParseWindow {
         llvm::Value* data = nullptr;  // NUL-terminated bytes to hand the parser
         llvm::Value* str = nullptr;   // a bz.string for the width-aware decimal
@@ -10154,55 +8696,14 @@ private:
     // no special case either: those bytes are outside every one of these ASCII
     // grammars, so the parser stops on them and the NUL check rejects the
     // window — exactly as `int.TryParse("é")` on a `string` is rejected.
-    ParseWindow parseWindow(llvm::Value* v) {
-        ParseWindow w;
-        w.isSpan = isStringSpanValue(v);
-        if (!w.isSpan) {
-            // A `string`: its own buffer, and the string itself for the
-            // width-aware decimal entry.
-            w.data = loadStringData(v);
-            w.str = v;
-            return w;
-        }
-        // The span is a struct VALUE here, so the fields are ExtractValue, not
-        // the StructGEP+Load pair the §3.3 member-call arm uses on its slot.
-        llvm::Value* src = builder_.CreateExtractValue(v, {0u}, "pw.src");
-        llvm::Value* start = builder_.CreateExtractValue(v, {1u}, "pw.st");
-        llvm::Value* len = builder_.CreateExtractValue(v, {2u}, "pw.len");
-        auto* fn = runtime_.declare("bz_str_substring", ptrTy(), {ptrTy(), i64(), i64()});
-        // A fresh +1 string (rc := 1); the caller releases it after the parse.
-        w.str = builder_.CreateCall(
-            fn, {src, builder_.CreateSExt(start, i64(), "pw.st64"),
-                 builder_.CreateSExt(len, i64(), "pw.len64s")}, "pw.str");
-        w.owned = w.str;
-        auto* i8t = llvm::Type::getInt8Ty(llvm_);
-        // Width-1 result: its bytes are the window's code points, NUL-
-        // terminated. Wider: the window carries a non-Latin-1 code point, so
-        // it is not a valid input to any of these ASCII grammars — hand the
-        // byte-oriented parsers an empty string, which they reject on their
-        // own "must advance" test.
-        llvm::Value* latin1 = builder_.CreateICmpEQ(
-            loadStringWidth(w.str), llvm::ConstantInt::get(i8t, 1), "pw.l1");
-        w.data = builder_.CreateSelect(
-            latin1, loadStringData(w.str), emptyCString(), "pw.data");
-        return w;
-    }
+    ParseWindow parseWindow(llvm::Value* v);
     // A shared, immutable, NUL-terminated empty byte string. Used as the parse
     // input for a window that carries a non-Latin-1 code point (#5296):
     // `strtoll("")` / `strtod("")` consume nothing, so the caller's existing
     // "the conversion must advance" test rejects the window exactly as it
     // rejects any other malformed input — no separate rejection path, and the
     // non-ASCII code points are never reinterpreted as bytes.
-    llvm::Value* emptyCString() {
-        // Same shape as the "true"/"false" literals the bool.TryParse arm
-        // builds: a ConstantDataArray global, used as a value it decays to a
-        // pointer to its first element — which is what the byte parsers take.
-        llvm::Constant* emptyStr =
-            llvm::ConstantDataArray::getString(llvm_, "", /*AddNull=*/true);
-        return new llvm::GlobalVariable(
-            *module_, emptyStr->getType(), true,
-            llvm::GlobalValue::PrivateLinkage, emptyStr, ".bz.pw.empty");
-    }
+    llvm::Value* emptyCString();
 
     // §11.8 / stdlib §2.19 (#1470): store a TryParse out-result. The per-type
     // CONCRETE member's out is a BARE value (stdlib §9.1: `out result: int`), so
@@ -10217,41 +8718,13 @@ private:
     // bare-value store landed at offset 0 — the hasValue byte + padding — leaving
     // the value field at offset 4 uninitialized (garbage on force-unwrap).
     void storeTryParseOut(llvm::Value* outAddr, llvm::Type* et,
-                          llvm::Value* value, llvm::Value* ok) {
-        if (auto* st = et ? llvm::dyn_cast<llvm::StructType>(et) : nullptr) {
-            if (st->getNumElements() == 2 &&
-                st->getElementType(0) == nullablePrimHasValTy()) {
-                llvm::Type* innerTy = st->getElementType(1);
-                // Layout-identical record/struct mismatch (monomorphized body)
-                // then any residual numeric-width mismatch — both no-ops when the
-                // parsed value already has the companion's inner type.
-                value = reinterpretToType(value, innerTy);
-                if (value->getType() != innerTy)
-                    value = coerceNumericToType(value, innerTy);
-                llvm::Value* hv =
-                    builder_.CreateZExt(ok, nullablePrimHasValTy(), "tryp.hv");
-                llvm::Value* nv = builder_.CreateInsertValue(
-                    llvm::UndefValue::get(st), hv, {0u});
-                nv = builder_.CreateInsertValue(nv, value, {1u}, "tryp.nv");
-                builder_.CreateStore(nv, outAddr);
-                return;
-            }
-        }
-        builder_.CreateStore(value, outAddr);
-    }
+                          llvm::Value* value, llvm::Value* ok);
     // Is the receiver's element/value sema type a nullable VALUE type? (i.e. a
     // `Stack<int>`/`Dictionary<K,int>`-style value instantiation whose `T?` out
     // slot is the tagged `{i8,T}` struct rather than a nullable pointer.)
     // `genericIdx` selects the element (0) or dictionary value (1) argument.
     bool tryOutIsNullableValue(const sema::TypeRef* recvTy,
-                               std::size_t genericIdx) {
-        if (!recvTy || recvTy->genericArgs.size() <= genericIdx ||
-            !recvTy->genericArgs[genericIdx])
-            return false;
-        sema::TypeRef nn = *recvTy->genericArgs[genericIdx];
-        nn.nullable = true;
-        return isNullableValueTy(&nn);
-    }
+                               std::size_t genericIdx);
 
     // fix #7792 (stdlib §7.4, v0.355): a `TextWriter` value (the i32 stream
     // descriptor) or a `null` literal at a `TextWriter?` FORMAL. That formal
@@ -10260,36 +8733,8 @@ private:
     // bare i32 reached the call (an IR verifier abort). Keyed on the formal's
     // own lowering; returns `v` unchanged for any other shape.
     llvm::Value* wrapTextWriterArgForNullableFormal(const sema::TypeRef* formalTy,
-                                                    llvm::Value* v) {
-        if (!v || !formalTy || !formalTy->nullable ||
-            !isBuiltinTextWriterTypeRef(formalTy))
-            return v;
-        auto* st = llvm::dyn_cast<llvm::StructType>(lowerTypeRef(formalTy));
-        if (!st || st->getNumElements() != 2 ||
-            st->getElementType(0) != nullablePrimHasValTy() ||
-            st->getElementType(1) != i32() || v->getType() == st)
-            return v;
-        if (v->getType()->isPointerTy() && llvm::isa<llvm::ConstantPointerNull>(v))
-            return llvm::ConstantAggregateZero::get(st);
-        if (!v->getType()->isIntegerTy(32)) return v;
-        llvm::Value* res = builder_.CreateInsertValue(
-            llvm::UndefValue::get(st),
-            llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
-        return builder_.CreateInsertValue(res, v, {1u});
-    }
-    llvm::Value* wrapNullableValue(const sema::TypeRef* rt, llvm::Value* val) {
-        auto* st = nullableValueStructTy(rt);
-        // fix #569 / §14.1 / #460: inside a monomorphized body the value slot may
-        // be a SPECIALIZED record struct (`record.Pt$spec0`) while `val` is the
-        // unspecialized `record.Pt` (or vice versa) — layout-identical but a
-        // distinct named LLVM type, which insertvalue rejects. Reinterpret `val`
-        // to the slot type via an alloca round-trip when the layouts match.
-        val = reinterpretToType(val, st->getElementType(1));
-        llvm::Value* res = builder_.CreateInsertValue(
-            llvm::UndefValue::get(st),
-            llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
-        return builder_.CreateInsertValue(res, val, {1u});
-    }
+                                                    llvm::Value* v);
+    llvm::Value* wrapNullableValue(const sema::TypeRef* rt, llvm::Value* val);
     // §23.2/§23.3 (#1168) / §7.1 (#541): coerce an expression-bodied property
     // getter result `v` to the property's declared nullable-VALUE type `declTy`
     // (`int?`, `bool?`, …) — exactly as a method return / lambda body does. When
@@ -10301,46 +8746,17 @@ private:
     // unwrapping it (`??`, `!`) does CreateExtractValue on a non-struct and
     // asserts in LLVM (#1168).
     llvm::Value* wrapNullableGetterResult(const sema::TypeRef* declTy,
-                                          llvm::Value* v) {
-        if (!v || !declTy || !isNullableValueTy(declTy)) return v;
-        auto* expectedSt = nullableValueStructTy(declTy);
-        if (v->getType() == expectedSt) return v;  // already wrapped
-        if (v->getType()->isPointerTy() &&
-            llvm::isa<llvm::ConstantPointerNull>(v))
-            return nullableValueNull(declTy);
-        llvm::Type* payloadTy = expectedSt->getElementType(1);
-        if (v->getType() != payloadTy)
-            v = coerceNumericToType(v, payloadTy);
-        if (v->getType() == payloadTy)
-            v = wrapNullableValue(declTy, v);
-        return v;
-    }
+                                          llvm::Value* v);
     // fix #569 / #460: if `v`'s type differs from `want` but both are
     // layout-identical aggregates (the specialized-vs-unspecialized record-struct
     // mismatch a monomorphized generic body induces), reinterpret `v` to `want`
     // through an alloca round-trip (store as v's type, reload as `want`). Returns
     // `v` unchanged when the types already match or are not safely reinterpretable.
-    llvm::Value* reinterpretToType(llvm::Value* v, llvm::Type* want) {
-        if (!v || !want || v->getType() == want) return v;
-        auto* vSt = llvm::dyn_cast<llvm::StructType>(v->getType());
-        auto* wSt = llvm::dyn_cast<llvm::StructType>(want);
-        if (vSt && wSt && vSt->isLayoutIdentical(wSt)) {
-            llvm::AllocaInst* tmp = entryAlloca(vSt);
-            builder_.CreateStore(v, tmp);
-            return builder_.CreateLoad(wSt, tmp, "nv.reinterp");
-        }
-        return v;
-    }
+    llvm::Value* reinterpretToType(llvm::Value* v, llvm::Type* want);
     // Extract the hasValue field (nonzero = has value, 0 = null) as i1.
-    llvm::Value* nullablePrimHasValue(llvm::Value* nv) {
-        llvm::Value* hv8 = builder_.CreateExtractValue(nv, {0u}, "has.val8");
-        return builder_.CreateICmpNE(hv8,
-            llvm::ConstantInt::get(nullablePrimHasValTy(), 0), "has.val");
-    }
+    llvm::Value* nullablePrimHasValue(llvm::Value* nv);
     // Extract the primitive value field (valid only if hasValue is true).
-    llvm::Value* nullablePrimValue(llvm::Value* nv) {
-        return builder_.CreateExtractValue(nv, {1u}, "nv.val");
-    }
+    llvm::Value* nullablePrimValue(llvm::Value* nv);
 
     // #914 / §7.4 / §12.7: a value-type (primitive) nullable local that sema
     // proved non-null by null-flow narrowing is assignable to / returnable as a
@@ -10366,15 +8782,7 @@ private:
     // there, and ship a reject control asserting the diagnostic TEXT. If no
     // gate exists and cannot be added, leave the ICE -- it is strictly better
     // than a silent miscompile.
-    llvm::Value* unwrapNarrowedNullable(llvm::Value* v, llvm::Type* targetTy) {
-        if (!v || !targetTy) return v;
-        if (auto* st = llvm::dyn_cast<llvm::StructType>(v->getType()))
-            if (st->getNumElements() == 2 &&
-                st->getElementType(0) == nullablePrimHasValTy() &&
-                st->getElementType(1) == targetTy)
-                return nullablePrimValue(v);
-        return v;
-    }
+    llvm::Value* unwrapNarrowedNullable(llvm::Value* v, llvm::Type* targetTy);
 
     // #2614 / §7.4 / §12.7: the same unwrap, applied at a BUILTIN lowering site
     // that needs a bare scalar operand, keyed on the argument expression's own
@@ -10437,20 +8845,9 @@ private:
     // makes": the `ast::Expr` overload now DELEGATES here instead of
     // reimplementing the same two checks.
     llvm::Value* unwrapNarrowedNullableOperand(llvm::Value* v,
-                                               const sema::TypeRef* ty) {
-        if (!v || !ty) return v;
-        auto* st = llvm::dyn_cast<llvm::StructType>(v->getType());
-        if (!st || st->getNumElements() != 2 ||
-            st->getElementType(0) != nullablePrimHasValTy())
-            return v;
-        if (!isNullablePrimTy(ty)) return v;
-        return nullablePrimValue(v);
-    }
+                                               const sema::TypeRef* ty);
     llvm::Value* unwrapNarrowedNullableOperand(llvm::Value* v,
-                                               const ast::Expr* e) {
-        if (!v || !e) return v;
-        return unwrapNarrowedNullableOperand(v, ctx_.exprType(*e));
-    }
+                                               const ast::Expr* e);
 
     llvm::Type* lowerTypeRef(const sema::TypeRef* rt);
 
@@ -10473,20 +8870,12 @@ private:
     //
     // `()?` never needs this: `lowerTypeRef` gives it the tagged `{i8, i8}`
     // optional (isNullableUnitTy), which is an ordinary first-class type.
-    llvm::Type* lowerParamType(const ast::Type* t) {
-        llvm::Type* ty = lowerType(t);
-        // `lowerType(nullptr)` also answers void, but that is "no type node"
-        // (an unannotated parameter), which this substitution must not claim.
-        return t ? unitStorageTy(ty) : ty;
-    }
+    llvm::Type* lowerParamType(const ast::Type* t);
     // The sema-TypeRef face of lowerParamType — used by the imported-signature
     // paths, which reconstruct parameters from `ParameterSymbol::resolvedDeclType`
     // rather than from an AST node. Both faces must substitute identically or a
     // cross-module call is emitted against a mismatched signature.
-    llvm::Type* lowerParamTypeRef(const sema::TypeRef* rt) {
-        llvm::Type* ty = lowerTypeRef(rt);
-        return rt ? unitStorageTy(ty) : ty;
-    }
+    llvm::Type* lowerParamTypeRef(const sema::TypeRef* rt);
 
     // fix #568 / §14.1 / §7.1: coerce a ReturnStmt value `v` to the function's
     // declared nullable-VALUE return type when that type is reached through the
@@ -10669,21 +9058,8 @@ private:
     // the caller's `currentThis_` is restored); the destructor pops otherwise.
     struct ThisReceiverScope {
         ThisReceiverScope(Emitter& e, const sema::TypeSymbol* ts,
-                          const sema::TypeRef* direct = nullptr)
-            : e_(e), depth_(e.thisReceiverFrames_.size()) {
-            // fix-forward #10459: a body of the SAME class lowered inside a
-            // body whose substitution is that class's own (`substIsOwn`) —
-            // a nested getter, an indexer accessor — runs under a
-            // substitution of that class too.
-            const bool own = ts && !direct && e_.selfSubstOwner() == ts;
-            e_.thisReceiverFrames_.push_back({e_.currentFn_, ts, direct, own});
-        }
-        void close() {
-            if (closed_) return;
-            closed_ = true;
-            if (e_.thisReceiverFrames_.size() > depth_)
-                e_.thisReceiverFrames_.resize(depth_);
-        }
+                          const sema::TypeRef* direct = nullptr);
+        void close();
         ~ThisReceiverScope() { close(); }
         ThisReceiverScope(const ThisReceiverScope&) = delete;
         ThisReceiverScope& operator=(const ThisReceiverScope&) = delete;
@@ -10907,17 +9283,7 @@ private:
     // `static` form. Its backing storage is a module-level global (instance
     // auto-properties use field storage); declareStatics allocates it and
     // staticFieldGlobal routes the implicit get/set there.
-    bool isStaticAutoProperty(const sema::Symbol* m) {
-        auto* ps = dynamic_cast<const sema::PropertySymbol*>(m);
-        if (!ps || ps->isIndexer) return false;
-        auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
-        if (!pd || pd->isIndexer ||
-            pd->bodyKind != ast::PropertyBodyKind::Auto)
-            return false;
-        for (auto mod : ps->modifiers)
-            if (mod == "static") return true;
-        return false;
-    }
+    bool isStaticAutoProperty(const sema::Symbol* m);
 
     // fix #2421 (§24/§2.8.2/§2.8.3 rule 4, v0.236): the EventSymbol
     // classification bits the event-dispatch path recovers from
@@ -10942,20 +9308,8 @@ private:
     // vice versa), an itable/struct-layout MISMATCH between the two
     // compilations (the exact class #2420/#2406 caught elsewhere) — so the
     // wire bit is the sole safe source of truth for an imported event.
-    bool eventIsStatic(const sema::EventSymbol* es) {
-        if (!es) return false;
-        if (auto* ed = dynamic_cast<const ast::EventDecl*>(es->decl))
-            return ed->isStatic;
-        if (es->decl != nullptr) return false;  // non-EventDecl decl
-        return ctx_.importedEventIsStatic(es);
-    }
-    bool eventIsAsync(const sema::EventSymbol* es) {
-        if (!es) return false;
-        if (auto* ed = dynamic_cast<const ast::EventDecl*>(es->decl))
-            return ed->isAsync;
-        if (es->decl != nullptr) return false;  // non-EventDecl decl
-        return ctx_.importedEventIsAsync(es);
-    }
+    bool eventIsStatic(const sema::EventSymbol* es);
+    bool eventIsAsync(const sema::EventSymbol* es);
 
     // CG33b: the arrow-getter expression of a computed property, or null
     // (auto-properties, indexers, and block/explicit-accessor getters
@@ -11031,14 +9385,7 @@ private:
         // clause under it a second time (`computeAncestorGenericSubst`).
         ComputedGetterInlineScope(Emitter& e, sema::PropertySymbol* ps,
                                   bool selfReceiver = false,
-                                  bool receiverSubstInstalled = false)
-            : e_(e), self_(e, selfReceiver ? ps : nullptr),
-              recv_(e, ps ? ps->parent : nullptr) {
-            if ((self_.installed_ || receiverSubstInstalled) && ps &&
-                ps->parent && !e_.thisReceiverFrames_.empty())
-                e_.thisReceiverFrames_.back().substIsOwn = true;
-            e_.computedGetterInlining_.push_back(ps);
-        }
+                                  bool receiverSubstInstalled = false);
         ~ComputedGetterInlineScope() { e_.computedGetterInlining_.pop_back(); }
         ComputedGetterInlineScope(const ComputedGetterInlineScope&) = delete;
         ComputedGetterInlineScope& operator=(const ComputedGetterInlineScope&) =
@@ -11446,36 +9793,7 @@ private:
     // storage first (prefix layout), then own. Storage = non-static fields
     // and auto-properties.
     void collectInstanceStorage(const sema::TypeSymbol* t,
-                                std::vector<const sema::Symbol*>& out) {
-        for (const sema::TypeSymbol* b : t->baseTypes) {
-            if (b && b->kind == ast::TypeDeclKind::Class) {
-                collectInstanceStorage(b, out);
-                break;  // a class has at most one base class
-            }
-        }
-        for (const sema::Symbol* m : t->members) {
-            auto* fs = dynamic_cast<const sema::FieldSymbol*>(m);
-            if (fs && !isStaticField(fs)) { out.push_back(m); continue; }
-            // fix #2478 (§9.2/§22.8): isAutoPropertyStorageSymbol (not the bare
-            // decl-dependent hasAstAutoPropertyDecl) so an IMPORTED auto-property
-            // occupies its correct storage slot — see that helper's comment
-            // for the confirmed memory-safety hazard this closes.
-            if (sema::isAutoPropertyStorageSymbol(m, ctx_)) out.push_back(m);
-            // per §24 (#1176): each INSTANCE event declaration (sync
-            // or async) gets a compiler-generated owned backing field of type
-            // EventSource<T> / AsyncEventSource<T>, laid out as a plain `ptr`
-            // slot. Static events (static-init backed) are handled separately in
-            // the staticEventGlobals_ path and must not appear here.
-            if (auto* es = dynamic_cast<const sema::EventSymbol*>(m)) {
-                // fix #2421 (§24/§2.8.2): eventIsStatic, not the bare
-                // decl-dependent `ed->isStatic` — an IMPORTED (decl-null) event
-                // was silently dropped here before, giving it no fieldIndex_
-                // slot so a directly-typed/imported-base event's EventSource
-                // lived at no offset.
-                if (!eventIsStatic(es)) out.push_back(m);
-            }
-        }
-    }
+                                std::vector<const sema::Symbol*>& out);
 
     // CG8/CG15: the LLVM struct for a class's instance, built lazily.
     // Inherited fields come first (prefix layout), then own fields;
@@ -11608,14 +9926,7 @@ private:
     // more than a single layout query (the §22.8 construction sequence, the
     // §28.4 base dispose chain). Returns whether anything was added. The caller
     // owns the save/restore of genericSubst_/genericSubstSemaTy_.
-    bool mergeAncestorGenericSubst(const sema::TypeSymbol* t) {
-        std::unordered_map<std::string_view, llvm::Type*> add;
-        std::unordered_map<std::string_view, const sema::TypeRef*> addSema;
-        if (!ancestorGenericSubstAdditions(t, add, addSema)) return false;
-        for (const auto& [nm, ty] : add) genericSubst_[nm] = ty;
-        for (const auto& [nm, tr] : addSema) genericSubstSemaTy_[nm] = tr;
-        return true;
-    }
+    bool mergeAncestorGenericSubst(const sema::TypeSymbol* t);
 
     // CG29 (§9.4): the LLVM struct backing a record value. Unlike a class,
     // a record has no vtable header — its data fields start at index 0. The
@@ -11737,10 +10048,7 @@ private:
     // type must recognise these two spellings explicitly or silently miss them.
     // (`choiceTypeOf` already carries the same recognition for `case this of`,
     // #2047, and `currentReceiverRecordType` for a record `this`, #1759.)
-    static bool isThisOrBaseExpr(const ast::Expr& e) {
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e);
-        return id && (id->name == "this" || id->name == "base");
-    }
+    static bool isThisOrBaseExpr(const ast::Expr& e);
 
     // §9 / §9.1 (#1759): a record has value semantics — assignment / return /
     // by-value argument copies the struct. Inside a record method `this` lowers
@@ -11766,18 +10074,7 @@ private:
     // synthesis). Auto-equality uses the narrower
     // `collectRecordStorageForEquality` helper below.
     void collectRecordStorage(const sema::TypeSymbol* t,
-                              std::vector<const sema::Symbol*>& out) {
-        for (const sema::Symbol* m : t->members) {
-            auto* fs = dynamic_cast<const sema::FieldSymbol*>(m);
-            if (fs && !isStaticField(fs)) { out.push_back(m); continue; }
-            // fix #2478 (§9.2/§22.8): isAutoPropertyStorageSymbol (not the bare
-            // decl-dependent sema::hasAstAutoPropertyDecl) so an IMPORTED
-            // record's auto-property occupies its correct storage slot —
-            // see that helper's comment (near hasAstAutoPropertyDecl) for the
-            // confirmed memory-safety hazard this closes.
-            if (sema::isAutoPropertyStorageSymbol(m, ctx_)) out.push_back(m);
-        }
-    }
+                              std::vector<const sema::Symbol*>& out);
 
     // §9.2 (v0.307) / fix #4643: the narrower storage order used by the
     // synthesized Equals / GetHashCode. Like `collectRecordStorage`, but
@@ -11792,14 +10089,7 @@ private:
     // returns the kept members in layout order — same physical index as
     // recordStruct would assign them.
     void collectRecordStorageForEquality(const sema::TypeSymbol* t,
-                                         std::vector<const sema::Symbol*>& out) {
-        collectRecordStorage(t, out);
-        out.erase(std::remove_if(out.begin(), out.end(),
-                                 [](const sema::Symbol* m) {
-                                     return memberHasEqualitySkip(m);
-                                 }),
-                  out.end());
-    }
+                                         std::vector<const sema::Symbol*>& out);
 
     // §27.4 (v0.183, #1408): lambda-parameter record destructuring prologue.
     // `structVal` is an already-lowered record struct VALUE (the lambda's
@@ -11927,25 +10217,7 @@ private:
     // ⚠ NOT a stand-alone §8.5 helper: every caller composes it with
     // `spec85QualifiedTypeName`'s `moduleName + "." + name` join, so the
     // spelling stays one literal across all eight §8.5 emission sites.
-    static std::string_view spec85BuiltinModuleName(const sema::TypeSymbol* ts) {
-        if (!ts) return {};
-        // `ts->moduleName` is the user-side path for declared classes
-        // (#1488); a synthetic builtin (`ts->decl == nullptr`, the shape
-        // `SemaContext::builtinClassSym` builds) has an empty `moduleName`,
-        // so the table below is the only authority for it. An IMPORTED user
-        // class has `ts->decl == nullptr` BUT a populated `moduleName`
-        // (#2997), and the `moduleName.empty()` guard above routes THAT
-        // shape through `spec85QualifiedTypeName`'s ordinary user-class
-        // path — never through this lookup.
-        if (!ts->moduleName.empty()) return {};
-        // `name` is the simple identifier; for a generic INSTANTIATION the
-        // head symbol's `name` is the declaration's bare name ("Array",
-        // "Dictionary", …), which is what the table keys on.
-        std::string_view n(ts->name);
-        // Keyword aliases and interface heads have no module path here.
-        if (common::isKeywordAliasBuiltinName(n)) return {};
-        return common::builtinClassModulePathOf(n);
-    }
+    static std::string_view spec85BuiltinModuleName(const sema::TypeSymbol* ts);
 
     // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1): the `Type.FullName`
     // rendering for a reserved built-in class — the `<module>.<name>` form
@@ -11956,12 +10228,7 @@ private:
     // defaults for classes, enums, and non-auto-equality body records)
     // continue to go through `spec85QualifiedTypeName`, which now consults
     // this lookup for the synthetic-builtin population.
-    static std::string spec85BuiltinQualifiedName(const sema::TypeSymbol* ts) {
-        if (!ts) return "";
-        std::string_view mod = spec85BuiltinModuleName(ts);
-        if (mod.empty()) return std::string(ts->name);
-        return std::string(mod) + "." + std::string(ts->name);
-    }
+    static std::string spec85BuiltinQualifiedName(const sema::TypeSymbol* ts);
 
     // fix #3119 (stdlib §2.13 rule 3, v0.252; §8.5's class/enum/body-record
     // default renders per rule 3 — "a generic instantiation renders the head
@@ -11993,142 +10260,7 @@ private:
     // `spec85QualifiedTypeName(ts)` and render the bare head name (no
     // generic args), which the issue acknowledges as a follow-up requiring
     // per-instantiation thunks or a TypeRef threaded to the body emitter.
-    static std::string spec85TypeRefQualifiedName(const sema::TypeRef* rt) {
-        if (!rt) return "";
-        using K = sema::TypeRef::Kind;
-        switch (rt->kind) {
-            case K::Named: {
-                // The head name: prefer the declaration's QUALIFIED name
-                // (handles the builtin-class case via
-                // `spec85BuiltinModuleName`, and — fix #3832 (§8.5 / §11.6,
-                // v0.291; stdlib §2.13 rule 1) — a NESTED type's enclosing
-                // path via `TypeSymbol::qualifiedTypeName()`, which degrades
-                // to the bare name for a top-level declaration); fall back to
-                // the astNode's head when the declaration is null
-                // (transparent alias, aliasResolvedHead, importedName, …).
-                std::string head;
-                std::string_view mod;
-                if (rt->declaration) {
-                    head = rt->declaration->qualifiedTypeName();
-                    // #2934 user-class path: `declaration->moduleName` is
-                    // populated for a real (local or imported) TypeSymbol,
-                    // and is empty for a synthetic builtin (sema-built).
-                    // `spec85BuiltinModuleName` is the table lookup that
-                    // fills the empty case via `common::BuiltinRegistry`.
-                    if (!rt->declaration->moduleName.empty())
-                        mod = rt->declaration->moduleName;
-                    else
-                        mod = spec85BuiltinModuleName(rt->declaration);
-                } else {
-                    // No declaration: keyword-aliased primitive, transparent
-                    // alias, or imported-name fallback. The keyword alias
-                    // renders lowercase per §2.13 rule 2; everything else
-                    // uses the resolved head name as-is.
-                    std::string_view n = !rt->aliasResolvedHead.empty()
-                                              ? rt->aliasResolvedHead
-                                          : !rt->importedName.empty()
-                                              ? rt->importedName
-                                          : rt->headName();
-                    if (common::isKeywordAliasBuiltinName(n)) {
-                        // Rule 2: keyword IS the canonical name, in BOTH
-                        // Name and FullName — render the keyword directly.
-                        // Generic args on a keyword-aliased primitive
-                        // (`Array<int>`) are the HEAD's args, not the
-                        // keyword's; this case has none (`int` has no
-                        // generic parameters, and the spec erases
-                        // top-level nullability at reification).
-                        return std::string(n);
-                    }
-                    head = std::string(n);
-                    // fix #3119 (stdlib §2.13 rule 1): a synthetic
-                    // builtin (`declaration == nullptr`) used as a
-                    // GENERIC ARGUMENT (e.g. `Dictionary<string,
-                    // Array<int>>`) still carries its module path. The
-                    // declaration is null on this shape (no user
-                    // TypeSymbol), so `spec85BuiltinModuleName(ts)` —
-                    // which takes a `TypeSymbol*` — does not apply
-                    // directly; consult the same `common::BuiltinRegistry`
-                    // table by the resolved head name. The keyword-
-                    // alias branch above already returned, so a non-empty
-                    // `n` here is a reserved built-in CLASS head (or a
-                    // user class through the imported-name path, which
-                    // is non-empty in `common::builtinClassModulePathOf`
-                    // and is the same spelling the local-side fix uses).
-                    mod = common::builtinClassModulePathOf(n);
-                }
-                std::string r = mod.empty() ? head : (std::string(mod) + "." + head);
-                // Rule 3: a generic INSTANTIATION renders "<arg1, arg2, …>".
-                // Top-level nullability is erased at reification (the
-                // contract this rendering implements), so we never add a
-                // trailing "?" here for a top-level nullable form — that
-                // shape is unreachable (sema rejects `typeof(T?)` and
-                // `GetType()` over a null is undefined). Nullability INSIDE
-                // a composite IS part of identity and renders.
-                if (!rt->genericArgs.empty()) {
-                    r += "<";
-                    for (std::size_t i = 0; i < rt->genericArgs.size(); ++i) {
-                        if (i) r += ", ";
-                        r += spec85TypeRefQualifiedName(rt->genericArgs[i]);
-                    }
-                    r += ">";
-                }
-                return r;
-            }
-            case K::InlineArray: {
-                // Rule 4: "[N]T" or "[N owned]T?". The element TypeRef
-                // recurses through this helper, so a "[N]List<int>" element
-                // renders as "[N]List<int>".
-                std::string r;
-                r += "[";
-                r += std::to_string(rt->arraySizeValue);
-                if (rt->arrayOwned) r += " owned";
-                r += "]";
-                if (rt->arrayElement) r += spec85TypeRefQualifiedName(rt->arrayElement);
-                if (rt->nullable) r += "?";
-                return r;
-            }
-            case K::Function: {
-                // Rule 5: "(A, B) -> R" — components joined by ", " with
-                // one space around "->"; modifiers (`owned`/borrow kinds) as
-                // written; unit is "()"; function type has no module of its
-                // own (Name and FullName differ only through components).
-                std::string r = "(";
-                for (std::size_t i = 0; i < rt->funcParams.size(); ++i) {
-                    if (i) r += ", ";
-                    r += spec85TypeRefQualifiedName(rt->funcParams[i].type);
-                }
-                r += ") -> ";
-                r += spec85TypeRefQualifiedName(rt->funcReturn);
-                return r;
-            }
-            case K::Unit:
-                return "()";   // Rule 6.
-            case K::Primitive: {
-                // §2.13 rule 2 + rule 3: a primitive type argument renders
-                // as its lowercase keyword (`int`, `string`, …). The
-                // primitive TypeRef carries the kind as an enum (`primitive`,
-                // `nullable`); the keyword spelling is `common::
-                // primitiveBuiltinSpelling` (mirrors the sema-private
-                // `primitiveSpelling`). Nullability INSIDE a composite is
-                // part of identity and renders as a trailing `?` — a
-                // top-level nullable form is reified to its underlying type
-                // (§17.10), so this surface is unreachable in the top-
-                // level position; inside `<…>` it can appear.
-                std::string rp;
-                if (rt->primitive == sema::PrimitiveType::Object) {
-                    rp = "System.Object";
-                } else {
-                    rp = std::string(common::primitiveBuiltinSpelling(
-                        static_cast<int>(rt->primitive)));
-                }
-                if (rt->nullable) rp += "?";
-                return rp;
-            }
-            case K::Error:
-                return "";
-        }
-        return "";
-    }
+    static std::string spec85TypeRefQualifiedName(const sema::TypeRef* rt);
 
     // fix #2934 (spec §8.5, v0.252; stdlib §2.13 `Type.FullName`): the ONE
     // spelling §8.5's three *name-only* `ToString` defaults render — for
@@ -12186,31 +10318,7 @@ private:
     // `enclosingTypePath` is empty there and `qualifiedTypeName()` degrades to
     // the bare name — a synthetic builtin is never nested, so this cannot
     // change any builtin's rendering either.
-    static std::string spec85QualifiedTypeName(const sema::TypeSymbol* ts) {
-        if (!ts) return "";
-        // per §8.5 / stdlib §2.13 rule 1 (v0.350, issue #7680): a stdlib enum the
-        // driver injects as a prelude declaration (DayOfWeek / DateTimeKind in
-        // stdlib §2.5 `System`; SeekOrigin / FileMode / FileAccess in §7 `System.IO`)
-        // is parsed INTO the user's module, so `moduleName` is the user's
-        // module ("M.DayOfWeek"). Its qualified name is its stdlib module's.
-        if (ts->isSynthesizedPrelude && ts->kind == ast::TypeDeclKind::Enum) {
-            bool io = ts->name == "SeekOrigin" || ts->name == "FileMode" ||
-                      ts->name == "FileAccess";
-            return std::string(io ? "System.IO." : "System.") +
-                   ts->qualifiedTypeName();
-        }
-        if (ts->moduleName.empty()) {
-            // Synthetic builtin population — the table lookup fills the
-            // module path for a reserved built-in class; everything else
-            // (keyword aliases, interface heads, imported user classes with
-            // a populated moduleName are not in this branch) keeps the
-            // pre-#3119 bare-name fallback.
-            std::string_view mod = spec85BuiltinModuleName(ts);
-            if (mod.empty()) return ts->qualifiedTypeName();
-            return std::string(mod) + "." + ts->qualifiedTypeName();
-        }
-        return ts->moduleName + "." + ts->qualifiedTypeName();
-    }
+    static std::string spec85QualifiedTypeName(const sema::TypeSymbol* ts);
 
     // §9.1 / §9.3 (#501, #1488): is `rec` a POSITIONAL (or combined-form)
     // record — the §9.1 package that always synthesizes value semantics?
@@ -12239,19 +10347,13 @@ private:
     // #3600 promoted. Now delegates, so codegen and sema share ONE body, not
     // just one contract; the explicit `sema::` qualifier disambiguates from
     // this member function of the same name.
-    bool recordIsPositional(const sema::TypeSymbol* rec) const {
-        return sema::recordIsPositional(rec);
-    }
+    bool recordIsPositional(const sema::TypeSymbol* rec) const;
 
     // §9.1 / §9.2: does `rec` carry the SYNTHESIZED value-semantics package —
     // i.e. does its `ToString` render a field listing rather than a bare name?
     // True for a positional/combined-form record (§9.1, always) and for a body
     // record that satisfies §9.2's auto-equality conditions.
-    bool recordIsAutoBearing(const sema::TypeSymbol* rec) const {
-        if (!rec || rec->kind != ast::TypeDeclKind::Record) return false;
-        return recordIsPositional(rec) ||
-               sema::isAutoEqualityBearingBodyRecord(rec, ctx_);
-    }
+    bool recordIsAutoBearing(const sema::TypeSymbol* rec) const;
 
     // fix #5068 (§9.1 / §9.2 / stdlib §2.9, v0.307): is `ms` the builtin
     // `IEquatable<T>.Equals(other: T)` AND is its implementation on record
@@ -12283,31 +10385,16 @@ private:
     // be folded into it: `isAutoEqualityBearingBodyRecord` returns false for a
     // positional record (it is scoped to BODY records), so negating it alone
     // would qualify every positional head — the exact outcome §8.5 forbids.
-    bool spec85NameOnlyDefaultIsQualified(const sema::TypeSymbol* ts) const {
-        if (!ts) return false;
-        if (ts->kind == ast::TypeDeclKind::Class ||
-            ts->kind == ast::TypeDeclKind::Enum)
-            return true;
-        if (ts->kind != ast::TypeDeclKind::Record) return false;
-        if (recordIsPositional(ts)) return false;
-        return !sema::isAutoEqualityBearingBodyRecord(ts, ctx_);
-    }
+    bool spec85NameOnlyDefaultIsQualified(const sema::TypeSymbol* ts) const;
 
     // The rendered form of §8.5's name-only default for `ts`: qualified for the
     // three bullets above, the bare declared identifier otherwise.
-    std::string spec85NameOnlyDefaultSpelling(const sema::TypeSymbol* ts) const {
-        if (!ts) return "";
-        return spec85NameOnlyDefaultIsQualified(ts)
-                   ? spec85QualifiedTypeName(ts)
-                   : std::string(ts->name);
-    }
+    std::string spec85NameOnlyDefaultSpelling(const sema::TypeSymbol* ts) const;
 
     // §26 (#433): is `ms` an extension method (declared in an `extension`
     // block)? Such a method has no `parent` TypeSymbol; its receiver type is
     // the extension's targetType.
-    static bool isExtensionMethod(const sema::MethodSymbol* ms) {
-        return ms && ms->extensionDecl != nullptr;
-    }
+    static bool isExtensionMethod(const sema::MethodSymbol* ms);
     // fix-forward #9491 (spec §26.5 rule 1; stdlib §5, §4.12, v0.360): is
     // `call` — `recv.m(...)` with `recv` of type `recvTy` — a stdlib §5
     // OPERATOR over a user class that implements `IEnumerable<T>`, rather
@@ -12340,11 +10427,7 @@ private:
     bool isStringExtensionMethod(const sema::MethodSymbol* ms) const;
     // #720: the declaring type of a field/property/method symbol (its `parent`),
     // or null. Used to find the type whose static state to lazily initialize.
-    static const sema::TypeSymbol* memberOwner(const sema::Symbol* sym) {
-        if (auto* ms = dynamic_cast<const sema::MemberSymbol*>(sym))
-            return ms->parent;
-        return nullptr;
-    }
+    static const sema::TypeSymbol* memberOwner(const sema::Symbol* sym);
     // §26.1: the receiver (`this`) representation for an extension method.
     // Returns the LLVM type of the `this` parameter and sets *byPointer to
     // true when `this` is passed as a pointer (class receiver, or a record
@@ -12751,17 +10834,7 @@ private:
     // The SHAPE of the substitution is read exactly where the direct call
     // reads it (LlvmBackend_Calls2.cpp's `emitMethodCall` devirtualization
     // arm), so the two spellings cannot drift.
-    const sema::TypeRef* concreteReceiverType(const sema::TypeRef* recvTy) const {
-        if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
-            recvTy->declaration)
-            return recvTy;
-        if (!recvTy->astNode || !recvTy->astNode->name ||
-            recvTy->astNode->name->parts.size() != 1)
-            return recvTy;
-        auto sit = substSemaFind(recvTy);
-        if (sit == genericSubstSemaTy_.end() || !sit->second) return recvTy;
-        return sit->second;
-    }
+    const sema::TypeRef* concreteReceiverType(const sema::TypeRef* recvTy) const;
 
     // fix #10052-ff1 (§27.6 / §26.5 / §12.4, v0.361): the WITNESS of an
     // INTERFACE member over a VALUE-shaped receiver — a record, a choice or
@@ -12852,21 +10925,7 @@ private:
     // `ensureIfaceCmpThunk` keys its itable slot on
     // (`ifaceMethodIndex_[cmpMs]` is IComparable's own slot index).
     sema::MethodSymbol* selfComparableIfaceCompareTo(
-            const sema::TypeRef* elemTR) {
-        const sema::TypeSymbol* icmpSym =
-            ctx_.builtinInterfaceSym("IComparable");
-        if (!sema::selfComparableIface(ctx_, elemTR, icmpSym)) return nullptr;
-        // The `CompareTo` member is declared on `IComparable` — reached
-        // through the chain or directly, it is the SAME member and the SAME
-        // itable slot.
-        for (sema::Symbol* m : icmpSym->members) {
-            auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-            if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "CompareTo" &&
-                ms->params.size() == 1)
-                return ms;
-        }
-        return nullptr;
-    }
+            const sema::TypeRef* elemTR);
 
     // fix #2768: the `bz_array_sort` comparator thunk for an INTERFACE element
     // type — it dispatches `a.CompareTo(b)` through the §13 itable, exactly as
@@ -12915,71 +10974,19 @@ private:
     // implementing/most-derived class. Returns the most-derived match (walks
     // base-last), so a derived override is preferred over the base declaration.
     sema::PropertySymbol* classPropertyByName(const sema::TypeSymbol* cls,
-                                              std::string_view name) {
-        for (const sema::TypeSymbol* t = cls; t;) {
-            for (sema::Symbol* m : t->members) {
-                auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
-                if (!ps || ps->isIndexer || ps->name != name) continue;
-                bool isStatic = false;
-                for (auto mod : ps->modifiers)
-                    if (mod == "static") { isStatic = true; break; }
-                if (!isStatic) return ps;
-            }
-            t = symbol_queries::baseClassOf(t);
-        }
-        return nullptr;
-    }
+                                              std::string_view name);
 
     // The spelling of a substituted argument, in the form the AST branch of the
     // matching slot key (methodSlotKey when !indexerKey, indexerSlotKey when
     // indexerKey) writes for the same type, so a base key re-spelled with the
     // substitution equals the derived override's key.
-    static std::string slotHeadSpelling(const sema::TypeRef* tr, bool indexerKey) {
-        if (!tr) return "?";
-        if (tr->kind == sema::TypeRef::Kind::Primitive) {
-            switch (tr->primitive) {
-                case sema::PrimitiveType::Bool:    return "bool";
-                case sema::PrimitiveType::Char:    return "char";
-                case sema::PrimitiveType::String:  return "string";
-                case sema::PrimitiveType::Byte:    return "byte";
-                case sema::PrimitiveType::SByte:   return "sbyte";
-                case sema::PrimitiveType::Short:   return "short";
-                case sema::PrimitiveType::UShort:  return "ushort";
-                case sema::PrimitiveType::Int:     return "int";
-                case sema::PrimitiveType::UInt:    return "uint";
-                case sema::PrimitiveType::Long:    return "long";
-                case sema::PrimitiveType::ULong:   return "ulong";
-                case sema::PrimitiveType::Float:   return "float";
-                case sema::PrimitiveType::Double:  return "double";
-                case sema::PrimitiveType::Decimal: return "decimal";
-                case sema::PrimitiveType::Object:  return "Object";
-                default:                           return "?";
-            }
-        }
-        if (!indexerKey && tr->kind == sema::TypeRef::Kind::Named &&
-            tr->declaration && !tr->declaration->name.empty()) {
-            std::string s(tr->declaration->moduleName);
-            s += ".";
-            s += std::string(tr->declaration->name);
-            return s;
-        }
-        std::string_view h = tr->headName();
-        return h.empty() ? std::string("?") : std::string(h);
-    }
+    static std::string slotHeadSpelling(const sema::TypeRef* tr, bool indexerKey);
     // The key text of one parameter whose type is a bare type parameter bound
     // by `subst`: its suffix, head and the closing ".", exactly as the
     // unsubstituted arm writes the same type spelled in the derived class.
     // Empty when `tr` is not such a parameter (the caller writes it as before).
     std::string slotSubstitutedParam(const sema::TypeRef* tr, const SlotSubst* subst,
-                                     bool indexerKey) {
-        if (!subst) return "";
-        SlotResolved r = resolveSlotParam(tr, subst, 0);
-        if (r.type == tr) return "";
-        std::string key = slotGenericArgSuffix(r.type, subst, r.frame);
-        key += slotHeadSpelling(r.type, indexerKey);
-        key += ".";
-        return key;
-    }
+                                     bool indexerKey);
 
     // fix #5122 (§22.6 / §12 / §12.1, v0.307): a vtable-slot key for a METHOD
     // that distinguishes overloads sharing name AND arity but differing in
@@ -13000,184 +11007,7 @@ private:
     // spelling from one that did not (a `?` placeholder), and the arity is
     // preserved (cheap redundancy against the spelling list).
     std::string methodSlotKey(const sema::MethodSymbol* ms,
-                              const SlotSubst* subst = nullptr) {
-        std::string key(ms->name);
-        key += "#";
-        key += std::to_string(ms->params.size());
-        // Local declaration: walk the ast::MethodDecl's params (which carry
-        // the parameter `ast::Type*` directly). Imported/abstracted method:
-        // the AST is null (ModuleLoader reconstructs ParameterSymbols with
-        // `resolvedDeclType`); fall back to that side. Either path produces
-        // the same spelling for a type written identically in source, so a
-        // local override and an imported base method land on the same key.
-        //
-        // SEAM-DEBT: #5202 this class3 read already falls back correctly on
-        // the imported side (the `else` arm below walks ms->params,
-        // populated on both local and imported paths) rather than answering
-        // wrong, but a pure symbol-side read (no AST cast) needs a new
-        // parameter-type-spelling channel on ParameterSymbol — out of scope
-        // for this fix per the audit's "land a family whole" rule.
-        if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
-            // fix #5251 follow-up (§12.1 / §2.8.3 rule 4, v0.313): resolve
-            // each AST parameter type via `ctx_.resolvedType` to get the sema
-            // TypeRef, then spell Named types as `moduleName.name.` — the same
-            // identity the imported path uses. Previously this path spelled bare
-            // name parts (e.g. "Sq." for `Sq`), while the imported path spelled
-            // the resolved declaration's qualified identity (e.g. "SA.Sq."), so
-            // the two paths produced different keys for the same type and slot
-            // sharing broke across the local/imported boundary.
-            for (const auto& p : md->params) {
-                key += "#";
-                const sema::TypeRef* ptr = p.type ? ctx_.resolvedType(*p.type) : nullptr;
-                // fix #6075: a bare base type parameter bound by `subst` is
-                // spelled as its argument (see buildVtable).
-                if (std::string sp = slotSubstitutedParam(ptr, subst, false); !sp.empty()) {
-                    key += sp;
-                    continue;
-                }
-                key += slotGenericArgSuffix(ptr, subst, 0);
-                if (p.type) {
-                    const sema::TypeRef* tr = ctx_.resolvedType(*p.type);
-                    if (tr && tr->kind == sema::TypeRef::Kind::Primitive) {
-                        switch (tr->primitive) {
-                            case sema::PrimitiveType::Bool:    key += "bool";    break;
-                            case sema::PrimitiveType::Char:    key += "char";    break;
-                            case sema::PrimitiveType::String:  key += "string";  break;
-                            case sema::PrimitiveType::Byte:    key += "byte";    break;
-                            case sema::PrimitiveType::SByte:   key += "sbyte";   break;
-                            case sema::PrimitiveType::Short:   key += "short";   break;
-                            case sema::PrimitiveType::UShort:  key += "ushort";  break;
-                            case sema::PrimitiveType::Int:     key += "int";     break;
-                            case sema::PrimitiveType::UInt:    key += "uint";    break;
-                            case sema::PrimitiveType::Long:    key += "long";    break;
-                            case sema::PrimitiveType::ULong:   key += "ulong";   break;
-                            case sema::PrimitiveType::Float:   key += "float";   break;
-                            case sema::PrimitiveType::Double:   key += "double";  break;
-                            case sema::PrimitiveType::Decimal: key += "decimal"; break;
-                            case sema::PrimitiveType::Object:  key += "Object";  break;
-                            default:                           key += "?";       break;
-                        }
-                        key += ".";
-                    } else if (tr && tr->kind == sema::TypeRef::Kind::Named &&
-                               tr->declaration &&
-                               !tr->declaration->name.empty()) {
-                        key += std::string(tr->declaration->moduleName);
-                        key += ".";
-                        key += std::string(tr->declaration->name);
-                        key += ".";
-                    } else if (tr && !tr->headName().empty()) {
-                        for (auto part : tr->headName()) key += part;
-                        key += ".";
-                    } else if (p.type && p.type->name && !p.type->name->parts.empty()) {
-                        // fix-forward #5251 follow-up: ctx_.resolvedType can
-                        // return nullptr (see SemaContext.hpp:122-125 — nullptr
-                        // when the type is not in the resolution cache), so the
-                        // `tr` arm must null-check before reading `headName()`.
-                        // On the unresolved fallback, spell the bare AST the way
-                        // the pre-#5251 path did (concatenated parts, then "."; or
-                        // "?" when there are no parts), so an unresolved param
-                        // keys exactly as before. (§12.1 / §2.8.3 rule 4, v0.313)
-                        for (auto part : p.type->name->parts) {
-                            key += std::string(part);
-                            key += ".";
-                        }
-                    } else {
-                        key += "?";
-                    }
-                } else {
-                    key += "?";
-                }
-            }
-        } else {
-            for (sema::Symbol* p : ms->params) {
-                key += "#";
-                auto* pps = dynamic_cast<sema::ParameterSymbol*>(p);
-                sema::TypeRef* tr = pps ? pps->resolvedDeclType : nullptr;
-                // fix #6075: the imported side of the same substitution.
-                if (std::string sp = slotSubstitutedParam(tr, subst, false); !sp.empty()) {
-                    key += sp;
-                    continue;
-                }
-                key += slotGenericArgSuffix(tr, subst, 0);
-                if (!tr) {
-                    key += "?";
-                } else if (tr->kind == sema::TypeRef::Kind::Primitive) {
-                    // #2545 lesson (see indexerSlotKey): an imported
-                    // parameter's primitive TypeRef has no AST `parts`; map
-                    // the PrimitiveType enum to the same lowercase spelling
-                    // the local-AST path produces, so the imported base and
-                    // the local override agree.
-                    switch (tr->primitive) {
-                        case sema::PrimitiveType::Bool:    key += "bool";    break;
-                        case sema::PrimitiveType::Char:    key += "char";    break;
-                        case sema::PrimitiveType::String:  key += "string";  break;
-                        case sema::PrimitiveType::Byte:    key += "byte";    break;
-                        case sema::PrimitiveType::SByte:   key += "sbyte";   break;
-                        case sema::PrimitiveType::Short:   key += "short";   break;
-                        case sema::PrimitiveType::UShort:  key += "ushort";  break;
-                        case sema::PrimitiveType::Int:     key += "int";     break;
-                        case sema::PrimitiveType::UInt:    key += "uint";    break;
-                        case sema::PrimitiveType::Long:    key += "long";    break;
-                        case sema::PrimitiveType::ULong:   key += "ulong";   break;
-                        case sema::PrimitiveType::Float:   key += "float";   break;
-                        case sema::PrimitiveType::Double:  key += "double";  break;
-                        case sema::PrimitiveType::Decimal: key += "decimal"; break;
-                        case sema::PrimitiveType::Object:  key += "Object";  break;
-                        default:                           key += "?";       break;
-                    }
-                    key += ".";
-                } else if (tr->kind == sema::TypeRef::Kind::Named &&
-                           tr->declaration &&
-                           !tr->declaration->name.empty()) {
-                    // fix #5214 (§12.1 / §2.8.3 rule 4, v0.313): an imported
-                    // parameter whose type is a USER type has `declaration`
-                    // set and no AST node, so `headName()` is empty and the
-                    // key read `?` — while the local-AST path (and the
-                    // exporting module's own layout) spell the type's name.
-                    // MEASURED on e2aa55d0: an importer's `override Take(s:
-                    // Sq)` keyed `Take#1#Sq.` against the imported base's
-                    // `Take#1#?`, took a FRESH slot, and the base slot kept
-                    // the base body (8 for 12); an imported override of an
-                    // imported virtual generic method (`SB.BDrv.VB(b: Box<T>)`
-                    // over `SA.GA.VB`) likewise lost the base slot in a third
-                    // module. Spell the declared name, as the AST path does
-                    // for an unqualified reference.
-                    //
-                    // fix #5251 (§12.1 / §2.8.3 rule 4, v0.313): using only
-                    // `declaration->name` (e.g. "Item") means two distinct
-                    // modules each exporting a class named `Item` produce
-                    // IDENTICAL keys ("Take#1#Item.") for their respective
-                    // overloads, so the vtable assigns them the SAME slot.
-                    // Resolve by also including the declaring module name, per
-                    // §2.8.3 rule 4's program-wide type identity: spell
-                    // `moduleName.name.` so A5.Item and B5.Item produce
-                    // distinct keys "Take#1#A5.Item." and "Take#1#B5.Item.".
-                    // An override written as `override Take(x: A5.Item)` has
-                    // the same TypeRef and produces the same key, so it
-                    // correctly reuses the base's slot.
-                    //
-                    // The `if (!moduleName.empty())` guard was wrong: a type
-                    // symbol's moduleName is ALWAYS set (populated in
-                    // SymbolCollection.cpp during type collection), so the bare
-                    // name path was NEVER taken for any user type — the bug was
-                    // NOT the missing qualifier but the guard itself blocking
-                    // the correct qualified spelling. Unconditionally spell the
-                    // qualifier so importer overrides and inherited overrides
-                    // both produce keys that match the base declaration's key.
-                    key += std::string(tr->declaration->moduleName);
-                    key += ".";
-                    key += std::string(tr->declaration->name);
-                    key += ".";
-                } else if (!tr->headName().empty()) {
-                    for (auto part : tr->headName()) key += part;
-                    key += ".";
-                } else {
-                    key += "?";
-                }
-            }
-        }
-        return key;
-    }
+                              const SlotSubst* subst = nullptr);
 
     // #6074 (§12.1 / §27.8, v0.338): a parameter's slot key must distinguish its
     // generic ARGUMENTS, not only the head name, so the `Array<int>` and
@@ -13191,34 +11021,7 @@ private:
     // override and an imported base agree.
     static std::string slotGenericArgSuffix(const sema::TypeRef* tr,
                                             const SlotSubst* subst = nullptr,
-                                            std::size_t frame = 0) {
-        if (!tr || tr->genericArgs.empty()) return "";
-        std::string s = "<";
-        for (const sema::TypeRef* orig : tr->genericArgs) {
-            if (orig) {
-                // fix #6075: an argument that is a base type parameter bound by
-                // `subst` is spelled as what it is bound to, at any depth.
-                SlotResolved r = resolveSlotParam(orig, subst, frame);
-                const sema::TypeRef* a = r.type;
-                std::string_view h = a->headName();
-                if (h.empty() && a->kind == sema::TypeRef::Kind::Primitive) {
-                    // A primitive argument (`Array<int>`) has no syntactic head
-                    // name on an imported side; spell it as the primitive key.
-                    std::string p = slotHeadSpelling(a, false);
-                    s += p;
-                } else {
-                    s += h.empty() ? std::string("?") : std::string(h);
-                }
-                if (orig->nullable || a->nullable) s += "?";
-                s += slotGenericArgSuffix(a, subst, r.frame);
-            } else {
-                s += "?";
-            }
-            s += ",";
-        }
-        s += ">";
-        return s;
-    }
+                                            std::size_t frame = 0);
 
     // #1080 / §23.4: a vtable-slot key for an INDEXER that distinguishes
     // overloads by their index-parameter signature (two indexers `[i: int]` and
@@ -13227,114 +11030,7 @@ private:
     // index signature → the same key → the override reuses the base's slot
     // (mirrors how #1085 keys method-overload slots by arity).
     std::string indexerSlotKey(const sema::PropertySymbol* ps,
-                               const SlotSubst* subst = nullptr) {
-        std::string key(ps->name);  // ".this"
-        // fix #2545 (§23.4 / §12.1 / §2.8.2 clause 1, v0.236): an abstract
-        // IMPORTED indexer has no ast::PropertyDecl (ModuleLoader's Indexer
-        // case reconstructs `indexerParams` as ParameterSymbols with
-        // `resolvedDeclType`), but the key MUST still include the index-param
-        // TYPE spellings — otherwise the abstract base's key (just ".this")
-        // does NOT match the derived class's override key (".this#int."), and
-        // `buildVtable` invokes the existing assignSlot override reuse exactly
-        // once (key match) so the override gets a NEW slot (slot 8) instead of
-        // reusing the base's (slot 6). The vtable then has BOTH slots — the
-        // base's abstract slot is null (no body), and the override is at a
-        // different offset. The cross-module dispatch through the base slot
-        // lands on null, segfaulting the abstract-typed `b[i]` call. Read
-        // the parameter types from the reconstructed side tables (the same
-        // mirror of #2414's `indexerParamType` fallback) when the AST is
-        // absent, so the abstract base and the concrete derived class's
-        // overrides share the same key across the chain.
-        if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl)) {
-            for (const auto& p : pd->indexerParams) {
-                key += "#";
-                // #6041 (§27.8 / §12.1, v0.338): a type alias is a pure synonym,
-                // so an alias-spelled index parameter (`[e: EA]` with
-                // `type EA := Exception`) keys as its resolved head, not as the
-                // alias name. Spelled-name keys made `[e: EA]` on a base and
-                // `[e: Exception]` on its override differ, so the override got
-                // a new slot and the base body was dispatched. aliasResolvedHead
-                // is the sanctioned alias-transparent head (TypeRef::headName).
-                const sema::TypeRef* atr = p.type ? ctx_.resolvedType(*p.type) : nullptr;
-                // fix #6075: a bare base type parameter bound by `subst` is
-                // spelled as its argument (see buildVtable).
-                if (std::string sp = slotSubstitutedParam(atr, subst, true); !sp.empty()) {
-                    key += sp;
-                    continue;
-                }
-                key += slotGenericArgSuffix(atr, subst, 0);  // #6074
-                if (atr && !atr->aliasResolvedHead.empty()) {
-                    key += std::string(atr->aliasResolvedHead);
-                    key += ".";
-                } else if (p.type && p.type->name && !p.type->name->parts.empty()) {
-                    for (auto part : p.type->name->parts) {
-                        key += std::string(part);
-                        key += ".";
-                    }
-                } else {
-                    key += "?";
-                }
-            }
-        } else {
-            for (sema::Symbol* p : ps->indexerParams) {
-                key += "#";
-                auto* pps = dynamic_cast<sema::ParameterSymbol*>(p);
-                sema::TypeRef* tr = pps ? pps->resolvedDeclType : nullptr;
-                // fix #6075: the imported side of the same substitution.
-                if (std::string sp = slotSubstitutedParam(tr, subst, true); !sp.empty()) {
-                    key += sp;
-                    continue;
-                }
-                key += slotGenericArgSuffix(tr, subst, 0);
-                if (!tr) {
-                    key += "?";
-                } else if (tr->kind == sema::TypeRef::Kind::Primitive) {
-                    // #2545: an imported indexer parameter's type is
-                    // reconstructed as a Primitive TypeRef (no AST, no
-                    // imports). Map the PrimitiveType enum to the same
-                    // lowercase spelling the local AST `parts` iteration
-                    // produces above (the source-keyed spelling — case
-                    // matters, e.g. "int" vs "Int"), so the abstract base's
-                    // key matches the derived class's override key.
-                    switch (tr->primitive) {
-                        case sema::PrimitiveType::Bool:    key += "bool";    break;
-                        case sema::PrimitiveType::Char:    key += "char";    break;
-                        case sema::PrimitiveType::String:  key += "string";  break;
-                        case sema::PrimitiveType::Byte:    key += "byte";    break;
-                        case sema::PrimitiveType::SByte:   key += "sbyte";   break;
-                        case sema::PrimitiveType::Short:   key += "short";   break;
-                        case sema::PrimitiveType::UShort:  key += "ushort";  break;
-                        case sema::PrimitiveType::Int:     key += "int";     break;
-                        case sema::PrimitiveType::UInt:    key += "uint";    break;
-                        case sema::PrimitiveType::Long:    key += "long";    break;
-                        case sema::PrimitiveType::ULong:   key += "ulong";   break;
-                        case sema::PrimitiveType::Float:   key += "float";   break;
-                        case sema::PrimitiveType::Double:  key += "double";  break;
-                        case sema::PrimitiveType::Decimal: key += "decimal"; break;
-                        case sema::PrimitiveType::Object:  key += "Object";  break;
-                        default:                           key += "?";       break;
-                    }
-                    key += ".";
-                } else if (!tr->headName().empty()) {
-                    // headName() returns the alias-transparent head for a
-                    // Named type (the underlying builtin head for an alias,
-                    // the use-site syntactic head for a local Named type, the
-                    // metadata importedName for an imported type). The local
-                    // AST path above iterates over parts with "." separators;
-                    // for an imported/abstracted key this single-head
-                    // shorthand is enough (the override's key, computed
-                    // locally with the same shape, ends in the same head).
-                    for (auto part : tr->headName()) {
-                        key += part;
-                    }
-                    key += ".";
-                } else {
-                    key += "?";
-                }
-            }
-        }
-        return key;
-    }
+                               const SlotSubst* subst = nullptr);
 
     // #1080 / §23.4: the most-derived INDEXER on `cls`'s chain whose index
     // signature matches `proto` (the indexer that introduced the vtable slot).
@@ -13368,24 +11064,7 @@ private:
     // §12.5 / TypeResolution_Checks.cpp's `ifaceIndexerObligations` loop,
     // which is scoped to `curIsIface` only).
     sema::PropertySymbol* classIndexerMatching(const sema::TypeSymbol* cls,
-                                               const sema::PropertySymbol* proto) {
-        if (!proto) return nullptr;
-        const std::string want = indexerSlotKey(proto);
-        for (const sema::TypeSymbol* t = cls; t;) {
-            for (sema::Symbol* m : t->members) {
-                auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
-                if (!ps || !ps->isIndexer) continue;
-                bool isStatic = false;
-                for (auto mod : ps->modifiers)
-                    if (mod == "static") { isStatic = true; break; }
-                if (isStatic || indexerSlotKey(ps) != want) continue;
-                if (!indexerCandidateWireable(ps)) continue;  // keep searching up
-                return ps;
-            }
-            t = symbol_queries::baseClassOf(t);
-        }
-        return nullptr;
-    }
+                                               const sema::PropertySymbol* proto);
 
     // #815 / §9.1: a positional record field generates a public read-only
     // property of the same name, but it is represented as a FieldSymbol (with a
@@ -13394,43 +11073,13 @@ private:
     // through a `where T: IFace` constraint), the same-named positional field is
     // the implementation. Return it so the caller can emit a struct-GEP+load.
     sema::FieldSymbol* classPositionalFieldProperty(const sema::TypeSymbol* cls,
-                                                    std::string_view name) {
-        for (const sema::TypeSymbol* t = cls; t;) {
-            for (sema::Symbol* m : t->members) {
-                auto* fs = dynamic_cast<sema::FieldSymbol*>(m);
-                if (!fs || fs->posParam == nullptr || fs->name != name) continue;
-                bool isStatic = false;
-                for (auto mod : fs->modifiers)
-                    if (mod == "static") { isStatic = true; break; }
-                if (!isStatic) return fs;
-            }
-            t = symbol_queries::baseClassOf(t);
-        }
-        return nullptr;
-    }
+                                                    std::string_view name);
 
     // §24 (#477 B7): the instance EventSymbol named `name` declared on `cls`
     // (or an inherited base class) — the concrete backing-field owner an
     // interface event resolves to on the implementing class. Sync events only.
     const sema::EventSymbol* classEventByName(const sema::TypeSymbol* cls,
-                                              std::string_view name) {
-        for (const sema::TypeSymbol* t = cls; t;) {
-            for (sema::Symbol* m : t->members) {
-                auto* es = dynamic_cast<sema::EventSymbol*>(m);
-                if (!es || es->name != name) continue;
-                // fix #2421 (§24/§2.8.2): eventIsStatic/eventIsAsync, not
-                // the bare decl-dependent bits — an event inherited from an
-                // IMPORTED base (decl-null) was silently never resolved here,
-                // so the implementing class's itable got a null accessor for a
-                // sync imported-base event the exporter did lay out.
-                if (!eventIsStatic(es) && !eventIsAsync(es) &&
-                    fieldIndex_.count(es))
-                    return es;
-            }
-            t = symbol_queries::baseClassOf(t);
-        }
-        return nullptr;
-    }
+                                              std::string_view name);
 
     // §24 (#477 B7): emit (once, cached) a per-class accessor function
     // `ptr bz$<Class>$<Event>$get(ptr this)` that returns the object's backing
@@ -13461,12 +11110,7 @@ private:
     // resolvedDeclType, falls back to resolving declType) — the same
     // resolution order used throughout the widening machinery below and in
     // ensureNullableWideningThunk.
-    sema::TypeRef* paramTypeOf(sema::Symbol* p) {
-        auto* ps = dynamic_cast<sema::ParameterSymbol*>(p);
-        if (!ps) return nullptr;
-        if (ps->resolvedDeclType) return ps->resolvedDeclType;
-        return ps->declType ? ctx_.resolvedType(*ps->declType) : nullptr;
-    }
+    sema::TypeRef* paramTypeOf(sema::Symbol* p);
 
     // #1592 / §12.1: find the INTRODUCING (non-override) virtual declaration
     // for `ms` by walking the base-class chain while the same vtable slot
@@ -13639,14 +11283,7 @@ private:
     // here — folding it in would also have moved it, and the disposal arm's is
     // a separate branch that its own basic-block graph depends on.
     llvm::Value* isIterVtableSelfReferenced(llvm::Value* obj,
-                                            const char* name = "") {
-        // `obj` IS word 0, so the first load is already the vtable and the
-        // second load is that vtable's slot-0 self-reference — `obj` is never
-        // dereferenced twice.
-        llvm::Value* vt = builder_.CreateLoad(ptrTy(), obj);
-        llvm::Value* selfRef = builder_.CreateLoad(ptrTy(), vt);
-        return builder_.CreateICmpEQ(selfRef, vt, name);
-    }
+                                            const char* name = "");
 
     // CG22: the §31.4 built-in exception hierarchy (child → parent).
     static const std::vector<std::pair<const char*, const char*>>&
@@ -13764,9 +11401,7 @@ private:
     void emitThrowSerReadFault(llvm::Value* derPtr);
     llvm::Value* emitExcSerLocationRead(llvm::Value* excObj,
                                         std::string_view member);
-    static bool isExcSerLocationMember(std::string_view m) {
-        return m == "Offset" || m == "Line" || m == "Column";
-    }
+    static bool isExcSerLocationMember(std::string_view m);
 
     // §31.4 / #811: build the CauseChain snapshot for `new Exception(msg, cause)`
     // from the (already-lowered) borrowed `cause` object. Reads the cause's type
@@ -13786,10 +11421,7 @@ private:
 
     // Returns true if `tt` is a Named type with no user declaration, i.e.,
     // one of the built-in exception types (Exception, ArgumentException, …).
-    bool isBuiltinExceptionType(const sema::TypeRef* tt) const {
-        if (!tt || tt->kind != sema::TypeRef::Kind::Named) return false;
-        return tt->declaration == nullptr;  // built-ins have no TypeSymbol
-    }
+    bool isBuiltinExceptionType(const sema::TypeRef* tt) const;
 
     // #405 / §31.4: precise recognizer — `tt` resolves to one of the language-
     // built-in exception types (it has a built-in vtable from
@@ -13800,16 +11432,7 @@ private:
     // exception held as an owned field/local (§28.5 / §28.10): such an object is
     // an ordinary owned heap class instance (§31.1) and must be disposed +
     // reclaimed when the owning slot's lifetime ends.
-    bool isBuiltinExceptionTypeRef(const sema::TypeRef* tt) const {
-        if (!tt || tt->kind != sema::TypeRef::Kind::Named) return false;
-        if (tt->declaration != nullptr) return false;  // built-ins have none
-        // The type NAME comes from the AST node (a TypeRef carries no name of
-        // its own); match it against the built-in exception vtable set.
-        const ast::Type* ty = tt->astNode;
-        if (!ty || !ty->name || ty->name->parts.empty()) return false;
-        return builtinVtable_.find(
-                   std::string(ty->name->parts.back())) != builtinVtable_.end();
-    }
+    bool isBuiltinExceptionTypeRef(const sema::TypeRef* tt) const;
 
     // fix #2971 (§31.4 / §12.1 / §11.3, v0.240): does the member access `ma`
     // read one of the §31.4 header slots the object INHERITS, rather than a
@@ -13842,23 +11465,7 @@ private:
     // access to the PropertySymbol, and this predicate declines it. (#2984
     // makes such a declaration a §12.2 error outright, but the two fixes must
     // each be correct on their own.)
-    bool isInheritedExcSurfaceAccess(const ast::MemberAccessExpr* ma) const {
-        if (!ma || !ma->target) return false;
-        // #6757 (§3.6 rule 2 / §14.2): a bare type-parameter receiver resolves
-        // through the active substitution before the tests below.
-        const sema::TypeRef* rtt =
-            resolveTypeParamRef(ctx_.exprType(*ma->target));
-        if (isBuiltinExceptionTypeRef(rtt)) return true;
-        if (ctx_.exprSymbol(*ma) != nullptr) return false;
-        if (rtt) {
-            return rtt->kind == sema::TypeRef::Kind::Named &&
-                   rtt->declaration != nullptr &&
-                   hasBuiltinExceptionBase(rtt->declaration);
-        }
-        // No receiver type: only `this` / `base`, and only when sema typed the
-        // access (which it does exactly when it resolved it as inherited).
-        return isThisOrBaseExpr(*ma->target) && ctx_.exprType(*ma) != nullptr;
-    }
+    bool isInheritedExcSurfaceAccess(const ast::MemberAccessExpr* ma) const;
 
     // #405 / §28.5: an `owned` field whose type is a BUILTIN exception (e.g.
     // `private owned _e: Exception?;` or a builtin subtype). Built-in exceptions
@@ -13869,23 +11476,7 @@ private:
     //
     // #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
     // type rides ctx_.importedMemberType(fs).
-    bool isOwnedBuiltinExceptionField(const sema::FieldSymbol* fs) {
-        // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
-        // typed as a BUILTIN exception (e.g. `owned e: Exception`, referenced
-        // in a body position). Mirrors isOwnedReferenceField's posParam
-        // branch (#1543); capturedOwnedPrimaryParamType is defined further
-        // below, alongside isCapturedOwnedPrimaryParam — forward-declared use
-        // here is fine since this is a member function of the same class.
-        if (fs->posParam)
-            return isBuiltinExceptionTypeRef(capturedOwnedPrimaryParamType(fs));
-        if (!hasOwnedModifier(fs)) return false;
-        // #662 foundation B: imported field — type from importedMemberType.
-        if (!fs->decl)
-            return isBuiltinExceptionTypeRef(ctx_.importedMemberType(fs));
-        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-        if (!fd || !fd->type) return false;
-        return isBuiltinExceptionTypeRef(ctx_.resolvedType(*fd->type));
-    }
+    bool isOwnedBuiltinExceptionField(const sema::FieldSymbol* fs);
 
     // fix #2830: an `owned` field whose type is a §10 FFI-boundary buffer
     // (`CString` / `WString` / `RawBytes`). These are headerless malloc'd byte
@@ -13918,26 +11509,7 @@ private:
     // `public owned _c: CString` is repaired too (measured cross-module leak
     // in the issue: 420 B / 20 constructions in a loop).
     bool isOwnedFfiBufferField(const sema::FieldSymbol* fs,
-                               bool* isRawBytes = nullptr) const {
-        if (isRawBytes) *isRawBytes = false;
-        // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
-        // typed as a §10 FFI buffer. Mirrors isOwnedReferenceField /
-        // isOwnedBuiltinExceptionField / isOwnedIteratorInterfaceField's
-        // posParam branch — capturedOwnedPrimaryParamType is defined further
-        // below, alongside isCapturedOwnedPrimaryParam; forward-declared use
-        // here is fine since this is a member function of the same class.
-        if (fs->posParam) {
-            const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
-            if (!isFfiBufferTypeRef(pt)) return false;
-            if (isRawBytes) *isRawBytes = (builtinTypeName(pt) == "RawBytes");
-            return true;
-        }
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = declaredFieldTypeRef(fs);
-        if (!isFfiBufferTypeRef(rt)) return false;
-        if (isRawBytes) *isRawBytes = (builtinTypeName(rt) == "RawBytes");
-        return true;
-    }
+                               bool* isRawBytes = nullptr) const;
 
     // #1643 / §28 / §29.7: an `owned` field whose type is a builtin ITERATOR
     // interface (IEnumerable<T> / IOwningEnumerable<T>) — a declaration-less
@@ -13955,22 +11527,7 @@ private:
     // #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
     // type rides ctx_.importedMemberType(fs). Mirrors isOwnedBuiltinException
     // Field's structure (posParam branch from #1543/#1594 included).
-    bool isOwnedIteratorInterfaceField(const sema::FieldSymbol* fs) {
-        // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
-        // typed as IEnumerable<T>/IOwningEnumerable<T>. Mirrors isOwnedReference
-        // Field's posParam branch (#1543); capturedOwnedPrimaryParamType is
-        // defined further below (forward-declared use is fine — same class).
-        if (fs->posParam)
-            return isVtableBackedIteratorFrameType(
-                capturedOwnedPrimaryParamType(fs));
-        if (!hasOwnedModifier(fs)) return false;
-        // #662 foundation B: imported field — type from importedMemberType.
-        if (!fs->decl)
-            return isVtableBackedIteratorFrameType(ctx_.importedMemberType(fs));
-        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-        if (!fd || !fd->type) return false;
-        return isVtableBackedIteratorFrameType(ctx_.resolvedType(*fd->type));
-    }
+    bool isOwnedIteratorInterfaceField(const sema::FieldSymbol* fs);
 
     // fix #2623 / §28.5 / §29.7 / §30.7 (v0.345): the ASYNC sibling of the
     // `isVtableBackedIEnumerableType` shape the sync arm above covers — a
@@ -13991,15 +11548,7 @@ private:
     // discipline #3419 established (and the reason the sync
     // `isVtableBackedIEnumerableType` is NOT widened: that predicate drives
     // the §29.2 `for` desugaring, which is a disjoint lowering path).
-    bool isVtableBackedAsyncEnumeratorType(const sema::TypeRef* rt) {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (rt->genericArgs.empty() || !rt->genericArgs[0]) return false;
-        std::string_view n = builtinTypeName(rt);
-        if (n.empty()) return false;
-        return common::isIterFormatEnumeratorHead(n) &&
-               !common::isSyncIterFormatEnumeratorHead(n);
-    }
+    bool isVtableBackedAsyncEnumeratorType(const sema::TypeRef* rt);
 
     // The two iterator-frame shapes the owned-FIELD disposal admits: the sync
     // iterator format (IEnumerable<T> / IOwningEnumerable<T>) and the async
@@ -14009,10 +11558,7 @@ private:
     // arm or the class arm at RUN TIME (the discriminator answers "is word 0 a
     // REGISTERED vtable?", so a user class implementing the interface takes
     // the class arm and the frame takes the slot-1 arm). // per §29.7, §30.7
-    bool isVtableBackedIteratorFrameType(const sema::TypeRef* rt) {
-        return isVtableBackedIEnumerableType(rt) ||
-               isVtableBackedAsyncEnumeratorType(rt);
-    }
+    bool isVtableBackedIteratorFrameType(const sema::TypeRef* rt);
 
     // #595 / §12 / §31: detect whether a user-defined class or any of its user-
     // class ancestors has a built-in exception type as a direct AST-declared base
@@ -14052,17 +11598,13 @@ private:
     // set there is `common::isBuiltinExceptionName`, i.e. the same
     // `kBuiltinExceptionHierarchy` table `builtinVtable_` is built from
     // (verified name-for-name identical), so this is not a widening.
-    std::string directBuiltinExceptionBase(const sema::TypeSymbol* t) const {
-        return std::string(sema::builtinExceptionBaseOf(t));
-    }
+    std::string directBuiltinExceptionBase(const sema::TypeSymbol* t) const;
 
     // #595: true when `t` (or any user-class ancestor) inherits a built-in
     // exception type.  Used by classStruct / disposedFlagIndex to insert the
     // inherited message-ptr slot so `e.Message` reads the right offset whether
     // `e` is typed as the user class OR as the built-in Exception base.
-    bool hasBuiltinExceptionBase(const sema::TypeSymbol* t) const {
-        return !directBuiltinExceptionBase(t).empty();
-    }
+    bool hasBuiltinExceptionBase(const sema::TypeSymbol* t) const;
 
     // CG22: construct + throw a built-in exception by name, then unwind.
     void emitThrowBuiltin(const char* name);
@@ -14449,13 +11991,7 @@ private:
     // filed the static arm's, #7120 had to repair the static widening AGAIN
     // to make its own new guard correct). One definition, one rule.
     llvm::Value* widenIntParam(const ast::Expr* arg, llvm::Value* v,
-                                const char* signedName, const char* unsignedName) {
-        if (!v) return v;
-        if (v->getType()->isIntegerTy(64)) return v;
-        return typeRefIsUnsigned(ctx_.exprType(*arg))
-            ? builder_.CreateZExt(v, i64(), unsignedName)
-            : builder_.CreateSExt(v, i64(), signedName);
-    }
+                                const char* signedName, const char* unsignedName);
 
     // fix #7106 (§5.1, v0.343): fit an `int`-typed PARAMETER that must land in
     // an i32 SLOT (the span struct's Start/Length are i32 fields) to that slot
@@ -14488,17 +12024,7 @@ private:
     //
     // fix #7169 (§9.6, v0.343): emitter-scope, for the same reason as
     // `widenIntParam` above — the §5.1 widening rules are ONE set.
-    llvm::Value* fitToI32(const ast::Expr* arg, llvm::Value* v) {
-        if (!v || !v->getType()->isIntegerTy()) return v;
-        unsigned w = v->getType()->getIntegerBitWidth();
-        if (w == 32) return v;
-        if (w < 32) {
-            return typeRefIsUnsigned(ctx_.exprType(*arg))
-                ? builder_.CreateZExt(v, i32(), "fit32.z")
-                : builder_.CreateSExt(v, i32(), "fit32.s");
-        }
-        return builder_.CreateTrunc(v, i32(), "fit32.t");
-    }
+    llvm::Value* fitToI32(const ast::Expr* arg, llvm::Value* v);
 
     // fix #7169 (§9.6, §5.1, §28.9, §31.4, v0.343): the ONE place stdlib
     // §9.6's "a negative count/width raises ArgumentOutOfRangeException"
@@ -14534,16 +12060,7 @@ private:
             const ast::Expr* countArg, llvm::Value* countRaw,
             llvm::ArrayRef<llvm::Value*> ownedOnThrow,
             const char* signedName, const char* unsignedName,
-            const char* compareName) {
-        llvm::Value* count64 = widenIntParam(countArg, countRaw, signedName,
-                                             unsignedName);
-        llvm::Value* neg = builder_.CreateICmpSLT(count64,
-                                                  builder_.getInt64(0),
-                                                  compareName);
-        emitGuardThrowReleasingString(neg, "ArgumentOutOfRangeException",
-                                      ownedOnThrow);
-        return count64;
-    }
+            const char* compareName);
 
     // §6.5 / §31.4 (v0.242, #3045): guard a shift's COUNT against its domain
     // `0 .. bitwidth(l)−1` — the width of the LEFT (shifted) operand, since
@@ -15012,36 +12529,7 @@ private:
     // (Named with `declaration == nullptr`, the #490 unspecialized generic-
     // template body that is never executed and for which `reportDroppedTest`
     // deliberately stays silent — warning there would fire on dead code).
-    static bool concreteValueTypeOperand(const sema::TypeRef* rt) {
-        if (!rt) return false;
-        using K = sema::TypeRef::Kind;
-        if (rt->nullable) return false;       // nullable value → existing branch
-        switch (rt->kind) {
-            case K::Primitive:
-                // `string` and `Object` are reference types per §4.6 / §8.1.
-                return rt->primitive != sema::PrimitiveType::String &&
-                       rt->primitive != sema::PrimitiveType::Object;
-            case K::Unit:
-                return true;                   // () is a value type, §4.7
-            case K::InlineArray:
-                // Move-only `[N owned]T` boxes via §8.6's move-only exclusion
-                // and is never the operand of a static-decision candidate the
-                // way non-owning inline arrays are. The size-only comparison
-                // below still yields the correct answer for it (the runtime
-                // tag is irrelevant for a value-typed operand), so admit it.
-                return true;
-            case K::Named:
-                // A bare type parameter (`T` in `Box<T>`) has no declaration;
-                // the unspecialized body never executes (issue #490), so its
-                // `is`/`as` has no concrete answer to produce. A Named value
-                // type is a record/enum/value-builtin — the kinds `isBoxable
-                // ValueType` covers (with the range builtin class sym, #3127)
-                // and the §8.6 general-record/enum/value-builtin rules.
-                return rt->declaration != nullptr;
-            default:
-                return false;                  // Function / Error / unclassified
-        }
-    }
+    static bool concreteValueTypeOperand(const sema::TypeRef* rt);
 
     // fix #3120 (§12.7 / §8.6 / §17.4, v0.252): SHALLOW TypeRef identity, the
     // relation a non-nullable VALUE-type operand's static `is T` decides on.
@@ -15057,39 +12545,7 @@ private:
     // structurally: e.g. an interface target vs a value-typed operand is
     // never identical here, so `int is IFoo` answers false).
     static bool staticTypeIdentical(const sema::TypeRef* a,
-                                    const sema::TypeRef* b) {
-        if (!a || !b) return a == b;
-        if (a->kind != b->kind) return false;
-        using K = sema::TypeRef::Kind;
-        if (a->kind == K::Primitive) return a->primitive == b->primitive;
-        if (a->kind == K::Unit) return true;
-        if (a->kind == K::Named) {
-            // Two declaration-ful Named type refs are identical exactly when
-            // they name the same declaration. A declaration-less Named type
-            // ref (an imported / builtin synthetic head) is matched on its
-            // `importedName` / `astNode->name` head as a stable substitute;
-            // concrete value types the user spells (records, value-builtins,
-            // builtin class syms) all resolve through `declaration`, which is
-            // what the target of an `is T` test reaches.
-            if (a->declaration && b->declaration)
-                return a->declaration == b->declaration;
-            return false;  // mixed or both declarationless — a generic-
-                           // template shape that does not reach here; default
-                           // to non-equal to keep the static decision local.
-        }
-        if (a->kind == K::InlineArray) {
-            // §15.1: size N is part of the type. Ownedness distinguishes
-            // (`[N]T` vs `[N owned]T`); size distinguishes when both fold to
-            // the same N (the #2001 rule); element identity recurses into
-            // staticTypeIdentical.
-            if (a->arrayOwned != b->arrayOwned) return false;
-            if (a->arraySizeValue >= 0 && b->arraySizeValue >= 0 &&
-                a->arraySizeValue != b->arraySizeValue)
-                return false;
-            return staticTypeIdentical(a->arrayElement, b->arrayElement);
-        }
-        return false;
-    }
+                                    const sema::TypeRef* b);
 
     // narrow #4926 (§12.7 / §14, v0.307): generic-ARGUMENT identity for the
     // builtin-collection static-decision branch in `lowerTypeTest`
@@ -15109,22 +12565,7 @@ private:
     // it already decides correctly (Primitive, Unit, InlineArray,
     // declaration-ful Named — records/enums/value-builtins as element types).
     static bool builtinCollectionArgIdentical(const sema::TypeRef* a,
-                                               const sema::TypeRef* b) {
-        if (!a || !b) return a == b;
-        if (a->kind != b->kind) return false;
-        if (a->nullable != b->nullable) return false;
-        if (a->kind == sema::TypeRef::Kind::Named && !a->declaration &&
-            !b->declaration) {
-            if (a->headName() != b->headName()) return false;
-            if (a->genericArgs.size() != b->genericArgs.size()) return false;
-            for (size_t i = 0; i < a->genericArgs.size(); ++i)
-                if (!builtinCollectionArgIdentical(a->genericArgs[i],
-                                                    b->genericArgs[i]))
-                    return false;
-            return true;
-        }
-        return staticTypeIdentical(a, b);
-    }
+                                               const sema::TypeRef* b);
 
     // fix #3090 (§12.7 / §8.6, v0.252): the §12.7 flow-narrowed VALUE type of an
     // identifier read, or nullptr when this read is not one.
@@ -15672,16 +13113,7 @@ private:
     // off. Minted once into the sema arena and cached, so the `.` form, the
     // `?.` mirror and the generic-T redirect all box against ONE spelling of
     // the formal rather than three drifting copies.
-    const sema::TypeRef* universalEqualsFormalTy() {
-        if (!universalEqualsFormalTy_) {
-            sema::TypeRef* t = ctx_.makeTypeRef();
-            t->kind = sema::TypeRef::Kind::Primitive;
-            t->primitive = sema::PrimitiveType::Object;
-            t->nullable = true;  // §8.1 declares `other: Object?`
-            universalEqualsFormalTy_ = t;
-        }
-        return universalEqualsFormalTy_;
-    }
+    const sema::TypeRef* universalEqualsFormalTy();
     const sema::TypeRef* universalEqualsFormalTy_ = nullptr;
 
     // fix #3443: lower the single argument of an `Equals` call this backend
@@ -15729,24 +13161,7 @@ private:
     // with a value-typed argument and a class receiver) stands rather than be
     // traded for a UAF.
     llvm::Value* lowerUniversalEqualsArg(const ast::Expr& argExpr,
-                                         llvm::Value** freshMint = nullptr) {
-        llvm::Value* savedBoxMint = lastBoxMint_;
-        lastBoxMint_ = nullptr;
-        llvm::Value* other = lowerExpr(argExpr);
-        // The save/clear/restore around `boxForTarget` is #2952's discipline:
-        // it keeps THIS argument's mint from leaking into a sibling
-        // `boxForTarget`, or a previous mint into this one.
-        other = boxForTarget(other, universalEqualsFormalTy(), &argExpr);
-        // fix #3480: hand back the box MINTED DURING THIS ARGUMENT'S lowering,
-        // if any — the mint-identity test #2865 established, reused here. It
-        // is the caller's decision whether discharging it is admissible (see
-        // `lowerUniversalEqualsDispatch`); this helper only reports the fact.
-        if (freshMint)
-            *freshMint = (other && lastBoxMint_ && other == lastBoxMint_)
-                             ? other : nullptr;
-        lastBoxMint_ = savedBoxMint;
-        return other;
-    }
+                                         llvm::Value** freshMint = nullptr);
 
     // fix #3480 (§8.6 / §8.3 / §28.9 / §28.3, v0.306): lower `<recv>.Equals(
     // <arg>)` for the sites this backend answers itself — argument boxing,
@@ -15781,13 +13196,7 @@ private:
     void releaseFreshHandleEqualsArg(const ast::Expr& argExpr,
                                      llvm::Value* other);
 
-    bool isKnownBoxReceiverExpr(const ast::Expr* recv) {
-        // Arm (a) reads `pureBoxBindings_`, which describes the body
-        // `collectBoxReleaseEligible` last ran over; the same token check
-        // `lowerLocalDecl` applies to `boxReleaseEligible_`.
-        return knownBoxReceiverShape(recv,
-                                     currentFn_ == boxReleaseEligibleFn_);
-    }
+    bool isKnownBoxReceiverExpr(const ast::Expr* recv);
 
     // fix #4559 / #10438 (§8.1 / §8.3 / §8.6 / §22.6, v0.306 / v0.361): may
     // the TYPED value comparison of a PRIMITIVE receiver take this argument,
@@ -15824,22 +13233,7 @@ private:
     // what a carrier reaches (a null argument answers false there).
     static bool primitiveEqualsArgSameFamily(const sema::TypeRef* argTy,
                                              bool argNullable,
-                                             sema::PrimitiveType recvPrim) {
-        using P = sema::PrimitiveType;
-        auto isFP = [](P p) { return p == P::Double || p == P::Float; };
-        auto isInt = [](P p) {
-            return p == P::Int || p == P::Long || p == P::Short ||
-                   p == P::SByte || p == P::Char || p == P::Bool ||
-                   p == P::UInt || p == P::ULong || p == P::UShort ||
-                   p == P::Byte;
-        };
-        if (argNullable || !argTy ||
-            argTy->kind != sema::TypeRef::Kind::Primitive)
-            return false;
-        if (isFP(recvPrim)) return isFP(argTy->primitive);
-        if (isInt(recvPrim)) return isInt(argTy->primitive);
-        return false;   // §9.3's `decimal` and every other primitive
-    }
+                                             sema::PrimitiveType recvPrim);
 
     // fix #3538 (§8.1 / §8.3 / §8.6, v0.283): does the ARGUMENT's static type
     // settle `valueReceiver.Equals(arg)` at False on its own?
@@ -15862,21 +13256,7 @@ private:
     // `ts`, and the one comparison performed here is `declaration != ts` on the
     // TypeSymbol the resolver already computed.
     bool equalsArgSettlesFalse(const sema::TypeRef* at,
-                               const sema::TypeSymbol* ts) {
-        if (!at || !ts || at->nullable) return false;
-        using K = sema::TypeRef::Kind;
-        if (at->kind == K::Unit) return true;                  // §4.7
-        if (at->kind == K::Primitive)                          // `string` too
-            return at->primitive != sema::PrimitiveType::Object;
-        if (at->kind == K::Named && at->declaration &&
-            at->declaration != ts) {
-            auto k = at->declaration->kind;
-            return k == ast::TypeDeclKind::Record ||
-                   k == ast::TypeDeclKind::Enum ||
-                   k == ast::TypeDeclKind::Choice;
-        }
-        return false;
-    }
+                               const sema::TypeSymbol* ts);
 
     // fix #3556 (§8.1 / §8.3 / §8.6, v0.286): the complement of
     // `equalsArgSettlesFalse` above — does the ARGUMENT's static type identify
@@ -15896,11 +13276,7 @@ private:
     // take the structural-equality path below vs. the run-time
     // `lowerValueSemUniversalEquals` path.
     bool equalsArgIsOwnTypeOrUnresolved(const sema::TypeRef* at,
-                                        const sema::TypeSymbol* ts) {
-        using K = sema::TypeRef::Kind;
-        return !at || (!at->nullable && at->kind == K::Named &&
-                       (at->declaration == ts || !at->declaration));
-    }
+                                        const sema::TypeSymbol* ts);
 
     // fix #3538: the run-time face of the same question — see the definition in
     // LlvmBackend_Calls2.cpp.
@@ -16419,10 +13795,7 @@ private:
     // builtin symbol (`isRangeType`, #6973), never the spelling, so a user
     // `class Range: IEnumerable<int>` keeps the user-class wrap.
     bool isRangeToIEnumerableCoercion(const sema::TypeRef* src,
-                                      const sema::TypeRef* dst) {
-        return isRangeType(src) && !src->nullable &&
-               isVtableBackedIEnumerableType(dst);
-    }
+                                      const sema::TypeRef* dst);
     llvm::Value* drainLazyPipelineToOwnedIEnumerable(
         llvm::Value* lazyVal, const sema::TypeRef* iEnumTy);
 
@@ -17791,12 +15164,7 @@ private:
     // noteCdNonClassThisFn; every other body kind (indexers, destructors,
     // extensions, lambdas, thunks, anything added later) marks.
     std::unordered_set<const llvm::Function*> cdNonClassThisFns_;
-    void noteCdNonClassThisFn(const sema::TypeSymbol* t, llvm::Function* fn) {
-        if (t && fn && (t->kind == ast::TypeDeclKind::Record ||
-                        t->kind == ast::TypeDeclKind::Enum ||
-                        t->kind == ast::TypeDeclKind::Choice))
-            cdNonClassThisFns_.insert(fn);
-    }
+    void noteCdNonClassThisFn(const sema::TypeSymbol* t, llvm::Function* fn);
     bool cdExprMarkable(const ast::Expr& e);
     void noteCdBenignChildren(const ast::Expr& e);
     bool cdMarkableType(const sema::TypeRef* t);
@@ -18013,11 +15381,7 @@ private:
     // Use this at EVERY site that passes a disposer to the runtime so the
     // null-vs-thunk decision lives in exactly one place (the #545 hook).
     llvm::Value* elementDisposerArg(const sema::TypeRef* elemTy,
-                                    bool owningFamily) {
-        llvm::Function* thunk = elementPolicyFor(elemTy, owningFamily).disposerThunk;
-        return thunk ? llvm::cast<llvm::Value>(thunk)
-                     : llvm::ConstantPointerNull::get(ptrTy());
-    }
+                                    bool owningFamily);
 
     // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed half of
     // §28.11's element-slot policy's *runtime-managed reference* row, and the
@@ -18071,9 +15435,7 @@ private:
     // A NULLABLE function type is the same row with the nullability
     // stripped (§3.6's *Nullable forms* rule reads the element category of
     // `V?` as `V`), exactly as the `string?` element is (§3.6, §28.11).
-    bool isFunctionElementSlotType(const sema::TypeRef* el) const {
-        return isFunctionElementTypeRef(el);
-    }
+    bool isFunctionElementSlotType(const sema::TypeRef* el) const;
 
     // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed twin of
     // `isStringElementTypeRef` — is this element a FUNCTION type (a closure /
@@ -18094,10 +15456,7 @@ private:
     // (§3.6's *Nullable forms* rule reads the element category of `V?` as
     // `V`), exactly as the `string?` element is (§3.6, §28.11) — the
     // null-safe retain/release is a no-op on `null`.
-    bool isFunctionElementTypeRef(const sema::TypeRef* rt) const {
-        const sema::TypeRef* r = resolveTypeParamRef(rt);
-        return r && r->kind == sema::TypeRef::Kind::Function;
-    }
+    bool isFunctionElementTypeRef(const sema::TypeRef* rt) const;
 
     // fix #9104 / #9112 (§28.11, v0.359): the collection kinds whose
     // function-element slot reference the collection gives back ITSELF — the
@@ -18138,9 +15497,7 @@ private:
     // above maps to `FnSlotSink::ArrayElement`), and whether that kind is
     // paired is the one predicate every sink's take, give-back and escape
     // relief read (`isFnSlotSinkPaired`, LlvmBackend_FnSlotSink.hpp).
-    static bool isFunctionSlotPairedCollectionName(std::string_view collName) {
-        return isFnSlotSinkPaired(fnSlotSinkForCollectionHead(collName));
-    }
+    static bool isFunctionSlotPairedCollectionName(std::string_view collName);
 
     // #9543 (§28.9 / §28.11, v0.361): the paired-kind test for a function
     // value's SLOT, keyed on its SINK KIND (LlvmBackend_FnSlotSink.hpp): is
@@ -18153,10 +15510,7 @@ private:
     // is typed otherwise (`FnSlotSink::ObjectSlot`: an `Object`-typed slot
     // holding the cell's object view) is unpaired here, and its own pairing
     // commit gives it its slot-type test.
-    bool isFnSlotPaired(FnSlotSink kind, const sema::TypeRef* slotTy) const {
-        if (!isFnSlotSinkPaired(kind)) return false;
-        return isFunctionElementSlotType(slotTy);
-    }
+    bool isFnSlotPaired(FnSlotSink kind, const sema::TypeRef* slotTy) const;
 
     // The paired-kind test for a collection SLOT: is this slot a
     // function-typed shared-reference slot whose reference the collection
@@ -18164,18 +15518,14 @@ private:
     // the element type (resolved inside a monomorphized generic body).
     // #9543: the collection spelling of `isFnSlotPaired`.
     bool isFunctionElementSlotPaired(std::string_view collName,
-                                     const sema::TypeRef* el) const {
-        return isFnSlotPaired(fnSlotSinkForCollectionHead(collName), el);
-    }
+                                     const sema::TypeRef* el) const;
 
     // fix-forward #9104 (§28.11, v0.359): the same test keyed on the
     // collection's TypeRef — `slotCollectionHead`, so the astNode-less
     // factory-result shape (`FrozenArray<T>.From(...)`'s result, whose
     // `headName` is empty) reaches the same arm its take did.
     bool isFunctionElementSlotPaired(const sema::TypeRef* collTy,
-                                     const sema::TypeRef* el) const {
-        return isFunctionElementSlotPaired(slotCollectionHead(collTy), el);
-    }
+                                     const sema::TypeRef* el) const;
 
     // #9543 lane A (§28.9 / §28.11, v0.361): retain every value of the
     // function-valued dictionary `dict` for its slot (a store that filled the
@@ -18201,14 +15551,7 @@ private:
     // `isFnSlotPaired` (a type parameter resolves through the active
     // instantiation). Every store into such a dictionary takes a reference of
     // the slot's own and every release of a value gives it back.
-    bool isDictFnValueSlotPaired(const sema::TypeRef* dictTy) const {
-        if (!dictTy) return false;
-        const FnSlotSink kind =
-            fnSlotSinkForDictionaryHead(slotCollectionHead(dictTy));
-        const std::size_t a = fnSlotSinkElementTypeArg(kind);
-        if (a >= dictTy->genericArgs.size()) return false;
-        return isFnSlotPaired(kind, dictTy->genericArgs[a]);
-    }
+    bool isDictFnValueSlotPaired(const sema::TypeRef* dictTy) const;
 
     // #9543 lane B (§28.9 / §28.11, v0.361; LlvmBackend_FnSlotSink.hpp,
     // `isFnSlotSinkPairedByStamp`): is `collTy` a built-in `Queue<F>`,
@@ -18421,9 +15764,7 @@ private:
     // kind whose slot holds the function value at its function type, so it is
     // `emitFnSlotTake`; this name is the collection-element spelling of it.
     void emitFunctionElementSlotRetain(const ManagedValue& mv,
-                                       const ast::Expr* arg) {
-        emitFnSlotTake(mv, arg);
-    }
+                                       const ast::Expr* arg);
 
     // fix #10774 (§28.11 / §28.9 / §4.15, v0.361): the RUNTIME-MANAGED-
     // REFERENCE element-slot STORE — §28.11's element-slot policy's store
@@ -18532,20 +15873,7 @@ private:
     // which is exactly the pre-#2608 behaviour.
     void stampOwningElemDisposer(llvm::Value* arr,
                                  const sema::TypeRef* elemTy,
-                                 bool owning) {
-        if (!arr || !owning) return;
-        // #816: inside a specialized body the element may still be a generic
-        // parameter — resolve it so elementPolicyFor can build the thunk (a
-        // no-op outside a substitution).
-        llvm::Function* d =
-            elementPolicyFor(resolveTypeParamRef(elemTy), /*owningFamily=*/true)
-                .disposerThunk;
-        if (!d) return;   // value/unknown elements: nothing to run
-        auto* setFn = runtime_.declare("bz_array_set_elem_disposer",
-                                       llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), ptrTy()});
-        builder_.CreateCall(setFn, {arr, d});
-    }
+                                 bool owning);
 
     // fix #6519 (§28.11 / stdlib §4.7, v0.338): the bz_llist_t twin, for
     // `OwningLinkedList<T>`'s construction sites. Same invariant as the array
@@ -18558,17 +15886,7 @@ private:
     // over-disposed by a consulting free site.
     void stampOwningLlistElemDisposer(llvm::Value* list,
                                       const sema::TypeRef* elemTy,
-                                      bool owning) {
-        if (!list || !owning) return;
-        llvm::Function* d =
-            elementPolicyFor(resolveTypeParamRef(elemTy), /*owningFamily=*/true)
-                .disposerThunk;
-        if (!d) return;   // value/unknown elements: nothing to run
-        auto* setFn = runtime_.declare("bz_llist_set_elem_disposer",
-                                       llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), ptrTy()});
-        builder_.CreateCall(setFn, {list, d});
-    }
+                                      bool owning);
 
     // #362 / stdlib §4.5: a module-level `void(void*)` thunk that runs an
     // owning collection element's destructor via dynamic dispatch (vtable
@@ -18667,42 +15985,7 @@ private:
     // that decides when a bulk bz_array_retain_strings is needed. isStringElementArray
     // was deleted (batch 4) since its only use was this helper.
     void emitArrayRetainStringsIfStringArray(const sema::TypeRef* collTy,
-                                             llvm::Value* arr) {
-        if (!arr || !collTy) return;
-        // fix-forward #6776 (§2.5, v0.340): an IMPORTED `Array<string>`
-        // (astNode-less, head in `importedName`) must be retained too. A
-        // syntax-backed TypeRef keeps its literal `parts[0]` read.
-        std::string_view cn =
-            collTy->astNode
-                ? (collTy->astNode->name && !collTy->astNode->name->parts.empty()
-                       ? collTy->astNode->name->parts[0]
-                       : std::string_view{})
-                : collTy->headName();
-        if (cn != "Array" && cn != "Stack" && cn != "Queue") return;
-        if (collTy->genericArgs.empty() || !collTy->genericArgs[0]) return;
-        const sema::TypeRef* el = collTy->genericArgs[0];
-        // fix #9064 / §3.6 / §28.9 / §28.11 (v0.359): a `string?` element is
-        // the same §28.11 *runtime-managed reference* row as a `string` one
-        // (§3.6's *Nullable forms* rule reads the element category of `V?` as
-        // `V`, nullability stripped), so a copied / materialized `Array<string?>`
-        // co-owns a +1 per element exactly as `Array<string>` does — matching
-        // the per-element release its later free/dispose issues. `null` is the
-        // null-safe retain no-op. The `!nullable` gate that excluded it left
-        // the copied array ALIASING its source's strings (no +1 of its own).
-        // per §28.11 v0.135: RuntimeManaged AND specifically `string` (not fn type).
-        ElementPolicy pol = elementPolicyFor(el, /*owningFamily=*/false);
-        if (pol.cat != ElementPolicy::Category::RuntimeManaged) return;
-        // fix #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the bulk retain
-        // is the TAKE half of the pair (the copy's free is the release half),
-        // so it must read the SAME element type the release reads: the
-        // SUBSTITUTED one for the ARRAY family (the kind whose slot lifecycle
-        // is paired), the declaration-site one for the kinds whose removal
-        // path does not release (the STACK / QUEUE, issue #8453).
-        if (!isStringElementSlotPaired(cn, el)) return;
-        auto* fn = runtime_.declare("bz_array_retain_strings",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {arr});
-    }
+                                             llvm::Value* arr);
 
     // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed twin of
     // `emitArrayRetainStringsIfStringArray` — a function type is the same
@@ -18720,16 +16003,7 @@ private:
     // It is a SEPARATE helper rather than a branch inside the string one so
     // that each helper keeps ONE derivation of its own row's rule.
     void emitArrayRetainClosuresIfFunctionArray(const sema::TypeRef* collTy,
-                                                llvm::Value* arr) {
-        if (!arr || !collTy) return;
-        if (collTy->genericArgs.empty() || !collTy->genericArgs[0]) return;
-        const sema::TypeRef* el = collTy->genericArgs[0];
-        // fix-forward #9104: the one paired-kind test (every array-backed head).
-        if (!isFunctionElementSlotPaired(collTy, el)) return;
-        auto* fn = runtime_.declare("bz_array_retain_closures",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {arr});
-    }
+                                                llvm::Value* arr);
 
     // #401 / stdlib §4.8 + language spec §3.2 / §9: a standalone `void(void*)`
     // thunk that just `free`s the pointer (null-safe), with NO destructor /
@@ -18882,12 +16156,7 @@ private:
     std::unordered_map<const sema::TypeSymbol*, llvm::Function*>
         disposerReclaimFns_;
 
-    static bool hasOwnedModifier(const sema::FieldSymbol* fs) {
-        for (auto mod : fs->modifiers) {
-            if (mod == "owned") return true;
-        }
-        return false;
-    }
+    static bool hasOwnedModifier(const sema::FieldSymbol* fs);
 
     // §28.5: if `fs` is an `owned` field whose declared type is a generic type
     // PARAMETER of its enclosing class (`private owned _slot: T`), and there is
@@ -18906,36 +16175,7 @@ private:
     // #662 foundation B: for IMPORTED fields (fs->decl == nullptr), the field's
     // declared type is in ctx_.importedMemberType(fs) and the param name is in
     // that TypeRef's importedName (set by the loader when declaration == nullptr).
-    const sema::TypeRef* ownedTypeParamConcreteType(const sema::FieldSymbol* fs) {
-        if (!hasOwnedModifier(fs)) return nullptr;
-        if (genericSubstSemaTy_.empty()) return nullptr;
-        // #662 foundation B / §28.5: imported field — type in importedMemberType.
-        if (!fs->decl) {
-            const sema::TypeRef* rt = ctx_.importedMemberType(fs);
-            if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
-                rt->declaration != nullptr)
-                return nullptr;
-            // The param name rides importedName for loader-reconstructed TypeRefs
-            // whose declaration is null (generic-param references have no user
-            // TypeSymbol, so lookupNamed returns null and the loader records the
-            // raw name in importedName — see ModuleLoader.cpp convert(), §2.5).
-            if (rt->importedName.empty()) return nullptr;
-            auto it = genericSubstSemaTy_.find(rt->importedName);
-            return it != genericSubstSemaTy_.end() ? it->second : nullptr;
-        }
-        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-        if (!fd || !fd->type) return nullptr;
-        auto* rt = ctx_.resolvedType(*fd->type);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
-            rt->declaration != nullptr)
-            return nullptr;
-        if (!rt->astNode || !rt->astNode->name ||
-            rt->astNode->name->parts.size() != 1)
-            return nullptr;
-        if (!mayNameBoundTypeParam(rt)) return nullptr;  // fix #8174 (§14.1)
-        auto it = genericSubstSemaTy_.find(rt->astNode->name->parts[0]);
-        return it != genericSubstSemaTy_.end() ? it->second : nullptr;
-    }
+    const sema::TypeRef* ownedTypeParamConcreteType(const sema::FieldSymbol* fs);
 
     // Saved state from `setupReceiverGenericSubst`: both the LLVM-type map
     // (`genericSubst_`) AND the sema-type map (`genericSubstSemaTy_`) must
@@ -18983,32 +16223,7 @@ private:
     // declared type rides ctx_.importedMemberType(fs); the param name is in that
     // TypeRef's importedName when declaration == nullptr (loader sets it from the
     // raw namedName when lookupNamed returns null — see ModuleLoader.cpp, §2.5).
-    bool isOwnedTypeParamFieldShape(const sema::FieldSymbol* fs) {
-        if (!hasOwnedModifier(fs)) return false;
-        if (!fs->parent) return false;
-        // #662 foundation B: imported field — type and param name from side table.
-        if (!fs->decl) {
-            const sema::TypeRef* rt = ctx_.importedMemberType(fs);
-            if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
-                rt->declaration != nullptr || rt->importedName.empty() ||
-                !rt->genericArgs.empty())
-                return false;
-            std::string_view pname = rt->importedName;
-            for (const sema::Symbol* gp : fs->parent->genericParams)
-                if (gp && gp->name == pname) return true;
-            return false;
-        }
-        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-        if (!fd || !fd->type) return false;
-        const ast::Type* ty = fd->type.get();
-        if (!ty->name || ty->name->parts.size() != 1 ||
-            !ty->genericArgs.empty())
-            return false;
-        std::string_view pname = ty->name->parts[0];
-        for (const sema::Symbol* gp : fs->parent->genericParams)
-            if (gp && gp->name == pname) return true;
-        return false;
-    }
+    bool isOwnedTypeParamFieldShape(const sema::FieldSymbol* fs);
 
     // #816 / §28.5/§28.11: is `fs` an `owned` generic OWNING-collection field
     // (OwningArray<T> / OwningStack<T> / OwningQueue<T> / OwningLinkedList<T> /
@@ -19020,37 +16235,7 @@ private:
     // elements leak unless the disposer is emitted with the substitution active.
     // A borrowing `owned Array<T>` field (frees the backing, borrows elements) is
     // intentionally excluded: its elements are never disposed regardless of T.
-    bool isOwnedTypeParamCollectionField(const sema::FieldSymbol* fs) {
-        const sema::TypeRef* collTy = ownedCollectionFieldType(fs);
-        if (!collTy || !collTy->astNode || !collTy->astNode->name ||
-            collTy->astNode->name->parts.empty())
-            return false;
-        // Owning families (name prefixed "Owning") dispose their elements.
-        if (!common::isOwningPrefixedName(collTy->astNode->name->parts[0])) return false;
-        // OwningDictionary owns its V value (genericArgs[1]); the ordered/set
-        // families own their single element (genericArgs[0]).
-        bool isDict = isDictTypeName(collTy);
-        const sema::TypeRef* elem =
-            isDict ? (collTy->genericArgs.size() > 1 ? collTy->genericArgs[1]
-                                                     : nullptr)
-                   : (!collTy->genericArgs.empty() ? collTy->genericArgs[0]
-                                                    : nullptr);
-        if (!elem || elem->kind != sema::TypeRef::Kind::Named ||
-            elem->declaration)
-            return false;
-        std::string_view pname;
-        if (elem->astNode && elem->astNode->name &&
-            elem->astNode->name->parts.size() == 1)
-            pname = elem->astNode->name->parts[0];
-        else if (!elem->importedName.empty())
-            pname = elem->importedName;
-        else
-            return false;
-        if (!fs->parent) return false;
-        for (const sema::Symbol* gp : fs->parent->genericParams)
-            if (gp && gp->name == pname) return true;
-        return false;
-    }
+    bool isOwnedTypeParamCollectionField(const sema::FieldSymbol* fs);
 
     // CG18 / §28.5: an `owned` field that must be disposed dynamically through
     // the held object's vtable. Two cases:
@@ -19131,9 +16316,7 @@ private:
     // condition, verbatim, per #3205) share ONE body. See that header's
     // fix-#3634 comment for the fact/mechanism argument settling why the
     // shared body lives in `common` rather than only here.
-    static bool isCapturedOwnedPrimaryParam(const sema::FieldSymbol* fs) {
-        return common::isCapturedOwnedPrimaryParam(fs);
-    }
+    static bool isCapturedOwnedPrimaryParam(const sema::FieldSymbol* fs);
 
     // §22.10 (v0.180) / #1594: the resolved declared type of a captured `owned`
     // primary-ctor parameter (isCapturedOwnedPrimaryParam(fs)), or null when
@@ -19143,11 +16326,7 @@ private:
     // exception owned-field predicates below, mirroring the class/interface
     // branch isOwnedReferenceField already has (#1543).
     const sema::TypeRef* capturedOwnedPrimaryParamType(
-        const sema::FieldSymbol* fs) const {
-        if (!isCapturedOwnedPrimaryParam(fs) || !fs->posParam->type)
-            return nullptr;
-        return ctx_.resolvedType(*fs->posParam->type);
-    }
+        const sema::FieldSymbol* fs) const;
 
     // fix #8118 (§28.1 / §8.1 / §28.5, v0.355): an `owned` FIELD whose
     // declared type is `Object` (or `Object?`).
@@ -19168,44 +16347,12 @@ private:
     // is read through `ownedTypeParamConcreteType`, the same substitution
     // lookup `isOwnedReferenceField`'s own generic arm uses (§28.5's
     // per-instantiation field rule).
-    bool isOwnedObjectField(const sema::FieldSymbol* fs) {
-        if (fs->posParam) {
-            // §22.10 (v0.180): a captured `owned` primary-ctor parameter. Its
-            // type rides `posParam->type` (fs->decl is the owning TypeDecl,
-            // not a FieldDecl) — the same source `isOwnedReferenceField`'s own
-            // posParam branch reads, and the same helper
-            // (`capturedOwnedPrimaryParamType`) the Shared/Weak / collection
-            // owned-field predicates read.
-            const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
-            return pt && pt->kind == sema::TypeRef::Kind::Primitive &&
-                   pt->primitive == sema::PrimitiveType::Object;
-        }
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = declaredFieldTypeRef(fs);
-        if (!rt) return false;
-        if (rt->kind == sema::TypeRef::Kind::Primitive)
-            return rt->primitive == sema::PrimitiveType::Object;
-        // (b) §28.5: a generic type-parameter field — classify by the concrete
-        // substituted type of the current instantiation.
-        if (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration) {
-            const sema::TypeRef* concr = ownedTypeParamConcreteType(fs);
-            return concr && concr->kind == sema::TypeRef::Kind::Primitive &&
-                   concr->primitive == sema::PrimitiveType::Object;
-        }
-        return false;
-    }
+    bool isOwnedObjectField(const sema::FieldSymbol* fs);
 
     // The declared type of a field, local or imported (#662 foundation B,
     // §28.5): an imported field has no `decl`, so its type rides
     // `ctx_.importedMemberType`. Null when neither source has one.
-    const sema::TypeRef* declaredFieldTypeRef(const sema::FieldSymbol* fs) const {
-        if (!fs->decl) return ctx_.importedMemberType(fs);
-        // SEAM-ACCESSOR: the both-sources accessor; the `!fs->decl` arm above
-        // answers the imported case, so this FieldDecl read is local-only.
-        auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-        if (!fd || !fd->type) return nullptr;
-        return ctx_.resolvedType(*fd->type);
-    }
+    const sema::TypeRef* declaredFieldTypeRef(const sema::FieldSymbol* fs) const;
 
     // fix #7987 (§28.1 / §28.4 step 2 / §28.5, v0.357): the DECLARATION-LESS
     // built-in interface heads `IDisposable` / `IAsyncDisposable` — the §28.5
@@ -19258,75 +16405,9 @@ private:
     // (#662 foundation B: an imported field's TypeRef has no astNode; the
     // loader records the raw name in `importedName`) — the same both-sources
     // read every sibling builtin-field predicate uses.
-    static bool isDisposableInterfaceHeadType(const sema::TypeRef* t) {
-        if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
-        if (t->declaration) return false;
-        std::string_view n = builtinTypeName(t);
-        return n == "IDisposable" || n == "IAsyncDisposable";
-    }
+    static bool isDisposableInterfaceHeadType(const sema::TypeRef* t);
 
-    bool isOwnedReferenceField(const sema::FieldSymbol* fs) {
-        // §22.10 (v0.180): a captured `owned` primary-ctor parameter. Its type
-        // rides `posParam->type` (fs->decl is the owning TypeDecl, not a
-        // FieldDecl), so the FieldDecl-based extraction below never matches it.
-        if (fs->posParam) {
-            if (!isCapturedOwnedPrimaryParam(fs) || !fs->posParam->type)
-                return false;
-            const sema::TypeRef* pt = ctx_.resolvedType(*fs->posParam->type);
-            if (!pt || pt->kind != sema::TypeRef::Kind::Named)
-                return false;
-            // fix #7987 (§28.1 / §28.4 step 2 / §28.5, v0.357): the captured
-            // `owned` primary-ctor parameter typed at a declaration-less
-            // disposal head (`class H(owned d: IDisposable)`) — the capture
-            // field is an owned field of the class, so §28.4 step 2 disposes
-            // it exactly like a declared one. Before this arm the capture slot
-            // was skipped (the `!pt->declaration` test below rejected it) and
-            // the value leaked. The OTHER declaration-less params (a generic
-            // param / Shared / a collection) keep the pre-existing narrower
-            // obligation — never a double-free, at worst the pre-v0.180 leak.
-            if (!pt->declaration) return isDisposableInterfaceHeadType(pt);
-            auto pk = pt->declaration->kind;
-            return pk == ast::TypeDeclKind::Class ||
-                   pk == ast::TypeDeclKind::Interface;
-        }
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = declaredFieldTypeRef(fs);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-        // fix #7987 (§28.1 / §28.4 step 2 / §28.5, v0.357): an `owned` field
-        // whose declared type is the declaration-less built-in interface head
-        // `IDisposable` / `IAsyncDisposable`. §28.5 admits the marker on an
-        // interface-typed field and §28.4 step 2 disposes it; the head has no
-        // TypeDecl, so the `rt->declaration` test below rejected it and the
-        // field was SKIPPED by `emitOwnedFieldDisposals` — the value leaked and
-        // its destructor never ran (#7987). The discharge is the class-vtable
-        // slot-2 dynamic dispatch, the same path a user-class-typed owned field
-        // takes (see isDisposableInterfaceHeadType's comment).
-        if (!rt->declaration && isDisposableInterfaceHeadType(rt)) return true;
-        // (b) §28.5: a generic type-parameter field — classify by the concrete
-        // substituted type of the current instantiation.
-        if (!rt->declaration) {
-            const sema::TypeRef* concr = ownedTypeParamConcreteType(fs);
-            if (!concr || concr->kind != sema::TypeRef::Kind::Named)
-                return false;
-            // §28.5 (#937): a type param substituting to a heap COLLECTION is
-            // disposed by the collection path (ownedCollectionFieldType), which
-            // frees the backing AND cascades into class elements — NOT here,
-            // which would free the backing but leak the elements. Defer to it.
-            if (isCollectionTypeName(concr) || isLinkedListTypeName(concr) ||
-                isDictTypeName(concr))
-                return false;
-            // fix #7987: the substitution may itself be a declaration-less
-            // disposal head (`owned _f: T` instantiated at `T = IDisposable`),
-            // which §28.5's per-instantiation rule classifies the same way.
-            if (!concr->declaration) return isDisposableInterfaceHeadType(concr);
-            auto ck = concr->declaration->kind;
-            return ck == ast::TypeDeclKind::Class ||
-                   ck == ast::TypeDeclKind::Interface;
-        }
-        // (a) the ordinary class- or interface-typed owned field.
-        auto k = rt->declaration->kind;
-        return k == ast::TypeDeclKind::Class || k == ast::TypeDeclKind::Interface;
-    }
+    bool isOwnedReferenceField(const sema::FieldSymbol* fs);
 
     // §28.13 / stdlib §2.16 (#620): true when `fs` is an `owned` field of type
     // Shared<T> or Weak<T>.  These are compiler-known heap-pointer types with no
@@ -19341,58 +16422,14 @@ private:
     // when declaration == nullptr (loader stores it for builtins not exported as
     // user types — Shared<T>/Weak<T> are runtime builtins, §2.5/§28.13).
     bool isOwnedSharedWeakField(const sema::FieldSymbol* fs,
-                                bool* isWeak = nullptr) const {
-        // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter of
-        // Shared<T>/Weak<T> type. Mirrors isOwnedReferenceField's posParam
-        // branch (#1543) — Shared/Weak are compiler-known builtins with no
-        // user TypeDecl, so `declaration` is null and the name comes from
-        // astNode (a local field's posParam type is always locally resolved,
-        // never an imported side-table lookup).
-        if (fs->posParam) {
-            const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
-            if (!pt || pt->kind != sema::TypeRef::Kind::Named || pt->declaration)
-                return false;
-            if (!pt->astNode || !pt->astNode->name ||
-                pt->astNode->name->parts.empty())
-                return false;
-            std::string_view n = pt->astNode->name->parts[0];
-            if (n == "Shared") { if (isWeak) *isWeak = false; return true; }
-            if (n == "Weak")   { if (isWeak) *isWeak = true;  return true; }
-            return false;
-        }
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = declaredFieldTypeRef(fs);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-        if (rt->declaration) return false;  // user TypeDecl — not a builtin
-        // Local (non-imported) field: name via astNode.
-        std::string_view n;
-        if (!fs->decl) {
-            // Imported field: loader sets importedName when declaration is null.
-            n = rt->importedName;
-        } else {
-            if (!rt->astNode || !rt->astNode->name ||
-                rt->astNode->name->parts.empty()) return false;
-            n = rt->astNode->name->parts[0];
-        }
-        if (n == "Shared") { if (isWeak) *isWeak = false; return true; }
-        if (n == "Weak")   { if (isWeak) *isWeak = true;  return true; }
-        return false;
-    }
+                                bool* isWeak = nullptr) const;
 
     // §28.5/§24 (#879): true when `fs` is an `owned` field of type
     // Subscription (or Subscription?).  Subscription is a compiler-known opaque
     // handle with no user TypeDecl / no vtable; it is disposed via
     // bz_subscription_dispose (which is null-safe: `if (!subp) return;`), not
     // through the vtable-Dispose path.  This mirrors isOwnedSharedWeakField.
-    bool isOwnedSubscriptionField(const sema::FieldSymbol* fs) const {
-        // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter of
-        // Subscription type. Mirrors isOwnedReferenceField's posParam branch
-        // (#1543).
-        if (fs->posParam) return isSubscriptionType(capturedOwnedPrimaryParamType(fs));
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = declaredFieldTypeRef(fs);
-        return isSubscriptionType(rt);
-    }
+    bool isOwnedSubscriptionField(const sema::FieldSymbol* fs) const;
 
     // §6.5 / §24 (#1646): true when `fs` is an `owned` field of type
     // EventSource<T> or AsyncEventSource<T> — the producer-side event sources a
@@ -19406,24 +16443,7 @@ private:
     // mirrors isOwnedSharedWeakField / isOwnedSubscriptionField: a builtin runtime
     // object released outside the vtable-Dispose path. Async and sync sources share
     // one runtime representation, so both free identically.
-    bool isOwnedEventSourceField(const sema::FieldSymbol* fs) const {
-        if (fs->posParam) {
-            const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
-            return isEventSourceTypeName(pt);
-        }
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = declaredFieldTypeRef(fs);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (isEventSourceTypeName(rt)) return true;
-        // #662 foundation B: an IMPORTED field has no astNode; the type name
-        // rides importedName (isEventSourceTypeName inspects astNode only).
-        if (!fs->decl) {
-            std::string_view n = rt->importedName;
-            return n == "EventSource" || n == "AsyncEventSource";
-        }
-        return false;
-    }
+    bool isOwnedEventSourceField(const sema::FieldSymbol* fs) const;
 
     // fix #1832 / stdlib §6.5 (v0.187): true when `fs` is an `owned` field of
     // type SharedEventSource<T> — the cross-domain publication-point sealed
@@ -19434,36 +16454,7 @@ private:
     // except it calls bz_shared_event_source_free not bz_event_source_free so
     // a future mutex can be acquired at free time without disturbing the
     // instance path).
-    bool isOwnedSharedEventSourceField(const sema::FieldSymbol* fs) const {
-        if (fs->posParam) {
-            const sema::TypeRef* pt = capturedOwnedPrimaryParamType(fs);
-            return isSharedEventSourceTypeName(pt);
-        }
-        if (!hasOwnedModifier(fs)) return false;
-        const sema::TypeRef* rt = nullptr;
-        if (!fs->decl) {
-            rt = ctx_.importedMemberType(fs);
-        } else {
-            // SEAM-ACCESSOR: this IS the both-sources accessor for "what is
-            // this owned field's type?" — the IMPORTED arm is the branch
-            // directly above (`ctx_.importedMemberType(fs)`), and this arm is
-            // reached only when `fs->decl` is non-null, i.e. a locally
-            // declared field, which is exactly where the AST is the correct
-            // and only source. Consulting both sources is the point of it.
-            auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-            if (!fd || !fd->type) return false;
-            rt = ctx_.resolvedType(*fd->type);
-        }
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (isSharedEventSourceTypeName(rt)) return true;
-        // #662 foundation B twin: an IMPORTED field has no astNode; the type
-        // name rides importedName.
-        if (!fs->decl) {
-            return rt->importedName == "SharedEventSource";
-        }
-        return false;
-    }
+    bool isOwnedSharedEventSourceField(const sema::FieldSymbol* fs) const;
 
     // #362 / stdlib §4.5: if `fs` is an `owned` field whose type is a heap
     // collection (Array<T>/OwningArray<T>/…, builtins with no TypeSymbol so
@@ -19502,22 +16493,7 @@ private:
     // #662 foundation B: an IMPORTED field (fs->decl == nullptr) takes its
     // type from ctx_.importedMemberType(fs), mirroring ownedCollectionFieldType.
     const sema::TypeRef* owningInlineArrayFieldType(
-        const sema::FieldSymbol* fs) {
-        if (!fs) return nullptr;
-        if (fs->posParam) return nullptr;
-        const sema::TypeRef* rt = nullptr;
-        if (!fs->decl) {
-            rt = ctx_.importedMemberType(fs);
-        } else {
-            auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-            if (!fd || !fd->type) return nullptr;
-            rt = ctx_.resolvedType(*fd->type);
-        }
-        if (!rt || rt->kind != sema::TypeRef::Kind::InlineArray ||
-            !rt->arrayOwned)
-            return nullptr;
-        return rt;
-    }
+        const sema::FieldSymbol* fs);
 
     // fix #5652 (§15.1.1 / §15.3 / §9.4 / §28.8.1, v0.328, proposal 0143): the
     // value a whole-value `move` must leave in a moved-out field's storage. A
@@ -19541,99 +16517,9 @@ private:
     // disposal obligation, so nulling them would fabricate a §9.4 disposed
     // state where the spec requires a copy (§15.1 "Move-only membership
     // follows from structure").
-    void nullMovedFieldStorage(llvm::Value* addr, llvm::Type* fty) {
-        if (!addr || !fty) return;
-        if (fty->isPointerTy()) {
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                 addr);
-            return;
-        }
-        auto* arrTy = llvm::dyn_cast<llvm::ArrayType>(fty);
-        if (!arrTy) return;
-        if (!arrTy->getElementType()->isPointerTy()) return;
-        unsigned n = arrTy->getNumElements();
-        for (unsigned i = 0; i < n; ++i) {
-            llvm::Value* slot = builder_.CreateInBoundsGEP(
-                arrTy, addr, {builder_.getInt32(0), builder_.getInt32(i)},
-                "mv.nullslot");
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                                 slot);
-        }
-    }
+    void nullMovedFieldStorage(llvm::Value* addr, llvm::Type* fty);
 
-    const sema::TypeRef* ownedCollectionFieldType(const sema::FieldSymbol* fs) {
-        // §22.10 (v0.180) / #1594: a captured `owned` primary-ctor parameter
-        // of a concretely-typed owning-collection (e.g. `owned v: OwningArray
-        // <Cell>`). Mirrors isOwnedReferenceField's posParam branch (#1543).
-        // Unlike the FieldDecl path below, no type-PARAMETER substitution
-        // resolution is attempted here (a bare `owned v: T` captured param
-        // where T substitutes to a collection is the generic-param case,
-        // tracked separately — #1594 piece 1, not a double-free either way).
-        if (fs->posParam) {
-            const sema::TypeRef* rt = capturedOwnedPrimaryParamType(fs);
-            if (isCollectionTypeName(rt)) return rt;
-            if (isLinkedListTypeName(rt)) return rt;
-            if (isDictTypeName(rt)) return rt;
-            // #2603: an owned IList<T>/IReadOnlyList<T> captured primary-ctor
-            // parameter is array-backed + borrowing (issue #401) — same path as
-            // the FieldDecl arm below. #2606: IOwningList<T> (owning) is also
-            // admitted; collIsOwning at the disposal sites marks it owning.
-            if (isBorrowingListInterfaceName(rt)) return rt;
-            if (isOwningListInterfaceName(rt)) return rt;
-            return nullptr;
-        }
-        if (!hasOwnedModifier(fs)) return nullptr;
-        const sema::TypeRef* rt = nullptr;
-        // #662 foundation B: imported field — type from importedMemberType.
-        if (!fs->decl) {
-            rt = ctx_.importedMemberType(fs);
-        } else {
-            auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
-            if (!fd || !fd->type) return nullptr;
-            rt = ctx_.resolvedType(*fd->type);
-        }
-        // §28.5 (#937): an owned type-PARAMETER field (`owned _v: T`) whose
-        // concrete instantiation is a heap collection (`T = OwningArray<Cell>`)
-        // is a collection field — it must free its backing AND cascade disposal
-        // into its class elements. Resolve the bare type param to its concrete
-        // substituted type (only when a per-instantiation substitution is
-        // active) and classify on THAT; returning the concrete (not the bare
-        // `T`) gives emitOwnedFieldDisposals the right name + genericArgs for
-        // the element disposer. Without this the field falls to
-        // isOwnedReferenceField (or to nothing) and its elements leak.
-        if (rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration) {
-            if (const sema::TypeRef* concr = ownedTypeParamConcreteType(fs))
-                rt = concr;
-        }
-        if (isCollectionTypeName(rt)) return rt;
-        // per §4.6/§4.7: owned LinkedList<T>/OwningLinkedList<T> fields are also
-        // heap collections — freed via bz_llist_free, not bz_array_free; but
-        // they are identified here so emitOwnedFieldDisposals handles them.
-        if (isLinkedListTypeName(rt)) return rt;
-        // §28.5/§28.11, #893 #894: owned Dictionary<K,V>/OwningDictionary<K,V>
-        // fields are heap-backed (bz_dict_t*) and must be freed via bz_dict_free.
-        // They own their V values for the OwningDictionary case; emitOwnedFieldDisposals
-        // and lowerOwnedCollectionFieldStore detect isDict and use genericArgs[1].
-        if (isDictTypeName(rt)) return rt;
-        // #2603 / §28.9 / issue #401: an owned IList<T> / IReadOnlyList<T> field
-        // is array-backed (same bz_array_t* as Array<T>) and borrowing, so it
-        // routes through the SAME collection-disposal path as owned Array<T> —
-        // emitOwnedFieldDisposals / lowerOwnedCollectionFieldStore free its
-        // backing via bz_array_free with the element disposer from
-        // elementPolicyFor (stringElementReleaseThunk for a string element).
-        // isCollectionTypeName only admits CONCRETE builtin names, so the
-        // borrowing list interfaces must be admitted explicitly. #2606: an
-        // owned IOwningList<T> field is the OWNING sibling — array-backed (same
-        // bz_array_t* as OwningArray<T>, the only implementer per stdlib §4.5)
-        // and owning, so it routes through the same path with collIsOwning=TRUE
-        // (the disposal sites consult isOwningListInterfaceName to mark it
-        // owning, since isOwningPrefixedName("IOwningList") is false). All
-        // three helpers require declaration==nullptr, so a user class literally
-        // named IList/IOwningList keeps the existing class-instance path.
-        if (isBorrowingListInterfaceName(rt)) return rt;
-        if (isOwningListInterfaceName(rt)) return rt;
-        return nullptr;
-    }
+    const sema::TypeRef* ownedCollectionFieldType(const sema::FieldSymbol* fs);
 
     // #429 / §4.6 / §28.9: is storage member `m` (a class FieldSymbol, OR a body
     // auto-property PropertySymbol) one whose static type is `string` (or
@@ -19665,11 +16551,7 @@ private:
     // bare so the class-side retain/release pair stays CONSISTENTLY blind
     // (still leaks a bare-type-parameter class field instantiated at
     // `string` — a pre-existing, undisturbed gap, not this fix's to close).
-    bool isStringStorageMember(const sema::Symbol* m) {
-        const sema::TypeRef* rt = recordMemberType(m);
-        return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
-               rt->primitive == sema::PrimitiveType::String;
-    }
+    bool isStringStorageMember(const sema::Symbol* m);
 
     // fix #4965 (§4.6 / §28.9 / §14.1, v0.307): closes the class-side gap the
     // #3964 comment above left open — a CLASS field / auto-property whose
@@ -19711,16 +16593,8 @@ private:
     // AST-typed declaration and stays blind on BOTH halves — the #3964
     // "consistently blind" balance is preserved for it). An `int`/class
     // instantiation resolves to a non-string and is untouched.
-    bool isTypeParamBoundToString(const sema::TypeRef* rt) const {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        const sema::TypeRef* r = resolveTypeParamRef(rt);
-        return r && r != rt && r->kind == sema::TypeRef::Kind::Primitive &&
-               r->primitive == sema::PrimitiveType::String;
-    }
-    bool isTypeParamStringStorageMember(const sema::Symbol* m) {
-        return isTypeParamBoundToString(recordMemberType(m));
-    }
+    bool isTypeParamBoundToString(const sema::TypeRef* rt) const;
+    bool isTypeParamStringStorageMember(const sema::Symbol* m);
 
     // fix #5389 (§23.1 / §28.9, v0.315): the closure twin of
     // isTypeParamBoundToString / isTypeParamStringStorageMember. A bare `T`
@@ -19730,15 +16604,8 @@ private:
     // Without this, emitInstanceInit skips the retain and emitOwnedFieldDisposals
     // skips the release for the T-bound-to-function case, and the closure cell
     // leaks (~48 bytes per instance).
-    bool isTypeParamBoundToFunction(const sema::TypeRef* rt) const {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        const sema::TypeRef* r = resolveTypeParamRef(rt);
-        return r && r != rt && r->kind == sema::TypeRef::Kind::Function;
-    }
-    bool isTypeParamFunctionStorageMember(const sema::Symbol* m) {
-        return isTypeParamBoundToFunction(recordMemberType(m));
-    }
+    bool isTypeParamBoundToFunction(const sema::TypeRef* rt) const;
+    bool isTypeParamFunctionStorageMember(const sema::Symbol* m);
 
     // fix #9112 (§28.9 / §14.1 / §3.6 rule 2, v0.359): the FUNCTION-typed twin
     // of isTypeParamStringFieldLvalue (fix #4965) — is `target` a CLASS field
@@ -19786,10 +16653,7 @@ private:
     // construction-site store. The record side therefore admits a component
     // only when the freshness proof says the argument was a +1 PRODUCER; this
     // predicate alone says nothing about ownership.
-    bool isClosureStorageMemberResolved(const sema::Symbol* m) {
-        const sema::TypeRef* rt = recordMemberTypeResolved(m);
-        return rt && rt->kind == sema::TypeRef::Kind::Function;
-    }
+    bool isClosureStorageMemberResolved(const sema::Symbol* m);
 
     // fix #3945 / #3964 review (§9.7 / §28.9 / §14.1, v0.294): the
     // substitution-aware twin of isStringStorageMember just above, used ONLY
@@ -19806,11 +16670,7 @@ private:
     // comment): a class field has no equivalent argument-level eligibility
     // gate, so resolving its classifier alone (this function's own earlier,
     // reverted form) would release a +1 nobody minted.
-    bool isStringStorageMemberResolved(const sema::Symbol* m) {
-        const sema::TypeRef* rt = recordMemberTypeResolved(m);
-        return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
-               rt->primitive == sema::PrimitiveType::String;
-    }
+    bool isStringStorageMemberResolved(const sema::Symbol* m);
 
     // #429 (closure FIELD-STORE / disposal): true when member `m` is a class
     // instance field / auto-property whose declared type is a function type
@@ -19828,10 +16688,7 @@ private:
     // function-typed fields are BORROWS (§9 — "records use the by-value path
     // in lowerNew, whose function fields are borrows"), so there is no
     // "isClosureStorageMemberResolved" twin and none is needed.
-    bool isClosureStorageMember(const sema::Symbol* m) {
-        const sema::TypeRef* rt = recordMemberType(m);
-        return rt && rt->kind == sema::TypeRef::Kind::Function;
-    }
+    bool isClosureStorageMember(const sema::Symbol* m);
 
     // fix #1747 / §28.9 / §9.7 / §28.3: does record `ts` have at least one
     // `string` storage member (positional field, body field, or auto-property)?
@@ -19935,20 +16792,10 @@ private:
     // declaration cannot mention an enclosing generic METHOD's type
     // parameter at all — it would have to be generic itself, and
     // `choiceHasStringFields` already refuses that case unconditionally).
-    bool recordHasStringFields(const sema::TypeRef* tr) {
-        std::unordered_set<const sema::TypeRef*> seen;
-        return recordHasStringFieldsOnPath(tr, seen);
-    }
+    bool recordHasStringFields(const sema::TypeRef* tr);
     bool recordHasStringFieldsOnPath(
             const sema::TypeRef* tr,
-            std::unordered_set<const sema::TypeRef*>& seen) {
-        // #9543 step P0.3: the string reach of the record's component plan;
-        // `seen` is the plan's path guard.
-        if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration ||
-            tr->declaration->kind != ast::TypeDeclKind::Record)
-            return false;
-        return buildComponentPlan(tr, nullptr, seen).stringReach;
-    }
+            std::unordered_set<const sema::TypeRef*>& seen);
 
     // fix #8964 (§9.7 / §28.9, v0.359): the CLOSURE twin of
     // recordHasStringFields — does record `tr` own, directly (a component
@@ -19967,19 +16814,10 @@ private:
     // (emitChoiceStringFieldReleases_impl's shape) — out of scope here, so a
     // record with a choice component is not descended into (a safe-direction
     // leak, never a wrong release).
-    bool recordHasClosureFields(const sema::TypeRef* tr) {
-        std::unordered_set<const sema::TypeRef*> seen;
-        return recordHasClosureFieldsOnPath(tr, seen);
-    }
+    bool recordHasClosureFields(const sema::TypeRef* tr);
     bool recordHasClosureFieldsOnPath(
             const sema::TypeRef* tr,
-            std::unordered_set<const sema::TypeRef*>& seen) {
-        // #9543 step P0.3: the closure reach of the record's component plan.
-        if (!tr || tr->kind != sema::TypeRef::Kind::Named || !tr->declaration ||
-            tr->declaration->kind != ast::TypeDeclKind::Record)
-            return false;
-        return buildComponentPlan(tr, nullptr, seen).closureReach;
-    }
+            std::unordered_set<const sema::TypeRef*>& seen);
 
     // fix #2326 / §9.8 v0.228: does the element type of a non-nullable inline
     // array carry a string — directly (a `string` element), or transitively
@@ -20046,9 +16884,7 @@ private:
     void emitChoiceStringFieldReleases_impl(llvm::Value* choiceAddr,
                                             const sema::TypeSymbol* choiceTy);
     void emitChoiceStringFieldReleases(llvm::Value* choiceAddr,
-                                       const sema::TypeSymbol* choiceTy) {
-        emitChoiceStringFieldReleases_impl(choiceAddr, choiceTy);
-    }
+                                       const sema::TypeSymbol* choiceTy);
 
     // fix #2326 / §9.8 v0.228: release every `string` storage reachable from
     // inline-array element type `elemTy` at array ADDRESS `arrAddr` —
@@ -20075,10 +16911,7 @@ private:
                                             bool admitNullableString = false);
     void emitInlineArrayStringReleases(llvm::Value* arrAddr,
                                        const sema::TypeRef* arrayTy,
-                                       bool admitNullableString = false) {
-        emitInlineArrayStringReleases_impl(arrAddr, arrayTy,
-                                           admitNullableString);
-    }
+                                       bool admitNullableString = false);
 
     // fix #3974 (§9.7 / §28.9 / stdlib §4.8, v0.294): the box-mint-side
     // counterparts to emitChoiceStringFieldReleases_impl /
@@ -20097,15 +16930,11 @@ private:
     void emitChoiceStringFieldRetains_impl(llvm::Value* choiceAddr,
                                             const sema::TypeSymbol* choiceTy);
     void emitChoiceStringFieldRetains(llvm::Value* choiceAddr,
-                                       const sema::TypeSymbol* choiceTy) {
-        emitChoiceStringFieldRetains_impl(choiceAddr, choiceTy);
-    }
+                                       const sema::TypeSymbol* choiceTy);
     void emitInlineArrayStringRetains_impl(llvm::Value* arrAddr,
                                             const sema::TypeRef* arrayTy);
     void emitInlineArrayStringRetains(llvm::Value* arrAddr,
-                                       const sema::TypeRef* arrayTy) {
-        emitInlineArrayStringRetains_impl(arrAddr, arrayTy);
-    }
+                                       const sema::TypeRef* arrayTy);
 
     // fix #1747 / §28.9 / §9.7 / §28.3: is `tr` a (non-nullable) record
     // TypeRef whose record owns at least one `string` field? Convenience
@@ -20121,12 +16950,7 @@ private:
     // generic record's bare-type-parameter field instantiated at `string`
     // went unrecognized: every one of THIS function's own callers already
     // held the full TypeRef, so no caller needs to change.
-    bool isRecordWithStringFieldsTypeRef(const sema::TypeRef* tr) {
-        if (!tr || tr->nullable ||
-            tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
-            return false;
-        return recordHasStringFields(tr);
-    }
+    bool isRecordWithStringFieldsTypeRef(const sema::TypeRef* tr);
 
     // fix #1747 / §28.9 / §9.7 / §28.3: release each string storage member
     // of record `ts` at the struct ADDRESS `recAddr`. For each string
@@ -20154,9 +16978,7 @@ private:
     // `clsRef` (the TypeRef captured at registration time) alongside the
     // pre-existing `cls` (TypeSymbol, still used by other Disposal kinds).
     void emitRecordStringFieldReleases(llvm::Value* recAddr,
-                                       const sema::TypeRef* tr) {
-        emitRecordStringFieldReleases_impl(recAddr, tr);
-    }
+                                       const sema::TypeRef* tr);
 
     // fix #8964 (§9.7 / §28.9 / §28.3, v0.359): the CLOSURE twin of
     // isRecordWithStringFieldsTypeRef — is `tr` a (non-nullable) record
@@ -20175,12 +16997,7 @@ private:
     // release's admission surface — and the string release is also reachable
     // from the class-field walk (emitOwnedFieldDisposals' record-typed field
     // arm), where the record's component is a BORROW, not a transfer.
-    bool isRecordWithClosureFieldsTypeRef(const sema::TypeRef* tr) {
-        if (!tr || tr->nullable ||
-            tr->kind != sema::TypeRef::Kind::Named || !tr->declaration)
-            return false;
-        return recordHasClosureFields(tr);
-    }
+    bool isRecordWithClosureFieldsTypeRef(const sema::TypeRef* tr);
 
     // fix #8964 (§9.7 / §28.9 / §28.3, v0.359): release each FUNCTION-TYPED
     // component of record `tr` at the struct ADDRESS `recAddr`: GEP the slot,
@@ -20311,9 +17128,7 @@ private:
     // `Object`), which stays a bare borrow.
     const sema::TypeRef* retainableRecordClosureCopyType(
         const ast::Node* copyDecl);
-    bool isRetainableRecordClosureCopy(const ast::Node* copyDecl) {
-        return retainableRecordClosureCopyType(copyDecl) != nullptr;
-    }
+    bool isRetainableRecordClosureCopy(const ast::Node* copyDecl);
     // fix #10506 (§9 / §9.7 / §28.9, v0.361): the SHAPE of a WHOLE-RECORD
     // ASSIGNMENT copy (`c := b;`) — the assignment form of the declaration
     // copy above. ONE definition, asked by the escape walk (which relaxes
@@ -20690,13 +17505,8 @@ private:
     struct FreshChoiceComponentAdmission {
         const Emitter& em;
         bool saved;
-        explicit FreshChoiceComponentAdmission(const Emitter& e)
-            : em(e), saved(e.admitFreshChoiceComponent_) {
-            em.admitFreshChoiceComponent_ = true;
-        }
-        ~FreshChoiceComponentAdmission() {
-            em.admitFreshChoiceComponent_ = saved;
-        }
+        explicit FreshChoiceComponentAdmission(const Emitter& e);
+        ~FreshChoiceComponentAdmission();
         FreshChoiceComponentAdmission(const FreshChoiceComponentAdmission&) =
             delete;
         FreshChoiceComponentAdmission& operator=(
@@ -20864,15 +17674,7 @@ private:
     // unchanged here, and `resolveTypeParamRef` returns its argument
     // unchanged for anything that is not a bare type parameter and outside an
     // active substitution (fail-closed).
-    const sema::TypeRef* dictValueTyEff(const sema::TypeRef* valTy) const {
-        if (!valTy) return nullptr;
-        if (valTy->nullable) return valTy;  // declared nullable: keep the declared shape
-        if (valTy->kind != sema::TypeRef::Kind::Named || valTy->declaration)
-            return valTy;  // not a bare type parameter: unchanged
-        const sema::TypeRef* r = resolveTypeParamRef(valTy);
-        if (!r || !r->declaration || r->nullable) return valTy;
-        return r;
-    }
+    const sema::TypeRef* dictValueTyEff(const sema::TypeRef* valTy) const;
 
     // fix #10586 (§14.1 / §7.2 / §4.8, v0.361): the dictionary's VALUE type
     // as the INSTANTIATION sees it — the ONE type the value's CARRIER
@@ -20911,11 +17713,7 @@ private:
     // Returns false (and leaves `out` untouched) for a CONCRETE V and outside
     // an active substitution, so the caller keeps reading the DECLARED type
     // and every non-generic dictionary is byte-identical.
-    bool dictValueCarrierTy(const sema::TypeRef* valTy, sema::TypeRef& out) {
-        if (!valTy || !valTy->nullable) return false;
-        if (isNullableValueTy(valTy)) return false;  // a concrete carrier already
-        return nullableTypeParamConcrete(valTy, out);
-    }
+    bool dictValueCarrierTy(const sema::TypeRef* valTy, sema::TypeRef& out);
 
     // fix #2428 / §9.8 / §28.9 / §35.4: the set of plain `var` VALUE-LIKE
     // CHOICE LocalDecl nodes whose initializer is a call recognized by
@@ -21108,11 +17906,7 @@ private:
     // #429: is the resolved TypeRef `rt` a (non-nullable) `string`? Used to
     // zero-init a no-initializer `var s: string;` slot so reassignment's
     // release-old is null-safe. Nullable string? is excluded (left untouched).
-    bool isStringTypeRefNonNull(const sema::TypeRef* rt) {
-        return rt && !rt->nullable &&
-               rt->kind == sema::TypeRef::Kind::Primitive &&
-               rt->primitive == sema::PrimitiveType::String;
-    }
+    bool isStringTypeRefNonNull(const sema::TypeRef* rt);
 
     // fix #9069 (§27.5 / §28.9, v0.359): is the resolved TypeRef `rt` the
     // `string` primitive — the NULLABLE `string?` form INCLUDED? A `string?` is
@@ -21123,10 +17917,7 @@ private:
     // nullable form EXCLUDED — right where the nullability decides something
     // else (a `var s: string;` slot's zero-initialisation), wrong where it
     // only decides whether the value is a runtime-managed string at all.
-    bool isStringTypeRef(const sema::TypeRef* rt) {
-        return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
-               rt->primitive == sema::PrimitiveType::String;
-    }
+    bool isStringTypeRef(const sema::TypeRef* rt);
 
     // fix #9064 / §3.6 / §28.9 / §28.11 (v0.359): is `rt` the `string`
     // ELEMENT type of a BORROWING collection — NULLABILITY INCLUDED?
@@ -21152,10 +17943,7 @@ private:
     // the ONE place that reads the element's string-ness for the
     // co-ownership sites, so the `string?` element now takes the same
     // retain/transfer + release treatment as the `string` one.
-    bool isStringElementTypeRef(const sema::TypeRef* rt) const {
-        return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
-               rt->primitive == sema::PrimitiveType::String;
-    }
+    bool isStringElementTypeRef(const sema::TypeRef* rt) const;
 
     // fix #9100 / §3.6 rule 2 / §14.1 / §14.4 / §28.11 (v0.359): the RESOLVING
     // form of the string-element predicate. The ELEMENT CATEGORY of a
@@ -21177,11 +17965,7 @@ private:
     // element. `resolveTypeParamRef` returns its argument unchanged for any
     // non-parameter ref and outside an active substitution, so nothing outside
     // a monomorphized generic body changes.
-    bool isStringElementTypeRefResolved(const sema::TypeRef* rt) const {
-        const sema::TypeRef* r = resolveTypeParamRef(rt);
-        return r && r->kind == sema::TypeRef::Kind::Primitive &&
-               r->primitive == sema::PrimitiveType::String;
-    }
+    bool isStringElementTypeRefResolved(const sema::TypeRef* rt) const;
 
     // fix #9100 / §28.11 (v0.359): the collection kinds whose string-element
     // slot reference the collection gives back ITSELF — the slot's +1 is
@@ -21224,9 +18008,7 @@ private:
     // IReadOnlyList) are not here either: they have their own free path (the
     // `using var` interface branch in LlvmBackend_Setup.cpp), which does not
     // resolve the element type.
-    static bool isSlotReferencePairedCollectionName(std::string_view n) {
-        return n == "Array" || n == "LinkedList" || n == "FrozenArray";
-    }
+    static bool isSlotReferencePairedCollectionName(std::string_view n);
 
     // fix-forward #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the element
     // type a slot's string test must read, for a collection of head `collTy`:
@@ -21237,11 +18019,7 @@ private:
     // cannot read two different element types. `resolveTypeParamRef` returns
     // its argument unchanged outside a monomorphized generic body.
     const sema::TypeRef* slotStringTestElementType(
-            const sema::TypeRef* collTy, const sema::TypeRef* el) const {
-        if (isSlotReferencePairedCollectionName(slotCollectionHead(collTy)))
-            return resolveTypeParamRef(el);
-        return el;
-    }
+            const sema::TypeRef* collTy, const sema::TypeRef* el) const;
 
     // fix-forward #9100 (v0.359): the collection head the slot tests key on.
     // `TypeRef::headName` is EMPTY for the astNode-less static-factory-result
@@ -21252,11 +18030,7 @@ private:
     // first place. MEASURED: a generic body's `using var f :=
     // FrozenArray<T>.From(src)` took the +1 at the substituted type and its
     // scope-end free, keyed on the empty head, read `T` raw and leaked.
-    static std::string_view slotCollectionHead(const sema::TypeRef* collTy) {
-        if (!collTy) return {};
-        std::string_view h = collTy->headName();
-        return h.empty() ? builtinTypeName(collTy) : h;
-    }
+    static std::string_view slotCollectionHead(const sema::TypeRef* collTy);
 
     // fix-forward #9100 / §3.6 / §3.6 rule 2 / §28.11 (v0.359): whether an
     // unbound owned borrowing-collection TEMPORARY's slots co-own a string
@@ -21269,14 +18043,7 @@ private:
     // element category of `V?` as `V`), so its reclaim must give it back.
     // The other kinds keep the `!nullable` reading their inserts have.
     bool isUnboundTempStringElement(const sema::TypeRef* collTy,
-                                    const sema::TypeRef* declEl) const {
-        const sema::TypeRef* el = slotStringTestElementType(collTy, declEl);
-        if (!el || el->kind != sema::TypeRef::Kind::Primitive ||
-            el->primitive != sema::PrimitiveType::String)
-            return false;
-        const std::string_view head = slotCollectionHead(collTy);
-        return !el->nullable || isSlotReferencePairedCollectionName(head);
-    }
+                                    const sema::TypeRef* declEl) const;
 
     // fix #9100 / §3.6 rule 2 / §14.1 / §28.11 (v0.359): the string-element
     // test for a collection SLOT, keyed on the kind whose slot lifecycle is
@@ -21297,20 +18064,12 @@ private:
     // does not give back. (The LINKED LIST joined the paired kinds in the
     // #9100 fix-forward, once #9107 lifted its insert's `!nullable` gate.)
     bool isStringElementSlotPaired(std::string_view collName,
-                                   const sema::TypeRef* el) const {
-        if (isSlotReferencePairedCollectionName(collName))
-            return isStringElementTypeRefResolved(el);
-        return isStringElementTypeRef(el);
-    }
+                                   const sema::TypeRef* el) const;
 
     // The same test, keyed on the collection's TypeRef (the alias-transparent
     // head — `TypeRef::headName`).
     bool isStringElementSlotPaired(const sema::TypeRef* collTy,
-                                   const sema::TypeRef* el) const {
-        // fix-forward #9100 (v0.359): `slotCollectionHead`, not `headName` —
-        // the astNode-less factory-result shape has an empty `headName`.
-        return isStringElementSlotPaired(slotCollectionHead(collTy), el);
-    }
+                                   const sema::TypeRef* el) const;
 
     // fix #4127 (§27.5 / §28.9, stdlib §4.8, v0.295): is `rt` the synthetic
     // DictionaryEntry<string,V> shape LlvmBackend_Calls.cpp's isDict block
@@ -21323,15 +18082,7 @@ private:
     // Deliberately narrower than #4135's DrainedEntry sibling — that type is
     // reached through a different lowering path (lowerDictDrainFor) with a
     // different, larger set of owned fields, and is not this issue's scope.
-    bool isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (rt->headName() != "DictionaryEntry") return false;
-        if (rt->genericArgs.size() < 2 || !rt->genericArgs[0]) return false;
-        const sema::TypeRef* kt = rt->genericArgs[0];
-        return kt->kind == sema::TypeRef::Kind::Primitive &&
-               kt->primitive == sema::PrimitiveType::String && !kt->nullable;
-    }
+    bool isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const;
 
     // fix #6566 (§28.11 *The element slot policy*, §28.9, v0.357): a local
     // bound from an array indexer-get of an element that EMBEDS strings — a
@@ -21384,13 +18135,7 @@ private:
     // Key: K by value. The capture cell holds the {K, V*} struct BY VALUE.
     // Unlike DictionaryEntry (where only the string Key is owned), BOTH fields
     // of DrainedEntry are owned: Key (if string) and Value (the V*).
-    bool isDrainedEntryTypeRef(const sema::TypeRef* rt) const {
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-            return false;
-        if (rt->headName() != "DrainedEntry") return false;
-        return rt->genericArgs.size() >= 2 && rt->genericArgs[0] &&
-               rt->genericArgs[1];
-    }
+    bool isDrainedEntryTypeRef(const sema::TypeRef* rt) const;
 
     // ====================================================================
     // Suspend/resume state-machine scaffolding (§29 iterators / §30 async).
@@ -21655,16 +18400,7 @@ private:
     // keeps its unwired field, as before).
     void mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
                                        const sema::LocalSymbol* loc,
-                                       llvm::AllocaInst* slot) {
-        if (!smStateStruct_ || !id || !loc || !loc->decl || !slot) return;
-        const llvm::DataLayout& dl = module_->getDataLayout();
-        if (dl.getTypeAllocSize(slot->getAllocatedType()) >
-            dl.getTypeAllocSize(ptrTy()))
-            return;
-        if (!frameCapturedLocals_.count(static_cast<const void*>(loc->decl)))
-            return;
-        mapSuspendLocalSlot(id, slot);
-    }
+                                       llvm::AllocaInst* slot);
     // fix-forward #9742 (§22.3 / §22.4 / §27.5, v0.360): may a capture of the
     // inline-`out` recipient `slot` in a STATE-MACHINE body take #9737's
     // one-cell mode? That mode makes the cell the variable's one storage from
@@ -21697,45 +18433,7 @@ private:
     // capture (a suspend or a read earlier in the pass, a `while`
     // condition) still declines the mode. The test above still admits on
     // its own (and is the whole test when this loop has no record).
-    bool inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const {
-        if (!slot || !currentFn_ || slot->getFunction() != currentFn_)
-            return false;
-        const llvm::BasicBlock* entry = &currentFn_->getEntryBlock();
-        const std::unordered_set<const llvm::User*>* preLoop = nullptr;
-        std::unordered_set<const llvm::User*> preLoopLive;
-        auto snapIt = inlineOutPreLoopUsers_.find(slot);
-        auto epochIt = outerLoopEpoch_.find(currentFn_);
-        if (snapIt != inlineOutPreLoopUsers_.end() &&
-            epochIt != outerLoopEpoch_.end() && !loopStack_.empty() &&
-            snapIt->second.fn == currentFn_ &&
-            snapIt->second.epoch == epochIt->second) {
-            // A WeakVH is null once its instruction is erased, so an address
-            // a later instruction reuses is never mistaken for a pre-loop user.
-            for (const llvm::WeakVH& vh : snapIt->second.users)
-                if (const llvm::Value* v = vh)
-                    preLoopLive.insert(llvm::cast<llvm::User>(v));
-            preLoop = &preLoopLive;
-        }
-        bool onlyDeclaration = true;
-        bool onlyPreLoop = preLoop != nullptr;
-        unsigned calls = 0;
-        for (const llvm::User* u : slot->users()) {
-            auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
-            if (!inst || inst->getFunction() != currentFn_) return false;
-            if (inst->getParent() == entry) continue;
-            if (onlyPreLoop && !preLoop->count(u)) onlyPreLoop = false;
-            auto* cb = llvm::dyn_cast<llvm::CallBase>(inst);
-            if (!cb) {
-                onlyDeclaration = false;
-            } else if (!(cb->getCalledFunction() &&
-                         cb->getCalledFunction()->isIntrinsic()) &&
-                       ++calls > 1) {
-                onlyDeclaration = false;
-            }
-            if (!onlyDeclaration && !onlyPreLoop) return false;
-        }
-        return true;
-    }
+    bool inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const;
     // fix #9763 (§22.4 / §27.5, v0.360): called by `lowerStmt` before it
     // lowers a `while` or `for` statement while no loop is open in this body,
     // i.e. before anything of the outermost loop (its condition, its
@@ -21743,20 +18441,7 @@ private:
     // this body's entry block, the users the slot has at that moment, under
     // a per-body epoch, so `inlineOutSlotTouchedOnlyByItsDeclaration` can
     // tell an access emitted before the loop from one emitted inside it.
-    void noteOutermostLoopStart() {
-        if (!currentFn_ || !loopStack_.empty()) return;
-        const unsigned epoch = ++outerLoopEpoch_[currentFn_];
-        if (inlineOutVarSlots_.empty()) return;
-        for (llvm::Instruction& inst : currentFn_->getEntryBlock()) {
-            auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-            if (!ai || !inlineOutVarSlots_.count(ai)) continue;
-            InlineOutPreLoopUsers& snap = inlineOutPreLoopUsers_[ai];
-            snap.fn = currentFn_;
-            snap.epoch = epoch;
-            snap.users.clear();
-            for (llvm::User* u : ai->users()) snap.users.emplace_back(u);
-        }
-    }
+    void noteOutermostLoopStart();
     struct InlineOutPreLoopUsers {
         const llvm::Function* fn = nullptr;
         unsigned epoch = 0;
@@ -21927,11 +18612,7 @@ private:
                              const CallableInfo& ci);
 
     // §30.1: a method carrying the `async` modifier (mirrors isStaticMethod).
-    static bool isAsyncMethod(sema::MethodSymbol* ms) {
-        for (auto mod : ms->modifiers)
-            if (mod == "async") return true;
-        return false;
-    }
+    static bool isAsyncMethod(sema::MethodSymbol* ms);
 
     // §30.7 / #442: true when the method's DECLARED return type is
     // IAsyncEnumerable<T> or IAsyncEnumerator<T> — the two interfaces that
@@ -21941,52 +18622,7 @@ private:
     // await-only) is misrouted to emitAsyncMethod (which emits a bz_task*
     // result), and an `await for` that loads the vtable from the returned
     // bz_task* pointer crashes (SIGSEGV).
-    bool returnsAsyncIteratorType(sema::MethodSymbol* ms) const {
-        // fix #3152 / #4988 (§30.7 / §2.5 / §29.3, v0.334): the DECLARED
-        // RETURN TYPE, read BOTH sources. This used to open-code the AST half
-        // alone — `ms->decl` → `dynamic_cast<const ast::MethodDecl*>` →
-        // `md->returnType` → `ctx_.resolvedType` — behind an
-        // `if (!ms->decl) return false;` guard. `ModuleLoader` assigns
-        // `MemberSymbol::decl` only where it re-parsed body text for a
-        // GENERIC type (umbrella #3152), so for every other imported method
-        // that guard's `false` is a SILENT WRONG ANSWER wearing the
-        // substantive claim "this method does not return an async iterator" —
-        // audit docs/proposals/imported-symbol-audit-2026-08-13.md §4: "An
-        // accessor must consult both sources, not switch on which one exists."
-        // The named sister accessor `sema::methodReturnResolvedType` (the
-        // #4988 consolidation of this same pattern at five other sites)
-        // consults the AST first and `SemaContext::importedReturnType` second
-        // — the order every `formalParam*` accessor uses — so one read
-        // answers for a local and an imported method alike.
-        const sema::TypeRef* rt = sema::methodReturnResolvedType(*ms, ctx_);
-        if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-        // Path A: no declaration — the name rides one of the two carriages
-        // available without one. Locally it is the syntactic node's head
-        // (unchanged). For a Named ref the loader reconstructed from module
-        // metadata it is `importedName`, because §2.5 / §29.3 (v0.240) leave
-        // `astNode` null (a dependency's type has no `ast::Type` node in the
-        // importing compilation) and `declaration` null for a builtin the
-        // dependency does not export — and `IAsyncEnumerable<T>` /
-        // `IAsyncEnumerator<T>` are exactly that shape (§30.7: the compiler's
-        // own async-iterator interfaces, never exported user types, and not on
-        // `SemaContext::isSynthesizedBuiltinInterfaceName`'s closed list, so
-        // `builtinInterfaceSym` does not give them an identity either).
-        // That second carriage is what lets this arm answer at all once the
-        // TypeRef arrives from the accessor's imported half.
-        if (!rt->declaration) {
-            std::string_view head = rt->importedName;
-            if (rt->astNode && rt->astNode->name &&
-                !rt->astNode->name->parts.empty())
-                head = rt->astNode->name->parts[0];
-            return head == "IAsyncEnumerable" || head == "IAsyncEnumerator";
-        }
-        // Path B: builtinClassSym (non-null declaration with no user decl).
-        if (!rt->declaration->decl) {
-            return rt->declaration->name == "IAsyncEnumerable" ||
-                   rt->declaration->name == "IAsyncEnumerator";
-        }
-        return false;
-    }
+    bool returnsAsyncIteratorType(sema::MethodSymbol* ms) const;
 
     // §30.2: detect whether a block of statements contains an `await`. Used to
     // decide if an async method needs a real suspending state machine, or can
@@ -22780,68 +19416,8 @@ private:
     // invisible to any test that does not nest a generic iterator inside a body
     // that also captures.)
     struct CaptureReclaimSetScope {
-        explicit CaptureReclaimSetScope(Emitter& e)
-            : e_(e),
-              closureReleaseEligible_(e.closureReleaseEligible_),
-              closureReleaseEligibleFn_(e.closureReleaseEligibleFn_),
-              closureLocalCandidates_(e.closureLocalCandidates_),  // fix #3757 follow-up
-              // fix #3927 (§27.5 / §28.9, v0.295): see the field-side comment
-              // below. Same two-halves-of-one-contract rule (LANE_RULES §8):
-              // the borrow-side sets are populated by the SAME
-              // collectClosureReleaseEligible call this scope guards, so they
-              // need the identical save/restore protection.
-              closureBorrowAll_(e.closureBorrowAll_),
-              closureBorrowRetainEligible_(e.closureBorrowRetainEligible_),
-              boxCaptureLocals_(e.boxCaptureLocals_),
-              singleCaptureLocals_(e.singleCaptureLocals_),
-              multiCaptureLocals_(e.multiCaptureLocals_),  // fix #4240
-              assignedCaptureVars_(e.assignedCaptureVars_),
-              assignedInLambdaVars_(e.assignedInLambdaVars_),  // fix #10667
-              capturedBoxReassignLocals_(e.capturedBoxReassignLocals_),  // fix #10160
-              capturedBoxStoresPrecedeCaptures_(
-                  e.capturedBoxStoresPrecedeCaptures_),  // fix #10160
-              returnedCaptureVars_(e.returnedCaptureVars_),  // fix #4198
-              definitelyEscapingLambdas_(e.definitelyEscapingLambdas_),
-              boxCaptureLocalsFn_(e.boxCaptureLocalsFn_),
-              cellFreeEligible_(e.cellFreeEligible_),
-              unwindUnsafeCellFree_(e.unwindUnsafeCellFree_),
-              sharedCellEnvdtorFreeOwner_(e.sharedCellEnvdtorFreeOwner_),
-              declsCapturedByEscaping_(e.declsCapturedByEscaping_),  // fix #4210
-              cellFreeEligibleFn_(e.cellFreeEligibleFn_) {}
-        ~CaptureReclaimSetScope() {
-            e_.closureReleaseEligible_ = std::move(closureReleaseEligible_);
-            e_.closureReleaseEligibleFn_ = closureReleaseEligibleFn_;
-            e_.closureLocalCandidates_ =
-                std::move(closureLocalCandidates_);  // fix #3757 follow-up
-            // fix #3927 (§27.5 / §28.9, v0.295): see the field-side comment.
-            // Restoring these so the outer method body's await-Task<closure>
-            // locals still see the right eligibility set after a nested async
-            // lambda body has finished lowering.
-            e_.closureBorrowAll_ = std::move(closureBorrowAll_);
-            e_.closureBorrowRetainEligible_ =
-                std::move(closureBorrowRetainEligible_);
-            e_.boxCaptureLocals_ = std::move(boxCaptureLocals_);
-            e_.singleCaptureLocals_ = std::move(singleCaptureLocals_);
-            e_.multiCaptureLocals_ = std::move(multiCaptureLocals_);  // fix #4240
-            e_.assignedCaptureVars_ = std::move(assignedCaptureVars_);
-            e_.assignedInLambdaVars_ = std::move(assignedInLambdaVars_);  // fix #10667
-            e_.capturedBoxReassignLocals_ =
-                std::move(capturedBoxReassignLocals_);  // fix #10160
-            e_.capturedBoxStoresPrecedeCaptures_ =
-                std::move(capturedBoxStoresPrecedeCaptures_);  // fix #10160
-            e_.returnedCaptureVars_ =
-                std::move(returnedCaptureVars_);  // fix #4198
-            e_.definitelyEscapingLambdas_ =
-                std::move(definitelyEscapingLambdas_);
-            e_.boxCaptureLocalsFn_ = boxCaptureLocalsFn_;
-            e_.cellFreeEligible_ = std::move(cellFreeEligible_);
-            e_.unwindUnsafeCellFree_ = std::move(unwindUnsafeCellFree_);
-            e_.sharedCellEnvdtorFreeOwner_ =
-                std::move(sharedCellEnvdtorFreeOwner_);
-            e_.declsCapturedByEscaping_ =
-                std::move(declsCapturedByEscaping_);  // fix #4210
-            e_.cellFreeEligibleFn_ = cellFreeEligibleFn_;
-        }
+        explicit CaptureReclaimSetScope(Emitter& e);
+        ~CaptureReclaimSetScope();
         CaptureReclaimSetScope(const CaptureReclaimSetScope&) = delete;
         CaptureReclaimSetScope& operator=(const CaptureReclaimSetScope&) =
             delete;
@@ -22995,95 +19571,8 @@ private:
     // a body that then declares `var ys: Array<int> := [5, 6, 7]` (issue 3705),
     // and the same for a generic async METHOD specialised the same way.
     struct BorrowingReclaimSetScope {
-        explicit BorrowingReclaimSetScope(Emitter& e)
-            : e_(e),
-              borrowingArrayFreeEligible_(e.borrowingArrayFreeEligible_),
-              borrowingArrayFreeEligibleFn_(e.borrowingArrayFreeEligibleFn_),
-              // fix #4308 sibling: groupByToArrayFreeEligible_ is populated
-              // by the SAME collectBorrowingArrayFreeEligible call this scope
-              // guards, so it needs the identical save/restore protection
-              // (LANE_RULES §8's two-halves-of-one-contract rule).
-              groupByToArrayFreeEligible_(e.groupByToArrayFreeEligible_),
-              dictMaterializerFreeEligible_(e.dictMaterializerFreeEligible_),
-              dictMaterializerFreeEligibleFn_(e.dictMaterializerFreeEligibleFn_),
-              groupingFreeEligible_(e.groupingFreeEligible_),
-              groupingFreeEligibleFn_(e.groupingFreeEligibleFn_),
-              // fix #3720: dictEntryKeyReleaseEligible_ is populated by the
-              // SAME collectBorrowingArrayFreeEligible call this scope
-              // guards, so it needs the identical save/restore protection
-              // (LANE_RULES §8's two-halves-of-one-contract rule) — see the
-              // member's own declaration comment.
-              dictEntryKeyReleaseEligible_(e.dictEntryKeyReleaseEligible_),
-              dictEntryKeyReleaseEligibleFn_(e.dictEntryKeyReleaseEligibleFn_),
-              // fix #9372: dictEntryKeyReassignReleaseEligible_ is populated by
-              // the SAME collectBorrowingArrayFreeEligible call this scope
-              // guards, so it needs the identical save/restore protection
-              // (LANE_RULES §8's two-halves-of-one-contract rule) — see the
-              // member's own declaration comment.
-              dictEntryKeyReassignReleaseEligible_(
-                  e.dictEntryKeyReassignReleaseEligible_),
-              dictEntryKeyReassignReleaseEligibleFn_(
-                  e.dictEntryKeyReassignReleaseEligibleFn_),
-              // fix #6470: dictEntryValueReleaseEligible_ is populated by the
-              // SAME collectBorrowingArrayFreeEligible call this scope
-              // guards, so it needs the identical save/restore protection
-              // (LANE_RULES §8's two-halves-of-one-contract rule) — omitting
-              // it is the leak direction the comment block above records.
-              dictEntryValueReleaseEligible_(e.dictEntryValueReleaseEligible_),
-              dictEntryValueReleaseEligibleFn_(
-                  e.dictEntryValueReleaseEligibleFn_),
-              setLiteralFreeEligible_(e.setLiteralFreeEligible_),
-              setLiteralFreeEligibleFn_(e.setLiteralFreeEligibleFn_),
-              dictLiteralFreeEligible_(e.dictLiteralFreeEligible_),
-              dictLiteralFreeEligibleFn_(e.dictLiteralFreeEligibleFn_),
-              // fix #3880: takeCurrentDictFreeEligible_ is populated by the
-              // SAME collectBorrowingArrayFreeEligible call this scope
-              // guards, so it needs the identical save/restore protection
-              // (LANE_RULES §8's two-halves-of-one-contract rule).
-              takeCurrentDictFreeEligible_(e.takeCurrentDictFreeEligible_),
-              takeCurrentDictFreeEligibleFn_(e.takeCurrentDictFreeEligibleFn_),
-              literalTreeAggregateEligible_(e.literalTreeAggregateEligible_),
-              // fix #5106 follow-up: moves with literalTreeAggregateEligible_
-              // (same producer, same staleness guard) — see its own
-              // declaration comment.
-              dictFlatValueFreeSafe_(e.dictFlatValueFreeSafe_) {}
-        ~BorrowingReclaimSetScope() {
-            e_.borrowingArrayFreeEligible_ =
-                std::move(borrowingArrayFreeEligible_);
-            e_.borrowingArrayFreeEligibleFn_ = borrowingArrayFreeEligibleFn_;
-            // fix #4308 sibling
-            e_.groupByToArrayFreeEligible_ =
-                std::move(groupByToArrayFreeEligible_);
-            e_.dictMaterializerFreeEligible_ =
-                std::move(dictMaterializerFreeEligible_);
-            e_.dictMaterializerFreeEligibleFn_ = dictMaterializerFreeEligibleFn_;
-            e_.groupingFreeEligible_ = std::move(groupingFreeEligible_);
-            e_.groupingFreeEligibleFn_ = groupingFreeEligibleFn_;
-            e_.dictEntryKeyReleaseEligible_ =
-                std::move(dictEntryKeyReleaseEligible_);           // fix #3720
-            e_.dictEntryKeyReleaseEligibleFn_ =
-                dictEntryKeyReleaseEligibleFn_;                    // fix #3720
-            e_.dictEntryKeyReassignReleaseEligible_ =
-                std::move(dictEntryKeyReassignReleaseEligible_);   // fix #9372
-            e_.dictEntryKeyReassignReleaseEligibleFn_ =
-                dictEntryKeyReassignReleaseEligibleFn_;            // fix #9372
-            e_.dictEntryValueReleaseEligible_ =
-                std::move(dictEntryValueReleaseEligible_);          // fix #6470
-            e_.dictEntryValueReleaseEligibleFn_ =
-                dictEntryValueReleaseEligibleFn_;                  // fix #6470
-            e_.setLiteralFreeEligible_ = std::move(setLiteralFreeEligible_);
-            e_.setLiteralFreeEligibleFn_ = setLiteralFreeEligibleFn_;
-            e_.dictLiteralFreeEligible_ = std::move(dictLiteralFreeEligible_);
-            e_.dictLiteralFreeEligibleFn_ = dictLiteralFreeEligibleFn_;
-            e_.takeCurrentDictFreeEligible_ =
-                std::move(takeCurrentDictFreeEligible_);           // fix #3880
-            e_.takeCurrentDictFreeEligibleFn_ =
-                takeCurrentDictFreeEligibleFn_;                    // fix #3880
-            e_.literalTreeAggregateEligible_ =
-                std::move(literalTreeAggregateEligible_);
-            e_.dictFlatValueFreeSafe_ =        // fix #5106 follow-up
-                std::move(dictFlatValueFreeSafe_);
-        }
+        explicit BorrowingReclaimSetScope(Emitter& e);
+        ~BorrowingReclaimSetScope();
         BorrowingReclaimSetScope(const BorrowingReclaimSetScope&) = delete;
         BorrowingReclaimSetScope& operator=(const BorrowingReclaimSetScope&) =
             delete;
@@ -23158,27 +19647,8 @@ private:
     // header + per-iteration concat payload for n>9) — issue #3926's own
     // figure, byte-identical to the canonical "leak shape" the issue names.
     struct StringReclaimSetScope {
-        explicit StringReclaimSetScope(Emitter& e)
-            : e_(e),
-              stringReleaseEligible_(e.stringReleaseEligible_),
-              stringBorrowRetainEligible_(e.stringBorrowRetainEligible_),
-              stringBorrowAll_(e.stringBorrowAll_),
-              stringLocalCandidates_(e.stringLocalCandidates_),  // fix #2817
-              valueLikeChoiceStrReleaseEligible_(
-                  e.valueLikeChoiceStrReleaseEligible_),
-              stringReleaseEligibleFn_(e.stringReleaseEligibleFn_) {}
-        ~StringReclaimSetScope() {
-            e_.stringReleaseEligible_ =
-                std::move(stringReleaseEligible_);
-            e_.stringBorrowRetainEligible_ =
-                std::move(stringBorrowRetainEligible_);
-            e_.stringBorrowAll_ = std::move(stringBorrowAll_);
-            e_.stringLocalCandidates_ =
-                std::move(stringLocalCandidates_);  // fix #2817
-            e_.valueLikeChoiceStrReleaseEligible_ =
-                std::move(valueLikeChoiceStrReleaseEligible_);
-            e_.stringReleaseEligibleFn_ = stringReleaseEligibleFn_;
-        }
+        explicit StringReclaimSetScope(Emitter& e);
+        ~StringReclaimSetScope();
         StringReclaimSetScope(const StringReclaimSetScope&) = delete;
         StringReclaimSetScope& operator=(const StringReclaimSetScope&) =
             delete;
@@ -23219,23 +19689,8 @@ private:
     // too, so they travel with the sets.
     struct InlinedSetterStringScope {
         InlinedSetterStringScope(
-            Emitter& e, const std::vector<std::unique_ptr<ast::Stmt>>& body)
-            : e_(e), sets_(e) {
-            if (body.empty() || e.currentFn_ != e.stringReleaseEligibleFn_)
-                return;
-            analysed_ = true;
-            savedBody_ = e.stringReleaseAnalyzedBody_;
-            savedSpan_ = e.ctorSpanBorrowDecl_;
-            savedRecord_ = e.ctorRecordBorrowDecl_;
-            e.collectStringReleaseEligible(body);
-        }
-        ~InlinedSetterStringScope() {
-            if (!analysed_) return;
-            e_.stringReleaseAnalyzedBody_ = savedBody_;
-            e_.ctorSpanBorrowDecl_ = std::move(savedSpan_);
-            e_.ctorRecordBorrowDecl_ = std::move(savedRecord_);
-            // `sets_` restores the five string sets and the token.
-        }
+            Emitter& e, const std::vector<std::unique_ptr<ast::Stmt>>& body);
+        ~InlinedSetterStringScope();
         InlinedSetterStringScope(const InlinedSetterStringScope&) = delete;
         InlinedSetterStringScope& operator=(const InlinedSetterStringScope&) =
             delete;
@@ -23276,18 +19731,8 @@ private:
     // per activation — the box itself, `{ vtable*, i64 rc, payload }` for an
     // 8-byte payload) — issue #3926's own figure.
     struct BoxReclaimSetScope {
-        explicit BoxReclaimSetScope(Emitter& e)
-            : e_(e),
-              boxReleaseEligible_(e.boxReleaseEligible_),
-              boxReassignedLocals_(e.boxReassignedLocals_),
-              pureBoxBindings_(e.pureBoxBindings_),   // fix #3447
-              boxReleaseEligibleFn_(e.boxReleaseEligibleFn_) {}
-        ~BoxReclaimSetScope() {
-            e_.boxReleaseEligible_ = std::move(boxReleaseEligible_);
-            e_.boxReassignedLocals_ = std::move(boxReassignedLocals_);
-            e_.pureBoxBindings_ = std::move(pureBoxBindings_);
-            e_.boxReleaseEligibleFn_ = boxReleaseEligibleFn_;
-        }
+        explicit BoxReclaimSetScope(Emitter& e);
+        ~BoxReclaimSetScope();
         BoxReclaimSetScope(const BoxReclaimSetScope&) = delete;
         BoxReclaimSetScope& operator=(const BoxReclaimSetScope&) = delete;
 
@@ -23311,15 +19756,8 @@ private:
     // whenever a generic state machine is specialised mid-emission — trading
     // one leak for another.
     struct MoveOnlyArrayTransferScope {
-        explicit MoveOnlyArrayTransferScope(Emitter& e)
-            : e_(e),
-              moveOnlyArrayTransferred_(e.moveOnlyArrayTransferred_),
-              moveOnlyArrayTransferredFn_(e.moveOnlyArrayTransferredFn_) {}
-        ~MoveOnlyArrayTransferScope() {
-            e_.moveOnlyArrayTransferred_ =
-                std::move(moveOnlyArrayTransferred_);
-            e_.moveOnlyArrayTransferredFn_ = moveOnlyArrayTransferredFn_;
-        }
+        explicit MoveOnlyArrayTransferScope(Emitter& e);
+        ~MoveOnlyArrayTransferScope();
         MoveOnlyArrayTransferScope(const MoveOnlyArrayTransferScope&) = delete;
         MoveOnlyArrayTransferScope& operator=(
             const MoveOnlyArrayTransferScope&) = delete;
@@ -23554,22 +19992,12 @@ private:
     // Gate on the LLVM property actually needed (same defining function), not on
     // an enumeration of the emitters that fail to clear the member, so the next
     // emitter added cannot reopen this. Mirrors `disposerEntryExcHere()` (#2872).
-    llvm::Value* smStateGEPHere() const {
-        if (!smStateGEP_) return nullptr;
-        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(smStateGEP_))
-            if (inst->getFunction() != currentFn_) return nullptr;
-        return smStateGEP_;
-    }
+    llvm::Value* smStateGEPHere() const;
 
     // fix #3531: smStateGEPHere()'s twin for the parked-position field. Same
     // #2891 cross-function guard, for the same reason — the member outlives the
     // emitter that published it.
-    llvm::Value* smParkedStateGEPHere() const {
-        if (!smParkedStateGEP_) return nullptr;
-        if (auto* inst = llvm::dyn_cast<llvm::Instruction>(smParkedStateGEP_))
-            if (inst->getFunction() != currentFn_) return nullptr;
-        return smParkedStateGEP_;
-    }
+    llvm::Value* smParkedStateGEPHere() const;
 
     // fix #2702 (§23.3/§23.4/§30.5/§28.4, v0.240): ONE place that saves,
     // neutralises and restores the emitter state a NESTED body emission must
@@ -23731,18 +20159,11 @@ private:
     // emitInlineGenericMethod). `NestedBodyScope` carries the same
     // save/clear/restore as a member, and lowerLambda does it inline.
     struct PendingLambdaCellsScope {
-        explicit PendingLambdaCellsScope(Emitter& e)
-            : e_(e), saved_(std::move(e.lastLambdaCapturedCells_)) {
-            e_.lastLambdaCapturedCells_.clear();
-        }
+        explicit PendingLambdaCellsScope(Emitter& e);
         ~PendingLambdaCellsScope() { restore(); }
         PendingLambdaCellsScope(const PendingLambdaCellsScope&) = delete;
         PendingLambdaCellsScope& operator=(const PendingLambdaCellsScope&) = delete;
-        void restore() {
-            if (!active_) return;
-            e_.lastLambdaCapturedCells_ = std::move(saved_);
-            active_ = false;
-        }
+        void restore();
 
         Emitter& e_;
         std::vector<LastCellEntry> saved_;
@@ -24340,15 +20761,7 @@ private:
     // `exclude`). Overload resolution is by arity only for now.
     sema::ConstructorSymbol* ctorByArity(const sema::TypeSymbol* cls,
                                          std::size_t n,
-                                         const sema::ConstructorSymbol* exclude) {
-        if (!cls) return nullptr;
-        for (sema::Symbol* m : cls->members) {
-            auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
-            if (!cs || cs->isStatic || cs == exclude) continue;
-            if (cs->params.size() == n) return cs;
-        }
-        return nullptr;
-    }
+                                         const sema::ConstructorSymbol* exclude);
 
     bool hasAnyConstructor(const sema::TypeSymbol* t);
 
@@ -24372,768 +20785,7 @@ private:
         const sema::TypeSymbol* cls,
         const std::vector<ast::CallArgument>& args,
         const sema::ConstructorSymbol* exclude = nullptr,
-        bool chainCall = false) {
-        if (!cls) return nullptr;
-        // fix #4853 (§22.6 "Implicit conversions and tie-breaking" / §22.7,
-        // v0.307): when sema's §22.6 resolution already SELECTED this `new`
-        // site's constructor (`ExprTC::checkNewExprArgs` publishes it, keyed
-        // by the address of `NewExpr::args` — see
-        // `SemaContext::setResolvedNewCtor`), lower that constructor. The
-        // search below is a proxy that cannot express §22.6's exact-match
-        // ranking; re-deriving the choice with it picked the first declared
-        // candidate in the argument's type class — `(a: Animal)` over an
-        // exact `(d: Dog)`, and a `(n: int)` constructor, INAPPLICABLE under
-        // §5.1, for a `long` argument (silent truncation). Adopted only when
-        // it is a non-static constructor of `cls` itself and not `exclude`;
-        // any other shape keeps the proxy. Never consulted for a chain call,
-        // whose argument vector is not a `new` site's.
-        if (!chainCall) {
-            if (sema::ConstructorSymbol* rc = ctx_.resolvedNewCtor(&args)) {
-                if (!rc->isStatic && rc != exclude) {
-                    for (sema::Symbol* m : cls->members)
-                        if (m == rc) return rc;
-                }
-            }
-            // fix #10672 (§22.6 *The argument's static type* / §22.7 /
-            // §22.10, v0.361): a target with BOTH a §22.10 PRIMARY
-            // constructor and DECLARED ones (the COMBINED form) is ranked by
-            // §22.6 over all of them together — the primary is a
-            // constructor (§22.7), so it is a candidate at `new C(...)` like
-            // any body constructor. Sema's own ranking of that set publishes
-            // its answer (`SemaContext::setNewCtorSelection`, written by
-            // `ExprTC::resolvePrimaryBodyCtorOverload`); the proxy below
-            // re-derives the choice from the argument's DECLARED type, so a
-            // §7.4-narrowed `int?` argument — whose §22.6 STATIC type is
-            // `int` — read as `int?` and selected the DECLARED `(x: int?)`
-            // constructor over the exact PRIMARY `(X: int)`.
-            //
-            // Adopt sema's answer: the PRIMARY is the invoked constructor, so
-            // this proxy must report "no explicit constructor matches" —
-            // which is exactly what a null return means to every caller
-            // (`directPrimaryNew`, `lowerNew`'s ctor-call section,
-            // `emitChainCall`'s primary arm, and — for a RECORD — the §9.1
-            // positional fast path in `buildRecordValue`).
-            //
-            // fix #10682 (§9.1 / §9.3 / §22.6, v0.362): the RECORD half of
-            // the consult above. A RECORD's generated PRIMARY is a
-            // constructor of the record, and §9.3 puts it in the SAME
-            // candidate set as the body's DECLARED constructors:
-            //
-            //   §9.1: "For each positional record, the compiler generates: A
-            //   primary constructor whose parameters are the positional
-            //   fields, in declaration order."
-            //   §9.3: "The auto-generated members are present and the body
-            //   adds further members", and the body's constructor conflict
-            //   rule is §22.6's OVERLOAD IDENTITY — "the body may not
-            //   declare a constructor with the same parameter list as the
-            //   auto-generated primary constructor, in §11.3's clash sense
-            //   (§22.6's overload identity)". A rule that judges the two
-            //   against ONE overload identity judges them by §22.6's
-            //   ranking, and §22.6 ranks "constructors" (§22.7: "Multiple
-            //   constructors are permitted"), not classes only.
-            //
-            // So the record's §22.6 winner is the invoked constructor, and
-            // §22.6 *The argument's static type* decides it: "a read of a
-            // binding §7.4 has narrowed non-null is of its non-nullable
-            // type ... so ... `F(x: T)` beside `F(x: T?)` on a narrowed `T?`
-            // argument selects `F(T)`" — the record's generated `(X: int)`
-            // is EXACT at a §7.4-narrowed `int?` argument and the declared
-            // `(x: int?)` only converts.
-            //
-            // The record's OWN lowering path reads a null `ctorForArgs`
-            // answer as "the PRIMARY is the invoked constructor" too, and
-            // for the same reason the class path does: `buildRecordValue`'s
-            // §9.1 positional fast path IS the generated primary — the
-            // primary's parameters ARE the positional fields, and the fast
-            // path stores each argument into its positional field
-            // (`Emitter::buildRecordValue`, LlvmBackend_Exprs2.cpp). The
-            // fast path is reached exactly when no EXPLICIT constructor
-            // claims the call (`explicitCs == nullptr`), the call's arity
-            // is the positional-field count, and the record's body storage
-            // admits it (#4039's widening, #4058's refinement).
-            //
-            // The VALUE half needs no separate work here: sema already
-            // publishes the §22.6-static-typed read for a primary winner
-            // (`ExprTC::resolvePrimaryBodyCtorOverload` publishes
-            // `SemaContext::markNarrowedValueRead` for every argument bound
-            // to a non-nullable primary parameter whose own type is
-            // nullable), and `Emitter::lowerExpr`'s #6674 arm extracts the
-            // payload for a published read — so the fast path's
-            // `lowerExpr` of the narrowed argument stores the VALUE, not
-            // the `{i8 hasValue; T}` carrier.
-            //
-            // Only a LOCAL target reaches here with a published selection: an
-            // imported class's or record's `new` is lowered by
-            // `checkImportedNewExprArgs`, which does not run this ranking
-            // (`resolvePrimaryBodyCtorOverload` needs the local
-            // `ast::TypeDecl`, which an imported type does not have), so
-            // the table holds no entry for it and the proxy keeps its
-            // answer.
-            if ((cls->kind == ast::TypeDeclKind::Class ||
-                 cls->kind == ast::TypeDeclKind::Record) &&
-                ctx_.newCtorSelection(&args) ==
-                    sema::SemaContext::NewCtorSelection::Primary)
-                return nullptr;
-        }
-        // fix #3760 (§22.10 / §12.8 / §22.8, v0.287): a SINGLE explicit
-        // constructor whose arity matches the chain call still has to
-        // type-match the call's positional args before we can adopt it as
-        // the chain target. The pre-#3760 path returned the only arity-
-        // match unconditionally, which let `this(int)` from a (a, b) ctor
-        // in `class C(x: int)` bind to an arity-1 (s: string) sibling
-        // whose first param is a string and the call's first arg is an
-        // int. The (s) ctor then chains `this(int, int)` back to the (a,
-        // b) ctor, and the two form a closed loop — overflow at run time.
-        // The fix factors the type-class check (the same one the >1
-        // branch below already runs) into a small lambda that the ==1
-        // arm also consults, so a single sibling whose types disagree
-        // with the call's args is REJECTED and the caller falls through
-        // to the §22.10 primary arm (line 12189) when the class has one,
-        // or to the default-arity fill arm otherwise.
-        auto typeClassOf = [&](const sema::TypeRef* t) -> int {
-            if (!t) return -1;
-            using P = sema::PrimitiveType;
-            // Nullable-vs-non-nullable compatibility (fix #3760, follow-up):
-            // a non-nullable primitive VALUE (`int`) and its `?` form (`int?`)
-            // are the same typeClass for ctor-selection purposes — a primitive
-            // is a value, not a reference, and `T?` at `T = int` admits an
-            // `int` argument silently. Returning 3 for nullable primitives
-            // here would reject `new B<int>(5)` against `constructor(u: T?)`
-            // (the #3501 N6 control), where the arg class is 1 and the param
-            // class would be 3 — the only arity-match in the class, so my
-            // ==1 arm would null-out `ctorForArgs` and the call would be
-            // silently dropped.
-            //
-            // For NAMED types the nullable flag still matters: a `T?` named
-            // reference can carry null and an arg of a non-nullable named
-            // type is fine, but a non-null `T` (nullable=false) cannot accept
-            // an arg whose declared type is `T?`. The pre-#3760 >1 arm
-            // encoded this by mapping `nullable=true` to class 3 and the
-            // non-nullable named to class 3 too (kind == Named → 3), so the
-            // both-named case agreed; this fix keeps that behaviour for
-            // NAMED while flattening the primitive nullability. (Both named
-            // forms resolve to class 3, so the nullable distinction is moot
-            // for the class returned — `isNullable` is unused above; the
-            // comment is kept so the next reader knows why the primitive
-            // branch below diverged from the pre-#3760 nullable-early
-            // shortcut.)
-            (void)t->nullable;  // see NAMED branch — nullable is informational only
-            if (t->kind == sema::TypeRef::Kind::Function) return 3;
-            if (t->kind == sema::TypeRef::Kind::Primitive) {
-                switch (t->primitive) {
-                case P::Bool:   return 0;
-                case P::Char:   return 1; // char is i32 in LLVM
-                case P::Int:   case P::Long:   case P::Byte:
-                case P::SByte: case P::Short:  case P::UShort:
-                case P::UInt:  case P::ULong:  return 1;
-                case P::Float:  return 2;
-                case P::Double: case P::Decimal: return 2;
-                // fix #4822 (§5.1 / §22.6 stage 3, v0.307): `string` is its
-                // OWN class, not the Named class 3. No class, record or
-                // interface value converts to `string` (§5.1), and `string`
-                // converts to no Named type but `IComparable<string>` /
-                // `IEquatable<string>` (the relaxed pass's boxing arm). Filed
-                // under 3, a class-typed argument "matched" a `string`
-                // parameter: `new H(sq)` picked `(s: string)` over the
-                // applicable `(s: IShape, k: int := 2)` and read the `Sq`
-                // object as a string.
-                case P::String: return 4; // regardless of nullable
-                default: return -1;
-                }
-            }
-            if (t->kind == sema::TypeRef::Kind::Named) {
-                // A `T` generic parameter is referenced through a TypeRef
-                // whose `declaration` is a GenericParamSymbol — a Symbol,
-                // not a TypeSymbol. `dynamic_cast<TypeSymbol*>` returns
-                // null on a generic parameter, so the call below reports
-                // `-1` for "unknown / don't care" and the type-class check
-                // accepts any arg type — the same fallback the >1 branch
-                // already relied on for these shapes pre-#3760. Without
-                // this, `base(n)` from `class IntBox: Box<int>` chains to
-                // `Box<T>::constructor(v: T)` and the typeClass verdict
-                // (`Named` → 3 vs `Int` → 1) rejects the only arity-match,
-                // so the call is silently dropped.
-                if (dynamic_cast<const sema::TypeSymbol*>(t->declaration))
-                    return 3;  // named: class 3 either way
-                return -1;
-            }
-            return -1;
-        };
-        // fix #4790 (§22.5 "Optional parameters and named arguments" / §22.6
-        // stage 3, v0.307): the parameter TYPE at slot `pi` of `cs`, resolved
-        // the same both-sources way #3760's original `localParamType` always
-        // has — the local AST when `cs` carries an `ast::ConstructorDecl`
-        // (`cd->params[pi].type`, resolved via `ctx_.resolvedType`), falling
-        // back to the imported `ParameterSymbol::resolvedDeclType`/`declType`.
-        // Pulled out of `ctorTypeMatches` (which used to nest an identical
-        // lambda, capturing its OWN `cs` parameter) so the generalized
-        // defaulted-candidate check below — over a constructor whose arity
-        // EXCEEDS the call's argument count, a shape `ctorTypeMatches` itself
-        // refuses outright via its `cs->params.size() != args.size()` guard —
-        // can ask the identical question about a DIFFERENT `cs`.
-        auto paramTypeAt = [&](sema::ConstructorSymbol* cs,
-                               std::size_t pi) -> const sema::TypeRef* {
-            if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl)) {
-                if (pi < cd->params.size() && cd->params[pi].type)
-                    return ctx_.resolvedType(*cd->params[pi].type);
-            }
-            if (pi < cs->params.size()) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(cs->params[pi]);
-                // Prefer the already-resolved `resolvedDeclType` (filled
-                // by sema for an inferred-typed lambda param) when
-                // available; fall back to resolving `declType` (the AST
-                // type). `ps->declType` is `const ast::Type*` here —
-                // ParameterSymbol's own field shadows the inherited
-                // `Symbol::declType` (a `sema::TypeRef*`).
-                if (ps) {
-                    if (ps->resolvedDeclType) return ps->resolvedDeclType;
-                    if (ps->declType) return ctx_.resolvedType(*ps->declType);
-                }
-            }
-            return nullptr;
-        };
-        // fix #4790 (§22.6 stage 3, v0.307): does call argument `arg`
-        // type-match parameter slot `pi` of `cs`? The exact per-argument rule
-        // `ctorTypeMatches` applied inline before this fix (the #3760
-        // null-vs-nullable follow-up; the #4046 §5.1 int-family→floating
-        // widening) — pulled out so the exact-arity check and the
-        // generalized defaulted-candidate check below apply IDENTICALLY.
-        // #4790's own defect was these two disagreeing: the exact-arity arm
-        // type-checked a bound argument and the defaulted-fill arm
-        // (`argsCanFill`/`argsCanFillSymbolic`, below) never did.
-        //
-        // fix #4790 rework (§5.1 / §14.2 clause 5 / §22.6 stages 3 + 5,
-        // v0.307): the class comparison below is a RANKING proxy, not a model
-        // of §5.1. Used alone as an applicability gate (as the first #4790
-        // commit did) it made `ctorForArgs` return null for calls sema had
-        // accepted through a §5.1 conversion it does not model — a primitive
-        // boxed into the builtin interface it conforms to (`new C(5)` against
-        // `constructor(v: IComparable<int>, k: int := 7)`), or `null` into a
-        // type-parameter slot (`new Box<string?>(null)` against
-        // `constructor(v: T, k: int := 9)`) — and the `new` silently
-        // zero-filled the object. The search therefore runs in two passes
-        // (`relaxedPass`, below): the STRICT pass is the class comparison,
-        // which keeps every same-class candidate ahead of a converting one
-        // (§22.6 stage 5's exact-match preference: `(n: int)` still beats a
-        // sibling `(v: IComparable<int>)` for `new C(5)` whatever their
-        // declaration order); only when it finds nothing does the RELAXED
-        // pass also admit the §5.1 conversions the class proxy cannot see.
-        //
-        // fix #4853 (§22.6 stage 5 "exact beats converting" / §5.1, v0.307):
-        // two tiers now run BEFORE that strict pass, for every call sema did
-        // not resolve for us (a chain call, a class with a §22.10 primary, an
-        // imported class, an undecidable overload set):
-        //   * `Exact` — a candidate is admitted only when every supplied
-        //     argument's static type IS its parameter type. Such a candidate
-        //     is better-or-equal at every position than any other applicable
-        //     one, so it is §22.6's winner (the three arms' order supplies the
-        //     defaulted-arity tie-break among exact candidates);
-        //   * `NoNarrow` — the class proxy minus a numeric pair that is not a
-        //     §5.1 widening (`long` → `int`, `double` → `float`), so a
-        //     converting candidate §5.1 admits outranks one it does not.
-        // The later tiers keep the pre-#4853 verdicts (the `Proxy` tier also
-        // admits an integer CONSTANT narrowed by value, which the proxy cannot
-        // tell from a run-time narrowing), so these tiers only ever change
-        // WHICH admitted candidate is chosen, never whether one is.
-        enum class Tier { Exact, NoNarrow, Proxy, Relaxed };
-        Tier tier = Tier::Proxy;
-        bool relaxedPass = false;
-        // fix #4853: exact static-type identity for the `Exact` tier —
-        // deliberately narrower than `sema::typeRefEqual` (which compares a
-        // Named ref by `declaration` alone, so every generic parameter and
-        // builtin head compares equal): a primitive pair, or a non-generic
-        // Named pair with the same resolved declaration, same nullability.
-        // Anything else is "not provably exact" and waits for a later tier.
-        auto exactType = [](const sema::TypeRef* a,
-                            const sema::TypeRef* b) -> bool {
-            if (!a || !b || a->kind != b->kind || a->nullable != b->nullable)
-                return false;
-            if (a->kind == sema::TypeRef::Kind::Primitive)
-                return a->primitive != sema::PrimitiveType::None &&
-                       a->primitive == b->primitive;
-            if (a->kind == sema::TypeRef::Kind::Named)
-                return a->declaration && a->declaration == b->declaration &&
-                       a->genericArgs.empty() && b->genericArgs.empty();
-            return false;
-        };
-        auto isNumericPrim = [](const sema::TypeRef* t) -> bool {
-            if (!t || t->kind != sema::TypeRef::Kind::Primitive) return false;
-            using P = sema::PrimitiveType;
-            switch (t->primitive) {
-            case P::SByte: case P::Byte: case P::Short: case P::UShort:
-            case P::Int:   case P::UInt: case P::Long:  case P::ULong:
-            case P::Char:  case P::Float: case P::Double: case P::Decimal:
-                return true;
-            default:
-                return false;
-            }
-        };
-        // §14.2 clause 5 / §5.1 / stdlib §9.1–§9.5 (v0.307): a primitive
-        // value boxes into the builtin `IComparable<P>` / `IEquatable<P>` at
-        // its own type exactly (non-nullable type argument; `bool` has
-        // `IEquatable<bool>` only). The codegen spelling of sema's
-        // `ExprTC::primitiveBoxesIntoBuiltinIface` (ExprTypecheck.cpp), which
-        // is private to sema's typechecker.
-        auto primitiveBoxesInto = [](const sema::TypeRef* from,
-                                     const sema::TypeRef* to) -> bool {
-            if (!from || !to || from->kind != sema::TypeRef::Kind::Primitive ||
-                from->nullable || to->kind != sema::TypeRef::Kind::Named ||
-                !to->declaration ||
-                to->declaration->kind != ast::TypeDeclKind::Interface ||
-                !to->declaration->isSynthesizedBuiltinInterface ||
-                to->genericArgs.size() != 1 || !to->genericArgs[0])
-                return false;
-            const bool isCmp = to->declaration->name == "IComparable";
-            const bool isEq = to->declaration->name == "IEquatable";
-            if (!isCmp && !isEq) return false;
-            if (from->primitive == sema::PrimitiveType::Object) return false;
-            if (isCmp && from->primitive == sema::PrimitiveType::Bool)
-                return false;
-            const sema::TypeRef* targ = to->genericArgs[0];
-            return targ->kind == sema::TypeRef::Kind::Primitive &&
-                   !targ->nullable && targ->primitive == from->primitive;
-        };
-        // Does argument expression `argExpr` type-match a slot of type
-        // `paramTy`? Shared by the explicit-constructor slots
-        // (`slotTypeMatches`) and the §22.10 primary-parameter slots
-        // (`primaryStrictlyApplicable`, below).
-        auto argMatchesParamType = [&](const ast::Expr* argExpr,
-                                       const sema::TypeRef* paramTy) -> bool {
-            if (!argExpr) return true;
-            auto* argTy = ctx_.exprType(*argExpr);
-            bool argIsNull =
-                dynamic_cast<const ast::NullLiteralExpr*>(argExpr) != nullptr;
-            // fix #4853: the `Exact` tier admits identity only (a `null`
-            // literal is never exact — it converts).
-            if (tier == Tier::Exact)
-                return !argIsNull && exactType(argTy, paramTy);
-            int paramCls = typeClassOf(paramTy);
-            // fix #3760 follow-up: a `null` arg against a NULLABLE param is a
-            // valid match — a `null` literal carries no typeClass information
-            // of its own, so a bare class comparison would reject `new
-            // B(null)` against `constructor(n: int?)` even though the
-            // parameter clearly admits null.
-            //
-            // fix #4790 rework (§5.1 / §7, v0.307): `null` also converts to
-            // every REFERENCE slot class (Named/function 3, `string` 4 — the
-            // pre-rework verdict, unchanged) and to a TYPE-PARAMETER slot
-            // (class -1: `T` is instantiated at a nullable type for sema to
-            // have accepted the call — `new Box<string?>(null)`). The
-            // pre-rework `argCls == paramCls` compared null's 3 against the
-            // type parameter's -1 and rejected the only candidate. Only a
-            // non-nullable value-primitive slot (bool/integral/floating)
-            // rejects it.
-            if (argIsNull) {
-                if (paramTy && paramTy->nullable) return true;  // null -> nullable param
-                return paramCls == 3 || paramCls == 4 || paramCls == -1;
-            }
-            int argCls = typeClassOf(argTy);
-            // Relaxed pass only: the §5.1 / §14.2 clause 5 boxing conversion
-            // the class proxy files under a mismatch (primitive 0/1/2/4 vs
-            // interface 3).
-            if (relaxedPass && primitiveBoxesInto(argTy, paramTy)) return true;
-            if (argCls != -1 && paramCls != -1 && argCls != paramCls) {
-                // fix #4046 (§5.1, v0.294): the §5.1 implicit-conversion
-                // table admits `int` → `float`/`double`/`decimal` (and every
-                // other integer-typed source → the same three floating-class
-                // targets), so an integer-typed ARGUMENT against a
-                // floating-typed PARAMETER is a legal source position; every
-                // other class mismatch (including the reverse, decimal arg
-                // against int param) is rejected.
-                if (argCls == 1 && paramCls == 2) return true;
-                return false;
-            }
-            // fix #4853 (§5.1, v0.307): the `NoNarrow` tier rejects a numeric
-            // pair that is neither identity nor a §5.1 widening-table row.
-            if (tier == Tier::NoNarrow && isNumericPrim(argTy) &&
-                isNumericPrim(paramTy) &&
-                argTy->primitive != paramTy->primitive &&
-                !sema::primitiveImplicitlyWidens(argTy->primitive,
-                                                 paramTy->primitive))
-                return false;
-            return true;
-        };
-        // fix #5081 (§22.3 / §22.6, v0.307): scoped opt-in read by
-        // `slotTypeMatches` below — when true, it enforces ref/out
-        // applicability for a NEW-site call too, not only a chain call. Set
-        // (and reset) only around the arity>1 arm further down; see the fix
-        // #4924 comment just below for why the check exists at all, and the
-        // fix #5081 comment at that arm for the scoping rationale.
-        bool enforceRefOutAtNewSite = false;
-        // fix #4924 (§22.3 / §22.6, v0.307): at a `this(...)` / `base(...)`
-        // chain call (`chainCall`) the call-site `ref`/`out` modifier is part
-        // of APPLICABILITY — a `ref` formal is filled only by a `ref`
-        // argument, an `out` formal only by an `out`-family one, any other
-        // formal only by an argument with neither. Without it, `this(n, 5)`
-        // beside `(ref y: int, x: int)` and `(y: long, x: int)` took the FIRST
-        // type-class match, the inapplicable `ref` overload (printed `R5,3`,
-        // not `V5,3`). The predicate is sema's own (`callSiteRefOutMatches`,
-        // the one #4905's chain-call check uses), so the pick is always a
-        // candidate that check admits: it accepts a chain only when some
-        // binding candidate, or the modifier-free primary list, matches.
-        // Every return of `searchOnce` goes through this per-slot check.
-        //
-        // fix #5081 (§22.3 / §22.6, v0.307): a `new`-site call has the SAME
-        // gap when TWO OR MORE explicit constructors share the call's arity
-        // (`enforceRefOutAtNewSite`, applied at that arm below only) — such a
-        // call reaches this proxy tier only when sema declined to resolve it
-        // (a call-site `ref`/`out` modifier on one of its own arguments makes
-        // `ExprTC::checkNewExprArgs` return early), so this ranking is the
-        // ONLY thing that picks among the candidates. It is deliberately NOT
-        // extended to the arity==1 arm just below it, or to the §22.10
-        // primary-vs-explicit-ctor interaction (`primaryStrictlyApplicable`):
-        // a combined-form record's single explicit constructor competing
-        // with its auto-generated primary (#4805) turns on the still-open
-        // §9.3 "same parameter list" ruling (#4775 Q1), and applying the
-        // filter there would flip the pinned row
-        // `rec_ref_ctor_4805.combined_form_literal_arg_rejects_clean_22_3`
-        // from reject to accept — out of scope here; see #5081's issue text.
-        auto slotTypeMatches = [&](sema::ConstructorSymbol* cs, std::size_t pi,
-                                   const ast::CallArgument& arg) -> bool {
-            if ((chainCall || enforceRefOutAtNewSite) &&
-                !sema::callSiteRefOutMatches(
-                    arg.modifier, sema::formalParamModifier(*cs, pi)))
-                return false;
-            return argMatchesParamType(arg.value.get(), paramTypeAt(cs, pi));
-        };
-        auto ctorTypeMatches = [&](sema::ConstructorSymbol* cs) -> bool {
-            if (cs->params.size() != args.size()) return false;
-            // fix #4722 (b) (§22.5 "Optional parameters and named arguments"
-            // / §9.3 / §22.6, v0.307): compare each argument against the
-            // parameter it BINDS to, not the parameter at its call-site
-            // index. §22.5 binds a positional argument to the next
-            // positional slot and a named argument to the parameter of that
-            // name, "in any order after positional arguments". The pre-fix
-            // check paired `args[i]` with `params[i]`, so `new P(n := 4,
-            // label := "abc")` against `constructor(label: string, n: int)`
-            // compared the int `4` with `label: string`, rejected the only
-            // candidate sema had accepted, and the `new` failed to lower (or
-            // — through `lowerLocalDecl`'s #2434 fallback — silently
-            // zero-filled the record). A name that matches no parameter, or
-            // a slot bound twice, makes the candidate inapplicable, the same
-            // answer `argsCanFill`/`argsCanFillSymbolic` give.
-            std::vector<std::size_t> boundParam(args.size());
-            {
-                std::vector<bool> filled(args.size(), false);
-                std::size_t pos = 0;
-                for (std::size_t ai = 0; ai < args.size(); ++ai) {
-                    std::size_t idx = args.size();
-                    if (args[ai].name.empty()) {
-                        idx = pos++;
-                    } else {
-                        for (std::size_t j = 0; j < args.size(); ++j)
-                            if (sema::formalParamName(*cs, j) == args[ai].name) {
-                                idx = j;
-                                break;
-                            }
-                    }
-                    if (idx >= args.size() || filled[idx]) return false;
-                    filled[idx] = true;
-                    boundParam[ai] = idx;
-                }
-            }
-            // fix #4790: per-slot type check factored into `slotTypeMatches`
-            // above (was inlined here; #3760 / #4046's rules unchanged).
-            for (std::size_t pi = 0; pi < args.size(); ++pi) {
-                if (!slotTypeMatches(cs, boundParam[pi], args[pi])) return false;
-            }
-            return true;
-        };
-        // fix #4790 (§22.5 stage 1 + §22.6 stage 3, v0.307): is `cs`
-        // APPLICABLE to `args` when its arity may EXCEED `args.size()` (the
-        // rest defaulted)? Every argument must bind to a distinct slot (the
-        // same rule `argsCanFillSymbolic`/`argsCanFill` check), every unbound
-        // slot must have a default, and every BOUND slot's argument must
-        // type-match (`slotTypeMatches` above) — the rule sema's own
-        // `bindArgsToParams` + `resolveOverload` pipeline applies
-        // (ExprTypecheck_Calls.cpp). Before this fix the defaulted-candidate
-        // search (the trailing loop below) checked binding only, so a
-        // same-named, WRONG-typed candidate at a DIFFERENT arity could shadow
-        // an applicable defaulted sibling (silent zero-fill, #4790 repro A:
-        // `new C(x := 5)` against `constructor(x: string)` beside
-        // `constructor(x: int, y: int := 0)`) or, with three equal-arity
-        // siblings, get selected outright over the correct one (IR-verifier
-        // failure, #4790 repro D).
-        auto ctorApplicableWithDefaults =
-                [&](sema::ConstructorSymbol* cs) -> bool {
-            const std::size_t n = sema::formalParamCount(*cs);
-            std::vector<int> argForSlot(n, -1);
-            std::vector<bool> filled(n, false);
-            std::size_t pos = 0;
-            for (std::size_t ai = 0; ai < args.size(); ++ai) {
-                std::size_t idx;
-                if (args[ai].name.empty()) {
-                    if (pos >= n) return false;
-                    idx = pos++;
-                } else {
-                    idx = n;
-                    for (std::size_t j = 0; j < n; ++j)
-                        if (sema::formalParamName(*cs, j) == args[ai].name) {
-                            idx = j;
-                            break;
-                        }
-                    if (idx >= n) return false;
-                }
-                if (filled[idx]) return false;
-                filled[idx] = true;
-                argForSlot[idx] = static_cast<int>(ai);
-            }
-            for (std::size_t j = 0; j < n; ++j)
-                if (!filled[j] && !sema::formalParamHasDefault(*cs, j))
-                    return false;
-            for (std::size_t j = 0; j < n; ++j) {
-                if (argForSlot[j] < 0) continue;  // defaulted: nothing supplied
-                if (!slotTypeMatches(
-                        cs, j, args[static_cast<std::size_t>(argForSlot[j])]))
-                    return false;
-            }
-            return true;
-        };
-        // fix #4790 rework (§22.10 / §22.5, v0.307): is the §22.10 PRIMARY
-        // constructor applicable to `args` at the strict tier? Bound like
-        // `ctorApplicableWithDefaults` over the positional-field view
-        // (`recordPositionalFieldSymbols`, both sources — a local `posParam`
-        // or #2516's synthetic imported one), each bound slot type-checked
-        // against `storageComponentType` (null → unknown → admitted).
-        auto primaryStrictlyApplicable = [&]() -> bool {
-            // fix #4924 (§22.3, v0.307): a primary parameter is never
-            // `ref`/`out`, so under a chain call a `ref`/`out` argument makes
-            // the primary inapplicable — the modifier-free primary list
-            // #4905's sema check matches against. Checked over EVERY argument
-            // up front: both bind-primary exits (the #4852 short-circuit in
-            // `searchOnce` and the post-strict check below it) go through this
-            // lambda, and with a defaulted tail on the explicit sibling
-            // (`constructor(ref y: int, k: int := 7)` vs `class B(p: int)`) the
-            // `ref` argument is otherwise bound to slot `p` and type-matches.
-            if (chainCall)
-                for (const ast::CallArgument& a : args)
-                    if (!sema::callSiteRefOutMatches(a.modifier, ""))
-                        return false;
-            const std::vector<const sema::Symbol*> pf =
-                sema::recordPositionalFieldSymbols(cls);
-            const std::size_t n = pf.size();
-            auto paramOf = [&](std::size_t j) -> const ast::Param* {
-                auto* fs = dynamic_cast<const sema::FieldSymbol*>(pf[j]);
-                return fs ? fs->posParam : nullptr;
-            };
-            std::vector<int> argForSlot(n, -1);
-            std::size_t pos = 0;
-            for (std::size_t ai = 0; ai < args.size(); ++ai) {
-                std::size_t idx = n;
-                if (args[ai].name.empty()) {
-                    idx = pos++;
-                } else {
-                    for (std::size_t j = 0; j < n; ++j)
-                        if (pf[j] && pf[j]->name == args[ai].name) {
-                            idx = j;
-                            break;
-                        }
-                }
-                if (idx >= n || argForSlot[idx] >= 0) return false;
-                argForSlot[idx] = static_cast<int>(ai);
-            }
-            for (std::size_t j = 0; j < n; ++j) {
-                if (argForSlot[j] >= 0) {
-                    const std::size_t ai = static_cast<std::size_t>(argForSlot[j]);
-                    if (!argMatchesParamType(
-                            args[ai].value.get(),
-                            pf[j] ? sema::storageComponentType(pf[j], ctx_)
-                                  : nullptr))
-                        return false;
-                    continue;
-                }
-                const ast::Param* pp = paramOf(j);
-                if (!pp || (!pp->defaultValue && pp->defaultText.empty()))
-                    return false;
-            }
-            return true;
-        };
-        // fix #4790 rework: ONE search, run up to twice (strict, then
-        // relaxed — see `relaxedPass` above). Its three arms are unchanged.
-        auto searchOnce = [&]() -> sema::ConstructorSymbol* {
-            // If exactly one constructor matches by arity, use it directly —
-            // but ONLY after the type check above confirms its params agree
-            // with the call's args (the #3760 fix).
-            //
-            // fix #4779 (§22.5 "Optional parameters and named arguments" / §22.6
-            // stage 1, v0.307): an equal-arity candidate is not thereby
-            // applicable. A named argument that names none of its parameters
-            // leaves it INAPPLICABLE — §22.5 binding precedes arity-equal type
-            // matching — so resolution continues to the defaulted candidates in
-            // the fill loop below.
-            //
-            // fix #4790 (§22.5 / §22.6 stages 1 + 3, v0.307): #4779 still kept
-            // #3760's null for a candidate whose names DO bind but whose type
-            // classes disagree, returning IMMEDIATELY instead of continuing —
-            // which was wrong whenever a DEFAULTED sibling also binds these
-            // names: `new C(x := 5)` against `constructor(x: string)` beside
-            // `constructor(x: int, y: int := 0)` bound `x` to the arity-1
-            // sibling's own `x` (names agree), failed the type check (int vs
-            // string), and returned null right here — the `new` silently
-            // zero-filled the object, never reaching the applicable defaulted
-            // sibling below. A type mismatch now ALWAYS falls through, whether or
-            // not the names bind, to the search below — which applies the
-            // IDENTICAL type check (`ctorApplicableWithDefaults`) to every other
-            // candidate, so the #3760 self-chain scenario (no OTHER candidate
-            // applies either) still ends in null, exactly as before.
-            if (ctorArityCount(cls, args.size(), exclude) == 1) {
-                if (auto* exact = ctorByArity(cls, args.size(), exclude)) {
-                    if (ctorTypeMatches(exact)) return exact;
-                }
-            }
-            // Multiple constructors with same arity: resolve by LLVM type
-            // matching. Lower each arg, check if the lowered type matches
-            // the constructor's parameter type. Use the sema type of each
-            // arg (ptr for class/string, i32 for int, etc.) to discriminate.
-            if (ctorArityCount(cls, args.size(), exclude) > 1) {
-                // Collect candidate ctors with matching arity.
-                std::vector<sema::ConstructorSymbol*> candidates;
-                for (sema::Symbol* m : cls->members) {
-                    auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
-                    if (!cs || cs->isStatic || cs == exclude) continue;
-                    if (cs->params.size() == args.size()) candidates.push_back(cs);
-                }
-                // For each candidate, check if positional arg sema types are
-                // compatible with param sema types. The same `ctorTypeMatches`
-                // helper the ==1 arm uses (#3760) — sharing keeps the two paths
-                // from drifting on what "type match" means.
-                //
-                // fix #5081 (§22.3 / §22.6, v0.307): enforce ref/out
-                // applicability here too (`enforceRefOutAtNewSite`, see the
-                // declaration above) — a `new`-site call with 2+ same-arity
-                // explicit candidates reaches this arm only when sema
-                // declined to resolve it, so this loop is the only ranking
-                // that ever runs for it. Pre-fix it ignored ref/out entirely,
-                // so `new J(ref n, 6)` against `constructor(ref y: int, x:
-                // int)` / `constructor(y: long, x: int)` picked whichever
-                // candidate's TYPES matched first by declaration order
-                // (`V6,3` with the value ctor declared first, `R6,3` with it
-                // declared second) — silent wrong code, since only the `ref`
-                // candidate is ever applicable to a `ref`-modified argument.
-                enforceRefOutAtNewSite = true;
-                sema::ConstructorSymbol* refOutRanked = nullptr;
-                for (auto* cs : candidates) {
-                    if (ctorTypeMatches(cs)) { refOutRanked = cs; break; }
-                }
-                enforceRefOutAtNewSite = false;
-                if (refOutRanked) return refOutRanked;
-                // fix #4790 (§22.5 / §22.6 stage 3, v0.307): #4779's own
-                // fallback here — "first candidate that binds by NAME" — is
-                // REMOVED. It had the identical defect the ==1 arm had above:
-                // binding without a type check. Three equal-arity siblings
-                // `(z: int)`, `(x: string)`, and (at a DIFFERENT arity)
-                // `(x: int, y: int := 0)`: `new C(x := 5)` fell through both
-                // loops above (no perfect type match at arity 1) and this
-                // fallback adopted `(x: string)` — binds `x` by name, but the
-                // caller passed an `int` — which the caller then lowered as if
-                // it were a `string` slot: `bezelc: codegen error: IR
-                // verification failed` (repro D). No fallback belongs here at
-                // all: resolution falls through to the defaulted-fill search
-                // below, which performs the SAME name-binding test this fallback
-                // did (`ctorApplicableWithDefaults`) PLUS the type check it
-                // lacked.
-            }
-            // fix #4852 (§22.6 "defaulted-arity tie-break", v0.307): the loop
-            // just below is the ONLY one of `searchOnce`'s three arms that can
-            // select a candidate which fills one or more §22.5 defaults — the
-            // ==1 and >1 arms above only ever return a candidate whose OWN
-            // arity equals `args.size()` exactly, so they fill none. When the
-            // class also has a §22.10 primary constructor whose own arity
-            // equals `args.size()` exactly (so it fills no default either) and
-            // which is strictly applicable, §22.6's tie-break prefers the
-            // primary over anything this loop could only reach by filling a
-            // default — it is trivially "better-or-equal at every
-            // supplied-argument position" since it needs none of them
-            // defaulted. Consulting `primaryStrictlyApplicable` only after
-            // `searchOnce()` returns null (as the #4790 rework originally had
-            // it, further down in `ctorForArgs`) never reaches this rule once
-            // this loop already has a defaulted hit in hand: `class C(x:
-            // int)` with `constructor(x: int, k: int := 7) this(x + 100);` —
-            // `new C(5)` reached this loop, matched the sibling via
-            // `ctorApplicableWithDefaults` (k defaulted), and returned it,
-            // printing 105 where the primary's 5 is correct (#4852). This also
-            // corrects the identical mis-selection when no OTHER sibling is
-            // present (`ctorArityCount` never even reaches 1, so only this
-            // loop ever runs) — a pre-existing instance of the same gap; see
-            // #4838 (record primary vs. body ctor).
-            if (cls->hasPositionalFields &&
-                sema::recordPositionalFieldSymbols(cls).size() ==
-                    args.size() &&
-                primaryStrictlyApplicable())
-                return nullptr;
-            for (sema::Symbol* m : cls->members) {
-                auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
-                if (!cs || cs->isStatic || cs == exclude) continue;  // fix #3777
-                // fix #3082 (§22.5 / §2.8.2, v0.244): the previous `dynamic_cast
-                // <ast::ConstructorDecl*>` gate made this fallback unreachable for
-                // every IMPORTED constructor (the #2374 shape — the dep never
-                // ships the AST), so an imported constructor with a default
-                // parameter, called with fewer arguments, returned null here and
-                // the ctor-arg call was never emitted. Lift the gate: a local
-                // ctor still uses the AST-level `argsCanFill` (its `cd->params`
-                // carries the real `ast::Expr` defaults, which a `Param`-list
-                // binder can reference); an imported ctor uses the
-                // `ParameterSymbol`-level predicate `formalParamHasDefault` over
-                // `argsCanFillSymbolic`, the per-slot counterpart that reads
-                // `ParameterSymbol::hasDefault` (fix #3178 carried the predicate
-                // off the wire). Both rules admit an omitted trailing default
-                // and reject every other shape the same way the call site does.
-                //
-                // fix #4790 (§22.5 / §22.6 stage 3, v0.307): `argsCanFill`/
-                // `argsCanFillSymbolic` alone answer only §22.5 binding —
-                // whether names/positions fill every slot with the rest
-                // defaulted. Neither ever checked whether a BOUND slot's
-                // argument type-matches, so a same-named, wrong-typed candidate
-                // passed this gate exactly like one that both binds AND
-                // type-matches (#4790's repro A/D — see `ctorApplicableWithDefaults`
-                // above). ANDing it in re-derives the identical §22.5 binding (so
-                // this loop's verdict is unchanged for any candidate the bind
-                // check alone already rejected) and adds the §22.6 stage-3 check
-                // `ctorTypeMatches` already applies at exact arity.
-                if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl)) {
-                    if (argsCanFill(cd->params, args) &&
-                        ctorApplicableWithDefaults(cs))
-                        return cs;
-                    continue;
-                }
-                if (argsCanFillSymbolic(*cs, args) &&
-                    ctorApplicableWithDefaults(cs))
-                    return cs;
-            }
-            return nullptr;
-        };
-        // fix #4853: the `Exact` and `NoNarrow` tiers are skipped for a `new`
-        // site whose arguments carry a call-site `ref`/`out` (or a discard):
-        // those modifiers are checked per slot only for a chain call
-        // (`slotTypeMatches`, #4924; the `new`-site half awaits #4949), so a
-        // tier that preferred a type-exact candidate could newly prefer one
-        // whose modifiers do not match. Such a call keeps the pre-#4853 pick.
-        bool anyModifier = false;
-        for (const ast::CallArgument& a : args)
-            if (!a.modifier.empty() || a.isDiscard) anyModifier = true;
-        for (Tier t : {Tier::Exact, Tier::NoNarrow, Tier::Proxy}) {
-            if (t != Tier::Proxy && anyModifier && !chainCall) continue;
-            tier = t;
-            if (sema::ConstructorSymbol* hit = searchOnce()) return hit;
-            // fix #4790 rework (§22.10 / §22.6 stage 5, v0.307): for a class
-            // with a §22.10 primary constructor a null result MEANS "the call
-            // binds the primary" (`directPrimaryNew`, `emitChainCall`'s
-            // primary arm) — the primary has no `ConstructorSymbol` of its
-            // own. When the primary is applicable to these arguments at the
-            // STRICT tier, it outranks any explicit constructor the relaxed
-            // pass could only reach through a boxing conversion (§22.6 stage 5
-            // exact-match preference), so the strict null stands. fix #4853:
-            // the same holds tier by tier — a primary exact where every
-            // explicit candidate converts wins at the `Exact` tier.
-            if (cls->hasPositionalFields && primaryStrictlyApplicable())
-                return nullptr;
-        }
-        tier = Tier::Proxy;
-        relaxedPass = true;
-        sema::ConstructorSymbol* relaxed = searchOnce();
-        relaxedPass = false;
-        return relaxed;
-    }
+        bool chainCall = false);
 
     // fix #3777 (§22.5 / §22.8 step 1 / §12.8 / §22.10, v0.286): fill the
     // omitted trailing §22.5 defaults of a CONSTRUCTOR call whose target was
@@ -25641,14 +21293,7 @@ private:
     // `sym`'s slot a +1 in the body being lowered?
     bool isOwnedClosureParamSlot(const sema::Symbol* sym) const;
     // fix #5253: does `ms`'s declaration carry an `ensures` clause (§22.16)?
-    static bool hasEnsuresClause(const sema::MethodSymbol* ms) {
-        // SEAM-DEBT: #5253 an imported callee has no decl; answers the conservative "yes" (no release)
-        auto* md = ms ? dynamic_cast<const ast::MethodDecl*>(ms->decl) : nullptr;
-        if (!md) return true;  // unknown: conservatively "yes" (no release)
-        for (const auto& c : md->contractClauses)
-            if (c.kind == ast::ContractClause::Kind::Ensures) return true;
-        return false;
-    }
+    static bool hasEnsuresClause(const sema::MethodSymbol* ms);
     // fix #8764 (§28.9, v0.359): the constructor twin of the method overload
     // above — §22.16 gives a constructor an `ensures` clause too ("`ensures`
     // over a constructor evaluates at body completion"), and the COMPILER runs
@@ -25666,12 +21311,7 @@ private:
     // `scripts/check_imported_symbol_reads.py`), so reading it here would
     // answer "unknown ⇒ conservatively yes" for an imported constructor and
     // would add one more class-3 read to this file's baseline.
-    static bool hasEnsuresClause(const ast::ConstructorDecl* cd) {
-        if (!cd) return true;  // unknown: conservatively "yes" (no release)
-        for (const auto& c : cd->contractClauses)
-            if (c.kind == ast::ContractClause::Kind::Ensures) return true;
-        return false;
-    }
+    static bool hasEnsuresClause(const ast::ConstructorDecl* cd);
     // fix #5253: the StringEscapeWalker verdict for a PARAMETER (keyed on its
     // symbol rather than a LocalDecl), run over `body` with the same opt-ins
     // collectStringReleaseEligible uses for a borrow local.
@@ -27861,34 +23501,7 @@ private:
     // box-equals thunk, which borrows its argument for the call's duration
     // and stores nothing? Two shapes answer yes; anything else fails closed,
     // which costs a bounded leak and never a use-after-free.
-    bool knownBoxReceiverShape(const ast::Expr* recv, bool allowPureBinding) {
-        if (!recv) return false;
-        // (a) a local whose slot provably holds the box its own initializer
-        //     minted (see `pureBoxBindings_`).
-        if (allowPureBinding)
-            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(recv))
-                if (auto* loc =
-                        dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
-                    if (loc->decl &&
-                        pureBoxBindings_.count(
-                            static_cast<const void*>(loc->decl)))
-                        return true;
-        // (b) a receiver whose STATIC type is a boxable value type. §8.1's
-        //     universal `Equals` on such a receiver is answered by this
-        //     backend boxing the receiver ITSELF
-        //     (`lowerValueSemUniversalEquals`: "Boxing both sides and
-        //     dispatching is not a workaround, it is §8.1's own model"), from
-        //     a statically-known `recvTy` — so the vtable the dispatch reads
-        //     is `boxVtableFor(recvTy)` BY CONSTRUCTION, with no analysis at
-        //     all, and its `kEqualsSlot` is the same family of compiler
-        //     thunks. Arm (b) is inert at `lowerUniversalEqualsDispatch`'s
-        //     three sites (their receivers are Object/interface/class by
-        //     construction); it exists for the escape walker, where it is the
-        //     twin of #3447's own relaxation for the shape
-        //     `record.Equals(<Object local>)`.
-        const sema::TypeRef* rt = ctx_.exprType(*recv);
-        return rt && (isBoxableValueType(rt) || isNullableValueTy(rt));
-    }
+    bool knownBoxReceiverShape(const ast::Expr* recv, bool allowPureBinding);
 
     // fix #6057 (§27.6 / §8.6 / §28.9, v0.338): does the method reference
     // `ma` (`face.Method`, no call) take its OWN reference on the §8.6 box
@@ -27910,22 +23523,8 @@ private:
     // the old treatment: the reference is an escape and the box is leaked,
     // never freed early.
     bool methodRefRetainsBoxReceiver(const ast::MemberAccessExpr& ma,
-                                     bool allowPureBinding) {
-        if (!allowPureBinding || !ma.target) return false;
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
-        if (!id) return false;
-        auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-        if (!loc || !loc->decl ||
-            !pureBoxBindings_.count(static_cast<const void*>(loc->decl)))
-            return false;
-        if (!isObjectOrInterfaceTarget(ctx_.exprType(*ma.target))) return false;
-        return isInterfaceInstanceMethod(
-            dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(ma)));
-    }
-    static bool isInterfaceInstanceMethod(sema::MethodSymbol* ms) {
-        return ms && !symbol_queries::isStaticMethod(ms) && !isExtensionMethod(ms) &&
-               ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface;
-    }
+                                     bool allowPureBinding);
+    static bool isInterfaceInstanceMethod(sema::MethodSymbol* ms);
     // fix #6057: the env disposer of such a function object —
     // `void (ptr env)`: releases the box whose pointer is the env's one word.
     // Run by `bz_closure_release` at the function object's last drop.
@@ -27989,11 +23588,7 @@ private:
         const ast::Expr* savedExpr;
         OpaqueSlotScanRootGuard(
             Emitter& em, const std::vector<std::unique_ptr<ast::Stmt>>* stmts,
-            const ast::Expr* exprBody)
-            : e(em), savedBody(em.opaqueSlotScanBody_),
-              savedExpr(em.opaqueSlotScanExpr_) {
-            e.setOpaqueSlotScanRoot(stmts, exprBody);
-        }
+            const ast::Expr* exprBody);
         ~OpaqueSlotScanRootGuard() { e.setOpaqueSlotScanRoot(savedBody, savedExpr); }
     };
     // The function for which boxReleaseEligible_ was computed (mirrors
@@ -28338,12 +23933,7 @@ private:
     // string parameter (or, fix #9878, a classified `string?` local) whose cell
     // owns a reference to its content (the set above)? Such a cell may drop the
     // value a write displaces.
-    bool captureCellOwnsItsContent(const ast::Expr& target) const {
-        auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target);
-        if (!id) return false;
-        sema::Symbol* sym = ctx_.exprSymbol(*id);
-        return sym && cellOwnedContentParams_.count(sym) != 0;
-    }
+    bool captureCellOwnsItsContent(const ast::Expr& target) const;
     // fix #9025 / #9039: mint the cell's reference to its seed `seed`, read
     // from the pre-boxing slot `origSlot`, if lowerLambda armed that slot.
     void emitCellSeedRetain(const llvm::AllocaInst* origSlot,
@@ -28366,26 +23956,7 @@ private:
     // reads are computed under: outside the analyzed function they are stale, and
     // the conservative answer there is FALSE (leave today's behavior alone).
     bool mutatedSharedCaptureCell(const void* key, const sema::TypeRef* semaTy,
-                                  bool freshCellPerIteration) {
-        if (currentFn_ != boxCaptureLocalsFn_) return false;
-        // fix #9069 (§27.5 / §28.9, v0.359): the NULLABLE `string?` form is
-        // admitted here. It is the same runtime-managed reference with a null
-        // state (§28.9), so the hazard this gate suppresses — a write between
-        // the capture's retain and the envdtor's release, which would leave the
-        // retain on one string and the release on another — is the same for
-        // both forms. Excluding the nullable form left a written, shared
-        // `string?` cell with BOTH the per-capture retain and the envdtor
-        // release armed, and the write's plain store in between left the
-        // release naming a value the retain never took.
-        if (!isStringTypeRef(semaTy) &&
-            !(semaTy && semaTy->kind == sema::TypeRef::Kind::Function))
-            return false;
-        if (!assignedCaptureVars_.count(key)) return false;
-        const bool manyEnvsShareOneCell =
-            !singleCaptureLocals_.count(key) ||
-            (!loopStack_.empty() && !freshCellPerIteration);
-        return manyEnvsShareOneCell;
-    }
+                                  bool freshCellPerIteration);
     // fix #4198 / §27.5 / §28.9 (v0.298): LOCAL DECL NODES and PARAMETER
     // SYMBOLS that this function body directly RETURNS BY NAME (`return x;`,
     // `x` a bare IdentifierExpr naming the local/parameter — not a call
@@ -28436,19 +24007,7 @@ private:
     // directly returned by name from the enclosing function? See
     // returnedCaptureVars_'s declaration just above for the full argument.
     bool capturedLocalReturnedByName(const void* key,
-                                      const sema::TypeRef* semaTy) {
-        if (currentFn_ != boxCaptureLocalsFn_) return false;
-        // fix #9069 (§27.5 / §28.9, v0.359): the NULLABLE `string?` form is
-        // admitted, for the same reason as in mutatedSharedCaptureCell above —
-        // it is the same runtime-managed reference with a null state, and the
-        // hazard (the return's silent transfer and the envdtor's content
-        // release claiming the same reference) does not depend on the
-        // nullability.
-        if (!isStringTypeRef(semaTy) &&
-            !(semaTy && semaTy->kind == sema::TypeRef::Kind::Function))
-            return false;
-        return returnedCaptureVars_.count(key) != 0;
-    }
+                                      const sema::TypeRef* semaTy);
     // fix #9718 (§27.5 / §28.9, v0.360): a CLOSURE local this function body
     // declares, captures and also returns by name (`return r;`) keeps the
     // #4198 verdict above only where it must. #4198 suppressed EVERY capture's
@@ -28469,21 +24028,7 @@ private:
     // by more than one lambda, and a local this function does not declare (a
     // transitive capture in a nested lambda).
     bool returnedClosureLocalCaptureOwnsRef(const void* key,
-                                            const sema::TypeRef* semaTy) {
-        if (!capturedLocalReturnedByName(key, semaTy)) return false;
-        if (!semaTy || semaTy->kind != sema::TypeRef::Kind::Function)
-            return false;
-        if (smStateStruct_ || !loopStack_.empty()) return false;
-        if (assignedCaptureVars_.count(key)) return false;
-        // ONE capturing env: a cell shared by several envs is freed by one
-        // designated envdtor, and a sibling env that dies after it (the return
-        // of the local by name kills them in reverse declaration order) would
-        // read its content release through a freed cell.
-        if (!singleCaptureLocals_.count(key) || multiCaptureLocals_.count(key))
-            return false;
-        auto ddf = declScopeDepthFn_.find(key);
-        return ddf != declScopeDepthFn_.end() && ddf->second == currentFn_;
-    }
+                                            const sema::TypeRef* semaTy);
     std::unordered_set<const void*> closureReturnedEnvOwned_;
 
     // §27.5 / #694: LambdaExpr nodes that DEFINITELY escape the function (directly
@@ -28632,11 +24177,7 @@ private:
     // instead of two.
     // fix #3426: is `lam` the recorded sole out-of-frame holder of `key`'s cell?
     bool isSharedCellEnvdtorFreeOwner(const void* key,
-                                      const ast::LambdaExpr* lam) const {
-        auto it = sharedCellEnvdtorFreeOwner_.find(key);
-        return it != sharedCellEnvdtorFreeOwner_.end() &&
-               it->second == static_cast<const void*>(lam);
-    }
+                                      const ast::LambdaExpr* lam) const;
     // Compute cellFreeEligible_ for a block body (see the .cpp).
     //
     // fix #4524 (§27.5 / §28.9, v0.306): `ownLambda` is non-null exactly when
@@ -28935,9 +24476,7 @@ private:
     // collectBoxStorageFields pre-pass + per-store bookkeeping) to hold ONLY
     // boxes — every store was a boxable value source. Used by emitDisposerCore
     // to gate bz_box_release at disposal. Parallel to isClosureStorageMember.
-    bool isBoxStorageMember(const sema::Symbol* m) {
-        return boxStorageFields_.count(static_cast<const void*>(m)) != 0;
-    }
+    bool isBoxStorageMember(const sema::Symbol* m);
 
     // fix #8215 (§28.9 / §8.6, v0.357): the DYNAMIC box-storage fields -- an
     // Object/interface-typed class field that receives BOTH a box (so some
@@ -28951,10 +24490,7 @@ private:
     // boxStorageFields_ (the box-ONLY fields keep their static, unguarded
     // retain/release).
     std::unordered_set<const void*> dynBoxStorageFields_;
-    bool isDynBoxStorageMember(const sema::Symbol* m) {
-        return m &&
-               dynBoxStorageFields_.count(static_cast<const void*>(m)) != 0;
-    }
+    bool isDynBoxStorageMember(const sema::Symbol* m);
 
     // fix #9061 (§28.9 / §8.1 / §27.5, v0.359): the DYNAMIC FUNCTION-VALUE
     // storage fields -- an Object-typed class field some write of which can
@@ -28971,10 +24507,7 @@ private:
     // leaked. Every other occupant of the slot is left alone. Disjoint from
     // nothing: a field may be both a dynamic box field and this.
     std::unordered_set<const void*> dynFnvalStorageFields_;
-    bool isDynFnvalStorageMember(const sema::Symbol* m) {
-        return m &&
-               dynFnvalStorageFields_.count(static_cast<const void*>(m)) != 0;
-    }
+    bool isDynFnvalStorageMember(const sema::Symbol* m);
     // `bz_closure_retain` (retain=true) / `bz_closure_release` (false) on the
     // cell behind `obj` IFF the run-time value of `obj` is a function value
     // (null-safe; every other occupant is left alone).
@@ -29167,9 +24700,7 @@ private:
     // objectStringStorageFields_? Used by the store site and by the
     // string-escape walk, which keeps the source's scope-end release armed
     // for a store the store site retains.
-    bool isObjectStringStorageMember(const sema::Symbol* m) {
-        return objectStringStorageFields_.count(static_cast<const void*>(m)) != 0;
-    }
+    bool isObjectStringStorageMember(const sema::Symbol* m);
 
     // #429 (box RETURN category) / §8.6 / §28.9: the set of user-defined,
     // locally-compiled MethodSymbols whose declared return type is Object or
@@ -29941,14 +25472,8 @@ private:
     struct K8BoundaryHold {
         Emitter& em;
         const ast::Expr* saved;
-        K8BoundaryHold(Emitter& m, const ast::Expr* e)
-            : em(m), saved(m.k8HeldFullExpr_) {
-            em.k8HeldFullExpr_ = e;
-        }
-        ~K8BoundaryHold() {
-            em.k8HeldFullExpr_ = saved;
-            em.flushHeldK8RecvTemps();
-        }
+        K8BoundaryHold(Emitter& m, const ast::Expr* e);
+        ~K8BoundaryHold();
         K8BoundaryHold(const K8BoundaryHold&) = delete;
         K8BoundaryHold& operator=(const K8BoundaryHold&) = delete;
     };
@@ -30487,10 +26012,7 @@ private:
     // structurally, whatever path reaches it: a capture is armed only while
     // the INNERMOST open boundary was opened in the function being lowered.
     std::vector<llvm::Function*> condBoundaryFns_;
-    bool condBoundaryOpenInCurrentFn() const {
-        return !condBoundaryFns_.empty() &&
-               condBoundaryFns_.back() == currentFn_;
-    }
+    bool condBoundaryOpenInCurrentFn() const;
     // The value-shaped temporaries produced by the CURRENT condition / guard
     // evaluation, in production order (the discharge runs in reverse, K8.1).
     std::vector<CondBoundaryValueShapedTemp> condBoundaryTemps_;
@@ -30854,23 +26376,9 @@ private:
     // its own where it is allocated (cellSeedRetainSlots_). `Unreleased`: no
     // scope of this frame releases the cell, so it takes none.
     enum class FnCell { No, Inherits, Seeded, Unreleased };
-    FnCell fnCellKind(const void* key, std::size_t ownerIdx) const {
-        if (protoOwnedFnDecls_.count(key) || fnRecipientsWithoutOwner_.count(key))
-            return FnCell::Inherits;
-        std::size_t idx = ownerIdx;
-        if (idx == static_cast<std::size_t>(-1) && !cellOwnerScopeIndex(key, idx))
-            return FnCell::Unreleased;
-        return idx < disposeStack_.size() ? FnCell::Seeded : FnCell::Unreleased;
-    }
+    FnCell fnCellKind(const void* key, std::size_t ownerIdx) const;
     // The scope a captured local is declared in, when this frame declares it.
-    std::size_t fnCellOwnerScopeIdx(const void* decl) const {
-        auto pf = declScopeDepthFn_.find(decl);
-        auto dd = declScopeDepth_.find(decl);
-        if (pf != declScopeDepthFn_.end() && pf->second == currentFn_ &&
-            dd != declScopeDepth_.end() && dd->second > 0)
-            return dd->second - 1;
-        return static_cast<std::size_t>(-1);
-    }
+    std::size_t fnCellOwnerScopeIdx(const void* decl) const;
     llvm::Value* boxLocalSlot(llvm::AllocaInst* slot, llvm::AllocaInst*& newSlot,
                               bool forLoopVar = false,
                               bool* wasGuardedBoxing = nullptr,
@@ -30911,11 +26419,7 @@ private:
     // while-loop condition lowered before the lambda was encountered) in
     // sync with the cell.  No-op for for-var locals (their incBB manages
     // the original slot directly and they have no cellVarSyncSlot_ entry).
-    void syncCellToOrigSlot(llvm::AllocaInst* newSlot, llvm::Value* val) {
-        auto it = cellVarSyncSlot_.find(newSlot);
-        if (it != cellVarSyncSlot_.end() && it->second)
-            builder_.CreateStore(val, it->second);
-    }
+    void syncCellToOrigSlot(llvm::AllocaInst* newSlot, llvm::Value* val);
 
     // §27.5: when a `using var` local is boxed for capture its storage slot
     // changes; update any pending disposal entry so scope-end disposal loads
@@ -31971,9 +27475,7 @@ private:
     // the common case — for callers that do not have the source expression.
     llvm::Value* coerceNumericToType(llvm::Value* v, llvm::Type* targetTy,
                                      bool srcUnsigned);
-    llvm::Value* coerceNumericToType(llvm::Value* v, llvm::Type* targetTy) {
-        return coerceNumericToType(v, targetTy, /*srcUnsigned=*/false);
-    }
+    llvm::Value* coerceNumericToType(llvm::Value* v, llvm::Type* targetTy);
 
     // fix #2903 (§5.1 / §7.2 / §23.1 / §9.2, v0.240): the ONE definition of
     // "bring a field / auto-property INITIALIZER's lowered value to the WIDTH of
@@ -32762,49 +28264,7 @@ private:
     // !isBuiltinTypeRefName(cn)) return;`). Widening the registry set therefore
     // widens what INFERENCE binds, not only what lowering intercepts — weigh
     // all three when editing the registry tables.
-    bool isBuiltinTypeRefName(std::string_view name) const {
-        // #2757 / §7.1 / §14.1: the one reserved-name set (see the registry
-        // header for why the test must be negative and why completeness is
-        // load-bearing).
-        if (common::isReservedBuiltinTypeName(name)) return true;
-        // narrow #7792 (stdlib §2.1 / §7.4, v0.355): the built-in `TextWriter`
-        // is a value — the i32 standard-stream descriptor — with its own
-        // lowerTypeRef / nullableValueStructTy arms (isBuiltinTextWriterTypeRef
-        // is the family predicate). It is in NEITHER registry table: the
-        // non-heap table carries sema meaning this unit has not ruled on
-        // (§17.7's closed-constructor arms, the Ownership `Borrowed` state of
-        // a value-builtin construction, the value-builtin → primitive
-        // conversion diagnostic), and the heap table would make it a `ptr`.
-        // Without this row the declaration-less single-part name read as a
-        // BARE TYPE PARAMETER to every consumer of this predicate:
-        // isUnboundTemplateArg said `new Box<TextWriter?>(...)` was an
-        // all-unbound template instantiation, so lowerNew installed no
-        // substitution and allocated / constructed the ERASED `{ptr, i8, i32}`
-        // while every read of `b.v` GEP'd the specialized
-        // `{ptr, i8, {i8, i32}}` (an 8-byte read at offset 12 — ASan
-        // heap-buffer-overflow, the stream written through descriptor 0).
-        // The same name-keyed row the §7.9 field-default rule already carries
-        // (DefiniteAssignment.cpp / Ownership.cpp, `n == "TextWriter"`).
-        if (name == "TextWriter") return true;
-        // fix #9787 (stdlib §7.1, v0.360): the abstract `Stream` is a heap
-        // object reference (lowerTypeRef's Named case answers `ptr`, #1394), so
-        // `Stream?` is a nullable REFERENCE, a plain pointer (§7.1). It is in
-        // neither registry table, so the declaration-less single-part name read
-        // as a BARE TYPE PARAMETER and `Stream?` took the `{i8, i32}`
-        // placeholder, losing the pointer and dropping every store through a
-        // narrowed `Stream?` receiver.
-        if (name == "Stream") return true;
-        // fix #9797 (stdlib §7.4 / §3.2, v0.360): `TextReader` and `Encoding`
-        // are in neither registry table, so `TextReader?` / `Encoding?` read as
-        // a bare nullable TYPE PARAMETER (the #9787 twin). Named here, as
-        // `Stream` and `TextWriter` are; isNullableI32BuiltinTy gives each its
-        // nullable carrier.
-        if (name == "TextReader" || name == "Encoding") return true;
-        // §31.4: a built-in exception type (Exception / a subtype). Kept local
-        // because `builtinVtable_` is a live per-module map, not a duplicated
-        // name list — it cannot drift from a table it does not copy.
-        return builtinVtable_.find(std::string(name)) != builtinVtable_.end();
-    }
+    bool isBuiltinTypeRefName(std::string_view name) const;
 
     static bool isDictTypeName(const sema::TypeRef* rt);
 
@@ -32938,10 +28398,7 @@ private:
     // string-element-release thunk for a string element). IOwningList<T> is
     // EXCLUDED here — it is the OWNING variant (its elements are owned by the
     // holder) and is covered by isOwningListInterfaceName below (#2606).
-    static bool isBorrowingListInterfaceName(const sema::TypeRef* rt) {
-        bool owning = false;
-        return isListInterfaceName(rt, &owning) && !owning;
-    }
+    static bool isBorrowingListInterfaceName(const sema::TypeRef* rt);
 
     // #2606 / §28.11 / stdlib §4.5 / issue #401: the OWNING list interface —
     // IOwningList<T>. It is array-backed (same bz_array_t* as OwningArray<T> —
@@ -32958,10 +28415,7 @@ private:
     // derivation sites returns FALSE (the prefix is "Owning", but the head
     // starts with "I"), so this helper is also consulted there to mark the
     // family owning.
-    static bool isOwningListInterfaceName(const sema::TypeRef* rt) {
-        bool owning = false;
-        return isListInterfaceName(rt, &owning) && owning;
-    }
+    static bool isOwningListInterfaceName(const sema::TypeRef* rt);
 
     // fix #853 / stdlib §4.1–§4.3: the *non-list* collection interfaces
     // (IReadOnlyCollection<T>, ICollection<T>, IOwningCollection<T>). These are
@@ -33123,14 +28577,7 @@ private:
     // "this consumer is out of scope" — the carve-out's effect AT THIS SITE was
     // not separately measured. Do not read "narrowing is safe for the other
     // consumers" as measured; only the set-literal materialiser was.
-    bool hasObjectHeaderEquality(const sema::TypeRef* ty) const {
-        if (!ty) return false;
-        if (ty->kind == sema::TypeRef::Kind::Primitive)
-            return ty->primitive == sema::PrimitiveType::Object;
-        return ty->kind == sema::TypeRef::Kind::Named && ty->declaration &&
-               (ty->declaration->kind == ast::TypeDeclKind::Class ||
-                ty->declaration->kind == ast::TypeDeclKind::Interface);
-    }
+    bool hasObjectHeaderEquality(const sema::TypeRef* ty) const;
 
     // fix #567 / §14.1: resolve a bare type-parameter TypeRef (a single-part
     // Named with no `declaration`, e.g. `K` / `T`) to its CONCRETE substituted
@@ -33158,14 +28605,7 @@ private:
     // the shared alias-transparent `TypeRef::headName()` (falls back to
     // `importedName`) instead, matching the fix shape used at the sema
     // sites.
-    const sema::TypeRef* resolveTypeParamRef(const sema::TypeRef* ty) const {
-        if (!ty || ty->kind != sema::TypeRef::Kind::Named || ty->declaration ||
-            genericSubstSemaTy_.empty() || ty->headName().empty())
-            return ty;
-        auto it = substSemaFind(ty);  // fix #8174 (§14.1)
-        if (it != genericSubstSemaTy_.end() && it->second) return it->second;
-        return ty;
-    }
+    const sema::TypeRef* resolveTypeParamRef(const sema::TypeRef* ty) const;
 
     // §28.1 (v0.196, #1817 E1 / #1860): does an `out owned T` RECIPIENT of type
     // `rt` carry a scope-end disposal obligation at THIS substitution?  Only a
@@ -33180,20 +28620,7 @@ private:
     // monomorphic here), so a class instantiation still disposes and a value one
     // is a clean no-op.  Gates ensureOutVarSlots' out-owned dispose emission so
     // the erased value is not dynamic-disposed as an object.  // per §28.1 v0.196
-    bool outOwnedRecipientDisposes(const sema::TypeRef* rt) const {
-        auto genuineHeapObligation = [](const sema::TypeRef* t) {
-            if (!t) return false;
-            if (t->kind == sema::TypeRef::Kind::Primitive)
-                return t->primitive == sema::PrimitiveType::Object;
-            if (t->kind != sema::TypeRef::Kind::Named || !t->declaration)
-                return false;
-            if (t->declaration->isValueBuiltin) return false;  // value type
-            return t->declaration->kind == ast::TypeDeclKind::Class ||
-                   t->declaration->kind == ast::TypeDeclKind::Interface;
-        };
-        return genuineHeapObligation(rt) ||
-               genuineHeapObligation(resolveTypeParamRef(rt));
-    }
+    bool outOwnedRecipientDisposes(const sema::TypeRef* rt) const;
 
     // fix #568 / §14.1 / §7.1: given a NULLABLE bare type-parameter ref `ty`
     // (`T?`), resolve `T` to its concrete substituted sema type and write a
@@ -33204,13 +28631,7 @@ private:
     // the synthesized nullable variant lives only as long as the lowering call —
     // we never mutate the cached concrete TypeRef (its non-nullable form must be
     // preserved for the non-nullable `T`-typed sites).
-    bool nullableTypeParamConcrete(const sema::TypeRef* ty, sema::TypeRef& out) {
-        const sema::TypeRef* c = resolveTypeParamRef(ty);
-        if (!c || c == ty) return false;  // unresolved param: nothing to do
-        out = *c;
-        out.nullable = true;
-        return true;
-    }
+    bool nullableTypeParamConcrete(const sema::TypeRef* ty, sema::TypeRef& out);
 
     // fix #4830 (§14.1 / §7 / §8.6, v0.307): shared by emitGenericSpecialization
     // and emitInlineGenericMethod's expression-body parameter binding. Wraps
@@ -33278,13 +28699,7 @@ private:
     //     behaviour — the loud #1386 ICE, not a silently different value.
     void carryCalleeUnitSubst(
         const std::unordered_map<std::string_view, const sema::TypeRef*>&
-            calleeSema) {
-        for (const auto& [name, ty] : calleeSema) {
-            if (!ty || ty->kind != sema::TypeRef::Kind::Unit) continue;
-            if (genericSubstSemaTy_.count(name)) continue;
-            genericSubstSemaTy_[name] = ty;
-        }
-    }
+            calleeSema);
 
     // fix #2743 / §14.1 / §7.1: is `t` a BARE GENERIC TYPE-PARAMETER reference
     // (`T`) — a single-part Named ref with no declaration that is not one of the
@@ -33324,42 +28739,19 @@ private:
     // A TypeRef with no `astNode` (module metadata, `importedName`) carries no
     // resolver record, so the name stays the only evidence and the lookup is
     // allowed — the behaviour before this fix.
-    bool mayNameBoundTypeParam(const sema::TypeRef* t) const {
-        return t && (!t->astNode || !isBuiltinTypeRefName(t->headName()) ||
-                     t->isResolvedTypeParam());
-    }
+    bool mayNameBoundTypeParam(const sema::TypeRef* t) const;
     // The by-name substitution lookups for a TypeRef's spelling, guarded by
     // `mayNameBoundTypeParam` (fix #8174, §14.1): `end()` for a built-in
     // that merely shares a type parameter's name.
     std::unordered_map<std::string_view, const sema::TypeRef*>::const_iterator
-    substSemaFind(const sema::TypeRef* t) const {
-        return mayNameBoundTypeParam(t)
-                   ? genericSubstSemaTy_.find(t->headName())
-                   : genericSubstSemaTy_.end();
-    }
+    substSemaFind(const sema::TypeRef* t) const;
     std::unordered_map<std::string_view, llvm::Type*>::const_iterator
-    substLlFind(const sema::TypeRef* t) const {
-        return mayNameBoundTypeParam(t) ? genericSubst_.find(t->headName())
-                                        : genericSubst_.end();
-    }
-    std::size_t substSemaCount(const sema::TypeRef* t) const {
-        return mayNameBoundTypeParam(t)
-                   ? genericSubstSemaTy_.count(t->headName())
-                   : 0;
-    }
+    substLlFind(const sema::TypeRef* t) const;
+    std::size_t substSemaCount(const sema::TypeRef* t) const;
 
     // fix #9826 (§14.1 / §28.9, v0.360): `t` is a `string`, or a bare type
     // parameter the ACTIVE instantiation binds to `string`.
-    bool stringUnderActiveSubst(const sema::TypeRef* t) const {
-        auto isStr = [](const sema::TypeRef* x) {
-            return x && x->kind == sema::TypeRef::Kind::Primitive &&
-                   x->primitive == sema::PrimitiveType::String;
-        };
-        if (isStr(t)) return true;
-        if (!isBareTypeParamRef(t)) return false;
-        auto it = substSemaFind(t);
-        return it != genericSubstSemaTy_.end() && isStr(it->second);
-    }
+    bool stringUnderActiveSubst(const sema::TypeRef* t) const;
 
     // fix #10493 (§14.1 / §14.2 / §7.5 rule 2, stdlib §2.18, v0.361): the
     // ERASED TEMPLATE's reading of a NULLABLE bare type parameter `T?` — the
@@ -33372,14 +28764,7 @@ private:
     // emitted whose bounds are sound at i32 qualifies
     // (`genericParamSoundAtI32ForPlaceholder`); otherwise nullptr.
     sema::TypeRef* templatePlaceholderNullableIntFor(
-        const sema::TypeRef* t) {
-        if (!t || !t->nullable) return nullptr;
-        sema::TypeRef* p = templatePlaceholderIntFor(t);
-        if (!p) return nullptr;
-        sema::TypeRef* n = ctx_.makeTypeRef(*p);
-        n->nullable = true;
-        return n;
-    }
+        const sema::TypeRef* t);
 
     // fix #10477 (§14.1 / §14.2 / §27.6, v0.361): the ERASED TEMPLATE's
     // reading of a bare type parameter `T` — the `int` the template's i32
@@ -33397,26 +28782,9 @@ private:
     // does — otherwise the exported body dispatches the placeholder as an
     // object. Only a parameter of the method being emitted whose bounds are
     // sound at i32 qualifies; otherwise nullptr.
-    sema::TypeRef* templatePlaceholderIntFor(const sema::TypeRef* t) {
-        if (!emittingGenericTemplateBody_ || !genericSubstSemaTy_.empty())
-            return nullptr;
-        if (!isBareTypeParamRef(t)) return nullptr;
-        if (!templateGenericParamNames_.count(t->headName())) return nullptr;
-        return genericParamSoundAtI32ForPlaceholder(
-            ctx_, currentMethod_, t->headName());
-    }
+    sema::TypeRef* templatePlaceholderIntFor(const sema::TypeRef* t);
 
-    bool isBareTypeParamRef(const sema::TypeRef* t) const {
-        if (!t || t->kind != sema::TypeRef::Kind::Named || t->declaration)
-            return false;
-        const bool astShape = t->astNode && t->astNode->name &&
-                              t->astNode->name->parts.size() == 1;
-        const bool importedShape = t->astNode == nullptr &&
-                                   !t->importedName.empty();
-        if (!astShape && !importedShape) return false;
-        if (!t->genericArgs.empty()) return false;  // `Foo<X>`, not a bare param
-        return !isBuiltinTypeRefName(t->headName());
-    }
+    bool isBareTypeParamRef(const sema::TypeRef* t) const;
 
     // fix #8946 / #9007 (§14.1, §27.5, §28.9, v0.359): THE ONE predicate that
     // decides whether a lambda result typed by a bare type parameter takes the
@@ -33471,23 +28839,7 @@ private:
     // non-nullable `T` twin takes there (fix #8946). A declared `T?` over any
     // other binding (a value type's tagged carrier, a nullable function)
     // stays unminted, exactly as before.
-    const sema::TypeRef* mintedBareTypeParamResult(const sema::TypeRef* t) const {
-        if (!t || genericSubstSemaTy_.empty() ||
-            !isBareTypeParamRef(t) ||
-            lambdaCalleeOwnTParams_.count(t->headName()))
-            return nullptr;
-        auto it = genericSubstSemaTy_.find(t->headName());
-        if (it == genericSubstSemaTy_.end() || !it->second)
-            return nullptr;
-        const sema::TypeRef* sub = it->second;
-        const bool isString =
-            sub->kind == sema::TypeRef::Kind::Primitive &&
-            sub->primitive == sema::PrimitiveType::String;
-        if (isString) return sub;  // the NULLABLE form included (fix #9118)
-        if (t->nullable) return nullptr;  // only a `string` binding (above)
-        if (sub->nullable) return nullptr;
-        return sub->kind == sema::TypeRef::Kind::Function ? sub : nullptr;
-    }
+    const sema::TypeRef* mintedBareTypeParamResult(const sema::TypeRef* t) const;
 
     // fix #8393 (§14.5 phase 1, stdlib §9.8, v0.357): the §14.5 phase-1
     // rule that a constructed parameter type `G<P1, …, Pn>` unifies against
@@ -33550,15 +28902,7 @@ private:
     // layout, and its 8-byte builtin pointer was stored into / read from a
     // 4-byte slot (ASan stack/heap-buffer-overflow). `isBuiltinTypeRefName` is
     // the same reserved-name exclusion `isBareTypeParamRef` applies.
-    bool isUnboundTemplateArg(const sema::TypeRef* arg) const {
-        if (!arg || arg->kind != sema::TypeRef::Kind::Named ||
-            arg->declaration || !arg->astNode || !arg->astNode->name ||
-            arg->astNode->name->parts.size() != 1 ||
-            !arg->genericArgs.empty() ||
-            genericSubst_.count(arg->headName()))
-            return false;
-        return !isBuiltinTypeRefName(arg->headName());
-    }
+    bool isUnboundTemplateArg(const sema::TypeRef* arg) const;
 
     // issues D3 / D8 / §8.3: build C-ABI trampolines over an ARBITRARY
     // hashable value type's hash / equality for the generic dict/set
@@ -33680,9 +29024,7 @@ private:
     // The predicate's NAME is historical (it was struct-only when #3770 wrote
     // it); it is left alone so the ONE decision keeps ONE spelling in the
     // sites that read it — the widening is what changed, not the name.
-    static bool dictValueIsBoxedStruct(llvm::Type* valLlvm) {
-        return valLlvm && valLlvm->isAggregateType();
-    }
+    static bool dictValueIsBoxedStruct(llvm::Type* valLlvm);
 
     // fix #3758 (§4.8 / §9.x choice lowering, v0.286): decodeDictValueAt
     // decodes the VALUE half at `idx` out of `valsArr` — struct-load the
@@ -34541,15 +29883,7 @@ private:
         llvm::BasicBlock* bb = nullptr;
         const llvm::Instruction* prev = nullptr;
     };
-    IrFootprint irFootprint() {
-        IrFootprint f;
-        f.bb = builder_.GetInsertBlock();
-        if (f.bb) {
-            llvm::BasicBlock::iterator ip = builder_.GetInsertPoint();
-            if (ip != f.bb->begin()) f.prev = &*std::prev(ip);
-        }
-        return f;
-    }
+    IrFootprint irFootprint();
 
     // fix #2966 (v0.240): "has anything been emitted since `since` that DOES
     // SOMETHING?" — the discriminator itself.
@@ -34578,32 +29912,7 @@ private:
     // The walk is backwards from the CURRENT insert point precisely so it never
     // dereferences `since.prev` — an arm is free to have erased it, and this
     // only ever compares its address.
-    bool emittedSideEffectSince(const IrFootprint& since) {
-        llvm::BasicBlock* bb = builder_.GetInsertBlock();
-        if (!bb || bb != since.bb) return true;  // a new block: real work
-        llvm::BasicBlock::iterator ip = builder_.GetInsertPoint();
-        unsigned budget = 512;
-        while (ip != bb->begin()) {
-            --ip;
-            const llvm::Instruction* i = &*ip;
-            if (i == since.prev) return false;  // reached the snapshot
-            // #4602 (§28.2, v0.338): a checked-disposal escape mark is
-            // bookkeeping lowerExpr appends to the RECEIVER's value, not
-            // member dispatch, so it must not read as "an arm handled it".
-            // Measured: without this skip, checked builds lost the #4193
-            // bogus-getter-receiver rejection.
-            if (auto* ci = llvm::dyn_cast<llvm::CallInst>(i))
-                if (const llvm::Function* cf = ci->getCalledFunction())
-                    if (cf->getName().starts_with("bz_cd_mark_escaped"))
-                        continue;
-            if (i->mayHaveSideEffects()) return true;
-            if (--budget == 0) return true;  // give up conservatively
-        }
-        // The top of the block was reached without meeting the snapshot point:
-        // either the snapshot WAS the top (nothing side-effecting found — a
-        // definite "no"), or the block was rewritten underneath us (unknown).
-        return since.prev != nullptr;
-    }
+    bool emittedSideEffectSince(const IrFootprint& since);
 
     // fix issue 4193 (stdlib §8.1/§23.2-§23.3, v0.298): `emittedSideEffectSince
     // (dispatchEntry)` conflates "the RECEIVER's own evaluation had a side
@@ -34741,13 +30050,7 @@ private:
     // (`: int`) and tests/lit/arrow_body_nullable_unit_return_still_warns_3434.bzl
     // (`: ()?`) keep their notes.
     bool arrowBodyLoweredAsUnit(const ast::Expr* body,
-                                const ast::Type* declRet) const {
-        if (declRet)
-            return !sema::ascribedReturnTypeProducesValue(
-                resolveTypeParamRef(ctx_.resolvedType(*declRet)));
-        if (!dynamic_cast<const ast::CallExpr*>(body)) return false;
-        return lastCallHandledWithoutValue_;
-    }
+                                const ast::Type* declRet) const;
 
     // per §14.1/§14.2 + §26.5 (issue #391): bind a generic method's
     // return-only type parameter at the call site. `declRet` is the method's

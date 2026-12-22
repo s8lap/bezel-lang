@@ -5703,4 +5703,79 @@ std::vector<llvm::Value*> Emitter::emitBorrowedStringArgPinsForClosure(
     return pinned;
 }
 
+llvm::Constant* Emitter::stringRcSentinel() {
+    return llvm::ConstantInt::get(i64(), 0x7FFFFFFFFFFFFFFFLL);
+}
+
+void Emitter::initStringRc(llvm::Value* strObj) {
+    builder_.CreateStore(llvm::ConstantInt::get(i64(), 1),
+                         builder_.CreateStructGEP(runtimeTypes_.stringType(), strObj, 3));
+    builder_.CreateCall(runtime_.declare("bz_string_born",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                        {strObj});
+}
+
+bool Emitter::isStringPinFormalType(const sema::TypeRef* pty) {
+    return pty && pty->kind == sema::TypeRef::Kind::Primitive &&
+           pty->primitive == sema::PrimitiveType::String;
+}
+
+llvm::Value* Emitter::loadStringData(llvm::Value* strPtr) {
+    llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 0);
+    return builder_.CreateLoad(ptrTy(), p, "str.data");
+}
+
+llvm::Value* Emitter::loadStringLen(llvm::Value* strPtr) {
+    llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 1);
+    return builder_.CreateLoad(i64(), p, "str.len");
+}
+
+llvm::Value* Emitter::loadStringWidth(llvm::Value* strPtr) {
+    auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
+    llvm::Value* p = builder_.CreateStructGEP(runtimeTypes_.stringType(), strPtr, 2);
+    return builder_.CreateLoad(i8Ty, p, "str.width");
+}
+
+llvm::Value* Emitter::loadStringByteSize(llvm::Value* strPtr) {
+    llvm::Value* len = loadStringLen(strPtr);
+    llvm::Value* w = builder_.CreateZExt(loadStringWidth(strPtr), i64(), "str.w64");
+    return builder_.CreateMul(len, w, "str.bytesize");
+}
+
+llvm::Value* Emitter::widenIntParam(const ast::Expr* arg, llvm::Value* v,
+                                     const char* signedName, const char* unsignedName) {
+    if (!v) return v;
+    if (v->getType()->isIntegerTy(64)) return v;
+    return typeRefIsUnsigned(ctx_.exprType(*arg))
+        ? builder_.CreateZExt(v, i64(), unsignedName)
+        : builder_.CreateSExt(v, i64(), signedName);
+}
+
+llvm::Value* Emitter::fitToI32(const ast::Expr* arg, llvm::Value* v) {
+    if (!v || !v->getType()->isIntegerTy()) return v;
+    unsigned w = v->getType()->getIntegerBitWidth();
+    if (w == 32) return v;
+    if (w < 32) {
+        return typeRefIsUnsigned(ctx_.exprType(*arg))
+            ? builder_.CreateZExt(v, i32(), "fit32.z")
+            : builder_.CreateSExt(v, i32(), "fit32.s");
+    }
+    return builder_.CreateTrunc(v, i32(), "fit32.t");
+}
+
+llvm::Value* Emitter::emitSection96CountContract(
+        const ast::Expr* countArg, llvm::Value* countRaw,
+        llvm::ArrayRef<llvm::Value*> ownedOnThrow,
+        const char* signedName, const char* unsignedName,
+        const char* compareName) {
+    llvm::Value* count64 = widenIntParam(countArg, countRaw, signedName,
+                                         unsignedName);
+    llvm::Value* neg = builder_.CreateICmpSLT(count64,
+                                              builder_.getInt64(0),
+                                              compareName);
+    emitGuardThrowReleasingString(neg, "ArgumentOutOfRangeException",
+                                  ownedOnThrow);
+    return count64;
+}
+
 }  // namespace bezel::codegen

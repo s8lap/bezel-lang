@@ -38179,4 +38179,331 @@ bool Emitter::declarationInitializerIsSoleStore(const sema::TypeSymbol* ts,
     return true;
 }
 
+Emitter::CaptureReclaimSetScope::CaptureReclaimSetScope(Emitter& e)
+    : e_(e),
+      closureReleaseEligible_(e.closureReleaseEligible_),
+      closureReleaseEligibleFn_(e.closureReleaseEligibleFn_),
+      closureLocalCandidates_(e.closureLocalCandidates_),  // fix #3757 follow-up
+      // fix #3927 (§27.5 / §28.9, v0.295): see the field-side comment
+      // below. Same two-halves-of-one-contract rule (LANE_RULES §8):
+      // the borrow-side sets are populated by the SAME
+      // collectClosureReleaseEligible call this scope guards, so they
+      // need the identical save/restore protection.
+      closureBorrowAll_(e.closureBorrowAll_),
+      closureBorrowRetainEligible_(e.closureBorrowRetainEligible_),
+      boxCaptureLocals_(e.boxCaptureLocals_),
+      singleCaptureLocals_(e.singleCaptureLocals_),
+      multiCaptureLocals_(e.multiCaptureLocals_),  // fix #4240
+      assignedCaptureVars_(e.assignedCaptureVars_),
+      assignedInLambdaVars_(e.assignedInLambdaVars_),  // fix #10667
+      capturedBoxReassignLocals_(e.capturedBoxReassignLocals_),  // fix #10160
+      capturedBoxStoresPrecedeCaptures_(
+          e.capturedBoxStoresPrecedeCaptures_),  // fix #10160
+      returnedCaptureVars_(e.returnedCaptureVars_),  // fix #4198
+      definitelyEscapingLambdas_(e.definitelyEscapingLambdas_),
+      boxCaptureLocalsFn_(e.boxCaptureLocalsFn_),
+      cellFreeEligible_(e.cellFreeEligible_),
+      unwindUnsafeCellFree_(e.unwindUnsafeCellFree_),
+      sharedCellEnvdtorFreeOwner_(e.sharedCellEnvdtorFreeOwner_),
+      declsCapturedByEscaping_(e.declsCapturedByEscaping_),  // fix #4210
+      cellFreeEligibleFn_(e.cellFreeEligibleFn_) {}
+
+Emitter::CaptureReclaimSetScope::~CaptureReclaimSetScope() {
+    e_.closureReleaseEligible_ = std::move(closureReleaseEligible_);
+    e_.closureReleaseEligibleFn_ = closureReleaseEligibleFn_;
+    e_.closureLocalCandidates_ =
+        std::move(closureLocalCandidates_);  // fix #3757 follow-up
+    // fix #3927 (§27.5 / §28.9, v0.295): see the field-side comment.
+    // Restoring these so the outer method body's await-Task<closure>
+    // locals still see the right eligibility set after a nested async
+    // lambda body has finished lowering.
+    e_.closureBorrowAll_ = std::move(closureBorrowAll_);
+    e_.closureBorrowRetainEligible_ =
+        std::move(closureBorrowRetainEligible_);
+    e_.boxCaptureLocals_ = std::move(boxCaptureLocals_);
+    e_.singleCaptureLocals_ = std::move(singleCaptureLocals_);
+    e_.multiCaptureLocals_ = std::move(multiCaptureLocals_);  // fix #4240
+    e_.assignedCaptureVars_ = std::move(assignedCaptureVars_);
+    e_.assignedInLambdaVars_ = std::move(assignedInLambdaVars_);  // fix #10667
+    e_.capturedBoxReassignLocals_ =
+        std::move(capturedBoxReassignLocals_);  // fix #10160
+    e_.capturedBoxStoresPrecedeCaptures_ =
+        std::move(capturedBoxStoresPrecedeCaptures_);  // fix #10160
+    e_.returnedCaptureVars_ =
+        std::move(returnedCaptureVars_);  // fix #4198
+    e_.definitelyEscapingLambdas_ =
+        std::move(definitelyEscapingLambdas_);
+    e_.boxCaptureLocalsFn_ = boxCaptureLocalsFn_;
+    e_.cellFreeEligible_ = std::move(cellFreeEligible_);
+    e_.unwindUnsafeCellFree_ = std::move(unwindUnsafeCellFree_);
+    e_.sharedCellEnvdtorFreeOwner_ =
+        std::move(sharedCellEnvdtorFreeOwner_);
+    e_.declsCapturedByEscaping_ =
+        std::move(declsCapturedByEscaping_);  // fix #4210
+    e_.cellFreeEligibleFn_ = cellFreeEligibleFn_;
+}
+
+Emitter::BorrowingReclaimSetScope::BorrowingReclaimSetScope(Emitter& e)
+    : e_(e),
+      borrowingArrayFreeEligible_(e.borrowingArrayFreeEligible_),
+      borrowingArrayFreeEligibleFn_(e.borrowingArrayFreeEligibleFn_),
+      // fix #4308 sibling: groupByToArrayFreeEligible_ is populated
+      // by the SAME collectBorrowingArrayFreeEligible call this scope
+      // guards, so it needs the identical save/restore protection
+      // (LANE_RULES §8's two-halves-of-one-contract rule).
+      groupByToArrayFreeEligible_(e.groupByToArrayFreeEligible_),
+      dictMaterializerFreeEligible_(e.dictMaterializerFreeEligible_),
+      dictMaterializerFreeEligibleFn_(e.dictMaterializerFreeEligibleFn_),
+      groupingFreeEligible_(e.groupingFreeEligible_),
+      groupingFreeEligibleFn_(e.groupingFreeEligibleFn_),
+      // fix #3720: dictEntryKeyReleaseEligible_ is populated by the
+      // SAME collectBorrowingArrayFreeEligible call this scope
+      // guards, so it needs the identical save/restore protection
+      // (LANE_RULES §8's two-halves-of-one-contract rule) — see the
+      // member's own declaration comment.
+      dictEntryKeyReleaseEligible_(e.dictEntryKeyReleaseEligible_),
+      dictEntryKeyReleaseEligibleFn_(e.dictEntryKeyReleaseEligibleFn_),
+      // fix #9372: dictEntryKeyReassignReleaseEligible_ is populated by
+      // the SAME collectBorrowingArrayFreeEligible call this scope
+      // guards, so it needs the identical save/restore protection
+      // (LANE_RULES §8's two-halves-of-one-contract rule) — see the
+      // member's own declaration comment.
+      dictEntryKeyReassignReleaseEligible_(
+          e.dictEntryKeyReassignReleaseEligible_),
+      dictEntryKeyReassignReleaseEligibleFn_(
+          e.dictEntryKeyReassignReleaseEligibleFn_),
+      // fix #6470: dictEntryValueReleaseEligible_ is populated by the
+      // SAME collectBorrowingArrayFreeEligible call this scope
+      // guards, so it needs the identical save/restore protection
+      // (LANE_RULES §8's two-halves-of-one-contract rule) — omitting
+      // it is the leak direction the comment block above records.
+      dictEntryValueReleaseEligible_(e.dictEntryValueReleaseEligible_),
+      dictEntryValueReleaseEligibleFn_(
+          e.dictEntryValueReleaseEligibleFn_),
+      setLiteralFreeEligible_(e.setLiteralFreeEligible_),
+      setLiteralFreeEligibleFn_(e.setLiteralFreeEligibleFn_),
+      dictLiteralFreeEligible_(e.dictLiteralFreeEligible_),
+      dictLiteralFreeEligibleFn_(e.dictLiteralFreeEligibleFn_),
+      // fix #3880: takeCurrentDictFreeEligible_ is populated by the
+      // SAME collectBorrowingArrayFreeEligible call this scope
+      // guards, so it needs the identical save/restore protection
+      // (LANE_RULES §8's two-halves-of-one-contract rule).
+      takeCurrentDictFreeEligible_(e.takeCurrentDictFreeEligible_),
+      takeCurrentDictFreeEligibleFn_(e.takeCurrentDictFreeEligibleFn_),
+      literalTreeAggregateEligible_(e.literalTreeAggregateEligible_),
+      // fix #5106 follow-up: moves with literalTreeAggregateEligible_
+      // (same producer, same staleness guard) — see its own
+      // declaration comment.
+      dictFlatValueFreeSafe_(e.dictFlatValueFreeSafe_) {}
+
+Emitter::BorrowingReclaimSetScope::~BorrowingReclaimSetScope() {
+    e_.borrowingArrayFreeEligible_ =
+        std::move(borrowingArrayFreeEligible_);
+    e_.borrowingArrayFreeEligibleFn_ = borrowingArrayFreeEligibleFn_;
+    // fix #4308 sibling
+    e_.groupByToArrayFreeEligible_ =
+        std::move(groupByToArrayFreeEligible_);
+    e_.dictMaterializerFreeEligible_ =
+        std::move(dictMaterializerFreeEligible_);
+    e_.dictMaterializerFreeEligibleFn_ = dictMaterializerFreeEligibleFn_;
+    e_.groupingFreeEligible_ = std::move(groupingFreeEligible_);
+    e_.groupingFreeEligibleFn_ = groupingFreeEligibleFn_;
+    e_.dictEntryKeyReleaseEligible_ =
+        std::move(dictEntryKeyReleaseEligible_);           // fix #3720
+    e_.dictEntryKeyReleaseEligibleFn_ =
+        dictEntryKeyReleaseEligibleFn_;                    // fix #3720
+    e_.dictEntryKeyReassignReleaseEligible_ =
+        std::move(dictEntryKeyReassignReleaseEligible_);   // fix #9372
+    e_.dictEntryKeyReassignReleaseEligibleFn_ =
+        dictEntryKeyReassignReleaseEligibleFn_;            // fix #9372
+    e_.dictEntryValueReleaseEligible_ =
+        std::move(dictEntryValueReleaseEligible_);          // fix #6470
+    e_.dictEntryValueReleaseEligibleFn_ =
+        dictEntryValueReleaseEligibleFn_;                  // fix #6470
+    e_.setLiteralFreeEligible_ = std::move(setLiteralFreeEligible_);
+    e_.setLiteralFreeEligibleFn_ = setLiteralFreeEligibleFn_;
+    e_.dictLiteralFreeEligible_ = std::move(dictLiteralFreeEligible_);
+    e_.dictLiteralFreeEligibleFn_ = dictLiteralFreeEligibleFn_;
+    e_.takeCurrentDictFreeEligible_ =
+        std::move(takeCurrentDictFreeEligible_);           // fix #3880
+    e_.takeCurrentDictFreeEligibleFn_ =
+        takeCurrentDictFreeEligibleFn_;                    // fix #3880
+    e_.literalTreeAggregateEligible_ =
+        std::move(literalTreeAggregateEligible_);
+    e_.dictFlatValueFreeSafe_ =        // fix #5106 follow-up
+        std::move(dictFlatValueFreeSafe_);
+}
+
+Emitter::StringReclaimSetScope::StringReclaimSetScope(Emitter& e)
+    : e_(e),
+      stringReleaseEligible_(e.stringReleaseEligible_),
+      stringBorrowRetainEligible_(e.stringBorrowRetainEligible_),
+      stringBorrowAll_(e.stringBorrowAll_),
+      stringLocalCandidates_(e.stringLocalCandidates_),  // fix #2817
+      valueLikeChoiceStrReleaseEligible_(
+          e.valueLikeChoiceStrReleaseEligible_),
+      stringReleaseEligibleFn_(e.stringReleaseEligibleFn_) {}
+
+Emitter::StringReclaimSetScope::~StringReclaimSetScope() {
+    e_.stringReleaseEligible_ =
+        std::move(stringReleaseEligible_);
+    e_.stringBorrowRetainEligible_ =
+        std::move(stringBorrowRetainEligible_);
+    e_.stringBorrowAll_ = std::move(stringBorrowAll_);
+    e_.stringLocalCandidates_ =
+        std::move(stringLocalCandidates_);  // fix #2817
+    e_.valueLikeChoiceStrReleaseEligible_ =
+        std::move(valueLikeChoiceStrReleaseEligible_);
+    e_.stringReleaseEligibleFn_ = stringReleaseEligibleFn_;
+}
+
+Emitter::BoxReclaimSetScope::BoxReclaimSetScope(Emitter& e)
+    : e_(e),
+      boxReleaseEligible_(e.boxReleaseEligible_),
+      boxReassignedLocals_(e.boxReassignedLocals_),
+      pureBoxBindings_(e.pureBoxBindings_),   // fix #3447
+      boxReleaseEligibleFn_(e.boxReleaseEligibleFn_) {}
+
+Emitter::BoxReclaimSetScope::~BoxReclaimSetScope() {
+    e_.boxReleaseEligible_ = std::move(boxReleaseEligible_);
+    e_.boxReassignedLocals_ = std::move(boxReassignedLocals_);
+    e_.pureBoxBindings_ = std::move(pureBoxBindings_);
+    e_.boxReleaseEligibleFn_ = boxReleaseEligibleFn_;
+}
+
+Emitter::MoveOnlyArrayTransferScope::MoveOnlyArrayTransferScope(Emitter& e)
+    : e_(e),
+      moveOnlyArrayTransferred_(e.moveOnlyArrayTransferred_),
+      moveOnlyArrayTransferredFn_(e.moveOnlyArrayTransferredFn_) {}
+
+Emitter::MoveOnlyArrayTransferScope::~MoveOnlyArrayTransferScope() {
+    e_.moveOnlyArrayTransferred_ =
+        std::move(moveOnlyArrayTransferred_);
+    e_.moveOnlyArrayTransferredFn_ = moveOnlyArrayTransferredFn_;
+}
+
+bool Emitter::knownBoxReceiverShape(const ast::Expr* recv, bool allowPureBinding) {
+    if (!recv) return false;
+    // (a) a local whose slot provably holds the box its own initializer
+    //     minted (see `pureBoxBindings_`).
+    if (allowPureBinding)
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(recv))
+            if (auto* loc =
+                    dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
+                if (loc->decl &&
+                    pureBoxBindings_.count(
+                        static_cast<const void*>(loc->decl)))
+                    return true;
+    // (b) a receiver whose STATIC type is a boxable value type. §8.1's
+    //     universal `Equals` on such a receiver is answered by this
+    //     backend boxing the receiver ITSELF
+    //     (`lowerValueSemUniversalEquals`: "Boxing both sides and
+    //     dispatching is not a workaround, it is §8.1's own model"), from
+    //     a statically-known `recvTy` — so the vtable the dispatch reads
+    //     is `boxVtableFor(recvTy)` BY CONSTRUCTION, with no analysis at
+    //     all, and its `kEqualsSlot` is the same family of compiler
+    //     thunks. Arm (b) is inert at `lowerUniversalEqualsDispatch`'s
+    //     three sites (their receivers are Object/interface/class by
+    //     construction); it exists for the escape walker, where it is the
+    //     twin of #3447's own relaxation for the shape
+    //     `record.Equals(<Object local>)`.
+    const sema::TypeRef* rt = ctx_.exprType(*recv);
+    return rt && (isBoxableValueType(rt) || isNullableValueTy(rt));
+}
+
+bool Emitter::methodRefRetainsBoxReceiver(const ast::MemberAccessExpr& ma,
+                                          bool allowPureBinding) {
+    if (!allowPureBinding || !ma.target) return false;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
+    if (!id) return false;
+    auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+    if (!loc || !loc->decl ||
+        !pureBoxBindings_.count(static_cast<const void*>(loc->decl)))
+        return false;
+    if (!isObjectOrInterfaceTarget(ctx_.exprType(*ma.target))) return false;
+    return isInterfaceInstanceMethod(
+        dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(ma)));
+}
+
+bool Emitter::isInterfaceInstanceMethod(sema::MethodSymbol* ms) {
+    return ms && !symbol_queries::isStaticMethod(ms) && !isExtensionMethod(ms) &&
+           ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface;
+}
+
+Emitter::OpaqueSlotScanRootGuard::OpaqueSlotScanRootGuard(
+    Emitter& em, const std::vector<std::unique_ptr<ast::Stmt>>* stmts,
+    const ast::Expr* exprBody)
+    : e(em), savedBody(em.opaqueSlotScanBody_),
+      savedExpr(em.opaqueSlotScanExpr_) {
+    e.setOpaqueSlotScanRoot(stmts, exprBody);
+}
+
+bool Emitter::captureCellOwnsItsContent(const ast::Expr& target) const {
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(&target);
+    if (!id) return false;
+    sema::Symbol* sym = ctx_.exprSymbol(*id);
+    return sym && cellOwnedContentParams_.count(sym) != 0;
+}
+
+bool Emitter::mutatedSharedCaptureCell(const void* key, const sema::TypeRef* semaTy,
+                                       bool freshCellPerIteration) {
+    if (currentFn_ != boxCaptureLocalsFn_) return false;
+    // fix #9069 (§27.5 / §28.9, v0.359): the NULLABLE `string?` form is
+    // admitted here. It is the same runtime-managed reference with a null
+    // state (§28.9), so the hazard this gate suppresses — a write between
+    // the capture's retain and the envdtor's release, which would leave the
+    // retain on one string and the release on another — is the same for
+    // both forms. Excluding the nullable form left a written, shared
+    // `string?` cell with BOTH the per-capture retain and the envdtor
+    // release armed, and the write's plain store in between left the
+    // release naming a value the retain never took.
+    if (!isStringTypeRef(semaTy) &&
+        !(semaTy && semaTy->kind == sema::TypeRef::Kind::Function))
+        return false;
+    if (!assignedCaptureVars_.count(key)) return false;
+    const bool manyEnvsShareOneCell =
+        !singleCaptureLocals_.count(key) ||
+        (!loopStack_.empty() && !freshCellPerIteration);
+    return manyEnvsShareOneCell;
+}
+
+bool Emitter::capturedLocalReturnedByName(const void* key,
+                                           const sema::TypeRef* semaTy) {
+    if (currentFn_ != boxCaptureLocalsFn_) return false;
+    // fix #9069 (§27.5 / §28.9, v0.359): the NULLABLE `string?` form is
+    // admitted, for the same reason as in mutatedSharedCaptureCell above —
+    // it is the same runtime-managed reference with a null state, and the
+    // hazard (the return's silent transfer and the envdtor's content
+    // release claiming the same reference) does not depend on the
+    // nullability.
+    if (!isStringTypeRef(semaTy) &&
+        !(semaTy && semaTy->kind == sema::TypeRef::Kind::Function))
+        return false;
+    return returnedCaptureVars_.count(key) != 0;
+}
+
+bool Emitter::returnedClosureLocalCaptureOwnsRef(const void* key,
+                                                 const sema::TypeRef* semaTy) {
+    if (!capturedLocalReturnedByName(key, semaTy)) return false;
+    if (!semaTy || semaTy->kind != sema::TypeRef::Kind::Function)
+        return false;
+    if (smStateStruct_ || !loopStack_.empty()) return false;
+    if (assignedCaptureVars_.count(key)) return false;
+    // ONE capturing env: a cell shared by several envs is freed by one
+    // designated envdtor, and a sibling env that dies after it (the return
+    // of the local by name kills them in reverse declaration order) would
+    // read its content release through a freed cell.
+    if (!singleCaptureLocals_.count(key) || multiCaptureLocals_.count(key))
+        return false;
+    auto ddf = declScopeDepthFn_.find(key);
+    return ddf != declScopeDepthFn_.end() && ddf->second == currentFn_;
+}
+
+bool Emitter::isSharedCellEnvdtorFreeOwner(const void* key,
+                                           const ast::LambdaExpr* lam) const {
+    auto it = sharedCellEnvdtorFreeOwner_.find(key);
+    return it != sharedCellEnvdtorFreeOwner_.end() &&
+           it->second == static_cast<const void*>(lam);
+}
+
 }  // namespace bezel::codegen

@@ -19227,5 +19227,27 @@ bool Emitter::emitStreamPositionSet(llvm::Value* obj, std::string_view head,
     return ok;
 }
 
+const ast::Type* Emitter::returnReprTypeNode() const {
+    if (currentReturnTypeNode_) return currentReturnTypeNode_;
+    if (accessorReturnTypeNode_ && accessorReturnTypeFn_ &&
+        currentFn_ == accessorReturnTypeFn_)
+        return accessorReturnTypeNode_;
+    return nullptr;
+}
+
+void Emitter::noteOutermostLoopStart() {
+    if (!currentFn_ || !loopStack_.empty()) return;
+    const unsigned epoch = ++outerLoopEpoch_[currentFn_];
+    if (inlineOutVarSlots_.empty()) return;
+    for (llvm::Instruction& inst : currentFn_->getEntryBlock()) {
+        auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+        if (!ai || !inlineOutVarSlots_.count(ai)) continue;
+        InlineOutPreLoopUsers& snap = inlineOutPreLoopUsers_[ai];
+        snap.fn = currentFn_;
+        snap.epoch = epoch;
+        snap.users.clear();
+        for (llvm::User* u : ai->users()) snap.users.emplace_back(u);
+    }
+}
 
 }  // namespace bezel::codegen

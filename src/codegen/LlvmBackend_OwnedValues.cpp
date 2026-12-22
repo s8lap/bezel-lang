@@ -10263,4 +10263,31 @@ bool Emitter::armObjectCollReadPin(const ast::LocalDecl* ld,
     return true;
 }
 
+void Emitter::pinExprValue(const ast::Expr* e, llvm::Value* v) {
+    PinnedValue p;
+    p.v = v;
+    if (v && lastManaged_ && lastManaged_->value() == v &&
+        lastManaged_->kind() == RcKind::Closure)
+        p.mv = lastManaged_;
+    exprValueOverride_[e] = p;
+}
+
+bool Emitter::isBoxStorageMember(const sema::Symbol* m) {
+    return boxStorageFields_.count(static_cast<const void*>(m)) != 0;
+}
+
+bool Emitter::isDynBoxStorageMember(const sema::Symbol* m) {
+    return m &&
+           dynBoxStorageFields_.count(static_cast<const void*>(m)) != 0;
+}
+
+bool Emitter::isDynFnvalStorageMember(const sema::Symbol* m) {
+    return m &&
+           dynFnvalStorageFields_.count(static_cast<const void*>(m)) != 0;
+}
+
+bool Emitter::isObjectStringStorageMember(const sema::Symbol* m) {
+    return objectStringStorageFields_.count(static_cast<const void*>(m)) != 0;
+}
+
 }  // namespace bezel::codegen

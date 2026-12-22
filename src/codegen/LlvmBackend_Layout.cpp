@@ -14530,4 +14530,682 @@ void Emitter::emitCellSeedRetain(const llvm::AllocaInst* origSlot,
         refs_->emitStringRetain(seed);
 }
 
+void Emitter::popErasedRefScope() {
+    if (!erasedRefScopes_.empty()) erasedRefScopes_.pop_back();
+}
+
+bool Emitter::typeParamErasedAsReference(std::string_view name) const {
+    for (auto it = erasedRefScopes_.rbegin(); it != erasedRefScopes_.rend(); ++it) {
+        auto f = it->find(name);
+        if (f != it->end()) return f->second;
+    }
+    return false;
+}
+
+llvm::Constant* Emitter::zeroLike(llvm::Value* v) {
+    return llvm::ConstantInt::get(v->getType(), 0);
+}
+
+llvm::Constant* Emitter::minIntLike(llvm::Value* v) {
+    unsigned bits = v->getType()->getIntegerBitWidth();
+    return llvm::ConstantInt::get(
+        v->getContext(), llvm::APInt::getSignedMinValue(bits));
+}
+
+bool Emitter::memberHasEqualitySkip(const sema::Symbol* m) {
+    return sema::memberEqualitySkip(m);
+}
+
+sema::PrimitiveType Emitter::enumUnderlyingPrim(const sema::TypeSymbol* enumTy) {
+    if (enumTy && enumTy->enumUnderlyingType)
+        return enumTy->enumUnderlyingType->primitive;
+    return sema::PrimitiveType::Int;
+}
+
+llvm::Type* Emitter::enumLlvmType(const sema::TypeSymbol* enumTy) {
+    return lowerPrimitive(enumUnderlyingPrim(enumTy));
+}
+
+bool Emitter::enumIsUnsigned(const sema::TypeSymbol* enumTy) {
+    return isUnsignedPrim(enumUnderlyingPrim(enumTy));
+}
+
+const sema::TypeSymbol* Emitter::enumOfConstant(const sema::Symbol* m) {
+    if (auto* ec = dynamic_cast<const sema::EnumConstantSymbol*>(m))
+        return ec->parent;
+    return nullptr;
+}
+
+bool Emitter::typeRefIsUnsigned(const sema::TypeRef* rt) {
+    if (!rt) return false;
+    if (rt->kind == sema::TypeRef::Kind::Primitive)
+        return isUnsignedPrim(rt->primitive);
+    if (rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
+        rt->declaration->kind == ast::TypeDeclKind::Enum)
+        return enumIsUnsigned(rt->declaration);
+    return false;
+}
+
+std::string Emitter::escapedSymbol(std::string_view prefix,
+                                   std::string_view key) {
+    std::string sym(prefix);
+    static const char* const hex = "0123456789abcdef";
+    for (unsigned char c : key) {
+        const bool plain = (c >= '0' && c <= '9') ||
+                           (c >= 'a' && c <= 'z') ||
+                           (c >= 'A' && c <= 'Z') || c == '_' || c == '.';
+        if (plain) {
+            sym += static_cast<char>(c);
+        } else {
+            sym += '$';
+            sym += hex[c >> 4];
+            sym += hex[c & 15];
+        }
+    }
+    return sym;
+}
+
+llvm::Constant* Emitter::fnValVtable() {
+    return module_->getOrInsertGlobal(
+        "bz_fnval_vtable", llvm::ArrayType::get(ptrTy(), 6));
+}
+
+void Emitter::stampFnValFormedType(llvm::Value* cellObj,
+                                   const sema::TypeRef* formedTy) {
+    if (!formedTy || formedTy->kind != sema::TypeRef::Kind::Function)
+        return;
+    builder_.CreateStore(
+        fnSigDescriptorFor(formedTy),
+        builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cellObj, 7));
+}
+
+llvm::Value* Emitter::fnValToObjectView(llvm::Value* cell) {
+    llvm::Value* view = builder_.CreateCall(
+        runtime_.declare("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
+        "fnval.obj");
+    // The view of a statement temp's value is the same reference: a slot
+    // that takes the view takes the temp's reference (`forward`), so the
+    // result register follows the conversion (`followManaged`).
+    if (lastManaged_ && lastManaged_->value() == cell)
+        lastManaged_ = lastManaged_->rebased(view);
+    // A consumer that lowered more since the cell was produced follows
+    // the conversion from its own value (`followManaged`).
+    lastFnView_ = {cell, view};
+    return view;
+}
+
+llvm::Value* Emitter::fnValForObjectTarget(llvm::Value* v,
+                                           const sema::TypeRef* declTy,
+                                           const ast::Expr* init) {
+    if (!v || !declTy || !init || !v->getType()->isPointerTy()) return v;
+    const sema::TypeRef* t = resolveTypeParamRef(declTy);
+    if (!t || t->kind != sema::TypeRef::Kind::Primitive ||
+        t->primitive != sema::PrimitiveType::Object)
+        return v;
+    if (!isFnValuedExpr(*init)) return v;
+    return fnValToObjectView(v);
+}
+
+void Emitter::noteFnAtObject(const ast::Expr* e, const sema::TypeRef* target,
+                             bool namedSlot, bool scanned,
+                             bool giveBack) {
+    if (e && target && namedSlot) fnAtObjectKeep_.insert(e);
+    if (e && target && scanned) fnAtObjectScan_.insert(e);
+    if (e && target && scanned && giveBack)
+        fnAtObjectScanGiveBack_.insert(e);
+    if (e && target) fnAtObject_[e] = target;
+}
+
+bool Emitter::resolvesToObject(const sema::TypeRef* t) {
+    t = t ? resolveTypeParamRef(t) : nullptr;
+    return t && t->kind == sema::TypeRef::Kind::Primitive &&
+           t->primitive == sema::PrimitiveType::Object;
+}
+
+bool Emitter::isFnValuedExpr(const ast::Expr& e) {
+    const sema::TypeRef* s = resolveTypeParamRef(ctx_.exprType(e));
+    if (!s || s->kind != sema::TypeRef::Kind::Function) return false;
+    if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&e))
+        if (bin->op == "??" && bin->left && bin->right) {
+            const ast::Expr* r = bin->right.get();
+            const bool rightKeeps =
+                dynamic_cast<const ast::ThrowExpr*>(r) ||
+                dynamic_cast<const ast::NullLiteralExpr*>(r) ||
+                isFnValuedExpr(*r);
+            return rightKeeps && isFnValuedExpr(*bin->left);
+        }
+    return true;
+}
+
+const ast::Expr* Emitter::fnObjectViewSource(const ast::Expr* e) {
+    while (auto* te = dynamic_cast<const ast::TypeTestExpr*>(e)) {
+        if (te->op != "as" || !te->operand || !te->testType ||
+            !resolvesToObject(ctx_.resolvedType(*te->testType)) ||
+            !isFnValuedExpr(*te->operand))
+            break;
+        e = te->operand.get();
+    }
+    return e;
+}
+
+bool Emitter::fnJoinArms(const ast::Expr& e, FnJoinArms& out,
+                         bool underIf) const {
+    const ast::Expr* arms[2] = {nullptr, nullptr};
+    if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        if (bin->op != "??") return false;
+        arms[0] = bin->left.get();
+        arms[1] = bin->right.get();
+    } else if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        arms[0] = c->thenValue.get();
+        arms[1] = c->elseValue.get();
+        underIf = true;
+    } else {
+        return false;
+    }
+    for (const ast::Expr* arm : arms) {
+        if (!arm || fnJoinArms(*arm, out, underIf)) continue;
+        if (fnOwnedRvalues_.count(arm)) {  // declared +1 (step F1)
+            out.temp = true;
+        } else if (isOwnedFnLocalRead(arm)) {
+            out.local = true;
+            if (underIf || !fnLocalReleasedBeforeTheFlip(arm))
+                out.heldLocal = true;
+        }
+    }
+    return true;
+}
+
+bool Emitter::fnJoinKeepsItsValue(const ast::Expr& e) const {
+    FnJoinArms arms;
+    return fnJoinArms(e, arms) &&
+           (arms.local ? arms.heldLocal : arms.temp);
+}
+
+llvm::Value* Emitter::fnValFromObjectView(llvm::Value* obj) {
+    return builder_.CreateCall(
+        runtime_.declare("bz_fnval_from_object", ptrTy(), {ptrTy()}), {obj},
+        "fnval.cell");
+}
+
+bool Emitter::protoFnType(const sema::TypeRef* t) {
+    return t && t->kind == sema::TypeRef::Kind::Function;
+}
+
+llvm::Type* Emitter::nullableValuePayloadTy(llvm::Type* t) {
+    auto* st = llvm::dyn_cast_or_null<llvm::StructType>(t);
+    if (!st || !st->isLiteral() || st->getNumElements() != 2) return nullptr;
+    if (st->getElementType(0) != nullablePrimHasValTy()) return nullptr;
+    llvm::Type* pay = st->getElementType(1);
+    if (pay->isIntegerTy() || pay->isFloatingPointTy() ||
+        pay == runtimeTypes_.decimalStructType())
+        return pay;
+    return nullptr;
+}
+
+llvm::Constant* Emitter::nullablePrimNull(sema::PrimitiveType pt) {
+    return llvm::ConstantAggregateZero::get(nullablePrimStructTy(pt));
+}
+
+bool Emitter::isNullableUnitTy(const sema::TypeRef* rt) {
+    return rt && rt->kind == sema::TypeRef::Kind::Unit && rt->nullable;
+}
+
+llvm::Type* Emitter::unitStorageTy(llvm::Type* ty) {
+    return (ty && ty->isVoidTy()) ? unitPlaceholderTy() : ty;
+}
+
+bool Emitter::isNullableValueTy(const sema::TypeRef* rt) {
+    return isNullablePrimTy(rt) || isNullableEnumTy(rt) ||
+           isNullableRecordTy(rt) || isNullableChoiceTy(rt) ||
+           isNullableValueBuiltinTy(rt) ||
+           isNullableValueStructBuiltinTy(rt) || isNullableUnitTy(rt) ||
+           // fix #8232 (stdlib §4.8 / §5, v0.355): the NULLABLE
+           // `DictionaryEntry<K, V>` (synthetic or written) -- §5's
+           // `ElementAtOrNull` forms its `T?` at a dictionary's element
+           // type, and that type has no declaration. See the predicate's
+           // own declaration for why it needs its own term.
+           isNullableDictEntryTy(rt) ||
+           isNullableTextWriterTy(rt) || isNullableI32BuiltinTy(rt);
+}
+
+bool Emitter::isNullableI32BuiltinTy(const sema::TypeRef* rt) {
+    return rt && rt->nullable && rt->kind == sema::TypeRef::Kind::Named &&
+           !rt->declaration &&
+           (rt->headName() == "TextReader" || rt->headName() == "Encoding");
+}
+
+bool Emitter::isNullableTextWriterTy(const sema::TypeRef* rt) {
+    return rt && rt->nullable && isBuiltinTextWriterTypeRef(rt);
+}
+
+llvm::Constant* Emitter::nullableValueNull(const sema::TypeRef* rt) {
+    return llvm::ConstantAggregateZero::get(nullableValueStructTy(rt));
+}
+
+llvm::Constant* Emitter::nullableUnitPresent(const sema::TypeRef* rt) {
+    auto* st = nullableValueStructTy(rt);
+    return llvm::ConstantStruct::get(
+        st, {llvm::ConstantInt::get(nullablePrimHasValTy(), 1),
+             llvm::ConstantInt::get(unitPlaceholderTy(), 0)});
+}
+
+const sema::TypeRef* Emitter::nullableElemValueType(const sema::TypeRef* elemTyRef,
+                                                     sema::TypeRef& buf) {
+    if (!elemTyRef) return nullptr;
+    if (isNullableValueTy(elemTyRef)) return elemTyRef;
+    // fix #569 / §14.1: a BARE nullable type parameter (`T?`) inside a
+    // monomorphized body — resolve it through the active substitution.
+    if (elemTyRef->nullable &&
+        elemTyRef->kind == sema::TypeRef::Kind::Named &&
+        !elemTyRef->declaration && !genericSubstSemaTy_.empty() &&
+        nullableTypeParamConcrete(elemTyRef, buf) &&
+        isNullableValueTy(&buf))
+        return &buf;
+    return nullptr;
+}
+
+llvm::Type* Emitter::lowerParamType(const ast::Type* t) {
+    llvm::Type* ty = lowerType(t);
+    // `lowerType(nullptr)` also answers void, but that is "no type node"
+    // (an unannotated parameter), which this substitution must not claim.
+    return t ? unitStorageTy(ty) : ty;
+}
+
+llvm::Type* Emitter::lowerParamTypeRef(const sema::TypeRef* rt) {
+    llvm::Type* ty = lowerTypeRef(rt);
+    return rt ? unitStorageTy(ty) : ty;
+}
+
+void Emitter::collectInstanceStorage(const sema::TypeSymbol* t,
+                                     std::vector<const sema::Symbol*>& out) {
+    for (const sema::TypeSymbol* b : t->baseTypes) {
+        if (b && b->kind == ast::TypeDeclKind::Class) {
+            collectInstanceStorage(b, out);
+            break;  // a class has at most one base class
+        }
+    }
+    for (const sema::Symbol* m : t->members) {
+        auto* fs = dynamic_cast<const sema::FieldSymbol*>(m);
+        if (fs && !isStaticField(fs)) { out.push_back(m); continue; }
+        // fix #2478 (§9.2/§22.8): isAutoPropertyStorageSymbol (not the bare
+        // decl-dependent hasAstAutoPropertyDecl) so an IMPORTED auto-property
+        // occupies its correct storage slot — see that helper's comment
+        // for the confirmed memory-safety hazard this closes.
+        if (sema::isAutoPropertyStorageSymbol(m, ctx_)) out.push_back(m);
+        // per §24 (#1176): each INSTANCE event declaration (sync
+        // or async) gets a compiler-generated owned backing field of type
+        // EventSource<T> / AsyncEventSource<T>, laid out as a plain `ptr`
+        // slot. Static events (static-init backed) are handled separately in
+        // the staticEventGlobals_ path and must not appear here.
+        if (auto* es = dynamic_cast<const sema::EventSymbol*>(m)) {
+            // fix #2421 (§24/§2.8.2): eventIsStatic, not the bare
+            // decl-dependent `ed->isStatic` — an IMPORTED (decl-null) event
+            // was silently dropped here before, giving it no fieldIndex_
+            // slot so a directly-typed/imported-base event's EventSource
+            // lived at no offset.
+            if (!eventIsStatic(es)) out.push_back(m);
+        }
+    }
+}
+
+bool Emitter::mergeAncestorGenericSubst(const sema::TypeSymbol* t) {
+    std::unordered_map<std::string_view, llvm::Type*> add;
+    std::unordered_map<std::string_view, const sema::TypeRef*> addSema;
+    if (!ancestorGenericSubstAdditions(t, add, addSema)) return false;
+    for (const auto& [nm, ty] : add) genericSubst_[nm] = ty;
+    for (const auto& [nm, tr] : addSema) genericSubstSemaTy_[nm] = tr;
+    return true;
+}
+
+void Emitter::collectRecordStorage(const sema::TypeSymbol* t,
+                                   std::vector<const sema::Symbol*>& out) {
+    for (const sema::Symbol* m : t->members) {
+        auto* fs = dynamic_cast<const sema::FieldSymbol*>(m);
+        if (fs && !isStaticField(fs)) { out.push_back(m); continue; }
+        // fix #2478 (§9.2/§22.8): isAutoPropertyStorageSymbol (not the bare
+        // decl-dependent sema::hasAstAutoPropertyDecl) so an IMPORTED
+        // record's auto-property occupies its correct storage slot —
+        // see that helper's comment (near hasAstAutoPropertyDecl) for the
+        // confirmed memory-safety hazard this closes.
+        if (sema::isAutoPropertyStorageSymbol(m, ctx_)) out.push_back(m);
+    }
+}
+
+void Emitter::collectRecordStorageForEquality(const sema::TypeSymbol* t,
+                                              std::vector<const sema::Symbol*>& out) {
+    collectRecordStorage(t, out);
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [](const sema::Symbol* m) {
+                                 return memberHasEqualitySkip(m);
+                             }),
+              out.end());
+}
+
+bool Emitter::isExtensionMethod(const sema::MethodSymbol* ms) {
+    return ms && ms->extensionDecl != nullptr;
+}
+
+bool Emitter::isBuiltinExceptionType(const sema::TypeRef* tt) const {
+    if (!tt || tt->kind != sema::TypeRef::Kind::Named) return false;
+    return tt->declaration == nullptr;  // built-ins have no TypeSymbol
+}
+
+bool Emitter::isBuiltinExceptionTypeRef(const sema::TypeRef* tt) const {
+    if (!tt || tt->kind != sema::TypeRef::Kind::Named) return false;
+    if (tt->declaration != nullptr) return false;  // built-ins have none
+    // The type NAME comes from the AST node (a TypeRef carries no name of
+    // its own); match it against the built-in exception vtable set.
+    const ast::Type* ty = tt->astNode;
+    if (!ty || !ty->name || ty->name->parts.empty()) return false;
+    return builtinVtable_.find(
+               std::string(ty->name->parts.back())) != builtinVtable_.end();
+}
+
+std::string Emitter::directBuiltinExceptionBase(const sema::TypeSymbol* t) const {
+    return std::string(sema::builtinExceptionBaseOf(t));
+}
+
+bool Emitter::hasBuiltinExceptionBase(const sema::TypeSymbol* t) const {
+    return !directBuiltinExceptionBase(t).empty();
+}
+
+bool Emitter::concreteValueTypeOperand(const sema::TypeRef* rt) {
+    if (!rt) return false;
+    using K = sema::TypeRef::Kind;
+    if (rt->nullable) return false;       // nullable value → existing branch
+    switch (rt->kind) {
+        case K::Primitive:
+            // `string` and `Object` are reference types per §4.6 / §8.1.
+            return rt->primitive != sema::PrimitiveType::String &&
+                   rt->primitive != sema::PrimitiveType::Object;
+        case K::Unit:
+            return true;                   // () is a value type, §4.7
+        case K::InlineArray:
+            // Move-only `[N owned]T` boxes via §8.6's move-only exclusion
+            // and is never the operand of a static-decision candidate the
+            // way non-owning inline arrays are. The size-only comparison
+            // below still yields the correct answer for it (the runtime
+            // tag is irrelevant for a value-typed operand), so admit it.
+            return true;
+        case K::Named:
+            // A bare type parameter (`T` in `Box<T>`) has no declaration;
+            // the unspecialized body never executes (issue #490), so its
+            // `is`/`as` has no concrete answer to produce. A Named value
+            // type is a record/enum/value-builtin — the kinds `isBoxable
+            // ValueType` covers (with the range builtin class sym, #3127)
+            // and the §8.6 general-record/enum/value-builtin rules.
+            return rt->declaration != nullptr;
+        default:
+            return false;                  // Function / Error / unclassified
+    }
+}
+
+bool Emitter::staticTypeIdentical(const sema::TypeRef* a,
+                                  const sema::TypeRef* b) {
+    if (!a || !b) return a == b;
+    if (a->kind != b->kind) return false;
+    using K = sema::TypeRef::Kind;
+    if (a->kind == K::Primitive) return a->primitive == b->primitive;
+    if (a->kind == K::Unit) return true;
+    if (a->kind == K::Named) {
+        // Two declaration-ful Named type refs are identical exactly when
+        // they name the same declaration. A declaration-less Named type
+        // ref (an imported / builtin synthetic head) is matched on its
+        // `importedName` / `astNode->name` head as a stable substitute;
+        // concrete value types the user spells (records, value-builtins,
+        // builtin class syms) all resolve through `declaration`, which is
+        // what the target of an `is T` test reaches.
+        if (a->declaration && b->declaration)
+            return a->declaration == b->declaration;
+        return false;  // mixed or both declarationless — a generic-
+                       // template shape that does not reach here; default
+                       // to non-equal to keep the static decision local.
+    }
+    if (a->kind == K::InlineArray) {
+        // §15.1: size N is part of the type. Ownedness distinguishes
+        // (`[N]T` vs `[N owned]T`); size distinguishes when both fold to
+        // the same N (the #2001 rule); element identity recurses into
+        // staticTypeIdentical.
+        if (a->arrayOwned != b->arrayOwned) return false;
+        if (a->arraySizeValue >= 0 && b->arraySizeValue >= 0 &&
+            a->arraySizeValue != b->arraySizeValue)
+            return false;
+        return staticTypeIdentical(a->arrayElement, b->arrayElement);
+    }
+    return false;
+}
+
+bool Emitter::builtinCollectionArgIdentical(const sema::TypeRef* a,
+                                             const sema::TypeRef* b) {
+    if (!a || !b) return a == b;
+    if (a->kind != b->kind) return false;
+    if (a->nullable != b->nullable) return false;
+    if (a->kind == sema::TypeRef::Kind::Named && !a->declaration &&
+        !b->declaration) {
+        if (a->headName() != b->headName()) return false;
+        if (a->genericArgs.size() != b->genericArgs.size()) return false;
+        for (size_t i = 0; i < a->genericArgs.size(); ++i)
+            if (!builtinCollectionArgIdentical(a->genericArgs[i],
+                                                b->genericArgs[i]))
+                return false;
+        return true;
+    }
+    return staticTypeIdentical(a, b);
+}
+
+const sema::TypeRef* Emitter::dictValueTyEff(const sema::TypeRef* valTy) const {
+    if (!valTy) return nullptr;
+    if (valTy->nullable) return valTy;  // declared nullable: keep the declared shape
+    if (valTy->kind != sema::TypeRef::Kind::Named || valTy->declaration)
+        return valTy;  // not a bare type parameter: unchanged
+    const sema::TypeRef* r = resolveTypeParamRef(valTy);
+    if (!r || !r->declaration || r->nullable) return valTy;
+    return r;
+}
+
+bool Emitter::dictValueCarrierTy(const sema::TypeRef* valTy, sema::TypeRef& out) {
+    if (!valTy || !valTy->nullable) return false;
+    if (isNullableValueTy(valTy)) return false;  // a concrete carrier already
+    return nullableTypeParamConcrete(valTy, out);
+}
+
+bool Emitter::isStringTypeRefNonNull(const sema::TypeRef* rt) {
+    return rt && !rt->nullable &&
+           rt->kind == sema::TypeRef::Kind::Primitive &&
+           rt->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isStringTypeRef(const sema::TypeRef* rt) {
+    return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+           rt->primitive == sema::PrimitiveType::String;
+}
+
+bool Emitter::isBuiltinTypeRefName(std::string_view name) const {
+    // #2757 / §7.1 / §14.1: the one reserved-name set (see the registry
+    // header for why the test must be negative and why completeness is
+    // load-bearing).
+    if (common::isReservedBuiltinTypeName(name)) return true;
+    // narrow #7792 (stdlib §2.1 / §7.4, v0.355): the built-in `TextWriter`
+    // is a value — the i32 standard-stream descriptor — with its own
+    // lowerTypeRef / nullableValueStructTy arms (isBuiltinTextWriterTypeRef
+    // is the family predicate). It is in NEITHER registry table: the
+    // non-heap table carries sema meaning this unit has not ruled on
+    // (§17.7's closed-constructor arms, the Ownership `Borrowed` state of
+    // a value-builtin construction, the value-builtin → primitive
+    // conversion diagnostic), and the heap table would make it a `ptr`.
+    // Without this row the declaration-less single-part name read as a
+    // BARE TYPE PARAMETER to every consumer of this predicate:
+    // isUnboundTemplateArg said `new Box<TextWriter?>(...)` was an
+    // all-unbound template instantiation, so lowerNew installed no
+    // substitution and allocated / constructed the ERASED `{ptr, i8, i32}`
+    // while every read of `b.v` GEP'd the specialized
+    // `{ptr, i8, {i8, i32}}` (an 8-byte read at offset 12 — ASan
+    // heap-buffer-overflow, the stream written through descriptor 0).
+    // The same name-keyed row the §7.9 field-default rule already carries
+    // (DefiniteAssignment.cpp / Ownership.cpp, `n == "TextWriter"`).
+    if (name == "TextWriter") return true;
+    // fix #9787 (stdlib §7.1, v0.360): the abstract `Stream` is a heap
+    // object reference (lowerTypeRef's Named case answers `ptr`, #1394), so
+    // `Stream?` is a nullable REFERENCE, a plain pointer (§7.1). It is in
+    // neither registry table, so the declaration-less single-part name read
+    // as a BARE TYPE PARAMETER and `Stream?` took the `{i8, i32}`
+    // placeholder, losing the pointer and dropping every store through a
+    // narrowed `Stream?` receiver.
+    if (name == "Stream") return true;
+    // fix #9797 (stdlib §7.4 / §3.2, v0.360): `TextReader` and `Encoding`
+    // are in neither registry table, so `TextReader?` / `Encoding?` read as
+    // a bare nullable TYPE PARAMETER (the #9787 twin). Named here, as
+    // `Stream` and `TextWriter` are; isNullableI32BuiltinTy gives each its
+    // nullable carrier.
+    if (name == "TextReader" || name == "Encoding") return true;
+    // §31.4: a built-in exception type (Exception / a subtype). Kept local
+    // because `builtinVtable_` is a live per-module map, not a duplicated
+    // name list — it cannot drift from a table it does not copy.
+    return builtinVtable_.find(std::string(name)) != builtinVtable_.end();
+}
+
+bool Emitter::isBorrowingListInterfaceName(const sema::TypeRef* rt) {
+    bool owning = false;
+    return isListInterfaceName(rt, &owning) && !owning;
+}
+
+bool Emitter::isOwningListInterfaceName(const sema::TypeRef* rt) {
+    bool owning = false;
+    return isListInterfaceName(rt, &owning) && owning;
+}
+
+bool Emitter::hasObjectHeaderEquality(const sema::TypeRef* ty) const {
+    if (!ty) return false;
+    if (ty->kind == sema::TypeRef::Kind::Primitive)
+        return ty->primitive == sema::PrimitiveType::Object;
+    return ty->kind == sema::TypeRef::Kind::Named && ty->declaration &&
+           (ty->declaration->kind == ast::TypeDeclKind::Class ||
+            ty->declaration->kind == ast::TypeDeclKind::Interface);
+}
+
+const sema::TypeRef* Emitter::resolveTypeParamRef(const sema::TypeRef* ty) const {
+    if (!ty || ty->kind != sema::TypeRef::Kind::Named || ty->declaration ||
+        genericSubstSemaTy_.empty() || ty->headName().empty())
+        return ty;
+    auto it = substSemaFind(ty);  // fix #8174 (§14.1)
+    if (it != genericSubstSemaTy_.end() && it->second) return it->second;
+    return ty;
+}
+
+bool Emitter::nullableTypeParamConcrete(const sema::TypeRef* ty, sema::TypeRef& out) {
+    const sema::TypeRef* c = resolveTypeParamRef(ty);
+    if (!c || c == ty) return false;  // unresolved param: nothing to do
+    out = *c;
+    out.nullable = true;
+    return true;
+}
+
+void Emitter::carryCalleeUnitSubst(
+    const std::unordered_map<std::string_view, const sema::TypeRef*>&
+        calleeSema) {
+    for (const auto& [name, ty] : calleeSema) {
+        if (!ty || ty->kind != sema::TypeRef::Kind::Unit) continue;
+        if (genericSubstSemaTy_.count(name)) continue;
+        genericSubstSemaTy_[name] = ty;
+    }
+}
+
+bool Emitter::mayNameBoundTypeParam(const sema::TypeRef* t) const {
+    return t && (!t->astNode || !isBuiltinTypeRefName(t->headName()) ||
+                 t->isResolvedTypeParam());
+}
+
+std::unordered_map<std::string_view, const sema::TypeRef*>::const_iterator
+Emitter::substSemaFind(const sema::TypeRef* t) const {
+    return mayNameBoundTypeParam(t)
+               ? genericSubstSemaTy_.find(t->headName())
+               : genericSubstSemaTy_.end();
+}
+
+std::unordered_map<std::string_view, llvm::Type*>::const_iterator
+Emitter::substLlFind(const sema::TypeRef* t) const {
+    return mayNameBoundTypeParam(t) ? genericSubst_.find(t->headName())
+                                    : genericSubst_.end();
+}
+
+std::size_t Emitter::substSemaCount(const sema::TypeRef* t) const {
+    return mayNameBoundTypeParam(t)
+               ? genericSubstSemaTy_.count(t->headName())
+               : 0;
+}
+
+bool Emitter::stringUnderActiveSubst(const sema::TypeRef* t) const {
+    auto isStr = [](const sema::TypeRef* x) {
+        return x && x->kind == sema::TypeRef::Kind::Primitive &&
+               x->primitive == sema::PrimitiveType::String;
+    };
+    if (isStr(t)) return true;
+    if (!isBareTypeParamRef(t)) return false;
+    auto it = substSemaFind(t);
+    return it != genericSubstSemaTy_.end() && isStr(it->second);
+}
+
+sema::TypeRef* Emitter::templatePlaceholderNullableIntFor(
+    const sema::TypeRef* t) {
+    if (!t || !t->nullable) return nullptr;
+    sema::TypeRef* p = templatePlaceholderIntFor(t);
+    if (!p) return nullptr;
+    sema::TypeRef* n = ctx_.makeTypeRef(*p);
+    n->nullable = true;
+    return n;
+}
+
+sema::TypeRef* Emitter::templatePlaceholderIntFor(const sema::TypeRef* t) {
+    if (!emittingGenericTemplateBody_ || !genericSubstSemaTy_.empty())
+        return nullptr;
+    if (!isBareTypeParamRef(t)) return nullptr;
+    if (!templateGenericParamNames_.count(t->headName())) return nullptr;
+    return genericParamSoundAtI32ForPlaceholder(
+        ctx_, currentMethod_, t->headName());
+}
+
+bool Emitter::isBareTypeParamRef(const sema::TypeRef* t) const {
+    if (!t || t->kind != sema::TypeRef::Kind::Named || t->declaration)
+        return false;
+    const bool astShape = t->astNode && t->astNode->name &&
+                          t->astNode->name->parts.size() == 1;
+    const bool importedShape = t->astNode == nullptr &&
+                               !t->importedName.empty();
+    if (!astShape && !importedShape) return false;
+    if (!t->genericArgs.empty()) return false;  // `Foo<X>`, not a bare param
+    return !isBuiltinTypeRefName(t->headName());
+}
+
+const sema::TypeRef* Emitter::mintedBareTypeParamResult(const sema::TypeRef* t) const {
+    if (!t || genericSubstSemaTy_.empty() ||
+        !isBareTypeParamRef(t) ||
+        lambdaCalleeOwnTParams_.count(t->headName()))
+        return nullptr;
+    auto it = genericSubstSemaTy_.find(t->headName());
+    if (it == genericSubstSemaTy_.end() || !it->second)
+        return nullptr;
+    const sema::TypeRef* sub = it->second;
+    const bool isString =
+        sub->kind == sema::TypeRef::Kind::Primitive &&
+        sub->primitive == sema::PrimitiveType::String;
+    if (isString) return sub;  // the NULLABLE form included (fix #9118)
+    if (t->nullable) return nullptr;  // only a `string` binding (above)
+    if (sub->nullable) return nullptr;
+    return sub->kind == sema::TypeRef::Kind::Function ? sub : nullptr;
+}
+
+bool Emitter::isUnboundTemplateArg(const sema::TypeRef* arg) const {
+    if (!arg || arg->kind != sema::TypeRef::Kind::Named ||
+        arg->declaration || !arg->astNode || !arg->astNode->name ||
+        arg->astNode->name->parts.size() != 1 ||
+        !arg->genericArgs.empty() ||
+        genericSubst_.count(arg->headName()))
+        return false;
+    return !isBuiltinTypeRefName(arg->headName());
+}
+
+bool Emitter::dictValueIsBoxedStruct(llvm::Type* valLlvm) {
+    return valLlvm && valLlvm->isAggregateType();
+}
+
 }  // namespace bezel::codegen

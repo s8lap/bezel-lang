@@ -4172,5 +4172,72 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
     finallyBodyStack_.clear();
 }
 
+bool Emitter::isIteratorFrameStringPinCapture(const sema::MethodSymbol* ms,
+                                              sema::Symbol* cap,
+                                              llvm::Type* fieldTy) {
+    if (!fieldTy || !fieldTy->isPointerTy()) return false;
+    if (!cap) {
+        if (!ms || !isExtensionMethod(ms) || !ms->extensionDecl ||
+            !ms->extensionDecl->targetType)
+            return false;
+        return isStringPinFormalType(
+            ctx_.resolvedType(*ms->extensionDecl->targetType));
+    }
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(cap);
+    if (!ps || !ps->modifier.empty()) return false;
+    return isStringPinFormalType(resolveTypeParamRef(paramTypeOf(ps)));
+}
+
+llvm::Value* Emitter::isIterVtableSelfReferenced(llvm::Value* obj,
+                                                 const char* name) {
+    // `obj` IS word 0, so the first load is already the vtable and the
+    // second load is that vtable's slot-0 self-reference — `obj` is never
+    // dereferenced twice.
+    llvm::Value* vt = builder_.CreateLoad(ptrTy(), obj);
+    llvm::Value* selfRef = builder_.CreateLoad(ptrTy(), vt);
+    return builder_.CreateICmpEQ(selfRef, vt, name);
+}
+
+bool Emitter::isVtableBackedAsyncEnumeratorType(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    if (rt->genericArgs.empty() || !rt->genericArgs[0]) return false;
+    std::string_view n = builtinTypeName(rt);
+    if (n.empty()) return false;
+    return common::isIterFormatEnumeratorHead(n) &&
+           !common::isSyncIterFormatEnumeratorHead(n);
+}
+
+bool Emitter::isVtableBackedIteratorFrameType(const sema::TypeRef* rt) {
+    return isVtableBackedIEnumerableType(rt) ||
+           isVtableBackedAsyncEnumeratorType(rt);
+}
+
+void Emitter::mapCapturedOutVarSuspendLocal(const ast::IdentifierExpr* id,
+                                            const sema::LocalSymbol* loc,
+                                            llvm::AllocaInst* slot) {
+    if (!smStateStruct_ || !id || !loc || !loc->decl || !slot) return;
+    const llvm::DataLayout& dl = module_->getDataLayout();
+    if (dl.getTypeAllocSize(slot->getAllocatedType()) >
+        dl.getTypeAllocSize(ptrTy()))
+        return;
+    if (!frameCapturedLocals_.count(static_cast<const void*>(loc->decl)))
+        return;
+    mapSuspendLocalSlot(id, slot);
+}
+
+llvm::Value* Emitter::smStateGEPHere() const {
+    if (!smStateGEP_) return nullptr;
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(smStateGEP_))
+        if (inst->getFunction() != currentFn_) return nullptr;
+    return smStateGEP_;
+}
+
+llvm::Value* Emitter::smParkedStateGEPHere() const {
+    if (!smParkedStateGEP_) return nullptr;
+    if (auto* inst = llvm::dyn_cast<llvm::Instruction>(smParkedStateGEP_))
+        if (inst->getFunction() != currentFn_) return nullptr;
+    return smParkedStateGEP_;
+}
 
 }  // namespace bezel::codegen
