@@ -21,7 +21,7 @@
 # walkers                   distinct ownership-ANALYSIS types
 # raw_sites                 raw runtime retain/release mentions in
 #                           src/codegen/*.cpp (string literals kept:
-#                           a declareC("bz_string_release", ...) IS
+#                           a declare("bz_string_release", ...) IS
 #                           the raw site)
 # wrapper_sites             ownership-wrapper CALLS (the wrappers'
 #                           own declarations excluded)

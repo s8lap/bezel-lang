@@ -115,10 +115,10 @@ llvm::Value* Emitter::emitConsoleWrite(llvm::Value* strPtr, bool newline,
             ft, llvm::Function::ExternalLinkage, "write", module_.get());
     }
     // Re-encode to UTF-8: char* utf8buf = bz_string_to_utf8z(strPtr);
-    llvm::Function* toUtf8 = declareC("bz_string_to_utf8z", ptrTy(), {ptrTy()});
+    llvm::Function* toUtf8 = runtime_.declare("bz_string_to_utf8z", ptrTy(), {ptrTy()});
     llvm::Value* utf8buf = builder_.CreateCall(toUtf8, {strPtr}, "utf8buf");
     // size_t byteLen = strlen(utf8buf);
-    llvm::Function* strlenFn = declareC("strlen", i64(), {ptrTy()});
+    llvm::Function* strlenFn = runtime_.declare("strlen", i64(), {ptrTy()});
     llvm::Value* byteLen = builder_.CreateCall(strlenFn, {utf8buf}, "utf8.len");
     builder_.CreateCall(writeFn, {fd, utf8buf, byteLen});
     if (newline) {
@@ -146,7 +146,7 @@ llvm::Value* Emitter::emitConsoleWrite(llvm::Value* strPtr, bool newline,
 // narrowest width (§4.6) and returns it as the producer's +1 reference
 // (#422 / #8592 — `bz_string_init_rc`), or NULL at EOF (§7.4 "null at EOF").
 llvm::Value* Emitter::emitConsoleReadLine() {
-    llvm::Function* fn = declareC("bz_console_read_line", ptrTy(), {});
+    llvm::Function* fn = runtime_.declare("bz_console_read_line", ptrTy(), {});
     return builder_.CreateCall(fn, {}, "rl.result");
 }
 
@@ -154,7 +154,7 @@ llvm::Value* Emitter::emitConsoleReadLine() {
 // input as an i32 (-1 at EOF) — §7.4's `TextReader.Read(): int` and §2.1's
 // `Console.ReadKey()` ("one key (code point)") share this reader.
 llvm::Value* Emitter::emitConsoleReadChar(const char* name) {
-    llvm::Function* fn = declareC("bz_console_read_char", i32(), {});
+    llvm::Function* fn = runtime_.declare("bz_console_read_char", i32(), {});
     return builder_.CreateCall(fn, {}, name);
 }
 
@@ -1317,9 +1317,9 @@ llvm::Value* Emitter::emitCounterTotal(llvm::Value* dict,
     llvm::Value* cntSlot = entryAlloca(i64());
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), valsSlot);
     builder_.CreateStore(builder_.getInt64(0), cntSlot);
-    auto* vfn = declareC(strKey ? "bz_dict_values_str" : "bz_dict_values_gen",
-                         llvm::Type::getVoidTy(llvm_),
-                         {ptrTy(), ptrTy(), ptrTy()});
+    auto* vfn = runtime_.declare(strKey ? "bz_dict_values_str" : "bz_dict_values_gen",
+                                 llvm::Type::getVoidTy(llvm_),
+                                 {ptrTy(), ptrTy(), ptrTy()});
     builder_.CreateCall(vfn, {dict, valsSlot, cntSlot});
     llvm::Value* vals = builder_.CreateLoad(ptrTy(), valsSlot, "ctr.vals");
     llvm::Value* n = builder_.CreateLoad(i64(), cntSlot, "ctr.n");
@@ -1347,7 +1347,7 @@ llvm::Value* Emitter::emitCounterTotal(llvm::Value* dict,
     builder_.CreateBr(condBB);
     builder_.SetInsertPoint(endBB);
     // The snapshot array is the caller's to free; the counts are scalars.
-    auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(freeFn, {vals});
     return builder_.CreateLoad(i32(), sumSlot, "ctr.total");
 }
@@ -1372,10 +1372,10 @@ void Emitter::emitDictRetainFnValues(llvm::Value* dict, bool strKey) {
     // The `_tracked` snapshot: this walk IS a reference-taking reader (each
     // value read is retained below, before anything else runs), so it does
     // not record a lend on the table.
-    auto* vfn = declareC(strKey ? "bz_dict_values_str_tracked"
-                                : "bz_dict_values_gen_tracked",
-                         llvm::Type::getVoidTy(llvm_),
-                         {ptrTy(), ptrTy(), ptrTy()});
+    auto* vfn = runtime_.declare(strKey ? "bz_dict_values_str_tracked"
+                                        : "bz_dict_values_gen_tracked",
+                                 llvm::Type::getVoidTy(llvm_),
+                                 {ptrTy(), ptrTy(), ptrTy()});
     builder_.CreateCall(vfn, {dict, valsSlot, cntSlot});
     llvm::Value* vals = builder_.CreateLoad(ptrTy(), valsSlot, "dfr.vals");
     llvm::Value* n = builder_.CreateLoad(i64(), cntSlot, "dfr.n");
@@ -1391,12 +1391,12 @@ void Emitter::emitDictRetainFnValues(llvm::Value* dict, bool strKey) {
     builder_.SetInsertPoint(bodyBB);
     llvm::Value* slot = builder_.CreateGEP(ptrTy(), vals, i);
     builder_.CreateCall(
-        declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        runtime_.declare("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {builder_.CreateLoad(ptrTy(), slot)});
     builder_.CreateStore(builder_.CreateAdd(i, builder_.getInt64(1)), idxSlot);
     builder_.CreateBr(condBB);
     builder_.SetInsertPoint(endBB);
-    auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(freeFn, {vals});
 }
 
@@ -1415,7 +1415,7 @@ void Emitter::emitDictFnValueTake(const ManagedValue& mv,
     if (!v || !v->getType()->isPointerTy()) return;
     if (forwardIfParked(managedAs(mv, v))) return;
     builder_.CreateCall(
-        declareC("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        runtime_.declare("bz_dict_fnval_take", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {v});
     confirmFnSlotReadTaken(v);
     // A bare local releases its own reference at its scope end, so the
@@ -1423,8 +1423,8 @@ void Emitter::emitDictFnValueTake(const ManagedValue& mv,
     // then withholds it while a lent copy may rely on it.
     if (isOwnedFnLocalRead(arg))
         builder_.CreateCall(
-            declareC("bz_dict_fnval_relieved", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_dict_fnval_relieved", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {v});
 }
 
@@ -1433,7 +1433,7 @@ void Emitter::emitDictFnValueTake(const ManagedValue& mv,
 void Emitter::emitDictFnValueDrop(llvm::Value* v) {
     if (!v || !v->getType()->isPointerTy()) return;
     builder_.CreateCall(
-        declareC("bz_dict_fnval_drop", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        runtime_.declare("bz_dict_fnval_drop", llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {v});
 }
 
@@ -2957,7 +2957,7 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
     if (!item->getType()->isPointerTy() &&
         !(elemRef->nullable && item->getType() == elemLlTy))
         return false;
-    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
     llvm::Value* arrLen = builder_.CreateCall(lenFn, {setArr}, "sa.len");
     auto* condBB = llvm::BasicBlock::Create(llvm_, "sa.c", currentFn_);
     auto* bodyBB = llvm::BasicBlock::Create(llvm_, "sa.b", currentFn_);
@@ -2979,8 +2979,8 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
     const bool objElem = elemRef && !elemRef->nullable &&
         elemRef->kind == sema::TypeRef::Kind::Primitive &&
         elemRef->primitive == sema::PrimitiveType::Object;
-    auto* ptrFn = declareC(objElem ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(),
-                           {ptrTy(), i64(), i64()});
+    auto* ptrFn = runtime_.declare(objElem ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(),
+                                   {ptrTy(), i64(), i64()});
     llvm::Value* ep = builder_.CreateCall(
         ptrFn, {setArr, curIdx, builder_.getInt64(esz)}, "sa.ep");
     llvm::Value* existing = builder_.CreateLoad(elemLlTy, ep, "sa.ex");
@@ -2990,8 +2990,8 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
     if (objElem && existing->getType()->isPointerTy() &&
         item->getType()->isPointerTy()) {
         builder_.CreateCall(
-            declareC("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
+            runtime_.declare("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
             {setArr, existing, item, vtableTablePtr()});
         objFnScanGuardEmitted_ = true;
     }
@@ -3022,7 +3022,7 @@ bool Emitter::emitArrayBackedSetInsert(llvm::Value* setArr, llvm::Value* item,
         if (appendRetain) builder_.CreateCall(appendRetain, {item});
         llvm::AllocaInst* slot = entryAlloca(item->getType());
         builder_.CreateStore(item, slot);
-        auto* addFn = declareC("bz_array_add",
+        auto* addFn = runtime_.declare("bz_array_add",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), i64()});
         builder_.CreateCall(addFn, {setArr, slot, builder_.getInt64(esz)});
     }
@@ -4651,7 +4651,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                "lz.term.isnull"),
                            "InvalidOperationException");
             groups = builder_.CreateCall(
-                declareC("bz_lazy_groupby_take", ptrTy(), {ptrTy()}), {node},
+                runtime_.declare("bz_lazy_groupby_take", ptrTy(), {ptrTy()}), {node},
                 "linq.groupby.take");
             if (llvm::AllocaInst* boundSlot = localSlot(*ma->target)) {
                 llvm::Type* ety = nullptr;
@@ -4734,10 +4734,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 keyTy->primitive == sema::PrimitiveType::String;
         }
         int64_t esz = isStringRecvTerm ? 4 : collectionElemSize(recvTy);
-        auto* toArr = declareC(dictEntryStrKey
-                                   ? "bz_lazy_to_array_str_dict_keys"
-                                   : "bz_lazy_to_array",
-                               ptrTy(), {ptrTy(), i64()});
+        auto* toArr = runtime_.declare(dictEntryStrKey
+                                           ? "bz_lazy_to_array_str_dict_keys"
+                                           : "bz_lazy_to_array",
+                                       ptrTy(), {ptrTy(), i64()});
         recv = builder_.CreateCall(toArr, {lazy, builder_.getInt64(esz)},
                                    "linq.term.mat");
         if (dictEntryStrKey) emitStringDeathTrackingCtor();
@@ -4786,8 +4786,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // The `Array<string>` slot pair: a reference per element,
                 // given back by the collection free's string-element
                 // disposer (buildCollectionTempDisposal).
-                auto* rf = declareC("bz_array_retain_strings",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* rf = runtime_.declare("bz_array_retain_strings",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(rf, {recv});
                 builder_.CreateStore(recv, slot);
                 // The registerFreshOwnedVtablelessBuiltinReceiverTempK8
@@ -4819,8 +4819,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // elements alive by giving each one a reference that is never
                 // released — is reachable only where there is no scope at all.
                 builder_.CreateCall(
-                    declareC("bz_array_strand_coowned_strings",
-                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                    runtime_.declare("bz_array_strand_coowned_strings",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                     {recv});
             }
         }
@@ -4849,7 +4849,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // so no lazyTempArr is registered and nothing here frees it.
         llvm::Value* grp = lowerExpr(*ma->target);
         if (!grp) return nullptr;
-        auto* elemsFn = declareC("bz_grouping_elements", ptrTy(), {ptrTy()});
+        auto* elemsFn = runtime_.declare("bz_grouping_elements", ptrTy(), {ptrTy()});
         recv = builder_.CreateCall(elemsFn, {grp}, "igrp.elems");
     } else {
         // fix #7565 / §28 K8.1 (v0.350): a fresh `new StringBuilder(...)`
@@ -4919,9 +4919,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // free NONE of the groupings — never risk freeing the returned one
                 // (UAF); they leak (safe), only the array spine below is reclaimed.
                 if (keep) {
-                    auto* gfx = declareC("bz_groupby_free_groups_except",
-                                         llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy(), ptrTy()});
+                    auto* gfx = runtime_.declare("bz_groupby_free_groups_except",
+                                                 llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy(), ptrTy()});
                     builder_.CreateCall(gfx, {lazyTempArr, keep});
                 }
             } else {
@@ -4930,13 +4930,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // group object) BEFORE the outer array — this runs AFTER the terminal
                 // computed its non-grouping result (the fold read each grouping
                 // during), so each is freed exactly once and never after a use.
-                auto* gfree = declareC("bz_groupby_free_groups",
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* gfree = runtime_.declare("bz_groupby_free_groups",
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(gfree, {lazyTempArr});
             }
         }
-        auto* fn = declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn,
             {lazyTempArr, llvm::ConstantPointerNull::get(ptrTy())});
     };
@@ -5193,9 +5193,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         if (checkedDisposal_ && !lazyTempArr && !setOwnDispose &&
             isCollectionTypeName(recvTy)) {
             llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
-            auto* isFn = declareC(isDictBackedSetRecv ? "bz_dict_is_disposed"
-                                                      : "bz_array_is_disposed",
-                                  i8Ty, {ptrTy()});
+            auto* isFn = runtime_.declare(isDictBackedSetRecv ? "bz_dict_is_disposed"
+                                                              : "bz_array_is_disposed",
+                                          i8Ty, {ptrTy()});
             llvm::Value* flag = builder_.CreateCall(isFn, {recv}, "cd.arrdis");
             llvm::Value* disposed = builder_.CreateICmpNE(
                 flag, llvm::ConstantInt::get(i8Ty, 0), "cd.disposed");
@@ -5407,7 +5407,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         isPlusOneStringProducer(call.args[0].value.get());
                     if (isStrSet && !ownedStrItem)
                         emitStringRetain(item);
-                    auto* fn = declareC("bz_dict_set_gen",
+                    auto* fn = runtime_.declare("bz_dict_set_gen",
                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
                     if (ownedStrItem) {
                         // fix #8648 (§4.10, §28.9, v0.357): the set takes a
@@ -5416,8 +5416,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         // stored, so its one reference is released here.
                         llvm::Value* ep =
                             elemPtr(item, call.args[0].value.get());
-                        auto* containsFn = declareC("bz_dict_contains_gen",
-                                                    i1(), {ptrTy(), ptrTy()});
+                        auto* containsFn = runtime_.declare("bz_dict_contains_gen",
+                                                            i1(), {ptrTy(), ptrTy()});
                         llvm::Value* already = builder_.CreateCall(
                             containsFn, {recv, ep}, "set.add.has");
                         auto* insBB = llvm::BasicBlock::Create(
@@ -5451,8 +5451,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* item = lowerExpr(*call.args[0].value);
                     if (!item) return nullptr;
                     llvm::Value* ep = elemPtr(item, call.args[0].value.get());
-                    auto* containsFn = declareC("bz_dict_contains_gen", i1(),
-                                                {ptrTy(), ptrTy()});
+                    auto* containsFn = runtime_.declare("bz_dict_contains_gen", i1(),
+                                                        {ptrTy(), ptrTy()});
                     llvm::Value* already = builder_.CreateCall(
                         containsFn, {recv, ep}, "set.has");
                     // If NOT already present, insert with sentinel value.
@@ -5480,7 +5480,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // retain inside the insertBB arm). A +1 producer is transferred.
                     if (isStrSet && !isPlusOneStringProducer(call.args[0].value.get()))
                         emitStringRetain(item);
-                    auto* setFn = declareC("bz_dict_set_gen",
+                    auto* setFn = runtime_.declare("bz_dict_set_gen",
                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
                     builder_.CreateCall(setFn, {recv, ep, sentinel});
                     builder_.CreateBr(afterBB);
@@ -5498,8 +5498,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (m == "Contains" && call.args.size() == 1 && call.args[0].value) {
                     llvm::Value* item = lowerExpr(*call.args[0].value);
                     if (!item) return nullptr;
-                    auto* fn = declareC("bz_dict_contains_gen", i1(),
-                                        {ptrTy(), ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_contains_gen", i1(),
+                                                {ptrTy(), ptrTy()});
                     llvm::Value* has =
                         builder_.CreateCall(fn, {recv, elemPtr(item, call.args[0].value.get())}, "set.has");
                     // fix #8648: the lookup hashed and compared the query's
@@ -5520,9 +5520,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (m == "Remove" && call.args.size() == 1 && call.args[0].value) {
                     llvm::Value* item = lowerExpr(*call.args[0].value);
                     if (!item) return nullptr;
-                    auto* rmFn = declareC(isStrSet ? "bz_dict_remove_set_string"
-                                                   : "bz_dict_remove_gen",
-                                          i1(), {ptrTy(), ptrTy()});
+                    auto* rmFn = runtime_.declare(isStrSet ? "bz_dict_remove_set_string"
+                                                           : "bz_dict_remove_gen",
+                                                  i1(), {ptrTy(), ptrTy()});
                     llvm::Value* removed =
                         builder_.CreateCall(rmFn, {recv, elemPtr(item, call.args[0].value.get())}, "set.rm");
                     // fix #8648: the removal released the STORED element; the
@@ -5539,7 +5539,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 }
                 // .Count: int
                 if (m == "Count" && call.args.empty()) {
-                    auto* fn = declareC("bz_dict_count", i64(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_count", i64(), {ptrTy()});
                     llvm::Value* cnt = builder_.CreateTrunc(
                         builder_.CreateCall(fn, {recv}), i32(), "set.cnt");
                     // fix #6352 (§28.3 *Unbound owned temporaries*, §28.9,
@@ -5562,7 +5562,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 }
                 // .IsEmpty(): bool
                 if (m == "IsEmpty" && call.args.empty()) {
-                    auto* fn = declareC("bz_dict_count", i64(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_count", i64(), {ptrTy()});
                     llvm::Value* empty = builder_.CreateICmpEQ(
                         builder_.CreateCall(fn, {recv}),
                         builder_.getInt64(0), "set.empty");
@@ -5582,11 +5582,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // element type the value slots are sentinels: pass null disposer.
                 if (m == "Clear" && call.args.empty()) {
                     if (isStrSet) {
-                        auto* fn = declareC("bz_dict_clear_set_strings",
+                        auto* fn = runtime_.declare("bz_dict_clear_set_strings",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {recv});
                     } else {
-                        auto* fn = declareC("bz_dict_clear",
+                        auto* fn = runtime_.declare("bz_dict_clear",
                             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
                         builder_.CreateCall(fn,
                             {recv, llvm::ConstantPointerNull::get(ptrTy())});
@@ -5642,7 +5642,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     (m == "First" || m == "Last") && call.args.empty()) {
                     bool isMax = (m == "Last");
                     // Guard: empty set throws InvalidOperationException.
-                    auto* cntFn = declareC("bz_dict_count", i64(), {ptrTy()});
+                    auto* cntFn = runtime_.declare("bz_dict_count", i64(), {ptrTy()});
                     llvm::Value* cnt = builder_.CreateCall(cntFn, {recv}, "ss.cnt");
                     emitGuardThrow(
                         builder_.CreateICmpEQ(cnt, builder_.getInt64(0)),
@@ -5699,7 +5699,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // Call runtime: returns malloc'd copy of min/max key bytes.
                     const char* rtName = isMax ? "bz_dict_max_key_gen"
                                                : "bz_dict_min_key_gen";
-                    auto* minmaxFn = declareC(rtName, ptrTy(), {ptrTy(), ptrTy()});
+                    auto* minmaxFn = runtime_.declare(rtName, ptrTy(), {ptrTy(), ptrTy()});
                     llvm::Value* keyPtr = builder_.CreateCall(
                         minmaxFn, {recv, cmpFn}, "ss.mm");
                     // Load the element value from the returned bytes, then free.
@@ -5707,7 +5707,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (!elemLlvm) return nullptr;
                     llvm::Value* elemVal = builder_.CreateLoad(
                         elemLlvm, keyPtr, "ss.elem");
-                    auto* freeFn = declareC("free",
+                    auto* freeFn = runtime_.declare("free",
                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
                     builder_.CreateCall(freeFn, {keyPtr});
                     // fix #6394: this arm is the ONE element-returning member of
@@ -5914,7 +5914,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -5927,7 +5927,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -5947,7 +5947,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
 
         // per §5 LINQ: .Any(): bool — true iff the source is non-empty.
         if (m == "Any" && call.args.empty()) {
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             llvm::Value* nonEmpty =
                 builder_.CreateICmpSGT(len, builder_.getInt64(0), "any0.r");
@@ -5963,7 +5963,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -5976,7 +5976,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -6001,7 +6001,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             auto* cntSlot = entryAlloca(i32());
@@ -6017,7 +6017,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -6041,7 +6041,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
 
         // .Length: int / .Count: int
         if ((m == "Length" || m == "Count") && call.args.empty()) {
-            auto* fn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len64 = builder_.CreateCall(fn, {recv});
             llvm::Value* len32 = builder_.CreateTrunc(len64, i32(), "arr.len");
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
@@ -6277,7 +6277,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                 : lowerLinqLambda(call.args[0].value.get(),
                                                   foldRet);
                         if (!call.args.empty() && !closure) return nullptr;
-                        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                         llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                         auto* idxSlot = entryAlloca(i64());
                         auto* accSlot = entryAlloca(accTy);
@@ -6296,8 +6296,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len),
                                               bodyBB, endBB);
                         builder_.SetInsertPoint(bodyBB);
-                        auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                               {ptrTy(), i64(), i64()});
+                        auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                       {ptrTy(), i64(), i64()});
                         llvm::Value* ep = builder_.CreateCall(
                             ptrFn, {recv, idx, builder_.getInt64(esz)});
                         llvm::Value* el = builder_.CreateLoad(elemTy, ep);
@@ -6365,15 +6365,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* closure = call.args.empty() ? nullptr
                     : lowerLinqLambda(call.args[0].value.get(), decRetRef);
                 if (!call.args.empty() && !closure) return nullptr;
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                 auto* idxSlot = entryAlloca(i64());
                 // Accumulator: alloca'd decimal slot, zero-initialised.
                 auto* accSlot = entryAlloca(decTy);
                 builder_.CreateStore(llvm::ConstantAggregateZero::get(decTy), accSlot);
                 builder_.CreateStore(builder_.getInt64(0), idxSlot);
-                auto* addFn = declareC("bz_decimal_add", llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                auto* addFn = runtime_.declare("bz_decimal_add", llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 // OverflowException vtable (null if not yet set up — decimal sum
                 // overflow is extremely unlikely in practice but spec-required).
                 auto getOVEVtable = [&]() -> llvm::Value* {
@@ -6390,7 +6390,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
                 builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
                 builder_.SetInsertPoint(bodyBB);
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+                auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
                 llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
                 // fix #686 / #8388: load the element at its own width —
                 // `decimal?` -> the full {i8,decimal} struct (NOT just decTy),
@@ -6565,7 +6565,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* closure = call.args.empty() ? nullptr
                 : lowerLinqLambda(call.args[0].value.get(), retTyRef);
             if (!call.args.empty() && !closure) return nullptr;
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             auto* accSlot = entryAlloca(accLLTy);
@@ -6584,7 +6584,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* val = closure ? callClosure(closure, el, accLLTy) : el;
@@ -6856,7 +6856,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (seedSlot) builder_.CreateStore(seed, seedSlot);
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* condBB = llvm::BasicBlock::Create(llvm_, "agg.c", currentFn_);
             auto* bodyBB = llvm::BasicBlock::Create(llvm_, "agg.b", currentFn_);
@@ -6866,7 +6866,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* acc = builder_.CreateLoad(accTy, accSlot);
@@ -6942,14 +6942,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* closure = call.args.empty() ? nullptr
                     : lowerLinqLambda(call.args[0].value.get(), decRetRef);
                 if (!call.args.empty() && !closure) return nullptr;
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                 auto* idxSlot = entryAlloca(i64());
                 auto* accSlot = entryAlloca(decTy);
                 builder_.CreateStore(llvm::ConstantAggregateZero::get(decTy), accSlot);
                 builder_.CreateStore(builder_.getInt64(0), idxSlot);
-                auto* addFn = declareC("bz_decimal_add", llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                auto* addFn = runtime_.declare("bz_decimal_add", llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 auto getOVEVtable = [&]() -> llvm::Value* {
                     auto vit = builtinVtable_.find("OverflowException");
                     if (vit == builtinVtable_.end())
@@ -6964,7 +6964,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
                 builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
                 builder_.SetInsertPoint(bodyBB);
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+                auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
                 llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
                 // fix #686: load at correct width (nullable-decimal vs decimal).
                 llvm::Value* el = builder_.CreateLoad(loadTyAvg, ep);
@@ -6989,12 +6989,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.SetInsertPoint(endBB);
                 // Divide sum by count: bz_decimal_from_int64(len) then bz_decimal_div.
                 auto* cntSlot = entryAlloca(decTy);
-                auto* fromI64 = declareC("bz_decimal_from_int64",
-                                         llvm::Type::getVoidTy(llvm_), {i64(), ptrTy()});
+                auto* fromI64 = runtime_.declare("bz_decimal_from_int64",
+                                                 llvm::Type::getVoidTy(llvm_), {i64(), ptrTy()});
                 builder_.CreateCall(fromI64, {len, cntSlot});
                 auto* divSlot = entryAlloca(decTy);
-                auto* divFn = declareC("bz_decimal_div", llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                auto* divFn = runtime_.declare("bz_decimal_div", llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(divFn, {accSlot, cntSlot, divSlot, getOVEVtable()});
                 emitPendingCheck();
                 if (relCl && closure) emitClosureRelease(closure);
@@ -7037,7 +7037,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return srcIsUnsigned ? builder_.CreateUIToFP(v, dblTy)
                                      : builder_.CreateSIToFP(v, dblTy);
             };
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             auto* accSlot = entryAlloca(dblTy);
@@ -7051,7 +7051,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* val = closure
@@ -7268,7 +7268,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (elemTy == decTy && call.args.empty()) {
                 // stdlib §5.1: Array<decimal>.Min()/Max(): decimal
                 // Throws InvalidOperationException on empty source.
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                 llvm::Value* isEmpty = builder_.CreateICmpEQ(len, builder_.getInt64(0));
                 emitGuardThrow(isEmpty, "InvalidOperationException");
@@ -7278,7 +7278,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(builder_.getInt64(0), idxSlot);
                 builder_.CreateStore(llvm::ConstantAggregateZero::get(decTy), accSlot);
                 builder_.CreateStore(builder_.getFalse(), initSlot);
-                auto* cmpFn = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+                auto* cmpFn = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
                 auto* condBB = llvm::BasicBlock::Create(llvm_, "mm.c",  currentFn_);
                 auto* bodyBB = llvm::BasicBlock::Create(llvm_, "mm.b",  currentFn_);
                 auto* updBB  = llvm::BasicBlock::Create(llvm_, "mm.u",  currentFn_);
@@ -7289,7 +7289,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
                 builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
                 builder_.SetInsertPoint(bodyBB);
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+                auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
                 llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
                 // Store element into a temp slot for bz_decimal_cmp.
                 auto* valSlot = entryAlloca(decTy);
@@ -7342,7 +7342,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* closure = lowerLinqLambda(call.args[0].value.get(), decRetRef);
                 if (!closure) return nullptr;
                 const bool relClMM = argIsInlineLambda(0);
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                 llvm::Value* isEmpty = builder_.CreateICmpEQ(len, builder_.getInt64(0));
                 // fix #9375: the throw edge discharges the selector's closure
@@ -7354,7 +7354,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(builder_.getInt64(0), idxSlot);
                 builder_.CreateStore(llvm::ConstantAggregateZero::get(decTy), accSlot);
                 builder_.CreateStore(builder_.getFalse(), initSlot);
-                auto* cmpFn = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+                auto* cmpFn = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
                 auto* condBB = llvm::BasicBlock::Create(llvm_, "mm.c", currentFn_);
                 auto* bodyBB = llvm::BasicBlock::Create(llvm_, "mm.b", currentFn_);
                 auto* updBB  = llvm::BasicBlock::Create(llvm_, "mm.u", currentFn_);
@@ -7365,7 +7365,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
                 builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
                 builder_.SetInsertPoint(bodyBB);
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+                auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
                 llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
                 // fix #686 / #8108: load the ELEMENT at its own width (the
                 // element's LLVM type, not the selector's result type).
@@ -7598,14 +7598,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (isStrElem || cmpMs || ifaceCmpFn) {
                     // Element is a pointer (string object / class or interface
                     // instance) in all cases.
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     // stdlib §5.1: Min()/Max() throw on an empty source.
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
                     emitGuardThrow(isEmpty, "InvalidOperationException");
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     // Seed the accumulator with element[0] and scan from index 1
                     // — this avoids comparing against a null accumulator on the
                     // first iteration (a CompareTo/strcmp on null would fault).
@@ -7644,8 +7644,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // (the drift #2590 records).
                     llvm::Value* cmp = nullptr;
                     if (isStrElem) {
-                        auto* cmpCpFn = declareC("bz_str_compare_cp", i32(),
-                                                 {ptrTy(), ptrTy(), i32()});
+                        auto* cmpCpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                                         {ptrTy(), ptrTy(), i32()});
                         cmp = builder_.CreateCall(
                             cmpCpFn, {el, acc, builder_.getInt32(0)}, "mm.cmp");
                     } else if (ifaceCmpFn) {
@@ -7757,14 +7757,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // over the 16 canonical big-endian bytes", not a scalar-word
                 // order, so it needs a structural comparison of its own.
                 if (elemIsTemporalValue) {
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     // stdlib §5.1: Min()/Max() throw on an empty source.
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
                     emitGuardThrow(isEmpty, "InvalidOperationException");
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     auto* idxSlot  = entryAlloca(i64());
                     auto* accSlot  = entryAlloca(elemTy);
                     auto* initSlot = entryAlloca(i1());
@@ -7879,14 +7879,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // 16-byte `bz_guid_compare` read the wrong bytes, so the
                     // arm does not fire and the #2770 guard below refuses the
                     // call — the pre-fix behaviour, never a wrong order.
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     // stdlib §5.1: Min()/Max() throw on an empty source.
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
                     emitGuardThrow(isEmpty, "InvalidOperationException");
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     auto* idxSlot  = entryAlloca(i64());
                     auto* accSlot  = entryAlloca(elemTy);
                     auto* initSlot = entryAlloca(i1());
@@ -7913,8 +7913,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // accumulator already lives in `accSlot`.
                     auto* elSlot = entryAlloca(elemTy);
                     builder_.CreateStore(el, elSlot);
-                    auto* cmpFn = declareC("bz_guid_compare", i32(),
-                                           {ptrTy(), ptrTy()});
+                    auto* cmpFn = runtime_.declare("bz_guid_compare", i32(),
+                                                   {ptrTy(), ptrTy()});
                     llvm::Value* cmp = builder_.CreateCall(
                         cmpFn, {elSlot, accSlot}, "mmg.cmp");
                     llvm::Value* inited = builder_.CreateLoad(i1(), initSlot);
@@ -8000,14 +8000,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     elemResolved->kind == sema::TypeRef::Kind::Named)
                     recCmpThunk = buildGenericRecordCompareToThunk(elemResolved);
                 if (recCmpThunk) {
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     // stdlib §5.1: Min()/Max() throw on an empty source.
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
                     emitGuardThrow(isEmpty, "InvalidOperationException");
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     auto* idxSlot  = entryAlloca(i64());
                     auto* accSlot  = entryAlloca(elemTy);
                     auto* initSlot = entryAlloca(i1());
@@ -8138,14 +8138,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     }
                 }
                 if (enumCmpThunk) {
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     // stdlib §5.1: Min()/Max() throw on an empty source.
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
                     emitGuardThrow(isEmpty, "InvalidOperationException");
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     auto* idxSlot  = entryAlloca(i64());
                     auto* accSlot  = entryAlloca(elemTy);
                     auto* initSlot = entryAlloca(i1());
@@ -8401,7 +8401,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* closureP =
                         lowerLinqLambda(call.args[0].value.get(), uRef);
                     if (!closureP) return nullptr;
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
@@ -8409,8 +8409,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // closure cell — the loop-end release is unreachable from
                     // a throw.
                     emitEmptySourceThrow(isEmpty, closureP);
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     auto* idxSlot = entryAlloca(i64());
                     auto* accSlot = entryAlloca(ptrTy());
                     // fix #2770: scratch slot for the interface arm below (the
@@ -8448,8 +8448,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         // established — see the no-selector Min()/Max() arm
                         // above for the full citation. `pv`/`acc` are already
                         // the full string OBJECTS.
-                        auto* cmpCpFn = declareC("bz_str_compare_cp", i32(),
-                                                 {ptrTy(), ptrTy(), i32()});
+                        auto* cmpCpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                                         {ptrTy(), ptrTy(), i32()});
                         cmp = builder_.CreateCall(
                             cmpCpFn, {pv, acc, builder_.getInt32(0)}, "mm.cmp");
                     } else if (uIfaceCmpFn) {
@@ -8670,7 +8670,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* closureP =
                         lowerLinqLambda(call.args[0].value.get(), uRef);
                     if (!closureP) return nullptr;
-                    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                     llvm::Value* isEmpty =
                         builder_.CreateICmpEQ(len, builder_.getInt64(0));
@@ -8680,8 +8680,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // closure cell (the loop-end release is unreachable from
                     // a throw).
                     emitEmptySourceThrow(isEmpty, closureP);
-                    auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                           {ptrTy(), i64(), i64()});
+                    auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                   {ptrTy(), i64(), i64()});
                     auto* idxSlot = entryAlloca(i64());
                     auto* accSlot = entryAlloca(recLLTy);
                     auto* initSlot = entryAlloca(i1());
@@ -8829,7 +8829,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         llvm::Value* closureP =
                             lowerLinqLambda(call.args[0].value.get(), uRef);
                         if (!closureP) return nullptr;
-                        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                         llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                         llvm::Value* isEmpty =
                             builder_.CreateICmpEQ(len, builder_.getInt64(0));
@@ -8839,8 +8839,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         // closure cell (the loop-end release is unreachable
                         // from a throw).
                         emitEmptySourceThrow(isEmpty, closureP);
-                        auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                               {ptrTy(), i64(), i64()});
+                        auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                       {ptrTy(), i64(), i64()});
                         auto* idxSlot = entryAlloca(i64());
                         auto* accSlot = entryAlloca(enumLLTy);
                         auto* initSlot = entryAlloca(i1());
@@ -9046,7 +9046,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* closure = call.args.empty() ? nullptr
                 : lowerLinqLambda(call.args[0].value.get(), retTyRef);
             if (!call.args.empty() && !closure) return nullptr;
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             // per stdlib §5.1 (`Min`/`Max` without a selector): Min()/Max() throw
             // InvalidOperationException if the source is empty.
@@ -9083,7 +9083,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* val = closure ? callClosure(closure, el, accLLTy) : el;
@@ -9128,7 +9128,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* valSlot = entryAlloca(accLLTy);
                 builder_.CreateStore(val, valSlot);
                 auto* cmpFn =
-                    declareC("bz_guid_compare", i32(), {ptrTy(), ptrTy()});
+                    runtime_.declare("bz_guid_compare", i32(), {ptrTy(), ptrTy()});
                 llvm::Value* cmpRes =
                     builder_.CreateCall(cmpFn, {valSlot, accSlot}, "guid.cmp");
                 llvm::Value* zero = builder_.getInt32(0);
@@ -9272,7 +9272,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     return llvm::ConstantPointerNull::get(ptrTy());
                 }
             }
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             // Empty path: return null T? (skip the scan entirely).
             auto* emptyBB  = llvm::BasicBlock::Create(llvm_, "mon.e", currentFn_);
@@ -9290,8 +9290,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // start scanning from index 1. (Seeding avoids comparing
             // against a null/zero accumulator on the first iteration.)
             builder_.SetInsertPoint(seedBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* p0 = builder_.CreateCall(
                 ptrFn, {recv, builder_.getInt64(0), builder_.getInt64(esz)});
             llvm::AllocaInst* accSlot = entryAlloca(elemLLTy);
@@ -9432,8 +9432,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // relation #4487 established — see the Min()/Max() arm
                     // above for the full citation. `el`/`acc` are already
                     // the full string OBJECTS.
-                    auto* cmpCpFn = declareC("bz_str_compare_cp", i32(),
-                                             {ptrTy(), ptrTy(), i32()});
+                    auto* cmpCpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                                     {ptrTy(), ptrTy(), i32()});
                     cmp = builder_.CreateCall(
                         cmpCpFn, {el, acc, builder_.getInt32(0)}, "mon.cmp");
                 } else if (genCmpFn) {
@@ -9628,7 +9628,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* resultSlot = entryAlloca(elemTy);
             // foundSlot: i1 tracking whether the predicate matched any element.
@@ -9646,7 +9646,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -9679,7 +9679,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* resultSlot = entryAlloca(elemTy);
             auto* foundSlot = entryAlloca(i1());
@@ -9696,7 +9696,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -9727,7 +9727,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* resultSlot = entryAlloca(elemTy);
             auto* matchCountSlot = entryAlloca(i32());
@@ -9744,7 +9744,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -9787,7 +9787,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* resultSlot = entryAlloca(elemTy);
             auto* foundSlot = entryAlloca(i1());
@@ -9804,7 +9804,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* ok = callClosure(closure, el, i1());
@@ -9878,7 +9878,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         //   IndexOutOfRangeException for ElementAt."
         if ((m == "First" || m == "Single") && call.args.empty()) {
             llvm::Type* retTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             if (m == "First") {
                 // Throw if empty (len == 0).
@@ -9892,8 +9892,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 emitGuardThrow(notOne, "InvalidOperationException");
             }
             llvm::AllocaInst* out = entryAlloca(retTy);
-            auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             llvm::CallInst* getCall = builder_.CreateCall(getFn,
                 {recv, builder_.getInt64(0), out, builder_.getInt64(esz)});
             llvm::Value* fstv = builder_.CreateLoad(retTy, out, "fst.r");
@@ -9911,15 +9911,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         }
         if (m == "Last" && call.args.empty()) {
             llvm::Type* retTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             // per stdlib §5 (`Last`): throw InvalidOperationException if empty.
             llvm::Value* isEmpty = builder_.CreateICmpEQ(len, builder_.getInt64(0));
             emitGuardThrow(isEmpty, "InvalidOperationException");
             llvm::Value* idx = builder_.CreateSub(len, builder_.getInt64(1));
             llvm::AllocaInst* out = entryAlloca(retTy);
-            auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             llvm::CallInst* getCall = builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* lstv = builder_.CreateLoad(retTy, out, "lst.r");
             // #10584 (§28.9 / §28.11, v0.361): see the `First` arm above.
@@ -9936,14 +9936,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Type* retTy = getElemTy();
             // per stdlib §5 (`ElementAt`): throws IndexOutOfRangeException
             // when the index is out of bounds (negative or >= length).
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             llvm::Value* neg = builder_.CreateICmpSLT(idx, builder_.getInt64(0));
             llvm::Value* oor = builder_.CreateICmpSGE(idx, len);
             emitGuardThrow(builder_.CreateOr(neg, oor), "IndexOutOfRangeException");
             llvm::AllocaInst* out = entryAlloca(retTy);
-            auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* eav = builder_.CreateLoad(retTy, out, "elemat.r");
             freeLazyTemp(keepGroupByGrouping ? eav : nullptr);  // #1930: keep the returned grouping
@@ -9968,7 +9968,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             (m == "ElementAtOrNull" && call.args.size() == 1 &&
              call.args[0].value)) {
             llvm::Type* retTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             llvm::Value* eaIdx = nullptr;
             llvm::Value* condV;
@@ -10018,8 +10018,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
 
             builder_.SetInsertPoint(loadBB);
             llvm::AllocaInst* slot = entryAlloca(retTy);
-            auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             llvm::Value* idx64;
             if (m == "ElementAtOrNull") {
                 idx64 = eaIdx;
@@ -10109,7 +10109,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* resultSlot = entryAlloca(elemTy);
             auto* foundSlot   = entryAlloca(i1());
@@ -10126,8 +10126,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn,
                 {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
@@ -10208,7 +10208,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 ctx_.primitiveTypeRef(sema::PrimitiveType::Bool));
             if (!closure) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             // resultSlot: stores the (first) matching element.
             // matchCountSlot (i32): 0=none, 1=exactly one, 2+=too many.
@@ -10229,8 +10229,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             // Loop body: test predicate.
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn,
                 {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
@@ -10443,7 +10443,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // `bz_decimal_cmp`'s by-pointer ABI (the same relation
                 // `decimal`'s `<` and `=` lower to, and the one
                 // `Array<decimal>.Min()` / `Max()` already use).
-                auto* decCmp = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+                auto* decCmp = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
                 cmpB.CreateRet(cmpB.CreateCall(decCmp, {aSlot, bSlot}));
                 return fn;
             }
@@ -10710,8 +10710,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // receives, and the layout `bz_guid_compare` reads.
                     llvm::Value* guidA = &*guidCmpFn->arg_begin();
                     llvm::Value* guidB = &*std::next(guidCmpFn->arg_begin());
-                    auto* runtimeCmp = declareC("bz_guid_compare", i32(),
-                                                {ptrTy(), ptrTy()});
+                    auto* runtimeCmp = runtime_.declare("bz_guid_compare", i32(),
+                                                        {ptrTy(), ptrTy()});
                     guidCmpB.CreateRet(
                         guidCmpB.CreateCall(runtimeCmp, {guidA, guidB}));
                 }
@@ -10805,8 +10805,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* bSlot = &*std::next(cmpFn->arg_begin());
                     llvm::Value* aStr = cmpB2.CreateLoad(ptrTy(), aSlot);
                     llvm::Value* bStr = cmpB2.CreateLoad(ptrTy(), bSlot);
-                    auto* cmpCpFn2 = declareC("bz_str_compare_cp", i32(),
-                                              {ptrTy(), ptrTy(), i32()});
+                    auto* cmpCpFn2 = runtime_.declare("bz_str_compare_cp", i32(),
+                                                      {ptrTy(), ptrTy(), i32()});
                     cmpB2.CreateRet(cmpB2.CreateCall(
                         cmpCpFn2, {aStr, bStr, cmpB2.getInt32(0)}));
                 }
@@ -10858,8 +10858,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     }
                 }
             }
-            auto* sortFn = declareC("bz_array_sort", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), i64(), ptrTy()});
+            auto* sortFn = runtime_.declare("bz_array_sort", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(sortFn, {recv, builder_.getInt64(esz), cmpFn});
             return llvm::ConstantInt::get(i32(), 0);
         }
@@ -10870,7 +10870,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         if (m == "Reverse" && (call.args.empty() ||
                                (isStaticArrayCall && call.args.size() == 1))) {
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -10883,7 +10883,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* half = builder_.CreateSDiv(len, builder_.getInt64(2));
             builder_.CreateCondBr(builder_.CreateICmpSLT(i, half), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* j = builder_.CreateSub(builder_.CreateSub(len, i), builder_.getInt64(1));
             llvm::Value* pa = builder_.CreateCall(ptrFn, {recv, i, builder_.getInt64(esz)});
             llvm::Value* pb = builder_.CreateCall(ptrFn, {recv, j, builder_.getInt64(esz)});
@@ -10903,8 +10903,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // The runtime helper no-ops when nothing can have repositioned
             // (count <= 1), matching bz_array_sort's own guard.
             {
-                auto* bumpFn = declareC("bz_array_note_repositioned",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* bumpFn = runtime_.declare("bz_array_note_repositioned",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(bumpFn, {recv});
             }
             return llvm::ConstantInt::get(i32(), 0);
@@ -10975,7 +10975,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.restoreIP(savedIP);
             currentFn_ = savedFn;
 
-            auto* sortClFn = declareC("bz_array_sort_closure",
+            auto* sortClFn = runtime_.declare("bz_array_sort_closure",
                 llvm::Type::getVoidTy(llvm_),
                 {ptrTy(), i64(), ptrTy(), ptrTy()});
             builder_.CreateCall(sortClFn, {recv, builder_.getInt64(esz), closure, tramp});
@@ -10993,7 +10993,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             !recvTy->astNode->name->parts.empty() &&
             recvTy->headName() == "Array") {
             llvm::Type* elemTy = getElemTy();
-            auto* copyFn = declareC("bz_array_copy", ptrTy(), {ptrTy(), i64()});
+            auto* copyFn = runtime_.declare("bz_array_copy", ptrTy(), {ptrTy(), i64()});
             llvm::Value* copy = builder_.CreateCall(copyFn, {recv, builder_.getInt64(esz)},
                                                     "rev.copy");
             // #429 / §4.6 / §28.9: a copied Array<string> independently co-owns a
@@ -11004,7 +11004,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             emitArrayRetainStringsIfStringArray(recvTy, copy);
             emitArrayRetainClosuresIfFunctionArray(recvTy, copy);
             // In-place reverse on the copy (same logic as Reverse()).
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {copy});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -11017,7 +11017,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* half = builder_.CreateSDiv(len, builder_.getInt64(2));
             builder_.CreateCondBr(builder_.CreateICmpSLT(i, half), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* j = builder_.CreateSub(builder_.CreateSub(len, i),
                                                 builder_.getInt64(1));
             llvm::Value* pa = builder_.CreateCall(ptrFn, {copy, i, builder_.getInt64(esz)});
@@ -11042,7 +11042,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             !recvTy->astNode->name->parts.empty() &&
             recvTy->headName() == "Array") {
             llvm::Type* elemTy2 = getElemTy();
-            auto* copyFn = declareC("bz_array_copy", ptrTy(), {ptrTy(), i64()});
+            auto* copyFn = runtime_.declare("bz_array_copy", ptrTy(), {ptrTy(), i64()});
             llvm::Value* copy = builder_.CreateCall(copyFn, {recv, builder_.getInt64(esz)},
                                                     "srtd.copy");
             // #429: a copied Array<string> co-owns a +1 per element (see Reversed).
@@ -11144,8 +11144,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::IRBuilder<> guidCmpB(guidCmpBB);
                     llvm::Value* guidA = &*guidCmpFn2->arg_begin();
                     llvm::Value* guidB = &*std::next(guidCmpFn2->arg_begin());
-                    auto* runtimeCmp = declareC("bz_guid_compare", i32(),
-                                                {ptrTy(), ptrTy()});
+                    auto* runtimeCmp = runtime_.declare("bz_guid_compare", i32(),
+                                                        {ptrTy(), ptrTy()});
                     guidCmpB.CreateRet(
                         guidCmpB.CreateCall(runtimeCmp, {guidA, guidB}));
                 }
@@ -11221,8 +11221,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* bSlot = &*std::next(cmpFn2->arg_begin());
                     llvm::Value* aStr = cmpB2.CreateLoad(ptrTy(), aSlot);
                     llvm::Value* bStr = cmpB2.CreateLoad(ptrTy(), bSlot);
-                    auto* cmpCpFn = declareC("bz_str_compare_cp", i32(),
-                                             {ptrTy(), ptrTy(), i32()});
+                    auto* cmpCpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                                     {ptrTy(), ptrTy(), i32()});
                     cmpB2.CreateRet(cmpB2.CreateCall(
                         cmpCpFn, {aStr, bStr, cmpB2.getInt32(0)}));
                 }
@@ -11257,8 +11257,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     }
                 }
             }
-            auto* sortFn2 = declareC("bz_array_sort", llvm::Type::getVoidTy(llvm_),
-                                     {ptrTy(), i64(), ptrTy()});
+            auto* sortFn2 = runtime_.declare("bz_array_sort", llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(sortFn2, {copy, builder_.getInt64(esz), cmpFn2});
             freeFreshInputTemp();  // #1004: reclaim a fresh ownerless input temp
             return copy;
@@ -11272,7 +11272,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             !recvTy->astNode->name->parts.empty() &&
             recvTy->headName() == "Array") {
             llvm::Type* elemTy2 = getElemTy();
-            auto* copyFn = declareC("bz_array_copy", ptrTy(), {ptrTy(), i64()});
+            auto* copyFn = runtime_.declare("bz_array_copy", ptrTy(), {ptrTy(), i64()});
             llvm::Value* copy = builder_.CreateCall(copyFn, {recv, builder_.getInt64(esz)},
                                                     "srtdc.copy");
             // #429: a copied Array<string> co-owns a +1 per element (see Reversed).
@@ -11329,7 +11329,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.restoreIP(savedIP2);
             currentFn_ = savedFn2;
 
-            auto* sortClFn2 = declareC("bz_array_sort_closure",
+            auto* sortClFn2 = runtime_.declare("bz_array_sort_closure",
                 llvm::Type::getVoidTy(llvm_),
                 {ptrTy(), i64(), ptrTy(), ptrTy()});
             builder_.CreateCall(sortClFn2, {copy, builder_.getInt64(esz), closure, tramp2});
@@ -11518,7 +11518,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #602 / §28.11 v0.134: derive elemIsClass from arrElemPol (hoisted above)
             // instead of calling collectionElemIsClass(recvTy, 0) per-handler.
             const sema::TypeRef* elemRef = arrElemRef;  // from policy hoist
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             // fix #4744 / stdlib §4.4 (v0.307): the optional `startIndex`.
             // Evaluated AFTER `item` — §22.5 fixes a call's argument
@@ -11558,7 +11558,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                        ? builder_.CreateICmpSGE(idx, builder_.getInt64(0))
                                        : builder_.CreateICmpSLT(idx, len), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             llvm::Value* eq =
@@ -11668,8 +11668,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 *dupDisposerOut = stringElementReleaseThunk();
             } else {
                 *appendRetainOut =
-                    declareC("bz_string_retain", llvm::Type::getVoidTy(llvm_),
-                             {ptrTy()});
+                    runtime_.declare("bz_string_retain", llvm::Type::getVoidTy(llvm_),
+                                     {ptrTy()});
             }
         };
         auto emitSetDedupInsert = [&](llvm::Value* item,
@@ -11816,9 +11816,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             isOwnedSetRecv && arrElemIsClass && arrIsOwning) {
             llvm::Value* other = lowerExpr(*call.args[0].value);
             if (!other) return nullptr;
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* otherLen =
                 builder_.CreateCall(lenFn, {other}, "uw.olen");
             auto* oIdxSlot = entryAlloca(i64());
@@ -11855,7 +11855,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // free its now-empty backing with a NULL disposer (mirrors the
             // established "consumed materializer" idiom, e.g. freeLazyTemp /
             // freeUnboundOwnedBorrowingArrayTemp elsewhere in this file).
-            auto* freeFn = declareC("bz_array_free",
+            auto* freeFn = runtime_.declare("bz_array_free",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(freeFn,
                 {other, llvm::ConstantPointerNull::get(ptrTy())});
@@ -11894,13 +11894,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (!otherElemRef ||
                 lowerTypeRef(otherElemRef) != lowerTypeRef(arrElemRef))
                 return nullptr;
-            auto* toArrFn = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+            auto* toArrFn = runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
             llvm::Value* snap = builder_.CreateCall(
                 toArrFn, {lazy, builder_.getInt64(esz)}, "ew.snap");
 
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* snapLen =
                 builder_.CreateCall(lenFn, {snap}, "ew.slen");
             llvm::Function* rmDisp = arrElemPol.disposerThunk;
@@ -11962,13 +11962,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // Do NOT advance idx — the shift-down leaves the next element here.
             builder_.SetInsertPoint(rmBB);
             if (rmDisp) {
-                auto* rmFn = declareC("bz_array_remove_at_disposing",
+                auto* rmFn = runtime_.declare("bz_array_remove_at_disposing",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), i64(), i64(), ptrTy()});
                 builder_.CreateCall(rmFn,
                     {recv, idx, builder_.getInt64(esz), rmDisp});
             } else {
-                auto* rmFn = declareC("bz_array_remove_at",
+                auto* rmFn = runtime_.declare("bz_array_remove_at",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
                 builder_.CreateCall(rmFn, {recv, idx, builder_.getInt64(esz)});
             }
@@ -11982,7 +11982,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // `snap` never took ownership of the (borrowed) elements it copied
             // from `other` — free its shell only, per the "consumed snapshot"
             // idiom UnionWith's `other` free uses above.
-            auto* freeSnapFn = declareC("bz_array_free",
+            auto* freeSnapFn = runtime_.declare("bz_array_free",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(freeSnapFn,
                 {snap, llvm::ConstantPointerNull::get(ptrTy())});
@@ -12019,13 +12019,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (!otherElemRef ||
                 lowerTypeRef(otherElemRef) != lowerTypeRef(arrElemRef))
                 return nullptr;
-            auto* toArrFn = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+            auto* toArrFn = runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
             llvm::Value* snap = builder_.CreateCall(
                 toArrFn, {lazy, builder_.getInt64(esz)}, "iw.snap");
 
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* snapLen =
                 builder_.CreateCall(lenFn, {snap}, "iw.slen");
             llvm::Function* rmDisp = arrElemPol.disposerThunk;
@@ -12090,13 +12090,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // the shift-down leaves the next element here.
             builder_.SetInsertPoint(rmBB);
             if (rmDisp) {
-                auto* rmFn = declareC("bz_array_remove_at_disposing",
+                auto* rmFn = runtime_.declare("bz_array_remove_at_disposing",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), i64(), i64(), ptrTy()});
                 builder_.CreateCall(rmFn,
                     {recv, idx, builder_.getInt64(esz), rmDisp});
             } else {
-                auto* rmFn = declareC("bz_array_remove_at",
+                auto* rmFn = runtime_.declare("bz_array_remove_at",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
                 builder_.CreateCall(rmFn, {recv, idx, builder_.getInt64(esz)});
             }
@@ -12110,7 +12110,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // `snap` never took ownership of the (borrowed) elements it copied
             // from `other` — free its shell only, per the "consumed snapshot"
             // idiom UnionWith's `other` free / ExceptWith's snapshot free use.
-            auto* freeSnapFn2 = declareC("bz_array_free",
+            auto* freeSnapFn2 = runtime_.declare("bz_array_free",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(freeSnapFn2,
                 {snap, llvm::ConstantPointerNull::get(ptrTy())});
@@ -12274,8 +12274,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // Store elem to stack alloca, pass pointer to runtime
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);
-            auto* fn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, slot, builder_.getInt64(esz)});
             // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Array<Object>`
             // took a reference of its own on a function value's object view;
@@ -12391,7 +12391,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (item->getType() != elemLlTy &&
                 !(item->getType()->isPointerTy() && elemLlTy->isPointerTy()))
                 return nullptr;
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* arrLen = builder_.CreateCall(lenFn, {recv}, "ta.len");
             // Create all BBs upfront to avoid CFG wiring errors.
             auto* condBB  = llvm::BasicBlock::Create(llvm_, "ta.c",    currentFn_);
@@ -12413,8 +12413,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(bodyBB);
             // #9543 lane C (§28.9, v0.361): a compare-only scan of a stamped
             // `Array<Object>` / `Set<Object>` reads without unpairing it.
-            auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(
                 ptrFn, {recv, curIdx, builder_.getInt64(esz)}, "ta.ep");
             llvm::Value* existing = builder_.CreateLoad(elemLlTy, ep, "ta.ex");
@@ -12454,7 +12454,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (appendRetain) builder_.CreateCall(appendRetain, {item});
                 llvm::AllocaInst* slot = entryAlloca(item->getType());
                 builder_.CreateStore(item, slot);
-                auto* addFn = declareC("bz_array_add",
+                auto* addFn = runtime_.declare("bz_array_add",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), i64()});
                 builder_.CreateCall(addFn, {recv, slot, builder_.getInt64(esz)});
                 // #9543 lane C (§28.9, v0.361): see the borrowing `Add` arm.
@@ -12500,10 +12500,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             isOwnedSetRecv && arrElemIsClass && arrIsOwning) {
             llvm::Value* query = lowerExpr(*call.args[0].value);
             if (!query) return nullptr;
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "tk.len");
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             auto* condBB  = llvm::BasicBlock::Create(llvm_, "tk.c", currentFn_);
@@ -12546,7 +12546,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // to the caller (unlike Remove(item), which disposes; #1476 /
             // stdlib §4.10). Mirrors Pop/Dequeue's get-then-remove shape
             // below.
-            auto* rmFn = declareC("bz_array_remove_at",
+            auto* rmFn = runtime_.declare("bz_array_remove_at",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
             builder_.CreateCall(rmFn, {recv, idxPhi, builder_.getInt64(esz)});
             return valPhi;
@@ -12581,10 +12581,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // class`, stdlib §4.10), so this is always a plain nullable
             // pointer slot (never the tagged {i8,T} nullable-value struct).
             storeTryOutNull(outAddr, outTy);
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "tt.len");
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             auto* condBB  = llvm::BasicBlock::Create(llvm_, "tt.c",    currentFn_);
@@ -12613,7 +12613,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // out param), overwrite the pre-stored null with the owned ptr.
             builder_.SetInsertPoint(foundBB);
             {
-                auto* rmFn = declareC("bz_array_remove_at",
+                auto* rmFn = runtime_.declare("bz_array_remove_at",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
                 builder_.CreateCall(rmFn, {recv, idx, builder_.getInt64(esz)});
                 storeTryOutValue(outAddr, outTy, existing, /*isValTy=*/false);
@@ -12648,10 +12648,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             isOwnedSetRecv && arrElemIsClass && arrIsOwning) {
             llvm::Value* query = lowerExpr(*call.args[0].value);
             if (!query) return nullptr;
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "pop.len");
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             auto* condBB  = llvm::BasicBlock::Create(llvm_, "pop.c", currentFn_);
@@ -12690,7 +12690,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             valPhi->addIncoming(llvm::ConstantPointerNull::get(ptrTy()), condBB);
             llvm::Value* notFound = builder_.CreateNot(foundPhi, "pop.notfound");
             emitGuardThrow(notFound, "InvalidOperationException");
-            auto* rmFn = declareC("bz_array_remove_at",
+            auto* rmFn = runtime_.declare("bz_array_remove_at",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
             builder_.CreateCall(rmFn, {recv, idxPhi, builder_.getInt64(esz)});
             return valPhi;
@@ -12714,10 +12714,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return nullptr;
             }
             storeTryOutNull(outAddr, outTy);
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "tryp.len");
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             auto* condBB  = llvm::BasicBlock::Create(llvm_, "tryp.c",    currentFn_);
@@ -12744,7 +12744,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(foundBB);
             {
-                auto* rmFn = declareC("bz_array_remove_at",
+                auto* rmFn = runtime_.declare("bz_array_remove_at",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
                 builder_.CreateCall(rmFn, {recv, idx, builder_.getInt64(esz)});
                 storeTryOutValue(outAddr, outTy, existing, /*isValTy=*/false);
@@ -12821,7 +12821,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // when index < 0 or index > Count (Insert at exactly Count is valid —
             // it appends; mirrors the BoundsCheck convention in stdlib §4.5).
             {
-                auto* insLenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* insLenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* insLen = builder_.CreateCall(insLenFn, {recv}, "ins.len");
                 llvm::Value* insNeg = builder_.CreateICmpSLT(
                     idx, builder_.getInt64(0), "ins.neg");
@@ -12900,8 +12900,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 emitFunctionElementSlotRetain(followManaged(ManagedValue{}, v), call.args[1].value.get());
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);
-            auto* fn = declareC("bz_array_insert_at", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), i64(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_array_insert_at", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
             // #9543 lane C (§28.9, v0.361): see the `Add` arm.
             emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, v), recvTy, call.args[1].value.get());
@@ -12947,7 +12947,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (call.args.empty()) {
                 // fix #523 / stdlib §4.11: Peek() raises InvalidOperationException
                 // when the stack/queue is empty (same spec rule as Pop/Dequeue).
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len = builder_.CreateCall(lenFn, {recv});
                 llvm::Value* isEmpty = builder_.CreateICmpEQ(
                     len, builder_.getInt64(0), "peek.empty");
@@ -12972,8 +12972,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (recvTy && !recvTy->genericArgs.empty() && recvTy->genericArgs[0])
                 retTy = lowerTypeRef(recvTy->genericArgs[0]);
             llvm::AllocaInst* out = entryAlloca(retTy);
-            auto* fn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), i64(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), i64(), ptrTy(), i64()});
             llvm::CallInst* getCall =
                 builder_.CreateCall(fn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* elemV = builder_.CreateLoad(retTy, out, "arr.elem");
@@ -13050,12 +13050,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     emitFunctionElementSlotRetain(followManaged(ManagedValue{}, v), call.args[1].value.get());
                 llvm::Value* oor2 = builder_.CreateICmpUGE(
                     idx, builder_.CreateCall(
-                        declareC("bz_array_len", i64(), {ptrTy()}), {recv}),
+                        runtime_.declare("bz_array_len", i64(), {ptrTy()}), {recv}),
                     "set.oor");
                 emitGuardThrow(oor2, "IndexOutOfRangeException");
                 llvm::AllocaInst* slot = entryAlloca(v->getType());
                 builder_.CreateStore(v, slot);
-                auto* fn = declareC("bz_array_set_disposing",
+                auto* fn = runtime_.declare("bz_array_set_disposing",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
                 builder_.CreateCall(fn, {recv, idx, slot,
@@ -13064,8 +13064,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             }
             llvm::AllocaInst* slot = entryAlloca(v->getType());
             builder_.CreateStore(v, slot);
-            auto* fn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), i64(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
             // #9543 lane C (§28.9, v0.361): see the `Add` arm.
             emitSeqObjFnStoreHandoff(recv, followManaged(ManagedValue{}, v), recvTy, call.args[1].value.get());
@@ -13080,7 +13080,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // when index < 0 or index >= Count (valid range 0..Count-1), matching
             // the BoundsCheck convention in stdlib §4.5 and the PopAt guard (#1199).
             {
-                auto* raLenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* raLenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* raLen = builder_.CreateCall(raLenFn, {recv}, "ra.len");
                 llvm::Value* raNeg = builder_.CreateICmpSLT(
                     idx, builder_.getInt64(0), "ra.neg");
@@ -13103,15 +13103,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 isFunctionElementSlotPaired(recvTy, arrElemRef))
                 elemDisp = functionElementReleaseThunk();
             if (elemDisp) {
-                auto* fn = declareC("bz_array_remove_at_disposing",
+                auto* fn = runtime_.declare("bz_array_remove_at_disposing",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), i64(), i64(), ptrTy()});
                 builder_.CreateCall(fn, {recv, idx, builder_.getInt64(esz),
                                          elemDisp});
                 return llvm::ConstantInt::get(i32(), 0);
             }
-            auto* fn = declareC("bz_array_remove_at", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), i64(), i64()});
+            auto* fn = runtime_.declare("bz_array_remove_at", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), i64(), i64()});
             builder_.CreateCall(fn, {recv, idx, builder_.getInt64(esz)});
             return llvm::ConstantInt::get(i32(), 0);
         }
@@ -13144,7 +13144,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #602 / §28.11 v0.134: derive elemIsClass and elemRef from arrElemPol
             // (hoisted above) instead of per-handler collectionElemIsClass calls.
             const sema::TypeRef* elemRef = arrElemRef;  // from policy hoist
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -13160,7 +13160,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(bodyBB);
             // #9543 lane C (§28.9, v0.361): a compare-only scan of a stamped
             // `Array<Object>` / `Set<Object>` reads without unpairing it.
-            auto* ptrFn = declareC(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare(isSeqObjFnSlotPaired(recvTy) ? "bz_array_ptr_at_tracked" : "bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             if (emitSeqObjFnScanGuard(recv, el, target, recvTy))  // #9543 lane C
@@ -13183,13 +13183,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 isFunctionElementSlotPaired(recvTy, arrElemRef))
                 rmDisp = functionElementReleaseThunk();
             if (rmDisp) {
-                auto* fn = declareC("bz_array_remove_at_disposing",
+                auto* fn = runtime_.declare("bz_array_remove_at_disposing",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), i64(), i64(), ptrTy()});
                 builder_.CreateCall(fn, {recv, idx, builder_.getInt64(esz),
                                          rmDisp});
             } else {
-                auto* fn = declareC("bz_array_remove_at",
+                auto* fn = runtime_.declare("bz_array_remove_at",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
                 builder_.CreateCall(fn, {recv, idx, builder_.getInt64(esz)});
             }
@@ -13210,7 +13210,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // fix #523 / stdlib §4.11/§4.12: Pop()/Dequeue() raise
             // InvalidOperationException on an empty stack/queue.
             // Get last (Pop) or first (Dequeue) element, then remove it.
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             llvm::Value* isEmpty = builder_.CreateICmpEQ(
                 len, builder_.getInt64(0), "pop.empty");
@@ -13250,11 +13250,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             const bool seqFnMoveOut = esz == 8 && isSeqFnValueSlotPaired(recvTy);
             const bool seqObjMoveOut = esz == 8 && isSeqObjFnSlotPaired(recvTy);
             const bool seqMoveOut = seqFnMoveOut || seqObjMoveOut;
-            auto* getFn = declareC(
+            auto* getFn = runtime_.declare(
                 seqMoveOut ? "bz_array_get_tracked" : "bz_array_get",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
-            auto* remFn = declareC(
+            auto* remFn = runtime_.declare(
                 seqMoveOut ? "bz_array_remove_at_kept" : "bz_array_remove_at",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), i64()});
             builder_.CreateCall(remFn, {recv, idx, builder_.getInt64(esz)});
@@ -13263,8 +13263,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (!seqObjMoveOut && fnSlotChainCalleeCall_ == &call) {
                     fnSlotChainCalleeCall_ = nullptr;
                     builder_.CreateCall(
-                        declareC("bz_seq_fnval_move_out",
-                                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                        runtime_.declare("bz_seq_fnval_move_out",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
                         {recv, popV});
                 } else {
                     // An `Object` slot's move-out is never a chain callee (an
@@ -13273,9 +13273,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (seqObjMoveOut && fnSlotChainCalleeCall_ == &call)
                         fnSlotChainCalleeCall_ = nullptr;
                     llvm::CallInst* drop = builder_.CreateCall(
-                        declareC(seqObjMoveOut ? "bz_seq_objfn_drop_out"
-                                               : "bz_seq_fnval_drop_out",
-                                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                        runtime_.declare(seqObjMoveOut ? "bz_seq_objfn_drop_out"
+                                                       : "bz_seq_fnval_drop_out",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
                         {recv, popV});
                     noteFnSlotLentRead(popV, drop);
                     seqFnDropOutResult_ = popV;
@@ -13319,7 +13319,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // move the collection's reference into the slot.
             llvm::Value* tpStrOld =
                 beginTryOutStringWrite(call.args[0], outAddr, outTy, outArgs);
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "trypop.len");
             // False-path null: store null now (the found path overwrites it).
             storeTryOutNull(outAddr, outTy);
@@ -13345,8 +13345,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = front
                 ? builder_.getInt64(0)
                 : builder_.CreateSub(len, builder_.getInt64(1), "trypop.idx");
-            auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             if (isValTy) {
                 // Read the raw non-nullable element into a temp, then wrap it
                 // into the `{i8 1, T}` present form and store into the slot.
@@ -13361,9 +13361,9 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                     {recv, idx, outAddr, builder_.getInt64(esz)});
             }
             if (m != "TryPeek") {
-                auto* remFn = declareC("bz_array_remove_at",
-                                       llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), i64(), i64()});
+                auto* remFn = runtime_.declare("bz_array_remove_at",
+                                               llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy(), i64(), i64()});
                 builder_.CreateCall(remFn,
                                     {recv, idx, builder_.getInt64(esz)});
             }
@@ -13407,7 +13407,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (recvTy && !recvTy->genericArgs.empty() && recvTy->genericArgs[0])
                 retTy = lowerTypeRef(recvTy->genericArgs[0]);
             // Determine index.
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "popatl.len");
             llvm::Value* idx = nullptr;
             if (m == "PopAt") {
@@ -13441,7 +13441,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::AllocaInst* out = entryAlloca(retTy);
             // bz_array_pop_at: copy element at idx into *out, then remove the
             // slot WITHOUT disposal — ownership transfers to the caller.
-            auto* popFn = declareC("bz_array_pop_at",
+            auto* popFn = runtime_.declare("bz_array_pop_at",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(popFn,
                 {recv, idx, out, builder_.getInt64(esz)});
@@ -13474,7 +13474,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // require class elements, so the slot is a nullable pointer; still,
             // handle the tagged-struct form uniformly. False path → null.
             const bool isValTy = tryOutIsNullableValue(recvTy, 0);
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv}, "trypopfl.len");
             storeTryOutNull(outAddr, outTy);  // false-path null (§22.3)
             llvm::Value* nonEmpty = builder_.CreateICmpNE(
@@ -13491,7 +13491,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 : builder_.CreateSub(len, builder_.getInt64(1), "trypopfl.idx");
             // bz_array_pop_at copies the element into *outAddr, then removes the
             // slot WITHOUT disposal — same non-disposing transfer PopFirst uses.
-            auto* popFn = declareC("bz_array_pop_at",
+            auto* popFn = runtime_.declare("bz_array_pop_at",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), i64(), ptrTy(), i64()});
             if (isValTy) {
                 llvm::Type* rawTy = getElemTy();
@@ -13544,12 +13544,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 isFunctionElementSlotPaired(recvTy, arrElemRef))
                 elemDisp = functionElementReleaseThunk();
             if (elemDisp) {
-                auto* fn = declareC("bz_array_clear_disposing",
+                auto* fn = runtime_.declare("bz_array_clear_disposing",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, elemDisp});
             } else {
-                auto* fn = declareC("bz_array_clear", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy()});
+                auto* fn = runtime_.declare("bz_array_clear", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy()});
                 builder_.CreateCall(fn, {recv});
             }
             // fix #8025 (§28.3 *Unbound owned temporaries* / K8.1, §28.9, stdlib
@@ -13629,7 +13629,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // and is now a sema-time error — no lowering reaches here.)
         // .IsEmpty(): bool
         if (m == "IsEmpty" && call.args.empty()) {
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             return builder_.CreateICmpEQ(len, builder_.getInt64(0), "arr.empty");
         }
@@ -13809,14 +13809,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     return llvm::ConstantInt::get(i32(), 0);
                 }
                 auto* toArrFn =
-                    declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+                    runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
                 other = builder_.CreateCall(
                     toArrFn, {lazy, builder_.getInt64(esz)}, "ar.snap");
                 snapToFree = other;
             }
             if (!other) return nullptr;
             llvm::Type* elemTy = getElemTy();
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* otherLen = builder_.CreateCall(lenFn, {other});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -13828,7 +13828,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* idx = builder_.CreateLoad(i64(), idxSlot);
             builder_.CreateCondBr(builder_.CreateICmpSLT(idx, otherLen), bodyBB, endBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {other, idx, builder_.getInt64(esz)});
             // #602 / #429 / §4.6 / §28.9 / §28.11 v0.134: AddRange into a
             // borrowing Array<string> takes an INDEPENDENT +1 per appended element
@@ -13856,8 +13856,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* elemVal = builder_.CreateLoad(ptrTy(), ep, "ar.elem");
                 emitClosureRetain(elemVal);
             }
-            auto* addFn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), ptrTy(), i64()});
+            auto* addFn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), ptrTy(), i64()});
             builder_.CreateCall(addFn, {recv, ep, builder_.getInt64(esz)});
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
@@ -13868,7 +13868,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // disposer. This is the "consumed snapshot" idiom ExceptWith /
             // IntersectWith use for their own bz_lazy_to_array snapshots.
             if (snapToFree) {
-                auto* freeSnapFn = declareC("bz_array_free",
+                auto* freeSnapFn = runtime_.declare("bz_array_free",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
                 builder_.CreateCall(freeSnapFn,
                     {snapToFree, llvm::ConstantPointerNull::get(ptrTy())});
@@ -13898,7 +13898,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Type* elemTy = getElemTy();
             // #602 / §28.11 v0.134: derive elemIsClass and elemRef from arrElemPol.
             const sema::TypeRef* elemRef = arrElemRef;  // from policy hoist
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {recv});
             auto* idxSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
@@ -13950,10 +13950,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // `p52_stack_contains.bzl`, 200 iterations) leaks 15,200 B in 600
             // allocations, for BOTH arms.
             const bool seqFnElemSlot = isSeqFnValueSlotPaired(recvTy);
-            auto* ptrFn = declareC((isSeqObjFnSlotPaired(recvTy) || seqFnElemSlot)
-                                        ? "bz_array_ptr_at_tracked"
-                                        : "bz_array_ptr_at",
-                                    ptrTy(), {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare((isSeqObjFnSlotPaired(recvTy) || seqFnElemSlot)
+                                                ? "bz_array_ptr_at_tracked"
+                                                : "bz_array_ptr_at",
+                                            ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* ep = builder_.CreateCall(ptrFn, {recv, idx, builder_.getInt64(esz)});
             llvm::Value* el = builder_.CreateLoad(elemTy, ep);
             if (emitSeqObjFnScanGuard(recv, el, target, recvTy))  // #9543 lane C
@@ -14000,7 +14000,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // checked builds).
         if (checkedDisposal_) {
             llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
-            auto* isFn = declareC("bz_dict_is_disposed", i8Ty, {ptrTy()});
+            auto* isFn = runtime_.declare("bz_dict_is_disposed", i8Ty, {ptrTy()});
             llvm::Value* flag = builder_.CreateCall(isFn, {recv}, "cd.ddis");
             llvm::Value* disposed = builder_.CreateICmpNE(
                 flag, llvm::ConstantInt::get(i8Ty, 0), "cd.disposed");
@@ -14412,7 +14412,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // Box the struct into a malloc'd region (size = LLVM alloc size).
                 uint64_t vsz =
                     module_->getDataLayout().getTypeAllocSize(v->getType());
-                auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
+                auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
                 llvm::Value* box =
                     builder_.CreateCall(mallocFn, {builder_.getInt64((int64_t)vsz)});
                 builder_.CreateStore(v, box);   // copy the struct bytes into the box
@@ -14809,7 +14809,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // gives this arm a "no allocation before reject" discipline.
             llvm::Value* dtCnt0;
             {
-                auto* cfn = declareC("bz_dict_count", i64(), {ptrTy()});
+                auto* cfn = runtime_.declare("bz_dict_count", i64(), {ptrTy()});
                 dtCnt0 = builder_.CreateCall(cfn, {recv});
             }
 
@@ -15007,7 +15007,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
 
             // Guard passed (dtCnt0 > 0 for First/Last; dtCnt0 == 1 for Single;
             // dtIdx in [0, dtCnt0) for ElementAt) -- safe to allocate the snapshot.
-            auto* dtFreeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* dtFreeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
             auto* dtKeysOutSlot = entryAlloca(ptrTy());
             auto* dtCntSlot     = entryAlloca(i64());
             auto* dtValsOutSlot = entryAlloca(ptrTy());
@@ -15025,7 +15025,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // §4.6 storage width `decodeDictStringKeyAt` needs to rebuild
                 // the key at its true byte size (`len * width`).
                 auto* dtWidthsOutSlot = entryAlloca(ptrTy());
-                auto* kfnStr = declareC("bz_dict_keys_str",
+                auto* kfnStr = runtime_.declare("bz_dict_keys_str",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(kfnStr,
@@ -15034,7 +15034,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 dtLensArr   = builder_.CreateLoad(ptrTy(), dtLensOutSlot);
                 dtWidthsArr = builder_.CreateLoad(ptrTy(), dtWidthsOutSlot);
             } else {
-                auto* kfn = declareC("bz_dict_keys_gen",
+                auto* kfn = runtime_.declare("bz_dict_keys_gen",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(kfn, {recv, dtKeysOutSlot, dtCntSlot});
             }
@@ -15047,8 +15047,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // (a different internal table / layout) — measured via probe:
             // Key decoded correctly ("ab", Length=2) but Value read back 0
             // (First) or garbage (Last/ElementAt) before this fix.
-            auto* vfn = declareC(dtIsStringKey ? "bz_dict_values_str"
-                                                : "bz_dict_values_gen",
+            auto* vfn = runtime_.declare(dtIsStringKey ? "bz_dict_values_str"
+                                                        : "bz_dict_values_gen",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(vfn, {recv, dtValsOutSlot, entryAlloca(i64())});
             llvm::Value* dtKeysArr = builder_.CreateLoad(ptrTy(), dtKeysOutSlot);
@@ -15065,7 +15065,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // own `isStringKey` sort branch.
             if (builtinTypeName(recvTy) == "SortedDictionary") {
                 if (dtIsStringKey) {
-                    auto* sortStrFn = declareC("bz_sort_kv_str",
+                    auto* sortStrFn = runtime_.declare("bz_sort_kv_str",
                         llvm::Type::getVoidTy(llvm_),
                         {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i64()});
                     // fix #4499: the width spine is permuted with keys/lens/
@@ -15075,7 +15075,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         {dtKeysArr, dtLensArr, dtWidthsArr, dtValsArr, dtCnt});
                 } else if (llvm::Function* cmpFn =
                                buildSortedKeyComparator(keyTy)) {
-                    auto* sortFn = declareC("bz_sort_kv_gen",
+                    auto* sortFn = runtime_.declare("bz_sort_kv_gen",
                         llvm::Type::getVoidTy(llvm_),
                         {ptrTy(), ptrTy(), i64(), ptrTy()});
                     builder_.CreateCall(sortFn,
@@ -15497,7 +15497,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             const bool dtRelCl = false;  // #9543: the K8 temp owns the +1
             // ---- the snapshot (the no-argument tier's own snapshot) ----
             auto* dtFreeFn =
-                declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
             auto* dtKeysOutSlot = entryAlloca(ptrTy());
             auto* dtCntSlot     = entryAlloca(i64());
             auto* dtValsOutSlot = entryAlloca(ptrTy());
@@ -15506,7 +15506,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (dtIsStringKey) {
                 auto* dtLensOutSlot = entryAlloca(ptrTy());
                 auto* dtWidthsOutSlot = entryAlloca(ptrTy());
-                auto* kfnStr = declareC("bz_dict_keys_str",
+                auto* kfnStr = runtime_.declare("bz_dict_keys_str",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(kfnStr,
@@ -15515,12 +15515,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 dtLensArr   = builder_.CreateLoad(ptrTy(), dtLensOutSlot);
                 dtWidthsArr = builder_.CreateLoad(ptrTy(), dtWidthsOutSlot);
             } else {
-                auto* kfn = declareC("bz_dict_keys_gen",
+                auto* kfn = runtime_.declare("bz_dict_keys_gen",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(kfn, {recv, dtKeysOutSlot, dtCntSlot});
             }
-            auto* vfn = declareC(dtIsStringKey ? "bz_dict_values_str"
-                                                : "bz_dict_values_gen",
+            auto* vfn = runtime_.declare(dtIsStringKey ? "bz_dict_values_str"
+                                                        : "bz_dict_values_gen",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(vfn, {recv, dtValsOutSlot, entryAlloca(i64())});
             llvm::Value* dtKeysArr = builder_.CreateLoad(ptrTy(), dtKeysOutSlot);
@@ -15532,14 +15532,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // "the last" entry.
             if (builtinTypeName(recvTy) == "SortedDictionary") {
                 if (dtIsStringKey) {
-                    auto* sortStrFn = declareC("bz_sort_kv_str",
+                    auto* sortStrFn = runtime_.declare("bz_sort_kv_str",
                         llvm::Type::getVoidTy(llvm_),
                         {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i64()});
                     builder_.CreateCall(sortStrFn,
                         {dtKeysArr, dtLensArr, dtWidthsArr, dtValsArr, dtCnt});
                 } else if (llvm::Function* cmpFn =
                                buildSortedKeyComparator(keyTy)) {
-                    auto* sortFn = declareC("bz_sort_kv_gen",
+                    auto* sortFn = runtime_.declare("bz_sort_kv_gen",
                         llvm::Type::getVoidTy(llvm_),
                         {ptrTy(), ptrTy(), i64(), ptrTy()});
                     builder_.CreateCall(sortFn,
@@ -15840,14 +15840,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             std::tuple<llvm::Value*, llvm::Value*, llvm::Value*> ctrStr;
             if (keyTy) {
                 ctrKeyPtr = genKeyPtr(k, ctrKeyExpr);
-                auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, ctrKeyPtr, ctrSlot});
             } else {
                 ctrStr = strDataLen(k);
                 auto [kd, kl, kw] = ctrStr;
-                auto* fn = declareC("bz_dict_try_get_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 builder_.CreateCall(fn, {recv, kd, kl, kw, ctrSlot});
             }
             llvm::Value* cur = builder_.CreateTrunc(
@@ -15861,15 +15861,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* vPtr = builder_.CreateIntToPtr(
                     builder_.CreateSExt(next, i64()), ptrTy());
                 if (keyTy) {
-                    auto* fn = declareC("bz_dict_set_gen",
-                                        llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy(), ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_set_gen",
+                                                llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), ptrTy(), ptrTy()});
                     builder_.CreateCall(fn, {recv, ctrKeyPtr, vPtr});
                 } else {
                     auto [kd, kl, kw] = ctrStr;
-                    auto* fn = declareC("bz_dict_set_str",
-                                        llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_set_str",
+                                                llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                     builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
                 }
                 result = llvm::ConstantInt::get(i32(), 0);  // unit result
@@ -15882,7 +15882,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
 
         // .Count: int
         if (m == "Count" && call.args.empty()) {
-            auto* fn = declareC("bz_dict_count", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_count", i64(), {ptrTy()});
             llvm::Value* c = builder_.CreateCall(fn, {recv});
             llvm::Value* cnt = builder_.CreateTrunc(c, i32());
             // #1013 / §28.3: reclaim an UNBOUND `a.ToDictionary(...)` temporary at
@@ -15932,8 +15932,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* dispV = disp
                 ? llvm::cast<llvm::Value>(disp)
                 : llvm::ConstantPointerNull::get(ptrTy());
-            auto* fn = declareC("bz_dict_clear", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_clear", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {recv, dispV});
             // fix #6419 (§28.3 *Unbound owned temporaries*, §28.9, stdlib
             // §4.8/§4.9/§4.17, v0.338): reclaim an UNBOUND `owned Dictionary` /
@@ -15969,7 +15969,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* k = lowerExpr(*call.args[0].value);
             if (!k) return nullptr;
             if (keyTy) {
-                auto* fn = declareC("bz_dict_contains_gen", i1(), {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_contains_gen", i1(), {ptrTy(), ptrTy()});
                 llvm::Value* has =
                     builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get())}, "dict.contains");
                 // fix #6419: the membership probe is a PURE BORROW of both the
@@ -15981,8 +15981,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return has;
             }
             auto [kd, kl, kw] = strDataLen(k);
-            auto* fn = declareC("bz_dict_contains_str", i1(),
-                                {ptrTy(), ptrTy(), i64(), i8()});
+            auto* fn = runtime_.declare("bz_dict_contains_str", i1(),
+                                        {ptrTy(), ptrTy(), i64(), i8()});
             llvm::Value* r = builder_.CreateCall(fn, {recv, kd, kl, kw}, "dict.contains");
             // fix #3703 / §28.9: a Dictionary<K,V> string KEY is copied into
             // the table BY VALUE (bz_dict_contains_str reads kd/kl, never the
@@ -16017,13 +16017,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (!k || !v) return nullptr;
             llvm::Value* isDup;
             if (keyTy) {
-                auto* cf = declareC("bz_dict_contains_gen", i1(),
-                                    {ptrTy(), ptrTy()});
+                auto* cf = runtime_.declare("bz_dict_contains_gen", i1(),
+                                            {ptrTy(), ptrTy()});
                 isDup = builder_.CreateCall(cf, {recv, genKeyPtr(k, call.args[0].value.get())}, "tryadd.dup");
             } else {
                 auto [kd0, kl0, kw0] = strDataLen(k);
-                auto* cf = declareC("bz_dict_contains_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8()});
+                auto* cf = runtime_.declare("bz_dict_contains_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8()});
                 isDup = builder_.CreateCall(cf, {recv, kd0, kl0, kw0}, "tryadd.dup");
             }
             auto* dupBB = llvm::BasicBlock::Create(llvm_, "tryadd.dup.disp",
@@ -16052,15 +16052,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 emitDictFnValueTake(managedAs(vMv, v), call.args[1].value.get());
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
-                auto* fn = declareC("bz_dict_set_gen",
-                                    llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_set_gen",
+                                            llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get()), vPtr});
             } else {
                 auto [kd, kl, kw] = strDataLen(k);
-                auto* fn = declareC("bz_dict_set_str",
-                                    llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_set_str",
+                                            llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
             }
             // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key
@@ -16155,15 +16155,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // emitGuardThrow suffices (no owned value AND no string key
                 // to discharge on the throw path).
                 if (keyTy) {
-                    auto* cf = declareC("bz_dict_contains_gen",
-                                        i1(), {ptrTy(), ptrTy()});
+                    auto* cf = runtime_.declare("bz_dict_contains_gen",
+                                                i1(), {ptrTy(), ptrTy()});
                     emitGuardThrow(
                         builder_.CreateCall(cf, {recv, genKeyPtr(k, keyExpr)}, "add.dup"),
                         "ArgumentException");
                 } else {
                     auto [kd0, kl0, kw0] = strDataLen(k);
-                    auto* cf = declareC("bz_dict_contains_str",
-                                        i1(), {ptrTy(), ptrTy(), i64(), i8()});
+                    auto* cf = runtime_.declare("bz_dict_contains_str",
+                                                i1(), {ptrTy(), ptrTy(), i64(), i8()});
                     llvm::Value* isDup =
                         builder_.CreateCall(cf, {recv, kd0, kl0, kw0}, "add.dup");
                     // fix #3703 / §28.9: the real insert below re-derives
@@ -16197,14 +16197,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (m == "Add" && dictValIsOwning) {
                 llvm::Value* isDup;
                 if (keyTy) {
-                    auto* cf = declareC("bz_dict_contains_gen",
-                                        i1(), {ptrTy(), ptrTy()});
+                    auto* cf = runtime_.declare("bz_dict_contains_gen",
+                                                i1(), {ptrTy(), ptrTy()});
                     isDup = builder_.CreateCall(cf, {recv, genKeyPtr(k, keyExpr)},
                                                 "add.dup");
                 } else {
                     auto [kd0, kl0, kw0] = strDataLen(k);
-                    auto* cf = declareC("bz_dict_contains_str",
-                                        i1(), {ptrTy(), ptrTy(), i64(), i8()});
+                    auto* cf = runtime_.declare("bz_dict_contains_str",
+                                                i1(), {ptrTy(), ptrTy(), i64(), i8()});
                     isDup = builder_.CreateCall(cf, {recv, kd0, kl0, kw0}, "add.dup");
                 }
                 auto* dupBB  = llvm::BasicBlock::Create(
@@ -16235,8 +16235,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (dictFnValuePaired) emitDictFnValueTake(managedAs(vMv, v), valExpr);
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
-                auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, genKeyPtr(k, keyExpr), vPtr});
                 // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value /
                 // key column of a stamped table.
@@ -16266,8 +16266,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return llvm::ConstantInt::get(i32(), 0);
             }
             auto [kd, kl, kw] = strDataLen(k);
-            auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
             builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
             emitDictObjFnStoreHandoff(recv, managedAs(vMv, v), recvTy, valExpr,
                                       false);  // #9543 lane C
@@ -16359,13 +16359,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* removeResult;
                 if (valDisp) {
                     // OwningDictionary (or Dict<K,string>) with generic key.
-                    auto* fn = declareC("bz_dict_remove_gen_disposing", i1(),
-                                        {ptrTy(), ptrTy(), ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_remove_gen_disposing", i1(),
+                                                {ptrTy(), ptrTy(), ptrTy()});
                     removeResult = builder_.CreateCall(
                         fn, {recv, genKeyPtr(k, keyExpr), llvm::cast<llvm::Value>(valDisp)},
                         "dict.remove");
                 } else {
-                    auto* fn = declareC("bz_dict_remove_gen", i1(), {ptrTy(), ptrTy()});
+                    auto* fn = runtime_.declare("bz_dict_remove_gen", i1(), {ptrTy(), ptrTy()});
                     removeResult = builder_.CreateCall(
                         fn, {recv, genKeyPtr(k, keyExpr)}, "dict.remove");
                 }
@@ -16380,14 +16380,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* removeResult;
             if (valDisp) {
                 // OwningDictionary (or Dict<string,string>) with string key.
-                auto* fn = declareC("bz_dict_remove_str_disposing", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_remove_str_disposing", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 removeResult = builder_.CreateCall(
                     fn, {recv, kd, kl, kw, llvm::cast<llvm::Value>(valDisp)},
                     "dict.remove");
             } else {
-                auto* fn = declareC("bz_dict_remove_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8()});
+                auto* fn = runtime_.declare("bz_dict_remove_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8()});
                 removeResult = builder_.CreateCall(fn, {recv, kd, kl, kw}, "dict.remove");
             }
             // fix #3703 / §28.9: Remove never throws (absent key just returns
@@ -16511,14 +16511,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* found;
             if (keyTy) {
                 // #643: bz_dict_pop_value_gen — get-then-remove without disposal.
-                auto* fn = declareC("bz_dict_pop_value_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_pop_value_gen", i1(),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get()), tmpSlot},
                                             "pv.found");
             } else {
                 auto [kd2, kl2, kw2] = strDataLen(k);
-                auto* fn = declareC("bz_dict_pop_value_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_pop_value_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, kd2, kl2, kw2, tmpSlot},
                                             "pv.found");
                 // fix #3703 / §28.9: this call is the sole use of `k`'s
@@ -16583,14 +16583,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                   tmpSlot);
             llvm::Value* found;
             if (keyTy) {
-                auto* fn = declareC("bz_dict_pop_value_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_pop_value_gen", i1(),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get()), tmpSlot},
                                             "tpv.found");
             } else {
                 auto [kd2, kl2, kw2] = strDataLen(k);
-                auto* fn = declareC("bz_dict_pop_value_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_pop_value_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, kd2, kl2, kw2, tmpSlot},
                                             "tpv.found");
                 // fix #3703 / §28.9: sole use of `k`'s buffer; TryPopValue
@@ -16701,16 +16701,16 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                   tmpSlot);
             llvm::Value* found;
             if (keyTy) {
-                auto* fn = declareC(tgFnCounted ? "bz_dict_try_get_gen_tracked"
-                                                : "bz_dict_try_get_gen",
-                                    i1(), {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare(tgFnCounted ? "bz_dict_try_get_gen_tracked"
+                                                        : "bz_dict_try_get_gen",
+                                            i1(), {ptrTy(), ptrTy(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get()), tmpSlot});
             } else {
                 auto [kd, kl, kw] = strDataLen(k);
-                auto* fn = declareC(tgFnCounted ? "bz_dict_try_get_str_tracked"
-                                                : "bz_dict_try_get_str",
-                                    i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare(tgFnCounted ? "bz_dict_try_get_str_tracked"
+                                                        : "bz_dict_try_get_str",
+                                            i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot});
                 // fix #3703 / §28.9: sole use of `k`'s buffer; TryGetValue
                 // never throws, so release a fresh +1 KEY producer now.
@@ -16799,13 +16799,13 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                  tmpSlot);
             llvm::Value* found;
             if (keyTy) {
-                auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, genKeyPtr(k, call.args[0].value.get()), tmpSlot});
             } else {
                 auto [kd, kl, kw] = strDataLen(k);
-                auto* fn = declareC("bz_dict_try_get_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot});
                 // fix #3703 / §28.9: sole use of `k`'s buffer; GetOrNull
                 // never throws, so release a fresh +1 KEY producer now.
@@ -17023,12 +17023,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* tmpSlot = entryAlloca(ptrTy());
             llvm::Value* found;
             if (keyTy) {
-                auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, genKey, tmpSlot});
             } else {
-                auto* fn = declareC("bz_dict_try_get_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 found = builder_.CreateCall(fn, {recv, strKd, strKl, strKw, tmpSlot});
             }
 
@@ -17058,12 +17058,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateCall(facTy, fnPtr, {envPtr, k}, "goa.fac");
             llvm::Value* encoded = encodeValue(produced);
             if (keyTy) {
-                auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, genKey, encoded});
             } else {
-                auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 builder_.CreateCall(fn, {recv, strKd, strKl, strKw, encoded});
             }
             // Re-read the now-stored slot so the returned value is the BORROW of the
@@ -17071,12 +17071,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // reads the freshly-stored box, for a class value the stored pointer).
             auto* tmpSlot2 = entryAlloca(ptrTy());
             if (keyTy) {
-                auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                                    {ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                            {ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {recv, genKey, tmpSlot2});
             } else {
-                auto* fn = declareC("bz_dict_try_get_str", i1(),
-                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+                auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
                 builder_.CreateCall(fn, {recv, strKd, strKl, strKw, tmpSlot2});
             }
             llvm::Value* missSlot = builder_.CreateLoad(ptrTy(), tmpSlot2, "goa.mslot");
@@ -17120,7 +17120,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             call.args.empty()) {
             bool isMax = (m == "LastKey");
             // Guard: empty dict throws InvalidOperationException.
-            auto* cntFn = declareC("bz_dict_count", i64(), {ptrTy()});
+            auto* cntFn = runtime_.declare("bz_dict_count", i64(), {ptrTy()});
             llvm::Value* cnt = builder_.CreateCall(cntFn, {recv}, "sd.cnt");
             emitGuardThrow(builder_.CreateICmpEQ(cnt, builder_.getInt64(0)),
                            "InvalidOperationException");
@@ -17166,7 +17166,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 }
                 const char* rtName = isMax ? "bz_dict_max_key_gen"
                                            : "bz_dict_min_key_gen";
-                auto* mmFn = declareC(rtName, ptrTy(), {ptrTy(), ptrTy()});
+                auto* mmFn = runtime_.declare(rtName, ptrTy(), {ptrTy(), ptrTy()});
                 llvm::Value* keyBytesPtr = builder_.CreateCall(
                     mmFn, {recv, cmpFn}, "sd.mm");
                 // Load the key value, then free the malloc'd copy.
@@ -17174,8 +17174,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (!keyLlvmTy) return nullptr;
                 llvm::Value* keyVal = builder_.CreateLoad(
                     keyLlvmTy, keyBytesPtr, "sd.key");
-                auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy()});
+                auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy()});
                 builder_.CreateCall(freeFn2, {keyBytesPtr});
                 return keyVal;
             } else {
@@ -17194,15 +17194,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), dataSlot);
                 builder_.CreateStore(builder_.getInt64(0), lenSlot);
                 builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 1), wSlot);
-                auto* mmStrFn = declareC(rtNameStr, i1(),
-                                         {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                auto* mmStrFn = runtime_.declare(rtNameStr, i1(),
+                                                 {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(mmStrFn, {recv, dataSlot, lenSlot, wSlot});
                 // data, len and width are now filled; build a heap bz_string.
                 llvm::Value* kdata = builder_.CreateLoad(ptrTy(), dataSlot, "sd.kd");
                 llvm::Value* klen  = builder_.CreateLoad(i64(), lenSlot, "sd.kl");
                 llvm::Value* kwid  = builder_.CreateLoad(i8Ty, wSlot, "sd.kw");
                 uint64_t strSz = module_->getDataLayout().getTypeAllocSize(stringType());
-                auto* callocFn  = declareC("calloc", ptrTy(), {i64(), i64()});
+                auto* callocFn  = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
                 llvm::Value* strObj = builder_.CreateCall(callocFn,
                     {builder_.getInt64(1), builder_.getInt64((int64_t)strSz)});
                 builder_.CreateStore(kdata, builder_.CreateStructGEP(stringType(), strObj, 0));
@@ -17264,8 +17264,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // (bz_str_substring, as the Encoding span-source overloads do): the
             // builder takes that +1 as its part (rendered => transfer, #1185).
             if (isStringSpanValue(v)) {
-                auto* sub = declareC("bz_str_substring", ptrTy(),
-                                     {ptrTy(), i64(), i64()});
+                auto* sub = runtime_.declare("bz_str_substring", ptrTy(),
+                                             {ptrTy(), i64(), i64()});
                 llvm::Value* src = builder_.CreateExtractValue(v, {0u}, "sb.ss.src");
                 llvm::Value* st = builder_.CreateExtractValue(v, {1u}, "sb.ss.st");
                 llvm::Value* ln = builder_.CreateExtractValue(v, {2u}, "sb.ss.len");
@@ -17380,16 +17380,16 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 if (!freshPlusOne) emitStringRetain(s);  // borrow → builder's own +1
                 llvm::AllocaInst* slot = entryAlloca(ptrTy());
                 builder_.CreateStore(s, slot);
-                auto* fn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), i64()});
+                auto* fn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), i64()});
                 builder_.CreateCall(fn, {recv, slot, builder_.getInt64(SB_ESZ)});
             }
             if (m == "AppendLine") {
                 llvm::Value* nl = lowerStringLiteral("\"\n\"", false);
                 llvm::AllocaInst* nlSlot = entryAlloca(ptrTy());
                 builder_.CreateStore(nl, nlSlot);
-                auto* fn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), i64()});
+                auto* fn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), i64()});
                 builder_.CreateCall(fn, {recv, nlSlot, builder_.getInt64(SB_ESZ)});
             }
             return recv;  // allow chaining
@@ -17398,8 +17398,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* nl = lowerStringLiteral("\"\n\"", false);
             llvm::AllocaInst* nlSlot = entryAlloca(ptrTy());
             builder_.CreateStore(nl, nlSlot);
-            auto* fn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64()});
             builder_.CreateCall(fn, {recv, nlSlot, builder_.getInt64(SB_ESZ)});
             return recv;
         }
@@ -17407,10 +17407,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #1185: the builder owns a +1 per part (Append retains), so Clear
             // must release each part before emptying — bz_array_clear_disposing
             // with bz_string_release (null-/sentinel-safe) does exactly that.
-            auto* relFn = declareC("bz_string_release",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
-            auto* fn = declareC("bz_array_clear_disposing",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+            auto* relFn = runtime_.declare("bz_string_release",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_array_clear_disposing",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {recv, relFn});
             return recv;
         }
@@ -17425,8 +17425,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // number by construction — one definition, one rule (the #7104/#7117
         // lesson: two copies of a range rule drift).
         auto sbContentLen = [&]() -> llvm::Value* {
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-            auto* ptrAtFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+            auto* ptrAtFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
             llvm::Value* nParts = builder_.CreateCall(lenFn, {recv});
             auto* sumSlot = entryAlloca(i64());
             builder_.CreateStore(builder_.getInt64(0), sumSlot);
@@ -17531,8 +17531,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                               {ownedVal});
             else
                 emitGuardThrow(oor, "IndexOutOfRangeException");
-            auto* fn = declareC("bz_sb_insert", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), i64(), ptrTy()});
+            auto* fn = runtime_.declare("bz_sb_insert", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(fn, {recv, idx64, val});
             if (ownedVal) emitStringRelease(ownedVal);
             return recv;
@@ -17600,8 +17600,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // the `value`/`length` arguments are borrows — see the `Insert`
             // arm's note).
             emitGuardThrow(oor, "IndexOutOfRangeException");
-            auto* fn = declareC("bz_sb_remove", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), i64(), i64()});
+            auto* fn = runtime_.declare("bz_sb_remove", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), i64(), i64()});
             builder_.CreateCall(fn, {recv, start64, len64});
             return recv;
         }
@@ -17636,8 +17636,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateICmpEQ(loadStringLen(oldV), builder_.getInt64(0),
                                       "sb.rep.empty"),
                 "ArgumentException", ownedRep);
-            auto* fn = declareC("bz_sb_replace", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_sb_replace", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {recv, oldV, newV});
             for (llvm::Value* o : ownedRep) emitStringRelease(o);
             return recv;
@@ -17657,8 +17657,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* fmtV  = lowerExpr(*call.args[fmtArgIdx].value);
             llvm::Value* argsV = lowerExpr(*call.args[argsArgIdx].value);
             if (!fmtV || !argsV) return nullptr;
-            auto* fn = declareC("bz_sb_append_format", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_sb_append_format", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
             // fix #7244 (spec §8.6 / §12.7 / §9.6 + stdlib §3.1, v0.350): the
             // args are `Object` slots, and an `Object` slot holds EITHER a
             // vtable-bearing value OR a `string` (whose word 0 is its DATA
@@ -18115,8 +18115,8 @@ void Emitter::emitFfiBufferTempFree(llvm::AllocaInst* slot, bool isRawBytes) {
         // stdlib §10.3 / fix #985: a RawBytes is a { ptr, len } struct whose
         // buffer is a separate allocation — both are reclaimed by the runtime
         // helper, exactly as the `using var` path does.
-        auto* fn = declareC("bz_rawbytes_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy()});
+        auto* fn = runtime_.declare("bz_rawbytes_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy()});
         builder_.CreateCall(fn, {buf});
     } else {
         builder_.CreateCall(freeFn(), {buf});
@@ -18254,10 +18254,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     // cannot represent.
     auto emitI64Convert = [&](llvm::Value* strData, llvm::Value* endSlot,
                                llvm::Value*& outVal) -> llvm::Value* {
-        auto* strtollFn = declareC("strtoll", i64(), {ptrTy(), ptrTy(), i32()});
+        auto* strtollFn = runtime_.declare("strtoll", i64(), {ptrTy(), ptrTy(), i32()});
         // `errno` is a macro in C; the function it expands to is the portable
         // way to reach it.  It is a per-thread int.
-        auto* errnoLocFn = declareC("__errno_location", ptrTy(), {});
+        auto* errnoLocFn = runtime_.declare("__errno_location", ptrTy(), {});
         llvm::Value* errnoPtr =
             builder_.CreateCall(errnoLocFn, {}, "cvt.errno");
         builder_.CreateStore(builder_.getInt32(0), errnoPtr, "cvt.err0");
@@ -18323,7 +18323,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
 
             // Decimal.ToString(): string — §9.3.
             if (mname == "ToString" && call.args.empty()) {
-                auto* fn = declareC("bz_decimal_to_string", ptrTy(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_decimal_to_string", ptrTy(), {ptrTy()});
                 return builder_.CreateCall(fn, {slot}, "dec.tostr");
             }
             // Decimal.ToString(format: string) — §9.3 / §2.18 #1412. Routes to
@@ -18334,8 +18334,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 call.args[0].value) {
                 llvm::Value* fmtVal = lowerExpr(*call.args[0].value);
                 if (!fmtVal) return nullptr;
-                auto* fn = declareC("bz_decimal_to_string_fmt", ptrTy(),
-                                    {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_decimal_to_string_fmt", ptrTy(),
+                                            {ptrTy(), ptrTy()});
                 llvm::Value* res = builder_.CreateCall(fn, {slot, fmtVal},
                                                        "dec.tostrf");
                 // nullptr → unrecognized/malformed specifier → FormatException
@@ -18357,7 +18357,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 other = decimalPayload(other, ctx_.exprType(*call.args[0].value));
                 llvm::AllocaInst* oSlot = entryAlloca(dst);
                 builder_.CreateStore(other, oSlot);
-                auto* fn = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
                 return builder_.CreateCall(fn, {slot, oSlot}, "dec.cmp");
             }
             // Decimal.Round(digits: int): decimal — §9.3.
@@ -18378,8 +18378,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         builder_.CreateICmpSGT(digits, builder_.getInt32(28))),
                     "ArgumentOutOfRangeException");
                 llvm::AllocaInst* oSlot = entryAlloca(dst);
-                auto* fn = declareC("bz_decimal_round", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), i32(), ptrTy()});
+                auto* fn = runtime_.declare("bz_decimal_round", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), i32(), ptrTy()});
                 builder_.CreateCall(fn, {slot, digits, oSlot});
                 return builder_.CreateLoad(dst, oSlot, "dec.round");
             }
@@ -18412,9 +18412,9 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (off->getType()->isIntegerTy() &&
                 off->getType()->getIntegerBitWidth() < 64)
                 off = builder_.CreateSExt(off, i64(), "raw.off64");
-            auto* fn = declareC("bz_rawbytes_copyto",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_rawbytes_copyto",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64()});
             builder_.CreateCall(fn, {rb, dest, off});
             return llvm::ConstantInt::get(i32(), 0);  // unit
         }
@@ -18442,7 +18442,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (isCStr && ma->member == "ToBytes" && call.args.empty()) {
             llvm::Value* cstr = lowerExpr(*ma->target);
             if (!cstr) return nullptr;
-            auto* fn = declareC("bz_cstring_to_bytes", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_cstring_to_bytes", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {cstr}, "cstr.tobytes");
         }
     }
@@ -18506,7 +18506,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
 
             // stdlib §2.6: ToString(): string — canonical 36-char dashed form.
             if (mname == "ToString" && call.args.empty()) {
-                auto* fn = declareC("bz_guid_to_string", ptrTy(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_guid_to_string", ptrTy(), {ptrTy()});
                 return builder_.CreateCall(fn, {slot}, "guid.tostr");
             }
 
@@ -18522,8 +18522,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (mname == "ToString" && call.args.size() == 1 && call.args[0].value) {
                 llvm::Value* fmtVal = lowerExpr(*call.args[0].value);
                 if (!fmtVal) return nullptr;
-                auto* fn = declareC("bz_guid_to_string_fmt", ptrTy(),
-                                    {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_guid_to_string_fmt", ptrTy(),
+                                            {ptrTy(), ptrTy()});
                 llvm::Value* res =
                     builder_.CreateCall(fn, {slot, fmtVal}, "guid.tostr.fmt");
                 llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -18540,7 +18540,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (otherVal->getType()->isPointerTy())
                     otherVal = builder_.CreateLoad(gst, otherVal, "guid.other.load");
                 builder_.CreateStore(otherVal, otherSlot);
-                auto* fn = declareC("bz_guid_equals", i32(), {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_guid_equals", i32(), {ptrTy(), ptrTy()});
                 llvm::Value* r = builder_.CreateCall(fn, {slot, otherSlot}, "guid.eq.r");
                 return builder_.CreateICmpNE(r, builder_.getInt32(0), "guid.eq");
             }
@@ -18556,7 +18556,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // `bz_guid_hash` is content-consistent with `bz_guid_equals`
             // above (equal Guids hash identically per §8.3).
             if (mname == "GetHashCode" && call.args.empty()) {
-                auto* fn = declareC("bz_guid_hash", i32(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_guid_hash", i32(), {ptrTy()});
                 return builder_.CreateCall(fn, {slot}, "guid.hash");
             }
             // per stdlib §2.6 / #1357: CompareTo(other: Guid): int — 16-byte lexicographic.
@@ -18567,7 +18567,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (otherVal->getType()->isPointerTy())
                     otherVal = builder_.CreateLoad(gst, otherVal, "guid.cmp.other.load");
                 builder_.CreateStore(otherVal, otherSlot);
-                auto* fn = declareC("bz_guid_compare", i32(), {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_guid_compare", i32(), {ptrTy(), ptrTy()});
                 return builder_.CreateCall(fn, {slot, otherSlot}, "guid.cmp");
             }
             // fix #7696 (stdlib §2.6, v0.350): `public method ToByteArray():
@@ -18575,13 +18575,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // CompareTo orders and FromByteArray copies back in, so the pair
             // round-trips), in a fresh owned array (rc=1 producer).
             if (mname == "ToByteArray" && call.args.empty()) {
-                auto* allocFn = declareC("bz_array_alloc_count_n", ptrTy(),
-                                         {i64(), i64()});
+                auto* allocFn = runtime_.declare("bz_array_alloc_count_n", ptrTy(),
+                                                 {i64(), i64()});
                 llvm::Value* arr = builder_.CreateCall(
                     allocFn, {builder_.getInt64(1), builder_.getInt64(16)},
                     "guid.tba");
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                       {ptrTy(), i64(), i64()});
+                auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                               {ptrTy(), i64(), i64()});
                 llvm::Value* dst = builder_.CreateCall(
                     ptrFn, {arr, builder_.getInt64(0), builder_.getInt64(1)},
                     "guid.tba.ptr");
@@ -18636,7 +18636,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 llvm::Value* grp = lowerExpr(*ma->target);
                 if (!grp) return nullptr;
                 auto* elemsFn =
-                    declareC("bz_grouping_elements", ptrTy(), {ptrTy()});
+                    runtime_.declare("bz_grouping_elements", ptrTy(), {ptrTy()});
                 llvm::Value* arr =
                     builder_.CreateCall(elemsFn, {grp}, "grp.elems");
                 auto* iEnumTy = ctx_.makeTypeRef();
@@ -18673,7 +18673,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!grp) return nullptr;
             // Count(): int — number of elements in this group.
             if (mname == "Count" && call.args.empty()) {
-                auto* fn = declareC("bz_grouping_count", i64(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_grouping_count", i64(), {ptrTy()});
                 llvm::Value* cnt64 = builder_.CreateCall(fn, {grp}, "grp.cnt");
                 return builder_.CreateTrunc(cnt64, i32(), "grp.cnt.i32");
             }
@@ -18698,7 +18698,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (checkedDisposal_ &&
                     (mname == "Clone" || mname == "Get" || mname == "Downgrade")) {
                     llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
-                    auto* isFn = declareC("bz_shared_is_disposed", i8Ty, {ptrTy()});
+                    auto* isFn = runtime_.declare("bz_shared_is_disposed", i8Ty, {ptrTy()});
                     llvm::Value* flag =
                         builder_.CreateCall(isFn, {handle}, "cd.shrdis");
                     llvm::Value* disposed = builder_.CreateICmpNE(
@@ -18706,15 +18706,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     emitGuardThrow(disposed, "DisposedAccessException");
                 }
                 if (mname == "Clone" && call.args.empty()) {
-                    auto* fn = declareC("bz_shared_clone", ptrTy(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_shared_clone", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {handle}, "shared.clone");
                 }
                 if (mname == "Get" && call.args.empty()) {
-                    auto* fn = declareC("bz_shared_get", ptrTy(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_shared_get", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {handle}, "shared.get");
                 }
                 if (mname == "Downgrade" && call.args.empty()) {
-                    auto* fn = declareC("bz_shared_downgrade", ptrTy(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_shared_downgrade", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {handle}, "shared.downgrade");
                 }
                 // Dispose() is handled in the explicit-Dispose block; fall through.
@@ -18733,8 +18733,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::AllocaInst* slot = entryAlloca(ptrTy());
                     builder_.CreateStore(
                         llvm::ConstantPointerNull::get(ptrTy()), slot);
-                    auto* fn = declareC("bz_weak_try_upgrade", i32(),
-                                        {ptrTy(), ptrTy()});
+                    auto* fn = runtime_.declare("bz_weak_try_upgrade", i32(),
+                                                {ptrTy(), ptrTy()});
                     builder_.CreateCall(fn, {handle, slot}, "weak.tryupgrade");
                     return builder_.CreateLoad(ptrTy(), slot, "weak.upgraded");
                 }
@@ -18766,18 +18766,18 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     const auto& mname = ma2->member;
                     // §6.1: Token property — returns the CancellationToken handle.
                     if (mname == "Token" && call.args.empty()) {
-                        auto* fn = declareC("bz_cts_token", ptrTy(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_cts_token", ptrTy(), {ptrTy()});
                         return builder_.CreateCall(fn, {cts}, "cts.token");
                     }
                     // §6.1: IsCancellationRequested property (convenience mirror).
                     if (mname == "IsCancellationRequested" && call.args.empty()) {
-                        auto* fn = declareC("bz_cts_is_cancelled", i32(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_cts_is_cancelled", i32(), {ptrTy()});
                         llvm::Value* flag = builder_.CreateCall(fn, {cts}, "cts.iscancelled");
                         return builder_.CreateICmpNE(flag, builder_.getInt32(0), "cts.icr");
                     }
                     // §6.1: Cancel() — sets the cancellation flag.
                     if (mname == "Cancel" && call.args.empty()) {
-                        auto* fn = declareC("bz_cts_cancel",
+                        auto* fn = runtime_.declare("bz_cts_cancel",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {cts});
                         return nullptr;  // unit
@@ -18794,7 +18794,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             span = builder_.CreateSExtOrTrunc(span, i64());
                         llvm::Value* ms = builder_.CreateSDiv(
                             span, builder_.getInt64(10000), "cancelafter.ms");
-                        auto* fn = declareC("bz_cts_cancel_after",
+                        auto* fn = runtime_.declare("bz_cts_cancel_after",
                             llvm::Type::getVoidTy(llvm_), {ptrTy(), i64()});
                         builder_.CreateCall(fn, {cts, ms});
                         return nullptr;  // unit
@@ -18822,13 +18822,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     const auto& mname = ma2->member;
                     // §6.10: Token property (call-form mirror of the Exprs path).
                     if (mname == "Token" && call.args.empty()) {
-                        auto* fn = declareC("bz_task_scope_token",
-                                            ptrTy(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_task_scope_token",
+                                                    ptrTy(), {ptrTy()});
                         return builder_.CreateCall(fn, {sc}, "tscope.token");
                     }
                     // §6.10: Cancel() — cancel all children now.
                     if (mname == "Cancel" && call.args.empty()) {
-                        auto* fn = declareC("bz_task_scope_cancel",
+                        auto* fn = runtime_.declare("bz_task_scope_cancel",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {sc});
                         return nullptr;  // unit
@@ -18844,7 +18844,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             span = builder_.CreateSExtOrTrunc(span, i64());
                         llvm::Value* ms = builder_.CreateSDiv(
                             span, builder_.getInt64(10000), "tscope.ca.ms");
-                        auto* fn = declareC("bz_task_scope_cancel_after",
+                        auto* fn = runtime_.declare("bz_task_scope_cancel_after",
                             llvm::Type::getVoidTy(llvm_), {ptrTy(), i64()});
                         builder_.CreateCall(fn, {sc, ms});
                         return nullptr;  // unit
@@ -18886,7 +18886,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                 "InvalidOperationException");
                             if (vit != builtinVtable_.end()) ioeVt = vit->second;
                         }
-                        auto* fn = declareC("bz_task_scope_spawn",
+                        auto* fn = runtime_.declare("bz_task_scope_spawn",
                             llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), ptrTy(), ptrTy()});
                         if (protoUniformFn())  // #9543: the scope owns +1
@@ -18899,15 +18899,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     // the join task; the standard await machinery consumes it
                     // (first fault re-raises in the awaiter).
                     if (mname == "Join" && call.args.empty()) {
-                        auto* fn = declareC("bz_task_scope_join",
-                                            ptrTy(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_task_scope_join",
+                                                    ptrTy(), {ptrTy()});
                         return builder_.CreateCall(fn, {sc}, "tscope.join");
                     }
                     // §6.10: explicit Dispose() is rejected by the ownership
                     // pass (await-using only); defensively lower any residual
                     // occurrence to the non-blocking unwind dispose.
                     if (mname == "Dispose" && call.args.empty()) {
-                        auto* fn = declareC("bz_task_scope_dispose_unwind",
+                        auto* fn = runtime_.declare("bz_task_scope_dispose_unwind",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {sc});
                         return nullptr;  // unit
@@ -18936,7 +18936,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     // §6.1: IsCancellationRequested property.
                     if (mname == "IsCancellationRequested" && call.args.empty()) {
                         if (!tok) return builder_.getFalse();
-                        auto* fn = declareC("bz_ctoken_is_cancelled", i32(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_ctoken_is_cancelled", i32(), {ptrTy()});
                         llvm::Value* flag = builder_.CreateCall(fn, {tok}, "ct.iscancelled");
                         return builder_.CreateICmpNE(flag, builder_.getInt32(0), "ct.icr");
                     }
@@ -18947,8 +18947,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     // This mirrors the index-out-of-range guard (tryLowerIndexExpr).
                     if (mname == "ThrowIfCancellationRequested" && call.args.empty()) {
                         if (!tok) return nullptr;  // None — never cancels, no-op
-                        auto* fn = declareC("bz_ctoken_throw_if_cancelled",
-                                            i32(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_ctoken_throw_if_cancelled",
+                                                    i32(), {ptrTy()});
                         llvm::Value* flag = builder_.CreateCall(fn, {tok}, "ct.tfcr");
                         llvm::Value* isCancelled =
                             builder_.CreateICmpNE(flag, builder_.getInt32(0));
@@ -19025,8 +19025,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                                      closure);
                         llvm::Value* tokArg =
                             tok ? tok : llvm::ConstantPointerNull::get(ptrTy());
-                        auto* fn = declareC("bz_ctoken_register",
-                                            ptrTy(), {ptrTy(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_ctoken_register",
+                                                    ptrTy(), {ptrTy(), ptrTy()});
                         return builder_.CreateCall(fn, {tokArg, closure},
                                                    "ctoken.register");
                     }
@@ -19133,7 +19133,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "From" && call.args.size() == 1 && call.args[0].value) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
-            auto* fn = declareC("bz_string_to_utf8z", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_string_to_utf8z", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {s}, "cstr.from");
         }
         // CString.FromBytes(bytes: Array<byte>): owned CString — wraps an
@@ -19154,7 +19154,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // data-pointer path: load elem ptr (GEP index 2 of the i64/i64/ptr
             // struct) and duplicate it via strndup-style malloc + memcpy + null.
             // Simpler: declare bz_cstring_from_bytes and call it.
-            auto* fn = declareC("bz_cstring_from_bytes", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_cstring_from_bytes", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {arr}, "cstr.frombytes");
         }
     }
@@ -19164,7 +19164,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "From" && call.args.size() == 1 && call.args[0].value) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
-            auto* fn = declareC("bz_string_to_utf16z", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_string_to_utf16z", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {s}, "wstr.from");
         }
     }
@@ -19176,7 +19176,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* arr =
                 lowerByteArrayFactoryArg(*call.args[0].value);
             if (!arr) return nullptr;
-            auto* fn = declareC("bz_rawbytes_from", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_rawbytes_from", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {arr}, "rawbytes.from");
         }
     }
@@ -19246,8 +19246,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 strlenFn = llvm::Function::Create(ft2, llvm::Function::ExternalLinkage, "strlen", module_.get());
             }
             llvm::Value* rawLen = builder_.CreateCall(strlenFn, {rawPtr});
-            auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-            auto* memcpyFn = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+            auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
+            auto* memcpyFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
             auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
             llvm::Value* dataSz = builder_.CreateAdd(rawLen, builder_.getInt64(1));
             llvm::Value* dataCopy = builder_.CreateCall(mallocFn, {dataSz});
@@ -19345,8 +19345,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // `Convert.TryToInt32`'s arm spells it (stdlib §2.3 / #1238):
                 // strtoll + an end-pointer check + a whitespace reject + a
                 // range check to [INT32_MIN, INT32_MAX].
-                auto* strtollFn = declareC("strtoll", i64(),
-                                           {ptrTy(), ptrTy(), i32()});
+                auto* strtollFn = runtime_.declare("strtoll", i64(),
+                                                   {ptrTy(), ptrTy(), i32()});
                 auto* endSlotT = entryAlloca(ptrTy());
                 llvm::Value* val64 = builder_.CreateCall(
                     strtollFn, {rawPtr, endSlotT, builder_.getInt32(10)},
@@ -19383,8 +19383,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // ("true"/"false", case-insensitive); "1"/"yes" are null."
                 // stdlib §9.4's `Boolean.TryParse` arm spells exactly this
                 // test, and §2.4's convenience tier is built on it.
-                auto* strcasecmpFn = declareC("strcasecmp", i32(),
-                                              {ptrTy(), ptrTy()});
+                auto* strcasecmpFn = runtime_.declare("strcasecmp", i32(),
+                                                      {ptrTy(), ptrTy()});
                 llvm::Constant* trueStr =
                     llvm::ConstantDataArray::getString(llvm_, "true", true);
                 unsigned tid = stringLiteralIdx_++;
@@ -19466,7 +19466,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // (`bz_dict_alloc` + `bz_dict_set_str` — the same pair the
             // `new Dictionary<string, V>` path uses, so the result is
             // consumable by the ordinary `Dictionary<string,V>` surface).
-            auto* dictAllocFn = declareC("bz_dict_alloc", ptrTy(), {});
+            auto* dictAllocFn = runtime_.declare("bz_dict_alloc", ptrTy(), {});
             llvm::Value* dict = builder_.CreateCall(dictAllocFn, {},
                                                      "env.vars.dict");
             // The process environment: the C library's `environ` vector
@@ -19503,7 +19503,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 "env.vars.atEnd");
             builder_.CreateCondBr(atEnd, endBB, bodyBB);
             builder_.SetInsertPoint(bodyBB);
-            auto* strchrFn = declareC("strchr", ptrTy(), {ptrTy(), i32()});
+            auto* strchrFn = runtime_.declare("strchr", ptrTy(), {ptrTy(), i32()});
             llvm::Value* eqPos = builder_.CreateCall(
                 strchrFn, {entry, builder_.getInt32('=')}, "env.vars.eq");
             llvm::Value* hasEq = builder_.CreateICmpNE(
@@ -19523,16 +19523,16 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* vptr = builder_.CreateGEP(i8Ty, eqPos,
                                                     builder_.getInt64(1),
                                                     "env.vars.vptr");
-            auto* strlenFn = declareC("strlen", i64(), {ptrTy()});
+            auto* strlenFn = runtime_.declare("strlen", i64(), {ptrTy()});
             llvm::Value* vlen = builder_.CreateCall(strlenFn, {vptr},
                                                      "env.vars.vlen");
             // The value's own `bz_string`, minted with rc := 1 — the
             // dictionary CO-OWNS that one reference (§4.8: a borrowing
             // `Dictionary<K, string>` co-owns a +1 per stored value) and
             // releases it when the table is disposed.
-            auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-            auto* memcpyFn = declareC("memcpy", ptrTy(),
-                                      {ptrTy(), ptrTy(), i64()});
+            auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
+            auto* memcpyFn = runtime_.declare("memcpy", ptrTy(),
+                                              {ptrTy(), ptrTy(), i64()});
             llvm::Value* vdata = builder_.CreateCall(
                 mallocFn,
                 {builder_.CreateAdd(vlen, builder_.getInt64(1))},
@@ -19552,7 +19552,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateStore(llvm::ConstantInt::get(i8Ty, 1),
                                  builder_.CreateStructGEP(stringType(), vstr, 2));
             initStringRc(vstr);  // #422: producer's reference, rc := 1
-            auto* setStrFn = declareC(
+            auto* setStrFn = runtime_.declare(
                 "bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
                 {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
             builder_.CreateCall(setStrFn,
@@ -19619,7 +19619,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* emptyName = builder_.CreateICmpEQ(
                 builder_.CreateLoad(i8Ty3, nameData),
                 llvm::ConstantInt::get(i8Ty3, 0), "envs.empty");
-            auto* strchrFn = declareC("strchr", ptrTy(), {ptrTy(), i32()});
+            auto* strchrFn = runtime_.declare("strchr", ptrTy(), {ptrTy(), i32()});
             llvm::Value* eqPos = builder_.CreateCall(
                 strchrFn, {nameData, builder_.getInt32('=')}, "envs.eq");
             llvm::Value* hasEq = builder_.CreateICmpNE(
@@ -19635,12 +19635,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateCondBr(isNullVal, unsetBB, setBB);
             builder_.SetInsertPoint(setBB);
             auto* setenvFn =
-                declareC("setenv", i32(), {ptrTy(), ptrTy(), i32()});
+                runtime_.declare("setenv", i32(), {ptrTy(), ptrTy(), i32()});
             builder_.CreateCall(setenvFn, {nameData, loadStringData(valStr),
                                            builder_.getInt32(1)});
             builder_.CreateBr(joinBB);
             builder_.SetInsertPoint(unsetBB);
-            auto* unsetenvFn = declareC("unsetenv", i32(), {ptrTy()});
+            auto* unsetenvFn = runtime_.declare("unsetenv", i32(), {ptrTy()});
             builder_.CreateCall(unsetenvFn, {nameData});
             builder_.CreateBr(joinBB);
             builder_.SetInsertPoint(joinBB);
@@ -19747,7 +19747,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // (LlvmBackend_Calls2.cpp, #7310); it is reproduced here because
         // that one is a function-local lambda in another translation unit.
         auto emitExactNonFiniteSpelling = [&](llvm::Value* textPtr) -> llvm::Value* {
-            auto* strcmpFn = declareC("strcmp", i32(), {ptrTy(), ptrTy()});
+            auto* strcmpFn = runtime_.declare("strcmp", i32(), {ptrTy(), ptrTy()});
             static const char* kSpellings[3] = {"NaN", "Infinity", "-Infinity"};
             llvm::Value* any = nullptr;
             for (int k = 0; k < 3; ++k) {
@@ -19779,7 +19779,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // out-of-range).
         auto emitPointFollowedByDigit = [&](llvm::Value* textPtr) -> llvm::Value* {
             auto* i8 = llvm::Type::getInt8Ty(llvm_);
-            auto* strchrFn = declareC("strchr", ptrTy(), {ptrTy(), i32()});
+            auto* strchrFn = runtime_.declare("strchr", ptrTy(), {ptrTy(), i32()});
             llvm::Value* dotPtr = builder_.CreateCall(
                 strchrFn, {textPtr, builder_.getInt32('.')}, "pfd.dot");
             llvm::Value* hasDot = builder_.CreateNot(
@@ -19824,7 +19824,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // For string: strtoll + endptr → FormatException on bad input,
                 // OverflowException on out-of-int32-range (per §2.3 / #1227).
                 llvm::Value* data = loadStringData(arg);
-                auto* strtollC32 = declareC("strtoll", i64(), {ptrTy(), ptrTy(), i32()});
+                auto* strtollC32 = runtime_.declare("strtoll", i64(), {ptrTy(), ptrTy(), i32()});
                 auto* endSlotC32 = entryAlloca(ptrTy());
                 llvm::Value* v64C32 = builder_.CreateCall(
                     strtollC32, {data, endSlotC32, builder_.getInt32(10)}, "cvt32.v");
@@ -19906,7 +19906,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 llvm::Value* arg = lowerExpr(*call.args[0].value);
                 if (!arg) return nullptr;
                 llvm::Value* data = loadStringData(arg);
-                auto* strtodCd = declareC("strtod",
+                auto* strtodCd = runtime_.declare("strtod",
                     llvm::Type::getDoubleTy(llvm_), {ptrTy(), ptrTy()});
                 auto* endSlotCd = entryAlloca(ptrTy());
                 llvm::Value* dvCd = builder_.CreateCall(
@@ -20073,8 +20073,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         return llvm::ConstantPointerNull::get(ptrTy());
                     return vit->second;
                 };
-                auto* fn = declareC("bz_decimal_parse", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_decimal_parse", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {arg, slot, getOVE(), getFE()});
                 emitPendingCheck();
                 return builder_.CreateLoad(dst, slot, "cvtdec.val");
@@ -20145,7 +20145,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             }
             // #1238: use strtoll (not strtol) for unambiguous 64-bit result so
             // we can range-check to [INT32_MIN, INT32_MAX] before truncating.
-            auto* strtollTry = declareC("strtoll", i64(), {ptrTy(), ptrTy(), i32()});
+            auto* strtollTry = runtime_.declare("strtoll", i64(), {ptrTy(), ptrTy(), i32()});
             auto* endSlotT = entryAlloca(ptrTy());
             llvm::Value* val64 = builder_.CreateCall(
                 strtollTry, {strData, endSlotT, builder_.getInt32(10)}, "tryc.val");
@@ -20239,7 +20239,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
                 return nullptr;
             }
-            auto* strtodTr = declareC("strtod",
+            auto* strtodTr = runtime_.declare("strtod",
                 llvm::Type::getDoubleTy(llvm_), {ptrTy(), ptrTy()});
             auto* endSlotTd = entryAlloca(ptrTy());
             llvm::Value* dvTd = builder_.CreateCall(
@@ -20395,7 +20395,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!strVal) return nullptr;
             llvm::StructType* dst = decimalStructType();
             llvm::AllocaInst* slotDec = entryAlloca(dst);
-            auto* fn = declareC("bz_decimal_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_decimal_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* okDec = builder_.CreateCall(fn, {strVal, slotDec}, "trydec.ok");
             // fix #2938 / §22.3: see Convert.TryToInt32 above. Note the
             // existing branch was `if (outAddrdec) { ... }` (the value
@@ -20729,8 +20729,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* signLen = builder_.CreateSelect(
                 isNeg, builder_.getInt64(1), builder_.getInt64(0));
             llvm::Value* len64 = builder_.CreateAdd(nDigits, signLen);
-            auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-            auto* memcpyFn = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+            auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
+            auto* memcpyFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
             llvm::Value* dataSz = builder_.CreateAdd(len64, builder_.getInt64(1));
             llvm::Value* dataCopy =
                 builder_.CreateCall(mallocFn, {dataSz}, "rd.data");
@@ -20822,7 +20822,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 lowerToLazyEnumerator(*call.args[itemsArgIdx].value, itElem);
             if (lazy) {
                 auto* toArr =
-                    declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+                    runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
                 arr = builder_.CreateCall(
                     toArr, {lazy, builder_.getInt64(8)}, "join.items");
                 matTemp = arr;
@@ -20854,7 +20854,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // #7425 transform helpers use), returning a fresh rc := 1 `bz.string`.
         // The elements and the separator are only READ (the join borrows them),
         // as before.
-        auto* joinFn = declareC("bz_str_join", ptrTy(), {ptrTy(), ptrTy()});
+        auto* joinFn = runtime_.declare("bz_str_join", ptrTy(), {ptrTy(), ptrTy()});
         llvm::Value* strObj = builder_.CreateCall(joinFn, {sep, arr}, "join.str");
         // fix #8648: "the separator [is] only READ" (above) — a +1 separator
         // is released now that its bytes are in the joined string.
@@ -20865,8 +20865,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // header + buffer, never the strings (no leak, no double-free). A no-op
         // when the items argument was lowered directly (matTemp == null).
         if (matTemp) {
-            auto* freeFn = declareC("bz_array_free",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+            auto* freeFn = runtime_.declare("bz_array_free",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(
                 freeFn, {matTemp, llvm::ConstantPointerNull::get(ptrTy())});
         }
@@ -21144,8 +21144,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!a || !b || !a->getType()->isPointerTy() ||
                 !b->getType()->isPointerTy())
                 return nullptr;
-            auto* cmpCpFn = declareC("bz_str_compare_cp", i32(),
-                                     {ptrTy(), ptrTy(), i32()});
+            auto* cmpCpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                             {ptrTy(), ptrTy(), i32()});
             return builder_.CreateCall(cmpCpFn, {a, b, builder_.getInt32(0)},
                                        "mm.strcmp");
         };
@@ -21615,7 +21615,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::AllocaInst* bSlot = entryAlloca(dst);
             builder_.CreateStore(a, aSlot);
             builder_.CreateStore(b, bSlot);
-            auto* cmpFn = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+            auto* cmpFn = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
             return builder_.CreateCall(cmpFn, {aSlot, bSlot}, "mm.deccmp");
         };
         // fix #7935 (stdlib §2.2, §2.6, §2.8, spec §14.2, v0.355): the
@@ -21670,7 +21670,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::AllocaInst* aSlot = slotOf(a);
             llvm::AllocaInst* bSlot = slotOf(b);
             if (!aSlot || !bSlot) return nullptr;
-            auto* cmpFn = declareC("bz_guid_compare", i32(), {ptrTy(), ptrTy()});
+            auto* cmpFn = runtime_.declare("bz_guid_compare", i32(), {ptrTy(), ptrTy()});
             return builder_.CreateCall(cmpFn, {aSlot, bSlot}, "mm.guidcmp");
         };
         // fix #7935 (spec §14.5, stdlib §2.2, v0.355): a `Guid` beside a
@@ -21925,9 +21925,9 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::AllocaInst* slot = entryAlloca(arg->getType());
                     llvm::AllocaInst* out = entryAlloca(arg->getType());
                     builder_.CreateStore(arg, slot);
-                    auto* negFn = declareC("bz_decimal_neg",
-                                           llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy(), ptrTy()});
+                    auto* negFn = runtime_.declare("bz_decimal_neg",
+                                                   llvm::Type::getVoidTy(llvm_),
+                                                   {ptrTy(), ptrTy()});
                     builder_.CreateCall(negFn, {slot, out});
                     llvm::Value* neg = builder_.CreateLoad(arg->getType(), out,
                                                            "abs.dec.neg");
@@ -22064,8 +22064,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::AllocaInst* slot = entryAlloca(arg->getType());
                     llvm::AllocaInst* out = entryAlloca(arg->getType());
                     builder_.CreateStore(arg, slot);
-                    auto* fn = declareC(fnName, llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy()});
+                    auto* fn = runtime_.declare(fnName, llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), ptrTy()});
                     builder_.CreateCall(fn, {slot, out});
                     return builder_.CreateLoad(arg->getType(), out,
                                                std::string(m) + ".dec.result");
@@ -22993,7 +22993,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // TimeSpan lowers to an i64 tick count (100-ns units) → ms = ticks / 10000
         // (same conversion as Task.Delay(TimeSpan) and CancelAfter above).
         if (m == "WithCancelAfter" && !call.args.empty()) {
-            auto* allocFn = declareC("bz_cts_alloc", ptrTy(), {});
+            auto* allocFn = runtime_.declare("bz_cts_alloc", ptrTy(), {});
             llvm::Value* src = builder_.CreateCall(allocFn, {}, "cts.wca");
             if (call.args[0].value) {
                 llvm::Value* span = lowerExpr(*call.args[0].value);
@@ -23002,7 +23002,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         span = builder_.CreateSExtOrTrunc(span, i64());
                     llvm::Value* ms = builder_.CreateSDiv(
                         span, builder_.getInt64(10000), "wca.ms");
-                    auto* fn = declareC("bz_cts_cancel_after",
+                    auto* fn = runtime_.declare("bz_cts_cancel_after",
                         llvm::Type::getVoidTy(llvm_), {ptrTy(), i64()});
                     builder_.CreateCall(fn, {src, ms});
                 }
@@ -23024,7 +23024,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                                 : nullptr;
             if (!a) a = llvm::ConstantPointerNull::get(ptrTy());
             if (!b) b = llvm::ConstantPointerNull::get(ptrTy());
-            auto* fn = declareC("bz_cts_create_linked", ptrTy(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_cts_create_linked", ptrTy(), {ptrTy(), ptrTy()});
             return builder_.CreateCall(fn, {a, b}, "cts.linked");
         }
         // §30.8 / stdlib §6.1 (v0.173, #810): CreateLinkedAll(parents) — the same
@@ -23034,7 +23034,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "CreateLinkedAll" && call.args.size() == 1 && call.args[0].value) {
             llvm::Value* arr = lowerExpr(*call.args[0].value);
             if (!arr) return nullptr;
-            auto* fn = declareC("bz_cts_create_linked_all", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_cts_create_linked_all", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {arr}, "cts.linkedall");
         }
     }
@@ -23043,10 +23043,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     // StartNew() allocates a new Stopwatch and immediately starts it.
     if (cls == "Stopwatch") {
         if (m == "StartNew" && call.args.empty()) {
-            auto* allocFn = declareC("bz_stopwatch_alloc", ptrTy(), {});
+            auto* allocFn = runtime_.declare("bz_stopwatch_alloc", ptrTy(), {});
             llvm::Value* sw = builder_.CreateCall(allocFn, {}, "sw.new");
-            auto* startFn = declareC("bz_stopwatch_start",
-                                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* startFn = runtime_.declare("bz_stopwatch_start",
+                                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(startFn, {sw});
             return sw;
         }
@@ -23089,8 +23089,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 llvm::Value* mv = lowerExpr(*call.args[dMsg].value);
                 if (mv && mv->getType()->isPointerTy()) msgPtr = mv;
             }
-            auto* failFn = declareC("bz_debug_assert_fail",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* failFn = runtime_.declare("bz_debug_assert_fail",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(failFn, {msgPtr});
             builder_.CreateUnreachable();
             builder_.SetInsertPoint(okBB);
@@ -23115,8 +23115,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                              isUserMethodObjectStringReturnCall(
                                  call.args[0].value.get()));
             if (!msgPtr) msgPtr = llvm::ConstantPointerNull::get(ptrTy());
-            auto* wlFn = declareC("bz_debug_writeline",
-                                  llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* wlFn = runtime_.declare("bz_debug_writeline",
+                                          llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(wlFn, {msgPtr});
             // #1031 (sibling): Debug.WriteLine is special-lowered and bypasses the
             // normal call-arg disposal, so a fresh +1 string argument ($"..." /
@@ -23176,13 +23176,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     auto vit = builtinVtable_.find("OperationCanceledException");
                     if (vit != builtinVtable_.end())
                         oceVtable = builder_.CreateBitCast(vit->second, ptrTy());
-                    auto* delayFn = declareC("bz_task_delay_cancelable",
-                                             ptrTy(), {i64(), ptrTy(), ptrTy()});
+                    auto* delayFn = runtime_.declare("bz_task_delay_cancelable",
+                                                     ptrTy(), {i64(), ptrTy(), ptrTy()});
                     return builder_.CreateCall(delayFn,
                         {ms, tokArg, oceVtable}, "task.delay.cancel");
                 }
             }
-            auto* delayFn = declareC("bz_task_delay", ptrTy(), {i64()});
+            auto* delayFn = runtime_.declare("bz_task_delay", ptrTy(), {i64()});
             return builder_.CreateCall(delayFn, {ms}, "task.delay");
         }
         // stdlib §6.7 (`FromResult`): Task.FromResult<T>(value: T): Task<T>.
@@ -23223,8 +23223,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // own.
                 const int32_t argCarriesRef =
                     isPlusOneStringProducer(call.args[0].value.get()) ? 1 : 0;
-                auto* fromResultStrFn = declareC("bz_task_from_result_str",
-                                                 ptrTy(), {ptrTy(), i32()});
+                auto* fromResultStrFn = runtime_.declare("bz_task_from_result_str",
+                                                         ptrTy(), {ptrTy(), i32()});
                 return builder_.CreateCall(
                     fromResultStrFn,
                     {val, llvm::ConstantInt::get(i32(), argCarriesRef)},
@@ -23236,8 +23236,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateStore(val, slot);
             int64_t sz = static_cast<int64_t>(
                 module_->getDataLayout().getTypeAllocSize(valTy));
-            auto* fromResultFn = declareC("bz_task_from_result",
-                                          ptrTy(), {ptrTy(), i64()});
+            auto* fromResultFn = runtime_.declare("bz_task_from_result",
+                                                  ptrTy(), {ptrTy(), i64()});
             return builder_.CreateCall(fromResultFn,
                 {builder_.CreateBitCast(slot, ptrTy()),
                  builder_.getInt64(sz)},
@@ -23267,8 +23267,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateStore(val, slot);
             int64_t sz = static_cast<int64_t>(
                 module_->getDataLayout().getTypeAllocSize(ptrTy()));
-            auto* fromResultFn = declareC("bz_task_from_result",
-                                          ptrTy(), {ptrTy(), i64()});
+            auto* fromResultFn = runtime_.declare("bz_task_from_result",
+                                                  ptrTy(), {ptrTy(), i64()});
             return builder_.CreateCall(fromResultFn,
                 {builder_.CreateBitCast(slot, ptrTy()),
                  builder_.getInt64(sz)},
@@ -23281,12 +23281,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "FromException" && !call.args.empty() && call.args[0].value) {
             llvm::Value* exc = lowerExpr(*call.args[0].value);
             if (!exc) return nullptr;
-            auto* allocFn = declareC("bz_task_alloc", ptrTy(), {});
+            auto* allocFn = runtime_.declare("bz_task_alloc", ptrTy(), {});
             llvm::Value* task =
                 builder_.CreateCall(allocFn, {}, "task.fromexc");
-            auto* faultFn = declareC("bz_task_complete_error_obj",
-                                     llvm::Type::getVoidTy(llvm_),
-                                     {ptrTy(), ptrTy()});
+            auto* faultFn = runtime_.declare("bz_task_complete_error_obj",
+                                             llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy(), ptrTy()});
             builder_.CreateCall(faultFn, {task, exc});
             return task;
         }
@@ -23300,16 +23300,16 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             auto vit = builtinVtable_.find("OperationCanceledException");
             if (vit != builtinVtable_.end())
                 oceVtable = builder_.CreateBitCast(vit->second, ptrTy());
-            auto* callocFn = declareC("calloc", ptrTy(), {i64(), i64()});
+            auto* callocFn = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
             llvm::Value* oce = builder_.CreateCall(
                 callocFn, {builder_.getInt64(1), builder_.getInt64(kExcObjSize)}, "oce");
             builder_.CreateStore(oceVtable, oce);  // slot 0 = vtable
-            auto* allocFn = declareC("bz_task_alloc", ptrTy(), {});
+            auto* allocFn = runtime_.declare("bz_task_alloc", ptrTy(), {});
             llvm::Value* task =
                 builder_.CreateCall(allocFn, {}, "task.fromcancel");
-            auto* faultFn = declareC("bz_task_complete_error_obj",
-                                     llvm::Type::getVoidTy(llvm_),
-                                     {ptrTy(), ptrTy()});
+            auto* faultFn = runtime_.declare("bz_task_complete_error_obj",
+                                             llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy(), ptrTy()});
             builder_.CreateCall(faultFn, {task, oce});
             return task;
         }
@@ -23420,8 +23420,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* result;
             if (isTyped) {
                 // Task.WhenAll<T>: collect results into Array<T>.
-                auto* whenAllResFn = declareC("bz_task_when_all_results",
-                                              ptrTy(), {ptrTy(), i64()});
+                auto* whenAllResFn = runtime_.declare("bz_task_when_all_results",
+                                                      ptrTy(), {ptrTy(), i64()});
                 result = builder_.CreateCall(whenAllResFn,
                     {arr, builder_.getInt64(elemSz)},
                     "task.when_all_results");
@@ -23450,7 +23450,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // mint AND make the awaiting binding a §30.5 borrow-pin
                 // (usingVarSourceIsBorrow) so exactly one reclaim survives.
             } else {
-                auto* whenAllFn = declareC("bz_task_when_all", ptrTy(), {ptrTy()});
+                auto* whenAllFn = runtime_.declare("bz_task_when_all", ptrTy(), {ptrTy()});
                 result = builder_.CreateCall(whenAllFn, {arr}, "task.when_all");
             }
             // #1616: free a literal temp array synchronously, right after the
@@ -23495,14 +23495,14 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // never complete, and the misuse is local)." Guard before calling
             // into the runtime, which otherwise has no input to wait on.
             {
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
                 llvm::Value* len =
                     builder_.CreateCall(lenFn, {arr}, "whenany.len");
                 llvm::Value* isEmpty =
                     builder_.CreateICmpEQ(len, builder_.getInt64(0));
                 emitGuardThrow(isEmpty, "ArgumentException");
             }
-            auto* whenAnyFn = declareC("bz_task_when_any", ptrTy(), {ptrTy()});
+            auto* whenAnyFn = runtime_.declare("bz_task_when_any", ptrTy(), {ptrTy()});
             llvm::Value* result =
                 builder_.CreateCall(whenAnyFn, {arr}, "task.when_any");
             if (isLiteralTemp) freeTaskArrayArgTemp(arr);
@@ -23520,8 +23520,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "WhenAllOwned" && !call.args.empty() && call.args[0].value) {
             llvm::Value* arr = lowerExpr(*call.args[0].value);
             if (!arr) return nullptr;
-            auto* whenAllOwnedFn = declareC("bz_task_when_all_owned",
-                                            ptrTy(), {ptrTy()});
+            auto* whenAllOwnedFn = runtime_.declare("bz_task_when_all_owned",
+                                                    ptrTy(), {ptrTy()});
             return builder_.CreateCall(whenAllOwnedFn, {arr},
                                        "task.when_all_owned");
         }
@@ -23557,8 +23557,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     isTyped = 1;
                 }
             }
-            auto* whenEachFn = declareC("bz_task_when_each_init_borrowing",
-                                        ptrTy(), {ptrTy(), i32()});
+            auto* whenEachFn = runtime_.declare("bz_task_when_each_init_borrowing",
+                                                ptrTy(), {ptrTy(), i32()});
             llvm::Value* result = builder_.CreateCall(
                 whenEachFn, {arr, builder_.getInt32(isTyped)},
                 "task.when_each");
@@ -23602,8 +23602,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             taskTy->genericArgs[0], /*owningFamily=*/true);
                 }
             }
-            auto* whenEachOwnedFn = declareC("bz_task_when_each_init_owning",
-                                              ptrTy(), {ptrTy(), ptrTy()});
+            auto* whenEachOwnedFn = runtime_.declare("bz_task_when_each_init_owning",
+                                                      ptrTy(), {ptrTy(), ptrTy()});
             return builder_.CreateCall(whenEachOwnedFn, {arr, resultDisposer},
                                        "task.when_each_owned");
         }
@@ -23613,8 +23613,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         if (m == "FireAndForget" && !call.args.empty() && call.args[0].value) {
             llvm::Value* task = lowerExpr(*call.args[0].value);
             if (!task) return nullptr;
-            auto* fafFn = declareC("bz_task_fire_and_forget",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fafFn = runtime_.declare("bz_task_fire_and_forget",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fafFn, {task});
             // §30.10 / §28.3 (#1890): the `owned` parameter transfers ownership
             // of the task to the runtime, which fires-and-forgets it here. When
@@ -23816,8 +23816,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     return llvm::ConstantPointerNull::get(ptrTy());
                 return vit->second;
             };
-            auto* fn = declareC("bz_decimal_parse", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_decimal_parse", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {win.str, slot, getOVEVtable(), getFEVtable()});
             emitPendingCheck();  // per fix #521: runtime sets bz_exc on parse failure
             // Release the materialized window on the normal (non-throw) exit.
@@ -23856,8 +23856,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // materialized window directly.
             auto win = parseWindow(strVal);
             llvm::AllocaInst* slot = makeDecSlot();
-            auto* fn = declareC("bz_decimal_try_parse", i32(),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_decimal_try_parse", i32(),
+                                        {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(fn, {win.str, slot}, "dec.tryp.ok");
             // Write the result into the out parameter. // fix #2938 / §22.3
             // The pre-fix branch was `if (outAddr)`, which silently dropped
@@ -23979,7 +23979,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
                 return nullptr;
             }
-            auto* strcasecmpFn = declareC("strcasecmp", i32(), {ptrTy(), ptrTy()});
+            auto* strcasecmpFn = runtime_.declare("strcasecmp", i32(), {ptrTy(), ptrTy()});
             llvm::Constant* trueStr = llvm::ConstantDataArray::getString(llvm_, "true", true);
             unsigned tid = stringLiteralIdx_++;
             auto* trueGV = new llvm::GlobalVariable(*module_, trueStr->getType(), true,
@@ -24027,7 +24027,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // Guid.NewGuid() — fill a Guid from OS entropy (RFC 4122 v4).
         if (m == "NewGuid" && call.args.empty()) {
             llvm::AllocaInst* slot = makeGuidSlot();
-            auto* fn = declareC("bz_guid_new", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_guid_new", llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {slot});
             return builder_.CreateLoad(gst, slot, "guid.new");
         }
@@ -24061,7 +24061,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             llvm::AllocaInst* slot = makeGuidSlot();
-            auto* fn = declareC("bz_guid_parse", i32(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_guid_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(fn, {strVal, slot}, "guid.parse.ok");
             // fix #1998 / §28.3 "Unbound owned temporaries" / §4.6 / §28.9
             // (v0.226): Guid.Parse takes its `s: string` argument by BORROW —
@@ -24129,7 +24129,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             }
             // If the out slot is not a guid-struct slot (different elem type),
             // use our own slot and copy.  Normally outAddr is already the right size.
-            auto* fn = declareC("bz_guid_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_guid_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(fn, {strVal, outAddr}, "guid.tryp.ok");
             // fix #1998 / §28.3 "Unbound owned temporaries" / §4.6 / §28.9
             // (v0.226): same producer-temp-consumed-only-by-a-borrow-parameter
@@ -24161,7 +24161,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             llvm::AllocaInst* slot = makeGuidSlot();
-            auto* fn = declareC("bz_guid_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_guid_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(fn, {strVal, slot}, "guid.pon.ok");
             // fix #1998 / §28.3: the `s: string` parameter is a BORROW, so a
             // fresh +1 string producer argument is released here (the same
@@ -24247,19 +24247,19 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         K8RecvTemp{arrSlot, currentFn_, "Array"});
                 }
             }
-            auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(lenFn, {arr}, "guid.fb.len");
             emitGuardThrow(
                 builder_.CreateICmpNE(len, builder_.getInt64(16), "guid.fb.bad"),
                 "ArgumentException");
-            auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                   {ptrTy(), i64(), i64()});
+            auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                           {ptrTy(), i64(), i64()});
             llvm::Value* bytesPtr = builder_.CreateCall(
                 ptrFn, {arr, builder_.getInt64(0), builder_.getInt64(1)},
                 "guid.fb.ptr");
             llvm::AllocaInst* slot = makeGuidSlot();
-            auto* fn = declareC("bz_guid_from_bytes",
-                                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_guid_from_bytes",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {bytesPtr, slot});
             return builder_.CreateLoad(gst, slot, "guid.frombytes");
         }
@@ -24272,20 +24272,20 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     if (cls == "DateTime") {
         // Static properties: Now / UtcNow / Today.
         if (m == "Now" && call.args.empty()) {
-            auto* fn = declareC("bz_datetime_now_ticks", i64(), {});
+            auto* fn = runtime_.declare("bz_datetime_now_ticks", i64(), {});
             // per stdlib §2.5 (#7716): Now is a Local value.
             return dtCompose(builder_.CreateCall(fn, {}, "dt.now"),
                              dtKindBitsConst(2));
         }
         if (m == "UtcNow" && call.args.empty()) {
-            auto* fn = declareC("bz_datetime_utcnow_ticks", i64(), {});
+            auto* fn = runtime_.declare("bz_datetime_utcnow_ticks", i64(), {});
             // per stdlib §2.5 (#7716): UtcNow is a Utc value.
             return dtCompose(builder_.CreateCall(fn, {}, "dt.utcnow"),
                              dtKindBitsConst(1));
         }
         // Today = date part of Now (zero the time components).
         if (m == "Today" && call.args.empty()) {
-            auto* fn = declareC("bz_datetime_now_ticks", i64(), {});
+            auto* fn = runtime_.declare("bz_datetime_now_ticks", i64(), {});
             llvm::Value* t = builder_.CreateCall(fn, {}, "dt.today.ticks");
             // Truncate to day boundary: t / TICKS_PER_DAY * TICKS_PER_DAY.
             llvm::Value* tpd = builder_.getInt64(864000000000LL);
@@ -24376,8 +24376,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 return nullptr;
             // Call bz_datetime_try_parse(str_p, &out_ticks) to validate+get ticks.
             auto* ticksSlot = entryAlloca(i64());
-            auto* tryFn = declareC("bz_datetime_try_parse", i32(),
-                                   {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(),
+                                           {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, ticksSlot},
                                                   "dt.parse.ok");
             llvm::Value* failed =
@@ -24412,8 +24412,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
                 return nullptr;
             }
-            auto* tryFn = declareC("bz_datetime_try_parse", i32(),
-                                   {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(),
+                                           {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, outAddr},
                                                   "dt.tryp.ok");
             // fix #2938 / §22.3: flush any bracket on the normal-return edge.
@@ -24439,7 +24439,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             auto* ticksSlot = entryAlloca(i64());
-            auto* tryFn = declareC("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, ticksSlot}, "dt.pon.ok");
             // fix #1998 / §28.3: the `s: string` parameter is a BORROW, so a
             // fresh +1 string producer argument is released here (the same
@@ -24471,7 +24471,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 sec = isUnsignedTargetExpr(*call.args[0].value)
                           ? builder_.CreateZExt(sec, i64())
                           : builder_.CreateSExt(sec, i64());
-            auto* fn = declareC("bz_datetime_from_unix_seconds", i64(), {i64()});
+            auto* fn = runtime_.declare("bz_datetime_from_unix_seconds", i64(), {i64()});
             // per stdlib §2.5 (#7716): FromUnixTimeSeconds produces Kind = Utc.
             return dtCompose(builder_.CreateCall(fn, {sec}, "dt.fromux"),
                              dtKindBitsConst(1));
@@ -24598,9 +24598,9 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         llvm::Value* len64 = loadStringLen(s);
         // Create a temp buffer of len+1 bytes
         llvm::Value* bufLen = builder_.CreateAdd(len64, builder_.getInt64(1));
-        auto* fn = declareC("malloc", ptrTy(), {i64()});
+        auto* fn = runtime_.declare("malloc", ptrTy(), {i64()});
         llvm::Value* buf = builder_.CreateCall(fn, {bufLen});
-        auto* mcpFn = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+        auto* mcpFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
         builder_.CreateCall(mcpFn, {buf, data, len64});
         // NUL-terminate
         llvm::Value* nul = builder_.CreateGEP(
@@ -24643,8 +24643,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     // kept it, so the compiler must.
     auto freeCStr = [&](llvm::Value* p) {
         if (!p) return;
-        auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy()});
+        auto* freeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy()});
         builder_.CreateCall(freeFn, {p});
     };
     auto ptrToStr = [&](llvm::Value* ptr, llvm::Value* lenVal) -> llvm::Value* {
@@ -24733,7 +24733,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_file_exists", i1(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_file_exists", i1(), {ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {path});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(path);
@@ -24743,7 +24743,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_file_delete", i1(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_file_delete", i1(), {ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {path});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(path);
@@ -24777,8 +24777,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             auto* outSlot = entryAlloca(ptrTy());
             auto* lenSlot = entryAlloca(i64());
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_file_read_all_text", i32(),
-                                {ptrTy(), ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_file_read_all_text", i32(),
+                                        {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {path, outSlot, lenSlot});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             // The RESULT is a different ownership: `bz_file_read_all_text`
@@ -24796,7 +24796,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_file_read_all_lines", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_file_read_all_lines", ptrTy(), {ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {path}, "lines.arr");
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(path);
@@ -24815,8 +24815,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!path || !text) return nullptr;
             auto [td, tl] = loadBzString(text);
             llvm::Value* pathC = strToPath(path);
-            auto* fn = declareC("bz_file_write_all_text", i32(),
-                                {ptrTy(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_file_write_all_text", i32(),
+                                        {ptrTy(), ptrTy(), i64()});
             llvm::Value* r = builder_.CreateCall(fn, {pathC, td, tl});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(pathC);
@@ -24832,8 +24832,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!path || !text) return nullptr;
             auto [td, tl] = loadBzString(text);
             llvm::Value* pathC = strToPath(path);
-            auto* fn = declareC("bz_file_append_all_text", i32(),
-                                {ptrTy(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_file_append_all_text", i32(),
+                                        {ptrTy(), ptrTy(), i64()});
             llvm::Value* r = builder_.CreateCall(fn, {pathC, td, tl});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(pathC);
@@ -24844,7 +24844,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_file_read_all_bytes_arr", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_file_read_all_bytes_arr", ptrTy(), {ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {path}, "bytes.arr");
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(path);
@@ -24898,13 +24898,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 llvm::Value* start = builder_.CreateZExt(spanStart(contents), i64());
                 llvm::Value* slen  = builder_.CreateZExt(spanLength(contents), i64());
                 // data ptr = arr->data + start (elem_size=1 for byte)
-                auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-                auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+                auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+                auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
                 (void)lenFn;  // used for bounds in production; skip check here
                 llvm::Value* dataPtr = builder_.CreateCall(ptrFn,
                     {src, start, builder_.getInt64(1)}, "span.data");
-                auto* fn = declareC("bz_file_write_all_bytes", i32(),
-                                    {ptrTy(), ptrTy(), i64()});
+                auto* fn = runtime_.declare("bz_file_write_all_bytes", i32(),
+                                            {ptrTy(), ptrTy(), i64()});
                 llvm::Value* r = builder_.CreateCall(fn, {pathC, dataPtr, slen});
                 // fix #8016: the C-string copy is ours — the runtime only read it.
                 freeCStr(pathC);
@@ -24918,8 +24918,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // failure this call form has always produced for an argument
             // outside the three documented types (MEASURED: `bezelc: codegen
             // error: IR verification failed`) — never a silent miscompile.
-            auto* fn = declareC("bz_file_write_all_bytes_arr", i32(),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_file_write_all_bytes_arr", i32(),
+                                        {ptrTy(), ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {pathC, contents});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(pathC);
@@ -24938,8 +24938,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* arr  = v[1];
             if (!path || !arr) return nullptr;
             llvm::Value* pathC = strToPath(path);
-            auto* fn = declareC("bz_file_write_all_lines", i32(),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_file_write_all_lines", i32(),
+                                        {ptrTy(), ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {pathC, arr});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(pathC);
@@ -24963,8 +24963,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!src || !dst || !over) return nullptr;
             llvm::Value* srcC = strToPath(src);
             llvm::Value* dstC = strToPath(dst);
-            auto* fn = declareC("bz_file_copy", i32(),
-                                {ptrTy(), ptrTy(), i1()});
+            auto* fn = runtime_.declare("bz_file_copy", i32(),
+                                        {ptrTy(), ptrTy(), i1()});
             llvm::Value* r = builder_.CreateCall(fn, {srcC, dstC, over});
             // fix #8016: BOTH C-string copies are ours — the runtime only read
             // them (`bz_file_copy` copies the source out before it unlinks).
@@ -24985,7 +24985,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!src || !dst) return nullptr;
             llvm::Value* srcC = strToPath(src);
             llvm::Value* dstC = strToPath(dst);
-            auto* fn = declareC("bz_file_move", i32(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_file_move", i32(), {ptrTy(), ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {srcC, dstC});
             // fix #8016: BOTH C-string copies are ours — the runtime only read
             // them (`bz_file_move` renames, it does not keep the paths).
@@ -25003,7 +25003,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_dir_exists", i1(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_dir_exists", i1(), {ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {path});
             // fix #8016: the C-string copy is ours — the runtime only read it.
             freeCStr(path);
@@ -25013,7 +25013,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_dir_create", i32(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_dir_create", i32(), {ptrTy()});
             llvm::Value* r = builder_.CreateCall(fn, {path});
             // fix #8016: the C-string copy is ours — the runtime only read it
             // (`bz_dir_create` `strdup`s the path into its own scratch).
@@ -25036,7 +25036,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* recursive = builder_.getFalse();
             if (v[1]) recursive = v[1];
             llvm::Value* path = strToPath(s);
-            auto* fn = declareC("bz_dir_delete", i32(), {ptrTy(), i1()});
+            auto* fn = runtime_.declare("bz_dir_delete", i32(), {ptrTy(), i1()});
             llvm::Value* r = builder_.CreateCall(fn, {path, recursive});
             // fix #8016: the C-string copy is ours — the runtime only read it
             // (`bz_dir_delete` copies the path into its own 4 KiB scratch
@@ -25054,7 +25054,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             auto* cntSlotG = entryAlloca(i64());
-            auto* getFilesFn = declareC(fnName, ptrTy(), {ptrTy(), ptrTy()});
+            auto* getFilesFn = runtime_.declare(fnName, ptrTy(), {ptrTy(), ptrTy()});
             // Returns char** (array of NUL-terminated paths)
             llvm::Value* pathC = strToPath(s);
             llvm::Value* rawArr = builder_.CreateCall(getFilesFn,
@@ -25064,15 +25064,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // `strdup`).
             freeCStr(pathC);
             llvm::Value* cnt = builder_.CreateLoad(i64(), cntSlotG);
-            auto* allocFn3 = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+            auto* allocFn3 = runtime_.declare("bz_array_alloc", ptrTy(), {i64(), i64()});
             llvm::Value* result = builder_.CreateCall(allocFn3,
                 {builder_.getInt64(8), cnt});
-            auto* addFn3 = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy(), i64()});
-            auto* strlenFn3 = declareC("strlen", i64(), {ptrTy()});
-            auto* mallocFn3 = declareC("malloc", ptrTy(), {i64()});
-            auto* memcpyFn3 = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
-            auto* callocFn4 = declareC("calloc", ptrTy(), {i64(), i64()});
+            auto* addFn3 = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy(), i64()});
+            auto* strlenFn3 = runtime_.declare("strlen", i64(), {ptrTy()});
+            auto* mallocFn3 = runtime_.declare("malloc", ptrTy(), {i64()});
+            auto* memcpyFn3 = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+            auto* callocFn4 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
             auto* i8Ty3 = llvm::Type::getInt8Ty(llvm_);
             uint64_t strSz3 = module_->getDataLayout().getTypeAllocSize(stringType());
             auto* idxSlotG = entryAlloca(i64());
@@ -25196,14 +25196,14 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* s = lowerExpr(*call.args[0].value);
             if (!s) return nullptr;
             llvm::Value* p = strToPath(s);
-            auto* fn = declareC(fnName, ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare(fnName, ptrTy(), {ptrTy()});
             llvm::Value* result = builder_.CreateCall(fn, {p});
             // (A) the C-string copy is ours: the runtime copied out of it.
             freeCStr(p);
             // (B) the argument's own +1, if it was a producer.
             releaseProducerArg(call.args[0].value.get(), s);
             // result is a malloc'd C string; compute its length via strlen
-            auto* strl = declareC("strlen", i64(), {ptrTy()});
+            auto* strl = runtime_.declare("strlen", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(strl, {result});
             // The result becomes the string's DATA buffer (ptrToStr stores it
             // in field 0), so the string OWNS it and `bz_string_release` frees
@@ -25235,7 +25235,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             if (!a || !b) return nullptr;
             llvm::Value* pa = strToPath(a);
             llvm::Value* pb = strToPath(b);
-            auto* fn = declareC("bz_path_combine", ptrTy(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_path_combine", ptrTy(), {ptrTy(), ptrTy()});
             llvm::Value* result = builder_.CreateCall(fn, {pa, pb});
             // (A) both C-string copies are ours.
             freeCStr(pa);
@@ -25251,7 +25251,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 releaseProducerArg(aE, a);
                 releaseProducerArg(bE, b);
             }
-            auto* strl = declareC("strlen", i64(), {ptrTy()});
+            auto* strl = runtime_.declare("strlen", i64(), {ptrTy()});
             llvm::Value* len = builder_.CreateCall(strl, {result});
             // The result becomes the string's DATA buffer (ptrToStr stores it
             // in field 0), so the string OWNS it and `bz_string_release` frees
@@ -25279,8 +25279,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     if (!rng) return nullptr;
                     const auto& mname = ma2->member;
                     if (mname == "Next" && call.args.empty()) {
-                        auto* fn = declareC("bz_random_next_int", i32(),
-                                            {ptrTy(), i32(), i32()});
+                        auto* fn = runtime_.declare("bz_random_next_int", i32(),
+                                                    {ptrTy(), i32(), i32()});
                         return builder_.CreateCall(fn,
                             {rng, builder_.getInt32(0),
                              builder_.getInt32(2147483647)});
@@ -25299,8 +25299,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             builder_.CreateICmpSLT(
                                 hi, llvm::ConstantInt::get(hi->getType(), 0)),
                             "ArgumentOutOfRangeException");
-                        auto* fn = declareC("bz_random_next_int", i32(),
-                                            {ptrTy(), i32(), i32()});
+                        auto* fn = runtime_.declare("bz_random_next_int", i32(),
+                                                    {ptrTy(), i32(), i32()});
                         return builder_.CreateCall(fn,
                             {rng, builder_.getInt32(0), hi});
                     }
@@ -25315,23 +25315,23 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         if (!lo || !hi) return nullptr;
                         emitGuardThrow(builder_.CreateICmpSGT(lo, hi),
                                        "ArgumentOutOfRangeException");
-                        auto* fn = declareC("bz_random_next_int", i32(),
-                                            {ptrTy(), i32(), i32()});
+                        auto* fn = runtime_.declare("bz_random_next_int", i32(),
+                                                    {ptrTy(), i32(), i32()});
                         return builder_.CreateCall(fn, {rng, lo, hi});
                     }
                     if (mname == "NextDouble" && call.args.empty()) {
-                        auto* fn = declareC("bz_random_next_double",
-                                            llvm::Type::getDoubleTy(llvm_), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_random_next_double",
+                                                    llvm::Type::getDoubleTy(llvm_), {ptrTy()});
                         return builder_.CreateCall(fn, {rng});
                     }
                     // per stdlib §2.7 / #1359: NextInt64() → long.
                     if (mname == "NextInt64" && call.args.empty()) {
-                        auto* fn = declareC("bz_random_next_long", i64(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_random_next_long", i64(), {ptrTy()});
                         return builder_.CreateCall(fn, {rng}, "rng.i64");
                     }
                     // per stdlib §2.7 / #1359: NextBoolean() → bool.
                     if (mname == "NextBoolean" && call.args.empty()) {
-                        auto* fn = declareC("bz_random_next_bool", i32(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_random_next_bool", i32(), {ptrTy()});
                         llvm::Value* r = builder_.CreateCall(fn, {rng}, "rng.b");
                         return builder_.CreateICmpNE(r, builder_.getInt32(0), "rng.bool");
                     }
@@ -25340,16 +25340,16 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         llvm::Value* arr = lowerExpr(*call.args[0].value);
                         if (!arr) return nullptr;
                         // Get array length and data pointer.
-                        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-                        auto* ptrFn = declareC("bz_array_ptr_at", ptrTy(),
-                                               {ptrTy(), i64(), i64()});
+                        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+                        auto* ptrFn = runtime_.declare("bz_array_ptr_at", ptrTy(),
+                                                       {ptrTy(), i64(), i64()});
                         llvm::Value* arrLen = builder_.CreateCall(lenFn, {arr}, "rng.arrlen");
                         llvm::Value* arrPtr = builder_.CreateCall(
                             ptrFn, {arr, builder_.getInt64(0), builder_.getInt64(1)},
                             "rng.arrptr");
-                        auto* fn = declareC("bz_random_next_bytes",
-                                            llvm::Type::getVoidTy(llvm_),
-                                            {ptrTy(), ptrTy(), i64()});
+                        auto* fn = runtime_.declare("bz_random_next_bytes",
+                                                    llvm::Type::getVoidTy(llvm_),
+                                                    {ptrTy(), ptrTy(), i64()});
                         builder_.CreateCall(fn, {rng, arrPtr, arrLen});
                         return nullptr;  // unit
                     }
@@ -25373,19 +25373,19 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     if (!sw) return nullptr;
                     const auto& mname = ma2->member;
                     if (mname == "Start" && call.args.empty()) {
-                        auto* fn = declareC("bz_stopwatch_start",
+                        auto* fn = runtime_.declare("bz_stopwatch_start",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {sw});
                         return nullptr;
                     }
                     if (mname == "Stop" && call.args.empty()) {
-                        auto* fn = declareC("bz_stopwatch_stop",
+                        auto* fn = runtime_.declare("bz_stopwatch_stop",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {sw});
                         return nullptr;
                     }
                     if (mname == "Reset" && call.args.empty()) {
-                        auto* fn = declareC("bz_stopwatch_reset",
+                        auto* fn = runtime_.declare("bz_stopwatch_reset",
                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                         builder_.CreateCall(fn, {sw});
                         return nullptr;
@@ -25506,10 +25506,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         auto stagedSpanCall = [&](sema::MethodSymbol* ms, llvm::Value* obj,
                                   llvm::Value* src, llvm::Value* start,
                                   llvm::Value* len) -> llvm::Value* {
-            auto* stageFn = declareC("bz_stream_span_stage", ptrTy(),
-                                     {ptrTy(), i32(), i32(), i32()});
-            auto* relFn = declareC("bz_stream_span_release",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* stageFn = runtime_.declare("bz_stream_span_stage", ptrTy(),
+                                             {ptrTy(), i32(), i32(), i32()});
+            auto* relFn = runtime_.declare("bz_stream_span_release",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
             llvm::Value* tmp = builder_.CreateCall(
                 stageFn, {src, start, len, builder_.getInt32(isRead ? 0 : 1)},
                 "strm.stage");
@@ -25528,8 +25528,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             unwindTarget_ = savedUT;
             if (isRead) {
                 if (!r || !r->getType()->isIntegerTy(32)) return nullptr;
-                auto* unFn = declareC("bz_stream_span_unstage", i32(),
-                                      {ptrTy(), ptrTy(), i32(), i32(), i32()});
+                auto* unFn = runtime_.declare("bz_stream_span_unstage", i32(),
+                                              {ptrTy(), ptrTy(), i32(), i32(), i32()});
                 return builder_.CreateCall(unFn, {tmp, src, start, len, r},
                                            "strm.span.n");
             }
@@ -25681,8 +25681,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 notFsBB);
             builder_.SetInsertPoint(fsBB);
             if (isRead) {
-                auto* fn = declareC("bz_filestream_read", i64(),
-                                    {ptrTy(), ptrTy(), i32(), i32()});
+                auto* fn = runtime_.declare("bz_filestream_read", i64(),
+                                            {ptrTy(), ptrTy(), i32(), i32()});
                 llvm::Value* n =
                     builder_.CreateCall(fn, {obj, buf, off, cnt}, "strm.fs.read");
                 // The windowed form's Count-window guard (§7.1, #1375); a
@@ -25693,8 +25693,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                    "IndexOutOfRangeException");
                 finishArm(builder_.CreateTrunc(n, i32(), "strm.fs.n"));
             } else {
-                auto* fn = declareC("bz_filestream_write", i32(),
-                                    {ptrTy(), ptrTy(), i32(), i32()});
+                auto* fn = runtime_.declare("bz_filestream_write", i32(),
+                                            {ptrTy(), ptrTy(), i32(), i32()});
                 llvm::Value* st =
                     builder_.CreateCall(fn, {obj, buf, off, cnt}, "strm.fs.write");
                 // Only the -1 (window) status raises; -2 is swallowed exactly
@@ -25736,8 +25736,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // it (the #5124 residual); that receiver fails loudly with a
             // message instead of running a wrong body or inventing a result.
             builder_.CreateCall(
-                declareC("bz_debug_assert_fail", llvm::Type::getVoidTy(llvm_),
-                         {ptrTy()}),
+                runtime_.declare("bz_debug_assert_fail", llvm::Type::getVoidTy(llvm_),
+                                 {ptrTy()}),
                 {lowerStringLiteralConst(
                     "\"`Stream." + std::string(ma2->member) +
                         "` reached a `Stream` subclass this call site does "
@@ -25790,8 +25790,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::Value* cnt = argI32(2);
                     if (!buf || !off || !cnt) return nullptr;
                     if (mname == "Read") {
-                        auto* fn = declareC("bz_filestream_read", i64(),
-                                            {ptrTy(), ptrTy(), i32(), i32()});
+                        auto* fn = runtime_.declare("bz_filestream_read", i64(),
+                                                    {ptrTy(), ptrTy(), i32(), i32()});
                         llvm::Value* n =
                             builder_.CreateCall(fn, {fs, buf, off, cnt}, "fs.read");
                         emitGuardThrow(
@@ -25799,8 +25799,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             "IndexOutOfRangeException");
                         return builder_.CreateTrunc(n, i32(), "fs.read.n");
                     }
-                    auto* fn = declareC("bz_filestream_write", i32(),
-                                        {ptrTy(), ptrTy(), i32(), i32()});
+                    auto* fn = runtime_.declare("bz_filestream_write", i32(),
+                                                {ptrTy(), ptrTy(), i32(), i32()});
                     llvm::Value* st =
                         builder_.CreateCall(fn, {fs, buf, off, cnt}, "fs.write");
                     // Only the -1 (window) status raises. The -2 short/failed
@@ -25837,19 +25837,19 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::Value* off = spanStart(sp);
                     llvm::Value* cnt = spanLength(sp);
                     if (mname == "Read") {
-                        auto* fn = declareC("bz_filestream_read", i64(),
-                                            {ptrTy(), ptrTy(), i32(), i32()});
+                        auto* fn = runtime_.declare("bz_filestream_read", i64(),
+                                                    {ptrTy(), ptrTy(), i32(), i32()});
                         llvm::Value* n = builder_.CreateCall(
                             fn, {fs, src, off, cnt}, "fs.read.span");
                         return builder_.CreateTrunc(n, i32(), "fs.read.span.n");
                     }
-                    auto* fn = declareC("bz_filestream_write", i32(),
-                                        {ptrTy(), ptrTy(), i32(), i32()});
+                    auto* fn = runtime_.declare("bz_filestream_write", i32(),
+                                                {ptrTy(), ptrTy(), i32(), i32()});
                     builder_.CreateCall(fn, {fs, src, off, cnt}, "fs.write.span");
                     return nullptr;
                 }
                 if (mname == "Flush" && call.args.empty()) {
-                    auto* fn = declareC("bz_filestream_flush",
+                    auto* fn = runtime_.declare("bz_filestream_flush",
                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
                     builder_.CreateCall(fn, {fs});
                     return nullptr;
@@ -25864,13 +25864,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         off = builder_.CreateSExt(off, i64());
                     if (!org->getType()->isIntegerTy(32))
                         org = builder_.CreateZExt(org, i32());
-                    auto* fn = declareC("bz_filestream_seek", i64(),
-                                        {ptrTy(), i64(), i32()});
+                    auto* fn = runtime_.declare("bz_filestream_seek", i64(),
+                                                {ptrTy(), i64(), i32()});
                     return builder_.CreateCall(fn, {fs, off, org}, "fs.seek");
                 }
                 // per stdlib §7.1: ReadAll(): owned Array<byte>.
                 if (mname == "ReadAll" && call.args.empty()) {
-                    auto* fn = declareC("bz_filestream_read_all", ptrTy(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_filestream_read_all", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {fs}, "fs.readall");
                 }
             }
@@ -26052,7 +26052,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         llvm::Value* y = lowerExpr(*call.args[0].value);
                         if (!y) return nullptr;
                         if (!y->getType()->isIntegerTy(32)) y = builder_.CreateTrunc(y, i32());
-                        auto* fn = declareC("bz_datetime_add_years", i64(), {i64(), i32()});
+                        auto* fn = runtime_.declare("bz_datetime_add_years", i64(), {i64(), i32()});
                         llvm::Value* res = builder_.CreateCall(fn, {ticks, y}, "dt.addyears");
                         // fix #7777 (stdlib §2.5, v0.355): the Add* family
                         // raises OverflowException when the result falls
@@ -26068,7 +26068,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         llvm::Value* mo = lowerExpr(*call.args[0].value);
                         if (!mo) return nullptr;
                         if (!mo->getType()->isIntegerTy(32)) mo = builder_.CreateTrunc(mo, i32());
-                        auto* fn = declareC("bz_datetime_add_months", i64(), {i64(), i32()});
+                        auto* fn = runtime_.declare("bz_datetime_add_months", i64(), {i64(), i32()});
                         llvm::Value* res = builder_.CreateCall(fn, {ticks, mo}, "dt.addmonths");
                         // fix #7777 (stdlib §2.5, v0.355): as AddYears above.
                         emitGuardThrow(dtTicksOutOfRange(res), "OverflowException");
@@ -26140,7 +26140,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     }
                     // per stdlib §2.5 / #1357: ToUnixTimeSeconds(): long.
                     if (mname == "ToUnixTimeSeconds" && call.args.empty()) {
-                        auto* fn = declareC("bz_datetime_to_unix_seconds", i64(), {i64()});
+                        auto* fn = runtime_.declare("bz_datetime_to_unix_seconds", i64(), {i64()});
                         return builder_.CreateCall(fn, {ticks}, "dt.toux");
                     }
                     // per stdlib §2.5 (#1114): ToString() no-arg — ISO 8601
@@ -26150,8 +26150,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     if (mname == "ToString" && call.args.empty()) {
                         llvm::Value* fmtStr = lowerStringLiteral(
                             "\"yyyy-MM-ddTHH:mm:ss\"", false);
-                        auto* fn = declareC("bz_datetime_to_string_fmt",
-                                            ptrTy(), {i64(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_datetime_to_string_fmt",
+                                                    ptrTy(), {i64(), ptrTy()});
                         return builder_.CreateCall(fn, {ticks, fmtStr},
                                                    "dt.tostr.default");
                     }
@@ -26165,8 +26165,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         call.args[0].value) {
                         llvm::Value* fmtStr = lowerExpr(*call.args[0].value);
                         if (!fmtStr) return nullptr;
-                        auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(),
-                                            {i64(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(),
+                                                    {i64(), ptrTy()});
                         llvm::Value* res = builder_.CreateCall(fn, {ticks, fmtStr},
                                                                "dt.tostr.fmt");
                         llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -26214,7 +26214,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     // `c` rendering `[-][d.]HH:mm:ss[.fffffff]`, the same runtime as
                     // the interpolation hole; mints a fresh rc=1 string.
                     if (mname == "ToString" && call.args.empty()) {
-                        auto* fn = declareC("bz_timespan_to_string_c", ptrTy(), {i64()});
+                        auto* fn = runtime_.declare("bz_timespan_to_string_c", ptrTy(), {i64()});
                         return builder_.CreateCall(fn, {ticks}, "ts.tostr");
                     }
                     // ToString(format): only `c` is a TimeSpan specifier; any other
@@ -26223,8 +26223,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         call.args[0].value) {
                         llvm::Value* fmtStr = lowerExpr(*call.args[0].value);
                         if (!fmtStr) return nullptr;
-                        auto* fn = declareC("bz_timespan_to_string_fmt", ptrTy(),
-                                            {i64(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_timespan_to_string_fmt", ptrTy(),
+                                                    {i64(), ptrTy()});
                         llvm::Value* res = builder_.CreateCall(fn, {ticks, fmtStr},
                                                                "ts.tostr.fmt");
                         llvm::Value* isNull = builder_.CreateICmpEQ(
@@ -26275,7 +26275,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         llvm::Value* tpd = builder_.getInt64(864000000000LL);
                         llvm::Value* dticks = builder_.CreateMul(dn64, tpd, "do.ticks");
                         llvm::Value* fmtStr = lowerStringLiteral("\"yyyy-MM-dd\"", false);
-                        auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(), {i64(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(), {i64(), ptrTy()});
                         return builder_.CreateCall(fn, {dticks, fmtStr}, "do.tostr");
                     }
                     // fix #2240 (stdlib §2.5 / §2.18, v0.357): the DIRECT
@@ -26307,7 +26307,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         llvm::Value* dn64 = builder_.CreateSExt(dayNum, i64(), "do.fmt.dn64");
                         llvm::Value* tpd = builder_.getInt64(864000000000LL);
                         llvm::Value* dticks = builder_.CreateMul(dn64, tpd, "do.fmt.ticks");
-                        auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(), {i64(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(), {i64(), ptrTy()});
                         llvm::Value* res = builder_.CreateCall(fn, {dticks, fmtStr}, "do.tostr.fmt");
                         llvm::Value* isNull = builder_.CreateICmpEQ(
                             res, llvm::Constant::getNullValue(ptrTy()), "do.fmt.null");
@@ -26370,7 +26370,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 return nullptr;
             // Parse date using bz_datetime_try_parse then divide by TICKS_PER_DAY.
             auto* ticksSlot = entryAlloca(i64());
-            auto* tryFn = declareC("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, ticksSlot}, "do.parse.ok");
             llvm::Value* failed =
                 builder_.CreateICmpEQ(ok, builder_.getInt32(0), "do.parse.bad");
@@ -26397,7 +26397,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             auto* ticksSlot = entryAlloca(i64());
-            auto* tryFn = declareC("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, ticksSlot}, "do.tryp.ok");
             // fix #2938 / §22.3: see Convert.TryToDecimal above. Pre-fix was
             // `if (outAddrdo)` (write dropped silently on null lvalueAddr); with
@@ -26438,7 +26438,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             auto* ticksSlot = entryAlloca(i64());
-            auto* tryFn = declareC("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, ticksSlot}, "do.pon.ok");
             if (isPlusOneStringProducer(parseArg)) emitStringRelease(strVal);
             llvm::Value* ticks = builder_.CreateLoad(i64(), ticksSlot, "do.pon.ticks");
@@ -26489,7 +26489,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     }
                     // ToString(): string — "HH:mm:ss" format.
                     if (mname == "ToString" && call.args.empty()) {
-                        auto* fn = declareC("bz_timeonly_to_string", ptrTy(), {i32()});
+                        auto* fn = runtime_.declare("bz_timeonly_to_string", ptrTy(), {i32()});
                         return builder_.CreateCall(fn, {ms}, "to.tostr");
                     }
                     // fix #2240 (stdlib §2.5 / §2.18, v0.357): the DIRECT
@@ -26516,8 +26516,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         call.args[0].value) {
                         llvm::Value* fmtStr = lowerExpr(*call.args[0].value);
                         if (!fmtStr) return nullptr;
-                        auto* fn = declareC("bz_timeonly_to_string_fmt", ptrTy(),
-                                            {i32(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_timeonly_to_string_fmt", ptrTy(),
+                                                    {i32(), ptrTy()});
                         llvm::Value* res = builder_.CreateCall(fn, {ms, fmtStr}, "to.tostr.fmt");
                         llvm::Value* isNull = builder_.CreateICmpEQ(
                             res, llvm::Constant::getNullValue(ptrTy()), "to.fmt.null");
@@ -26563,7 +26563,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             auto* msSlot = entryAlloca(i32());
-            auto* tryFn = declareC("bz_timeonly_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_timeonly_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, msSlot}, "to.parse.ok");
             llvm::Value* failed =
                 builder_.CreateICmpEQ(ok, builder_.getInt32(0), "to.parse.bad");
@@ -26588,7 +26588,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             auto* msSlot = entryAlloca(i32());
-            auto* tryFn = declareC("bz_timeonly_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_timeonly_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, msSlot}, "to.tryp.ok");
             // fix #2938 / §22.3: see Convert.TryToDecimal above.
             llvm::Type* etto = nullptr;
@@ -26624,7 +26624,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                               &Emitter::isStringSpanValue, false))
                 return nullptr;
             auto* msSlot = entryAlloca(i32());
-            auto* tryFn = declareC("bz_timeonly_try_parse", i32(), {ptrTy(), ptrTy()});
+            auto* tryFn = runtime_.declare("bz_timeonly_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, msSlot}, "to.pon.ok");
             // fix #1998 / §28.3: the `s: string` parameter is a BORROW, so a
             // fresh +1 string producer argument is released here (the same
@@ -26683,8 +26683,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         (mname == "Clone" || mname == "Get" ||
                          mname == "Downgrade")) {
                         llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
-                        auto* isFn = declareC("bz_shared_is_disposed", i8Ty,
-                                              {ptrTy()});
+                        auto* isFn = runtime_.declare("bz_shared_is_disposed", i8Ty,
+                                                      {ptrTy()});
                         llvm::Value* flag =
                             builder_.CreateCall(isFn, {handle}, "cd.shrdis");
                         llvm::Value* disposed = builder_.CreateICmpNE(
@@ -26693,17 +26693,17 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     }
                     // Clone(): Shared<T> — increments strong count, returns new handle.
                     if (mname == "Clone" && call.args.empty()) {
-                        auto* fn = declareC("bz_shared_clone", ptrTy(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_shared_clone", ptrTy(), {ptrTy()});
                         return builder_.CreateCall(fn, {handle}, "shared.clone");
                     }
                     // Get(): T — returns raw pointer to the owned value (borrow).
                     if (mname == "Get" && call.args.empty()) {
-                        auto* fn = declareC("bz_shared_get", ptrTy(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_shared_get", ptrTy(), {ptrTy()});
                         return builder_.CreateCall(fn, {handle}, "shared.get");
                     }
                     // Downgrade(): Weak<T> — returns a weak handle to the same ctrl block.
                     if (mname == "Downgrade" && call.args.empty()) {
-                        auto* fn = declareC("bz_shared_downgrade", ptrTy(), {ptrTy()});
+                        auto* fn = runtime_.declare("bz_shared_downgrade", ptrTy(), {ptrTy()});
                         return builder_.CreateCall(fn, {handle}, "shared.downgrade");
                     }
                     // Dispose() is handled in the explicit-Dispose block; fall through.
@@ -26725,8 +26725,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         llvm::AllocaInst* slot = entryAlloca(ptrTy());
                         builder_.CreateStore(
                             llvm::ConstantPointerNull::get(ptrTy()), slot);
-                        auto* fn = declareC("bz_weak_try_upgrade", i32(),
-                                            {ptrTy(), ptrTy()});
+                        auto* fn = runtime_.declare("bz_weak_try_upgrade", i32(),
+                                                    {ptrTy(), ptrTy()});
                         builder_.CreateCall(fn, {handle, slot},
                                             "weak.tryupgrade");
                         return builder_.CreateLoad(ptrTy(), slot, "weak.upgraded");

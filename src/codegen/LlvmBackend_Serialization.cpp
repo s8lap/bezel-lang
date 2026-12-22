@@ -496,7 +496,7 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
             builder_.CreateZExt(builder_.CreateNot(it->second), i32()),
             "rser.cnt");
     }
-    auto* beginFn = declareC("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
+    auto* beginFn = runtime_.declare("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
     builder_.CreateCall(beginFn, {serPtr, fieldCount});
     // §2.15 / fix #687: bz_binser_begin_object can now set bz_exc (MaxDepth guard).
     // Check for pending exception so a try/catch SerializationException can catch it.
@@ -529,8 +529,8 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
         // WriteFieldName (bz_string* for the wire name)
         llvm::Value* nameStr = lowerStringLiteral(
             std::string("\"") + wireName + "\"", false);
-        auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                     {ptrTy(), ptrTy()});
+        auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                             {ptrTy(), ptrTy()});
         builder_.CreateCall(writeNameFn, {serPtr, nameStr});
 
         // Write value
@@ -542,7 +542,7 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
     }
 
     // EndObject
-    auto* endFn = declareC("bz_binser_end_object", voidTy, {ptrTy()});
+    auto* endFn = runtime_.declare("bz_binser_end_object", voidTy, {ptrTy()});
     builder_.CreateCall(endFn, {serPtr});
 }
 
@@ -581,7 +581,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
             builder_.CreateCondBr(isNull, nullBB, liveBB);
             builder_.SetInsertPoint(nullBB);
             {
-                auto* fn = declareC("bz_binser_write_null", voidTy, {ptrTy()});
+                auto* fn = runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
                 builder_.CreateCall(fn, {serPtr});
             }
             builder_.CreateBr(endBB);
@@ -607,7 +607,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
             builder_.CreateCondBr(isNull, nullBB, liveBB);
             builder_.SetInsertPoint(nullBB);
             {
-                auto* fn = declareC("bz_binser_write_null", voidTy, {ptrTy()});
+                auto* fn = runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
                 builder_.CreateCall(fn, {serPtr});
             }
             builder_.CreateBr(endBB);
@@ -623,7 +623,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
             return;
         }
         // Fallback: write null marker.
-        auto* fn = declareC("bz_binser_write_null", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {serPtr});
         return;
     }
@@ -633,7 +633,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
         case sema::PrimitiveType::Bool: {
             // bool is i1 in LLVM; widen to i8 for bz_binser_write_bool.
             llvm::Value* b = builder_.CreateZExt(val, i8(), "ser.bool");
-            auto* fn = declareC("bz_binser_write_bool", voidTy, {ptrTy(), i8()});
+            auto* fn = runtime_.declare("bz_binser_write_bool", voidTy, {ptrTy(), i8()});
             builder_.CreateCall(fn, {serPtr, b});
             break;
         }
@@ -642,7 +642,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
             llvm::Value* c = val;
             if (!c->getType()->isIntegerTy(32))
                 c = builder_.CreateSExtOrTrunc(c, i32(), "ser.char");
-            auto* fn = declareC("bz_binser_write_char", voidTy, {ptrTy(), i32()});
+            auto* fn = runtime_.declare("bz_binser_write_char", voidTy, {ptrTy(), i32()});
             builder_.CreateCall(fn, {serPtr, c});
             break;
         }
@@ -663,10 +663,10 @@ void Emitter::emitSerializeField(llvm::Value* val,
                 ? builder_.CreateZExt(val, i64(), "ser.uint")
                 : builder_.CreateSExt(val, i64(), "ser.int");
             if (isUnsigned) {
-                auto* fn = declareC("bz_binser_write_uint", voidTy, {ptrTy(), i64()});
+                auto* fn = runtime_.declare("bz_binser_write_uint", voidTy, {ptrTy(), i64()});
                 builder_.CreateCall(fn, {serPtr, v64});
             } else {
-                auto* fn = declareC("bz_binser_write_int", voidTy, {ptrTy(), i64()});
+                auto* fn = runtime_.declare("bz_binser_write_int", voidTy, {ptrTy(), i64()});
                 builder_.CreateCall(fn, {serPtr, v64});
             }
             break;
@@ -677,8 +677,8 @@ void Emitter::emitSerializeField(llvm::Value* val,
             llvm::Value* d = val;
             if (fieldTy->primitive == sema::PrimitiveType::Float)
                 d = builder_.CreateFPExt(val, llvm::Type::getDoubleTy(llvm_), "ser.dbl");
-            auto* fn = declareC("bz_binser_write_float", voidTy,
-                                {ptrTy(), llvm::Type::getDoubleTy(llvm_)});
+            auto* fn = runtime_.declare("bz_binser_write_float", voidTy,
+                                        {ptrTy(), llvm::Type::getDoubleTy(llvm_)});
             builder_.CreateCall(fn, {serPtr, d});
             // §2.15 / fix #1229: bz_binser_write_float sets bz_exc for NaN/±Infinity
             // on a JsonSerializer; propagate via emitPendingCheck so the
@@ -693,13 +693,13 @@ void Emitter::emitSerializeField(llvm::Value* val,
             // Spill the struct value to an alloca so we can pass its address.
             llvm::AllocaInst* decSlot = entryAlloca(decimalStructType());
             builder_.CreateStore(val, decSlot);
-            auto* fn = declareC("bz_binser_write_decimal", voidTy,
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_binser_write_decimal", voidTy,
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {serPtr, decSlot});
             break;
         }
         case sema::PrimitiveType::String: {
-            auto* fn = declareC("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {serPtr, val});
             break;
         }
@@ -725,14 +725,14 @@ void Emitter::emitSerializeField(llvm::Value* val,
         fieldTy->arrayElement && val->getType()->isArrayTy()) {
         auto* arrTy = llvm::cast<llvm::ArrayType>(val->getType());
         unsigned n = static_cast<unsigned>(arrTy->getNumElements());
-        auto* beginFn = declareC("bz_binser_begin_array", voidTy,
-                                 {ptrTy(), i32()});
+        auto* beginFn = runtime_.declare("bz_binser_begin_array", voidTy,
+                                         {ptrTy(), i32()});
         builder_.CreateCall(beginFn, {serPtr, builder_.getInt32(n)});
         for (unsigned i = 0; i < n; ++i) {
             llvm::Value* elem = builder_.CreateExtractValue(val, {i});
             emitSerializeField(elem, fieldTy->arrayElement, serPtr);
         }
-        auto* endFn = declareC("bz_binser_end_array", voidTy, {ptrTy()});
+        auto* endFn = runtime_.declare("bz_binser_end_array", voidTy, {ptrTy()});
         builder_.CreateCall(endFn, {serPtr});
         return;
     }
@@ -763,10 +763,10 @@ void Emitter::emitSerializeField(llvm::Value* val,
             if (!elemLlvmTy) return;
             llvm::Type* i64Ty = i64();
             llvm::Value* esz = builder_.getInt64(collectionElemSize(fieldTy));
-            auto* lenFn = declareC("bz_array_len", i64Ty, {ptrTy()});
+            auto* lenFn = runtime_.declare("bz_array_len", i64Ty, {ptrTy()});
             llvm::Value* count = builder_.CreateCall(lenFn, {val}, "ser.arr.n");
-            auto* beginFn = declareC("bz_binser_begin_array", voidTy,
-                                     {ptrTy(), i32()});
+            auto* beginFn = runtime_.declare("bz_binser_begin_array", voidTy,
+                                             {ptrTy(), i32()});
             builder_.CreateCall(beginFn,
                 {serPtr, builder_.CreateTrunc(count, i32(), "ser.arr.n32")});
             // The element loop. The index lives in an entry-block alloca so the
@@ -775,8 +775,8 @@ void Emitter::emitSerializeField(llvm::Value* val,
             llvm::AllocaInst* idxSlot = entryAlloca(i64Ty);
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             llvm::AllocaInst* elemSlot = entryAlloca(elemLlvmTy);
-            auto* getFn = declareC("bz_array_get", voidTy,
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* getFn = runtime_.declare("bz_array_get", voidTy,
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             auto* hdrBB  = llvm::BasicBlock::Create(llvm_, "ser.arr.hdr",  currentFn_);
             auto* bodyBB = llvm::BasicBlock::Create(llvm_, "ser.arr.body", currentFn_);
             auto* endBB  = llvm::BasicBlock::Create(llvm_, "ser.arr.end",  currentFn_);
@@ -794,7 +794,7 @@ void Emitter::emitSerializeField(llvm::Value* val,
                 builder_.CreateAdd(i, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(hdrBB);
             builder_.SetInsertPoint(endBB);
-            auto* endFn = declareC("bz_binser_end_array", voidTy, {ptrTy()});
+            auto* endFn = runtime_.declare("bz_binser_end_array", voidTy, {ptrTy()});
             builder_.CreateCall(endFn, {serPtr});
             return;
         }
@@ -953,7 +953,7 @@ void Emitter::emitEnumSerialize(const TypeSymbol* ts,
     if (entries.empty()) return;  // no declared constants — nothing to write
 
     auto* writeFn =
-        declareC("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
+        runtime_.declare("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
     auto emitWrite = [&](const std::string& wireName) {
         llvm::Value* nameStr =
             lowerStringLiteral(std::string("\"") + wireName + "\"", false);
@@ -984,7 +984,7 @@ void Emitter::emitEnumSerialize(const TypeSymbol* ts,
     // No constant matched — dead under §5.4's invariant, a defined trap anyway.
     builder_.CreateBr(throwBB);
     builder_.SetInsertPoint(throwBB);
-    auto* throwFn = declareC("bz_ser_throw", voidTy, {ptrTy(), ptrTy()});
+    auto* throwFn = runtime_.declare("bz_ser_throw", voidTy, {ptrTy(), ptrTy()});
     llvm::Value* msgStr = builder_.CreateGlobalString(
         "Enum value is not a declared constant - cannot serialize (SS9.8)",
         "ser.exc.msg");
@@ -1263,7 +1263,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     }
 
     // BeginObject → read field count.
-    auto* beginFn = declareC("bz_binder_begin_object", i32(), {ptrTy()});
+    auto* beginFn = runtime_.declare("bz_binder_begin_object", i32(), {ptrTy()});
     llvm::Value* fieldCount = builder_.CreateCall(beginFn, {derPtr}, "deser.count");
     // §2.15: bz_binder_begin_object can throw (e.g. JSON: missing '{', truncated).
     emitPendingCheck();
@@ -1287,7 +1287,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     // Loop body: read field name, dispatch, increment.
     builder_.SetInsertPoint(loopBody);
 
-    auto* readNameFn = declareC("bz_binder_read_field_name", ptrTy(), {ptrTy()});
+    auto* readNameFn = runtime_.declare("bz_binder_read_field_name", ptrTy(), {ptrTy()});
     llvm::Value* namePtr = builder_.CreateCall(readNameFn, {derPtr}, "deser.fname");
     // §2.15: bz_binder_read_field_name can throw (JSON: malformed input).
     emitPendingCheck();
@@ -1346,8 +1346,8 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     // width 2 and share the storage bytes `E5 65`. `bz_str_compare_cp` takes
     // the string OBJECTS, so each is decoded at its own width. Nothing changes
     // for an ASCII wire name, which is every name this suite writes today.
-    auto* cmpFn = declareC("bz_str_compare_cp", i32(),
-                           {ptrTy(), ptrTy(), i32()});
+    auto* cmpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                   {ptrTy(), ptrTy(), i32()});
 
     // Build dispatch blocks.
     auto* skipBB = llvm::BasicBlock::Create(llvm_, "deser.skip", currentFn_);
@@ -1426,7 +1426,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
             }
         }
         // Release namePtr (bz_string_release).
-        auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+        auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
         builder_.CreateCall(relFn, {namePtr});
         // §9.8 / #1635: null the slot so the stringRelease disposal doesn't
         // double-release on the normal path (or at scope-end disposal).
@@ -1439,12 +1439,12 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     // No component matched → SkipValue (unknown field policy delegated to deserializer).
     builder_.CreateBr(skipBB);
     builder_.SetInsertPoint(skipBB);
-    auto* skipFn = declareC("bz_binder_skip_value", voidTy, {ptrTy()});
+    auto* skipFn = runtime_.declare("bz_binder_skip_value", voidTy, {ptrTy()});
     builder_.CreateCall(skipFn, {derPtr});
     // §2.15: bz_binder_skip_value can throw (JSON strict: unknown field).
     emitPendingCheck();
     // Release namePtr.
-    auto* relFn2 = declareC("bz_string_release", voidTy, {ptrTy()});
+    auto* relFn2 = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
     builder_.CreateCall(relFn2, {namePtr});
     // §9.8 / #1635: null the slot so the stringRelease disposal doesn't
     // double-release on the normal path (or at scope-end disposal).
@@ -1461,7 +1461,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     builder_.SetInsertPoint(loopEnd);
 
     // EndObject.
-    auto* endFn = declareC("bz_binder_end_object", voidTy, {ptrTy()});
+    auto* endFn = runtime_.declare("bz_binder_end_object", voidTy, {ptrTy()});
     builder_.CreateCall(endFn, {derPtr});
     // §2.15: bz_binder_end_object can throw (JSON: missing '}').
     emitPendingCheck();
@@ -1681,7 +1681,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
     // inner TypeRef with nullable=false which then re-dispatches correctly.
     if (fieldTy->nullable) {
         // Read null marker or inner value.
-        auto* tryNullFn = declareC("bz_binder_try_read_null", i8(), {ptrTy()});
+        auto* tryNullFn = runtime_.declare("bz_binder_try_read_null", i8(), {ptrTy()});
         llvm::Value* wasNull = builder_.CreateCall(tryNullFn, {derPtr}, "deser.wnull");
         llvm::Value* isNull  = builder_.CreateICmpNE(
             wasNull, builder_.getInt8(0), "deser.isnull");
@@ -1732,7 +1732,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
     if (fieldTy->kind == K::Primitive) {
         switch (fieldTy->primitive) {
         case sema::PrimitiveType::Bool: {
-            auto* fn = declareC("bz_binder_read_bool", i8(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_bool", i8(), {ptrTy()});
             llvm::Value* b8 = builder_.CreateCall(fn, {derPtr}, "deser.bool");
             // fix #2378 / §9.8 / §2.15: bz_binder_read_bool can raise (JSON:
             // "Expected JSON bool") — mirror lowerDeserializerReadMethod's
@@ -1745,13 +1745,13 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(b8, i1(), "deser.bool1");
         }
         case sema::PrimitiveType::Char: {
-            auto* fn = declareC("bz_binder_read_char", i32(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_char", i32(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.char");
             emitPendingCheck();  // fix #2378 — see the Bool case above.
             return v;
         }
         case sema::PrimitiveType::Byte: {
-            auto* fn = declareC("bz_binder_read_uint", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_uint", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.u64");
             // fix #2378 / §9.8 / §2.15: bz_binder_read_uint raises
             // SerializationException on truncated binary input
@@ -1774,7 +1774,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(v, i8(), "deser.byte");
         }
         case sema::PrimitiveType::SByte: {
-            auto* fn = declareC("bz_binder_read_int", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_int", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.i64");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             // §9.8 / §2.15 (v0.314, fix #5400): sbyte is −128..127.
@@ -1793,7 +1793,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(v, i8(), "deser.sbyte");
         }
         case sema::PrimitiveType::Short: {
-            auto* fn = declareC("bz_binder_read_int", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_int", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.i64");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             // §9.8 / §2.15 (v0.314, fix #5400): short is −32768..32767.
@@ -1812,7 +1812,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(v, i16(), "deser.short");
         }
         case sema::PrimitiveType::UShort: {
-            auto* fn = declareC("bz_binder_read_uint", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_uint", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.u64");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             // §9.8 / §2.15 (v0.314, fix #5400): ushort is 0..65535.
@@ -1830,7 +1830,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(v, i16(), "deser.ushort");
         }
         case sema::PrimitiveType::Int: {
-            auto* fn = declareC("bz_binder_read_int", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_int", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.i64");
             // fix #2378 / §9.8 / §2.15 (the reported repro): bz_binder_read_int
             // raises SerializationException on truncated binary input — see the
@@ -1853,7 +1853,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(v, i32(), "deser.int");
         }
         case sema::PrimitiveType::UInt: {
-            auto* fn = declareC("bz_binder_read_uint", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_uint", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.u64");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             // §9.8 / §2.15 (v0.314, fix #5400): uint is 0..4294967295.
@@ -1871,20 +1871,20 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateTrunc(v, i32(), "deser.uint");
         }
         case sema::PrimitiveType::Long: {
-            auto* fn = declareC("bz_binder_read_int", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_int", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.long");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             return v;
         }
         case sema::PrimitiveType::ULong: {
-            auto* fn = declareC("bz_binder_read_uint", i64(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_uint", i64(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.ulong");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             return v;
         }
         case sema::PrimitiveType::Float: {
-            auto* fn = declareC("bz_binder_read_float",
-                                llvm::Type::getDoubleTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_float",
+                                        llvm::Type::getDoubleTy(llvm_), {ptrTy()});
             llvm::Value* d = builder_.CreateCall(fn, {derPtr}, "deser.dbl");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             // stdlib §2.15 (v0.314, #5399): a float field whose double value
@@ -1909,8 +1909,8 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return f;
         }
         case sema::PrimitiveType::Double: {
-            auto* fn = declareC("bz_binder_read_float",
-                                llvm::Type::getDoubleTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_float",
+                                        llvm::Type::getDoubleTy(llvm_), {ptrTy()});
             llvm::Value* d = builder_.CreateCall(fn, {derPtr}, "deser.dbl");
             emitPendingCheck();  // fix #2378 — see the Byte case above.
             return d;
@@ -1918,7 +1918,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
         case sema::PrimitiveType::Decimal: {
             // §2.14 / #665: ReadDecimal — bz_binder_read_decimal returns a
             // void* (ptr to alloca'd 16-byte struct), load it back to a value.
-            auto* fn = declareC("bz_binder_read_decimal", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_decimal", ptrTy(), {ptrTy()});
             llvm::Value* decPtr = builder_.CreateCall(fn, {derPtr}, "deser.decptr");
             // fix #2378 / §9.8 / §2.15: the JSON path (bz_jder_parse_decimal)
             // can raise SerializationException — see the Bool case above.
@@ -1944,7 +1944,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             return builder_.CreateLoad(decimalStructType(), slot, "deser.dec");
         }
         case sema::PrimitiveType::String: {
-            auto* fn = declareC("bz_binder_read_string", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_string", ptrTy(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {derPtr}, "deser.str");
             // fix #2378 / §9.8 / §2.15: bz_binder_read_string's JSON path can
             // raise SerializationException — see the Bool case above. (The
@@ -1981,7 +1981,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
         auto n = static_cast<unsigned>(fieldTy->arraySizeValue);
         if (elemLlvmTy) {
             auto* arrLlvmTy = llvm::ArrayType::get(elemLlvmTy, n);
-            auto* beginFn = declareC("bz_binder_begin_array", i32(), {ptrTy()});
+            auto* beginFn = runtime_.declare("bz_binder_begin_array", i32(), {ptrTy()});
             builder_.CreateCall(beginFn, {derPtr}, "deser.arr.n");
             // fix #9508 (stdlib §2.15): begin_array can raise (MaxDepth).
             emitPendingCheck();
@@ -1996,7 +1996,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                     {builder_.getInt32(0), builder_.getInt32(i)});
                 builder_.CreateStore(elemVal, gep);
             }
-            auto* endFn = declareC("bz_binder_end_array", voidTy, {ptrTy()});
+            auto* endFn = runtime_.declare("bz_binder_end_array", voidTy, {ptrTy()});
             builder_.CreateCall(endFn, {derPtr});
             return builder_.CreateLoad(arrLlvmTy, slot, "deser.inlinearr");
         }
@@ -2029,7 +2029,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             llvm::Type* voidTy = llvm::Type::getVoidTy(llvm_);
             llvm::Type* i64Ty = i64();
             llvm::Value* esz = builder_.getInt64(collectionElemSize(fieldTy));
-            auto* beginFn = declareC("bz_binder_begin_array", i32(), {ptrTy()});
+            auto* beginFn = runtime_.declare("bz_binder_begin_array", i32(), {ptrTy()});
             llvm::Value* count =
                 builder_.CreateCall(beginFn, {derPtr}, "deser.arr.n");
             // fix #9508 (stdlib §2.15): begin_array can raise (MaxDepth).
@@ -2041,7 +2041,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             llvm::Value* cap = builder_.CreateSelect(
                 isCounted, builder_.CreateZExt(count, i64Ty),
                 builder_.getInt64(8), "deser.arr.cap");
-            auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+            auto* allocFn = runtime_.declare("bz_array_alloc", ptrTy(), {i64(), i64()});
             llvm::Value* arr =
                 builder_.CreateCall(allocFn, {esz, cap}, "deser.arr");
             // §28.11 / stdlib §4.5: an OWNING collection stamps its element
@@ -2118,8 +2118,8 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                     llvm_, "deser.arr.freed", currentFn_);
                 builder_.CreateCondBr(isNull, contBB, frBB);
                 builder_.SetInsertPoint(frBB);
-                auto* freeFn = declareC("bz_array_free", voidTy,
-                                        {ptrTy(), ptrTy()});
+                auto* freeFn = runtime_.declare("bz_array_free", voidTy,
+                                                {ptrTy(), ptrTy()});
                 builder_.CreateCall(freeFn, {cur, arrDispArg});
                 builder_.CreateBr(contBB);
                 builder_.SetInsertPoint(contBB);
@@ -2135,10 +2135,10 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
             llvm::AllocaInst* idxSlot = entryAlloca(i64Ty);
             builder_.CreateStore(builder_.getInt64(0), idxSlot);
             llvm::AllocaInst* elemSlot = entryAlloca(elemLlvmTy);
-            auto* hasMoreFn = declareC("bz_binder_has_more_elements", i8(),
-                                       {ptrTy()});
-            auto* addFn = declareC("bz_array_add", voidTy,
-                                   {ptrTy(), ptrTy(), i64()});
+            auto* hasMoreFn = runtime_.declare("bz_binder_has_more_elements", i8(),
+                                               {ptrTy()});
+            auto* addFn = runtime_.declare("bz_array_add", voidTy,
+                                           {ptrTy(), ptrTy(), i64()});
             auto* hdrBB  = llvm::BasicBlock::Create(llvm_, "deser.arr.hdr",  currentFn_);
             auto* bodyBB = llvm::BasicBlock::Create(llvm_, "deser.arr.body", currentFn_);
             auto* endBB  = llvm::BasicBlock::Create(llvm_, "deser.arr.end",  currentFn_);
@@ -2178,7 +2178,7 @@ llvm::Value* Emitter::emitDeserializeField(const sema::TypeRef* fieldTy,
                 builder_.CreateBr(endBB);
             }
             builder_.SetInsertPoint(endBB);
-            auto* endFn = declareC("bz_binder_end_array", voidTy, {ptrTy()});
+            auto* endFn = runtime_.declare("bz_binder_end_array", voidTy, {ptrTy()});
             builder_.CreateCall(endFn, {derPtr});
             // The array is COMPLETE: its ownership passes to the caller (the
             // class component slot, which the class's own owned-field
@@ -2242,7 +2242,7 @@ llvm::Value* Emitter::emitEnumDeserialize(const TypeSymbol* ts,
     llvm::Type* voidTy = llvm::Type::getVoidTy(llvm_);
 
     // Read the string.
-    auto* readFn = declareC("bz_binder_read_string", ptrTy(), {ptrTy()});
+    auto* readFn = runtime_.declare("bz_binder_read_string", ptrTy(), {ptrTy()});
     llvm::Value* namePtr = builder_.CreateCall(readFn, {derPtr}, "deser.ename");
 
     // §10.3 (#740): the result enum value at the enum's underlying width, so a
@@ -2267,8 +2267,8 @@ llvm::Value* Emitter::emitEnumDeserialize(const TypeSymbol* ts,
     // width 2 and share the storage bytes `E5 65`. `bz_str_compare_cp` takes
     // the string OBJECTS, so each is decoded at its own width. Nothing changes
     // for an ASCII wire name, which is every name this suite writes today.
-    auto* cmpFn = declareC("bz_str_compare_cp", i32(),
-                           {ptrTy(), ptrTy(), i32()});
+    auto* cmpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                   {ptrTy(), ptrTy(), i32()});
 
     for (const auto& [ec, wire] : sema::enumConstantWireNames(*ts)) {
         auto it = enumValue_.find(ec);
@@ -2294,7 +2294,7 @@ llvm::Value* Emitter::emitEnumDeserialize(const TypeSymbol* ts,
                                    /*isSigned=*/true),
             resultSlot);
         // Release namePtr.
-        auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+        auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
         builder_.CreateCall(relFn, {namePtr});
         builder_.CreateBr(endBB);
 
@@ -2306,9 +2306,9 @@ llvm::Value* Emitter::emitEnumDeserialize(const TypeSymbol* ts,
 
     builder_.SetInsertPoint(throwBB);
     {
-        auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+        auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
         builder_.CreateCall(relFn, {namePtr});
-        auto* throwFn = declareC("bz_ser_throw", voidTy, {ptrTy(), ptrTy()});
+        auto* throwFn = runtime_.declare("bz_ser_throw", voidTy, {ptrTy(), ptrTy()});
         llvm::Value* msg = builder_.CreateGlobalString(
             "Enum constant not found during deserialization (SS9.8)",
             "enum.exc.msg");
@@ -2375,11 +2375,11 @@ void Emitter::emitChoiceSerialize(const TypeSymbol* ts,
     auto* sw = builder_.CreateSwitch(tag, endBB,
                                      static_cast<unsigned>(cases.size()));
 
-    auto* beginFn     = declareC("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
-    auto* endFn       = declareC("bz_binser_end_object", voidTy, {ptrTy()});
-    auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                 {ptrTy(), ptrTy()});
-    auto* writeStrFn  = declareC("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
+    auto* beginFn     = runtime_.declare("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
+    auto* endFn       = runtime_.declare("bz_binser_end_object", voidTy, {ptrTy()});
+    auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                         {ptrTy(), ptrTy()});
+    auto* writeStrFn  = runtime_.declare("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
 
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const sema::ChoiceCaseSymbol* cc = cases[ci];
@@ -2507,8 +2507,8 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
     // §9.8: read the leading "$case" discriminator FIRST (before any payload
     // binding).  The helper faults on a missing / mis-placed discriminator and
     // sets poly_preread_count = remaining-field-count.
-    auto* readDiscFn = declareC("bz_binder_read_case_discriminator", ptrTy(),
-                                {ptrTy()});
+    auto* readDiscFn = runtime_.declare("bz_binder_read_case_discriminator", ptrTy(),
+                                        {ptrTy()});
     llvm::Value* discPtr = builder_.CreateCall(readDiscFn, {derPtr}, "chdes.disc");
     emitPendingCheck();
 
@@ -2566,9 +2566,9 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
     // length (#535 class), so two distinct non-ASCII names sharing their
     // leading storage bytes matched. See emitRecordDeserialize's note for the
     // measurement; ASCII names are unaffected.
-    auto* cmpFn = declareC("bz_str_compare_cp", i32(),
-                           {ptrTy(), ptrTy(), i32()});
-    auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+    auto* cmpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                   {ptrTy(), ptrTy(), i32()});
+    auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
 
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const sema::ChoiceCaseSymbol* cc = cases[ci];
@@ -2595,7 +2595,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), discSlot);
 
             // begin_object consumes poly_preread_count → the payload field count.
-            auto* beginFn = declareC("bz_binder_begin_object", i32(), {ptrTy()});
+            auto* beginFn = runtime_.declare("bz_binder_begin_object", i32(), {ptrTy()});
             llvm::Value* payloadCount =
                 builder_.CreateCall(beginFn, {derPtr}, "chdes.pcount");
             emitPendingCheck();
@@ -2728,7 +2728,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
             builder_.CreateCondBr(more, loopBody, loopEnd);
 
             builder_.SetInsertPoint(loopBody);
-            auto* readNameFn = declareC("bz_binder_read_field_name", ptrTy(), {ptrTy()});
+            auto* readNameFn = runtime_.declare("bz_binder_read_field_name", ptrTy(), {ptrTy()});
             llvm::Value* namePtr = builder_.CreateCall(readNameFn, {derPtr}, "chdes.fname");
             emitPendingCheck();
             builder_.CreateStore(namePtr, namePtrSlot);
@@ -2836,7 +2836,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
             // Unknown field → SkipValue (unknown-field policy in the deserializer).
             builder_.CreateBr(skipBB);
             builder_.SetInsertPoint(skipBB);
-            auto* skipFn = declareC("bz_binder_skip_value", voidTy, {ptrTy()});
+            auto* skipFn = runtime_.declare("bz_binder_skip_value", voidTy, {ptrTy()});
             builder_.CreateCall(skipFn, {derPtr});
             emitPendingCheck();
             builder_.CreateCall(relFn, {namePtr});
@@ -2850,7 +2850,7 @@ llvm::Value* Emitter::emitChoiceDeserialize(const TypeSymbol* ts,
             builder_.CreateBr(loopHdr);
 
             builder_.SetInsertPoint(loopEnd);
-            auto* endObjFn = declareC("bz_binder_end_object", voidTy, {ptrTy()});
+            auto* endObjFn = runtime_.declare("bz_binder_end_object", voidTy, {ptrTy()});
             builder_.CreateCall(endObjFn, {derPtr});
             emitPendingCheck();
 
@@ -3024,8 +3024,8 @@ llvm::Value* Emitter::emitPolyClassDeserialize(const TypeSymbol* baseTs,
 
     // Read the "$type" discriminator; sets up poly_preread_count for the concrete
     // type's begin_object.  Returns bz_string* discriminator (rc=1).
-    auto* readDiscFn = declareC("bz_binder_read_poly_discriminator", ptrTy(),
-                                 {ptrTy()});
+    auto* readDiscFn = runtime_.declare("bz_binder_read_poly_discriminator", ptrTy(),
+                                         {ptrTy()});
     llvm::Value* discPtr = builder_.CreateCall(readDiscFn, {derPtr}, "poly.disc");
     emitPendingCheck();
 
@@ -3077,8 +3077,8 @@ llvm::Value* Emitter::emitPolyClassDeserialize(const TypeSymbol* baseTs,
     // length (#535 class), so two distinct non-ASCII names sharing their
     // leading storage bytes matched. See emitRecordDeserialize's note for the
     // measurement; ASCII names are unaffected.
-    auto* cmpFn = declareC("bz_str_compare_cp", i32(),
-                           {ptrTy(), ptrTy(), i32()});
+    auto* cmpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                   {ptrTy(), ptrTy(), i32()});
 
     for (const auto& pc : polyCases) {
         // fix #3140 (family F2 of #3152): the registered case's resolved symbol
@@ -3101,7 +3101,7 @@ llvm::Value* Emitter::emitPolyClassDeserialize(const TypeSymbol* baseTs,
         {
             // Release the discriminator string before dispatching to concrete
             // (concrete's deserialize may throw; the discSlot cleanup handles it).
-            auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+            auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
             builder_.CreateCall(relFn, {discPtr});
             // Null the slot so cleanup doesn't double-release.
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), discSlot);
@@ -3120,7 +3120,7 @@ llvm::Value* Emitter::emitPolyClassDeserialize(const TypeSymbol* baseTs,
     builder_.SetInsertPoint(throwBB);
     {
         // Release discriminator before throwing.
-        auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+        auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
         builder_.CreateCall(relFn, {discPtr});
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), discSlot);
         emitThrowSerReadFault(derPtr);
@@ -3276,7 +3276,7 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
     }
 
     // BeginObject(dynamic_field_count).
-    auto* beginFn = declareC("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
+    auto* beginFn = runtime_.declare("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
     builder_.CreateCall(beginFn, {serPtr, dynCount});
     // §2.15 / fix #687: bz_binser_begin_object can now set bz_exc (MaxDepth guard).
     // Check for pending exception so a try/catch SerializationException can catch it.
@@ -3286,10 +3286,10 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
     // Per §9.8: "the discriminator field name is '$type', reserved within an object
     // written for a polymorphic base; it precedes all component fields."
     if (!polyDiscriminator.empty()) {
-        auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                     {ptrTy(), ptrTy()});
-        auto* writeStrFn  = declareC("bz_binser_write_string", voidTy,
-                                     {ptrTy(), ptrTy()});
+        auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                             {ptrTy(), ptrTy()});
+        auto* writeStrFn  = runtime_.declare("bz_binser_write_string", voidTy,
+                                             {ptrTy(), ptrTy()});
         llvm::Value* typeFieldName = lowerStringLiteral("\"$type\"", false);
         builder_.CreateCall(writeNameFn, {serPtr, typeFieldName});
         llvm::Value* discStr = lowerStringLiteral(
@@ -3323,8 +3323,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
             // Write field name.
             llvm::Value* nameStr = lowerStringLiteral(
                 "\"" + comp.wireName + "\"", false);
-            auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                         {ptrTy(), ptrTy()});
+            auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                                 {ptrTy(), ptrTy()});
             builder_.CreateCall(writeNameFn, {serPtr, nameStr});
             // §9.8 tier 3: nullable back-edge — if ptr is null, write null marker
             // (0x00 via bz_binser_write_null); otherwise write BZ_SER_REF + tag_id.
@@ -3337,7 +3337,7 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
             // Null path: write 0x00 null marker (no tag_id follows).
             builder_.SetInsertPoint(beNullBB);
             {
-                auto* writeNullFn = declareC("bz_binser_write_null", voidTy, {ptrTy()});
+                auto* writeNullFn = runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
                 builder_.CreateCall(writeNullFn, {serPtr});
             }
             builder_.CreateBr(beEndBB);
@@ -3347,8 +3347,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
             // SerializationException instead of emitting a dangling $ref.
             builder_.SetInsertPoint(beRefBB);
             {
-                auto* getTagFn = declareC("bz_binser_graph_get_tag", i32(),
-                                          {ptrTy(), ptrTy()});
+                auto* getTagFn = runtime_.declare("bz_binser_graph_get_tag", i32(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* existingTag = builder_.CreateCall(
                     getTagFn, {serPtr, bePtr}, "cser.be.tag");
                 llvm::Value* isCycle = builder_.CreateICmpEQ(
@@ -3363,8 +3363,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                     builder_.CreateUnreachable();
                 // No cycle: write the $ref.
                 builder_.SetInsertPoint(noRefBB);
-                auto* writeRefFn = declareC("bz_binser_write_ref_tag", voidTy,
-                                            {ptrTy(), i32()});
+                auto* writeRefFn = runtime_.declare("bz_binser_write_ref_tag", voidTy,
+                                                    {ptrTy(), i32()});
                 builder_.CreateCall(writeRefFn, {serPtr, existingTag});
             }
             builder_.CreateBr(beEndBB);
@@ -3384,8 +3384,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                 // Field name.
                 llvm::Value* nameStr = lowerStringLiteral(
                     "\"" + comp.wireName + "\"", false);
-                auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                             {ptrTy(), ptrTy()});
+                auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                                     {ptrTy(), ptrTy()});
                 builder_.CreateCall(writeNameFn, {serPtr, nameStr});
                 auto* shDoneBB =
                     llvm::BasicBlock::Create(llvm_, "cser.sh.done", currentFn_);
@@ -3394,7 +3394,7 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                 // identity logic below.
                 if (fty->nullable) {
                     auto* writeNullFn =
-                        declareC("bz_binser_write_null", voidTy, {ptrTy()});
+                        runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
                     llvm::Value* hNull = builder_.CreateICmpEQ(
                         handle, llvm::ConstantPointerNull::get(ptrTy()),
                         "cser.sh.hnull");
@@ -3409,11 +3409,11 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                     builder_.SetInsertPoint(shLiveBB);
                 }
                 // Identity key = bz_shared_get(handle) (the inner value ptr).
-                auto* getFn = declareC("bz_shared_get", ptrTy(), {ptrTy()});
+                auto* getFn = runtime_.declare("bz_shared_get", ptrTy(), {ptrTy()});
                 llvm::Value* val =
                     builder_.CreateCall(getFn, {handle}, "cser.sh.val");
-                auto* getTagFn = declareC("bz_binser_graph_get_tag", i32(),
-                                          {ptrTy(), ptrTy()});
+                auto* getTagFn = runtime_.declare("bz_binser_graph_get_tag", i32(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* existingTag = builder_.CreateCall(
                     getTagFn, {serPtr, val}, "cser.sh.tag");
                 llvm::Value* isNew = builder_.CreateICmpEQ(
@@ -3426,12 +3426,12 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                 // First encounter: assign tag, write inline marker + body.
                 builder_.SetInsertPoint(shInlineBB);
                 {
-                    auto* assignFn = declareC("bz_binser_graph_assign_tag", i32(),
-                                              {ptrTy(), ptrTy()});
+                    auto* assignFn = runtime_.declare("bz_binser_graph_assign_tag", i32(),
+                                                      {ptrTy(), ptrTy()});
                     llvm::Value* newTag = builder_.CreateCall(
                         assignFn, {serPtr, val}, "cser.sh.newtag");
-                    auto* writeInlineFn = declareC("bz_binser_write_inline_tag",
-                                                   voidTy, {ptrTy(), i32()});
+                    auto* writeInlineFn = runtime_.declare("bz_binser_write_inline_tag",
+                                                           voidTy, {ptrTy(), i32()});
                     builder_.CreateCall(writeInlineFn, {serPtr, newTag});
                     emitClassSerialize(elemTs, val, serPtr);
                 }
@@ -3439,8 +3439,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                 // Alias: write $ref to the existing tag.
                 builder_.SetInsertPoint(shRefBB);
                 {
-                    auto* writeRefFn = declareC("bz_binser_write_ref_tag", voidTy,
-                                                {ptrTy(), i32()});
+                    auto* writeRefFn = runtime_.declare("bz_binser_write_ref_tag", voidTy,
+                                                        {ptrTy(), i32()});
                     builder_.CreateCall(writeRefFn, {serPtr, existingTag});
                 }
                 builder_.CreateBr(shDoneBB);
@@ -3459,11 +3459,11 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                     builder_.CreateLoad(ptrTy(), fieldPtr, "cser.wk.h");
                 llvm::Value* nameStr = lowerStringLiteral(
                     "\"" + comp.wireName + "\"", false);
-                auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                             {ptrTy(), ptrTy()});
+                auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                                     {ptrTy(), ptrTy()});
                 builder_.CreateCall(writeNameFn, {serPtr, nameStr});
                 auto* writeNullFn =
-                    declareC("bz_binser_write_null", voidTy, {ptrTy()});
+                    runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
                 llvm::Value* whNull = builder_.CreateICmpEQ(
                     wh, llvm::ConstantPointerNull::get(ptrTy()), "cser.wk.isnull");
                 auto* wkNullBB =
@@ -3480,11 +3480,11 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                 // Live weak: look up the participant tag of its value.
                 builder_.SetInsertPoint(wkLiveBB);
                 {
-                    auto* getFn = declareC("bz_shared_get", ptrTy(), {ptrTy()});
+                    auto* getFn = runtime_.declare("bz_shared_get", ptrTy(), {ptrTy()});
                     llvm::Value* wv =
                         builder_.CreateCall(getFn, {wh}, "cser.wk.val");
-                    auto* getTagFn = declareC("bz_binser_graph_get_tag", i32(),
-                                              {ptrTy(), ptrTy()});
+                    auto* getTagFn = runtime_.declare("bz_binser_graph_get_tag", i32(),
+                                                      {ptrTy(), ptrTy()});
                     llvm::Value* wtag = builder_.CreateCall(
                         getTagFn, {serPtr, wv}, "cser.wk.tag");
                     llvm::Value* untagged = builder_.CreateICmpEQ(
@@ -3498,8 +3498,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                     builder_.CreateCall(writeNullFn, {serPtr});
                     builder_.CreateBr(wkDoneBB);
                     builder_.SetInsertPoint(wkRefBB);
-                    auto* writeRefFn = declareC("bz_binser_write_ref_tag", voidTy,
-                                                {ptrTy(), i32()});
+                    auto* writeRefFn = runtime_.declare("bz_binser_write_ref_tag", voidTy,
+                                                        {ptrTy(), i32()});
                     builder_.CreateCall(writeRefFn, {serPtr, wtag});
                     builder_.CreateBr(wkDoneBB);
                 }
@@ -3523,8 +3523,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
                 llvm::Value* fieldVal = builder_.CreateLoad(llvmFty, fieldPtr, "cser.fv");
                 llvm::Value* nameStr = lowerStringLiteral(
                     "\"" + comp.wireName + "\"", false);
-                auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                             {ptrTy(), ptrTy()});
+                auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                                     {ptrTy(), ptrTy()});
                 builder_.CreateCall(writeNameFn, {serPtr, nameStr});
                 emitSerializeField(fieldVal, fty, serPtr);
             }
@@ -3537,8 +3537,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
         llvm::Value* fieldVal = builder_.CreateLoad(llvmFty, fieldPtr, "cser.fv");
         llvm::Value* nameStr = lowerStringLiteral(
             "\"" + comp.wireName + "\"", false);
-        auto* writeNameFn = declareC("bz_binser_write_field_name", voidTy,
-                                     {ptrTy(), ptrTy()});
+        auto* writeNameFn = runtime_.declare("bz_binser_write_field_name", voidTy,
+                                             {ptrTy(), ptrTy()});
         builder_.CreateCall(writeNameFn, {serPtr, nameStr});
 
         // §9.8 tier 3: in graph/cyclic mode, owned class-typed components get
@@ -3550,8 +3550,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
             fty->declaration->kind == ast::TypeDeclKind::Class) {
             // fieldVal is the owned ptr.  Check if already tagged (shouldn't be
             // for tree-structured owned edges, but handle it gracefully).
-            auto* getTagFn = declareC("bz_binser_graph_get_tag", i32(),
-                                      {ptrTy(), ptrTy()});
+            auto* getTagFn = runtime_.declare("bz_binser_graph_get_tag", i32(),
+                                              {ptrTy(), ptrTy()});
             llvm::Value* existingTag = builder_.CreateCall(
                 getTagFn, {serPtr, fieldVal}, "cser.ot.chk");
             llvm::Value* isNew = builder_.CreateICmpEQ(
@@ -3564,12 +3564,12 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
             // First reach: assign tag, write inline marker, then write body.
             builder_.SetInsertPoint(inlineBB);
             {
-                auto* assignFn = declareC("bz_binser_graph_assign_tag", i32(),
-                                          {ptrTy(), ptrTy()});
+                auto* assignFn = runtime_.declare("bz_binser_graph_assign_tag", i32(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* newTag = builder_.CreateCall(
                     assignFn, {serPtr, fieldVal}, "cser.ot.tag");
-                auto* writeInlineFn = declareC("bz_binser_write_inline_tag", voidTy,
-                                               {ptrTy(), i32()});
+                auto* writeInlineFn = runtime_.declare("bz_binser_write_inline_tag", voidTy,
+                                                       {ptrTy(), i32()});
                 builder_.CreateCall(writeInlineFn, {serPtr, newTag});
                 emitSerializeField(fieldVal, fty, serPtr);
             }
@@ -3579,8 +3579,8 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
             // serialized graph, but handle defensively): write $ref.
             builder_.SetInsertPoint(refBB);
             {
-                auto* writeRefFn = declareC("bz_binser_write_ref_tag", voidTy,
-                                            {ptrTy(), i32()});
+                auto* writeRefFn = runtime_.declare("bz_binser_write_ref_tag", voidTy,
+                                                    {ptrTy(), i32()});
                 builder_.CreateCall(writeRefFn, {serPtr, existingTag});
             }
             builder_.CreateBr(doneTagBB);
@@ -3593,7 +3593,7 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
     }
 
     // EndObject.
-    auto* endFn = declareC("bz_binser_end_object", voidTy, {ptrTy()});
+    auto* endFn = runtime_.declare("bz_binser_end_object", voidTy, {ptrTy()});
     builder_.CreateCall(endFn, {serPtr});
 }
 
@@ -3977,7 +3977,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
     }
 
     // BeginObject → read field count.
-    auto* beginFn = declareC("bz_binder_begin_object", i32(), {ptrTy()});
+    auto* beginFn = runtime_.declare("bz_binder_begin_object", i32(), {ptrTy()});
     llvm::Value* fieldCount = builder_.CreateCall(beginFn, {derPtr}, "cdeser.cnt");
     // §2.15: bz_binder_begin_object can throw (JSON: missing '{', truncated).
     emitPendingCheck();
@@ -3998,7 +3998,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
 
     builder_.SetInsertPoint(loopBody);
 
-    auto* readNameFn = declareC("bz_binder_read_field_name", ptrTy(), {ptrTy()});
+    auto* readNameFn = runtime_.declare("bz_binder_read_field_name", ptrTy(), {ptrTy()});
     llvm::Value* namePtr = builder_.CreateCall(readNameFn, {derPtr}, "cdeser.fname");
     // fix #2403 follow-up / §2.15: bz_binder_read_field_name's binary path can
     // now raise DIRECTLY (bz_binder_read_bz_string calls bz_ser_throw_at_binary
@@ -4085,8 +4085,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
     // length (#535 class), so two distinct non-ASCII names sharing their
     // leading storage bytes matched. See emitRecordDeserialize's note for the
     // measurement; ASCII names are unaffected.
-    auto* cmpFn = declareC("bz_str_compare_cp", i32(),
-                           {ptrTy(), ptrTy(), i32()});
+    auto* cmpFn = runtime_.declare("bz_str_compare_cp", i32(),
+                                   {ptrTy(), ptrTy(), i32()});
 
     auto* skipBB  = llvm::BasicBlock::Create(llvm_, "cdeser.skip",  currentFn_);
     auto* afterBB = llvm::BasicBlock::Create(llvm_, "cdeser.after", currentFn_);
@@ -4173,7 +4173,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 llvm::BasicBlock* shNullEndBB = nullptr;
                 if (comp.ty->nullable) {
                     auto* tryNullFn =
-                        declareC("bz_binder_try_read_null", i8(), {ptrTy()});
+                        runtime_.declare("bz_binder_try_read_null", i8(), {ptrTy()});
                     llvm::Value* wasNull = builder_.CreateCall(
                         tryNullFn, {derPtr}, "cdeser.sh.wasnull");
                     llvm::Value* wasNullB = builder_.CreateICmpNE(
@@ -4190,8 +4190,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 }
                 llvm::AllocaInst* tagSlot = entryAlloca(i32());
                 builder_.CreateStore(builder_.getInt32(0), tagSlot);
-                auto* readMarkerFn = declareC("bz_binder_read_graph_marker",
-                                              i32(), {ptrTy(), ptrTy()});
+                auto* readMarkerFn = runtime_.declare("bz_binder_read_graph_marker",
+                                                      i32(), {ptrTy(), ptrTy()});
                 llvm::Value* marker = builder_.CreateCall(
                     readMarkerFn, {derPtr, tagSlot}, "cdeser.sh.mk");
                 // fix #2396 / §9.8 v0.235 (Bug-A pattern): the JSON path can
@@ -4220,26 +4220,26 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 // equivalent to the earlier construct-then-wrap order.
                 builder_.SetInsertPoint(shInlBB);
                 auto* newShFn =
-                    declareC("bz_shared_new", ptrTy(), {ptrTy(), ptrTy()});
+                    runtime_.declare("bz_shared_new", ptrTy(), {ptrTy(), ptrTy()});
                 llvm::Value* dispArg =
                     llvm::cast<llvm::Value>(elementDisposerThunk());
                 llvm::Value* inlHandle = builder_.CreateCall(
                     newShFn,
                     {llvm::ConstantPointerNull::get(ptrTy()), dispArg},
                     "cdeser.sh.placeholder");
-                auto* regFn = declareC("bz_binder_graph_register_tag",
-                                       voidTy, {ptrTy(), i32(), ptrTy()});
+                auto* regFn = runtime_.declare("bz_binder_graph_register_tag",
+                                               voidTy, {ptrTy(), i32(), ptrTy()});
                 builder_.CreateCall(regFn, {derPtr, tagId, inlHandle});
                 llvm::Value* childVal = emitClassDeserialize(shElemTs, derPtr);
-                auto* setValFn = declareC("bz_shared_set_value", voidTy,
-                                          {ptrTy(), ptrTy()});
+                auto* setValFn = runtime_.declare("bz_shared_set_value", voidTy,
+                                                  {ptrTy(), ptrTy()});
                 builder_.CreateCall(setValFn, {inlHandle, childVal});
                 llvm::BasicBlock* inlEndBB = builder_.GetInsertBlock();
                 builder_.CreateBr(shMrgBB);
                 // Ref: resolve handle (null → cycle/unknown → throw), clone it.
                 builder_.SetInsertPoint(shRefBB);
-                auto* resolveFn = declareC("bz_binder_graph_resolve_tag",
-                                           ptrTy(), {ptrTy(), i32()});
+                auto* resolveFn = runtime_.declare("bz_binder_graph_resolve_tag",
+                                                   ptrTy(), {ptrTy(), i32()});
                 llvm::Value* resolved = builder_.CreateCall(
                     resolveFn, {derPtr, tagId}, "cdeser.sh.res");
                 llvm::Value* isNullR = builder_.CreateICmpEQ(
@@ -4256,7 +4256,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(shOkBB);
                 auto* cloneFn =
-                    declareC("bz_shared_clone", ptrTy(), {ptrTy()});
+                    runtime_.declare("bz_shared_clone", ptrTy(), {ptrTy()});
                 llvm::Value* refHandle = builder_.CreateCall(
                     cloneFn, {resolved}, "cdeser.sh.clone");
                 llvm::BasicBlock* refEndBB = builder_.GetInsertBlock();
@@ -4281,7 +4281,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 // the tag is in-progress (a cycle) or unknown — not handled by
                 // the DAG slice → SerializationException.
                 (void)wElemTs;
-                auto* tryNullFn = declareC("bz_binder_try_read_null", i8(), {ptrTy()});
+                auto* tryNullFn = runtime_.declare("bz_binder_try_read_null", i8(), {ptrTy()});
                 llvm::Value* wasNull =
                     builder_.CreateCall(tryNullFn, {derPtr}, "cdeser.wk.wasnull");
                 llvm::Value* wasNullB = builder_.CreateICmpNE(
@@ -4299,8 +4299,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 builder_.SetInsertPoint(wkRefBB);
                 llvm::AllocaInst* wkTagSlot = entryAlloca(i32());
                 builder_.CreateStore(builder_.getInt32(0), wkTagSlot);
-                auto* readMarkerFn = declareC("bz_binder_read_graph_marker",
-                                              i32(), {ptrTy(), ptrTy()});
+                auto* readMarkerFn = runtime_.declare("bz_binder_read_graph_marker",
+                                                      i32(), {ptrTy(), ptrTy()});
                 builder_.CreateCall(readMarkerFn, {derPtr, wkTagSlot});
                 // fix #2396 / §9.8 v0.235 (Bug-A pattern): see the Shared<C>
                 // branch above — propagate a pending exception from a
@@ -4308,8 +4308,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 emitPendingCheck();
                 llvm::Value* wkTag =
                     builder_.CreateLoad(i32(), wkTagSlot, "cdeser.wk.tag");
-                auto* wkResolveFn = declareC("bz_binder_graph_resolve_tag",
-                                             ptrTy(), {ptrTy(), i32()});
+                auto* wkResolveFn = runtime_.declare("bz_binder_graph_resolve_tag",
+                                                     ptrTy(), {ptrTy(), i32()});
                 llvm::Value* wkResolved = builder_.CreateCall(
                     wkResolveFn, {derPtr, wkTag}, "cdeser.wk.res");
                 llvm::Value* wkNullR = builder_.CreateICmpEQ(
@@ -4326,7 +4326,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                     builder_.CreateUnreachable();
                 builder_.SetInsertPoint(wkOkBB);
                 auto* downFn =
-                    declareC("bz_shared_downgrade", ptrTy(), {ptrTy()});
+                    runtime_.declare("bz_shared_downgrade", ptrTy(), {ptrTy()});
                 llvm::Value* wkHandle = builder_.CreateCall(
                     downFn, {wkResolved}, "cdeser.wk.down");
                 llvm::BasicBlock* wkOkEnd = builder_.GetInsertBlock();
@@ -4346,7 +4346,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 // First try to consume a null marker (0x00 byte).  bz_binder_try_read_null
                 // peeks: if the next byte is 0x00, it consumes it and returns 1 (int8).
                 // If not 0x00, it returns 0 without consuming anything.
-                auto* tryNullFn = declareC("bz_binder_try_read_null", i8(), {ptrTy()});
+                auto* tryNullFn = runtime_.declare("bz_binder_try_read_null", i8(), {ptrTy()});
                 llvm::Value* wasNull = builder_.CreateCall(tryNullFn, {derPtr}, "cdeser.be.wasnull");
                 llvm::Value* wasNullBool = builder_.CreateICmpNE(
                     wasNull, builder_.getInt8(0), "cdeser.be.isnull");
@@ -4362,8 +4362,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 builder_.SetInsertPoint(beRefBB);
                 llvm::AllocaInst* tagSlot = entryAlloca(i32());
                 builder_.CreateStore(builder_.getInt32(0), tagSlot);
-                auto* readMarkerFn = declareC("bz_binder_read_graph_marker",
-                                              i32(), {ptrTy(), ptrTy()});
+                auto* readMarkerFn = runtime_.declare("bz_binder_read_graph_marker",
+                                                      i32(), {ptrTy(), ptrTy()});
                 // (marker VALUE not checked beyond this — trust wire format
                 // is REF here — but fix #2396 / §9.8 v0.235: a malformed/
                 // truncated $ref tag_id can leave a pending exception behind
@@ -4372,8 +4372,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 builder_.CreateCall(readMarkerFn, {derPtr, tagSlot});
                 emitPendingCheck();
                 llvm::Value* tagId = builder_.CreateLoad(i32(), tagSlot, "cdeser.be.tag");
-                auto* resolveFn = declareC("bz_binder_graph_resolve_tag",
-                                           ptrTy(), {ptrTy(), i32()});
+                auto* resolveFn = runtime_.declare("bz_binder_graph_resolve_tag",
+                                                   ptrTy(), {ptrTy(), i32()});
                 llvm::Value* resolvedPtr = builder_.CreateCall(
                     resolveFn, {derPtr, tagId}, "cdeser.be.ptr");
                 // Null resolve result means cycle (in-progress) or unknown tag → raise.
@@ -4400,8 +4400,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 // body (which builds the object), register tag.
                 llvm::AllocaInst* tagSlot = entryAlloca(i32());
                 builder_.CreateStore(builder_.getInt32(0), tagSlot);
-                auto* readMarkerFn = declareC("bz_binder_read_graph_marker",
-                                              i32(), {ptrTy(), ptrTy()});
+                auto* readMarkerFn = runtime_.declare("bz_binder_read_graph_marker",
+                                                      i32(), {ptrTy(), ptrTy()});
                 builder_.CreateCall(readMarkerFn, {derPtr, tagSlot});
                 // fix #2396 / §9.8 v0.235 (Bug-A pattern): see the Shared<C>
                 // branch above — a malformed/truncated $id tag_id on this
@@ -4411,8 +4411,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 emitPendingCheck();
                 llvm::Value* tagId = builder_.CreateLoad(i32(), tagSlot, "cdeser.ot.tag");
                 // Mark the tag as in-progress (cycle sentinel).
-                auto* markFn = declareC("bz_binder_graph_mark_in_progress",
-                                        voidTy, {ptrTy(), i32()});
+                auto* markFn = runtime_.declare("bz_binder_graph_mark_in_progress",
+                                                voidTy, {ptrTy(), i32()});
                 builder_.CreateCall(markFn, {derPtr, tagId});
                 // §9.8 tier 4: deserialize the inline object body; if the component
                 // type has a polymorphic registry, dispatch via "$type" discriminator.
@@ -4424,8 +4424,8 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                     ? emitPolyClassDeserialize(compTs, derPtr)
                     : emitClassDeserialize(compTs, derPtr);
                 // Register the constructed object with the tag.
-                auto* regFn = declareC("bz_binder_graph_register_tag",
-                                       voidTy, {ptrTy(), i32(), ptrTy()});
+                auto* regFn = runtime_.declare("bz_binder_graph_register_tag",
+                                               voidTy, {ptrTy(), i32(), ptrTy()});
                 builder_.CreateCall(regFn, {derPtr, tagId, childPtr});
                 fv = childPtr;
             } else {
@@ -4447,7 +4447,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                     break;
                 }
             }
-            auto* relFn = declareC("bz_string_release", voidTy, {ptrTy()});
+            auto* relFn = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
             builder_.CreateCall(relFn, {namePtr});
             // Null the slot so the stringRelease disposal doesn't double-release.
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), namePtrSlot);
@@ -4461,9 +4461,9 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
     builder_.CreateBr(skipBB);
     builder_.SetInsertPoint(skipBB);
     {
-        auto* skipFn = declareC("bz_binder_skip_value", voidTy, {ptrTy()});
+        auto* skipFn = runtime_.declare("bz_binder_skip_value", voidTy, {ptrTy()});
         builder_.CreateCall(skipFn, {derPtr});
-        auto* relFn  = declareC("bz_string_release", voidTy, {ptrTy()});
+        auto* relFn  = runtime_.declare("bz_string_release", voidTy, {ptrTy()});
         builder_.CreateCall(relFn, {namePtr});
         // Null the slot so the stringRelease disposal doesn't double-release.
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), namePtrSlot);
@@ -4480,7 +4480,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
     builder_.SetInsertPoint(loopEnd);
 
     // EndObject.
-    auto* endFn = declareC("bz_binder_end_object", voidTy, {ptrTy()});
+    auto* endFn = runtime_.declare("bz_binder_end_object", voidTy, {ptrTy()});
     builder_.CreateCall(endFn, {derPtr});
 
     // fix #668: §9.8 / §2.15: check that all required (non-skip, non-optional)
@@ -4760,7 +4760,7 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
                 // Only string components carry a runtime-managed rc; skip all
                 // other value types (int, bool, double, decimal, enum, record).
                 llvm::Type* voidTy2 = llvm::Type::getVoidTy(llvm_);
-                auto* relFn = declareC("bz_string_release", voidTy2, {ptrTy()});
+                auto* relFn = runtime_.declare("bz_string_release", voidTy2, {ptrTy()});
                 for (std::size_t pi = 0; pi < cd->params.size(); ++pi) {
                     auto cit2 = compByNameLower.find(
                         toLowerAscii(cd->params[pi].name));
@@ -5036,19 +5036,19 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         llvm::Value* cnt = lowerExpr(*call.args[0].value);
         if (!cnt) return true;
         cnt = widenIntArg(cnt, *call.args[0].value, i32(), "begin.cnt");
-        auto* fn = declareC("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
+        auto* fn = runtime_.declare("bz_binser_begin_object", voidTy, {ptrTy(), i32()});
         builder_.CreateCall(fn, {ser, cnt});
         return true;
     }
     if (methodName == "EndObject" && call.args.empty()) {
-        auto* fn = declareC("bz_binser_end_object", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_end_object", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {ser});
         return true;
     }
     if (methodName == "WriteFieldName" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* nm = lowerExpr(*call.args[0].value);
         if (!nm) return true;
-        auto* fn = declareC("bz_binser_write_field_name", voidTy, {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_write_field_name", voidTy, {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {ser, nm});
         return true;
     }
@@ -5056,7 +5056,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
         v = widenIntArg(v, *call.args[0].value, i64(), "wrint.v");
-        auto* fn = declareC("bz_binser_write_int", voidTy, {ptrTy(), i64()});
+        auto* fn = runtime_.declare("bz_binser_write_int", voidTy, {ptrTy(), i64()});
         builder_.CreateCall(fn, {ser, v});
         return true;
     }
@@ -5064,7 +5064,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
         v = builder_.CreateZExtOrTrunc(v, i64(), "wruint.v");
-        auto* fn = declareC("bz_binser_write_uint", voidTy, {ptrTy(), i64()});
+        auto* fn = runtime_.declare("bz_binser_write_uint", voidTy, {ptrTy(), i64()});
         builder_.CreateCall(fn, {ser, v});
         return true;
     }
@@ -5096,7 +5096,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         } else if (!v->getType()->isDoubleTy()) {
             v = builder_.CreateFPExt(v, llvm::Type::getDoubleTy(llvm_), "wrflt.v");
         }
-        auto* fn = declareC("bz_binser_write_float", voidTy,
+        auto* fn = runtime_.declare("bz_binser_write_float", voidTy,
             {ptrTy(), llvm::Type::getDoubleTy(llvm_)});
         builder_.CreateCall(fn, {ser, v});
         // §2.15 / fix #1229: bz_binser_write_float sets bz_exc for NaN/±Infinity
@@ -5108,14 +5108,14 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
         v = builder_.CreateZExtOrTrunc(v, i8(), "wrbool.v");
-        auto* fn = declareC("bz_binser_write_bool", voidTy, {ptrTy(), i8()});
+        auto* fn = runtime_.declare("bz_binser_write_bool", voidTy, {ptrTy(), i8()});
         builder_.CreateCall(fn, {ser, v});
         return true;
     }
     if (methodName == "WriteString" && call.args.size() == 1 && call.args[0].value) {
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
-        auto* fn = declareC("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_write_string", voidTy, {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {ser, v});
         return true;
     }
@@ -5123,7 +5123,7 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         llvm::Value* v = lowerExpr(*call.args[0].value);
         if (!v) return true;
         v = builder_.CreateSExtOrTrunc(v, i32(), "wrchar.v");
-        auto* fn = declareC("bz_binser_write_char", voidTy, {ptrTy(), i32()});
+        auto* fn = runtime_.declare("bz_binser_write_char", voidTy, {ptrTy(), i32()});
         builder_.CreateCall(fn, {ser, v});
         return true;
     }
@@ -5172,13 +5172,13 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         // §5.1 check on the concrete receiver), reported as issue material.
         if (dec->getType() == decimalStructType())
             builder_.CreateStore(dec, decSlot);
-        auto* fn = declareC("bz_binser_write_decimal", voidTy,
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_write_decimal", voidTy,
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {ser, decSlot});
         return true;
     }
     if (methodName == "WriteNull" && call.args.empty()) {
-        auto* fn = declareC("bz_binser_write_null", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_write_null", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {ser});
         return true;
     }
@@ -5186,12 +5186,12 @@ bool Emitter::lowerSerializerWriteMethod(llvm::Value* ser,
         llvm::Value* cnt = lowerExpr(*call.args[0].value);
         if (!cnt) return true;
         cnt = widenIntArg(cnt, *call.args[0].value, i32(), "bgarr.cnt");
-        auto* fn = declareC("bz_binser_begin_array", voidTy, {ptrTy(), i32()});
+        auto* fn = runtime_.declare("bz_binser_begin_array", voidTy, {ptrTy(), i32()});
         builder_.CreateCall(fn, {ser, cnt});
         return true;
     }
     if (methodName == "EndArray" && call.args.empty()) {
-        auto* fn = declareC("bz_binser_end_array", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binser_end_array", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {ser});
         return true;
     }
@@ -5220,19 +5220,19 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
 
     // Value reads (§2.14 IDeserializer): return the stdlib-declared width.
     if (methodName == "ReadInt" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_read_int", i64(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_read_int", i64(), {ptrTy()});
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.int");
         emitPendingCheck();
         return v;  // long
     }
     if (methodName == "ReadUInt" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_read_uint", i64(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_read_uint", i64(), {ptrTy()});
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.uint");
         emitPendingCheck();
         return v;  // ulong
     }
     if (methodName == "ReadFloat" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_read_float", dblTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_read_float", dblTy, {ptrTy()});
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.float");
         emitPendingCheck();
         return v;  // double
@@ -5240,7 +5240,7 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
     if (methodName == "ReadDecimal" && call.args.empty()) {
         // #665: bz_binder_read_decimal returns a ptr to a 16-byte {i32×4} struct
         // on the runtime side; load it to a value (null → default(decimal)=0).
-        auto* fn = declareC("bz_binder_read_decimal", ptrTy(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_read_decimal", ptrTy(), {ptrTy()});
         llvm::Value* decPtr = builder_.CreateCall(fn, {der}, "der.decptr");
         emitPendingCheck();
         llvm::AllocaInst* slot = entryAlloca(decimalStructType());
@@ -5259,7 +5259,7 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
         return builder_.CreateLoad(decimalStructType(), slot, "der.dec");
     }
     if (methodName == "ReadBool" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_read_bool", i8(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_read_bool", i8(), {ptrTy()});
         llvm::Value* b8 = builder_.CreateCall(fn, {der}, "der.bool8");
         emitPendingCheck();
         return builder_.CreateTrunc(b8, i1(), "der.bool");
@@ -5281,7 +5281,7 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
     case BuiltinDeserializerStringRead::ReadString:
         // Returns a newly-allocated string (rc=1); the caller owns it.
         {
-            auto* fn = declareC("bz_binder_read_string", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_string", ptrTy(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {der}, "der.str");
             emitPendingCheck();
             return v;
@@ -5289,7 +5289,7 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
     case BuiltinDeserializerStringRead::ReadFieldName:
         // Returns a newly-allocated string (rc=1); the caller owns it.
         {
-            auto* fn = declareC("bz_binder_read_field_name", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_read_field_name", ptrTy(), {ptrTy()});
             llvm::Value* v = builder_.CreateCall(fn, {der}, "der.fieldname");
             emitPendingCheck();
             return v;
@@ -5298,47 +5298,47 @@ llvm::Value* Emitter::lowerDeserializerReadMethod(llvm::Value* der,
         break;
     }
     if (methodName == "ReadChar" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_read_char", i32(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_read_char", i32(), {ptrTy()});
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.char");
         emitPendingCheck();
         return v;
     }
     if (methodName == "TryReadNull" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_try_read_null", i8(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_try_read_null", i8(), {ptrTy()});
         llvm::Value* b8 = builder_.CreateCall(fn, {der}, "der.trynull8");
         return builder_.CreateTrunc(b8, i1(), "der.trynull");
     }
     if (methodName == "BeginObject" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_begin_object", i32(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_begin_object", i32(), {ptrTy()});
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.beginobj");
         emitPendingCheck();
         return v;  // int field count (or -1 for JSON)
     }
     if (methodName == "SkipValue" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_skip_value", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_skip_value", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {der});
         emitPendingCheck();
         return nullptr;  // void
     }
     if (methodName == "EndObject" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_end_object", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_end_object", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {der});
         emitPendingCheck();
         return nullptr;  // void
     }
     if (methodName == "BeginArray" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_begin_array", i32(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_begin_array", i32(), {ptrTy()});
         llvm::Value* v = builder_.CreateCall(fn, {der}, "der.beginarr");
         emitPendingCheck();
         return v;  // int element count (or -1 for JSON)
     }
     if (methodName == "HasMoreElements" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_has_more_elements", i8(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_has_more_elements", i8(), {ptrTy()});
         llvm::Value* b8 = builder_.CreateCall(fn, {der}, "der.hasmore8");
         return builder_.CreateTrunc(b8, i1(), "der.hasmore");
     }
     if (methodName == "EndArray" && call.args.empty()) {
-        auto* fn = declareC("bz_binder_end_array", voidTy, {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_end_array", voidTy, {ptrTy()});
         builder_.CreateCall(fn, {der});
         emitPendingCheck();
         return nullptr;  // void
@@ -5988,7 +5988,7 @@ llvm::Value* Emitter::lowerAgentSurfaceCall(
 
     // The OBJECT is asked, through its itmap (vtable slot 1), for the agent's
     // per-class itable.
-    auto* lookupFn = declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+    auto* lookupFn = runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
     llvm::Value* vptr = builder_.CreateLoad(ptrTy(), recv, "agent.vptr");
     llvm::Value* itmap = builder_.CreateLoad(
         ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}),
@@ -6078,14 +6078,14 @@ bool Emitter::lowerFacadeExhaustionAssert(llvm::Value* der,
                                           const ast::CallExpr& call) {
     if (!call.args.empty()) return false;
     if (methodName == kFacadeBeginDocumentMember) {
-        auto* fn = declareC("bz_binder_begin_document",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_binder_begin_document",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {der});
         return true;
     }
     if (methodName != kFacadeExhaustionMember) return false;
-    auto* fn = declareC("bz_binder_assert_exhausted",
-                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* fn = runtime_.declare("bz_binder_assert_exhausted",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(fn, {der});
     emitPendingCheck();
     return true;
@@ -6114,13 +6114,13 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
 
             // ToBytes() → bz_binser_to_bytes(ser) returning bz_array_t*
             if (methodName == "ToBytes" && call.args.empty()) {
-                auto* fn = declareC("bz_binser_to_bytes", ptrTy(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_binser_to_bytes", ptrTy(), {ptrTy()});
                 return builder_.CreateCall(fn, {ser}, "binser.bytes");
             }
 
             // Dispose() → bz_binser_free(ser)
             if (methodName == "Dispose" && call.args.empty()) {
-                auto* fn = declareC("bz_binser_free",
+                auto* fn = runtime_.declare("bz_binser_free",
                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {ser});
                 return nullptr;  // void
@@ -6140,7 +6140,7 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
 
             // Dispose() → bz_binder_free(der)
             if (methodName == "Dispose" && call.args.empty()) {
-                auto* fn = declareC("bz_binder_free",
+                auto* fn = runtime_.declare("bz_binder_free",
                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {der});
                 return nullptr;
@@ -6159,19 +6159,19 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
 
             // ToBytes() → bz_jser_to_bytes(ser) returning bz_array_t*
             if (methodName == "ToBytes" && call.args.empty()) {
-                auto* fn = declareC("bz_jser_to_bytes", ptrTy(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_jser_to_bytes", ptrTy(), {ptrTy()});
                 return builder_.CreateCall(fn, {ser}, "jser.bytes");
             }
 
             // ToString() → bz_jser_to_string(ser) returning bz_string_t*
             if (methodName == "ToString" && call.args.empty()) {
-                auto* fn = declareC("bz_jser_to_string", ptrTy(), {ptrTy()});
+                auto* fn = runtime_.declare("bz_jser_to_string", ptrTy(), {ptrTy()});
                 return builder_.CreateCall(fn, {ser}, "jser.str");
             }
 
             // Dispose() → bz_binser_free(ser)
             if (methodName == "Dispose" && call.args.empty()) {
-                auto* fn = declareC("bz_binser_free",
+                auto* fn = runtime_.declare("bz_binser_free",
                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {ser});
                 return nullptr;
@@ -6191,7 +6191,7 @@ llvm::Value* Emitter::tryLowerSerializationCall(const ast::CallExpr& call) {
 
             // Dispose() → bz_binder_free(der)
             if (methodName == "Dispose" && call.args.empty()) {
-                auto* fn = declareC("bz_binder_free",
+                auto* fn = runtime_.declare("bz_binder_free",
                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {der});
                 return nullptr;

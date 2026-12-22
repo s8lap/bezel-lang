@@ -578,8 +578,8 @@ llvm::Function* Emitter::functionElementReleaseThunk() {
     llvm::Argument* c = &*fn->args().begin();
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     llvm::IRBuilder<> b(entry);
-    auto* relFn = declareC("bz_closure_release",
-                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* relFn = runtime_.declare("bz_closure_release",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(relFn, {c});   // null-safe in the runtime
     b.CreateRetVoid();
     functionElementReleaseThunk_ = fn;
@@ -612,19 +612,19 @@ llvm::Function* Emitter::fnSlotReleaseThunk(FnSlotSink kind) {
     // (`bz_task_await_sync`) can still drop it. Any other thunk would be
     // released at teardown under such a reader (heap-use-after-free).
     case FnSlotSink::TaskResult:
-        return declareC("bz_task_fnval_result_release",
-                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        return runtime_.declare("bz_task_fnval_result_release",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
     case FnSlotSink::ObjectSlot:
-        return declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy()});
+        return runtime_.declare("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy()});
     case FnSlotSink::DictionaryValue:
         // #9543 lane A: the table's give-back is the RUNTIME's
         // (`bz_dict_fnval_release`, bezel_runtime_collections.cpp), because
         // only the table knows whether it has lent a value to a reader that
         // took no reference of its own — see LlvmBackend_FnSlotSink.hpp,
         // *The dictionary value slot*.
-        return declareC("bz_dict_fnval_release", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy()});
+        return runtime_.declare("bz_dict_fnval_release", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy()});
     case FnSlotSink::ArrayElement:
     case FnSlotSink::QueueElement:
     case FnSlotSink::StackElement:
@@ -681,8 +681,8 @@ void Emitter::emitSeqFnValueStamp(llvm::Value* coll,
         return;
     const bool llist = collTy->headName() == "LinkedList";
     builder_.CreateCall(
-        declareC(llist ? "bz_llist_fnval_pair" : "bz_seq_fnval_pair",
-                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        runtime_.declare(llist ? "bz_llist_fnval_pair" : "bz_seq_fnval_pair",
+                         llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {coll});
 }
 
@@ -693,8 +693,8 @@ void Emitter::emitSeqFnValueAdopt(llvm::Value* coll, llvm::Value* v,
         return;
     const bool llist = collTy->headName() == "LinkedList";
     builder_.CreateCall(
-        declareC(llist ? "bz_llist_fnval_adopt" : "bz_seq_fnval_adopt",
-                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+        runtime_.declare(llist ? "bz_llist_fnval_adopt" : "bz_seq_fnval_adopt",
+                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
         {coll, v});
 }
 
@@ -752,9 +752,9 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll,
                 builder_.CreateICmpEQ(ref, nul), nul, v);
             const bool llist = collTy->headName() == "LinkedList";
             builder_.CreateCall(
-                declareC(llist ? "bz_llist_fnval_relieved"
-                               : "bz_seq_fnval_relieved",
-                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+                runtime_.declare(llist ? "bz_llist_fnval_relieved"
+                                       : "bz_seq_fnval_relieved",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
                 {coll, rv});
             return;
         }
@@ -772,8 +772,8 @@ void Emitter::emitSeqFnValueStoreHandoff(llvm::Value* coll,
         return;
     const bool llist = collTy->headName() == "LinkedList";
     builder_.CreateCall(
-        declareC(llist ? "bz_llist_fnval_relieved" : "bz_seq_fnval_relieved",
-                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+        runtime_.declare(llist ? "bz_llist_fnval_relieved" : "bz_seq_fnval_relieved",
+                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
         {coll, v});
 }
 
@@ -810,8 +810,8 @@ void Emitter::emitSeqObjFnStamp(llvm::Value* coll,
     if (!coll || !coll->getType()->isPointerTy() ||
         !isSeqObjFnSlotPaired(collTy))
         return;
-    builder_.CreateCall(declareC("bz_seq_objfn_pair",
-                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+    builder_.CreateCall(runtime_.declare("bz_seq_objfn_pair",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                         {coll});
 }
 
@@ -825,8 +825,8 @@ bool Emitter::emitSeqObjFnScanGuard(llvm::Value* coll, llvm::Value* existing,
         !item->getType()->isPointerTy() || !isSeqObjFnSlotPaired(collTy))
         return false;
     builder_.CreateCall(
-        declareC("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
+        runtime_.declare("bz_seq_objfn_scan_guard", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy(), ptrTy(), ptrTy()}),
         {coll, existing, item, vtableTablePtr()});
     return true;
 }
@@ -841,7 +841,7 @@ llvm::Value* Emitter::emitObjFnScanKeepBegin(const ast::CallExpr& call,
     llvm::Value* fn = lowerExpr(*arg);
     if (!fn || !fn->getType()->isPointerTy()) return nullptr;
     seenOut = builder_.CreateCall(
-        declareC("bz_objfn_scan_begin", i64(), {ptrTy()}), {fn}, "objscan.seen");
+        runtime_.declare("bz_objfn_scan_begin", i64(), {ptrTy()}), {fn}, "objscan.seen");
     return fn;
 }
 
@@ -851,8 +851,8 @@ void Emitter::emitObjFnScanKeepEnd(const ast::CallExpr& call, llvm::Value* fn,
     if (guarded) objFnScanGuardedCall_ = nullptr;
     if (!fn || !seen || !guarded || !builder_.GetInsertBlock()) return;
     builder_.CreateCall(
-        declareC("bz_objfn_scan_end", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), i64()}),
+        runtime_.declare("bz_objfn_scan_end", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), i64()}),
         {fn, seen});
 }
 
@@ -876,8 +876,8 @@ void Emitter::emitObjFnScanKeepTake(llvm::Value* v) {
     if (objFnCallDepth_ <= 0 && objFnIndexerDepth_ <= 0) return;
     objFnScanKeepTakes_.push_back(v);
     builder_.CreateCall(
-        declareC("bz_objfn_scan_keep_take", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_objfn_scan_keep_take", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {v});
 }
 
@@ -892,8 +892,8 @@ void Emitter::emitObjFnScanKeepGiveBack(std::size_t mark) {
         llvm::Value* v = objFnScanKeepTakes_.back();
         objFnScanKeepTakes_.pop_back();
         builder_.CreateCall(
-            declareC("bz_objfn_scan_keep_end", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_objfn_scan_keep_end", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {v});
     }
 }
@@ -905,8 +905,8 @@ void Emitter::noteObjFnScanGuarded(const ast::CallExpr& call,
     // runtime counts a scan of any other table as a sighting.
     if (dict && dict->getType()->isPointerTy())
         builder_.CreateCall(
-            declareC("bz_objfn_scan_dict_note", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_objfn_scan_dict_note", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {dict});
     objFnScanGuardedCall_ = &call;
 }
@@ -932,9 +932,9 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll,
     if (takeProducerReference(managedAs(mv, v))) {
         // The runtime adopt is occupant-tested and gives nothing back unless
         // the store counted an extra reference.
-        builder_.CreateCall(declareC("bz_seq_fnval_adopt",
-                                     llvm::Type::getVoidTy(llvm_),
-                                     {ptrTy(), ptrTy()}),
+        builder_.CreateCall(runtime_.declare("bz_seq_fnval_adopt",
+                                             llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy(), ptrTy()}),
                             {coll, v});
         return;
     }
@@ -950,11 +950,11 @@ void Emitter::emitSeqObjFnStoreHandoff(llvm::Value* coll,
     // the store's as well left one reference nothing gave back (#9543 lane
     // G review rev-g45: `a.Add(f); f := Mk(7);` leaked a closure per pass,
     // where the base lowering was clean).
-    builder_.CreateCall(declareC(objFnScanKeptOwnedLocal(arg)
-                                     ? "bz_seq_fnval_adopt"
-                                     : "bz_seq_fnval_relieved",
-                                 llvm::Type::getVoidTy(llvm_),
-                                 {ptrTy(), ptrTy()}),
+    builder_.CreateCall(runtime_.declare(objFnScanKeptOwnedLocal(arg)
+                                             ? "bz_seq_fnval_adopt"
+                                             : "bz_seq_fnval_relieved",
+                                         llvm::Type::getVoidTy(llvm_),
+                                         {ptrTy(), ptrTy()}),
                         {coll, v});
 }
 
@@ -985,8 +985,8 @@ void Emitter::emitLlistObjFnStamp(llvm::Value* coll,
         !isLlistObjFnSlotPaired(collTy))
         return;
     builder_.CreateCall(
-        declareC("bz_llist_objfn_pair", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_llist_objfn_pair", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {coll});
 }
 
@@ -1007,8 +1007,8 @@ void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll,
     if (!srcTy || srcTy->kind != sema::TypeRef::Kind::Function) return;
     if (takeProducerReference(managedAs(mv, v))) {
         builder_.CreateCall(
-            declareC("bz_llist_objfn_adopt", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy(), ptrTy()}),
+            runtime_.declare("bz_llist_objfn_adopt", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy(), ptrTy()}),
             {coll, v});
         return;
     }
@@ -1017,8 +1017,8 @@ void Emitter::emitLlistObjFnStoreHandoff(llvm::Value* coll,
     // the value always had, so the local may release its own.
     if (!isOwnedFnLocalRead(arg)) return;
     builder_.CreateCall(
-        declareC("bz_llist_objfn_relieved", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy()}),
+        runtime_.declare("bz_llist_objfn_relieved", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy()}),
         {coll, v});
 }
 
@@ -1109,8 +1109,8 @@ bool Emitter::armObjSlotReadPin(const ast::LocalDecl* ld,
     if (!dynFnvalMintPinSafe(ld)) return false;
     // The reader's own reference (occupant-tested, through the runtime).
     builder_.CreateCall(
-        declareC("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {v});
     // The read the value came from: the slot's reference goes back by the
     // rule now that the reader holds one of its own.
@@ -1154,8 +1154,8 @@ void Emitter::armObjSlotIterationRead(llvm::AllocaInst* curSlot,
     if (!curSlot || !elem || !elem->getType()->isPointerTy()) return;
     // The reader's own reference (occupant-tested, through the runtime).
     builder_.CreateCall(
-        declareC("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {elem});
     // The PREVIOUS element's reader-reference goes back: the loop variable is
     // re-bound on every iteration, so the reader no longer holds it. The
@@ -1163,8 +1163,8 @@ void Emitter::armObjSlotIterationRead(llvm::AllocaInst* curSlot,
     // slots is never released below its own reference.
     llvm::Value* prev = builder_.CreateLoad(ptrTy(), curSlot, "obj.iter.prev");
     builder_.CreateCall(
-        declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {prev});
     builder_.CreateStore(elem, curSlot);
 }
@@ -1176,8 +1176,8 @@ void Emitter::releaseObjSlotIterationRead(llvm::AllocaInst* curSlot) {
     if (!curSlot) return;
     llvm::Value* cur = builder_.CreateLoad(ptrTy(), curSlot, "obj.iter.last");
     builder_.CreateCall(
-        declareC("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_obj_fnval_release", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {cur});
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), curSlot);
 }
@@ -1213,8 +1213,8 @@ void Emitter::emitDictObjFnStamp(llvm::Value* dict,
         !isDictObjFnPaired(dictTy, &v, &k))
         return;
     builder_.CreateCall(
-        declareC("bz_dict_objfn_pair", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), builder_.getInt32Ty(), builder_.getInt32Ty()}),
+        runtime_.declare("bz_dict_objfn_pair", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), builder_.getInt32Ty(), builder_.getInt32Ty()}),
         {dict, builder_.getInt32(v ? 1 : 0), builder_.getInt32(k ? 1 : 0)});
 }
 
@@ -1253,7 +1253,7 @@ void Emitter::emitDictObjFnStoreHandoff(llvm::Value* dict,
                        : "bz_dict_objfn_relieved_val";
     }
     builder_.CreateCall(
-        declareC(fn, llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+        runtime_.declare(fn, llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
         {dict, v});
 }
 

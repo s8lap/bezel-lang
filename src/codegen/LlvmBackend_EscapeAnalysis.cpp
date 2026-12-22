@@ -27299,8 +27299,8 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
     // per-value disposer is null: bz_dict_free frees the table, its key bytes, and
     // the value-box storage (value types carry nothing to dispose).
     if (isFreshOwnerlessDictMaterializerExpr(recvExpr)) {
-        auto* fn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         // #9543 lane A (§28.9 / §28.11, v0.361): a function VALUE column is
         // a paired slot — `ToDictionary` took a reference of the slot's own
         // for each value — so the free gives each back (unless the caller
@@ -27444,8 +27444,8 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
         // exactly-once proof and for the two call sites that must decline it
         // because the value they hand back is one of those very slots.
         if (isSetFamilyHead) {
-            auto* relFn = declareC("bz_set_string_keys_release",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* relFn = runtime_.declare("bz_set_string_keys_release",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(relFn, {recvVal});
         }
         // `elemDisp` stays null on this branch: `bz_dict_free`'s second argument
@@ -27593,8 +27593,8 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
     const char* freeName = freeIsLlist ? "bz_llist_free"
                               : freeIsDict ? "bz_dict_free"
                                            : "bz_array_free";
-    auto* fn = declareC(freeName, llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), ptrTy()});
+    auto* fn = runtime_.declare(freeName, llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy()});
     builder_.CreateCall(fn, {recvVal, elemDisp});
 }
 
@@ -27646,10 +27646,10 @@ void Emitter::freeUnboundOwnedBorrowingArrayTemp(
 void Emitter::emitUnboundOwnedBorrowingListIfaceTempFree(
         llvm::Value* v, llvm::Value* elemDisp) {
     if (!v) return;
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {v, vtableTablePtr()}, "ifl.isstr");
-    auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
+    auto* taggedFn = runtime_.declare("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
     llvm::Value* notTagged = builder_.CreateICmpEQ(
         builder_.CreateCall(taggedFn, {v}, "ifl.tagged"), builder_.getInt32(0));
     llvm::Value* isVtable = builder_.CreateAnd(
@@ -27673,12 +27673,12 @@ void Emitter::emitUnboundOwnedBorrowingListIfaceTempFree(
     // `!elemDisp` test would never be true and the dynamic free would never
     // be reached.
     if (elemDisp == llvm::ConstantPointerNull::get(ptrTy())) {
-        auto* fn = declareC("bz_array_free_dynamic",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_array_free_dynamic",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {v});
     } else {
-        auto* fn = declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {v, elemDisp});
     }
     builder_.CreateBr(contBB);
@@ -27729,8 +27729,8 @@ void Emitter::freeUnboundOwnedOwningCollectionTemp(llvm::Value* v,
         llvm::Value* disp = ep.disposerThunk
             ? llvm::cast<llvm::Value>(ep.disposerThunk)
             : llvm::ConstantPointerNull::get(ptrTy());
-        auto* fn = declareC("bz_llist_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_llist_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {v, disp});
         return;
     }
@@ -27744,8 +27744,8 @@ void Emitter::freeUnboundOwnedOwningCollectionTemp(llvm::Value* v,
         llvm::Value* disp = ep.disposerThunk
             ? llvm::cast<llvm::Value>(ep.disposerThunk)
             : llvm::ConstantPointerNull::get(ptrTy());
-        auto* fn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {v, disp});
         return;
     }
@@ -27766,8 +27766,8 @@ void Emitter::freeUnboundOwnedOwningCollectionTemp(llvm::Value* v,
         bool setDictBacked = isSetName &&
             genericBackingType(rt, 0, /*isSet=*/true, nullptr) != nullptr;
         if (setDictBacked) {
-            auto* fn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_free", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(
                 fn, {v, llvm::ConstantPointerNull::get(ptrTy())});
             return;
@@ -27778,8 +27778,8 @@ void Emitter::freeUnboundOwnedOwningCollectionTemp(llvm::Value* v,
         llvm::Value* disp = ep.disposerThunk
             ? llvm::cast<llvm::Value>(ep.disposerThunk)
             : llvm::ConstantPointerNull::get(ptrTy());
-        auto* fn = declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {v, disp});
         return;
     }

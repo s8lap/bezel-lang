@@ -8600,8 +8600,8 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
     // one predecessor block for the store, so the displaced value is reachable
     // only along this path.
     if (isListInterfaceName(collTy)) {
-        auto* isStrFn = declareC("bz_obj_is_string", i32(),
-                                  {ptrTy(), ptrTy()});
+        auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(),
+                                          {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateCall(
             isStrFn, {oldVal, vtableTablePtr()}, "ocf.collif.isstr");
         // bz_obj_is_string answers "not a string" (== 0) when word 0 is a
@@ -8610,7 +8610,7 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
         // class arm is additionally gated on NOT being a tagged built-in: the
         // array arm below applies the STATIC element policy the header's
         // `elem_disposer` does not carry for a borrowing `Array<string>`.
-        auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
+        auto* taggedFn = runtime_.declare("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
         llvm::Value* notTagged = builder_.CreateICmpEQ(
             builder_.CreateCall(taggedFn, {oldVal}, "ocf.collif.tagged"),
             builder_.getInt32(0));
@@ -8651,12 +8651,12 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
         if (collElem && !collElem->nullable &&
             collElem->kind == sema::TypeRef::Kind::Primitive &&
             collElem->primitive == sema::PrimitiveType::String) {
-            auto* relFn = declareC("bz_set_string_keys_release",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* relFn = runtime_.declare("bz_set_string_keys_release",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(relFn, {oldVal});
         }
-        auto* dfn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
-                             {ptrTy(), ptrTy()});
+        auto* dfn = runtime_.declare("bz_dict_free", llvm::Type::getVoidTy(llvm_),
+                                     {ptrTy(), ptrTy()});
         builder_.CreateCall(dfn, {oldVal, llvm::ConstantPointerNull::get(ptrTy())});
         builder_.CreateBr(contBB);
     // #2608: drop-on-overwrite twin of the scope-end site in
@@ -8665,16 +8665,16 @@ bool Emitter::lowerOwnedCollectionFieldStore(const ast::Expr& target,
     // read-only list interfaces are shared by both hierarchies), so consult the
     // construction-time header disposer rather than assuming borrowing.
     } else if (!isLL && !isDict && !elemDisp && isBorrowingListInterfaceName(collTy)) {
-        auto* dynFn = declareC("bz_array_free_dynamic",
-                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* dynFn = runtime_.declare("bz_array_free_dynamic",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(dynFn, {oldVal});
         builder_.CreateBr(contBB);
     } else {
         const char* freeName = isLL   ? "bz_llist_free"
                               : isDict ? "bz_dict_free"
                               :          "bz_array_free";
-        auto* freeFn = declareC(freeName,
-                                llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+        auto* freeFn = runtime_.declare(freeName,
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(freeFn, {oldVal, disp});
         builder_.CreateBr(contBB);
     }
@@ -8920,7 +8920,7 @@ bool Emitter::lowerOwnedClassFieldStore(const ast::Expr& target,
         // destructor rather than reinterpreted as an iterator frame. Both arms
         // converge on `contBB`, which already carries the store as its
         // terminator, so no new terminator hazard is introduced.
-        auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+        auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateCall(
             isStrFn, {oldVal, vtableTablePtr()}, "ocls.iter.isstr");
         llvm::Value* isVtable =
@@ -10242,8 +10242,8 @@ bool Emitter::armObjectCollReadPin(const ast::LocalDecl* ld,
     if (!dynFnvalMintPinSafe(ld)) return false;
     // The reader's own reference (occupant-tested, through the runtime).
     builder_.CreateCall(
-        declareC("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_obj_fnval_retain", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {v});
     // The read the value came from: the slot's reference goes back by the rule
     // now that the reader holds one of its own.

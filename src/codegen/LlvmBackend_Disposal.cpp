@@ -729,7 +729,7 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
     // non-faulted task has a null error_obj → skipped. bz_task_free below
     // ignores error_obj, so the now-dangling task->error_obj is never read.)
     {
-        auto* isErrFn = declareC("bz_task_is_error", i1(), {ptrTy()});
+        auto* isErrFn = runtime_.declare("bz_task_is_error", i1(), {ptrTy()});
         llvm::Value* err = builder_.CreateCall(isErrFn, {oldVal}, "otask.err");
         auto* edBB = llvm::BasicBlock::Create(llvm_, "otask.errdisp",
                                               currentFn_);
@@ -737,8 +737,8 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
                                               currentFn_);
         builder_.CreateCondBr(err, edBB, eaBB);
         builder_.SetInsertPoint(edBB);
-        auto* fbFn = declareC("bz_task_fault_borrowed",
-                              llvm::Type::getInt8Ty(llvm_), {ptrTy()});
+        auto* fbFn = runtime_.declare("bz_task_fault_borrowed",
+                                      llvm::Type::getInt8Ty(llvm_), {ptrTy()});
         llvm::Value* fb = builder_.CreateCall(fbFn, {oldVal}, "otask.faultborrowed");
         llvm::Value* isFB = builder_.CreateICmpNE(
             fb, llvm::ConstantInt::get(llvm::Type::getInt8Ty(llvm_), 0));
@@ -750,7 +750,7 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
         builder_.SetInsertPoint(borrowedAggBB);
         builder_.CreateBr(eaBB);
         builder_.SetInsertPoint(checkBB);
-        auto* eoFn = declareC("bz_task_error_obj", ptrTy(), {ptrTy()});
+        auto* eoFn = runtime_.declare("bz_task_error_obj", ptrTy(), {ptrTy()});
         llvm::Value* eo = builder_.CreateCall(eoFn, {oldVal}, "otask.errobj");
         llvm::Value* eoNull = builder_.CreateICmpEQ(
             eo, llvm::ConstantPointerNull::get(ptrTy()));
@@ -758,8 +758,8 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
                                               currentFn_);
         builder_.CreateCondBr(eoNull, eaBB, doBB);
         builder_.SetInsertPoint(doBB);
-        auto* isBorrowedFn = declareC("bz_is_exc_borrowed",
-                                      llvm::Type::getInt8Ty(llvm_), {ptrTy()});
+        auto* isBorrowedFn = runtime_.declare("bz_is_exc_borrowed",
+                                              llvm::Type::getInt8Ty(llvm_), {ptrTy()});
         llvm::Value* bv = builder_.CreateCall(isBorrowedFn, {eo},
                                               "otask.eo.borrowed");
         llvm::Value* isB = builder_.CreateICmpNE(
@@ -770,8 +770,8 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
                                                  currentFn_);
         builder_.CreateCondBr(isB, deferBB, dispBB);
         builder_.SetInsertPoint(deferBB);
-        auto* deferFn = declareC("bz_defer_exc_dispose",
-                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* deferFn = runtime_.declare("bz_defer_exc_dispose",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(deferFn, {eo});
         // §30.9 / #3030: null the task's error_obj field even on the
         // DEFER path. The exception is in flight (the await/`.Result`
@@ -787,8 +787,8 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
         // a few lines below for the same reason. Without this null the
         // in-flight path becomes a use-after-free the moment #3030's
         // FAST-path disposal guard is enabled.
-        auto* clearEoDeferFn = declareC("bz_task_clear_error_obj",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* clearEoDeferFn = runtime_.declare("bz_task_clear_error_obj",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(clearEoDeferFn, {oldVal});
         builder_.CreateBr(eaBB);
         builder_.SetInsertPoint(dispBB);
@@ -798,8 +798,8 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
         // (called below) takes the FAST path on a settled task and its
         // error_obj-disposal guard would re-dispose the freed pointer. Null
         // the field now so the FAST path's `if (error_obj && ...)` sees null.
-        auto* clearEoFn = declareC("bz_task_clear_error_obj",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* clearEoFn = runtime_.declare("bz_task_clear_error_obj",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(clearEoFn, {oldVal});
         builder_.CreateBr(eaBB);
         builder_.SetInsertPoint(eaBB);
@@ -844,9 +844,9 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
         }
     }
     if (taskOwnedResultDisposer) {
-        auto* setDispFn = declareC("bz_task_set_result_disposer",
-                                   llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), ptrTy()});
+        auto* setDispFn = runtime_.declare("bz_task_set_result_disposer",
+                                           llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), ptrTy()});
         builder_.CreateCall(setDispFn, {oldVal, taskOwnedResultDisposer});
     }
     // §30.10 (v0.179 / #1520): in checked disposal mode, route this
@@ -860,13 +860,13 @@ void Emitter::emitTaskDisposal(const sema::TypeRef* taskTy,
         llvm::Value* daVt = llvm::ConstantPointerNull::get(ptrTy());
         { auto vit = builtinVtable_.find("DisposedAccessException");
           if (vit != builtinVtable_.end()) daVt = vit->second; }
-        auto* fn = declareC("bz_task_fire_and_forget_checked",
-                            llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_task_fire_and_forget_checked",
+                                    llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {oldVal, daVt});
     } else {
-        auto* fn = declareC("bz_task_fire_and_forget",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_task_fire_and_forget",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {oldVal});
     }
 }
@@ -1834,8 +1834,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             // `continue`s out of the loop. No existing test flips.
             llvm::BasicBlock* arrBB = nullptr;
             if (isListInterfaceName(it->collTy)) {
-                auto* isStrFn = declareC("bz_obj_is_string", i32(),
-                                          {ptrTy(), ptrTy()});
+                auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* isStr = builder_.CreateCall(
                     isStrFn, {val, vtableTablePtr()}, "collif.isstr");
                 // bz_obj_is_string answers "not a string" (== 0) when word 0 is
@@ -1845,8 +1845,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
                 // tagged built-in: the array arm below applies the STATIC
                 // element policy the header's `elem_disposer` does not carry
                 // for a borrowing `Array<string>` (the #2603 rows).
-                auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(),
-                                          {ptrTy()});
+                auto* taggedFn = runtime_.declare("bz_obj_is_tagged_builtin", i32(),
+                                                  {ptrTy()});
                 llvm::Value* notTagged = builder_.CreateICmpEQ(
                     builder_.CreateCall(taggedFn, {val}, "collif.tagged"),
                     builder_.getInt32(0));
@@ -2101,8 +2101,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             // the `bz_array_free(val, null)` this replaces — never a UAF.
             if (!isLL && !isDict && !elemDisp &&
                 isBorrowingListInterfaceName(it->collTy)) {
-                auto* dynFn = declareC("bz_array_free_dynamic",
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* dynFn = runtime_.declare("bz_array_free_dynamic",
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(dynFn, {val});
                 if (collifSkipBB) {
                     builder_.CreateBr(collifSkipBB);
@@ -2136,13 +2136,13 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
                 if (collElem && !collElem->nullable &&
                     collElem->kind == sema::TypeRef::Kind::Primitive &&
                     collElem->primitive == sema::PrimitiveType::String) {
-                    auto* relFn = declareC("bz_set_string_keys_release",
-                                           llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy()});
+                    auto* relFn = runtime_.declare("bz_set_string_keys_release",
+                                                   llvm::Type::getVoidTy(llvm_),
+                                                   {ptrTy()});
                     builder_.CreateCall(relFn, {val});
                 }
-                auto* dfn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
-                                     {ptrTy(), ptrTy()});
+                auto* dfn = runtime_.declare("bz_dict_free", llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy(), ptrTy()});
                 builder_.CreateCall(
                     dfn, {val, llvm::ConstantPointerNull::get(ptrTy())});
                 if (collifSkipBB) {
@@ -2154,8 +2154,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             const char* freeName = isLL   ? "bz_llist_free"
                                   : isDict ? "bz_dict_free"
                                   :          "bz_array_free";
-            auto* fn = declareC(freeName,
-                                llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare(freeName,
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {val, disp});
             if (collifSkipBB) {
                 builder_.CreateBr(collifSkipBB);
@@ -2168,8 +2168,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         // does is `if (!subp) return;`, so Subscription? left null is safe).
         // Null the field after so a re-entrant dispose is a no-op.
         if (it->subscriptionField) {
-            auto* dispFn = declareC("bz_subscription_dispose",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* dispFn = runtime_.declare("bz_subscription_dispose",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(dispFn, {val});
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
             continue;
@@ -2183,8 +2183,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         // their Subscriptions). Null the field after so a re-entrant dispose is a
         // no-op.
         if (it->eventSourceField) {
-            auto* freeFn = declareC("bz_event_source_free",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeFn = runtime_.declare("bz_event_source_free",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeFn, {val});
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
             continue;
@@ -2197,8 +2197,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         // identical (null-safe free, null-after to make re-entrant passes
         // no-ops).
         if (it->sharedEventSourceField) {
-            auto* freeFn = declareC("bz_shared_event_source_free",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeFn = runtime_.declare("bz_shared_event_source_free",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeFn, {val});
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
             continue;
@@ -2209,8 +2209,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         if (it->sharedField || it->weakField) {
             const char* relName = it->weakField ? "bz_weak_release"
                                                 : "bz_shared_release";
-            auto* relFn = declareC(relName, llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy()});
+            auto* relFn = runtime_.declare(relName, llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy()});
             builder_.CreateCall(relFn, {val});
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
             continue;
@@ -2285,8 +2285,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             // reaching here already means the slot's declared type is an
             // iterator-interface head.
             {
-                auto* isStrFn = declareC("bz_obj_is_string", i32(),
-                                          {ptrTy(), ptrTy()});
+                auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* isStr = builder_.CreateCall(
                     isStrFn, {val, vtableTablePtr()}, "iterfield.isstr");
                 llvm::Value* isVtable =
@@ -2346,8 +2346,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
                 // stdlib §10.3 / fix #985: a RawBytes is a { ptr, len } struct
                 // whose buffer is a separate allocation — both are reclaimed
                 // by the runtime helper.
-                auto* fn = declareC("bz_rawbytes_free",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* fn = runtime_.declare("bz_rawbytes_free",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {val});
             } else {
                 builder_.CreateCall(freeFn(), {val});
@@ -2855,8 +2855,8 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
     // safety-critical: EventSource.free (handler array + struct) does not
     // cascade into any owned sub-objects tracked by this class.
     llvm::StructType* st = classStruct(ts);
-    auto* freeFn = declareC("bz_event_source_free",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn = runtime_.declare("bz_event_source_free",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
     for (const sema::Symbol* m : ts->members) {
         auto* es = dynamic_cast<const sema::EventSymbol*>(m);
         if (!es) continue;
@@ -3493,9 +3493,9 @@ llvm::BasicBlock* Emitter::propagateBB() {
             // exit(70).
             llvm::Value* exc =
                 builder_.CreateLoad(ptrTy(), emitExcSlot(), "uncaught.exc");
-            auto* fn = declareC("bz_unhandled_exception",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_unhandled_exception",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             fn->setDoesNotReturn();
             builder_.CreateCall(fn, {exc, builtinExcVtableTablePtr()});
             builder_.CreateUnreachable();
@@ -3693,18 +3693,18 @@ void Emitter::emitEndExcHandling(llvm::Value* exc, llvm::Value* leaving) {
     // bound task awaited again: "Self-supersession records nothing").
     if (leaving)
         builder_.CreateCall(
-            declareC("bz_exc_superseded_append", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy(), ptrTy()}),
+            runtime_.declare("bz_exc_superseded_append", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy(), ptrTy()}),
             {leaving, exc});
     llvm::Value* verdict =
         leaving ? builder_.CreateCall(
-                      declareC("bz_exc_leave_handling",
-                               llvm::Type::getInt8Ty(llvm_),
-                               {ptrTy(), ptrTy()}),
+                      runtime_.declare("bz_exc_leave_handling",
+                                       llvm::Type::getInt8Ty(llvm_),
+                                       {ptrTy(), ptrTy()}),
                       {exc, leaving}, "exc.leavehandling")
                 : builder_.CreateCall(
-                      declareC("bz_exc_end_handling",
-                               llvm::Type::getInt8Ty(llvm_), {ptrTy()}),
+                      runtime_.declare("bz_exc_end_handling",
+                                       llvm::Type::getInt8Ty(llvm_), {ptrTy()}),
                       {exc}, "exc.endhandling");
     llvm::Value* disposeIt = builder_.CreateICmpNE(
         verdict, llvm::ConstantInt::get(llvm::Type::getInt8Ty(llvm_), 0));
@@ -4087,8 +4087,8 @@ void Emitter::emitDisposeAndReclaim(llvm::Value* obj, bool cdMayFree) {
     // (#3470), which never passes through here, and a second wait on an
     // already-drained object costs the same failed lookup.
     builder_.CreateCall(
-        declareC("bz_wait_for_borrows", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_wait_for_borrows", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {obj});
     emitDynamicDispose(obj);
     emitReclaimBlock(obj, cdMayFree);
@@ -4116,8 +4116,8 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
     // preserved. A never-hashed object (the common case) is a cheap mutex
     // lock + failed find inside the runtime helper.
     builder_.CreateCall(
-        declareC("bz_obj_identity_hash_forget",
-                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        runtime_.declare("bz_obj_identity_hash_forget",
+                         llvm::Type::getVoidTy(llvm_), {ptrTy()}),
         {obj});
     // §31.4/#811/#1389: reclaim the CauseChain snapshot HERE, at the terminal
     // reclaim site, immediately before the block itself is freed — NOT inside
@@ -4165,8 +4165,8 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
     // terminal free of an exception object is added to
     // bezel_runtime_concurrency.cpp it must carry the same guard.
     builder_.CreateCall(
-        declareC("bz_exc_reclaim_causechain", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy(), ptrTy()}),
+        runtime_.declare("bz_exc_reclaim_causechain", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy(), ptrTy()}),
         {obj, builtinExcVtableTablePtr(), builtinExcDescTablePtr()});
     // §28.2 v0.134 / issue #601: in checked disposal mode the block is
     // quarantined (not freed) after disposal so that the per-instance disposed
@@ -4186,8 +4186,8 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
     llvm::BasicBlock* cdKeepBB = nullptr;
     if (checkedDisposal_ && cdMayFree) {
         llvm::Value* mayFree = builder_.CreateCall(
-            declareC("bz_cd_may_free", llvm::Type::getInt8Ty(llvm_),
-                     {ptrTy()}), {obj});
+            runtime_.declare("bz_cd_may_free", llvm::Type::getInt8Ty(llvm_),
+                             {ptrTy()}), {obj});
         llvm::Value* doFree = builder_.CreateICmpNE(
             mayFree, builder_.getInt8(0), "cd.mayfree");
         llvm::BasicBlock* cdFreeBB = llvm::BasicBlock::Create(
@@ -4211,12 +4211,12 @@ void Emitter::emitReclaimBlock(llvm::Value* obj, bool cdMayFree) {
         // a still-borrowed object, but the borrow's release synchronizes
         // with the wait's acquire-load so the reclaim is safe.
         builder_.CreateCall(
-            declareC("bz_wait_for_borrows",
-                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+            runtime_.declare("bz_wait_for_borrows",
+                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
             {obj});
         llvm::Value* isRO = builder_.CreateCall(
-            declareC("bz_exc_is_runtime_owned", llvm::Type::getInt8Ty(llvm_),
-                     {ptrTy()}), {obj});
+            runtime_.declare("bz_exc_is_runtime_owned", llvm::Type::getInt8Ty(llvm_),
+                             {ptrTy()}), {obj});
         llvm::Value* notRO = builder_.CreateICmpEQ(
             isRO, builder_.getInt8(0), "obj.notro");
         llvm::BasicBlock* freeBB = llvm::BasicBlock::Create(
@@ -4313,11 +4313,11 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible,
     auto* disposeBB = llvm::BasicBlock::Create(llvm_, "objslot.dispose",
                                                currentFn_);
     // (1) a `string` (word 0 is a data pointer, not a vtable).
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {obj, vtableTablePtr()}, "objslot.isstr");
     // (2) a function value (§28.9 runtime-managed).
-    auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+    auto* fnvalFn = runtime_.declare("bz_obj_is_fnval", i32(), {ptrTy()});
     llvm::Value* isFnval = builder_.CreateCall(
         fnvalFn, {obj}, "objslot.fnval");
     // A string or a function value: the discharge disposes NOTHING (§28.1).
@@ -4328,7 +4328,7 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible,
     builder_.CreateCondBr(isRuntimeManaged, contBB, vtableBB);
     builder_.SetInsertPoint(vtableBB);
     // (3) the runtime-owned built-in tags (#6776).
-    auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
+    auto* taggedFn = runtime_.declare("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
     llvm::Value* isTagged = builder_.CreateCall(
         taggedFn, {obj}, "objslot.tagged");
     builder_.CreateCondBr(
@@ -4341,7 +4341,7 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible,
     // (`bz_mutex_obj_dispose` / `bz_cts_obj_dispose`) frees the handle
     // ITSELF, so a Dispose-then-reclaim discharge would free it twice. It is
     // left to its own release rule: a bounded leak, never a double free.
-    auto* isArrFn = declareC("bz_obj_is_array", i32(), {ptrTy()});
+    auto* isArrFn = runtime_.declare("bz_obj_is_array", i32(), {ptrTy()});
     llvm::Value* isArr = builder_.CreateCall(
         isArrFn, {obj}, "objslot.isarr");
     builder_.CreateCondBr(
@@ -4472,8 +4472,8 @@ void Emitter::emitObjectSlotDisposal(llvm::Value* obj, bool cdFreeEligible,
 void Emitter::emitObjectSlotBoxOp(llvm::Value* obj, bool retain,
                                   llvm::AllocaInst* pinOut) {
     if (!obj) return;
-    auto* fn = declareC(retain ? "bz_box_retain" : "bz_box_release",
-                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* fn = runtime_.declare(retain ? "bz_box_retain" : "bz_box_release",
+                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
     if (!builtinDisposeFn_) {
         // No shared no-op Dispose in this module means no box vtable exists
         // to be told apart from a class: nothing can be a box here.
@@ -4492,10 +4492,10 @@ void Emitter::emitObjectSlotBoxOp(llvm::Value* obj, bool retain,
                           nonNullBB, contBB);
     builder_.SetInsertPoint(nonNullBB);
     // (2) a string, (3) a function value.
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {obj, vtableTablePtr()}, "boxop.isstr");
-    auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+    auto* fnvalFn = runtime_.declare("bz_obj_is_fnval", i32(), {ptrTy()});
     llvm::Value* isFnval = builder_.CreateCall(fnvalFn, {obj}, "boxop.fnval");
     llvm::Value* runtimeManaged = builder_.CreateOr(
         builder_.CreateICmpNE(isStr, builder_.getInt32(0)),
@@ -4504,7 +4504,7 @@ void Emitter::emitObjectSlotBoxOp(llvm::Value* obj, bool retain,
     builder_.CreateCondBr(runtimeManaged, contBB, vtableBB);
     builder_.SetInsertPoint(vtableBB);
     // (4) a runtime-owned tagged built-in.
-    auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
+    auto* taggedFn = runtime_.declare("bz_obj_is_tagged_builtin", i32(), {ptrTy()});
     llvm::Value* isTagged = builder_.CreateCall(taggedFn, {obj}, "boxop.tagged");
     builder_.CreateCondBr(builder_.CreateICmpNE(isTagged, builder_.getInt32(0)),
                           contBB, slotBB);
@@ -4561,14 +4561,14 @@ void Emitter::emitObjectSlotFnvalOp(llvm::Value* obj, bool retain) {
     builder_.CreateCondBr(builder_.CreateIsNotNull(obj, "fnvalop.notnull"),
                           nonNullBB, contBB);
     builder_.SetInsertPoint(nonNullBB);
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {obj, vtableTablePtr()}, "fnvalop.isstr");
     auto* vtBB = bb("fnvalop.vt");
     builder_.CreateCondBr(builder_.CreateICmpNE(isStr, builder_.getInt32(0)),
                           contBB, vtBB);
     builder_.SetInsertPoint(vtBB);
-    auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+    auto* fnvalFn = runtime_.declare("bz_obj_is_fnval", i32(), {ptrTy()});
     llvm::Value* isFnval = builder_.CreateCall(fnvalFn, {obj}, "fnvalop.fnval");
     builder_.CreateCondBr(builder_.CreateICmpNE(isFnval, builder_.getInt32(0)),
                           opBB, contBB);
@@ -4590,8 +4590,8 @@ void Emitter::emitCdMarkEscaped(llvm::Value* v) {
     llvm::BasicBlock* bb = builder_.GetInsertBlock();
     if (!bb || terminatorOrNull(bb)) return;
     builder_.CreateCall(
-        declareC("bz_cd_mark_escaped", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}), {v});
+        runtime_.declare("bz_cd_mark_escaped", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}), {v});
 }
 
 
@@ -4777,15 +4777,15 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
     {   auto vit = builtinVtable_.find("InvalidOperationException");
         if (vit != builtinVtable_.end()) ioeVt = vit->second;
     }
-    auto* faultFn = declareC("bz_tcs_fault_if_pending",
-                              llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+    auto* faultFn = runtime_.declare("bz_tcs_fault_if_pending",
+                                      llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
     builder_.CreateCall(faultFn, {tcs, ioeVt});
 
     // Step 2: get the inner task pointer and clean up its error object.
-    auto* innerFn = declareC("bz_tcs_task", ptrTy(), {ptrTy()});
+    auto* innerFn = runtime_.declare("bz_tcs_task", ptrTy(), {ptrTy()});
     llvm::Value* t = builder_.CreateCall(innerFn, {tcs}, "tcs.inner");
     {
-        auto* isErrFn = declareC("bz_task_is_error", i1(), {ptrTy()});
+        auto* isErrFn = runtime_.declare("bz_task_is_error", i1(), {ptrTy()});
         llvm::Value* err = builder_.CreateCall(isErrFn, {t}, "tcs.task.err");
         auto* edBB = llvm::BasicBlock::Create(llvm_, "tcs.task.errdisp",
                                                currentFn_);
@@ -4793,7 +4793,7 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
                                                currentFn_);
         builder_.CreateCondBr(err, edBB, eaBB);
         builder_.SetInsertPoint(edBB);
-        auto* eoFn = declareC("bz_task_error_obj", ptrTy(), {ptrTy()});
+        auto* eoFn = runtime_.declare("bz_task_error_obj", ptrTy(), {ptrTy()});
         llvm::Value* eo = builder_.CreateCall(eoFn, {t}, "tcs.task.errobj");
         llvm::Value* eoNull = builder_.CreateICmpEQ(
             eo, llvm::ConstantPointerNull::get(ptrTy()));
@@ -4806,8 +4806,8 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
         // bound inside a `try`, unwound by its own re-raised fault),
         // defer its disposal to the catch arm's terminal act rather than
         // freeing the object mid-dispatch (UAF). Otherwise dispose now.
-        auto* isBorrowedFn = declareC("bz_is_exc_borrowed",
-                                      llvm::Type::getInt8Ty(llvm_), {ptrTy()});
+        auto* isBorrowedFn = runtime_.declare("bz_is_exc_borrowed",
+                                              llvm::Type::getInt8Ty(llvm_), {ptrTy()});
         llvm::Value* bv = builder_.CreateCall(isBorrowedFn, {eo},
                                               "tcs.eo.borrowed");
         llvm::Value* isB = builder_.CreateICmpNE(
@@ -4818,8 +4818,8 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
                                                  currentFn_);
         builder_.CreateCondBr(isB, deferBB, dispBB);
         builder_.SetInsertPoint(deferBB);
-        auto* deferFn = declareC("bz_defer_exc_dispose",
-                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* deferFn = runtime_.declare("bz_defer_exc_dispose",
+                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(deferFn, {eo});
         // §30.9 / #3030: null the task's error_obj field even on the
         // DEFER path. The exception is in flight (the await/`.Result`
@@ -4833,8 +4833,8 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
         // arm then reads the freed pointer (SIGSEGV / ASan UAF). The
         // dispBB branch (synchronous dispose) gets the same null-write
         // a few lines below for the same reason.
-        auto* clearEoDeferFn = declareC("bz_task_clear_error_obj",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* clearEoDeferFn = runtime_.declare("bz_task_clear_error_obj",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(clearEoDeferFn, {t});
         builder_.CreateBr(eaBB);
         builder_.SetInsertPoint(dispBB);
@@ -4844,8 +4844,8 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
         // (called below) takes the FAST path on a settled task and its
         // error_obj-disposal guard would re-dispose the freed pointer. Null
         // the field now so the FAST path's `if (error_obj && ...)` sees null.
-        auto* clearEoFn = declareC("bz_task_clear_error_obj",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* clearEoFn = runtime_.declare("bz_task_clear_error_obj",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(clearEoFn, {t});
         builder_.CreateBr(eaBB);
         builder_.SetInsertPoint(eaBB);
@@ -4859,19 +4859,19 @@ void Emitter::emitTcsRelease(llvm::Value* tcs) {
     //   • task->result == null → bz_task_take_result already consumed it; no-op.
     // Must run BEFORE fire-and-forget while inner_task is still alive.
     {
-        auto* dispOwnedFn = declareC("bz_tcs_dispose_owned_result",
-                                      llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* dispOwnedFn = runtime_.declare("bz_tcs_dispose_owned_result",
+                                              llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(dispOwnedFn, {tcs});
     }
 
     // Step 3: fire-and-forget the inner task.
-    auto* fafFn = declareC("bz_task_fire_and_forget",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* fafFn = runtime_.declare("bz_task_fire_and_forget",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(fafFn, {t});
 
     // Step 4: free the TCS struct itself.
-    auto* freeFn2 = declareC("bz_tcs_free",
-                              llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn2 = runtime_.declare("bz_tcs_free",
+                                      llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(freeFn2, {tcs});
 }
 
@@ -5037,7 +5037,7 @@ bool Emitter::emitVtablelessBuiltinRelease(std::string_view bn,
     if (bn.empty() || !recv || !recv->getType()->isPointerTy()) return false;
     auto callVoid = [&](const char* fn, llvm::ArrayRef<llvm::Value*> args) {
         std::vector<llvm::Type*> ps(args.size(), ptrTy());
-        builder_.CreateCall(declareC(fn, llvm::Type::getVoidTy(llvm_), ps),
+        builder_.CreateCall(runtime_.declare(fn, llvm::Type::getVoidTy(llvm_), ps),
                             args);
     };
     switch (classifyVtablelessBuiltinRelease(bn)) {
@@ -5072,8 +5072,8 @@ bool Emitter::emitVtablelessBuiltinRelease(std::string_view bn,
             ? "bz_array_mark_disposed"
             : "bz_array_free";
         builder_.CreateCall(
-            declareC(freeName, llvm::Type::getVoidTy(llvm_),
-                     {ptrTy(), ptrTy()}),
+            runtime_.declare(freeName, llvm::Type::getVoidTy(llvm_),
+                             {ptrTy(), ptrTy()}),
             {recv, disp ? disp
                         : llvm::cast<llvm::Value>(
                               llvm::ConstantPointerNull::get(ptrTy()))});
@@ -5128,8 +5128,8 @@ bool Emitter::emitVtablelessBuiltinRelease(std::string_view bn,
         {   auto vit = builtinVtable_.find("ChannelClosedException");
             if (vit != builtinVtable_.end()) cceVt = vit->second;
         }
-        auto* fn = declareC("bz_channel_dispose",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_channel_dispose",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {recv, cceVt});
         return true;
     }
@@ -5137,7 +5137,7 @@ bool Emitter::emitVtablelessBuiltinRelease(std::string_view bn,
     // sender count (may close the channel if it reaches zero). fix #5852 /
     // §30.15 v0.334: the runtime takes (tx, cce_vtable) — the vtable is used to
     // fault PENDING RECEIVERS when this release closes the channel. This arm
-    // passed {recv} alone; declareC reuses the first declaration of the name, so
+    // passed {recv} alone; the first declaration of a name is the one reused, so
     // declaring it 1-param here also poisoned every other call site in the
     // module. Mirrors the Channel arm directly above.
     case VtablelessBuiltinReleaseArm::ChannelSender: {
@@ -7237,8 +7237,8 @@ llvm::Function* Emitter::objectReclaimThunk() {
         b.CreateICmpEQ(word0, llvm::cast<llvm::Constant>(objVtable->second)),
         relBB, retBB);
     b.SetInsertPoint(relBB);
-    b.CreateCall(declareC("bz_obj_identity_hash_forget",
-                          llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+    b.CreateCall(runtime_.declare("bz_obj_identity_hash_forget",
+                                  llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                  {obj});
     if (!checkedDisposal_) b.CreateCall(freeFn(), {obj});
     b.CreateBr(retBB);
@@ -7269,8 +7269,8 @@ llvm::Function* Emitter::sharedReleaseThunk() {
         b.CreateICmpEQ(h, llvm::ConstantPointerNull::get(ptrTy())),
         retBB, relBB);
     b.SetInsertPoint(relBB);
-    auto* relFn = declareC("bz_shared_release",
-                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* relFn = runtime_.declare("bz_shared_release",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(relFn, {h});
     b.CreateBr(retBB);
     b.SetInsertPoint(retBB);
@@ -7297,8 +7297,8 @@ llvm::Function* Emitter::weakReleaseThunk() {
         b.CreateICmpEQ(h, llvm::ConstantPointerNull::get(ptrTy())),
         retBB, relBB);
     b.SetInsertPoint(relBB);
-    auto* relFn = declareC("bz_weak_release",
-                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* relFn = runtime_.declare("bz_weak_release",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(relFn, {h});
     b.CreateBr(retBB);
     b.SetInsertPoint(retBB);
@@ -7325,8 +7325,8 @@ llvm::Function* Emitter::groupingFreeThunk() {
         b.CreateICmpEQ(h, llvm::ConstantPointerNull::get(ptrTy())),
         retBB, freeBB);
     b.SetInsertPoint(freeBB);
-    auto* freeFn = declareC("bz_grouping_free",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn = runtime_.declare("bz_grouping_free",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(freeFn, {h});
     b.CreateBr(retBB);
     b.SetInsertPoint(retBB);
@@ -7357,8 +7357,8 @@ llvm::Function* Emitter::subscriptionDisposeThunk() {
         b.CreateICmpEQ(h, llvm::ConstantPointerNull::get(ptrTy())),
         retBB, dispBB);
     b.SetInsertPoint(dispBB);
-    auto* dispFn = declareC("bz_subscription_dispose",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* dispFn = runtime_.declare("bz_subscription_dispose",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(dispFn, {h});
     b.CreateBr(retBB);
     b.SetInsertPoint(retBB);
@@ -7465,9 +7465,9 @@ llvm::Function* Emitter::nestedCollectionDisposerThunk(const sema::TypeRef* elem
     llvm::Value* innerDispArg = innerDisposer
         ? llvm::cast<llvm::Value>(innerDisposer)
         : llvm::ConstantPointerNull::get(ptrTy());
-    auto* freeFn = declareC(freeName,
-                            llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+    auto* freeFn = runtime_.declare(freeName,
+                                    llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
     b.CreateCall(freeFn, {ptr, innerDispArg});
     b.CreateBr(retBB);
     b.SetInsertPoint(retBB);
@@ -7552,7 +7552,7 @@ llvm::Function* Emitter::borrowingCollectionDisposerThunk(
     llvm::Value* nullp = llvm::ConstantPointerNull::get(ptrTy());
     auto voidFn = [&](const char* name, unsigned nargs) {
         std::vector<llvm::Type*> ps(nargs, ptrTy());
-        return declareC(name, llvm::Type::getVoidTy(llvm_), ps);
+        return runtime_.declare(name, llvm::Type::getVoidTy(llvm_), ps);
     };
     if (d.dict) {
         // Dictionary / SortedDictionary / dict-backed Set / SortedSet: the
@@ -7645,7 +7645,7 @@ llvm::Function* Emitter::vtablelessBuiltinElementDisposerThunk(
 // The thunk is built in a private LLVM function while temporarily making it
 // the active emitter function (`currentFn_`) and insertion point, then
 // restoring the caller's. emitTaskDisposal reads/writes `builder_` /
-// `currentFn_` (CreateCondBr, CreateCall, declareC) so we must swap them
+// `currentFn_` (CreateCondBr, CreateCall) so we must swap them
 // around the call — a LOCAL IRBuilder (the shape sharedReleaseThunk /
 // groupingFreeThunk / nestedCollectionDisposerThunk use) would not survive
 // emitTaskDisposal's first builder_ read. The save/restore is the same
@@ -8072,9 +8072,9 @@ llvm::Function* Emitter::patternAResultCollectionDisposer(
         llvm::Value* dispArg = elemDisposer
             ? elemDisposer
             : llvm::ConstantPointerNull::get(ptrTy());
-        auto* freeFn = declareC(freeName,
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+        auto* freeFn = runtime_.declare(freeName,
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
         b.CreateCall(freeFn, {ptr, dispArg});
     }
     b.CreateBr(retBB);
@@ -8151,8 +8151,8 @@ llvm::Function* Emitter::stringElementReleaseThunk() {
     llvm::Argument* s = &*fn->args().begin();
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     llvm::IRBuilder<> b(entry);
-    auto* relFn = declareC("bz_string_release",
-                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* relFn = runtime_.declare("bz_string_release",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(relFn, {s});   // null-safe / sentinel-safe in the runtime
     b.CreateRetVoid();
     stringElementReleaseThunk_ = fn;
@@ -8227,8 +8227,8 @@ llvm::Function* Emitter::boxElementDisposerThunk() {
         b.CreateICmpEQ(b_arg, llvm::ConstantPointerNull::get(ptrTy())),
         retBB, relBB);
     b.SetInsertPoint(relBB);
-    auto* relFn = declareC("bz_box_release",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* relFn = runtime_.declare("bz_box_release",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(relFn, {b_arg});
     b.CreateBr(retBB);
     b.SetInsertPoint(retBB);
@@ -9297,8 +9297,8 @@ llvm::Function* Emitter::collectionNodeFreeThunk(const sema::TypeRef* nodeTy) {
     llvm::Argument* node = &*fn->args().begin();
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     llvm::IRBuilder<> b(entry);
-    auto* freeFn = declareC(freeName, llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+    auto* freeFn = runtime_.declare(freeName, llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
     llvm::Value* childArg =
         childDisposer ? llvm::cast<llvm::Value>(childDisposer)
                       : llvm::cast<llvm::Value>(
@@ -10226,8 +10226,8 @@ void Emitter::emitDrainedEntryCollectionDischarge(llvm::Value* arr,
                                                    int64_t stride) {
     if (!arr || !kTy || !vTy || stride <= 0) return;
     if (!currentFn_) return;
-    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
-    auto* ptrAtFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
+    auto* ptrAtFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
     llvm::Value* len = builder_.CreateCall(lenFn, {arr}, "de.coll.len");
     // The reverse walk's start index: `len - 1`. An empty collection walks
     // zero times (the compare below is false for -1).
@@ -10485,21 +10485,21 @@ void Emitter::disposeDisplacedCollectionLocal(const ast::Expr* target,
         builder_.CreateCondBr(isNullTbl, contBB, fr2BB);
         builder_.SetInsertPoint(fr2BB);
         if (entry->dictStringKeys) {
-            auto* relFn = declareC("bz_set_string_keys_release",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* relFn = runtime_.declare("bz_set_string_keys_release",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(relFn, {tbl});
         }
         if (entry->dictKeyDisposer) {
-            auto* keysDispFn = declareC("bz_set_coll_keys_dispose",
+            auto* keysDispFn = runtime_.declare("bz_set_coll_keys_dispose",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
             builder_.CreateCall(keysDispFn, {tbl, entry->dictKeyDisposer});
         }
         llvm::Value* disp = entry->dictValueDisposer
             ? llvm::cast<llvm::Value>(entry->dictValueDisposer)
             : llvm::ConstantPointerNull::get(ptrTy());
-        auto* fn = declareC("bz_dict_free",
-                            llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_free",
+                                    llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {tbl, disp});
         if (elementDisposerRunsUserCode(entry->dictValueDisposer))
             ++userCodeDisposalCount_;
@@ -10515,17 +10515,17 @@ void Emitter::disposeDisplacedCollectionLocal(const ast::Expr* target,
         builder_.CreateCondBr(isNullArr, contBB, fr2BB);
         builder_.SetInsertPoint(fr2BB);
         if (entry->collArrayDynamicFree) {
-            auto* dynFn = declareC("bz_array_free_dynamic",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* dynFn = runtime_.declare("bz_array_free_dynamic",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(dynFn, {arr});
             ++userCodeDisposalCount_;
         } else {
             llvm::Value* disp = entry->collectionElemDisposer
                 ? llvm::cast<llvm::Value>(entry->collectionElemDisposer)
                 : llvm::ConstantPointerNull::get(ptrTy());
-            auto* fn = declareC("bz_array_free",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_array_free",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {arr, disp});
         }
     } else {
@@ -10539,9 +10539,9 @@ void Emitter::disposeDisplacedCollectionLocal(const ast::Expr* target,
         llvm::Value* disp = entry->collectionElemDisposer
             ? llvm::cast<llvm::Value>(entry->collectionElemDisposer)
             : llvm::ConstantPointerNull::get(ptrTy());
-        auto* fn = declareC("bz_llist_free",
-                            llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_llist_free",
+                                    llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {ll, disp});
     }
     builder_.CreateBr(contBB);
@@ -13454,8 +13454,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 llvm::BasicBlock::Create(llvm_, "awaittmp.d.cont", currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* freeTaskFn = declareC("bz_task_free",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeTaskFn = runtime_.declare("bz_task_free",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeTaskFn, {tk});
             // Null after reclaiming: one scope can be traversed twice (a
             // mid-expression binding-atom dispose scope, the same shape the
@@ -13591,8 +13591,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // null → a no-op).
         if (it->grouping) {
             llvm::Value* g = builder_.CreateLoad(ptrTy(), it->slot, "grp.free");
-            auto* gfree = declareC("bz_grouping_free",
-                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* gfree = runtime_.declare("bz_grouping_free",
+                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(gfree, {g});
             continue;
         }
@@ -13613,8 +13613,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // fix #8592 (§28.9 / §28.11, v0.357): a co-own holder gives back the
         // references its binding took (bindCoOwnedArrayCopyOut).
         if (it->coOwnHolder) {
-            auto* dropFn = declareC("bz_coown_holder_drop",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* dropFn = runtime_.declare("bz_coown_holder_drop",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(dropFn, {it->slot});
             continue;
         }
@@ -13704,7 +13704,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // original SSA values (only the entry-block allocas are).
         if (it->dictEntryForSnapshot) {
             auto* freeFnD =
-                declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
             llvm::Value* keysArrD = builder_.CreateLoad(
                 ptrTy(), it->dictEntryForKeysOutSlot, "def.keys");
             llvm::Value* valsArrD = builder_.CreateLoad(
@@ -14449,8 +14449,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             builder_.CreateCondBr(isNull, contBB, dispBB);
             builder_.SetInsertPoint(dispBB);
             if (it->sharedHandle) {
-                auto* fn = declareC("bz_shared_release",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* fn = runtime_.declare("bz_shared_release",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {obj});
             } else if (it->channel) {
                 // fix #5852 / §30.15 v0.334: bz_channel_dispose takes
@@ -14459,7 +14459,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 // arm declared {ptrTy()} and passed {obj} alone, so (a) when a
                 // 2-param declaration already existed in the module the call
                 // failed IR verification (rejected program), and (b) when this
-                // arm declared the function first, declareC reused the 1-param
+                // arm declared the function first, later sites reused the 1-param
                 // type and %rsi held whatever the previous call left there —
                 // a garbage vtable memcpy'd into a live receiver's exception
                 // object. Same 2-param + builtinVtable_ idiom as the
@@ -14468,9 +14468,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 {   auto vit = builtinVtable_.find("ChannelClosedException");
                     if (vit != builtinVtable_.end()) cceVt = vit->second;
                 }
-                auto* fn = declareC("bz_channel_dispose",
-                                    llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_channel_dispose",
+                                            llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {obj, cceVt});
             } else if (it->channelSender) {
                 // fix #5852 / §30.15 v0.334: same defect, same arm chain —
@@ -14481,13 +14481,13 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 {   auto vit = builtinVtable_.find("ChannelClosedException");
                     if (vit != builtinVtable_.end()) cceVt = vit->second;
                 }
-                auto* fn = declareC("bz_channel_sender_release",
-                                    llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_channel_sender_release",
+                                            llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {obj, cceVt});
             } else if (it->weakHandle) {
-                auto* fn = declareC("bz_weak_release",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* fn = runtime_.declare("bz_weak_release",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {obj});
             } else if (!it->vtablelessBuiltin.empty()) {
                 // fix #7565: a fresh `new StringBuilder(...)` receiver temp.
@@ -14528,8 +14528,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             llvm::Type* ety = nullptr;
             llvm::Value* addr = boxedStorage(it->slot, ety);
             llvm::Value* sub = builder_.CreateLoad(ptrTy(), addr);
-            auto* fn = declareC("bz_subscription_dispose",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_subscription_dispose",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {sub});
             continue;
         }
@@ -14661,16 +14661,16 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // load-bearing: a sibling / outer disposal registered against the
             // same slot reads null on its later pass and skips.
             if (it->collIfaceRuntimeKind) {
-                auto* isStrFn = declareC("bz_obj_is_string", i32(),
-                                          {ptrTy(), ptrTy()});
+                auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* isStr = builder_.CreateCall(
                     isStrFn, {arr, vtableTablePtr()}, "colliface.isstr");
                 // fix #6776 (§8.2, v0.340): a tagged bz_array_t answers "not a
                 // string" too, so the class arm is additionally gated on NOT
                 // being a tagged built-in; the kind probe below then frees it
                 // with the STATIC element disposer, as before the tag.
-                auto* taggedFn = declareC("bz_obj_is_tagged_builtin", i32(),
-                                          {ptrTy()});
+                auto* taggedFn = runtime_.declare("bz_obj_is_tagged_builtin", i32(),
+                                                  {ptrTy()});
                 llvm::Value* notTagged = builder_.CreateICmpEQ(
                     builder_.CreateCall(taggedFn, {arr}, "colliface.tagged"),
                     builder_.getInt32(0));
@@ -14695,9 +14695,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 llvm::Value* disp = it->collectionElemDisposer
                     ? llvm::cast<llvm::Value>(it->collectionElemDisposer)
                     : llvm::ConstantPointerNull::get(ptrTy());
-                auto* kindFn = declareC("bz_runtime_dispose",
-                                        llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy()});
+                auto* kindFn = runtime_.declare("bz_runtime_dispose",
+                                                llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), ptrTy()});
                 builder_.CreateCall(kindFn, {arr, disp});
                 // fix #1878 (§28.4, v0.306): the owning head's element cascade
                 // is a disposal point too — the same count the array arm below
@@ -14752,8 +14752,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 const char* dynName = checkedDisposal_
                     ? "bz_array_mark_disposed_dynamic"
                     : "bz_array_free_dynamic";
-                auto* dynFn = declareC(dynName,
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* dynFn = runtime_.declare(dynName,
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(dynFn, {arr});
                 // fix #1878 (§28.4, v0.306): the backing is statically erased
                 // here (§28.11: a borrowing list interface may be backed by an
@@ -14765,11 +14765,11 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 llvm::Value* disp = it->collectionElemDisposer
                     ? llvm::cast<llvm::Value>(it->collectionElemDisposer)
                     : llvm::ConstantPointerNull::get(ptrTy());
-                auto* fn = declareC(checkedDisposal_
-                                        ? "bz_array_mark_disposed"
-                                        : "bz_array_free",
-                                    llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare(checkedDisposal_
+                                                ? "bz_array_mark_disposed"
+                                                : "bz_array_free",
+                                            llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {arr, disp});
                 // fix #1878 (§28.4, v0.306): "the owning container's cascade"
                 // is a disposal point too. bz_array_free walks the live slots
@@ -14820,8 +14820,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             builder_.SetInsertPoint(frBB);
             if (it->dictStringKeys) {
                 // Set<string>: release each string element's +1 before freeing.
-                auto* relFn = declareC("bz_set_string_keys_release",
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* relFn = runtime_.declare("bz_set_string_keys_release",
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(relFn, {tbl});
             }
             // fix #4091 / §28.11 / §28.9: OwningSet<T> with T a BORROWING
@@ -14842,7 +14842,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // are mutually exclusive here (Set stores elements as KEYS; the
             // value is a sentinel never disposed).
             if (it->dictKeyDisposer) {
-                auto* keysDispFn = declareC("bz_set_coll_keys_dispose",
+                auto* keysDispFn = runtime_.declare("bz_set_coll_keys_dispose",
                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
                 builder_.CreateCall(keysDispFn, {tbl, it->dictKeyDisposer});
             }
@@ -14867,10 +14867,10 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // (emitExplicitDisposeChain). Unchecked mode keeps the immediate
             // free. The null-store below stays unconditional.
             emitCdMarkEscaped(tbl);
-            auto* fn = declareC(checkedDisposal_ ? "bz_dict_mark_disposed"
-                                                 : "bz_dict_free",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare(checkedDisposal_ ? "bz_dict_mark_disposed"
+                                                         : "bz_dict_free",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {tbl, disp});
             // fix #1878 (§28.4, v0.306): the OwningDictionary value cascade —
             // same reasoning as the collection arm above. dictKeyDisposer is
@@ -14909,9 +14909,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             llvm::Value* disp = it->collectionElemDisposer
                 ? llvm::cast<llvm::Value>(it->collectionElemDisposer)
                 : llvm::ConstantPointerNull::get(ptrTy());
-            auto* fn = declareC("bz_llist_free",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_llist_free",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {list, disp});
             // fix #1878 (§28.4, v0.306): the OwningLinkedList element cascade —
             // same reasoning as the collection arm above, on the node value
@@ -14936,8 +14936,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "binser.cont",  currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_binser_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binser_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {h});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -14955,8 +14955,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "binder.cont",  currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_binder_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {h});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -14974,8 +14974,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "jser.cont",  currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_binser_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binser_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {h});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -14993,8 +14993,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "jder.cont",  currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_binder_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_binder_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {h});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15013,8 +15013,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "sw.cont",  currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_stopwatch_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_stopwatch_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {sw});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15036,8 +15036,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "fs.cont",    currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_filestream_dispose",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_filestream_dispose",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {fs});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15052,8 +15052,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             llvm::Type* ety = nullptr;
             llvm::Value* addr = boxedStorage(it->slot, ety);
             llvm::Value* cts = builder_.CreateLoad(ptrTy(), addr);
-            auto* fn = declareC("bz_cts_dispose",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_cts_dispose",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {cts});
             continue;
         }
@@ -15075,8 +15075,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "shared.cont", currentFn_);
             builder_.CreateCondBr(isNull, contBB, relBB);
             builder_.SetInsertPoint(relBB);
-            auto* fn = declareC("bz_shared_release",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_shared_release",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {h});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15093,8 +15093,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "weak.cont", currentFn_);
             builder_.CreateCondBr(isNull, contBB, relBB);
             builder_.SetInsertPoint(relBB);
-            auto* fn = declareC("bz_weak_release",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_weak_release",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {h});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15154,7 +15154,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // non-faulted task has a null error_obj → skipped. bz_task_free below
             // ignores error_obj, so the now-dangling task->error_obj is never read.
             {
-                auto* isErrFn = declareC("bz_task_is_error", i1(), {ptrTy()});
+                auto* isErrFn = runtime_.declare("bz_task_is_error", i1(), {ptrTy()});
                 llvm::Value* err = builder_.CreateCall(isErrFn, {t}, "task.err");
                 auto* edBB = llvm::BasicBlock::Create(llvm_, "task.errdisp",
                                                       currentFn_);
@@ -15173,8 +15173,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 // "owned" branch below) would free the exception out from under
                 // the still-live input task, which then double-frees it at its
                 // own disposal (the crash this fix closes).
-                auto* fbFn = declareC("bz_task_fault_borrowed",
-                                      llvm::Type::getInt8Ty(llvm_), {ptrTy()});
+                auto* fbFn = runtime_.declare("bz_task_fault_borrowed",
+                                              llvm::Type::getInt8Ty(llvm_), {ptrTy()});
                 llvm::Value* fb = builder_.CreateCall(fbFn, {t}, "task.faultborrowed");
                 llvm::Value* isFB = builder_.CreateICmpNE(
                     fb, llvm::ConstantInt::get(llvm::Type::getInt8Ty(llvm_), 0));
@@ -15186,7 +15186,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 builder_.SetInsertPoint(borrowedAggBB);
                 builder_.CreateBr(eaBB);
                 builder_.SetInsertPoint(checkBB);
-                auto* eoFn = declareC("bz_task_error_obj", ptrTy(), {ptrTy()});
+                auto* eoFn = runtime_.declare("bz_task_error_obj", ptrTy(), {ptrTy()});
                 llvm::Value* eo = builder_.CreateCall(eoFn, {t}, "task.errobj");
                 llvm::Value* eoNull = builder_.CreateICmpEQ(
                     eo, llvm::ConstantPointerNull::get(ptrTy()));
@@ -15195,8 +15195,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 builder_.CreateCondBr(eoNull, eaBB, doBB);
                 builder_.SetInsertPoint(doBB);
                 // In flight (borrowed) → defer; else dispose now.
-                auto* isBorrowedFn = declareC("bz_is_exc_borrowed",
-                                              llvm::Type::getInt8Ty(llvm_), {ptrTy()});
+                auto* isBorrowedFn = runtime_.declare("bz_is_exc_borrowed",
+                                                      llvm::Type::getInt8Ty(llvm_), {ptrTy()});
                 llvm::Value* bv = builder_.CreateCall(isBorrowedFn, {eo},
                                                       "task.eo.borrowed");
                 llvm::Value* isB = builder_.CreateICmpNE(
@@ -15207,8 +15207,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                                                          currentFn_);
                 builder_.CreateCondBr(isB, deferBB, dispBB);
                 builder_.SetInsertPoint(deferBB);
-                auto* deferFn = declareC("bz_defer_exc_dispose",
-                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* deferFn = runtime_.declare("bz_defer_exc_dispose",
+                                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(deferFn, {eo});
                 // §30.9 / #3030: null the task's error_obj field on the
                 // DEFER path too. The catch arm's terminal act is the
@@ -15218,8 +15218,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 // in-flight exception, and the catch arm then reads the
                 // freed pointer (UAF). The dispBB branch (synchronous
                 // dispose) gets the same null-write a few lines below.
-                auto* clearEoDeferFn = declareC("bz_task_clear_error_obj",
-                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* clearEoDeferFn = runtime_.declare("bz_task_clear_error_obj",
+                                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(clearEoDeferFn, {t});
                 builder_.CreateBr(eaBB);
                 builder_.SetInsertPoint(dispBB);
@@ -15234,8 +15234,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 // same dangling-field guard is required to keep #3030's
                 // FAST-path error_obj-disposal from re-disposing a freed
                 // pointer.
-                auto* clearEoFn = declareC("bz_task_clear_error_obj",
-                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* clearEoFn = runtime_.declare("bz_task_clear_error_obj",
+                                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(clearEoFn, {t});
                 builder_.CreateBr(eaBB);
                 builder_.SetInsertPoint(eaBB);
@@ -15279,17 +15279,17 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // gives a produced item back to the channel's head, so "no message
             // is consumed or lost."
             if (it->channelReceiveTask) {
-                auto* fn = declareC("bz_channel_receive_abandon",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* fn = runtime_.declare("bz_channel_receive_abandon",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {t});
                 builder_.CreateBr(contBB);
                 builder_.SetInsertPoint(contBB);
                 continue;
             }
             if (it->taskOwnedResultDisposer) {
-                auto* setDispFn = declareC("bz_task_set_result_disposer",
-                                           llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy(), ptrTy()});
+                auto* setDispFn = runtime_.declare("bz_task_set_result_disposer",
+                                                   llvm::Type::getVoidTy(llvm_),
+                                                   {ptrTy(), ptrTy()});
                 builder_.CreateCall(setDispFn, {t, it->taskOwnedResultDisposer});
             }
             // §30.10 (v0.179 / #1520): in checked disposal mode, route this
@@ -15311,13 +15311,13 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 llvm::Value* daVt = llvm::ConstantPointerNull::get(ptrTy());
                 { auto vit = builtinVtable_.find("DisposedAccessException");
                   if (vit != builtinVtable_.end()) daVt = vit->second; }
-                auto* fn = declareC("bz_task_fire_and_forget_checked",
-                                    llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy(), ptrTy()});
+                auto* fn = runtime_.declare("bz_task_fire_and_forget_checked",
+                                            llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy(), ptrTy()});
                 builder_.CreateCall(fn, {t, daVt});
             } else {
-                auto* fn = declareC("bz_task_fire_and_forget",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* fn = runtime_.declare("bz_task_fire_and_forget",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {t});
             }
             builder_.CreateBr(contBB);
@@ -15394,8 +15394,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "esrc.cont", currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_event_source_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_event_source_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {src});
             builder_.CreateStore(
                 llvm::ConstantPointerNull::get(ptrTy()), addr);
@@ -15425,8 +15425,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                                                     currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_shared_event_source_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_shared_event_source_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {src});
             builder_.CreateStore(
                 llvm::ConstantPointerNull::get(ptrTy()), addr);
@@ -15449,8 +15449,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB  = llvm::BasicBlock::Create(llvm_, "mx.cont",     currentFn_);
             builder_.CreateCondBr(isNull, contBB, dispBB);
             builder_.SetInsertPoint(dispBB);
-            auto* fn = declareC("bz_mutex_dispose",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_mutex_dispose",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {mx});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15469,8 +15469,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "lk.cont",     currentFn_);
             builder_.CreateCondBr(isNull, contBB, relBB);
             builder_.SetInsertPoint(relBB);
-            auto* fn = declareC("bz_lock_release",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_lock_release",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {lk});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15489,8 +15489,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB  = llvm::BasicBlock::Create(llvm_, "sem.cont",     currentFn_);
             builder_.CreateCondBr(isNull, contBB, dispBB);
             builder_.SetInsertPoint(dispBB);
-            auto* fn = declareC("bz_semaphore_dispose",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_semaphore_dispose",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {sem});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15510,8 +15510,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "stok.cont",     currentFn_);
             builder_.CreateCondBr(isNull, contBB, relBB);
             builder_.SetInsertPoint(relBB);
-            auto* fn = declareC("bz_semaphore_token_release",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_semaphore_token_release",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {tok});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15530,8 +15530,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             auto* contBB = llvm::BasicBlock::Create(llvm_, "buf.cont",  currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* fn = declareC("bz_buffer_free",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* fn = runtime_.declare("bz_buffer_free",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fn, {buf});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15577,8 +15577,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             builder_.SetInsertPoint(frBB);
             if (it->rawBytes) {
                 // fix #985: free the owned buffer AND the { ptr, len } struct.
-                auto* fn = declareC("bz_rawbytes_free",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* fn = runtime_.declare("bz_rawbytes_free",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(fn, {fbuf});
             } else {
                 builder_.CreateCall(freeFn(), {fbuf});
@@ -15635,9 +15635,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             {   auto vit = builtinVtable_.find("ChannelClosedException");
                 if (vit != builtinVtable_.end()) cceVt = vit->second;
             }
-            auto* fn = declareC("bz_channel_dispose",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_channel_dispose",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {ch, cceVt});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -15733,9 +15733,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             {   auto vit = builtinVtable_.find("ChannelClosedException");
                 if (vit != builtinVtable_.end()) cceVt = vit->second;
             }
-            auto* fn = declareC("bz_channel_sender_release",
-                                llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_channel_sender_release",
+                                        llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {tx, cceVt});
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -16624,9 +16624,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // fix #9848: the cell owns a written `string` content - the last drop
         // gives it back.
         builder_.CreateCall(
-            declareC(d.cellReleaseString ? "bz_cell_release_string"
-                                         : "bz_cell_release",
-                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+            runtime_.declare(d.cellReleaseString ? "bz_cell_release_string"
+                                                 : "bz_cell_release",
+                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
             {cell});
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), d.slot);
     }

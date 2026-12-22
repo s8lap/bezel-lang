@@ -189,9 +189,9 @@ llvm::Value* Emitter::emitStringSliceBytes(llvm::Value* self,
     llvm::Value* byteLen   = builder_.CreateMul(subLen, width, "slc.bytelen");
     llvm::Value* srcOffset = builder_.CreateMul(start64, width, "slc.srcoff");
 
-    auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-    auto* memcpyFn = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
-    auto* memsetFn = declareC("memset", ptrTy(), {ptrTy(), i32(), i64()});
+    auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
+    auto* memcpyFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+    auto* memsetFn = runtime_.declare("memset", ptrTy(), {ptrTy(), i32(), i64()});
 
     llvm::Value* dataSize = builder_.CreateAdd(byteLen, width, "slc.datasize");
     llvm::Value* newData  = builder_.CreateCall(mallocFn, {dataSize}, "slc.data");
@@ -469,7 +469,7 @@ llvm::Value* Emitter::emitStringEq(llvm::Value* l, llvm::Value* r) {
 
     // Fast path: same width — memcmp on raw bytes is correct.
     builder_.SetInsertPoint(cmpFastBB);
-    auto* memcmpFn = declareC("memcmp", i32(), {ptrTy(), ptrTy(), i64()});
+    auto* memcmpFn = runtime_.declare("memcmp", i32(), {ptrTy(), ptrTy(), i64()});
     llvm::Value* byteSzL = loadStringByteSize(l);
     llvm::Value* fastCmpRes = builder_.CreateCall(memcmpFn, {dataL, dataR, byteSzL});
     llvm::Value* fastEq = builder_.CreateICmpEQ(
@@ -535,8 +535,8 @@ llvm::Value* Emitter::emitStringEq(llvm::Value* l, llvm::Value* r) {
 
 llvm::Value* Emitter::emitStringConcat(llvm::Value* l, llvm::Value* r) {
     auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-    auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
-    auto* memcpyFn = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+    auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
+    auto* memcpyFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
     llvm::Value* lenL = loadStringLen(l);
     llvm::Value* lenR = loadStringLen(r);
     llvm::Value* total = builder_.CreateAdd(lenL, lenR, "str.total");
@@ -722,8 +722,8 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
             // means a future caller that bypasses emitWithFormatSpec doesn't
             // re-introduce the silent-pass-through behavior (#3292).
             if (bn == "DateTime" && val->getType()->isIntegerTy(64)) {
-                auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(),
-                                    {i64(), ptrTy()});
+                auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(),
+                                            {i64(), ptrTy()});
                 llvm::Value* res = builder_.CreateCall(fn, {val, fmtStr}, "dt.fmt");
                 llvm::Value* isNull = builder_.CreateICmpEQ(
                     res, llvm::Constant::getNullValue(ptrTy()), "dt.fmt.null");
@@ -736,8 +736,8 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
                 llvm::Value* ticks = builder_.CreateMul(
                     builder_.CreateSExt(dn, i64()),
                     builder_.getInt64(864000000000LL));  // TICKS_PER_DAY
-                auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(),
-                                    {i64(), ptrTy()});
+                auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(),
+                                            {i64(), ptrTy()});
                 llvm::Value* res = builder_.CreateCall(fn, {ticks, fmtStr}, "do.fmt");
                 llvm::Value* isNull = builder_.CreateICmpEQ(
                     res, llvm::Constant::getNullValue(ptrTy()), "do.fmt.null");
@@ -762,8 +762,8 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
                 // disagree.
                 llvm::Value* ms = val->getType()->isIntegerTy(32)
                     ? val : builder_.CreateTrunc(val, i32());
-                auto* fn = declareC("bz_timeonly_to_string_fmt", ptrTy(),
-                                    {i32(), ptrTy()});
+                auto* fn = runtime_.declare("bz_timeonly_to_string_fmt", ptrTy(),
+                                            {i32(), ptrTy()});
                 llvm::Value* res = builder_.CreateCall(fn, {ms, fmtStr}, "to.fmt");
                 llvm::Value* isNull = builder_.CreateICmpEQ(
                     res, llvm::Constant::getNullValue(ptrTy()), "to.fmt.null");
@@ -772,8 +772,8 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
             }
             if (bn == "TimeSpan" && val->getType()->isIntegerTy(64)) {
                 if (spec == "c") {
-                    auto* fn = declareC("bz_timespan_to_string_c", ptrTy(),
-                                        {i64()});
+                    auto* fn = runtime_.declare("bz_timespan_to_string_c", ptrTy(),
+                                                {i64()});
                     return builder_.CreateCall(fn, {val}, "ts.fmt");
                 }
                 return emitAlwaysFormatException();
@@ -786,11 +786,11 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
                     gv = builder_.CreateLoad(gst, gv, "guid.fmt.load");
                 builder_.CreateStore(gv, slot);
                 if (spec == "D") {
-                    auto* fn = declareC("bz_guid_to_string", ptrTy(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_guid_to_string", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {slot}, "guid.fmtD");
                 }
                 if (spec == "N") {
-                    auto* fn = declareC("bz_guid_to_string_n", ptrTy(), {ptrTy()});
+                    auto* fn = runtime_.declare("bz_guid_to_string_n", ptrTy(), {ptrTy()});
                     return builder_.CreateCall(fn, {slot}, "guid.fmtN");
                 }
                 return emitAlwaysFormatException();
@@ -845,8 +845,8 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
         llvm::Value* fmtStr = lowerStringLiteral("\"" + spec + "\"", false);
         llvm::AllocaInst* dslot = entryAlloca(decimalStructType());
         builder_.CreateStore(val, dslot);
-        auto* fn = declareC("bz_decimal_to_string_fmt", ptrTy(),
-                            {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_decimal_to_string_fmt", ptrTy(),
+                                    {ptrTy(), ptrTy()});
         return builder_.CreateCall(fn, {dslot, fmtStr}, "dec.fmt");
     }
     // §18.5 alignment specifier `,WIDTH` or `,WIDTH:FORMAT`:
@@ -965,14 +965,14 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
     // shortest-round-trip renderer, the SAME value no-format ToString() uses.
     if (kind == 'R' && spec.size() == 1 && isFloat) {
         if (val->getType()->isFloatTy()) {
-            auto* fn = declareC("bz_float_to_string_r", ptrTy(),
-                                {llvm::Type::getFloatTy(llvm_)});
+            auto* fn = runtime_.declare("bz_float_to_string_r", ptrTy(),
+                                        {llvm::Type::getFloatTy(llvm_)});
             return builder_.CreateCall(fn, {val}, "flt.r");
         }
         llvm::Value* dv = val->getType()->isDoubleTy()
             ? val : builder_.CreateSIToFP(val, llvm::Type::getDoubleTy(llvm_));
-        auto* fn = declareC("bz_double_to_string_r", ptrTy(),
-                            {llvm::Type::getDoubleTy(llvm_)});
+        auto* fn = runtime_.declare("bz_double_to_string_r", ptrTy(),
+                                    {llvm::Type::getDoubleTy(llvm_)});
         return builder_.CreateCall(fn, {dv}, "dbl.r");
     }
     // §2.18 (v0.172): "B"/"Bn" — binary, integers only. Pass the operand's
@@ -983,7 +983,7 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
         llvm::Value* iv = val->getType()->isIntegerTy(64)
             ? val : builder_.CreateZExt(val, i64());
         llvm::Value* md = builder_.getInt32(width >= 0 ? width : 0);
-        auto* fn = declareC("bz_ulong_to_binary", ptrTy(), {i64(), i32()});
+        auto* fn = runtime_.declare("bz_ulong_to_binary", ptrTy(), {i64(), i32()});
         return builder_.CreateCall(fn, {iv, md}, "int.bin");
     }
     // F/E/G/P (§18.5) format a numeric value as a real number, so they apply to
@@ -1090,7 +1090,7 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
         // The runtime's non-finite rendering IS §2.18's spelling (it is the
         // same text the no-format ToString() and the "R" specifier produce),
         // so this one runtime entry serves the specifier path too.
-        auto* nfFn = declareC("bz_double_to_string_r", ptrTy(), {dblTy});
+        auto* nfFn = runtime_.declare("bz_double_to_string_r", ptrTy(), {dblTy});
         llvm::Value* nfStr = builder_.CreateCall(nfFn, {dv}, "dbl.nonfinite");
         builder_.CreateBr(mergeBB);
         builder_.SetInsertPoint(finBB);
@@ -1200,7 +1200,7 @@ llvm::Value* Emitter::emitAlwaysFormatException() {
 llvm::Value* Emitter::emitSnprintfToString(const std::string& fmt,
                                   llvm::Value* val) {
     auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-    auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
+    auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
     auto* snpFn = module_->getFunction("snprintf");
     if (!snpFn) {
         auto* ft = llvm::FunctionType::get(i32(), {ptrTy(), i64(), ptrTy()}, true);
@@ -1246,7 +1246,7 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
                                    sema::PrimitiveType prim) {
     using P = sema::PrimitiveType;
     auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-    auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
+    auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
 
     // §8.6 / #453: Object and interface are pointer-typed — they carry a vtable
     // (class/box) or are a bare bz_string*.  Dispatch through lowerObjectToString
@@ -1267,7 +1267,7 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
         llvm::StructType* dst = decimalStructType();
         llvm::AllocaInst* slot = entryAlloca(dst);
         builder_.CreateStore(val, slot);
-        auto* fn = declareC("bz_decimal_to_string", ptrTy(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_decimal_to_string", ptrTy(), {ptrTy()});
         return builder_.CreateCall(fn, {slot}, "dec.tostr");
     }
 
@@ -1291,7 +1291,7 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
     // Build a single-code-point string at the narrowest storage width via the
     // runtime, preserving the full code point (output UTF-8-encodes it).
     if (prim == P::Char) {
-        auto* fn = declareC("bz_char_to_string", ptrTy(), {i32()});
+        auto* fn = runtime_.declare("bz_char_to_string", ptrTy(), {i32()});
         return builder_.CreateCall(fn, {val}, "char.tostr");
     }
 
@@ -1301,13 +1301,13 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
     // to the runtime shortest-round-trip renderer instead of a fixed-precision
     // "%g" (which lost a digit: 1.0/3.0 → "0.333333333333333", not round-trip).
     if (prim == P::Double) {
-        auto* fn = declareC("bz_double_to_string_r", ptrTy(),
-                            {llvm::Type::getDoubleTy(llvm_)});
+        auto* fn = runtime_.declare("bz_double_to_string_r", ptrTy(),
+                                    {llvm::Type::getDoubleTy(llvm_)});
         return builder_.CreateCall(fn, {val}, "dbl.r0");
     }
     if (prim == P::Float) {
-        auto* fn = declareC("bz_float_to_string_r", ptrTy(),
-                            {llvm::Type::getFloatTy(llvm_)});
+        auto* fn = runtime_.declare("bz_float_to_string_r", ptrTy(),
+                                    {llvm::Type::getFloatTy(llvm_)});
         return builder_.CreateCall(fn, {val}, "flt.r0");
     }
 
@@ -1380,7 +1380,7 @@ llvm::Value* Emitter::emitPrimitiveToString(llvm::Value* val,
     llvm::Value* dataSize = builder_.CreateAdd(
         builder_.CreateSExt(written, i64()), builder_.getInt64(1),
         "str.ts.datasize");
-    auto* memcpyFn = declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+    auto* memcpyFn = runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
     llvm::Value* dataCopy = builder_.CreateCall(mallocFn, {dataSize}, "str.ts.data");
     builder_.CreateCall(memcpyFn, {dataCopy, bufPtr,
                                    builder_.CreateSExt(written, i64())});
@@ -1450,7 +1450,7 @@ llvm::Value* Emitter::emitStringOrdCmp(llvm::Value* l, llvm::Value* r) {
     // treats null as the empty string (it inherits `bz_string_compare`'s
     // documented null handling), where this lowering would have dereferenced
     // it — strictly more defensive, and no well-typed program can observe it.
-    auto* fn = declareC("bz_str_compare_cp", i32(), {ptrTy(), ptrTy(), i32()});
+    auto* fn = runtime_.declare("bz_str_compare_cp", i32(), {ptrTy(), ptrTy(), i32()});
     return builder_.CreateCall(fn, {l, r, builder_.getInt32(0)}, "str.ord");
 }
 
@@ -2290,7 +2290,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // (bz_str_startswith/_contains/_indexof) and takes the string objects
         // directly, so each operand is decoded at its own width.
         builder_.SetInsertPoint(icNonNullBB);
-        auto* icFn = declareC("bz_str_equals_ignorecase", i32(), {ptrTy(), ptrTy()});
+        auto* icFn = runtime_.declare("bz_str_equals_ignorecase", i32(), {ptrTy(), ptrTy()});
         llvm::Value* icEq = builder_.CreateTrunc(
             builder_.CreateCall(icFn, {self, other}, "eq.ic.res"), i1(), "eq.ic.bool");
         auto* icEnd = builder_.GetInsertBlock();
@@ -2360,8 +2360,8 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         if (!ic) return nullptr;
         llvm::Value* ic32 = ic->getType()->isIntegerTy(32)
             ? ic : builder_.CreateZExt(ic, i32());
-        auto* fn = declareC("bz_str_compare_cp", i32(),
-                            {ptrTy(), ptrTy(), i32()});
+        auto* fn = runtime_.declare("bz_str_compare_cp", i32(),
+                                    {ptrTy(), ptrTy(), i32()});
         return builder_.CreateCall(fn, {self, other, ic32}, "str.cmp.ci");
     }
 
@@ -2370,7 +2370,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
     if (method == "StartsWith") {
         llvm::Value* prefix = getStrArg(0);
         if (!prefix) return nullptr;
-        auto* fn = declareC("bz_str_startswith", i32(), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_startswith", i32(), {ptrTy(), ptrTy()});
         llvm::Value* res = builder_.CreateCall(fn, {self, prefix}, "sw.result");
         return builder_.CreateTrunc(res, i1(), "sw.bool");
     }
@@ -2380,7 +2380,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
     if (method == "EndsWith") {
         llvm::Value* suffix = getStrArg(0);
         if (!suffix) return nullptr;
-        auto* fn = declareC("bz_str_endswith", i32(), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_endswith", i32(), {ptrTy(), ptrTy()});
         llvm::Value* res = builder_.CreateCall(fn, {self, suffix}, "ew.result");
         return builder_.CreateTrunc(res, i1(), "ew.bool");
     }
@@ -2434,7 +2434,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // §9.6 / #535: Contains(sub: string) — code-point comparison via runtime.
         llvm::Value* sub = getStrArg(0);
         if (!sub) return nullptr;
-        auto* fn = declareC("bz_str_contains", i32(), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_contains", i32(), {ptrTy(), ptrTy()});
         llvm::Value* res = builder_.CreateCall(fn, {self, sub}, "contains.r");
         return builder_.CreateTrunc(res, i1(), "contains");
     }
@@ -2612,14 +2612,14 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
                 builder_.CreateICmpSLT(startVal, builder_.getInt64(0), "iof2.sneg"),
                 builder_.CreateICmpSGT(startVal, len, "iof2.sbig"), "iof2.oor");
             guardThrowReleasingSelf(oor, "IndexOutOfRangeException");
-            auto* fn = declareC("bz_str_indexof_from", i32(),
-                                {ptrTy(), ptrTy(), i64()});
+            auto* fn = runtime_.declare("bz_str_indexof_from", i32(),
+                                        {ptrTy(), ptrTy(), i64()});
             return builder_.CreateCall(fn, {self, sub, startVal}, "iof2.result");
         }
         // §9.6 / #535: IndexOf(sub: string) — code-point index via runtime.
         llvm::Value* sub = getStrArg(0);
         if (!sub) return nullptr;
-        auto* fn = declareC("bz_str_indexof", i32(), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_indexof", i32(), {ptrTy(), ptrTy()});
         return builder_.CreateCall(fn, {self, sub}, "iof.result");
     }
 
@@ -2668,7 +2668,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
     if (method == "LastIndexOf") {
         llvm::Value* sub = getStrArg(0);
         if (!sub) return nullptr;
-        auto* fn = declareC("bz_str_lastindexof", i32(), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_lastindexof", i32(), {ptrTy(), ptrTy()});
         return builder_.CreateCall(fn, {self, sub}, "liof.result");
     }
 
@@ -2736,7 +2736,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
                 oor, builder_.CreateOr(lenNeg, endBig, "sub.loor"), "sub.oor");
         }
         guardThrowReleasingSelf(oor, "IndexOutOfRangeException");
-        auto* fn = declareC("bz_str_substring", ptrTy(), {ptrTy(), i64(), i64()});
+        auto* fn = runtime_.declare("bz_str_substring", ptrTy(), {ptrTy(), i64(), i64()});
         return builder_.CreateCall(fn, {self, start64, count64}, "sub.result");
     }
 
@@ -2802,8 +2802,8 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
                 newCh = newCh->getType()->getIntegerBitWidth() < 32
                             ? builder_.CreateZExt(newCh, i32Ty, "rcc.new")
                             : builder_.CreateTrunc(newCh, i32Ty, "rcc.new");
-            auto* fn = declareC("bz_str_replace_char", ptrTy(),
-                                {ptrTy(), i32(), i32()});
+            auto* fn = runtime_.declare("bz_str_replace_char", ptrTy(),
+                                        {ptrTy(), i32(), i32()});
             return builder_.CreateCall(fn, {self, oldCh, newCh}, "rcc.result");
         }
     }
@@ -2832,7 +2832,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             oldStr = lowerArg(oldSrc);
         }
         if (!oldStr || !newStr) return nullptr;
-        auto* fn = declareC("bz_str_replace", ptrTy(), {ptrTy(), ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_replace", ptrTy(), {ptrTy(), ptrTy(), ptrTy()});
         return builder_.CreateCall(fn, {self, oldStr, newStr}, "repl.result");
     }
 
@@ -2854,7 +2854,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // is the fold libc applies to that byte, which is what the old arm
         // applied to a width-1 string's bytes (whose code points ARE its
         // bytes) — so a width-1 string's result is UNCHANGED.
-        auto* fn = declareC("bz_str_case", ptrTy(), {ptrTy(), i32()});
+        auto* fn = runtime_.declare("bz_str_case", ptrTy(), {ptrTy(), i32()});
         llvm::Value* upper = builder_.getInt32(method == "ToUpper" ? 1 : 0);
         return builder_.CreateCall(fn, {self, upper}, "tc.result");
     }
@@ -2878,8 +2878,8 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             if (isStringExprType(*charsExpr)) {
                 llvm::Value* chars = lowerArg(0);
                 if (!chars) return nullptr;
-                auto* fnS = declareC("bz_str_trim_chars_str", ptrTy(),
-                                     {ptrTy(), ptrTy()});
+                auto* fnS = runtime_.declare("bz_str_trim_chars_str", ptrTy(),
+                                             {ptrTy(), ptrTy()});
                 return builder_.CreateCall(fnS, {self, chars},
                                            "trim.chars.str.result");
             }
@@ -2960,10 +2960,10 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             // and the set array's slots are i32 code points (`bz_cp_in_set`).
             // Sema admitted the argument only because its element type IS
             // `char`, so the snapshot is an `Array<char>`.
-            auto* toArr = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+            auto* toArr = runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
             llvm::Value* snap = builder_.CreateCall(
                 toArr, {lazy, builder_.getInt64(4)}, "trim.chars.snap");
-            auto* fn = declareC("bz_str_trim_chars", ptrTy(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_str_trim_chars", ptrTy(), {ptrTy(), ptrTy()});
             llvm::Value* res =
                 builder_.CreateCall(fn, {self, snap}, "trim.chars.result");
             // The snapshot is this call's own: release it once the trim has
@@ -2971,9 +2971,9 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             // values, not borrows, so there is no element to release (and no
             // double free: the source collection is NOT released here).
             {
-                auto* freeFn = declareC("bz_array_free",
-                                        llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy()});
+                auto* freeFn = runtime_.declare("bz_array_free",
+                                                llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), ptrTy()});
                 builder_.CreateCall(
                     freeFn, {snap, llvm::ConstantPointerNull::get(ptrTy())});
             }
@@ -3007,7 +3007,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         //
         // The whitespace SET is unchanged: the ASCII whitespace code points,
         // which is what the old arm's per-byte `isspace` selected.
-        auto* fn = declareC("bz_str_trim_ws", ptrTy(), {ptrTy(), i32()});
+        auto* fn = runtime_.declare("bz_str_trim_ws", ptrTy(), {ptrTy(), i32()});
         llvm::Value* mode = builder_.getInt32(
             method == "Trim" ? 0 : (method == "TrimStart" ? 1 : 2));
         return builder_.CreateCall(fn, {self, mode}, "trim.result");
@@ -3099,8 +3099,8 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // 2 for PadCenter (padding split evenly, the odd extra on the RIGHT).
         llvm::Value* align = builder_.getInt8(
             method == "PadRight" ? 1 : (method == "PadCenter" ? 2 : 0));
-        auto* fn = declareC("bz_str_pad", ptrTy(),
-                            {ptrTy(), i64(), i32(), llvm::Type::getInt8Ty(llvm_)});
+        auto* fn = runtime_.declare("bz_str_pad", ptrTy(),
+                                    {ptrTy(), i64(), i32(), llvm::Type::getInt8Ty(llvm_)});
         return builder_.CreateCall(fn, {self, width64, padCharI32, align},
                                    "pad.result");
     }
@@ -3195,7 +3195,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // of each code point). Measured on the base: `"abc".Insert(1, "日")`
         // -> "aåbc" (expected "a日bc"); `"日abc".Insert(1, "XY")` -> "日奘"
         // (expected "日XYabc").
-        auto* fn = declareC("bz_str_insert", ptrTy(), {ptrTy(), i64(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_insert", ptrTy(), {ptrTy(), i64(), ptrTy()});
         return builder_.CreateCall(fn, {self, idx64, ins}, "ins.result");
     }
 
@@ -3311,7 +3311,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         // result is the source's code-point sequence with the window removed,
         // at whatever width fits it. A negative count is the 1-argument
         // `Remove(startIndex)` spelling ("to the end of the string").
-        auto* rmFn = declareC("bz_str_remove", ptrTy(), {ptrTy(), i64(), i64()});
+        auto* rmFn = runtime_.declare("bz_str_remove", ptrTy(), {ptrTy(), i64(), i64()});
         llvm::Value* cntArg = cnt64 ? cnt64 : builder_.getInt64(-1);
         return builder_.CreateCall(rmFn, {self, start64, cntArg}, "rm.result");
     }
@@ -3335,7 +3335,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             if (!sepCh) return nullptr;
             if (!sepCh->getType()->isIntegerTy(32))
                 sepCh = builder_.CreateSExt(sepCh, i32());
-            auto* fn = declareC("bz_str_split_cp", ptrTy(), {ptrTy(), i32()});
+            auto* fn = runtime_.declare("bz_str_split_cp", ptrTy(), {ptrTy(), i32()});
             return builder_.CreateCall(fn, {self, sepCh}, "split.char.result");
         }
 
@@ -3346,7 +3346,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
         if (argTy && argTy->kind == sema::TypeRef::Kind::Named) {
             llvm::Value* seps = lowerArg(0);
             if (!seps) return nullptr;
-            auto* fn = declareC("bz_str_split_chars", ptrTy(), {ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_str_split_chars", ptrTy(), {ptrTy(), ptrTy()});
             return builder_.CreateCall(fn, {self, seps}, "split.chars.result");
         }
 
@@ -3357,7 +3357,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             return nullptr;
         llvm::Value* delim = lowerArg(0);
         if (!delim) return nullptr;
-        auto* fn = declareC("bz_str_split_str", ptrTy(), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_str_split_str", ptrTy(), {ptrTy(), ptrTy()});
         return builder_.CreateCall(fn, {self, delim}, "split.result");
     }
 
@@ -3366,7 +3366,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
     // The result is owned by the caller and must be disposed via bz_array_dispose;
     // callers should bind it with `using var` so the automatic disposal path fires.
     if (method == "ToCharArray" && call.args.empty()) {
-        auto* fn = declareC("bz_str_to_char_array", ptrTy(), {ptrTy()});
+        auto* fn = runtime_.declare("bz_str_to_char_array", ptrTy(), {ptrTy()});
         return builder_.CreateCall(fn, {self}, "tochararray.result");
     }
 
@@ -3487,7 +3487,7 @@ llvm::Value* Emitter::emitStringBuilderToString(llvm::Value* sb) {
     // behaviour.
     if (checkedDisposal_) {
         auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-        auto* isFn = declareC("bz_array_is_disposed", i8Ty, {ptrTy()});
+        auto* isFn = runtime_.declare("bz_array_is_disposed", i8Ty, {ptrTy()});
         llvm::Value* flag = builder_.CreateCall(isFn, {sb}, "cd.sbdis");
         llvm::Value* disposed = builder_.CreateICmpNE(
             flag, llvm::ConstantInt::get(i8Ty, 0), "cd.sbdisposed");
@@ -3505,9 +3505,9 @@ llvm::Value* Emitter::emitStringBuilderToString(llvm::Value* sb) {
     // from the width in O(1).
     auto* outDataSlot  = entryAlloca(ptrTy());
     auto* outWidthSlot = entryAlloca(i8());
-    auto* fn = declareC("bz_strbuilder_flatten",
-                        i64(),
-                        {ptrTy(), ptrTy(), ptrTy()});
+    auto* fn = runtime_.declare("bz_strbuilder_flatten",
+                                i64(),
+                                {ptrTy(), ptrTy(), ptrTy()});
     // The helper returns the content's code-point count (§4.6's length).
     llvm::Value* len = builder_.CreateCall(fn, {sb, outDataSlot, outWidthSlot});
     llvm::Value* data  = builder_.CreateLoad(ptrTy(), outDataSlot);
@@ -3577,7 +3577,7 @@ llvm::Value* Emitter::emitVtablelessBuiltinToString(llvm::Value* val,
     // instance-method handler (LlvmBackend_Serialization.cpp).
     if (bn == "JsonSerializer")
         return builder_.CreateCall(
-            declareC("bz_jser_to_string", ptrTy(), {ptrTy()}), {val},
+            runtime_.declare("bz_jser_to_string", ptrTy(), {ptrTy()}), {val},
             "jser.str");
     // §8.5: "For classes: the type's qualified name" — pinned by spec §8.5
     // to stdlib §2.13's `Type.FullName` rendering ("The default and `FullName`
@@ -3956,7 +3956,7 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
     if (fieldTy && fieldTy->kind == K::Named) {
         std::string_view bn = builtinTypeName(fieldTy);
         if (bn == "TimeSpan" && val->getType()->isIntegerTy(64)) {
-            auto* fn = declareC("bz_timespan_to_string_c", ptrTy(), {i64()});
+            auto* fn = runtime_.declare("bz_timespan_to_string_c", ptrTy(), {i64()});
             return builder_.CreateCall(fn, {val}, "ts.str");
         }
         // fix #6806 (stdlib §2.5 / §8.5, v0.340): DateTime's ToString is
@@ -3967,8 +3967,8 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
         if (bn == "DateTime" && val->getType()->isIntegerTy(64)) {
             llvm::Value* fmtStr =
                 lowerStringLiteral("\"yyyy-MM-ddTHH:mm:ss\"", false);
-            auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(),
-                                {i64(), ptrTy()});
+            auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(),
+                                        {i64(), ptrTy()});
             return builder_.CreateCall(fn, {val, fmtStr}, "dt.str");
         }
         if (bn == "DateOnly" && val->getType()->isIntegerTy()) {
@@ -3978,14 +3978,14 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
                 builder_.CreateSExt(dn, i64()),
                 builder_.getInt64(864000000000LL));  // TICKS_PER_DAY
             llvm::Value* fmtStr = lowerStringLiteral("\"yyyy-MM-dd\"", false);
-            auto* fn = declareC("bz_datetime_to_string_fmt", ptrTy(),
-                                {i64(), ptrTy()});
+            auto* fn = runtime_.declare("bz_datetime_to_string_fmt", ptrTy(),
+                                        {i64(), ptrTy()});
             return builder_.CreateCall(fn, {ticks, fmtStr}, "do.str");
         }
         if (bn == "TimeOnly" && val->getType()->isIntegerTy()) {
             llvm::Value* ms = val->getType()->isIntegerTy(32)
                 ? val : builder_.CreateTrunc(val, i32());
-            auto* fn = declareC("bz_timeonly_to_string", ptrTy(), {i32()});
+            auto* fn = runtime_.declare("bz_timeonly_to_string", ptrTy(), {i32()});
             return builder_.CreateCall(fn, {ms}, "to.str");
         }
         if (bn == "Guid") {
@@ -3995,7 +3995,7 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
             if (gv->getType()->isPointerTy())
                 gv = builder_.CreateLoad(gst, gv, "guid.str.load");
             builder_.CreateStore(gv, slot);
-            auto* fn = declareC("bz_guid_to_string", ptrTy(), {ptrTy()});
+            auto* fn = runtime_.declare("bz_guid_to_string", ptrTy(), {ptrTy()});
             return builder_.CreateCall(fn, {slot}, "guid.strD");
         }
     }
@@ -4421,7 +4421,7 @@ llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
     effRecv->addIncoming(recv, liveBB);
     effRecv->addIncoming(viewSrc, viewBB);
     recv = effRecv;
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {recv, vtableTablePtr()}, "ts.obj.isstr");
     llvm::Value* isStrBit = builder_.CreateICmpNE(isStr, builder_.getInt32(0));
@@ -4516,7 +4516,7 @@ llvm::Value* Emitter::lowerObjectEquals(llvm::Value* recv, llvm::Value* other,
 
     // non-null: string or vtable-bearing?
     builder_.SetInsertPoint(liveBB);
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {recv, vtableTablePtr()}, "eq.obj.isstr");
     builder_.CreateCondBr(
@@ -4564,7 +4564,7 @@ llvm::Value* Emitter::lowerObjectEquals(llvm::Value* recv, llvm::Value* other,
         auto* plainEnd = builder_.GetInsertBlock();
         builder_.CreateBr(mergeBB);
         builder_.SetInsertPoint(icBB);
-        auto* icFn = declareC("bz_str_equals_ignorecase", i32(), {ptrTy(), ptrTy()});
+        auto* icFn = runtime_.declare("bz_str_equals_ignorecase", i32(), {ptrTy(), ptrTy()});
         llvm::Value* icEq = builder_.CreateTrunc(
             builder_.CreateCall(icFn, {recv, other}, "eq.obj.ic.res"), i1(),
             "eq.obj.ic.bool");
@@ -4627,7 +4627,7 @@ llvm::Value* Emitter::lowerObjectGetHashCode(llvm::Value* recv) {
     builder_.CreateBr(endBB);
 
     builder_.SetInsertPoint(liveBB);
-    auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {recv, vtableTablePtr()}, "h.obj.isstr");
     builder_.CreateCondBr(
@@ -5487,7 +5487,7 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
         !fieldTy->nullable) {
         llvm::AllocaInst* slot = entryAlloca(decimalStructType());
         builder_.CreateStore(val, slot);
-        auto* hashFn = declareC("bz_decimal_hash", i32(), {ptrTy()});
+        auto* hashFn = runtime_.declare("bz_decimal_hash", i32(), {ptrTy()});
         return builder_.CreateCall(hashFn, {slot}, "dec.hash");
     }
     // Numeric / bool / char / enum: derive an i32 from the bits.

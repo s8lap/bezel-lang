@@ -162,8 +162,8 @@ inline llvm::Value* Emitter::emitDictEntryMatch(llvm::Value* recv,
             builder_.CreateStore(ek, slot);
             kp = slot;
         }
-        auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                            {ptrTy(), ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                    {ptrTy(), ptrTy(), ptrTy()});
         found = builder_.CreateCall(fn, {recv, kp, tmpSlot}, "de.found");
     } else {
         // The string-key fast path: the (data, code-point length, storage
@@ -177,8 +177,8 @@ inline llvm::Value* Emitter::emitDictEntryMatch(llvm::Value* recv,
         llvm::Value* kd = loadStringData(k);
         llvm::Value* kl = loadStringLen(k);
         llvm::Value* kw = loadStringWidth(k);
-        auto* fn = declareC("bz_dict_try_get_str", i1(),
-                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
         found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot}, "de.found");
     }
     // The value comparison runs ONLY on the present path: an aggregate V is

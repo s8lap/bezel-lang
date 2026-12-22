@@ -2396,9 +2396,9 @@ llvm::Function* Emitter::genericInstSfinitFn(const sema::TypeSymbol* ts,
             // #5472: pass slot address. Phase A of bz_dispose_static_owned's
             // two-phase drain nulls it BEFORE Phase B frees, breaking external
             // reachability so a skipped disposal is a direct leak and visible to LSan.
-            auto* regFn = declareC("bz_register_static_owned",
-                                   llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), ptrTy()->getPointerTo()});
+            auto* regFn = runtime_.declare("bz_register_static_owned",
+                                           llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), ptrTy()->getPointerTo()});
             auto* slotAddr = builder_.CreatePointerCast(
                 instGV, ptrTy()->getPointerTo());
             builder_.CreateCall(regFn, {val, slotAddr});
@@ -2504,15 +2504,15 @@ llvm::Function* Emitter::genericInstEnsureInitFn(
     llvm::Function* sfinitFn = genericInstSfinitFn(ts, typeArgMangle);
 
     // #1391: the same process-wide runtime entry points emitEnsureInitFns
-    // uses — declareC is idempotent (module_->getFunction lookup first), so
+    // uses — a runtime function is declared once per module, so
     // whichever of the two functions runs first in a given compilation just
     // wins the declaration; both resolve to the SAME external symbol either
     // way (bezel_runtime_concurrency.cpp defines each exactly once).
-    llvm::Function* tidFn = declareC("bz_current_thread_id", i64(), {});
+    llvm::Function* tidFn = runtime_.declare("bz_current_thread_id", i64(), {});
     llvm::Function* waitFn =
-        declareC("bz_static_init_wait", i8Ty, {ptrTy()});
+        runtime_.declare("bz_static_init_wait", i8Ty, {ptrTy()});
     llvm::Function* notifyFn =
-        declareC("bz_static_init_notify", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        runtime_.declare("bz_static_init_notify", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
     llvm::Function* savedFn = currentFn_;
     auto* savedInsert = builder_.GetInsertBlock();
@@ -2642,8 +2642,8 @@ llvm::Function* Emitter::genericInstEnsureInitFn(
     llvm::Value* tie0 = builder_.CreateLoad(ptrTy(), emitExcSlot());
     builder_.CreateStore(tie0, excGV);
     builder_.CreateCall(
-        declareC("bz_exc_mark_runtime_owned", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy()}),
+        runtime_.declare("bz_exc_mark_runtime_owned", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy()}),
         {tie0});
     // #1391: RELEASE store, same rationale as doneB — publishes the excGV
     // write just above (and the failed state itself) to any domain that
@@ -2672,8 +2672,8 @@ llvm::Function* Emitter::genericInstEnsureInitFn(
         // first, so it records only the supersessions of this raise.
         llvm::Value* cachedTie = builder_.CreateLoad(ptrTy(), excGV);
         builder_.CreateCall(
-            declareC("bz_exc_superseded_clear", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_exc_superseded_clear", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {cachedTie});
         builder_.CreateStore(cachedTie, emitExcSlot());
     }
@@ -4931,7 +4931,7 @@ llvm::Value* Emitter::emitTypeParamPatternTest(const sema::TypeRef* ct,
     auto guardedIsA = [&](llvm::GlobalVariable* desc) -> llvm::Value* {
         if (!scrutMayBeString()) return emitIsA(scrut, desc);
         llvm::BasicBlock* preBB = builder_.GetInsertBlock();
-        auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+        auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateICmpNE(
             builder_.CreateCall(isStrFn, {scrut, vtableTablePtr()}),
             builder_.getInt32(0));
@@ -5071,7 +5071,7 @@ llvm::Value* Emitter::emitTypeParamPatternTest(const sema::TypeRef* ct,
             // An Object/interface scrutinee: a runtime is-string test, guarded so
             // bz_obj_is_string is never called on null.
             llvm::BasicBlock* preBB = builder_.GetInsertBlock();
-            auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+            auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
             auto* chkBB = llvm::BasicBlock::Create(llvm_, "tp.str.chk", currentFn_);
             auto* joinBB =
                 llvm::BasicBlock::Create(llvm_, "tp.str.join", currentFn_);
@@ -5132,8 +5132,8 @@ void Emitter::emitThrowSerReadFault(llvm::Value* derPtr) {
         callocFn(), {builder_.getInt64(1), builder_.getInt64(kExcObjSize)});
     builder_.CreateStore(vit->second, obj);
     if (derPtr) {
-        auto* fn = declareC("bz_ser_locate_exc",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_ser_locate_exc",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {obj, derPtr});
     }
     builder_.CreateStore(obj, emitExcSlot());
@@ -5759,8 +5759,8 @@ void Emitter::finalizeEnsuresEpilogue() {
         if (entry.first != fn) continue;
         llvm::Value* cell = loadCaptureCellHolder(entry.second, "cell.rc.ptr");
         builder_.CreateCall(
-            declareC("bz_cell_release", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_cell_release", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {cell});
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                              entry.second);
@@ -6521,8 +6521,8 @@ void Emitter::emitThrowValue(llvm::Value* excVal, const ast::Expr* excAst) {
         // for as long as either handling reads it, and its owner, if a scope
         // this unwind crosses disposes it, still defers.
         builder_.CreateCall(
-            declareC("bz_exc_reraise", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_exc_reraise", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {currentCaughtExc_});
         builder_.CreateStore(currentCaughtExc_, emitExcSlot());
     }
@@ -6909,8 +6909,8 @@ void Emitter::emitMainStaticInitPrologue() {
     // gives it up around each process-edge wait; the matching
     // bz_startup_claim_exit runs when Main returns (the end of emitFunctionBody for
     // a sync Main; before bz_scheduler_shutdown for an async one).
-    builder_.CreateCall(declareC("bz_startup_claim_enter",
-                                 llvm::Type::getVoidTy(llvm_), {}),
+    builder_.CreateCall(runtime_.declare("bz_startup_claim_enter",
+                                         llvm::Type::getVoidTy(llvm_), {}),
                         {});
     // §2.15 / §9.8: register the SerializationException vtable with the runtime
     // so bz_ser_throw (called by JSON runtime helpers) produces a well-formed
@@ -6921,8 +6921,8 @@ void Emitter::emitMainStaticInitPrologue() {
     {
         auto vit = builtinVtable_.find("SerializationException");
         if (vit != builtinVtable_.end()) {
-            auto* initFn = declareC("bz_ser_exc_vtable_init",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* initFn = runtime_.declare("bz_ser_exc_vtable_init",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(initFn, {vit->second});
         }
     }
@@ -6932,8 +6932,8 @@ void Emitter::emitMainStaticInitPrologue() {
     {
         auto vit = builtinVtable_.find("InvalidOperationException");
         if (vit != builtinVtable_.end()) {
-            auto* initFn = declareC("bz_ioe_vtable_init",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* initFn = runtime_.declare("bz_ioe_vtable_init",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(initFn, {vit->second});
         }
     }
@@ -6945,8 +6945,8 @@ void Emitter::emitMainStaticInitPrologue() {
     {
         auto vit = builtinVtable_.find("ChannelClosedException");
         if (vit != builtinVtable_.end()) {
-            auto* initFn = declareC("bz_channel_cce_vtable_init",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* initFn = runtime_.declare("bz_channel_cce_vtable_init",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(initFn, {vit->second});
         }
     }
@@ -6962,9 +6962,9 @@ void Emitter::emitMainStaticInitPrologue() {
     // BEFORE the static-constructor loop below, so it is in place before any
     // user code (and therefore before any task or domain) can run.
     {
-        auto* excTablesInitFn = declareC("bz_exc_tables_init",
-                                         llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy(), ptrTy()});
+        auto* excTablesInitFn = runtime_.declare("bz_exc_tables_init",
+                                                 llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy(), ptrTy()});
         builder_.CreateCall(excTablesInitFn,
                             {builtinExcVtableTablePtr(),
                              builtinExcDescTablePtr()});
@@ -6992,7 +6992,7 @@ void Emitter::emitMainStaticInitPrologue() {
     // disposer.
     if (!staticEventGlobals_.empty()) {
         auto* newFn =
-            declareC("bz_static_event_source_new", ptrTy(), {});
+            runtime_.declare("bz_static_event_source_new", ptrTy(), {});
         for (auto& [es, gv] : staticEventGlobals_) {
             llvm::Value* esrc = builder_.CreateCall(newFn, {});
             builder_.CreateStore(esrc, gv);
@@ -7582,7 +7582,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         llvm::Value* argc = &*argIt++;   // i32
         llvm::Value* argv = &*argIt;     // ptr (char**)
         // Call bz_args_array(int32_t argc, char** argv) → void* (bz_array_t*).
-        auto* bz_args_fn = declareC("bz_args_array", ptrTy(), {i32(), ptrTy()});
+        auto* bz_args_fn = runtime_.declare("bz_args_array", ptrTy(), {i32(), ptrTy()});
         llvm::AllocaInst* argsSlot = entryAlloca(ptrTy());
         llvm::Value* argsArr = builder_.CreateCall(bz_args_fn, {argc, argv},
                                                     "main.args");
@@ -8235,8 +8235,8 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
     // ran before each `ret`. Placed on the finished body so every return path
     // (explicit return, fall-through, the ensures epilogue) is covered.
     if (isMain(ms)) {
-        auto* exitFn = declareC("bz_startup_claim_exit",
-                                llvm::Type::getVoidTy(llvm_), {});
+        auto* exitFn = runtime_.declare("bz_startup_claim_exit",
+                                        llvm::Type::getVoidTy(llvm_), {});
         std::vector<llvm::ReturnInst*> rets;
         for (llvm::BasicBlock& bb : *fn)
             if (auto* ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(
@@ -8636,9 +8636,9 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                         ft->arrayOwned;
                     llvm::Function* regFn = nullptr;
                     if (isOwnedInlineArr)
-                        regFn = declareC("bz_register_static_owned",
-                                         llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy(), ptrTy()->getPointerTo()});
+                        regFn = runtime_.declare("bz_register_static_owned",
+                                                 llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy(), ptrTy()->getPointerTo()});
                     for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                         if (!cl->elements[i]) continue;
                         llvm::Value* ev = lowerExpr(*cl->elements[i]);
@@ -8750,9 +8750,9 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                 // #5472: pass slot address. Phase A of bz_dispose_static_owned's
                 // two-phase drain nulls it BEFORE Phase B frees, breaking external
                 // reachability so a skipped disposal is a direct leak and visible to LSan.
-                auto* regFn = declareC("bz_register_static_owned",
-                                       llvm::Type::getVoidTy(llvm_),
-                                       {ptrTy(), ptrTy()->getPointerTo()});
+                auto* regFn = runtime_.declare("bz_register_static_owned",
+                                               llvm::Type::getVoidTy(llvm_),
+                                               {ptrTy(), ptrTy()->getPointerTo()});
                 auto* slotAddr = builder_.CreatePointerCast(
                     gvIt->second, ptrTy()->getPointerTo());
                 builder_.CreateCall(regFn, {val, slotAddr});
@@ -8949,7 +8949,7 @@ void Emitter::emitEnsureInitFns() {
     // touch of an in-progress initializer (→ synthesize TypeInitializationException)
     // apart from a cross-domain touch on another pool thread (→ §22.12 rule-1
     // blocking, #1391 — see waitFn/notifyFn below).
-    llvm::Function* tidFn = declareC("bz_current_thread_id", i64(), {});
+    llvm::Function* tidFn = runtime_.declare("bz_current_thread_id", i64(), {});
     // §22.12 rule 1 (v0.228) / #1391: the cross-domain blocking pair. waitFn
     // blocks the calling (non-owner) thread until the per-type state global it
     // is given reaches done(2) or failed(3), returning that terminal value;
@@ -8957,9 +8957,9 @@ void Emitter::emitEnsureInitFns() {
     // Both are process-wide runtime entry points (bezel_runtime_concurrency.cpp)
     // shared by every type's ensureinit, declared once here rather than per type.
     llvm::Function* waitFn =
-        declareC("bz_static_init_wait", i8Ty, {ptrTy()});
+        runtime_.declare("bz_static_init_wait", i8Ty, {ptrTy()});
     llvm::Function* notifyFn =
-        declareC("bz_static_init_notify", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        runtime_.declare("bz_static_init_notify", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
     // Save the per-function builder state (emitEnsureInitFns runs during setup,
     // before/around other function emission).
@@ -9164,7 +9164,7 @@ void Emitter::emitEnsureInitFns() {
         // emitStaticPartialReadGuard needs to tell a same-type forward-
         // reference escape from genuine cross-type re-entrancy.
         llvm::Function* epochBumpFn =
-            declareC("bz_static_init_epoch_bump", i32(), {});
+            runtime_.declare("bz_static_init_epoch_bump", i32(), {});
         builder_.CreateStore(
             builder_.CreateCall(epochBumpFn, {}, "epoch.new"), epochGV);
         // #792 / §22.13: snapshot any PRE-EXISTING in-flight exception before
@@ -9253,8 +9253,8 @@ void Emitter::emitEnsureInitFns() {
         llvm::Value* tie0 = builder_.CreateLoad(ptrTy(), emitExcSlot());
         builder_.CreateStore(tie0, excGV);
         builder_.CreateCall(
-            declareC("bz_exc_mark_runtime_owned", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_exc_mark_runtime_owned", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
             {tie0});
         // #1391 / §22.12 rule 1: RELEASE store, same rationale as doneB — this
         // publishes the excGV write just above (and the failed-state itself)
@@ -9290,8 +9290,8 @@ void Emitter::emitEnsureInitFns() {
             // does the same).
             llvm::Value* cachedTie = builder_.CreateLoad(ptrTy(), excGV);
             builder_.CreateCall(
-                declareC("bz_exc_superseded_clear",
-                         llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+                runtime_.declare("bz_exc_superseded_clear",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                 {cachedTie});
             builder_.CreateStore(cachedTie, emitExcSlot());
         }
@@ -9555,7 +9555,7 @@ void Emitter::emitStaticPartialReadGuard(const sema::TypeSymbol* owner,
     builder_.SetInsertPoint(chkBB);
     llvm::Value* ownerTid = builder_.CreateLoad(i64(), ownIt->second, "pg.owner");
     llvm::Value* self =
-        builder_.CreateCall(declareC("bz_current_thread_id", i64(), {}), {},
+        builder_.CreateCall(runtime_.declare("bz_current_thread_id", i64(), {}), {},
                             "pg.self");
     llvm::Value* sameThread = builder_.CreateICmpEQ(ownerTid, self);
     llvm::Value* progress = builder_.CreateLoad(i32(), prIt->second, "pg.progress");
@@ -9601,7 +9601,7 @@ void Emitter::emitStaticPartialReadGuard(const sema::TypeSymbol* owner,
     llvm::Value* shouldRaise;
     if (isReadonly) {
         llvm::Value* curEpoch = builder_.CreateCall(
-            declareC("bz_static_init_epoch_get", i32(), {}), {}, "pg.curepoch");
+            runtime_.declare("bz_static_init_epoch_get", i32(), {}), {}, "pg.curepoch");
         llvm::Value* ownerEpoch =
             builder_.CreateLoad(i32(), epIt->second, "pg.ownerepoch");
         llvm::Value* crossType = builder_.CreateICmpUGT(curEpoch, ownerEpoch);
@@ -10944,7 +10944,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
         if (!dynamic_cast<const sema::EventSymbol*>(m)) continue;
         auto idxIt = fieldIndex_.find(m);
         if (idxIt == fieldIndex_.end()) continue;
-        auto* newFn = declareC("bz_event_source_new", ptrTy(), {});
+        auto* newFn = runtime_.declare("bz_event_source_new", ptrTy(), {});
         llvm::Value* esrc = builder_.CreateCall(newFn, {});
         builder_.CreateStore(
             esrc, builder_.CreateStructGEP(st, obj, idxIt->second));
@@ -15159,6 +15159,7 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
                  const CodegenOptions& opts)
     : ctx_(ctx), llvm_(llvmCtx),
       module_(std::make_unique<llvm::Module>("bezel", llvmCtx)),
+      runtime_(*module_),
       builder_(llvmCtx),
       checkedDisposal_(opts.checkedDisposal),
       checkedContracts_(opts.checkedContracts),

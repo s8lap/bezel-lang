@@ -211,7 +211,7 @@ BEZEL_TEST(channel_sender_owned_param_autodrop_1957,
 //   (a) when a 2-param declaration already existed in the module the call failed
 //       IR verification and the whole program was REJECTED — that is the
 //       channel_owned_param_autodrop_no_leak row above (r.ran false);
-//   (b) when that arm declared the function FIRST, declareC (which reuses the
+//   (b) when that arm declared the function FIRST, codegen (which reuses the
 //       first declaration of a name) installed the 1-param type and the call
 //       site set up NO %rsi at all — the callee read whatever stale non-null
 //       pointer happened to be in the second argument register.
@@ -241,7 +241,7 @@ BEZEL_TEST(channel_sender_owned_param_autodrop_1957,
 // receiver parked; covering it is separate work, not a fix-forward on #5852.
 // (The three-arm arity fix stands on its own: a 1-argument call to a
 // 2-parameter runtime function is wrong regardless of which arm reaches it,
-// and `declareC` reuse makes it all-or-nothing across all of them.)
+// and declaration reuse makes it all-or-nothing across all of them.)
 // =====================================================================
 BEZEL_TEST(channel_sender_owned_param_autodrop_1957,
            channel_owned_param_autodrop_faults_pending_receiver_spec_30_15) {

@@ -1267,7 +1267,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                 uint64_t ksz = 0;
                 genericBackingType(initTR, 0, /*isSet=*/true, &ksz);
                 llvm::Value* srcSet = v;  // capture the source set BEFORE the snapshot
-                auto* setFn = declareC("bz_lazy_from_set", ptrTy(), {ptrTy(), i64()});
+                auto* setFn = runtime_.declare("bz_lazy_from_set", ptrTy(), {ptrTy(), i64()});
                 llvm::Value* lazy = builder_.CreateCall(
                     setFn, {srcSet, builder_.getInt64((int64_t)ksz)}, "setenum.lazy");
                 v = drainLazyPipelineToOwnedIEnumerable(lazy, declTR);
@@ -10650,7 +10650,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
                 ElementPolicy::Category::RuntimeManaged;
         llvm::Type* elTy = er ? lowerTypeRef(er) : i32();
         int64_t es = collectionElemSize(collTy);
-        auto* allocFn = declareC("bz_llist_alloc", ptrTy(), {i64()});
+        auto* allocFn = runtime_.declare("bz_llist_alloc", ptrTy(), {i64()});
         llvm::Value* ll =
             builder_.CreateCall(allocFn, {builder_.getInt64(es)}, "clit.ll");
         // fix #6519 (§28.11 / stdlib §4.7, v0.338): the SECOND `bz_llist_alloc`
@@ -10669,8 +10669,8 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         emitLlistObjFnStamp(ll, collTy);
         // fix #8533 (§28.5 / §28.11, v0.357): the erased-disposal record.
         stampErasedDisposalRecord(ll, collTy, /*onlyIfUnset=*/false);
-        auto* addFn = declareC("bz_llist_add_last", ptrTy(),
-                               {ptrTy(), ptrTy(), i64()});
+        auto* addFn = runtime_.declare("bz_llist_add_last", ptrTy(),
+                                       {ptrTy(), ptrTy(), i64()});
         for (const auto& elemPtr : cl->elements) {
             if (!elemPtr) continue;
             llvm::Value* ev = nullptr;
@@ -10740,7 +10740,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
     // Allocate the bz_array_t (same call lowerNew emits for `new Array<T>()`).
     // Capacity is sized to the literal length (min 16, matching the default).
     int64_t cap = std::max<int64_t>(16, (int64_t)cl->elements.size());
-    auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+    auto* allocFn = runtime_.declare("bz_array_alloc", ptrTy(), {i64(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         allocFn, {builder_.getInt64(esz), builder_.getInt64(cap)}, "clit.arr");
     stampBuiltinTypeDesc(arr, collTy);  // fix #6776 (§8.2): the type tag
@@ -10823,9 +10823,9 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
                 elementPolicyFor(resolveTypeParamRef(elemRef),
                                  /*owningFamily=*/true).disposerThunk;
             if (d) {
-                auto* setFn = declareC("bz_array_set_elem_disposer",
-                                        llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy(), ptrTy()});
+                auto* setFn = runtime_.declare("bz_array_set_elem_disposer",
+                                                llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy(), ptrTy()});
                 builder_.CreateCall(setFn, {arr, d});
             }
         }
@@ -10891,8 +10891,8 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         // installed above; for a borrowing literal it sets the (previously
         // NULL) header for the first time, closing the leak.
         llvm::Function* boxDisp = boxElementDisposerThunk();
-        auto* setFn = declareC("bz_array_set_elem_disposer",
-                                llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+        auto* setFn = runtime_.declare("bz_array_set_elem_disposer",
+                                        llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(setFn, {arr, boxDisp});
     }
 
@@ -10936,8 +10936,8 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
     bool litIsFnArr = isFunctionElementSlotPaired(name, elemRef);
 
     // Store each element in textual order via bz_array_add (same as `.Add`).
-    auto* addFn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                           {ptrTy(), ptrTy(), i64()});
+    auto* addFn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), ptrTy(), i64()});
     // §15.4 L2170 (#1292): if an element expression throws partway, the
     // already-added owned elements and the partially-filled temporary array must
     // be disposed on the exception path (§28.3), exactly as the scope-end
@@ -11024,7 +11024,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         auto* clitCleanup =
             llvm::BasicBlock::Create(llvm_, "clit.elem.cleanup", currentFn_);
         builder_.SetInsertPoint(clitCleanup);
-        auto* clitFreeFn = declareC("bz_array_free",
+        auto* clitFreeFn = runtime_.declare("bz_array_free",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(clitFreeFn, {arr, throwDisp});
         builder_.CreateBr(clitEnclosing);
@@ -11667,7 +11667,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
         // default the built-in literal arm uses. For n == 0 we still allocate
         // a Count-0 array (the runtime contract needs a real bz_array_t*).
         int64_t cap = std::max<int64_t>(16, (int64_t)n);
-        auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+        auto* allocFn = runtime_.declare("bz_array_alloc", ptrTy(), {i64(), i64()});
         llvm::Value* arr = builder_.CreateCall(
             allocFn, {builder_.getInt64(esz), builder_.getInt64(cap)},
             "fcl.borrow.arr");
@@ -11676,7 +11676,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
         // borrowing family); the OwningArray stampOwningElemDisposer call
         // happens only in the owning form below.
         if (n > 0) {
-            auto* addFn = declareC("bz_array_add",
+            auto* addFn = runtime_.declare("bz_array_add",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), i64()});
             for (std::size_t i = 0; i < n; ++i) {
                 if (!cl->elements[i]) continue;
@@ -11949,8 +11949,8 @@ std::pair<llvm::Value*, bool> Emitter::lowerTaskArrayArg(
 // pointers (bare `Task`'s ElementPolicy is Value/no-disposer — see
 // builtinTaskArrayTypeRef), so freeing it never touches the individual tasks.
 void Emitter::freeTaskArrayArgTemp(llvm::Value* arr) {
-    auto* freeFn = declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy()});
+    auto* freeFn = runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy()});
     builder_.CreateCall(freeFn,
         {arr, llvm::ConstantPointerNull::get(ptrTy())});
 }
@@ -12341,7 +12341,7 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
 
     // --- 1. Allocate the bz_array_t backing (same call lowerNew emits). ---
     int64_t cap = std::max<int64_t>(16, (int64_t)cl->elements.size());
-    auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+    auto* allocFn = runtime_.declare("bz_array_alloc", ptrTy(), {i64(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         allocFn, {builder_.getInt64(esz), builder_.getInt64(cap)}, "slit.arr");
     stampBuiltinTypeDesc(arr, setTy);  // fix #6776 (§8.2): the type tag
@@ -12367,7 +12367,7 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
         auto* cleanup =
             llvm::BasicBlock::Create(llvm_, "slit.elem.cleanup", currentFn_);
         builder_.SetInsertPoint(cleanup);
-        auto* freeFn = declareC("bz_array_free",
+        auto* freeFn = runtime_.declare("bz_array_free",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(freeFn, {arr, elementDisposerArg(elemRef, owning)});
         builder_.CreateBr(enclosing);
@@ -12543,8 +12543,8 @@ llvm::Value* Emitter::materializeHeapSetLiteral(
     // --- 1. Allocate the backing hash table (same call as lowerNew Set<T>). ---
     llvm::Function* hashT = buildValueHashTrampoline(elemTy);
     llvm::Function* eqT   = buildValueEqTrampoline(elemTy);
-    auto* allocFn = declareC("bz_dict_alloc_generic", ptrTy(),
-                             {i64(), ptrTy(), ptrTy()});
+    auto* allocFn = runtime_.declare("bz_dict_alloc_generic", ptrTy(),
+                                     {i64(), ptrTy(), ptrTy()});
     llvm::Value* tbl = builder_.CreateCall(
         allocFn, {builder_.getInt64((int64_t)ksz), hashT, eqT}, "slit.tbl");
     // fix #8533 (§28.5 / §28.11, v0.357): the erased-disposal record.
@@ -12563,8 +12563,8 @@ llvm::Value* Emitter::materializeHeapSetLiteral(
         elementPolicyFor(elemTy, /*owning=*/false).cat ==
             ElementPolicy::Category::RuntimeManaged;
 
-    auto* setFn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
-                           {ptrTy(), ptrTy(), ptrTy()});
+    auto* setFn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), ptrTy(), ptrTy()});
 
     // --- 2. Insert each element in textual order (duplicates collapsed). -----
     for (const auto& elemPtr : cl->elements) {
@@ -12737,13 +12737,13 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         // (`Emitter::storePrimaryCtorPositionalArgs` in LlvmBackend_Exprs2.cpp)
         // is untouched — `new
         // SortedDictionary<K, V>()` remains legal and unaffected.
-        auto* allocFn = declareC("bz_dict_alloc_generic", ptrTy(),
-                                 {i64(), ptrTy(), ptrTy()});
+        auto* allocFn = runtime_.declare("bz_dict_alloc_generic", ptrTy(),
+                                         {i64(), ptrTy(), ptrTy()});
         dict = builder_.CreateCall(allocFn,
             {builder_.getInt64((int64_t)ksz), hashT, eqT}, "dlit.tbl");
     } else {
         // String-key fast-path table.
-        auto* allocFn = declareC("bz_dict_alloc", ptrTy(), {});
+        auto* allocFn = runtime_.declare("bz_dict_alloc", ptrTy(), {});
         dict = builder_.CreateCall(allocFn, {}, "dlit.tbl");
     }
     if (!dict) return nullptr;
@@ -12827,7 +12827,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         // e.g. decimal) must be heap-boxed — too wide for the scalar inttoptr slot.
         if (v->getType()->isStructTy()) {
             uint64_t vsz = module_->getDataLayout().getTypeAllocSize(v->getType());
-            auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
+            auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
             llvm::Value* box =
                 builder_.CreateCall(mallocFn, {builder_.getInt64((int64_t)vsz)});
             builder_.CreateStore(v, box);
@@ -12920,8 +12920,8 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         if (dictFnValuePaired) emitDictFnValueTake(managedAs(vMv, v), cl->elements[i].get());
         llvm::Value* vPtr = encodeVal(v, cl->elements[i].get());
         if (keyTy) {
-            auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {dict, spillKey(k, cl->keys[i].get()), vPtr});
         } else {
             // String key: extract data/len from the bz_string struct.
@@ -12932,8 +12932,8 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
             llvm::Value* kd = loadStringData(kk);
             llvm::Value* kl = loadStringLen(kk);
             llvm::Value* kw = loadStringWidth(kk);   // fix #4499 (§4.6/§8.3)
-            auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
             builder_.CreateCall(fn, {dict, kd, kl, kw, vPtr});
             // fix #3703 / §28.9: same escaping-value story as .Add(k,v) and
             // the indexer-set — bz_dict_set_str copies kd/kl's BYTES

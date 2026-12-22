@@ -2,7 +2,7 @@
 // All functions use the 'bz_' prefix and are declared 'extern "C"' so
 // Bezel's LLVM IR can call them without name-mangling issues.
 //
-// The codegen in LlvmBackend.cpp declares these via declareC() and emits
+// The codegen declares these via RuntimeFunctions::declare() and emits
 // direct calls in the generated IR. The runtime is compiled as a static
 // library (libbezel_runtime.a) and linked into both standalone binaries
 // (via Driver.cpp) and the JIT test harness (via DynamicLibrarySearchGenerator).
@@ -1627,8 +1627,8 @@ void bz_event_remove_closure(void* src, void* closure);
 //     same method (same fn);
 //   - a lambda never equals a method/property reference (distinct kinds).
 // Returns 0/1, not C `bool` — matching this header's other codegen-called
-// predicates and avoiding any i1-vs-i8 ABI ambiguity at the LLVM declareC
-// boundary.
+// predicates and avoiding any i1-vs-i8 ABI ambiguity at the LLVM
+// declaration.
 int32_t bz_closure_value_equals(void* a, void* b);
 
 // fix #5978 (§8.1 / §12.7 / §27.7.1, v0.338): a function value at `Object`.

@@ -76,7 +76,7 @@ void lowerSynthetic(llvm::Value* v) {
     if (isFreshValue(v)) {
         emitStringRelease(v);
     }
-    declareC("bz_string_release", "void (*fn)(void*)");
+    declare("bz_string_release", "void (*fn)(void*)");
 }
 
 void registerSynthetic(Disposal& d) {
@@ -141,7 +141,7 @@ class TestFixtureMeasuresWhatItContains(unittest.TestCase):
                              'exactly one walker (StringEscapeWalker); got %r'
                              % sorted(names['walkers']))
             self.assertEqual(counts['raw_sites'], 1,
-                             'exactly one raw site (the declareC string '
+                             'exactly one raw site (the declare string '
                              'literal); got %r' % per_file['raw_sites'])
             self.assertEqual(counts['wrapper_sites'], 1,
                              'exactly one wrapper call; got %r'
@@ -165,7 +165,7 @@ class TestFixtureMeasuresWhatItContains(unittest.TestCase):
         `scripts/check_localdecl_only_walkers.py` gives: counting mentions
         would make the ratchet fire on documentation, which trains readers to
         route around it.  The OPPOSITE decision is taken for STRING LITERALS
-        in `raw_sites` only - a `declareC("bz_string_release", ...)` IS the
+        in `raw_sites` only - a `declare("bz_string_release", ...)` IS the
         raw site - and that asymmetry is documented in the checker's docstring.
         """
         with tempfile.TemporaryDirectory() as td:
@@ -185,7 +185,7 @@ class TestFixtureMeasuresWhatItContains(unittest.TestCase):
         """The OTHER side of the asymmetry, pinned as well.
 
         `raw_sites` keeps string-literal CONTENTS, because every one of the
-        37 real raw sites in src/codegen is a `declareC("bz_...")` literal.
+        37 real raw sites in src/codegen is a `declare("bz_...")` literal.
         Stripping them would drive the counter to a permanent 0 and make it
         VACUOUS - a counter that can never be non-zero detects nothing.
         """
@@ -193,7 +193,7 @@ class TestFixtureMeasuresWhatItContains(unittest.TestCase):
             root = _fixture(pathlib.Path(td))
             counts, _names, _per_file = com.measure(root)
             self.assertEqual(1, counts['raw_sites'],
-                             'the declareC string literal is a raw site')
+                             'the declare string literal is a raw site')
             # And the predicate count is unaffected by string stripping.
             self.assertEqual(1, counts['predicates'])
 
@@ -245,7 +245,7 @@ class TestRiseIsRed(unittest.TestCase):
             root = _fixture(pathlib.Path(td))
             bpath = _bank(root)
             _mk(root, 'src/codegen/Other.cpp',
-                'namespace bezel { void f() { declareC("bz_box_release", "x"); } }\n')
+                'namespace bezel { void f() { declare("bz_box_release", "x"); } }\n')
             problems, _notes, _c, _b, _n, _p = com.check(root, bpath)
             self.assertTrue(problems, 'a new raw site must RED')
             self.assertTrue(
@@ -410,7 +410,7 @@ class TestRawSiteAllowlist(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = _fixture(pathlib.Path(td))
             _mk(root, 'src/codegen/Other.cpp',
-                'namespace bezel { void f() { declareC("bz_box_release", "x"); } }\n')
+                'namespace bezel { void f() { declare("bz_box_release", "x"); } }\n')
             plain, _n, _p = com.measure(root)
             self.assertEqual(2, plain['raw_sites'],
                              'both files count without an allowlist')

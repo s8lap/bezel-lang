@@ -2816,8 +2816,8 @@ void Emitter::setupBuiltinExceptions() {
         llvm::IRBuilder<> b(bb);
         auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
         llvm::Value* excObj = builtinExceptionDisposeFn_->arg_begin();
-        auto* relFn = declareC("bz_string_release",
-                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* relFn = runtime_.declare("bz_string_release",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
         // Release Message@kExcMsgOffset, then null the slot.
         llvm::Value* msgSlot = b.CreateGEP(
             i8Ty, excObj, b.getInt64(kExcMsgOffset), "ex.msg.slot");
@@ -2872,8 +2872,8 @@ void Emitter::setupBuiltinExceptions() {
         // `.Dispose()`; one guard at the flag's only writer covers them all.
         // (The Message/ParamName release above is unchanged by this fix.)
         llvm::Value* isRO = b.CreateCall(
-            declareC("bz_exc_is_runtime_owned", llvm::Type::getInt8Ty(llvm_),
-                     {ptrTy()}),
+            runtime_.declare("bz_exc_is_runtime_owned", llvm::Type::getInt8Ty(llvm_),
+                             {ptrTy()}),
             {excObj}, "ex.ro");
         auto* setFlagBB = llvm::BasicBlock::Create(
             llvm_, "ex.setdisposed", builtinExceptionDisposeFn_);
@@ -3107,7 +3107,7 @@ void Emitter::setupBuiltinExceptions() {
             // `lowerObjectToString` contract: the value the slot hands back is
             // a fresh +1 the consumer discharges once). The runtime reads the
             // receiver's `SupersededChain` from its own §31.2 slot.
-            auto* renderFn = declareC("bz_exc_tostring", ptrTy(), {ptrTy()});
+            auto* renderFn = runtime_.declare("bz_exc_tostring", ptrTy(), {ptrTy()});
             tb.CreateRet(tb.CreateCall(renderFn, {tsThunk->getArg(0)}));
         }
         std::vector<llvm::Constant*> v = {
@@ -3197,7 +3197,7 @@ void Emitter::setupBuiltinObject() {
         auto* bb = llvm::BasicBlock::Create(llvm_, "entry", objHashThunk);
         llvm::IRBuilder<> b(bb);
         b.CreateRet(b.CreateCall(
-            declareC("bz_obj_identity_hash", i32(), {ptrTy()}),
+            runtime_.declare("bz_obj_identity_hash", i32(), {ptrTy()}),
             {objHashThunk->getArg(0)}));
     }
 
@@ -7557,8 +7557,8 @@ llvm::GlobalVariable* Emitter::valueBuiltinBoxVtableFor(const char* name) {
                     auto* sb = entryAlloca(payloadTy);
                     builder_.CreateStore(a, sa);
                     builder_.CreateStore(b, sb);
-                    auto* gcmp = declareC("bz_guid_compare", i32(),
-                                          {ptrTy(), ptrTy()});
+                    auto* gcmp = runtime_.declare("bz_guid_compare", i32(),
+                                                  {ptrTy(), ptrTy()});
                     builder_.CreateRet(
                         builder_.CreateCall(gcmp, {sa, sb}, "vbc.gcmp"));
                 } else {
@@ -7705,7 +7705,7 @@ void Emitter::emitClassToStringThunkBody(const sema::TypeSymbol* ts,
         // reads the §31.4 header (Message@8, CauseChain@24) and the type's
         // qualified name out of the object's own type descriptor — the same
         // name `spec85QualifiedTypeName` renders here (§8.5's class default).
-        auto* renderFn = declareC("bz_exc_tostring", ptrTy(), {ptrTy()});
+        auto* renderFn = runtime_.declare("bz_exc_tostring", ptrTy(), {ptrTy()});
         result = builder_.CreateCall(renderFn, {thunk->getArg(0)});
     }
     if (!result)
@@ -8026,7 +8026,7 @@ void Emitter::emitClassHashCodeThunkBody(llvm::Function* thunk,
         // from a per-domain deterministic sequence — never derived from
         // the object's storage address.
         result = builder_.CreateCall(
-            declareC("bz_obj_identity_hash", i32(), {ptrTy()}),
+            runtime_.declare("bz_obj_identity_hash", i32(), {ptrTy()}),
             {thunk->getArg(0)});
     builder_.CreateRet(result);
 }
@@ -8105,7 +8105,7 @@ llvm::Constant* Emitter::boxDefaultHashCodeThunk() {
         ThunkScope scope(currentFn_, builder_, thunk, entry);
         ThunkUnwindIsolation unwindIso(*this);  // fix-forward #8142
         builder_.CreateRet(builder_.CreateCall(
-            declareC("bz_obj_identity_hash", i32(), {ptrTy()}),
+            runtime_.declare("bz_obj_identity_hash", i32(), {ptrTy()}),
             {thunk->getArg(0)}));
     }
     return thunk;
@@ -8624,7 +8624,7 @@ llvm::GlobalVariable* Emitter::buildPrimBoxItmap(sema::PrimitiveType prim,
             // by-value `other` a stack slot, since the runtime takes pointers.
             llvm::Value* selfPay = decPayloadPtr(tb, self);
             llvm::Value* oSlot = decByValSlot(tb, other);
-            auto* decCmp = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+            auto* decCmp = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
             tb.CreateRet(tb.CreateCall(decCmp, {selfPay, oSlot}, "pbcmp.dec"));
         } else {
             llvm::Value* a = loadPayload(tb, self);
@@ -8670,7 +8670,7 @@ llvm::GlobalVariable* Emitter::buildPrimBoxItmap(sema::PrimitiveType prim,
             // ICmpEQ here would be invalid IR on the {i32×4} payload.
             llvm::Value* selfPay = decPayloadPtr(tb, self);
             llvm::Value* oSlot = decByValSlot(tb, other);
-            auto* decCmp = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+            auto* decCmp = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
             llvm::Value* c = tb.CreateCall(decCmp, {selfPay, oSlot}, "pbeq.dec");
             tb.CreateRet(tb.CreateICmpEQ(
                 c, llvm::ConstantInt::get(i32(), 0), "pbeq.eq"));
@@ -9301,7 +9301,7 @@ void Emitter::installGuardedBoxOps() {
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantAggregateZero::get(seenTy), "bz$boxop$seen");
         }
-        llvm::Function* guarded = declareC(
+        llvm::Function* guarded = runtime_.declare(
             retain ? "bz_box_retain_guarded" : "bz_box_release_guarded",
             voidTy, {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
         auto* wrapper = llvm::Function::Create(
@@ -9497,7 +9497,7 @@ llvm::GlobalVariable* Emitter::ensureSpanBoxVtable(llvm::Type* elemTy,
         // header opens with its vtable and descriptor words, so `data` is read
         // through the runtime accessor, not at offset 0.
         llvm::Value* data = tb.CreateCall(
-            declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()}),
+            runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()}),
             {src, tb.getInt64(0), tb.getInt64(1)}, "data");
         tb.CreateBr(loopBB);
 
@@ -9573,7 +9573,7 @@ llvm::GlobalVariable* Emitter::ensureSpanBoxVtable(llvm::Type* elemTy,
         // below. A raw word-0 load here returned the two arrays' (identical)
         // `bz_array_vtable` words, and every equal-length pair compared EQUAL
         // (stdlib §4.15: equal length AND equal slots at every position).
-        auto* ptrAtFn = declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
+        auto* ptrAtFn = runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()});
         llvm::Value* sData = tb.CreateCall(
             ptrAtFn, {sSrc, tb.getInt64(0), tb.getInt64(1)}, "sdata");
         llvm::Value* oData = tb.CreateCall(
@@ -9654,7 +9654,7 @@ llvm::GlobalVariable* Emitter::ensureSpanBoxVtable(llvm::Type* elemTy,
         (void)len;
         // fix #6776 (§8.2, v0.340): `data` through the accessor, as above.
         llvm::Value* data   = tb.CreateCall(
-            declareC("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()}),
+            runtime_.declare("bz_array_ptr_at", ptrTy(), {ptrTy(), i64(), i64()}),
             {src, tb.getInt64(0), tb.getInt64(1)}, "data");
         llvm::Value* offset = tb.CreateAdd(start, idxArg, "off");
         llvm::Value* ep     = tb.CreateGEP(elemTy, data, {offset}, "ep");
@@ -11435,7 +11435,7 @@ llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
     llvm::Value* itmap = tb.CreateLoad(
         ptrTy(), tb.CreateGEP(ptrTy(), vptr, {tb.getInt32(1)}));
     auto* lookupFn =
-        declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+        runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
     llvm::Value* itab = tb.CreateCall(
         llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
         lookupFn, {itmap, descIt->second}, "itab");

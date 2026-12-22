@@ -108,11 +108,11 @@ drift in what "a comment" means.
       `wrapper_sites` 553 either way) - a predicate cannot be spelled inside a
       string literal in a way that changes a count.  For `raw_sites` the
       difference is EVERYTHING: all 37 real raw sites ARE string literals -
-      they are the `declareC("bz_string_release", ...)` calls that declare
+      they are the `declare("bz_string_release", ...)` calls that declare
       the runtime symbol - and stripping string contents would drive the
       counter to a permanent 0 and make it VACUOUS (a counter that can never
       be non-zero detects nothing).  The design note's own §1.1 agrees: "Of
-      the 427 raw mentions only 37 are CODE: the `declareC` string literals
+      the 427 raw mentions only 37 are CODE: the `declare` string literals
       inside the six wrappers and a few direct declares".  So `raw_sites` is
       measured with string-literal CONTENTS PRESERVED, and the other six with
       them stripped.  This is stated here because a silent choice is one
@@ -569,7 +569,7 @@ def measure(root, allowlist=None):
             disposal += len(RE_DISPOSAL_FLAG[flag].findall(code))
         legacy += len(RE_LEGACY.findall(code))
         # raw_sites: the .cpp files only, and with string-literal CONTENTS
-        # PRESERVED - a `declareC("bz_string_release", ...)` IS the raw site.
+        # PRESERVED - a `declare("bz_string_release", ...)` IS the raw site.
         if path.suffix == '.cpp' and rel not in allowlist:
             n = len(RE_RAW.findall(strip_comments(raw)))
             if n:
@@ -726,7 +726,7 @@ def write_baseline(counts, names, per_file, path=BASELINE):
         '# walkers                   distinct ownership-ANALYSIS types',
         '# raw_sites                 raw runtime retain/release mentions in',
         '#                           src/codegen/*.cpp (string literals kept:',
-        '#                           a declareC("bz_string_release", ...) IS',
+        '#                           a declare("bz_string_release", ...) IS',
         '#                           the raw site)',
         '# wrapper_sites             ownership-wrapper CALLS (the wrappers\'',
         '#                           own declarations excluded)',

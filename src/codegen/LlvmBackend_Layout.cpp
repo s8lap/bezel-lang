@@ -4652,8 +4652,8 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                 llvm::Value* view = opIsFn ? fnValToObjectView(obj) : obj;
                 llvm::Value* hit = builder_.CreateICmpNE(
                     builder_.CreateCall(
-                        declareC("bz_fnval_is_type", i32(),
-                                 {ptrTy(), ptrTy()}),
+                        runtime_.declare("bz_fnval_is_type", i32(),
+                                         {ptrTy(), ptrTy()}),
                         {view, fnSigDescriptorFor(fnTgtTy)}),
                     builder_.getInt32(0), "is.fntype");
                 if (te.op == "is") { releaseFreshBoxTemp(); return hit; }
@@ -4984,7 +4984,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                 reportDroppedTest("the operand did not lower to a reference");
             return nullptr;
         }
-        auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+        auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateCall(
             isStrFn, {obj, vtableTablePtr()}, "is.string");
         llvm::Value* isStrBit =
@@ -5434,7 +5434,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             if (llvm::GlobalVariable* inst = builtinInstanceDescriptorFor(rt)) {
                 llvm::Value* hit = builder_.CreateICmpEQ(
                     builder_.CreateCall(
-                        declareC("bz_array_inst_desc", ptrTy(), {ptrTy()}),
+                        runtime_.declare("bz_array_inst_desc", ptrTy(), {ptrTy()}),
                         {obj}, "is.arrdesc"),
                     inst, "is.arrinst");
                 if (te.op == "is") { releaseFreshBoxTemp(); return hit; }
@@ -5820,7 +5820,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
         staticTypeMightHoldBareString(operandStaticTy());  // narrow #4858
     llvm::Value* isA;
     if (mightHoldString) {
-        auto* isStrFn = declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+        auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateICmpNE(
             builder_.CreateCall(isStrFn, {obj, vtableTablePtr()}, "isa.isstr"),
             builder_.getInt32(0));
@@ -6215,8 +6215,8 @@ void Emitter::stampBuiltinTypeDesc(llvm::Value* arr, const sema::TypeRef* rt) {
     llvm::GlobalVariable* d = builtinInstanceDescriptorFor(rt);
     if (!d) return;
     builder_.CreateCall(
-        declareC("bz_array_set_type_desc", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy()}),
+        runtime_.declare("bz_array_set_type_desc", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy()}),
         {arr, d});
 }
 
@@ -6270,9 +6270,9 @@ llvm::Function* Emitter::stampArrayStringCoOwner(llvm::Value* arr,
         return nullptr;
     const sema::TypeRef* et = resolveTypeParamRef(arrTy->genericArgs[0]);
     if (isDictEntryStringKeyTypeRef(et)) {
-        auto* ownFn = declareC("bz_array_own_str_dict_keys",
-                               llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64()});
+        auto* ownFn = runtime_.declare("bz_array_own_str_dict_keys",
+                                       llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64()});
         builder_.CreateCall(ownFn, {arr, builder_.getInt64(elemSize)});
         emitStringDeathTrackingCtor();  // fix #8592: see below
         return nullptr;
@@ -6292,9 +6292,9 @@ llvm::Function* Emitter::stampArrayStringCoOwner(llvm::Value* arr,
     // gives exactly that back.
     llvm::Function* visitFn = coOwnLeafVisitThunk(et);
     if (!visitFn) return nullptr;
-    auto* ownFn = declareC("bz_array_coown_stamp",
-                           llvm::Type::getVoidTy(llvm_),
-                           {ptrTy(), i64(), ptrTy()});
+    auto* ownFn = runtime_.declare("bz_array_coown_stamp",
+                                   llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), i64(), ptrTy()});
     builder_.CreateCall(ownFn, {arr, builder_.getInt64(elemSize), visitFn});
     emitStringDeathTrackingCtor();
     return arrayEmbeddedStringThunk(et, false);
@@ -6315,8 +6315,8 @@ void Emitter::stampRuntimeProducedArray(llvm::Value* arr,
     llvm::GlobalVariable* d = builtinInstanceDescriptorFor(rt);
     if (!d) return;
     builder_.CreateCall(
-        declareC("bz_array_stamp_if_unset", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy()}),
+        runtime_.declare("bz_array_stamp_if_unset", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy()}),
         {arr, d});
 }
 
@@ -6408,7 +6408,7 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
                              : isTcs     ? "bz_tcs_set_type_name"
                                          : "bz_atomic_set_type_name";
         builder_.CreateCall(
-            declareC(setter, llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+            runtime_.declare(setter, llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
             {h, name});
         return;
     }
@@ -6426,8 +6426,8 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
     llvm::Value* unset = builder_.getInt32(onlyIfUnset ? 1 : 0);
     if (d.linkedList) {
         builder_.CreateCall(
-            declareC("bz_llist_set_dyn_disposer", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy(), ptrTy(), ptrTy(), builder_.getInt32Ty()}),
+            runtime_.declare("bz_llist_set_dyn_disposer", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy(), ptrTy(), ptrTy(), builder_.getInt32Ty()}),
             {h, orNull(d.collectionElemDisposer), name, unset});
         return;
     }
@@ -6446,9 +6446,9 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
     // paired by occupant (the runtime stamps only an EMPTY table).
     emitDictObjFnStamp(h, rt);
     builder_.CreateCall(
-        declareC("bz_dict_set_dyn_disposers", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy(), ptrTy(), builder_.getInt8Ty(), ptrTy(),
-                  builder_.getInt32Ty()}),
+        runtime_.declare("bz_dict_set_dyn_disposers", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy(), ptrTy(), builder_.getInt8Ty(), ptrTy(),
+                          builder_.getInt32Ty()}),
         {h, orNull(d.dictValueDisposer), orNull(keyDisposer),
          builder_.getInt8(d.dictStringKeys ? 1 : 0), name, unset});
 }
@@ -6839,8 +6839,8 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
             isStream = true;
         }
         if (isStream) {
-            auto* objFn = declareC("bz_console_stream_object", ptrTy(),
-                                   {i32(), i32()});
+            auto* objFn = runtime_.declare("bz_console_stream_object", ptrTy(),
+                                           {i32(), i32()});
             return builder_.CreateCall(
                 objFn, {v, builder_.getInt32(reader ? 0 : 1)}, "console.obj");
         }
@@ -7956,8 +7956,8 @@ void Emitter::retargetUnobservedObjectAwaitReads() {
         }
         if (!unobserved) continue;
         if (!unobservedFn)
-            unobservedFn = declareC("bz_task_await_sync_unobserved", ptrTy(),
-                                    {ptrTy()});
+            unobservedFn = runtime_.declare("bz_task_await_sync_unobserved", ptrTy(),
+                                            {ptrTy()});
         call->setCalledFunction(unobservedFn);
     }
     objectAwaitResultReads_.clear();
@@ -8184,8 +8184,8 @@ void Emitter::emitCellBornAfter(llvm::Instruction* cellAlloc) {
     llvm::IRBuilder<> b(cellAlloc->getParent(),
                         std::next(cellAlloc->getIterator()));
     b.SetCurrentDebugLocation(cellAlloc->getDebugLoc());
-    b.CreateCall(declareC("bz_cell_born", llvm::Type::getVoidTy(llvm_),
-                          {ptrTy()}),
+    b.CreateCall(runtime_.declare("bz_cell_born", llvm::Type::getVoidTy(llvm_),
+                                  {ptrTy()}),
                  {cellAlloc});
 }
 
@@ -10996,7 +10996,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             strNeBB = llvm::BasicBlock::Create(
                 llvm_, isEqualsMethod ? "thunk.strne" : "thunk.strtrap", thunk);
             auto* isStrFn =
-                declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+                runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
             // BOTH operands are tested, not just the receiver — the lesson
             // #2752 needed two rounds to learn. emitStringEq / emitStringOrdCmp
             // dereference `l` AND `r` as bz_string (loadStringLen reads offset
@@ -11042,7 +11042,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                 // IComparable<string> the argument is statically a string, so
                 // this arm is dead there.
                 builder_.CreateCall(
-                    declareC("abort", llvm::Type::getVoidTy(llvm_), {}), {});
+                    runtime_.declare("abort", llvm::Type::getVoidTy(llvm_), {}), {});
             }
             builder_.CreateBr(dispEndBB);
             // Both operands are strings: §9.6 content equality / ordinal
@@ -11099,9 +11099,9 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                     instTd = ifaceInstItabKey(ms->parent, mrefIfaceArgs);
                 llvm::Value* itab = nullptr;
                 if (instTd) {
-                    auto* instLookupFn = declareC("bz_itable_lookup_inst",
-                                                  ptrTy(),
-                                                  {ptrTy(), ptrTy(), ptrTy()});
+                    auto* instLookupFn = runtime_.declare("bz_itable_lookup_inst",
+                                                          ptrTy(),
+                                                          {ptrTy(), ptrTy(), ptrTy()});
                     itab = builder_.CreateCall(
                         llvm::FunctionType::get(ptrTy(),
                                                 {ptrTy(), ptrTy(), ptrTy()},
@@ -11110,8 +11110,8 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                         {itmapPtr, instTd, descIt->second},
                         "thunk.itab");
                 } else {
-                    auto* lookupFn = declareC("bz_itable_lookup", ptrTy(),
-                                              {ptrTy(), ptrTy()});
+                    auto* lookupFn = runtime_.declare("bz_itable_lookup", ptrTy(),
+                                                      {ptrTy(), ptrTy()});
                     itab = builder_.CreateCall(
                         lookupFn, {itmapPtr, descIt->second}, "thunk.itab");
                 }
@@ -11338,8 +11338,8 @@ llvm::Value* Emitter::makeObjectMemberThunk(const ast::MemberAccessExpr& ma,
     builder_.CreateBr(endBB);
     // live: discriminate string vs vtable-bearing.
     builder_.SetInsertPoint(liveBB);
-    auto* isStrFn = declareC("bz_obj_is_string",
-                             i32(), {ptrTy(), ptrTy()});
+    auto* isStrFn = runtime_.declare("bz_obj_is_string",
+                                     i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateCall(
         isStrFn, {recvInThunk, vtableTablePtr()}, "objthunk.isstr");
     auto* strBB = llvm::BasicBlock::Create(
@@ -12040,7 +12040,7 @@ llvm::Function* Emitter::boxReceiverEnvdtor() {
                                       "bz$mref$boxrecv$envdtor", module_.get());
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(llvm_, "entry", fn));
     llvm::Value* box = b.CreateLoad(ptrTy(), fn->getArg(0), "box");
-    b.CreateCall(declareC("bz_box_release", voidTy, {ptrTy()}), {box});
+    b.CreateCall(runtime_.declare("bz_box_release", voidTy, {ptrTy()}), {box});
     b.CreateRetVoid();
     boxReceiverEnvdtorFn_ = fn;
     return fn;
@@ -12432,8 +12432,8 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
                 llvm::Value* itmapPtr = builder_.CreateLoad(
                     ptrTy(),
                     builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}));
-                auto* lookupFn = declareC("bz_itable_lookup", ptrTy(),
-                                          {ptrTy(), ptrTy()});
+                auto* lookupFn = runtime_.declare("bz_itable_lookup", ptrTy(),
+                                                  {ptrTy(), ptrTy()});
                 llvm::Value* itab = builder_.CreateCall(
                     lookupFn, {itmapPtr, descIt->second}, "pthunk.itab");
                 fnPtr = builder_.CreateLoad(
@@ -13159,7 +13159,7 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
         llvm::AllocaInst* bSlot = entryAlloca(decimalStructType());
         builder_.CreateStore(l, aSlot);
         builder_.CreateStore(r, bSlot);
-        auto* cmpFn = declareC("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
+        auto* cmpFn = runtime_.declare("bz_decimal_cmp", i32(), {ptrTy(), ptrTy()});
         llvm::Value* cmp = builder_.CreateCall(cmpFn, {aSlot, bSlot}, "dec.eq.cmp");
         return builder_.CreateICmpEQ(cmp, llvm::ConstantInt::get(i32(), 0), "dec.eq");
     }

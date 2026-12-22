@@ -103,7 +103,7 @@ llvm::Value* Emitter::erasedCollBackingIsTakeReversed(
         tr.genericArgs.push_back(const_cast<sema::TypeRef*>(elem));
         if (!builtinInstanceDescriptorFor(&tr)) return nullptr;
     }
-    auto* descFn = declareC("bz_array_inst_desc", ptrTy(), {ptrTy()});
+    auto* descFn = runtime_.declare("bz_array_inst_desc", ptrTy(), {ptrTy()});
     llvm::Value* desc = builder_.CreateCall(descFn, {arr}, "iroc.desc");
     // The descriptor is null for a backing that carries no per-instantiation
     // tag (a runtime-produced array, or a collection this path MATERIALIZED
@@ -125,7 +125,7 @@ llvm::Value* Emitter::erasedCollBackingIsTakeReversed(
     // nameStr[0] — the NUL-terminated C data of the rendered name.
     llvm::Value* nameData = builder_.CreateLoad(
         ptrTy(), builder_.CreateStructGEP(stringType(), nameStr, 0));
-    auto* strncmpFn = declareC("strncmp", i32(), {ptrTy(), ptrTy(), i64()});
+    auto* strncmpFn = runtime_.declare("strncmp", i32(), {ptrTy(), ptrTy(), i64()});
     llvm::Value* isFamily = nullptr;
     for (const char* head : {"Stack", "OwningStack"}) {
         // The family's rendered-name PREFIX: the module path + the head + the
@@ -2465,7 +2465,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
 
         // Allocate state struct
         uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stateStructTy);
-        auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         llvm::Value* st = builder_.CreateCall(callocFn2,
             {builder_.getInt64(1), builder_.getInt64(stSz)}, "iter.state");
         // Store vtable at field 0
@@ -2573,11 +2573,11 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         }
 
         uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stateStructTy);
-        auto* callocFn3 = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFn3 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         llvm::Value* clone = gb.CreateCall(callocFn3,
             {gb.getInt64(1), gb.getInt64(stSz)}, "iter.clone");
         // memcpy(clone, self, stSz): copy vtable + state + captures + locals.
-        auto* memcpyFn = declareC("memcpy", ptrTy(),
+        auto* memcpyFn = runtime_.declare("memcpy", ptrTy(),
             {ptrTy(), ptrTy(), i64()});
         gb.CreateCall(memcpyFn, {clone, self, gb.getInt64(stSz)});
         // Reset to the start state: state = 0, current_val = 0,
@@ -2608,8 +2608,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // Dispose (releaseClosureCaptures), so it stays valid after the source
         // frame is disposed. bz_string_retain is null-safe.
         {
-            auto* strRetainFnGE = declareC("bz_string_retain",
-                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* strRetainFnGE = runtime_.declare("bz_string_retain",
+                                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
             for (std::size_t i = 0; i < frame.captures.size(); ++i) {
                 if (!isIteratorFrameStringPinCapture(
                         ms, frame.captures[i].first,
@@ -2636,8 +2636,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // slot was nulled) already carries the source's +1, so it is not
         // retained again. bz_closure_retain is null-safe.
         {
-            auto* clRetainFnGE = declareC("bz_closure_retain",
-                                          llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* clRetainFnGE = runtime_.declare("bz_closure_retain",
+                                                  llvm::Type::getVoidTy(llvm_), {ptrTy()});
             for (std::size_t i = 0; i < frame.captures.size(); ++i) {
                 auto* ps = dynamic_cast<sema::ParameterSymbol*>(
                     frame.captures[i].first);
@@ -3367,7 +3367,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         for (const auto& [node, fieldIdx] : localFieldsInFieldOrder(frame))
             restoreFrameLocalIntoSlot(frame, node, fieldIdx, self);
 
-        auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* freeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
         // fix #7962 (§28.2, v0.350) — the frame's RECLAMATION, split out so
         // both tails of the Dispose body (the "nothing suspended" fast path and
@@ -3421,8 +3421,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         auto reclaimFrame = [&](llvm::Value* frame) {
             if (checkedDisposal_) {
                 llvm::Value* mayFree = builder_.CreateCall(
-                    declareC("bz_cd_may_free", llvm::Type::getInt8Ty(llvm_),
-                             {ptrTy()}), {frame});
+                    runtime_.declare("bz_cd_may_free", llvm::Type::getInt8Ty(llvm_),
+                                     {ptrTy()}), {frame});
                 llvm::Value* doFree = builder_.CreateICmpNE(
                     mayFree, builder_.getInt8(0), "cd.mayfree");
                 auto* freeBB = llvm::BasicBlock::Create(
@@ -4028,13 +4028,13 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             // function local's cell (§28.9, v0.361) releases
                             // the value it holds.
                             builder_.CreateCall(
-                                declareC(ac.disposal.closureRelease
-                                             ? "bz_cell_release_closure"
-                                             : ac.disposal.cellReleaseString
-                                             ? "bz_cell_release_string"
-                                             : "bz_cell_release",
-                                         llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy()}),
+                                runtime_.declare(ac.disposal.closureRelease
+                                                     ? "bz_cell_release_closure"
+                                                     : ac.disposal.cellReleaseString
+                                                     ? "bz_cell_release_string"
+                                                     : "bz_cell_release",
+                                                 llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy()}),
                                 {cell});
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);

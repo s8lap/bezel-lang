@@ -681,7 +681,7 @@ llvm::Value* Emitter::lowerArrayRangeSlice(llvm::Value* recv,
 
     int64_t esz = collectionElemSize(recvTy);
     // Get array length for open-ended endpoints and bounds-checking.
-    auto* lenFnS = declareC("bz_array_len", i64(), {ptrTy()});
+    auto* lenFnS = runtime_.declare("bz_array_len", i64(), {ptrTy()});
     llvm::Value* arrLen = builder_.CreateCall(lenFnS, {recv}, "sl.arrlen");
     llvm::Value* lo = nullptr, *hi = nullptr;
     bool inclusive = true;
@@ -748,8 +748,8 @@ llvm::Value* Emitter::lowerArrayRangeSlice(llvm::Value* recv,
     llvm::Value* oor = builder_.CreateOr(
         builder_.CreateOr(loNeg, endOOB), loGtEnd, "sl.oor");
     emitGuardThrow(oor, "IndexOutOfRangeException");
-    auto* slFn = declareC("bz_array_slice", ptrTy(),
-                          {ptrTy(), i64(), i64(), i64()});
+    auto* slFn = runtime_.declare("bz_array_slice", ptrTy(),
+                                  {ptrTy(), i64(), i64(), i64()});
     llvm::Value* sliced = builder_.CreateCall(
         slFn, {recv, lo, endExcl, builder_.getInt64(esz)}, "sl.arr");
     // fix #6492 / §15.6 / §28.9 / §28.11, v0.338: the slice is a COPY-MATERIALISER
@@ -946,8 +946,8 @@ void Emitter::bindCoOwnedArrayCopyOut(const ast::Node* declNode,
     llvm::IRBuilder<> tmp(&entry, entry.begin());
     llvm::AllocaInst* copy = tmp.CreateAlloca(ety, nullptr, "coown.copy");
     builder_.CreateStore(v, copy);
-    auto* fn = declareC("bz_array_coown_bind", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), ptrTy(), ptrTy(), i64()});
+    auto* fn = runtime_.declare("bz_array_coown_bind", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy(), ptrTy(), i64()});
     builder_.CreateCall(fn, {holder, recv, copy, builder_.getInt64(esz)});
     emitStringDeathTrackingCtor();
 }
@@ -988,8 +988,8 @@ llvm::Function* Emitter::coOwnLeafVisitThunk(const sema::TypeRef* et) {
     if (!terminatorOrNull(builder_.GetInsertBlock())) builder_.CreateRetVoid();
     currentFn_ = savedFn;
     if (savedBB) builder_.SetInsertPoint(savedBB, savedIP);
-    auto* leafFn = declareC("bz_coown_leaf", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy()});
+    auto* leafFn = runtime_.declare("bz_coown_leaf", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy()});
     if (llvm::Function* retainFn = module_->getFunction("bz_string_retain")) {
         for (llvm::BasicBlock& bb : *fn)
             for (llvm::Instruction& inst : bb)
@@ -1015,7 +1015,7 @@ void Emitter::emitStringDeathTrackingCtor() {
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       kName, module_.get());
     auto* bb = llvm::BasicBlock::Create(llvm_, "entry", fn);
-    llvm::CallInst::Create(declareC("bz_string_track_deaths", voidTy, {}), {},
+    llvm::CallInst::Create(runtime_.declare("bz_string_track_deaths", voidTy, {}), {},
                            "", bb);
     llvm::ReturnInst::Create(llvm_, bb);
     // `llvm.global_ctors` is an appending array of { priority, fn, data };
@@ -1281,9 +1281,9 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
         return;
     llvm::AllocaInst* scratch = entryAlloca(ety);
     builder_.CreateStore(v, scratch);
-    auto* fn = declareC("bz_array_coown_copy_out",
-                        llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), ptrTy(), i64()});
+    auto* fn = runtime_.declare("bz_array_coown_copy_out",
+                                llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy(), i64()});
     builder_.CreateCall(fn, {recvVal, scratch, builder_.getInt64(elemSz)});
 }
 
@@ -1411,7 +1411,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         // bounds-check, so without this a shrunk array yields stale backing data
         // instead of throwing. Mirrors the `arr[i]` Count check below (unsigned
         // compare also rejects a negative absolute index).
-        auto* spLenFn = declareC("bz_array_len", i64(), {ptrTy()});
+        auto* spLenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
         llvm::Value* arrCount = builder_.CreateCall(spLenFn, {src}, "sp.cnt");
         emitGuardThrow(builder_.CreateICmpUGE(absIdx, arrCount, "sp.cntoob"),
                        "IndexOutOfRangeException");
@@ -1420,8 +1420,8 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         if (!recvTy->genericArgs.empty() && recvTy->genericArgs[0])
             if (auto* et = lowerTypeRef(recvTy->genericArgs[0])) retTy = et;
         llvm::AllocaInst* out = entryAlloca(retTy);
-        auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(getFn, {src, absIdx, out, builder_.getInt64(esz)});
         noteArrayElemRead(ix, src, recvTy, esz);  // fix #6566
         return builder_.CreateLoad(retTy, out, "sp.elem");
@@ -1461,7 +1461,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
             llvm::Value* oor = builder_.CreateICmpUGE(idx64, len64, "buf.oor");
             emitGuardThrow(oor, "IndexOutOfRangeException");
             // Call bz_buffer_get_ptr to get the element pointer.
-            auto* ptrFn = declareC("bz_buffer_get_ptr", ptrTy(), {ptrTy(), i64()});
+            auto* ptrFn = runtime_.declare("bz_buffer_get_ptr", ptrTy(), {ptrTy(), i64()});
             llvm::Value* elemPtr =
                 builder_.CreateCall(ptrFn, {buf, idx64}, "buf.eptr");
             // Determine the LLVM type for T so we can load the element.
@@ -1664,7 +1664,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
     // (isArr); dict and LinkedList have separate disposal paths not yet guarded.
     if (checkedDisposal_ && isArr) {
         llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
-        auto* isFn = declareC("bz_array_is_disposed", i8Ty, {ptrTy()});
+        auto* isFn = runtime_.declare("bz_array_is_disposed", i8Ty, {ptrTy()});
         llvm::Value* flag = builder_.CreateCall(isFn, {recv}, "cd.arrdis");
         llvm::Value* disposed = builder_.CreateICmpNE(
             flag, llvm::ConstantInt::get(i8Ty, 0), "cd.disposed");
@@ -1694,7 +1694,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         idx = idx->getType()->isIntegerTy(64) ? idx
             : builder_.CreateSExt(idx, i64());
         // §31.2: out-of-range raises IndexOutOfRangeException.
-        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
         llvm::Value* len = builder_.CreateCall(lenFn, {recv});
         llvm::Value* oor = builder_.CreateICmpUGE(idx, len, "ix.oor");
         emitGuardThrow(oor, "IndexOutOfRangeException");
@@ -1703,8 +1703,8 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         if (recvTy && !recvTy->genericArgs.empty() && recvTy->genericArgs[0])
             if (auto* et = lowerTypeRef(recvTy->genericArgs[0])) retTy = et;
         llvm::AllocaInst* out = entryAlloca(retTy);
-        auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         llvm::CallInst* ixGet = builder_.CreateCall(
             getFn, {recv, idx, out, builder_.getInt64(esz)});
         noteArrayElemRead(ix, recv, recvTy, esz);  // fix #6566
@@ -1823,8 +1823,8 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
             builder_.CreateStore(k, slot);
             keyPtr = slot;
         }
-        auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                            {ptrTy(), ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                    {ptrTy(), ptrTy(), ptrTy()});
         found = builder_.CreateCall(fn, {recv, keyPtr, tmpSlot});
     } else {
         // fix #6540 (§8.4 / §3.6, v0.338): `d[null]` is admitted at
@@ -1835,8 +1835,8 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         llvm::Value* kd = loadStringData(kk);
         llvm::Value* kl = loadStringLen(kk);
         llvm::Value* kw = loadStringWidth(kk);   // fix #4499 (§4.6/§8.3, v0.306)
-        auto* fn = declareC("bz_dict_try_get_str", i1(),
-                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
         found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot});
         // fix #3703 / §28.9: a Dictionary<K,V> string KEY is copied into the
         // table BY VALUE (bz_dict_try_get_str reads kd/kl and never retains
@@ -2006,15 +2006,15 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
             if (auto* et = lowerTypeRef(recvTy->genericArgs[0])) retTy = et;
         // Read the owned element out of the underlying buffer slot.
         llvm::AllocaInst* out = entryAlloca(retTy);
-        auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(getFn, {src, absIdx, out, builder_.getInt64(esz)});
         llvm::Value* moved = builder_.CreateLoad(retTy, out, "spm.elem");
         // Leave the slot moved-from (null) via the NON-disposing setter.
         llvm::AllocaInst* nullSlot = entryAlloca(retTy);
         builder_.CreateStore(llvm::Constant::getNullValue(retTy), nullSlot);
-        auto* setFn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* setFn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(setFn,
                             {src, absIdx, nullSlot, builder_.getInt64(esz)});
         return moved;
@@ -2050,7 +2050,7 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
         idx = idx->getType()->isIntegerTy(64) ? idx
             : builder_.CreateSExt(idx, i64());
         // §31.2 / §28.11: out-of-range raises before any slot is moved-from.
-        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
         llvm::Value* len = builder_.CreateCall(lenFn, {recv});
         llvm::Value* oor = builder_.CreateICmpUGE(idx, len, "mv.oor");
         emitGuardThrow(oor, "IndexOutOfRangeException");
@@ -2060,8 +2060,8 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
             if (auto* et = lowerTypeRef(recvTy->genericArgs[0])) retTy = et;
         // Read the owned element out of the slot.
         llvm::AllocaInst* out = entryAlloca(retTy);
-        auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
         llvm::Value* moved = builder_.CreateLoad(retTy, out, "mv.elem");
         // Leave the slot moved-from (null). NON-disposing set: the element was
@@ -2069,8 +2069,8 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
         // (§28.11 "indexer setter on a moved-from slot").
         llvm::AllocaInst* nullSlot = entryAlloca(retTy);
         builder_.CreateStore(llvm::Constant::getNullValue(retTy), nullSlot);
-        auto* setFn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* setFn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(setFn,
                             {recv, idx, nullSlot, builder_.getInt64(esz)});
         return moved;
@@ -2133,8 +2133,8 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
             builder_.CreateStore(k, slot);
             keyPtr = slot;
         }
-        auto* fn = declareC("bz_dict_try_get_gen", i1(),
-                            {ptrTy(), ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_try_get_gen", i1(),
+                                    {ptrTy(), ptrTy(), ptrTy()});
         found = builder_.CreateCall(fn, {recv, keyPtr, tmpSlot});
     } else {
         // fix #6540 (§8.4 / §3.6, v0.338): same absent-key encoding as the
@@ -2144,8 +2144,8 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
         kd = loadStringData(kk);
         kl = loadStringLen(kk);
         kw = loadStringWidth(kk);        // fix #4499
-        auto* fn = declareC("bz_dict_try_get_str", i1(),
-                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_try_get_str", i1(),
+                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
         found = builder_.CreateCall(fn, {recv, kd, kl, kw, tmpSlot});
     }
     // §4.8/§4.9: a `move` of an absent key raises, same as the indexer get.
@@ -2180,12 +2180,12 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
     // bz_dict_free skips null values, so the dict's Dispose won't re-free it.
     llvm::Value* nullV = llvm::ConstantPointerNull::get(ptrTy());
     if (keyTy) {
-        auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {recv, keyPtr, nullV});
     } else {
-        auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
         builder_.CreateCall(fn, {recv, kd, kl, kw, nullV});
         // fix #3703 / §28.9: kd/kl alias k's own buffer and are read TWICE in
         // this function (the try_get probe above and this null-store); only
@@ -2338,8 +2338,8 @@ void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
     builder_.CreateStore(val, slot);
     llvm::Function* disp = isStringSlot ? stringElementReleaseThunk()
                                         : functionElementReleaseThunk();
-    auto* fn = declareC("bz_array_set_disposing", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
+    auto* fn = runtime_.declare("bz_array_set_disposing", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
     builder_.CreateCall(fn, {arr, idx, slot, builder_.getInt64(esz), disp});
 }
 
@@ -2465,16 +2465,16 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         if (elemDisp) {
             llvm::AllocaInst* valSlot = entryAlloca(val->getType());
             builder_.CreateStore(val, valSlot);
-            auto* setFn = declareC("bz_array_set_disposing",
-                                   llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
+            auto* setFn = runtime_.declare("bz_array_set_disposing",
+                                           llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(setFn,
                 {src, absIdx, valSlot, builder_.getInt64(esz), elemDisp});
         } else {
             llvm::AllocaInst* valSlot = entryAlloca(val->getType());
             builder_.CreateStore(val, valSlot);
-            auto* setFn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* setFn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(setFn,
                 {src, absIdx, valSlot, builder_.getInt64(esz)});
         }
@@ -2508,7 +2508,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             llvm::Value* oor = builder_.CreateICmpUGE(idx64, len64, "buf.soor");
             emitGuardThrow(oor, "IndexOutOfRangeException");
             // Get element pointer.
-            auto* ptrFn = declareC("bz_buffer_get_ptr", ptrTy(), {ptrTy(), i64()});
+            auto* ptrFn = runtime_.declare("bz_buffer_get_ptr", ptrTy(), {ptrTy(), i64()});
             llvm::Value* elemPtr =
                 builder_.CreateCall(ptrFn, {buf, idx64}, "buf.septr");
             // Determine the slot element type from T (genericArgs[0]) so we
@@ -2552,7 +2552,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // array-backed collection indexer setter. Mirrors the getter guard above.
     if (checkedDisposal_ && isArr) {
         llvm::Type* i8Ty = llvm::Type::getInt8Ty(llvm_);
-        auto* isFn = declareC("bz_array_is_disposed", i8Ty, {ptrTy()});
+        auto* isFn = runtime_.declare("bz_array_is_disposed", i8Ty, {ptrTy()});
         llvm::Value* flag = builder_.CreateCall(isFn, {recv}, "cd.arrdis");
         llvm::Value* disposed = builder_.CreateICmpNE(
             flag, llvm::ConstantInt::get(i8Ty, 0), "cd.disposed");
@@ -2569,7 +2569,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         idx = unwrapNarrowedNullableOperand(idx, ix.indices[0].value.get());
         idx = idx->getType()->isIntegerTy(64) ? idx
             : builder_.CreateSExt(idx, i64());
-        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
         llvm::Value* len = builder_.CreateCall(lenFn, {recv});
         llvm::Value* oor = builder_.CreateICmpUGE(idx, len, "ix.oor");
         emitGuardThrow(oor, "IndexOutOfRangeException");
@@ -2903,7 +2903,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 elementPolicyFor(arrEl2, arrIsOwning2).disposerThunk;
             if (!elemDisp && listIfaceOwning) elemDisp = elementDisposerThunk();
             if (elemDisp) {
-                auto* fn = declareC("bz_array_set_disposing",
+                auto* fn = runtime_.declare("bz_array_set_disposing",
                     llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
                 builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz),
@@ -2926,8 +2926,8 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 return true;
             }
         }
-        auto* fn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), i64(), ptrTy(), i64()});
+        auto* fn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(fn, {recv, idx, slot, builder_.getInt64(esz)});
         // #9543 lane C (§28.9 / §8.1, v0.361): a stamped `Array<Object>` took
         // a reference of its own on a function value's object view; a fresh
@@ -3099,7 +3099,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             // Box the struct (record, nullable-value tagged struct, or choice).
             uint64_t vsz =
                 module_->getDataLayout().getTypeAllocSize(v->getType());
-            auto* mallocFn = declareC("malloc", ptrTy(), {i64()});
+            auto* mallocFn = runtime_.declare("malloc", ptrTy(), {i64()});
             llvm::Value* box =
                 builder_.CreateCall(mallocFn, {builder_.getInt64((int64_t)vsz)});
             builder_.CreateStore(v, box);   // copy the struct bytes into the box
@@ -3323,7 +3323,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             keyPtr = slot;
         }
         if (valDisp) {
-            auto* fn = declareC("bz_dict_set_gen_disposing",
+            auto* fn = runtime_.declare("bz_dict_set_gen_disposing",
                 llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy(),
                                                ptrTy()});
             builder_.CreateCall(fn, {recv, keyPtr, vPtr, valDisp});
@@ -3343,8 +3343,8 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             if (dictIsOwning2)
                 nullTransferredOwnedLocalSlot(valueExpr);
         } else {
-            auto* fn = declareC("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), ptrTy()});
+            auto* fn = runtime_.declare("bz_dict_set_gen", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {recv, keyPtr, vPtr});
             // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
             // borrow": the SAME fresh-producer argument leak the #1881 Add/Push/
@@ -3401,7 +3401,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     llvm::Value* kl = loadStringLen(kk);
     llvm::Value* kw = loadStringWidth(kk);   // fix #4499 (§4.6/§8.3, v0.306)
     if (valDisp) {
-        auto* fn = declareC("bz_dict_set_str_disposing",
+        auto* fn = runtime_.declare("bz_dict_set_str_disposing",
             llvm::Type::getVoidTy(llvm_),
             {ptrTy(), ptrTy(), i64(), i8(), ptrTy(), ptrTy()});
         builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr, valDisp});
@@ -3411,8 +3411,8 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         if (dictIsOwning2)
             nullTransferredOwnedLocalSlot(valueExpr);
     } else {
-        auto* fn = declareC("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
+        auto* fn = runtime_.declare("bz_dict_set_str", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy(), i64(), i8(), ptrTy()});
         builder_.CreateCall(fn, {recv, kd, kl, kw, vPtr});
         // fix #2204 / §28.3 Unbound owned temporaries / §28.11 "Storing a
         // borrow": the borrowing Dictionary<K,V> string-key branch of the
@@ -4187,8 +4187,8 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
             type_identity::descArgsConcrete(declArgs))
             declInstTd = instanceDescriptorFor(declIface, declArgs);
         if (declInstTd && declInstTd != descIt->second) {
-            auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
-                                          {ptrTy(), ptrTy(), ptrTy()});
+            auto* instLookupFn = runtime_.declare("bz_itable_lookup_inst", ptrTy(),
+                                                  {ptrTy(), ptrTy(), ptrTy()});
             itab = builder_.CreateCall(
                 llvm::FunctionType::get(ptrTy(),
                                         {ptrTy(), ptrTy(), ptrTy()}, false),
@@ -4196,7 +4196,7 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
                 {itmapPtr, declInstTd, descIt->second}, "itab");
         } else {
             auto* lookupFn =
-                declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+                runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
             itab = builder_.CreateCall(
                 llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
                 lookupFn, {itmapPtr, descIt->second}, "itab");
@@ -5177,8 +5177,8 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
             type_identity::descArgsConcrete(declArgs))
             declInstTd = instanceDescriptorFor(declIface, declArgs);
         if (declInstTd && declInstTd != descIt->second) {
-            auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
-                                          {ptrTy(), ptrTy(), ptrTy()});
+            auto* instLookupFn = runtime_.declare("bz_itable_lookup_inst", ptrTy(),
+                                                  {ptrTy(), ptrTy(), ptrTy()});
             itab = builder_.CreateCall(
                 llvm::FunctionType::get(ptrTy(),
                                         {ptrTy(), ptrTy(), ptrTy()}, false),
@@ -5186,7 +5186,7 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                 {itmapPtr, declInstTd, descIt->second}, "itab");
         } else {
             auto* lookupFn =
-                declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+                runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
             itab = builder_.CreateCall(
                 llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
                 lookupFn, {itmapPtr, descIt->second}, "itab");
@@ -6231,8 +6231,8 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             type_identity::descArgsConcrete(declArgs))
             declInstTd = instanceDescriptorFor(declIface, declArgs);
         if (declInstTd && declInstTd != descIt->second) {
-            auto* instLookupFn = declareC("bz_itable_lookup_inst", ptrTy(),
-                                          {ptrTy(), ptrTy(), ptrTy()});
+            auto* instLookupFn = runtime_.declare("bz_itable_lookup_inst", ptrTy(),
+                                                  {ptrTy(), ptrTy(), ptrTy()});
             itab = builder_.CreateCall(
                 llvm::FunctionType::get(ptrTy(),
                                         {ptrTy(), ptrTy(), ptrTy()}, false),
@@ -6240,7 +6240,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
                 {itmapPtr, declInstTd, descIt->second}, "itab");
         } else {
             auto* lookupFn =
-                declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+                runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
             itab = builder_.CreateCall(
                 llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
                 lookupFn, {itmapPtr, descIt->second}, "itab");
@@ -7257,7 +7257,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
         : builder_.CreateSExt(idx, i64());
 
     // --- Bounds-check (§31.2: out-of-range raises IndexOutOfRangeException). ---
-    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
     llvm::Value* len = builder_.CreateCall(lenFn, {recv});
     llvm::Value* oor = builder_.CreateICmpUGE(idx, len, "cic.oor");
     emitGuardThrow(oor, "IndexOutOfRangeException");
@@ -7270,8 +7270,8 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
 
     // --- Read current value (bz_array_get). ---
     llvm::AllocaInst* getSlot = entryAlloca(elemTy);
-    auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                           {ptrTy(), i64(), ptrTy(), i64()});
+    auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), i64(), ptrTy(), i64()});
     builder_.CreateCall(getFn, {recv, idx, getSlot, builder_.getInt64(esz)});
     llvm::Value* cur = builder_.CreateLoad(elemTy, getSlot, "cic.cur");
 
@@ -7453,7 +7453,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             // and do NOT release newVal afterward (its +1 is the slot's).
             llvm::AllocaInst* slot = entryAlloca(newVal->getType());
             builder_.CreateStore(newVal, slot);
-            auto* setFn = declareC("bz_array_set_disposing",
+            auto* setFn = runtime_.declare("bz_array_set_disposing",
                 llvm::Type::getVoidTy(llvm_),
                 {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(setFn,
@@ -7490,14 +7490,14 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             elementPolicyFor(ixEl, ixIsOwning).disposerThunk;
         if (!elemDisp && listIfaceOwning) elemDisp = elementDisposerThunk();
         if (elemDisp) {
-            auto* setFn = declareC("bz_array_set_disposing",
-                                   llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
+            auto* setFn = runtime_.declare("bz_array_set_disposing",
+                                           llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(setFn,
                                 {recv, idx, setSlot, builder_.getInt64(esz), elemDisp});
         } else {
-            auto* setFn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* setFn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(setFn, {recv, idx, setSlot, builder_.getInt64(esz)});
         }
     }
@@ -7567,7 +7567,7 @@ bool Emitter::lowerCollectionIndexerIncrDecr(
         idx = idx->getType()->isIntegerTy(64) ? idx
             : builder_.CreateSExt(idx, i64());
 
-        auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+        auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
         llvm::Value* len = builder_.CreateCall(lenFn, {recv});
         emitGuardThrow(builder_.CreateICmpUGE(idx, len, "cid.oor"),
                        "IndexOutOfRangeException");
@@ -7578,8 +7578,8 @@ bool Emitter::lowerCollectionIndexerIncrDecr(
             if (auto* et = lowerTypeRef(recvTy->genericArgs[0])) elemTy = et;
 
         llvm::AllocaInst* getSlot = entryAlloca(elemTy);
-        auto* getFn = declareC("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), i64(), ptrTy(), i64()});
+        auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), i64(), ptrTy(), i64()});
         builder_.CreateCall(getFn, {recv, idx, getSlot, builder_.getInt64(esz)});
         llvm::Value* cur = builder_.CreateLoad(elemTy, getSlot, "cid.cur");
 
@@ -7607,14 +7607,14 @@ bool Emitter::lowerCollectionIndexerIncrDecr(
         llvm::Function* elemDisp = elementPolicyFor(ixEl, ixIsOwning).disposerThunk;
         if (!elemDisp && listIfaceOwning) elemDisp = elementDisposerThunk();
         if (elemDisp) {
-            auto* setFn = declareC("bz_array_set_disposing",
-                                   llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
+            auto* setFn = runtime_.declare("bz_array_set_disposing",
+                                           llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(setFn, {recv, idx, setSlot,
                                         builder_.getInt64(esz), elemDisp});
         } else {
-            auto* setFn = declareC("bz_array_set", llvm::Type::getVoidTy(llvm_),
-                                   {ptrTy(), i64(), ptrTy(), i64()});
+            auto* setFn = runtime_.declare("bz_array_set", llvm::Type::getVoidTy(llvm_),
+                                           {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(setFn, {recv, idx, setSlot,
                                         builder_.getInt64(esz)});
         }
@@ -12979,11 +12979,11 @@ bool Emitter::tryLowerEventCompound(const ast::AssignmentStmt& as) {
         // the `.Add(h)` call arm does (fix #9056, retainForwardedScopedHandler;
         // a no-op for any other handler shape).
         retainForwardedScopedHandler(as.value.get(), closure);
-        auto* addFn = declareC("bz_event_add", i64(), {ptrTy(), ptrTy()});
+        auto* addFn = runtime_.declare("bz_event_add", i64(), {ptrTy(), ptrTy()});
         builder_.CreateCall(addFn, {src, closure});
     } else {
-        auto* remFn = declareC("bz_event_remove_closure",
-                               llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
+        auto* remFn = runtime_.declare("bz_event_remove_closure",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()});
         builder_.CreateCall(remFn, {src, closure});
     }
     return true;
@@ -13403,7 +13403,7 @@ llvm::Value* Emitter::wrapAsIEnumerableForTarget(
     if (actualTy && (an == "Set" || an == "OwningSet")) {
         uint64_t ksz = 0;
         if (genericBackingType(actualTy, 0, /*isSet=*/true, &ksz)) {
-            auto* setFn = declareC("bz_lazy_from_set", ptrTy(), {ptrTy(), i64()});
+            auto* setFn = runtime_.declare("bz_lazy_from_set", ptrTy(), {ptrTy(), i64()});
             llvm::Value* lazy = builder_.CreateCall(
                 setFn, {v, builder_.getInt64((int64_t)ksz)}, "setenum.lazy");
             if (outWrapMade) *outWrapMade = true;
@@ -14009,8 +14009,8 @@ void Emitter::freeCollectionSourceNow(llvm::Value* v,
     llvm::Value* disp = elemDisp
         ? llvm::cast<llvm::Value>(elemDisp)
         : llvm::ConstantPointerNull::get(ptrTy());
-    auto* fn = declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), ptrTy()});
+    auto* fn = runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy()});
     builder_.CreateCall(fn, {v, disp});
 }
 
@@ -14047,8 +14047,8 @@ void Emitter::freeDictSourceNow(llvm::Value* v) {
 
 void Emitter::freeDictSourceNow(llvm::Value* v, llvm::Function* valDisposer) {
     if (!v) return;
-    auto* fn = declareC("bz_dict_free", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), ptrTy()});
+    auto* fn = runtime_.declare("bz_dict_free", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy()});
     llvm::Value* disp = valDisposer
         ? llvm::cast<llvm::Value>(valDisposer)
         : llvm::cast<llvm::Value>(llvm::ConstantPointerNull::get(ptrTy()));
@@ -14175,8 +14175,8 @@ void Emitter::freeLinkedListSourceNow(llvm::Value* v,
     llvm::Value* disp = elemDisp
         ? llvm::cast<llvm::Value>(elemDisp)
         : llvm::ConstantPointerNull::get(ptrTy());
-    auto* fn = declareC("bz_llist_free", llvm::Type::getVoidTy(llvm_),
-                        {ptrTy(), ptrTy()});
+    auto* fn = runtime_.declare("bz_llist_free", llvm::Type::getVoidTy(llvm_),
+                                {ptrTy(), ptrTy()});
     builder_.CreateCall(fn, {v, disp});
 }
 
@@ -14407,7 +14407,7 @@ llvm::Value* Emitter::wrapArrayAsIEnumerable(llvm::Value* arr,
     llvm::StructType* stTy = m.stTy;
     // Allocate and fill the enumerator struct { vtable, arr, idx=-1, esz }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "arrenum");
     builder_.CreateStore(m.vtGV, builder_.CreateStructGEP(stTy, en, 0));
@@ -14792,7 +14792,7 @@ llvm::Value* Emitter::wrapOwnedArrayAsIEnumerable(llvm::Value* arr,
 
     // Allocate + fill the OWNING enumerator instance { owningVt, arr, idx=-1, esz }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "arrenumown");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
@@ -14886,7 +14886,7 @@ bool Emitter::isStringToCharEnumerableCoercion(const sema::TypeRef* targetTy,
 llvm::Value* Emitter::wrapStringAsIEnumerable(llvm::Value* str,
                                               const sema::TypeRef* iEnumTy) {
     if (!str) return str;
-    auto* toArrFn = declareC("bz_str_to_char_array", ptrTy(), {ptrTy()});
+    auto* toArrFn = runtime_.declare("bz_str_to_char_array", ptrTy(), {ptrTy()});
     llvm::Value* chars =
         builder_.CreateCall(toArrFn, {str}, "str.chars");
     llvm::Value* frame = wrapOwnedArrayAsIEnumerable(chars, iEnumTy);
@@ -14923,8 +14923,8 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
     // on any other lazy node, so it is emitted only for a grouping element.
     if (iEnumTy && !iEnumTy->genericArgs.empty() &&
         iGroupingElemTypeRef(iEnumTy->genericArgs[0]))
-        builder_.CreateCall(declareC("bz_lazy_groupby_borrow",
-                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        builder_.CreateCall(runtime_.declare("bz_lazy_groupby_borrow",
+                                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                             {lazyVal});
     // fix #9781 (stdlib §5 `IOrderedEnumerable<T>` / `ThenBy`, v0.360): an
     // ordered query drained into a named `IOrderedEnumerable<T>` keeps its
@@ -14933,9 +14933,9 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
     // snapshot records the tie-groups and the wrapper is marked as an ordered
     // snapshot, which is how the §5 operators find them again.
     const bool ordered = isNamedOrderedEnumerableType(iEnumTy);
-    auto* toArrFn = declareC(ordered ? "bz_lazy_to_array_ordered"
-                                     : "bz_lazy_to_array",
-                             ptrTy(), {ptrTy(), i64()});
+    auto* toArrFn = runtime_.declare(ordered ? "bz_lazy_to_array_ordered"
+                                             : "bz_lazy_to_array",
+                                     ptrTy(), {ptrTy(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         toArrFn, {lazyVal, builder_.getInt64(esz)}, "lazy.mat");
     // fix #7170 / #7215 (stdlib §5, spec §28.9, v0.361): the owning wrapper
@@ -14947,8 +14947,8 @@ llvm::Value* Emitter::drainLazyPipelineToOwnedIEnumerable(
     // := ws.Where(...)` over heap strings aborted with "refcount over-release".
     if (iEnumTy && !iEnumTy->genericArgs.empty() &&
         isStringTypeRefNonNull(resolveTypeParamRef(iEnumTy->genericArgs[0])))
-        builder_.CreateCall(declareC("bz_array_retain_strings",
-                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        builder_.CreateCall(runtime_.declare("bz_array_retain_strings",
+                                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                             {arr});
     llvm::Value* en = wrapOwnedArrayAsIEnumerable(arr, iEnumTy);
     if (ordered && en)
@@ -14989,7 +14989,7 @@ llvm::Value* Emitter::wrapRangeAsOwnedIEnumerable(
         builder_.CreateAnd(flags, builder_.getInt8(6)), builder_.getInt8(0),
         "rng.open");
     emitGuardThrow(isOpen, "InvalidOperationException");
-    auto* fn = declareC("bz_lazy_from_range", ptrTy(),
+    auto* fn = runtime_.declare("bz_lazy_from_range", ptrTy(),
         {i64(), i64(), i64(), llvm::Type::getInt8Ty(llvm_), i64()});
     llvm::Value* lazy = builder_.CreateCall(
         fn, {start, end, step, flags, builder_.getInt64(esz)}, "lazy.range");
@@ -15079,14 +15079,14 @@ llvm::Value* Emitter::materializeRangeSnapshotArray(
         builder_.CreateAnd(flags, builder_.getInt8(6)), builder_.getInt8(0),
         "rng.open");
     emitGuardThrow(isOpen, "InvalidOperationException");
-    auto* fromRange = declareC("bz_lazy_from_range", ptrTy(),
+    auto* fromRange = runtime_.declare("bz_lazy_from_range", ptrTy(),
         {i64(), i64(), i64(), llvm::Type::getInt8Ty(llvm_), i64()});
     llvm::Value* lazy = builder_.CreateCall(
         fromRange, {start, end, step, flags, builder_.getInt64(esz)},
         "lazy.range");
     // `bz_lazy_to_array` walks the frame to completion AND disposes it, so
     // the snapshot is independent of the lazy source.
-    auto* toArray = declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
+    auto* toArray = runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()});
     return builder_.CreateCall(
         toArray, {lazy, builder_.getInt64(esz)}, "rng.snap");
 }
@@ -15203,12 +15203,12 @@ llvm::Value* Emitter::wrapLazyFrameAsSingleUseIEnumerable(
         // wrapOwnedArrayAsIEnumerable's dispose path gives for a value element type).
         llvm::Value* drained = b.CreateCall(
             llvm::FunctionType::get(ptrTy(), {ptrTy(), i64()}, false),
-            declareC("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()}),
+            runtime_.declare("bz_lazy_to_array", ptrTy(), {ptrTy(), i64()}),
             {frame, llvm::ConstantInt::get(i64(), esz)});
         b.CreateCall(llvm::FunctionType::get(
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}, false),
-            declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                     {ptrTy(), ptrTy()}),
+            runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy(), ptrTy()}),
             {drained, llvm::ConstantPointerNull::get(ptrTy())});
         b.CreateCall(llvm::FunctionType::get(
             llvm::Type::getVoidTy(llvm_), {ptrTy()}, false),
@@ -15334,7 +15334,7 @@ llvm::Value* Emitter::wrapLazyFrameAsSingleUseIEnumerable(
     // Allocate the source { sourceVt, frame, spent=0, esz } and register it for
     // scope-end disposal by the CALLER (the argument arm does that when
     // wrapMade is reported) — the callee never disposes a borrowed argument.
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* src = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1),
          builder_.getInt64((int64_t)module_->getDataLayout().getTypeAllocSize(stTy))},
@@ -15820,7 +15820,7 @@ llvm::Value* Emitter::wrapArrayAsIOwningEnumerator(
 
     // Allocate + fill the OWNING-enumerator instance { vtable, arr, pending=0 }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "ownarrenum");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
@@ -16161,7 +16161,7 @@ llvm::Value* Emitter::wrapLinkedListAsIOwningEnumerator(
 
     // Allocate + fill the frame { vtable, list, pending=null }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64((int64_t)stSz)}, "ownllenum");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
@@ -16661,12 +16661,12 @@ llvm::Value* Emitter::wrapStackAsIEnumerator(llvm::Value* arr,
     ArrEnumMachinery m = ensureStackEnumMachinery(elemTy);
     llvm::StructType* stTy = m.stTy;
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "stkenum");
     builder_.CreateStore(m.vtGV, builder_.CreateStructGEP(stTy, en, 0));
     builder_.CreateStore(arr, builder_.CreateStructGEP(stTy, en, 1));
-    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
     llvm::Value* len = builder_.CreateCall(lenFn, {arr});
     builder_.CreateStore(len, builder_.CreateStructGEP(stTy, en, 2));
     builder_.CreateStore(builder_.getInt64(m.esz),
@@ -16910,12 +16910,12 @@ llvm::Value* Emitter::wrapOwnedStackAsIEnumerator(llvm::Value* arr,
 
     // Allocate + fill the OWNING enumerator instance { owningVt, arr, idx=len, esz }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "stkenumown");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
     builder_.CreateStore(arr, builder_.CreateStructGEP(stTy, en, 1));
-    auto* lenFn = declareC("bz_array_len", i64(), {ptrTy()});
+    auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
     llvm::Value* len = builder_.CreateCall(lenFn, {arr});
     builder_.CreateStore(len, builder_.CreateStructGEP(stTy, en, 2));
     builder_.CreateStore(builder_.getInt64(m.esz),
@@ -17544,14 +17544,14 @@ llvm::Value* Emitter::wrapLinkedListAsIEnumerable(llvm::Value* list,
 
     // Allocate and fill the enumerator: { vtable, list, current=null, next=first }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64((int64_t)stSz)}, "llenum");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
     builder_.CreateStore(list, builder_.CreateStructGEP(stTy, en, 1));
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                          builder_.CreateStructGEP(stTy, en, 2));  // current
-    auto* firstFn = declareC("bz_llist_first_node", ptrTy(), {ptrTy()});
+    auto* firstFn = runtime_.declare("bz_llist_first_node", ptrTy(), {ptrTy()});
     llvm::Value* first = builder_.CreateCall(firstFn, {list}, "ll.first");
     builder_.CreateStore(first, builder_.CreateStructGEP(stTy, en, 3));  // next
     return en;
@@ -17760,14 +17760,14 @@ llvm::Value* Emitter::wrapOwnedLinkedListAsIEnumerable(
 
     // Allocate + fill the OWNING enumerator instance { owningVt, list, current=null, next=first }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64((int64_t)stSz)}, "llenumown");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
     builder_.CreateStore(list, builder_.CreateStructGEP(stTy, en, 1));
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                          builder_.CreateStructGEP(stTy, en, 2));  // current
-    auto* firstFn = declareC("bz_llist_first_node", ptrTy(), {ptrTy()});
+    auto* firstFn = runtime_.declare("bz_llist_first_node", ptrTy(), {ptrTy()});
     llvm::Value* first = builder_.CreateCall(firstFn, {list}, "ll.first");
     builder_.CreateStore(first, builder_.CreateStructGEP(stTy, en, 3));  // next
     return en;
@@ -18060,19 +18060,19 @@ llvm::Value* Emitter::wrapDictionaryAsIEnumerable(
     auto* valsOutSlot = entryAlloca(ptrTy());
 
     if (useGen) {
-        auto* kfn = declareC("bz_dict_keys_gen",
+        auto* kfn = runtime_.declare("bz_dict_keys_gen",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(kfn, {dict, keysOutSlot, cntSlot});
-        auto* vfn = declareC("bz_dict_values_gen",
+        auto* vfn = runtime_.declare("bz_dict_values_gen",
             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(vfn, {dict, valsOutSlot, entryAlloca(i64())});
     } else {
-        auto* kfn = declareC("bz_dict_keys_str",
+        auto* kfn = runtime_.declare("bz_dict_keys_str",
             llvm::Type::getVoidTy(llvm_),
             {ptrTy(), ptrTy(), ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(kfn, {dict, keysOutSlot, lensOutSlot, widsOutSlot,
                                   cntSlot});
-        auto* vfn = declareC("bz_dict_values_str",
+        auto* vfn = runtime_.declare("bz_dict_values_str",
             llvm::Type::getVoidTy(llvm_),
             {ptrTy(), ptrTy(), ptrTy()});
         builder_.CreateCall(vfn, {dict, valsOutSlot, entryAlloca(i64())});
@@ -18089,13 +18089,13 @@ llvm::Value* Emitter::wrapDictionaryAsIEnumerable(
     llvm::Value* cnt     = builder_.CreateLoad(i64(), cntSlot);
 
     // Allocate the result bz_array_t (8-slot initial capacity, like Calls3).
-    auto* allocFn = declareC("bz_array_alloc", ptrTy(), {i64(), i64()});
+    auto* allocFn = runtime_.declare("bz_array_alloc", ptrTy(), {i64(), i64()});
     llvm::Value* arr = builder_.CreateCall(
         allocFn, {builder_.getInt64(esz), builder_.getInt64(8)}, "denum.arr");
 
-    auto* addFn = declareC("bz_array_add", llvm::Type::getVoidTy(llvm_),
-                           {ptrTy(), ptrTy(), i64()});
-    auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* addFn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
+                                   {ptrTy(), ptrTy(), i64()});
+    auto* freeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
     // Decode loop — build entry structs and append to arr.
     auto* idxSlot = entryAlloca(i64());
@@ -18479,7 +18479,7 @@ llvm::Value* Emitter::wrapDictionaryEntryArrayAsIEnumerable(
 
     // Allocate + fill the OWNING enumerator instance { owningVt, arr, idx=-1, esz }.
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* en = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "dictentryenumown");
     builder_.CreateStore(vtGV, builder_.CreateStructGEP(stTy, en, 0));
@@ -19502,8 +19502,8 @@ llvm::Value* Emitter::emitEnumArmCall(llvm::IRBuilder<>& b,
 // view or loop was compiled to drive, so no `MoveNext` / `Current` of its own
 // can be reached; stop rather than run another class's over it.
 void Emitter::emitEnumeratorTrap(llvm::IRBuilder<>& b) {
-    auto* failFn = declareC("bz_debug_assert_fail",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* failFn = runtime_.declare("bz_debug_assert_fail",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
     b.CreateCall(failFn,
                  {lowerStringLiteralConst(
                      "\"enumerator object of a class this IEnumerable<T> view "
@@ -20722,8 +20722,8 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
             b.SetInsertPoint(afterSrcBB);
             if (anyPlusOne) {
                 // fix #9829 / #9866: the +1 the last `Current` call held.
-                auto* relFn = declareC("bz_string_release",
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                auto* relFn = runtime_.declare("bz_string_release",
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 b.CreateCall(relFn, {b.CreateLoad(
                     ptrTy(), b.CreateStructGEP(stTy, self, 4))});
             }
@@ -20816,9 +20816,9 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                     llvm::Value* heldF = b.CreateStructGEP(stTy, self, 4);
                     llvm::Value* old = b.CreateLoad(ptrTy(), heldF);
                     b.CreateStore(r, heldF);
-                    auto* relFn = declareC("bz_string_release",
-                                           llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy()});
+                    auto* relFn = runtime_.declare("bz_string_release",
+                                                   llvm::Type::getVoidTy(llvm_),
+                                                   {ptrTy()});
                     b.CreateCall(relFn, {old});
                 }
                 b.CreateRet(r);
@@ -20908,7 +20908,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
                 }
                 innerEnum = b.CreateCall(geFnTy, geCallee, {srcObj});
                 llvm::Value* excP = b.CreateLoad(
-                    ptrTy(), b.CreateCall(declareC("bz_exc_addr", ptrTy(), {})));
+                    ptrTy(), b.CreateCall(runtime_.declare("bz_exc_addr", ptrTy(), {})));
                 auto* raisedBB = llvm::BasicBlock::Create(llvm_, "ge.raised", f);
                 auto* okBB = llvm::BasicBlock::Create(llvm_, "ge.ok", f);
                 b.CreateCondBr(b.CreateIsNotNull(excP), raisedBB, okBB);
@@ -21320,7 +21320,7 @@ llvm::Value* Emitter::wrapUserClassAsIEnumerable(llvm::Value* src,
     // 10. Allocate wrapper struct and fill fields (vtable, enumerator, source,
     // ownsSrc).
     uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stTy);
-    auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+    auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
     llvm::Value* wrap = builder_.CreateCall(callocFn2,
         {builder_.getInt64(1), builder_.getInt64(stSz)}, "userenumenum");
     // fix #8292: the vtable INSTALLED on the wrapper.

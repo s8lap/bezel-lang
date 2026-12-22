@@ -957,7 +957,7 @@ void Emitter::armAsyncObjectReturnPin(const ast::Node* declNode,
     // nothing, and the `return` then takes nothing.
     auto* doBB = llvm::BasicBlock::Create(llvm_, "fnvalpin.do", currentFn_);
     auto* contBB = llvm::BasicBlock::Create(llvm_, "fnvalpin.cont", currentFn_);
-    auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+    auto* fnvalFn = runtime_.declare("bz_obj_is_fnval", i32(), {ptrTy()});
     llvm::Value* isFnval = builder_.CreateCall(fnvalFn, {v}, "fnvalpin.isfnval");
     builder_.CreateCondBr(builder_.CreateICmpNE(isFnval, builder_.getInt32(0)),
                           doBB, contBB);
@@ -1100,14 +1100,14 @@ void Emitter::emitAsyncObjectResultGiveBack(llvm::Value* v, bool knownFnval,
         builder_.CreateBr(setBB);
     } else {
         auto* isStrFn =
-            declareC("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
+            runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateCall(
             isStrFn, {v, vtableTablePtr()}, "fnvalres.isstr");
         auto* vtBB = mk("fnvalres.vt");
         builder_.CreateCondBr(
             builder_.CreateICmpNE(isStr, builder_.getInt32(0)), contBB, vtBB);
         builder_.SetInsertPoint(vtBB);
-        auto* fnvalFn = declareC("bz_obj_is_fnval", i32(), {ptrTy()});
+        auto* fnvalFn = runtime_.declare("bz_obj_is_fnval", i32(), {ptrTy()});
         llvm::Value* isFnval =
             builder_.CreateCall(fnvalFn, {v}, "fnvalres.isfnval");
         builder_.CreateCondBr(
@@ -1120,13 +1120,13 @@ void Emitter::emitAsyncObjectResultGiveBack(llvm::Value* v, bool knownFnval,
     llvm::Value* outerTask =
         builder_.CreateLoad(ptrTy(), otField, "fnvalres.outer");
     auto* setDisposerFn =
-        declareC("bz_task_set_result_disposer", llvm::Type::getVoidTy(llvm_),
-                 {ptrTy(), ptrTy()});
+        runtime_.declare("bz_task_set_result_disposer", llvm::Type::getVoidTy(llvm_),
+                         {ptrTy(), ptrTy()});
     llvm::Value* release =
         how == AsyncResultRef::Added
             ? static_cast<llvm::Value*>(
-                  declareC("bz_task_fnval_result_release_own",
-                           llvm::Type::getVoidTy(llvm_), {ptrTy()}))
+                  runtime_.declare("bz_task_fnval_result_release_own",
+                                   llvm::Type::getVoidTy(llvm_), {ptrTy()}))
             : fnSlotReleaseThunk(FnSlotSink::TaskResult);
     builder_.CreateCall(setDisposerFn, {outerTask, release});
     builder_.CreateBr(contBB);
@@ -1820,7 +1820,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             auto argIt = fn->args().begin();
             llvm::Value* argc = &*argIt++;
             llvm::Value* argv = &*argIt;
-            auto* bz_args_fn = declareC("bz_args_array", ptrTy(), {i32(), ptrTy()});
+            auto* bz_args_fn = runtime_.declare("bz_args_array", ptrTy(), {i32(), ptrTy()});
             llvm::AllocaInst* argsSlot = entryAlloca(ptrTy());
             builder_.CreateStore(
                 builder_.CreateCall(bz_args_fn, {argc, argv}, "main.args"),
@@ -1841,12 +1841,12 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         }
 
         // outerTask = bz_task_alloc()
-        auto* allocFn = declareC("bz_task_alloc", ptrTy(), {});
+        auto* allocFn = runtime_.declare("bz_task_alloc", ptrTy(), {});
         llvm::Value* outerTask = builder_.CreateCall(allocFn, {}, "async.task");
 
         // frame = calloc(1, sizeof(Frame))
         uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stateStructTy);
-        auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         llvm::Value* st = builder_.CreateCall(
             callocFn2, {builder_.getInt64(1), builder_.getInt64(stSz)},
             "async.frame");
@@ -1870,8 +1870,8 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // `mov OUTER_TASK_FIELD, %rdi` would be a use-after-free when the
         // caller's release wins the race against the resume — the
         // `heap-use-after-free in bz$async$M.C$Fill$Resume` of #3460.
-        auto* retainFn = declareC("bz_task_retain",
-                                  llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* retainFn = runtime_.declare("bz_task_retain",
+                                          llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(retainFn, {outerTask});
         // fix #3460 (§28.3 / §30.1): for an INSTANCE method, the heap frame
         // also holds a *borrow* on `this` for the frame's lifetime. Classes
@@ -1902,8 +1902,8 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // no `this` simply does not touch the side table at all.
             if (currentThis_ && currentThis_->getType()->isPointerTy()) {  // #6837: a scalar enum/primitive `this` has no borrow to track
                 auto* registerBorrowFn =
-                    declareC("bz_register_borrow",
-                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                    runtime_.declare("bz_register_borrow",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(registerBorrowFn, {currentThis_});
             }
         }
@@ -2123,8 +2123,8 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // idempotent (a no-op if already started), so a lazy init that already ran
         // is harmless.
         if (isMain(ms)) {
-            auto* schedInitFn = declareC("bz_scheduler_init",
-                                         llvm::Type::getVoidTy(llvm_), {i32()});
+            auto* schedInitFn = runtime_.declare("bz_scheduler_init",
+                                                 llvm::Type::getVoidTy(llvm_), {i32()});
             // A small fixed pool (4 workers) — enough to run nested/concurrent
             // continuations without unbounded thread growth (§30.13).
             builder_.CreateCall(schedInitFn, {builder_.getInt32(4)});
@@ -2139,13 +2139,13 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // immediately) and use its result as the process exit code. A
             // `Task<int>` yields the int; a bare `Task` yields 0 (§33.3 normal
             // completion).
-            auto* awaitFn = declareC("bz_task_await_sync", ptrTy(), {ptrTy()});
+            auto* awaitFn = runtime_.declare("bz_task_await_sync", ptrTy(), {ptrTy()});
             llvm::Value* resPtr =
                 builder_.CreateCall(awaitFn, {outerTask}, "main.result.ptr");
             // §33.3 / §30.9: a faulted Main task is an uncaught exception at the
             // process boundary — surface it (stderr + non-zero exit) rather than
             // dereferencing the null result buffer.
-            auto* isErrFn = declareC("bz_task_is_error", i1(), {ptrTy()});
+            auto* isErrFn = runtime_.declare("bz_task_is_error", i1(), {ptrTy()});
             llvm::Value* mainErr =
                 builder_.CreateCall(isErrFn, {outerTask}, "main.faulted");
             auto* errBB = llvm::BasicBlock::Create(llvm_, "main.fault", fn);
@@ -2168,12 +2168,12 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // / CauseChain instead of the previous bare "Unhandled exception" header.
             // #1366's earlier "not live here" note was overcautious — no fault path
             // between async.fault and this boundary disposes error_obj.
-            auto* errObjFn = declareC("bz_task_error_obj", ptrTy(), {ptrTy()});
+            auto* errObjFn = runtime_.declare("bz_task_error_obj", ptrTy(), {ptrTy()});
             llvm::Value* faultObj =
                 builder_.CreateCall(errObjFn, {outerTask}, "main.fault.exc");
-            auto* unhandledFn = declareC("bz_unhandled_exception",
-                                         llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy(), ptrTy()});
+            auto* unhandledFn = runtime_.declare("bz_unhandled_exception",
+                                                 llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy(), ptrTy()});
             unhandledFn->setDoesNotReturn();
             builder_.CreateCall(unhandledFn,
                 {faultObj, builtinExcVtableTablePtr()});
@@ -2198,19 +2198,19 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // claim back when bz_task_await_sync returned). This must precede
             // the shutdown: work still queued on the main domain gets its
             // drain now, and the pool joins only after running it.
-            builder_.CreateCall(declareC("bz_startup_claim_exit",
-                                         llvm::Type::getVoidTy(llvm_), {}),
+            builder_.CreateCall(runtime_.declare("bz_startup_claim_exit",
+                                                 llvm::Type::getVoidTy(llvm_), {}),
                                 {});
-            auto* schedShutdownFn = declareC("bz_scheduler_shutdown",
-                                             llvm::Type::getVoidTy(llvm_), {});
+            auto* schedShutdownFn = runtime_.declare("bz_scheduler_shutdown",
+                                                     llvm::Type::getVoidTy(llvm_), {});
             builder_.CreateCall(schedShutdownFn, {});
             // §30.5 (minimal): reclaim the outer task (its result buffer) on the
             // normal completion path so the process is leak-clean. The frame was
             // already freed by the completing resume (emitAsyncComplete). Safe
             // here: the outer task is complete and the pool is shut down, so no
             // continuation is still in flight referencing the task.
-            auto* freeTaskFn = declareC("bz_task_free", llvm::Type::getVoidTy(llvm_),
-                                        {ptrTy()});
+            auto* freeTaskFn = runtime_.declare("bz_task_free", llvm::Type::getVoidTy(llvm_),
+                                                {ptrTy()});
             builder_.CreateCall(freeTaskFn, {outerTask});
             // fix #6231 (§33.4, v0.338): free `args` (and release each string
             // element) once, after the task settled and the pool is joined, so
@@ -2222,8 +2222,8 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                     ptrTy(), asyncMainArgsSlot, "main.args.free");
                 llvm::Value* disp = stringElementReleaseThunk();
                 builder_.CreateCall(
-                    declareC("bz_array_free", llvm::Type::getVoidTy(llvm_),
-                             {ptrTy(), ptrTy()}),
+                    runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
+                                     {ptrTy(), ptrTy()}),
                     {arr, disp ? disp
                                : llvm::cast<llvm::Value>(
                                      llvm::ConstantPointerNull::get(ptrTy()))});
@@ -2591,9 +2591,9 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // fix #7943 (§30.9, v0.357): the escape boundary. The runtime
             // decides whether the task OWNS the instance or carries it as a
             // borrow of the task that owns it (bz_task_complete_escaped_fault).
-            auto* completeErrObjFn = declareC("bz_task_complete_escaped_fault",
-                                              llvm::Type::getVoidTy(llvm_),
-                                              {ptrTy(), ptrTy()});
+            auto* completeErrObjFn = runtime_.declare("bz_task_complete_escaped_fault",
+                                                      llvm::Type::getVoidTy(llvm_),
+                                                      {ptrTy(), ptrTy()});
             builder_.CreateCall(completeErrObjFn, {outerTask, excObj});
             // The exception object's ownership transfers to the outer task's
             // awaiter (or the unhandled boundary); clear bz$exc so it is not
@@ -2626,19 +2626,19 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             // outerTask field was stored). Mirror of the success edge in
             // emitAsyncComplete; both terminal paths must release so the
             // refcount tracks the frame's lifetime.
-            auto* releaseFn = declareC("bz_task_release",
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* releaseFn = runtime_.declare("bz_task_release",
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(releaseFn, {outerTask});
             // fix #3460: release the borrow on `this` (instance methods).
             // Mirrors emitAsyncComplete; both terminal paths must release so
             // the OWNER's `bz_wait_for_borrows(this)` unblocks.
             if (currentThis_ && currentThis_->getType()->isPointerTy()) {  // #6837: a scalar enum/primitive `this` has no borrow to track
                 auto* releaseBorrowFn =
-                    declareC("bz_release_borrow",
-                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                    runtime_.declare("bz_release_borrow",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(releaseBorrowFn, {currentThis_});
             }
-            auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeFn2, {self});
             builder_.CreateRetVoid();
         }
@@ -3047,12 +3047,12 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
     //              with caps already bound) ----
     {
         // outerTask = bz_task_alloc()
-        auto* allocFn = declareC("bz_task_alloc", ptrTy(), {});
+        auto* allocFn = runtime_.declare("bz_task_alloc", ptrTy(), {});
         llvm::Value* outerTask = builder_.CreateCall(allocFn, {}, "asynclam.task");
 
         // frame = calloc(1, sizeof(Frame))
         uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stateStructTy);
-        auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         llvm::Value* st = builder_.CreateCall(
             callocFn2, {builder_.getInt64(1), builder_.getInt64(stSz)},
             "asynclam.frame");
@@ -3070,8 +3070,8 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         // async-method path above (emitAsyncMethod): the matching release
         // runs in emitAsyncComplete (called from emitResumeDispatch's done
         // block and from the asynclam.fault boundary) just before free(self).
-        auto* retainFn = declareC("bz_task_retain",
-                                  llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* retainFn = runtime_.declare("bz_task_retain",
+                                          llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(retainFn, {outerTask});
         // fix #3460 (§28.3 / §30.1): for an async LAMBDA that captured
         // `this` (instance method or another closure's `this`), the heap
@@ -3084,8 +3084,8 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         // currentThis_ has been rebound by emitFrameCaptureRestores.
         if (currentThis_ && currentThis_->getType()->isPointerTy()) {  // #6837: a scalar enum/primitive `this` has no borrow to track
             auto* registerBorrowFn =
-                declareC("bz_register_borrow",
-                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                runtime_.declare("bz_register_borrow",
+                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(registerBorrowFn, {currentThis_});
         }
         // captures (lambda params + cell pointers + this), spilled from the
@@ -3505,9 +3505,9 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             // fix #7943 (§30.9, v0.357): the escape boundary. The runtime
             // decides whether the task OWNS the instance or carries it as a
             // borrow of the task that owns it (bz_task_complete_escaped_fault).
-            auto* completeErrObjFn = declareC("bz_task_complete_escaped_fault",
-                                              llvm::Type::getVoidTy(llvm_),
-                                              {ptrTy(), ptrTy()});
+            auto* completeErrObjFn = runtime_.declare("bz_task_complete_escaped_fault",
+                                                      llvm::Type::getVoidTy(llvm_),
+                                                      {ptrTy(), ptrTy()});
             builder_.CreateCall(completeErrObjFn, {outerTask, excObj});
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                  emitExcSlot());
@@ -3516,19 +3516,19 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             // to outerTask (retained in emitAsyncLambda immediately after the
             // outerTask field was stored). Mirror of the success edge in
             // emitAsyncComplete and of the named-method fault path above.
-            auto* releaseFn = declareC("bz_task_release",
-                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* releaseFn = runtime_.declare("bz_task_release",
+                                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(releaseFn, {outerTask});
             // fix #3460: release the borrow on `this` (async lambdas that
             // captured `this`). Mirrors the success edge in emitAsyncComplete.
             if (currentThis_ && currentThis_->getType()->isPointerTy()) {  // #6837: a scalar enum/primitive `this` has no borrow to track
                 auto* releaseBorrowFn =
-                    declareC("bz_release_borrow",
-                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
+                    runtime_.declare("bz_release_borrow",
+                                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(releaseBorrowFn, {currentThis_});
             }
-            auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_),
-                                     {ptrTy()});
+            auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_),
+                                             {ptrTy()});
             builder_.CreateCall(freeFn2, {self});
             builder_.CreateRetVoid();
         }
@@ -3769,7 +3769,7 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
                     smStateStruct_, smSelf_, asyncOuterTaskField_);
                 llvm::Value* outerTask =
                     builder_.CreateLoad(ptrTy(), otField, "strres.outer");
-                auto* prepareFn = declareC(
+                auto* prepareFn = runtime_.declare(
                     "bz_task_str_result_prepare", llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), ptrTy(), i32()});
                 builder_.CreateCall(
@@ -4362,12 +4362,12 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
 
         uint64_t stSz =
             module_->getDataLayout().getTypeAllocSize(stateStructTy);
-        auto* callocFnGE = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFnGE = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         llvm::Value* clone = gb.CreateCall(
             callocFnGE, {gb.getInt64(1), gb.getInt64((int64_t)stSz)},
             "asynciter.clone");
         auto* memcpyFnGE =
-            declareC("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
+            runtime_.declare("memcpy", ptrTy(), {ptrTy(), ptrTy(), i64()});
         gb.CreateCall(memcpyFnGE,
                       {clone, geSelf, gb.getInt64((int64_t)stSz)});
         // Reset to the start: state 0, no yielded value, no in-flight
@@ -4438,10 +4438,10 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         // being fixed. Emitted through `gb` (this vtable body's OWN builder),
         // never `builder_`, which points at a different function (the same
         // cross-function-reference hazard the IOE block above documents);
-        // declareC only touches the module, so it is safe here.
+        // a runtime declaration only touches the module, so it is safe here.
         {
-            auto* retainFnGE = declareC("bz_closure_retain",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* retainFnGE = runtime_.declare("bz_closure_retain",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
             for (std::size_t i = 0; i < frame.captures.size(); ++i) {
                 auto* ps = dynamic_cast<sema::ParameterSymbol*>(
                     frame.captures[i].first);
@@ -4458,8 +4458,8 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             // the same one-vtable reason — the clone's Dispose releases each
             // string capture, so the clone takes its own +1
             // on the pointer the memcpy aliased. bz_string_retain is null-safe.
-            auto* strRetainFnGE = declareC("bz_string_retain",
-                                           llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* strRetainFnGE = runtime_.declare("bz_string_retain",
+                                                   llvm::Type::getVoidTy(llvm_), {ptrTy()});
             for (std::size_t i = 0; i < frame.captures.size(); ++i) {
                 if (!isIteratorFrameStringPinCapture(
                         ms, frame.captures[i].first,
@@ -4488,7 +4488,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         bindParameters(fn, isInstance, &ms->params);
 
         uint64_t stSz = module_->getDataLayout().getTypeAllocSize(stateStructTy);
-        auto* callocFn2 = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFn2 = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         llvm::Value* st = builder_.CreateCall(
             callocFn2, {builder_.getInt64(1), builder_.getInt64(stSz)},
             "asynciter.frame");
@@ -4601,7 +4601,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         auto* entry = llvm::BasicBlock::Create(llvm_, "entry", moveNextFn);
         llvm::IRBuilder<> mb(entry);
         llvm::Value* self = &*moveNextFn->arg_begin();
-        auto* allocFn = declareC("bz_task_alloc", ptrTy(), {});
+        auto* allocFn = runtime_.declare("bz_task_alloc", ptrTy(), {});
         llvm::Value* task = mb.CreateCall(allocFn, {}, "advance.task");
         llvm::Value* taskField =
             mb.CreateStructGEP(stateStructTy, self, PER_ADVANCE_TASK_FIELD);
@@ -4961,7 +4961,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 builder_.CreateStructGEP(stateStructTy, self, TOKEN_FIELD);
             llvm::Value* tokenLoaded =
                 builder_.CreateLoad(ptrTy(), tokenFieldGEP, "asynciter.tok");
-            auto* isCancFn = declareC("bz_ctoken_is_cancelled", i32(), {ptrTy()});
+            auto* isCancFn = runtime_.declare("bz_ctoken_is_cancelled", i32(), {ptrTy()});
             llvm::Value* isCancelled = builder_.CreateICmpNE(
                 builder_.CreateCall(isCancFn, {tokenLoaded}, "asynciter.tok.canc"),
                 builder_.getInt32(0));
@@ -4983,7 +4983,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                     {builder_.getInt64(1), builder_.getInt64(kExcObjSize)},
                     "asynciter.tok.oce");
                 builder_.CreateStore(ceVit->second, oceObj);
-                auto* completeErrFn = declareC(
+                auto* completeErrFn = runtime_.declare(
                     "bz_task_complete_error_obj", llvm::Type::getVoidTy(llvm_),
                     {ptrTy(), ptrTy()});
                 builder_.CreateCall(completeErrFn, {advTask, oceObj});
@@ -5174,7 +5174,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 ptrTy(), emitExcSlot(), "asynciter.fault.exc");
             // fix #7943 (§30.9, v0.357): the escape boundary, as in
             // emitAsyncMethod (bz_task_complete_escaped_fault).
-            auto* completeErrObjFn = declareC(
+            auto* completeErrObjFn = runtime_.declare(
                 "bz_task_complete_escaped_fault", llvm::Type::getVoidTy(llvm_),
                 {ptrTy(), ptrTy()});
             builder_.CreateCall(completeErrObjFn, {task, excObj});
@@ -5341,7 +5341,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             builder_.CreateStructGEP(stateStructTy, self, STATE_FIELD),
             "dsp.curstate");
 
-        auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
 
         // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
         // reference to a §27.5 CAPTURE CELL, reclaimed when the frame is
@@ -5840,13 +5840,13 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             // function local's cell (§28.9, v0.361) releases
                             // the value it holds.
                             builder_.CreateCall(
-                                declareC(ac.disposal.closureRelease
-                                             ? "bz_cell_release_closure"
-                                             : ac.disposal.cellReleaseString
-                                             ? "bz_cell_release_string"
-                                             : "bz_cell_release",
-                                         llvm::Type::getVoidTy(llvm_),
-                                         {ptrTy()}),
+                                runtime_.declare(ac.disposal.closureRelease
+                                                     ? "bz_cell_release_closure"
+                                                     : ac.disposal.cellReleaseString
+                                                     ? "bz_cell_release_string"
+                                                     : "bz_cell_release",
+                                                 llvm::Type::getVoidTy(llvm_),
+                                                 {ptrTy()}),
                                 {cell});
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
@@ -5933,8 +5933,8 @@ void Emitter::emitAsyncIterComplete(bool hasValue) {
     llvm::Value* taskField =
         builder_.CreateStructGEP(smStateStruct_, self, asyncOuterTaskField_);
     llvm::Value* task = builder_.CreateLoad(ptrTy(), taskField);
-    auto* completeFn = declareC("bz_task_complete", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64()});
+    auto* completeFn = runtime_.declare("bz_task_complete", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64()});
     llvm::AllocaInst* slot = entryAlloca(i1());
     builder_.CreateStore(
         hasValue ? builder_.getTrue() : builder_.getFalse(), slot);
@@ -6359,7 +6359,7 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     }
 
     // Fast path test: bz_task_is_done(task)?
-    auto* isDoneFn = declareC("bz_task_is_done", i1(), {ptrTy()});
+    auto* isDoneFn = runtime_.declare("bz_task_is_done", i1(), {ptrTy()});
     llvm::Value* done = builder_.CreateCall(isDoneFn, {task}, "await.done");
 
     auto* suspendBB = llvm::BasicBlock::Create(llvm_, "await.suspend", currentFn_);
@@ -6369,8 +6369,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     builder_.SetInsertPoint(suspendBB);
     // Record the resume state index, register the continuation, and return.
     builder_.CreateStore(builder_.getInt32((int)nextState), smStateGEP_);
-    auto* thenFn = declareC("bz_task_then", llvm::Type::getVoidTy(llvm_),
-                            {ptrTy(), ptrTy(), ptrTy()});
+    auto* thenFn = runtime_.declare("bz_task_then", llvm::Type::getVoidTy(llvm_),
+                                    {ptrTy(), ptrTy(), ptrTy()});
     builder_.CreateCall(thenFn, {task, asyncResumeFn_, smSelf_});
     builder_.CreateRetVoid();
 
@@ -6396,7 +6396,7 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // a faulted/cancelled first await), raise InvalidOperationException instead of
     // reading freed or stale memory. markSpentAfter is true only for OwningTask.
     if (markSpentAfter) {
-        auto* isSpentFn = declareC("bz_task_is_spent", i1(), {ptrTy()});
+        auto* isSpentFn = runtime_.declare("bz_task_is_spent", i1(), {ptrTy()});
         llvm::Value* spent =
             builder_.CreateCall(isSpentFn, {awaitedTask}, "await.spent");
         // emitGuardThrow splits the block: true branch throws IOE + unwinds;
@@ -6419,7 +6419,7 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // catch arm match it (emitIsA needs the real object). Emitted unconditionally
     // so `await Task` (no value) re-raises a fault too.
     {
-        auto* isErrFn = declareC("bz_task_is_error", i1(), {ptrTy()});
+        auto* isErrFn = runtime_.declare("bz_task_is_error", i1(), {ptrTy()});
         llvm::Value* faulted =
             builder_.CreateCall(isErrFn, {awaitedTask}, "await.faulted");
         auto* faultBB = llvm::BasicBlock::Create(llvm_, "await.fault", currentFn_);
@@ -6430,7 +6430,7 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         // Restore the awaited task's exception object into the in-flight slot.
         // The object is a Bezel heap exception independent of the task's own
         // buffers, so freeing the task below does not free it.
-        auto* errObjFn = declareC("bz_task_error_obj", ptrTy(), {ptrTy()});
+        auto* errObjFn = runtime_.declare("bz_task_error_obj", ptrTy(), {ptrTy()});
         llvm::Value* excObj =
             builder_.CreateCall(errObjFn, {awaitedTask}, "await.errobj");
         // §31.2 (v0.357) "The chain is per raise, not per instance": this is
@@ -6440,8 +6440,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         // raise being reported. The task's first re-raise keeps the chain its
         // async body recorded (bz_task_fault_reraise_clear).
         builder_.CreateCall(
-            declareC("bz_task_fault_reraise_clear",
-                     llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
+            runtime_.declare("bz_task_fault_reraise_clear",
+                             llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy()}),
             {awaitedTask, excObj});
         builder_.CreateStore(excObj, emitExcSlot());
         // §30.4 / §30.9 (#854): for a BOUND task (freeTaskAfter == false — the task
@@ -6476,8 +6476,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
             if (!freeTaskAfter && !freeOnFault) {
                 shouldMark = builder_.getTrue();
             } else {
-                auto* fbFn = declareC("bz_task_fault_borrowed",
-                                      llvm::Type::getInt8Ty(llvm_), {ptrTy()});
+                auto* fbFn = runtime_.declare("bz_task_fault_borrowed",
+                                              llvm::Type::getInt8Ty(llvm_), {ptrTy()});
                 llvm::Value* fb = builder_.CreateCall(
                     fbFn, {awaitedTask}, "await.faultborrowed");
                 shouldMark = builder_.CreateICmpNE(
@@ -6489,8 +6489,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
                                                        currentFn_);
             builder_.CreateCondBr(shouldMark, markBB, noMarkBB);
             builder_.SetInsertPoint(markBB);
-            auto* markFn = declareC("bz_mark_exc_borrowed",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* markFn = runtime_.declare("bz_mark_exc_borrowed",
+                                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(markFn, {excObj});
             builder_.CreateBr(noMarkBB);
             builder_.SetInsertPoint(noMarkBB);
@@ -6500,8 +6500,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         // bz_task_free frees the task struct + its result/message buffers but NOT
         // the exception object, which now lives on in bz$exc for the handler.
         if (freeTaskAfter) {
-            auto* freeTaskFn = declareC("bz_task_free",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeTaskFn = runtime_.declare("bz_task_free",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeTaskFn, {awaitedTask});
         }
         // fix #2750 / §30.5 Pattern A kind 2 chained return (v0.240): when
@@ -6535,8 +6535,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
                 llvm_, "chain.fault.cont", currentFn_);
             builder_.CreateCondBr(isNull, contBB, frBB);
             builder_.SetInsertPoint(frBB);
-            auto* freeTaskFn = declareC("bz_task_free",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeTaskFn = runtime_.declare("bz_task_free",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeTaskFn, {tk});
             // fix #2733 / §30.5 null-after-free: clear the slot so any future
             // load sees null (defensive — this slot has no live reader on the
@@ -6551,8 +6551,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         // catch arm that re-awaits the same variable gets IOE, not the re-raised
         // original exception. Applies on fault path regardless of freeTaskAfter.
         if (markSpentAfter) {
-            auto* markSpentFn = declareC("bz_task_mark_spent",
-                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* markSpentFn = runtime_.declare("bz_task_mark_spent",
+                                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(markSpentFn, {awaitedTask});
         }
         // fix #3494 / §28.12 step 2 (v0.283) — THE FAULT EDGE. Step 2 states,
@@ -6603,9 +6603,9 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // reader's own reference right after the load (below).
     const bool sharingRead = shareSlot && resultTy && !resultBoxedTy;
     auto* awaitFn = sharingRead
-                        ? declareC("bz_task_await_sync_unobserved", ptrTy(),
-                                   {ptrTy()})
-                        : declareC("bz_task_await_sync", ptrTy(), {ptrTy()});
+                        ? runtime_.declare("bz_task_await_sync_unobserved", ptrTy(),
+                                           {ptrTy()})
+                        : runtime_.declare("bz_task_await_sync", ptrTy(), {ptrTy()});
     llvm::Value* result = nullptr;
     if (!resultTy) {
         // Drain to ensure completion ordering even with no value.
@@ -6637,8 +6637,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
                 // the string while the awaiter's own retain (the bind) had
                 // not happened yet (MEASURED, issue #10771: a
                 // heap-use-after-free in the awaiting resume).
-                auto* shareFn = declareC("bz_task_share_str_result", ptrTy(),
-                                         {ptrTy()});
+                auto* shareFn = runtime_.declare("bz_task_share_str_result", ptrTy(),
+                                                 {ptrTy()});
                 result = builder_.CreateCall(shareFn, {awaitedTask},
                                              "await.result.share");
             } else {
@@ -6655,8 +6655,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
             // holds a reference to a function-value result, and disowns the
             // read otherwise (bz_task_share_fnval_result).
             if (sharingRead) {
-                auto* shareFn = declareC("bz_task_share_fnval_result", ptrTy(),
-                                         {ptrTy()});
+                auto* shareFn = runtime_.declare("bz_task_share_fnval_result", ptrTy(),
+                                                 {ptrTy()});
                 llvm::Value* own = builder_.CreateCall(
                     shareFn, {awaitedTask}, "await.result.own");
                 builder_.CreateStore(own, shareSlot);
@@ -6676,7 +6676,7 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         // buffer after loading (consumed-tracking). bz_tcs_dispose_owned_result
         // checks task->result; a null here tells it the result was already taken.
         if (takeResultAfter) {
-            auto* takeResultFn = declareC(
+            auto* takeResultFn = runtime_.declare(
                 "bz_task_take_result", llvm::Type::getVoidTy(llvm_),
                 {ptrTy(), llvm::Type::getInt8Ty(llvm_)});
             llvm::Value* drainArg = llvm::ConstantInt::get(
@@ -6687,8 +6687,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // §30.5 (v0.162 / #1352): mark OwningTask spent after successful result
     // consumption so a second await gets IOE (spend-on-all-edges, not just fault).
     if (markSpentAfter) {
-        auto* markSpentFn = declareC("bz_task_mark_spent",
-                                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* markSpentFn = runtime_.declare("bz_task_mark_spent",
+                                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(markSpentFn, {awaitedTask});
     }
     // §30.5 (minimal): reclaim the awaited task when its operand is an anonymous
@@ -6723,8 +6723,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
             registerAwaitedTaskTemp(taskSlot, deferToScopeOnly);
             if (smStateStruct_) keepSlotInFrame(taskSlot);
         } else {
-            auto* freeTaskFn = declareC("bz_task_free",
-                                        llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            auto* freeTaskFn = runtime_.declare("bz_task_free",
+                                                llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(freeTaskFn, {awaitedTask});
         }
     }
@@ -6796,8 +6796,8 @@ void Emitter::flushAwaitedTaskTemps() {
         auto* contBB = llvm::BasicBlock::Create(llvm_, "awaittmp.cont", currentFn_);
         builder_.CreateCondBr(isNull, contBB, frBB);
         builder_.SetInsertPoint(frBB);
-        auto* freeTaskFn = declareC("bz_task_free", llvm::Type::getVoidTy(llvm_),
-                                    {ptrTy()});
+        auto* freeTaskFn = runtime_.declare("bz_task_free", llvm::Type::getVoidTy(llvm_),
+                                            {ptrTy()});
         builder_.CreateCall(freeTaskFn, {tk});
         builder_.CreateBr(contBB);
         builder_.SetInsertPoint(contBB);
@@ -7036,7 +7036,7 @@ void Emitter::promoteDemotedSlotsToFrame(
     {
         llvm::IRBuilder<> ab(allocBB);
         uint64_t sz = module_->getDataLayout().getTypeAllocSize(spillStructTy);
-        auto* callocFn = declareC("calloc", ptrTy(), {i64(), i64()});
+        auto* callocFn = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         freshPtr = ab.CreateCall(
             callocFn, {ab.getInt64(1), ab.getInt64((int64_t)sz)}, "spill.new");
         ab.CreateStore(freshPtr, spillField);
@@ -7124,10 +7124,10 @@ void Emitter::emitAsyncStub(sema::MethodSymbol* ms, llvm::Function* fn,
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     builder_.SetInsertPoint(entry);
 
-    auto* allocFn = declareC("bz_task_alloc", ptrTy(), {});
+    auto* allocFn = runtime_.declare("bz_task_alloc", ptrTy(), {});
     llvm::Value* task = builder_.CreateCall(allocFn, {}, "async.stub.task");
-    auto* completeFn = declareC("bz_task_complete", llvm::Type::getVoidTy(llvm_),
-                                {ptrTy(), ptrTy(), i64()});
+    auto* completeFn = runtime_.declare("bz_task_complete", llvm::Type::getVoidTy(llvm_),
+                                        {ptrTy(), ptrTy(), i64()});
     if (resultTy) {
         uint64_t sz = module_->getDataLayout().getTypeAllocSize(resultTy);
         llvm::AllocaInst* slot = entryAlloca(resultTy);
@@ -7268,7 +7268,7 @@ void Emitter::emitAsyncComplete(llvm::Value* value) {
         builder_.CreateStructGEP(smStateStruct_, self, asyncOuterTaskField_);
     llvm::Value* outerTask = builder_.CreateLoad(ptrTy(), otField);
 
-    auto* completeFn = declareC(
+    auto* completeFn = runtime_.declare(
         "bz_task_complete", llvm::Type::getVoidTy(llvm_),
         {ptrTy(), ptrTy(), i64()});
 
@@ -7343,7 +7343,7 @@ void Emitter::emitAsyncComplete(llvm::Value* value) {
     // resume must keep the frame alive until the LAST resume; that terminal-only
     // free still holds — this runs only on the completing resume. Owned suspend-
     // locals would be disposed before this; the value-typed minimal cut has none.)
-    auto* freeFn2 = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn2 = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
     // §30.13 (#439-followup): free the cross-suspend spill area (if any) before
     // the frame. It is a side allocation pointed to from the frame's spill-ptr
     // field; the field is null when the body had no cross-suspend temporary, and
@@ -7356,8 +7356,8 @@ void Emitter::emitAsyncComplete(llvm::Value* value) {
     // (if the caller's bz_task_free has already run) or just decrement the
     // atomic counter (if it hasn't); either way the worker resume's read of
     // frame[OUTER_TASK_FIELD] is no longer racing the caller's release.
-    auto* releaseFn = declareC("bz_task_release",
-                               llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* releaseFn = runtime_.declare("bz_task_release",
+                                       llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(releaseFn, {outerTask});
     // fix #3460 (§28.3 / §30.1): release the borrow on `this` (instance
     // methods / async lambdas that captured `this`) registered in
@@ -7370,8 +7370,8 @@ void Emitter::emitAsyncComplete(llvm::Value* value) {
     // `this` pointer — exactly the object the OWNER is waiting on.
     if (currentThis_ && currentThis_->getType()->isPointerTy()) {  // #6837: a scalar enum/primitive `this` has no borrow to track
         auto* releaseBorrowFn =
-            declareC("bz_release_borrow",
-                     llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            runtime_.declare("bz_release_borrow",
+                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(releaseBorrowFn, {currentThis_});
     }
     builder_.CreateCall(freeFn2, {self});
@@ -7389,7 +7389,7 @@ void Emitter::emitFreeSpillArea(llvm::Value* self) {
     llvm::Value* spillField =
         builder_.CreateStructGEP(smStateStruct_, self, asyncSpillPtrField_);
     llvm::Value* spillPtr = builder_.CreateLoad(ptrTy(), spillField, "spill.free");
-    auto* freeFn = declareC("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
+    auto* freeFn = runtime_.declare("free", llvm::Type::getVoidTy(llvm_), {ptrTy()});
     builder_.CreateCall(freeFn, {spillPtr});
 }
 
@@ -7717,7 +7717,7 @@ void Emitter::emitAsyncDisposeAwaitAndFree(llvm::Value* obj,
 void Emitter::emitRunTimeAsyncDisposeAwaitAndFree(
     llvm::Value* obj, const std::function<void(llvm::Value*)>& faultTail) {
     auto* lookupFn =
-        declareC("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+        runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
     auto* syncBB =
         llvm::BasicBlock::Create(llvm_, "dispasync.rt.sync", currentFn_);
     auto* lookupBB =
@@ -7801,8 +7801,8 @@ void Emitter::emitTaskScopeDispose(llvm::Value* sc, bool isUnwind) {
                       smKind_ == SuspendKind::AsyncYield) &&
                      smStateStruct_ && smSelf_ && asyncResumeFn_;
     if (isUnwind || !inAsyncSM) {
-        auto* fn = declareC("bz_task_scope_dispose_unwind",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_task_scope_dispose_unwind",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {sc});
         return;
     }
@@ -7810,8 +7810,8 @@ void Emitter::emitTaskScopeDispose(llvm::Value* sc, bool isUnwind) {
     {   auto vit = builtinVtable_.find("InvalidOperationException");
         if (vit != builtinVtable_.end()) ioeVt = vit->second;
     }
-    auto* fn = declareC("bz_task_scope_dispose_async", ptrTy(),
-                        {ptrTy(), llvm::Type::getInt32Ty(llvm_), ptrTy()});
+    auto* fn = runtime_.declare("bz_task_scope_dispose_async", ptrTy(),
+                                {ptrTy(), llvm::Type::getInt32Ty(llvm_), ptrTy()});
     llvm::Value* task = builder_.CreateCall(
         fn, {sc, builder_.getInt32(1), ioeVt}, "tscope.dispose.task");
     // Await the drain — a real suspend point; a missing-Join IOE fault

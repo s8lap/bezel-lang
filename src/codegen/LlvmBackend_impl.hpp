@@ -30,6 +30,7 @@
 
 #include "ast/Node.hpp"
 #include "codegen/LlvmBackend.hpp"
+#include "codegen/RuntimeFunctions.hpp"
 #include "codegen/SlotSubst.hpp"
 #include "codegen/SymbolQueries.hpp"
 #include "codegen/LlvmBackend_FnSlotSink.hpp"  // #9543: the function-value slot SINK KINDS and their one pairing predicate
@@ -1835,6 +1836,7 @@ private:
     sema::SemaContext& ctx_;
     llvm::LLVMContext& llvm_;
     std::unique_ptr<llvm::Module> module_;
+    RuntimeFunctions runtime_;
     // Sequence numbers for the backend-synthesized internal functions and
     // types (`lam$N`, `thunk$N`, `async.lambda.N`, ...). PER EMITTER, i.e. per
     // compilation, so the emitted names — and therefore the object bytes — are
@@ -7261,8 +7263,8 @@ private:
     void initStringRc(llvm::Value* strObj) {
         builder_.CreateStore(llvm::ConstantInt::get(i64(), 1),
                              builder_.CreateStructGEP(stringType(), strObj, 3));
-        builder_.CreateCall(declareC("bz_string_born",
-                                     llvm::Type::getVoidTy(llvm_), {ptrTy()}),
+        builder_.CreateCall(runtime_.declare("bz_string_born",
+                                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
                             {strObj});
     }
 
@@ -7271,8 +7273,8 @@ private:
     // longer-lived location (field store, return handoff, collection insert).
     void emitStringRetain(llvm::Value* s) {
         if (!s) return;
-        auto* fn = declareC("bz_string_retain",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_string_retain",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {s});
     }
 
@@ -7288,14 +7290,14 @@ private:
     // ONE `bz_string_release` declaration, handed out WITHOUT a runtime-name
     // literal at the call site. A .cpp that spells the name is a `raw_sites`
     // site, and #9543's counts may only FALL — so a .cpp that must release a
-    // string asks the emitter for the declaration instead. `declareC` returns
+    // string asks the emitter for the declaration instead. `declare` returns
     // the module's existing declaration, so the emitted call is the SAME one
     // the wrapper emits (no behaviour change). The same shape as the box
     // pair's `boxRetainFn_` / `boxReleaseFn_` members (#10219).
     llvm::Function* stringReleaseFn() {
         if (!stringReleaseFn_) {
-            stringReleaseFn_ = declareC("bz_string_release",
-                                         llvm::Type::getVoidTy(llvm_), {ptrTy()});
+            stringReleaseFn_ = runtime_.declare("bz_string_release",
+                                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
         }
         return stringReleaseFn_;
     }
@@ -7661,7 +7663,7 @@ private:
     std::pair<const llvm::Value*, const llvm::Value*> lastFnView_{};
     llvm::Value* fnValToObjectView(llvm::Value* cell) {
         llvm::Value* view = builder_.CreateCall(
-            declareC("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
+            runtime_.declare("bz_fnval_as_object", ptrTy(), {ptrTy()}), {cell},
             "fnval.obj");
         // The view of a statement temp's value is the same reference: a slot
         // that takes the view takes the temp's reference (`forward`), so the
@@ -7825,7 +7827,7 @@ private:
     // (or null) -> the cell base every invocation site expects.
     llvm::Value* fnValFromObjectView(llvm::Value* obj) {
         return builder_.CreateCall(
-            declareC("bz_fnval_from_object", ptrTy(), {ptrTy()}), {obj},
+            runtime_.declare("bz_fnval_from_object", ptrTy(), {ptrTy()}), {obj},
             "fnval.cell");
     }
 
@@ -7834,8 +7836,8 @@ private:
     // this increment; provided for the symmetric retain-on-copy when it lands).
     void emitClosureRetain(llvm::Value* c) {
         if (!c) return;
-        auto* fn = declareC("bz_closure_retain",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_closure_retain",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {c});
     }
 
@@ -7845,8 +7847,8 @@ private:
     // at scope-end release of a non-escaping closure local.
     void emitClosureRelease(llvm::Value* c) {
         if (!c) return;
-        auto* fn = declareC("bz_closure_release",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_closure_release",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {c});
     }
 
@@ -8412,8 +8414,8 @@ private:
     std::unordered_set<const ast::Expr*> fnOwnedRvalues_;
     void emitCellReleaseClosure(llvm::Value* cell) {
         if (!cell) return;
-        auto* fn = declareC("bz_cell_release_closure",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_cell_release_closure",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {cell});
     }
     // RAII: one full expression (§28.3.11 K8.1, v0.361). The cleanups pushed while it is open are registered
@@ -8482,8 +8484,8 @@ private:
     // when it lands; not armed in this increment.
     void emitBoxRetain(llvm::Value* b) {
         if (!b) return;
-        auto* fn = declareC("bz_box_retain",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_box_retain",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         boxRetainFn_ = fn;
         builder_.CreateCall(fn, {b});
     }
@@ -8498,8 +8500,8 @@ private:
     // this helper.
     void emitBoxRelease(llvm::Value* b) {
         if (!b) return;
-        auto* fn = declareC("bz_box_release",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_box_release",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         boxReleaseFn_ = fn;
         builder_.CreateCall(fn, {b});
     }
@@ -8950,15 +8952,6 @@ private:
     // Shared slice mechanics given the resolved [start64, endExcl) endpoints.
     llvm::Value* emitStringSliceBytes(llvm::Value* self, llvm::Value* start64,
                                       llvm::Value* endExcl);
-
-    // CG27a: lazily declare an external C function (for memcmp, malloc, memcpy).
-    llvm::Function* declareC(const char* name, llvm::Type* ret,
-                             std::vector<llvm::Type*> args) {
-        if (auto* f = module_->getFunction(name)) return f;
-        auto* ft = llvm::FunctionType::get(ret, args, /*variadic=*/false);
-        return llvm::Function::Create(
-            ft, llvm::Function::ExternalLinkage, name, module_.get());
-    }
 
     // §4.6 / §18.8: decode string literal source text to a sequence of
     // Unicode code points. This is the canonical internal form; callers
@@ -10074,14 +10067,14 @@ private:
         if (v->getType()->isIntegerTy(64)) {
             const char* fn = (p == P::ULong) ? "bz_decimal_from_uint64"
                                              : "bz_decimal_from_int64";
-            builder_.CreateCall(declareC(fn, voidTy, {i64(), ptrTy()}),
+            builder_.CreateCall(runtime_.declare(fn, voidTy, {i64(), ptrTy()}),
                                 {v, outSlot});
             return;
         }
         if (p == P::UInt) {
             llvm::Value* v64 = builder_.CreateZExt(v, i64());
             builder_.CreateCall(
-                declareC("bz_decimal_from_int64", voidTy, {i64(), ptrTy()}),
+                runtime_.declare("bz_decimal_from_int64", voidTy, {i64(), ptrTy()}),
                 {v64, outSlot});
             return;
         }
@@ -10092,7 +10085,7 @@ private:
                       : builder_.CreateSExt(v, i32());
         }
         builder_.CreateCall(
-            declareC("bz_decimal_from_int32", voidTy, {i32(), ptrTy()}),
+            runtime_.declare("bz_decimal_from_int32", voidTy, {i32(), ptrTy()}),
             {v32, outSlot});
     }
     // #813 / §15.1: wrap a bare inner value (or a null literal) into a
@@ -10485,7 +10478,7 @@ private:
         llvm::Value* src = builder_.CreateExtractValue(v, {0u}, "pw.src");
         llvm::Value* start = builder_.CreateExtractValue(v, {1u}, "pw.st");
         llvm::Value* len = builder_.CreateExtractValue(v, {2u}, "pw.len");
-        auto* fn = declareC("bz_str_substring", ptrTy(), {ptrTy(), i64(), i64()});
+        auto* fn = runtime_.declare("bz_str_substring", ptrTy(), {ptrTy(), i64(), i64()});
         // A fresh +1 string (rc := 1); the caller releases it after the parse.
         w.str = builder_.CreateCall(
             fn, {src, builder_.CreateSExt(start, i64(), "pw.st64"),
@@ -18929,9 +18922,9 @@ private:
             elementPolicyFor(resolveTypeParamRef(elemTy), /*owningFamily=*/true)
                 .disposerThunk;
         if (!d) return;   // value/unknown elements: nothing to run
-        auto* setFn = declareC("bz_array_set_elem_disposer",
-                               llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), ptrTy()});
+        auto* setFn = runtime_.declare("bz_array_set_elem_disposer",
+                                       llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), ptrTy()});
         builder_.CreateCall(setFn, {arr, d});
     }
 
@@ -18952,9 +18945,9 @@ private:
             elementPolicyFor(resolveTypeParamRef(elemTy), /*owningFamily=*/true)
                 .disposerThunk;
         if (!d) return;   // value/unknown elements: nothing to run
-        auto* setFn = declareC("bz_llist_set_elem_disposer",
-                               llvm::Type::getVoidTy(llvm_),
-                               {ptrTy(), ptrTy()});
+        auto* setFn = runtime_.declare("bz_llist_set_elem_disposer",
+                                       llvm::Type::getVoidTy(llvm_),
+                                       {ptrTy(), ptrTy()});
         builder_.CreateCall(setFn, {list, d});
     }
 
@@ -19087,8 +19080,8 @@ private:
         // is paired), the declaration-site one for the kinds whose removal
         // path does not release (the STACK / QUEUE, issue #8453).
         if (!isStringElementSlotPaired(cn, el)) return;
-        auto* fn = declareC("bz_array_retain_strings",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_array_retain_strings",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {arr});
     }
 
@@ -19114,8 +19107,8 @@ private:
         const sema::TypeRef* el = collTy->genericArgs[0];
         // fix-forward #9104: the one paired-kind test (every array-backed head).
         if (!isFunctionElementSlotPaired(collTy, el)) return;
-        auto* fn = declareC("bz_array_retain_closures",
-                            llvm::Type::getVoidTy(llvm_), {ptrTy()});
+        auto* fn = runtime_.declare("bz_array_retain_closures",
+                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
         builder_.CreateCall(fn, {arr});
     }
 
