@@ -75,7 +75,8 @@ set(BEZEL_TEST_ENTRY ${CMAKE_CURRENT_SOURCE_DIR}/test_main.cpp)
 # The AOT harness implementation. It is compiled once and linked into EVERY
 # binary (bezel_test_harness below), so it is not part of any group's partition
 # either, although it lives in a claimed directory.
-set(BEZEL_TEST_HARNESS ${CMAKE_CURRENT_SOURCE_DIR}/support/aot_support.cpp)
+set(BEZEL_TEST_HARNESS ${CMAKE_CURRENT_SOURCE_DIR}/support/aot_support.cpp
+                       ${CMAKE_CURRENT_SOURCE_DIR}/support/scratch_dir.cpp)
 
 # ── discovery ───────────────────────────────────────────────────────────────
 set(BEZEL_TEST_CLAIMED_DIRS "")

@@ -60,8 +60,8 @@
 //     PARENT survives the child SIGKILL and its dtor still runs. The leak this
 //     closes is the WHOLE PROCESS being killed (the 300s shard cap SIGKILL, or an
 //     OOM kill): the dtor never runs and the dir leaks. The first makeWorkDir()
-//     per process reaps aot* dirs older than 30 min — an age gate that never
-//     races a concurrently-running sibling shard's in-flight dir.
+//     per process reaps old work dirs that no live process holds (#11025,
+//     support/scratch_dir.hpp).
 //   * A COMMITTED crash-isolation regression test pins M1 (tests/support/
 //     aot_crash_isolation_test.cpp) via the BEZEL_AOT_TEST_CRASH_HOOK affordance.
 //
@@ -438,7 +438,10 @@ std::string makeWorkDir(std::string* why) {
     tbuf.push_back('\0');
     errno = 0;
     const char* dirp = ::mkdtemp(tbuf.data());
-    if (dirp) return std::string(dirp);
+    if (dirp) {
+        holdWorkDir(dirp);
+        return std::string(dirp);
+    }
     if (why) {
         const int e = errno;
         *why = "could not create a work dir under " + scratchBase() +
@@ -461,6 +464,7 @@ WorkDir::~WorkDir() {
     }
     std::error_code ec;
     fs::remove_all(path, ec);
+    releaseWorkDir(path);
 }
 
 bool hasSanitizerReport(const std::string& text) {

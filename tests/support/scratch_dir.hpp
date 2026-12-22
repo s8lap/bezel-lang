@@ -8,6 +8,8 @@
 // one of them hardcoded it WITHOUT cleanup. Splitting the policy into a header
 // whose only dependency is <filesystem> lets every test share the one
 // definition. aot_support.hpp includes this and is otherwise unchanged.
+// The ownership and reaping functions are in scratch_dir.cpp, which is part of
+// the harness object library every test binary links.
 //
 // THE LEAK THIS CLOSES (2026-08-24). 159 test files created their own scratch
 // directory as `fs::path("<hardcoded>") / unique_stem("wt-<tag>")`. None of
@@ -25,12 +27,13 @@
 // THE MECHANISM IS BELT AND BRACES, because a test process can die without
 // running destructors:
 //   belt   — wtScratchDir() registers each dir for removal at process exit.
-//   braces — reapStaleWorkDirs() age-gate-sweeps whatever a SIGKILL left
-//            behind (shard timeout, OOM cage), on the next process's first
-//            use. wtScratchDir() calls it directly rather than relying on
+//   braces — reapStaleWorkDirs() sweeps whatever a SIGKILL left behind
+//            (shard timeout, OOM cage), on the next process's first use.
+//            wtScratchDir() calls it directly rather than relying on
 //            makeWorkDir(): a binary that never drives runAot would
-//            otherwise get the RAII half and no sweep at all. The age gate
-//            (reapAgeSec) is what makes it safe under concurrent shards.
+//            otherwise get the RAII half and no sweep at all. It never removes
+//            a dir a live process holds (holdWorkDir), whatever the dir's age,
+//            which is what makes it safe beside other test processes.
 // BEZEL_AOT_KEEP disables both, for debugging.
 
 #pragma once
@@ -43,6 +46,8 @@
 #include <system_error>
 #include <vector>
 
+#include <unistd.h>
+
 #include "support/unique_stem.hpp"
 
 namespace bezel::test {
@@ -53,16 +58,12 @@ namespace fs = std::filesystem;
 
 inline bool keepArtifacts() { return std::getenv("BEZEL_AOT_KEEP") != nullptr; }
 
-// Minimum age (seconds) before a leftover work dir is eligible for the boot-time
-// reaper (qr1 N1). Default 1800s (30 min): comfortably above the lifetime of any
-// single runAot call (compile deadline 120s + run deadline 30s ≈ 150s worst
-// case — a >10x margin) so the reaper can NEVER race a dir that a concurrent
-// shard is still using. run_parallel.sh launches ~16 shards, each its own
-// process, all starting together; each shard's reaper runs ONCE at its first
-// makeWorkDir() (≈ process start), when the only aot* dirs older than this
-// threshold are genuine leaks from a PRIOR run. BEZEL_AOT_REAP_AGE_SEC overrides
-// (lower only in a SERIAL run — a small value is unsafe under concurrent
-// shards); 0 disables the reaper.
+// Minimum age (seconds) before a work dir that NO LIVE PROCESS HOLDS is
+// removed (qr1 N1). Default 1800s (30 min). The age is not what protects a
+// running process's dir (holdWorkDir does, however long the process runs, #11025);
+// it keeps a dead process's artifacts around long enough to be inspected, and it
+// is the only rule for a dir whose maker does not take the lock (a binary built
+// before #11025). BEZEL_AOT_REAP_AGE_SEC overrides; 0 disables the reaper.
 inline int reapAgeSec() {
     static const int v = [] {
         const char* e = std::getenv("BEZEL_AOT_REAP_AGE_SEC");
@@ -122,41 +123,20 @@ inline const std::string& scratchBase() {
     return *v;
 }
 
-// qr1 N1: reap STALE leftover work dirs once per process. WorkDir RAII cleans a
-// work dir on every NORMAL path — including the compile/run child-timeout paths,
-// where the PARENT survives the child's SIGKILL and its dtor still runs. The
-// leak this closes is the WHOLE PROCESS being killed: the outer
-// BEZEL_SHARD_TIMEOUT (300s) SIGKILLs a wedged shard, or the dev_heavy memory
-// cage OOM-kills it — the dtor never runs and the mkdtemp dir leaks under
-// scratchBase(). Over a 7,500-test migration these accumulate in /var/tmp. On
-// the first makeWorkDir() of each process we sweep aot* dirs older than
-// reapAgeSec(); the AGE GATE (see reapAgeSec) means only prior-run leaks are
-// reaped, never a sibling shard's in-flight dir.
-inline void reapStaleWorkDirs() {
-    static const bool once = [] {
-        const int ageSec = reapAgeSec();
-        if (ageSec <= 0 || keepArtifacts()) return true;  // disabled / keep mode
-        std::error_code ec;
-        const auto now = fs::file_time_type::clock::now();
-        const auto maxAge = std::chrono::seconds(ageSec);
-        for (fs::directory_iterator it(scratchBase(), ec), end;
-             !ec && it != end; it.increment(ec)) {
-            std::error_code ecEntry;
-            const fs::path& p = it->path();
-            // Only our own dirs: the mkdtemp workdirs ("aotXXXXXX") and the
-            // per-process test dirs ("wt-<tag>_<pid>_<n>", see wtScratchDir).
-            // Never touch a sibling tool's scratch that may share the base.
-            const std::string name = p.filename().string();
-            if (name.rfind("aot", 0) != 0 && name.rfind("wt-", 0) != 0) continue;
-            if (!fs::is_directory(p, ecEntry) || ecEntry) continue;
-            const auto mt = fs::last_write_time(p, ecEntry);
-            if (ecEntry) continue;
-            if (now - mt > maxAge) fs::remove_all(p, ecEntry);  // best-effort
-        }
-        return true;
-    }();
-    (void)once;
-}
+// OWNERSHIP OF A WORK DIR (#11025). The process that makes a "wt-" or "aot" dir
+// holds a shared flock on the directory itself, and the reaper removes only a
+// dir it can lock exclusively. The kernel drops the lock when the last process
+// holding it dies, however it dies, so there is no pid to record or to see
+// reused. A forked child shares its parent's lock; the descriptor is
+// close-on-exec, so a program the harness execs does not.
+void holdWorkDir(const fs::path& dir);
+void releaseWorkDir(const fs::path& dir);
+
+// qr1 N1: once per process, remove the leftover work dirs under scratchBase().
+// WorkDir and wtScratchDir clean up on every normal path; what is left is from
+// a process that was killed (the shard timeout, the OOM cage). A dir goes only
+// if no live process holds it AND it is older than reapAgeSec().
+void reapStaleWorkDirs();
 
 }  // namespace aot_detail
 
@@ -186,9 +166,11 @@ inline const std::filesystem::path& wtScratchDir(const char* tag) {
     struct State {
         std::mutex m;
         std::map<std::string, fs::path> dirs;
-        // belt: remove what this process created, on the normal exit path.
+        const pid_t owner = ::getpid();
+        // belt: remove what this process created, on the normal exit path. A
+        // forked child that calls exit() runs this too, and the dirs are not its.
         ~State() {
-            if (detail::keepArtifacts()) return;
+            if (detail::keepArtifacts() || ::getpid() != owner) return;
             std::error_code ec;
             for (const auto& entry : dirs) fs::remove_all(entry.second, ec);
         }
@@ -209,6 +191,7 @@ inline const std::filesystem::path& wtScratchDir(const char* tag) {
         fs::path dir = fs::path(detail::scratchBase()) / unique_stem(tag);
         std::error_code ec;
         fs::create_directories(dir, ec);
+        detail::holdWorkDir(dir);
         it = state.dirs.emplace(tag, std::move(dir)).first;
     }
     return it->second;
