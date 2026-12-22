@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -1849,7 +1850,7 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         // use-after-free), before the guard-throw below so BOTH outcomes
         // (found / KeyNotFoundException) are covered.
         if (isPlusOneStringProducer(ix.indices[0].value.get()))
-            emitStringRelease(k);
+            refs_->emitStringRelease(k);
     }
     // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
     // read's COMPARED key position (see the mark above). It is emitted HERE:
@@ -2167,7 +2168,7 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
         auto* foundBB = llvm::BasicBlock::Create(llvm_, "mv.found", currentFn_);
         builder_.CreateCondBr(notFound, errBB, foundBB);
         builder_.SetInsertPoint(errBB);
-        emitStringRelease(k);   // the ONLY execution of this call's key release
+        refs_->emitStringRelease(k);   // the ONLY execution of this call's key release
         emitThrowBuiltin("KeyNotFoundException");
         builder_.SetInsertPoint(foundBB);
     } else {
@@ -2192,7 +2193,7 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
         // now, after the last read, is it safe to discharge a fresh +1 KEY
         // producer without a use-after-free. See lowerCollectionIndexerGet.
         if (isPlusOneStringProducer(ix.indices[0].value.get()))
-            emitStringRelease(k);
+            refs_->emitStringRelease(k);
     }
     return moved;   // owned class object pointer, taken out of the slot
 }
@@ -2323,7 +2324,7 @@ void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
         // scope end.
         if (isStringSlot) {
             if (!valueExpr || !isPlusOneStringProducer(valueExpr))
-                emitStringRetain(val);
+                refs_->emitStringRetain(val);
         } else {
             emitFunctionElementSlotRetain(valMv, valueExpr);
         }
@@ -2331,8 +2332,9 @@ void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
         // N slots: the source's ONE reference cannot serve them all, so every
         // slot takes a reference of its OWN (N retains, no transfer) and the
         // source keeps its own reference.
-        emitRetainValue(val, isStringSlot ? RcKind::String : RcKind::Closure,
-                        nullptr);
+        refs_->emitRetainValue(val,
+                               isStringSlot ? RcKind::String : RcKind::Closure,
+                               nullptr, fullExprLoc_);
     }
     llvm::AllocaInst* slot = entryAlloca(val->getType());
     builder_.CreateStore(val, slot);
@@ -2879,7 +2881,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
             if (isObjectOrInterfaceTarget(arrEl) &&
                 objectStringSourceIsString(valueExpr) &&
                 !isPlusOneStringProducer(valueExpr))
-                emitStringRetain(val);
+                refs_->emitStringRetain(val);
         }
         llvm::AllocaInst* slot = entryAlloca(val->getType());
         builder_.CreateStore(val, slot);
@@ -3293,7 +3295,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // a retain here would double-count to +2 and leak one +1 per iteration.
     if (isStrVal && !valIsFreshPlusOneString &&
         (!valueExpr || !isPlusOneStringProducer(valueExpr)))
-        emitStringRetain(val);
+        refs_->emitStringRetain(val);
     // #9543 lane A (§28.9 / §28.11, v0.361; stdlib §4.8, §4.17): a borrowing
     // dictionary's function VALUE slot is paired. `d[k] := v` takes a
     // reference of the slot's own (before the store, so a self-overwrite
@@ -3438,7 +3440,7 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // in either sub-branch, so releasing a fresh +1 KEY producer here (after
     // both branches have already consumed kd/kl) is safe and covers both.
     if (isPlusOneStringProducer(ix.indices[0].value.get()))
-        emitStringRelease(k);
+        refs_->emitStringRelease(k);
     if (!dictIsOwning2)  // #9543 lane C: an `Object` value column
         emitDictObjFnStoreHandoff(recv, managedAs(valMv, val), recvTy, valueExpr, false);
     // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
@@ -4871,7 +4873,7 @@ void Emitter::releaseIndexArgStringProducers(
         // would double-free it and dangle the write-back's read.
         if (exprValueOverride_.count(ie)) continue;
         if (!isPlusOneStringProducer(ie)) continue;
-        emitStringRelease(argVals[k]);   // null/sentinel-safe, NOT idempotent
+        refs_->emitStringRelease(argVals[k]);   // null/sentinel-safe, NOT idempotent
     }
 }
 
@@ -5103,7 +5105,7 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     // paths; each call site decides when to invoke it.
     auto emitProducerRelease = [&] {
         if (valueExpr && isPlusOneStringProducer(valueExpr))
-            emitStringRelease(val);
+            refs_->emitStringRelease(val);
         else if (valueExpr && val && val->getType()->isPointerTy()) {
             // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/
             // closure release above — same isProducer predicate as
@@ -5120,7 +5122,7 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                 if ((srcTy && (isBoxableValueType(srcTy) ||
                                isNullableValueTy(srcTy))) ||
                     isUserMethodBoxReturnCall(valueExpr))
-                    emitBoxRelease(val);
+                    refs_->emitBoxRelease(val);
             }
         }
     };
@@ -5350,7 +5352,7 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
             // release on the local has a balanced +1 to drop.
             builder_.SetInsertPoint(recordBB);
             if (ifaceIdxNamedLocalEligible)
-                emitStringRetain(val);
+                refs_->emitStringRetain(val);
             builder_.CreateBr(doneBB);
             builder_.SetInsertPoint(doneBB);
         }
@@ -5758,7 +5760,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         if (!curIsPlusOneString || !cur || cur == newVal) return;
         if (!cur->getType()->isPointerTy() || diverged_) return;
         if (terminatorOrNull(builder_.GetInsertBlock())) return;
-        emitStringRelease(cur);
+        refs_->emitStringRelease(cur);
     };
     // fix #9264 (§5.1 / §23.4 / §27.3, v0.359): the COMPOUND twin of
     // lowerIndexerGet's `lowerIndexArg` — the METHOD path's own adapter
@@ -6142,13 +6144,13 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
                                         bool classBacked) {
         if (!classBacked || diverged_) return;
         if (newVal && newVal->getType()->isPointerTy())
-            emitStringRelease(newVal);
+            refs_->emitStringRelease(newVal);
         // fix #2848: `valueExpr` is null for `++`/`--`, whose right operand is
         // §17.6's implicit literal `1` — never a producer, so nothing to
         // release (and no AST node to test).
         if (rhs && rhs->getType()->isPointerTy() && valueExpr &&
             isPlusOneStringProducer(valueExpr))
-            emitStringRelease(rhs);
+            refs_->emitStringRelease(rhs);
     };
 
     // --- #730 / §13 / §23.4 / §6.6: INTERFACE-typed receiver. -----------------
@@ -6369,7 +6371,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             // one-for-one (this file, line ~3623).
             builder_.SetInsertPoint(classBB);
             if (newVal && newVal->getType()->isPointerTy())
-                emitStringRelease(newVal);   // emitStringConcat's rc=1 (#422)
+                refs_->emitStringRelease(newVal);   // emitStringConcat's rc=1 (#422)
             // RHS is a +1 producer only when the AST is a BinaryExpr /
             // interpolation / call (isPlusOneStringProducer); a literal RHS
             // is a sentinel (no +1), a named-local RHS is a borrow (no +1
@@ -6377,7 +6379,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             // pointer type, mirroring the inline-body release at line ~3874.
             if (rhs && rhs->getType()->isPointerTy() && valueExpr &&
                 isPlusOneStringProducer(valueExpr))
-                emitStringRelease(rhs);
+                refs_->emitStringRelease(rhs);
             builder_.CreateBr(doneBB);
             // RECORD-backed branch: setter plain-stored → field aliases
             // newVal's heap (the field IS newVal's only reference). Emit
@@ -6984,7 +6986,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
     // `lowerIndexerSet`'s inline-body emitProducerRelease at line 2153.
     if (recvDecl->kind == ast::TypeDeclKind::Class) {
         if (newVal && newVal->getType()->isPointerTy())
-            emitStringRelease(newVal);   // release the OP-result's +1
+            refs_->emitStringRelease(newVal);   // release the OP-result's +1
         // For string `+=`, rhs is `lowerExpr(*valueExpr)` — a +1 string
         // when the AST is a producer (e.g. BinaryExpr("+", ...)) but a
         // BORROW when the AST is a named local (e.g. `s += t` where `t` is
@@ -6994,7 +6996,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // operand is §17.6's implicit literal `1` — never a producer.
         if (rhs && rhs->getType()->isPointerTy() && valueExpr &&
             isPlusOneStringProducer(valueExpr))
-            emitStringRelease(rhs);      // release the rhs's +1 (producer)
+            refs_->emitStringRelease(rhs);      // release the rhs's +1 (producer)
     }
     // fix #2717: the INDEX-argument twin of the two value-side releases above.
     // The index was lowered ONCE (shared by the getter and the setter), so its
@@ -7234,7 +7236,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             // the #2587 rhs-release (this file, isStrElemArr branch ~L2863).
             if (ok && rhs && rhs->getType()->isPointerTy() && as.value.get() &&
                 isPlusOneStringProducer(as.value.get()))
-                emitStringRelease(rhs);
+                refs_->emitStringRelease(rhs);
             return ok;
         }
         // Write back via lowerCollectionIndexerSet (encodes and dispatches to
@@ -7467,7 +7469,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             // pointer type. Mirrors lowerIndexerCompound line ~2539 (#2567).
             if (rhs && rhs->getType()->isPointerTy() && as.value.get() &&
                 isPlusOneStringProducer(as.value.get()))
-                emitStringRelease(rhs);
+                refs_->emitStringRelease(rhs);
             return true;
         }
     }
@@ -10177,18 +10179,18 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 if (strField) {
                     llvm::Value* oldVal = builder_.CreateLoad(
                         ptrTy(), slot, "propset.str.old");
-                    emitStringRetain(&valArg);
+                    refs_->emitStringRetain(&valArg);
                     builder_.CreateStore(&valArg, slot);
-                    emitStringRelease(oldVal);
+                    refs_->emitStringRelease(oldVal);
                 } else if (tpStrField) {
-                    emitStringRetain(&valArg);
+                    refs_->emitStringRetain(&valArg);
                     builder_.CreateStore(&valArg, slot);
                 } else if (closureField) {
                     llvm::Value* oldVal = builder_.CreateLoad(
                         ptrTy(), slot, "propset.clo.old");
-                    emitClosureRetain(&valArg);
+                    refs_->emitClosureRetain(&valArg);
                     builder_.CreateStore(&valArg, slot);
-                    emitClosureRelease(oldVal);
+                    refs_->emitClosureRelease(oldVal);
                 } else if (classField && !strField && !tpStrField &&
                            !closureField && !boxField &&
                            isDynBoxStorageMember(ps) &&
@@ -10228,9 +10230,9 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                     // which calls this same function, transiently safe).
                     llvm::Value* oldVal = builder_.CreateLoad(
                         ptrTy(), slot, "propset.box.old");
-                    emitBoxRetain(&valArg);
+                    refs_->emitBoxRetain(&valArg);
                     builder_.CreateStore(&valArg, slot);
-                    emitBoxRelease(oldVal);
+                    refs_->emitBoxRelease(oldVal);
                 } else {
                     builder_.CreateStore(&valArg, slot);
                 }
@@ -10942,7 +10944,7 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
         !terminatorOrNull(builder_.GetInsertBlock()) &&
         stringUnderActiveSubst(ctx_.resolvedType(*pd->type)) &&
         !isPlusOneStringProducer(getterExpr))
-        emitStringRetain(result);
+        refs_->emitStringRetain(result);
     // fix #2761 (§8.6 "Boxing" / §23.4 "Indexers", v0.240): the ITABLE face of
     // an expression-bodied INDEXER getter — the indexer spelling of the
     // property arm in ensurePropertyAccessorFn above. LIVE when this emitter is
@@ -11518,7 +11520,7 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     // isUserMethodBoxReturnCall, plus the §8.6 box target check.
     auto emitProducerRelease = [&] {
         if (valueExpr && isPlusOneStringProducer(valueExpr))
-            emitStringRelease(v);
+            refs_->emitStringRelease(v);
         else if (valueExpr && v && v->getType()->isPointerTy()) {
             // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/
             // closure release above — same isProducer predicate as
@@ -11532,7 +11534,7 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
                 if ((srcTy && (isBoxableValueType(srcTy) ||
                                isNullableValueTy(srcTy))) ||
                     isUserMethodBoxReturnCall(valueExpr))
-                    emitBoxRelease(v);
+                    refs_->emitBoxRelease(v);
             }
         }
     };
@@ -12083,7 +12085,7 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
     // ARGUMENT-PASS site.
     bool classOwned = ps->parent && ps->parent->kind == ast::TypeDeclKind::Class;
     if (classOwned && valueExpr && isPlusOneStringProducer(valueExpr))
-        emitStringRelease(v);
+        refs_->emitStringRelease(v);
     else if (classOwned && valueExpr && v->getType()->isPointerTy()) {
         // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/closure
         // ARGUMENT-PASS release above. The class-owning setter this call just
@@ -12110,7 +12112,7 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
             if ((srcTy && (isBoxableValueType(srcTy) ||
                            isNullableValueTy(srcTy))) ||
                 isUserMethodBoxReturnCall(valueExpr))
-                emitBoxRelease(v);
+                refs_->emitBoxRelease(v);
         }
     }
     // fix #5209 (§23.3 + §28.3, v0.313): mirror #5119 — a fresh owned class
@@ -12573,10 +12575,10 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
     bool classOwned = ps->parent && ps->parent->kind == ast::TypeDeclKind::Class;
     if (classOwned && !diverged_) {
         if (res->getType()->isPointerTy())
-            emitStringRelease(res);
+            refs_->emitStringRelease(res);
         if (rhs->getType()->isPointerTy() && valueExpr &&
             isPlusOneStringProducer(valueExpr))
-            emitStringRelease(rhs);
+            refs_->emitStringRelease(rhs);
     }
     return true;
 }
@@ -12667,7 +12669,7 @@ bool Emitter::lowerPropertyCompound(const ast::AssignmentStmt& as) {
                       ps->parent->kind == ast::TypeDeclKind::Class;
     if (classOwned) {
         if (res && res->getType()->isPointerTy())
-            emitStringRelease(res);  // release the OP-result's +1 (emitStringConcat)
+            refs_->emitStringRelease(res);  // release the OP-result's +1 (emitStringConcat)
         // For string `+=`, rhs is `lowerExpr(*as.value)` — a +1 string when
         // the AST is a producer (e.g. BinaryExpr("+", ...)) but a BORROW when
         // the AST is a named local. Check the AST shape, not the LLVM pointer
@@ -12675,7 +12677,7 @@ bool Emitter::lowerPropertyCompound(const ast::AssignmentStmt& as) {
         // lowerIndexerCompound line ~2539.
         if (rhs && rhs->getType()->isPointerTy() && as.value.get() &&
             isPlusOneStringProducer(as.value.get()))
-            emitStringRelease(rhs);  // release the rhs's orphan +1 (producer)
+            refs_->emitStringRelease(rhs);  // release the rhs's orphan +1 (producer)
     }
     return handled;
 }
@@ -12852,7 +12854,7 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
     // `get => this.Own();` each leaked the current value once per statement.
     if (!diverged_ && cur->getType()->isPointerTy() &&
         isPlusOneStringProducer(as.target.get()))
-        emitStringRelease(cur);
+        refs_->emitStringRelease(cur);
     // fix #2929: the getter (unconditional) and the setter (assign branch) are
     // both behind us, so the pins have no further readers — drop them at the
     // JOIN, where any later lowering of the same nodes is a genuinely new
@@ -21663,9 +21665,9 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
         // pair).
         if (calleeStoreOwnsSlot && cur->getType()->isPointerTy()) {
             if (isStringTypeRef(ctx_.exprType(target))) {
-                if (getterOwn != GetterOwn::Fresh) emitStringRetain(cur);
+                if (getterOwn != GetterOwn::Fresh) refs_->emitStringRetain(cur);
             } else
-                emitClosureRetain(cur);
+                refs_->emitClosureRetain(cur);
         }
     }
 
@@ -22102,8 +22104,8 @@ void Emitter::finishClosureFieldRefArgs(std::vector<AccessorRefArg>& recs) {
                 oldv = builder_.CreateSelect(alias, nul, oldv, "refclf.keepold");
             }
         }
-        emitClosureRetain(nv);
-        emitClosureRelease(oldv);
+        refs_->emitClosureRetain(nv);
+        refs_->emitClosureRelease(oldv);
         r.closureFieldOld = nullptr;  // exactly once
     }
 }
@@ -22123,8 +22125,8 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
         // over-release. On every edge (`emit` false included): a callee that
         // stored and then threw leaves the same borrow behind.
         if (r.retainAfterAddr) {
-            emitClosureRetain(builder_.CreateLoad(ptrTy(), r.retainAfterAddr,
-                                                  "clrp.fwd.own"));
+            refs_->emitClosureRetain(builder_.CreateLoad(ptrTy(), r.retainAfterAddr,
+                                                         "clrp.fwd.own"));
             continue;
         }
         if (emit && r.slot && r.valueTy && r.target) {
@@ -22201,13 +22203,13 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
             // string helper (null- and sentinel-safe).
             // (fix #9551: an `out _` scratch has no target — a function value.)
             if (r.target && isStringTypeRef(ctx_.exprType(*r.target))) {
-                emitStringRelease(v);
+                refs_->emitStringRelease(v);
                 // Null the slot: the scope entry `emitAccessorRefArgCopyIn`
                 // registered for the exception edge is then a no-op here.
                 builder_.CreateStore(llvm::Constant::getNullValue(r.valueTy),
                                      r.slot);
             } else
-                emitClosureRelease(v);
+                refs_->emitClosureRelease(v);
         }
 
         // fix #2746 (§22.3 / §28.9 / §23.4, v0.282): release every `+1` string
@@ -22278,7 +22280,7 @@ void Emitter::emitAccessorRefArgWriteBacks(std::vector<AccessorRefArg>& recs,
                         if (it == exprValueOverride_.end()) continue;
                         llvm::Value* v = it->second.v;
                         if (!v || !v->getType()->isPointerTy()) continue;
-                        emitStringRelease(v);   // null/sentinel-safe, NOT
+                        refs_->emitStringRelease(v);   // null/sentinel-safe, NOT
                                                  // idempotent — exactly one
                                                  // fire is the discipline
                     }
@@ -22426,9 +22428,9 @@ void Emitter::finishTryOutStringWrite(llvm::Value* outAddr,
     // Retain-before-release, as every string slot store does, so a recipient
     // that already held the very value read keeps it alive across the pair.
     if (borrowed)
-        emitStringRetain(
+        refs_->emitStringRetain(
             builder_.CreateLoad(ptrTy(), outAddr, "tryout.str.new"));
-    emitStringRelease(oldVal);
+    refs_->emitStringRelease(oldVal);
 }
 
 // #10028 (§22.3 / §28.9, stdlib §4.8, v0.361): see the declaration in
@@ -22505,8 +22507,8 @@ void Emitter::finishTryOutFnWrite(llvm::Value* outAddr, llvm::Value* oldVal) {
     // Retain-before-release, as every function-value slot store does, so a
     // recipient that already held the very value read keeps it alive across
     // the pair. Both are null-safe: the slot holds null on a miss.
-    emitClosureRetain(builder_.CreateLoad(ptrTy(), outAddr, "tryout.fn.new"));
-    if (oldVal) emitClosureRelease(oldVal);
+    refs_->emitClosureRetain(builder_.CreateLoad(ptrTy(), outAddr, "tryout.fn.new"));
+    if (oldVal) refs_->emitClosureRelease(oldVal);
 }
 
 bool Emitter::isDictTryGetValueFnOutVar(const ast::CallExpr& call,

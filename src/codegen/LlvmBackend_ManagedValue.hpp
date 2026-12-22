@@ -19,9 +19,9 @@
 //
 // The `Emitter` members that operate on these types (`pushCleanup`,
 // `deactivateCleanup`, `forward`, `borrow`, `retainForSlot`, `releaseSlot`,
-// `emitRetainValue`, `emitReleaseValue`, `FullExprScope`,
-// `CleanupBranchScope`) live in LlvmBackend_impl.hpp beside the lane-G
-// machinery they re-express. Step P0.3 adds the type-directed ones: `rcKindOf`
+// `FullExprScope`, `CleanupBranchScope`) live in LlvmBackend_impl.hpp beside
+// the lane-G machinery they re-express; the retain and the release of a kind
+// are in RefCounting.hpp. Step P0.3 adds the type-directed ones: `rcKindOf`
 // (what a value of a type carries), `componentPlanOf` (`ComponentPlan`, the
 // managed leaves of an aggregate) and `emitPlanLeaves` (`LeafOp`).
 

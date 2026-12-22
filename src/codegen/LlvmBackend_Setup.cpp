@@ -3,6 +3,7 @@
 // contract clauses, generic member functions, static fields and their initialisation.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -6639,13 +6640,13 @@ void Emitter::emitEnumCastGuardThrow(llvm::Value* cond,
         // not to carry a section citation.
         llvm::Value* pre = lowerStringLiteral("\"enum cast: \"", false);
         llvm::Value* c1 = emitStringConcat(pre, num);
-        emitStringRelease(num);  // concat took its own +1 copy
+        refs_->emitStringRelease(num);  // concat took its own +1 copy
         llvm::Value* post = lowerStringLiteral(
             std::string("\" is not the underlying value of any declared "
                        "constant of enum '") + std::string(enumTy->name) +
             "'\"", false);
         msg = emitStringConcat(c1, post);
-        emitStringRelease(c1);
+        refs_->emitStringRelease(c1);
     }
     emitThrowBuiltinWithMessage("OverflowException", msg);
     builder_.SetInsertPoint(cont);
@@ -8046,7 +8047,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
                     declRet->primitive == sema::PrimitiveType::String &&
                     !isPlusOneStringProducer(ci.exprBody) &&
                     !returnedStringLocalOwnsPlusOne(ci.exprBody))
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
                 // fix #8537 (§28.9 / §8.6, v0.357): the expression-bodied
                 // `Object`/interface-returning twin (`F(x: string): Object
                 // => x;`).
@@ -10807,14 +10808,14 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
         // by-value path in lowerNew, whose string fields are borrows, §9).
         if (v->getType()->isPointerTy() && isStringStorageMember(m) &&
             !isPlusOneStringProducer(init))
-            emitStringRetain(v);
+            refs_->emitStringRetain(v);
         // fix #4965 (§4.6 / §28.9 / §14.1, v0.307): a bare-`T` field
         // initializer at `T = string` — the initializer is `T`-typed, so it is
         // never a recognised producer: always retain (a spurious retain only
         // leaks). The specialized disposer releases it.
         else if (v->getType()->isPointerTy() &&
                  isTypeParamStringStorageMember(m))
-            emitStringRetain(v);
+            refs_->emitStringRetain(v);
         // #429 (closure FIELD-STORE category) / §27.5 / §28.9: a CLASS closure
         // field / auto-property initializer gives the field its own reference,
         // like a later assignment. The field is calloc-zeroed (null) before
@@ -10858,7 +10859,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                 (srcTy && (isBoxableValueType(srcTy) || isNullableValueTy(srcTy))) ||
                 isUserMethodBoxReturnCall(init);
             if (!isProducer)
-                emitBoxRetain(v);
+                refs_->emitBoxRetain(v);
             // Record in boxStorageFields_ so disposal is armed. The field is
             // already in boxStorageFields_ from collectBoxStorageFields; this
             // re-insert is a no-op but makes it explicit.
@@ -11506,7 +11507,7 @@ void Emitter::emitBuiltinExceptionBaseArgs(
             // xmod_object_tostring_producer_residual_2867 test. Releasing is
             // only sound once the two modules agree on the layout.
             if (!isPlusOneStringProducer(args[0].value.get()))
-                emitStringRetain(msgVal);
+                refs_->emitStringRetain(msgVal);
             // message_ptr is at byte offset 8 — store directly via byte GEP.
             llvm::Value* msgSlot = builder_.CreateGEP(
                 i8Ty, obj, builder_.getInt64(kExcMsgOffset));
@@ -11534,7 +11535,7 @@ void Emitter::emitBuiltinExceptionBaseArgs(
                     // model as the Message above — and the direct-`new`
                     // built-in path retains here too.
                     if (!isPlusOneStringProducer(args[1].value.get()))
-                        emitStringRetain(pn);
+                        refs_->emitStringRetain(pn);
                     llvm::Value* pnSlot = builder_.CreateGEP(
                         i8Ty, obj,
                         builder_.getInt64(kExcParamOffset));
@@ -12720,9 +12721,9 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             // narrow #4834: §28.3 discharge of the argument-position boxes
             // queued above (normal edge only; a throw leaks them — safe).
             for (llvm::Value* b : chainArgBoxReleases)
-                emitBoxRelease(b);
+                refs_->emitBoxRelease(b);
             for (llvm::Value* cl : chainClosureArgs)
-                if (!protoUniformFn()) emitClosureRelease(cl);
+                if (!protoUniformFn()) refs_->emitClosureRelease(cl);
             // §28.3.11 K8.1 (v0.361): the chain call is the boundary of the
             // temps its arguments parked (no statement encloses it).
             chainRoot.close(ManagedValue{});
@@ -13932,7 +13933,7 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                         unwindTarget_ = savedBCUnwind;
                         if (!diverged_) {
                             for (llvm::Value* cl : baseClauseClosureArgs)
-                                if (!protoUniformFn()) emitClosureRelease(cl);
+                                if (!protoUniformFn()) refs_->emitClosureRelease(cl);
                             if (!baseClauseClosureArgs.empty() &&
                                 !disposeStack_.empty())
                                 consumeLastLambdaCapturedCells();
@@ -13985,7 +13986,7 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                                 const std::size_t slot = formalForArg(ai) + 1;
                                 if (slot >= args.size()) break;
                                 if (a.value && isPlusOneStringProducer(a.value.get()))
-                                    emitStringRelease(args[slot]);
+                                    refs_->emitStringRelease(args[slot]);
                             }
                         }
                         return;
@@ -15176,6 +15177,9 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
     // whose padding depends on an i64 member was measured short. See
     // setHostTargetLayout's comment in LlvmBackend.hpp for the full story.
     setHostTargetLayout(*module_);
+    refs_ = std::make_unique<RefCounting>(
+        IrContext{llvm_, *module_, builder_, module_->getDataLayout()},
+        runtime_, ctx_.diagnostics());
     types_ = std::make_unique<TypeInstantiator>();
     witnesses_ = std::make_unique<WitnessResolver>(
         ctx_, *types_, [this](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });

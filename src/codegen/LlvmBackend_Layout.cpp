@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -4460,7 +4461,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
     // whose descriptor matches) — releasing there would hand the caller a
     // dangling box.
     auto releaseFreshBoxTemp = [&] {
-        if (freshBoxTemp) emitBoxRelease(obj);
+        if (freshBoxTemp) refs_->emitBoxRelease(obj);
     };
     // fix #3090 (§12.7 / §8.6, v0.252): the operand's type AS LOWERED HERE. The
     // suppression above lowered a §12.7-narrowed identifier as its §8.6 box /
@@ -8503,7 +8504,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                 // local's reference; each later pass's cell takes its own.
                 // The frame gives back the previous pass's cell, and that
                 // cell's last holder gives back its value.
-                emitClosureRetain(builder_.CreateSelect(
+                refs_->emitClosureRetain(builder_.CreateSelect(
                     builder_.CreateICmpEQ(
                         old, llvm::ConstantPointerNull::get(ptrTy())),
                     llvm::ConstantPointerNull::get(ptrTy()),
@@ -9648,7 +9649,7 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
             !calleeMintedBareT &&
             !(body && (isPlusOneStringProducer(body) ||
                        returnedStringLocalOwnsPlusOne(body))))
-            emitStringRetain(result);
+            refs_->emitStringRetain(result);
         // fix-forward #10775 (§28.3 *Bare-type-parameter returns* row 5 /
         // clause 1 / §28.9, v0.363): the CLOSURE arm reads the same
         // `calleeMintedBareT` guard the string arm reads. At a FUNCTION-type
@@ -9656,7 +9657,7 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
         // return site, so a second mint here left every call through the
         // function value one reference over (a 64 B closure leak per object).
         else if (mint == ClosureResultMint::Closure && !calleeMintedBareT)
-            emitClosureRetain(result);
+            refs_->emitClosureRetain(result);
     }
     // fix #9721 (§27.6 / §14.1 / §28.9, v0.360) minted HERE the copy a
     // reference to a method that DECLARES a bare type-parameter result
@@ -11175,13 +11176,13 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         phi->addIncoming(result, objDispEnd);
         result = phi;
     }
-    for (llvm::Value* b : mrBoxesToRelease) emitBoxRelease(b);  // #5208
+    for (llvm::Value* b : mrBoxesToRelease) refs_->emitBoxRelease(b);  // #5208
     // fix #10477 / #10644 (§27.6 / §8.6 / §28.9, v0.361): the §8.6 box the
     // thunk minted for a PRIMITIVE or VALUE-BUILTIN receiver — an unbound
     // owned temporary, released when the call returns (the box never outlives
     // the thunk: the dispatch reads it and returns, and the boxed value's own
     // itable slot does not retain it).
-    if (recvBoxToRelease) emitBoxRelease(recvBoxToRelease);
+    if (recvBoxToRelease) refs_->emitBoxRelease(recvBoxToRelease);
     if (retTy->isVoidTy()) builder_.CreateRetVoid();
     else {
         if (mrRetPlan.kind != MrSlotAdapt::None)  // fix #5208 (§27.6)
@@ -11355,7 +11356,7 @@ llvm::Value* Emitter::makeObjectMemberThunk(const ast::MemberAccessExpr& ma,
     llvm::BasicBlock* strEnd = nullptr;
     if (fixedSlot == kToStringSlot) {
         strRes = recvInThunk;
-        emitStringRetain(strRes);
+        refs_->emitStringRetain(strRes);
         builder_.CreateBr(endBB);
         strEnd = builder_.GetInsertBlock();
     } else if (fixedSlot == kEqualsSlot) {
@@ -14518,5 +14519,15 @@ void Emitter::emitFieldWatermarkGuard(const ast::Expr& e, llvm::Value* val,
         "NullReferenceException");
 }
 
+void Emitter::emitCellSeedRetain(const llvm::AllocaInst* origSlot,
+                                 llvm::Value* seed) {
+    if (!origSlot) return;
+    auto it = cellSeedRetainSlots_.find(origSlot);
+    if (it == cellSeedRetainSlots_.end()) return;
+    if (it->second == CellSeedKind::Closure)
+        refs_->emitClosureRetain(seed);
+    else
+        refs_->emitStringRetain(seed);
+}
 
 }  // namespace bezel::codegen

@@ -1454,6 +1454,7 @@ bool isBuiltinEventRemoveHandlerArg(const ast::Expr* callee, std::size_t i,
 // the `sema::` qualification (there is no `using namespace bezel::sema;`
 // here).
 
+class RefCounting;
 class TypeInstantiator;
 class WitnessResolver;
 
@@ -1861,6 +1862,7 @@ private:
         unsigned spawnAdapter = 0;   // spawn.adapter$N
     } synthSeq_;
     llvm::IRBuilder<> builder_;
+    std::unique_ptr<RefCounting> refs_;
     // §28.2 v0.134 / issue #601: true when building in checked disposal mode.
     // When set, emitFunctionBody and ensurePropertyAccessorFn prepend a
     // disposed-flag test on every instance-member entry; emitDisposeAndReclaim
@@ -7169,42 +7171,6 @@ private:
                             {strObj});
     }
 
-    // #422: emit a call to bz_string_retain(s) — increments rc (no-op on a
-    // sentinel/literal or null). Used when a string is copied into a
-    // longer-lived location (field store, return handoff, collection insert).
-    void emitStringRetain(llvm::Value* s) {
-        if (!s) return;
-        auto* fn = runtime_.declare("bz_string_retain",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {s});
-    }
-
-    // #422: emit a call to bz_string_release(s) — decrements rc and frees at
-    // zero (no-op on a sentinel/literal or null). Used at scope-end release of a
-    // string local and on overwrite of a string slot.
-    void emitStringRelease(llvm::Value* s) {
-        if (!s) return;
-        builder_.CreateCall(stringReleaseFn(), {s});
-    }
-
-    // fix #10735 / #9543's ownership-machinery ratchet (v0.361): the module's
-    // ONE `bz_string_release` declaration, handed out WITHOUT a runtime-name
-    // literal at the call site. A .cpp that spells the name is a `raw_sites`
-    // site, and #9543's counts may only FALL — so a .cpp that must release a
-    // string asks the emitter for the declaration instead. `declare` returns
-    // the module's existing declaration, so the emitted call is the SAME one
-    // the wrapper emits (no behaviour change). The same shape as the box
-    // pair's `boxRetainFn_` / `boxReleaseFn_` members (#10219).
-    llvm::Function* stringReleaseFn() {
-        if (!stringReleaseFn_) {
-            stringReleaseFn_ = runtime_.declare("bz_string_release",
-                                                 llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        }
-        return stringReleaseFn_;
-    }
-    // The cached declaration (null until the first release asks for it).
-    llvm::Function* stringReleaseFn_ = nullptr;
-
     // fix #8648 (§17.5, §28.9, v0.357): a membership / search query over a
     // collection — `c.Contains(x)`, `x in c`, `c.IndexOf(x)`,
     // `c.LastIndexOf(x)`, `c.Remove(x)`, the separator of `string.Join` —
@@ -7217,12 +7183,7 @@ private:
     // borrowed `x` (a local, a field, a literal). The element type is not
     // consulted — the question is whose reference the QUERY is, and a
     // `string` asked of an `Array<Object>` is as much the query's own.
-    void releaseBorrowedStringQuery(const ast::Expr* query, llvm::Value* q) {
-        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
-        if (!query || !q || !q->getType()->isPointerTy()) return;
-        if (emittingDisposerBody_) return;
-        if (isPlusOneStringProducer(query)) emitStringRelease(q);
-    }
+    void releaseBorrowedStringQuery(const ast::Expr* query, llvm::Value* q);
 
     // fix #5244 / #5262 (§4.6 / §28.9, v0.313): is `pty` a `string` or
     // `string?` FORMAL — i.e. a by-value string parameter a #5262 pin
@@ -7306,36 +7267,11 @@ private:
     std::vector<llvm::Value*> emitBorrowedStringArgPins(
         const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>* argExprs,
-        const std::vector<sema::Symbol*>& formals, std::size_t argOffset) {
-            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
-        std::vector<llvm::Value*> pinned;
-        if (!argExprs) return pinned;
-        for (std::size_t fi = 0; fi < formals.size(); ++fi) {
-            const std::size_t ai = fi + argOffset;
-            if (ai >= args.size() || ai >= argExprs->size()) break;
-            auto* ps = dynamic_cast<const sema::ParameterSymbol*>(formals[fi]);
-            if (!ps || !ps->modifier.empty()) continue;
-            const sema::TypeRef* pty =
-                ps->resolvedDeclType
-                    ? ps->resolvedDeclType
-                    : (ps->declType ? ctx_.resolvedType(*ps->declType)
-                                    : nullptr);
-            if (!isStringPinFormalType(pty)) continue;
-            if (!args[ai] || !args[ai]->getType()->isPointerTy()) continue;
-            if (isPlusOneStringProducer((*argExprs)[ai])) continue;
-            if (dynamic_cast<const ast::StringLiteralExpr*>((*argExprs)[ai]))
-                continue;
-            emitStringRetain(args[ai]);
-            pinned.push_back(args[ai]);
-        }
-        return pinned;
-    }
+        const std::vector<sema::Symbol*>& formals, std::size_t argOffset);
 
     // fix #5244 / #5262: release a `emitBorrowedStringArgPins` vector on the
     // call's NORMAL-return edge.
-    void releaseBorrowedStringArgPins(const std::vector<llvm::Value*>& pins) {
-        for (llvm::Value* pv : pins) emitStringRelease(pv);
-    }
+    void releaseBorrowedStringArgPins(const std::vector<llvm::Value*>& pins);
 
     // fix-forward #5281 (§4.6 / §28.9, v0.313): the borrowed-string-argument pin
     // for a CLOSURE-CALL (bound method reference) invocation. Mirrors
@@ -7351,47 +7287,7 @@ private:
         const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>* argExprs,
         const std::vector<sema::TypeRef::FuncParam>& funcParams,
-        std::size_t argStartIndex) {
-        std::vector<llvm::Value*> pinned;
-        if (!argExprs) return pinned;
-        // argExprs[fi] maps to args[argStartIndex + fi].
-        // Check fi against argExprs->size() and ai against args.size().
-        for (std::size_t fi = 0; fi < funcParams.size(); ++fi) {
-            if (fi >= argExprs->size()) break;
-            const std::size_t ai = argStartIndex + fi;
-            if (ai >= args.size()) break;
-            if (!funcParams[fi].modifier.empty()) continue;
-            const sema::TypeRef* pty =
-                funcParams[fi].type
-                    ? resolveTypeParamRef(funcParams[fi].type)
-                    : nullptr;
-            if (!isStringPinFormalType(pty)) continue;
-            if (!args[ai] || !args[ai]->getType()->isPointerTy()) continue;
-            // fix #5441 (§4.6 / §28.9 / §28.3, v0.315): skip the pin for a
-            // string literal (static, never needs a pin) OR for an IdentifierExpr
-            // arg whose local is a +1 string producer (stringLocalCandidates_).
-            // For a producer-local, the scope-end release handles cleanup; adding
-            // a pin would double-release it.  For a direct +1 producer (not in
-            // stringLocalCandidates_), no scope-end release exists and the pin
-            // MUST be emitted to prevent the temporary from leaking.
-            // NOTE: argExprs[fi] (not argExprs[ai]) — argExprs has user args only,
-            // args[ai] has envPtr at index 0, so user args start at argStartIndex.
-            const ast::Expr* argE = (*argExprs)[fi];
-            bool isLit = dynamic_cast<const ast::StringLiteralExpr*>(argE);
-            bool isProdLocal = false;
-            if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(argE)) {
-                if (auto* sym = ctx_.exprSymbol(*id)) {
-                    isProdLocal = stringLocalCandidates_.count(
-                        static_cast<const void*>(sym->decl)) != 0;
-                }
-            }
-            if (!isLit && !isProdLocal) {
-                emitStringRetain(args[ai]);
-                pinned.push_back(args[ai]);
-            }
-        }
-        return pinned;
-    }
+        std::size_t argStartIndex);
 
     // fix #9883 / #10165 / #10166 / #10167 (§27.7.1, v0.361): a symbol that
     // is a pure function of `key`, `prefix` + `key` with every byte outside
@@ -7684,27 +7580,6 @@ private:
             "fnval.cell");
     }
 
-    // #422: emit a call to bz_closure_retain(c) — increments rc (no-op on null).
-    // Used when a closure is copied into a longer-lived location (not armed in
-    // this increment; provided for the symmetric retain-on-copy when it lands).
-    void emitClosureRetain(llvm::Value* c) {
-        if (!c) return;
-        auto* fn = runtime_.declare("bz_closure_retain",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {c});
-    }
-
-    // #422: emit a call to bz_closure_release(c) — decrements rc and, at zero,
-    // frees the env block then the cell (no-op on null). Captured values are
-    // borrows (§28.9), so this frees ONLY the cell + env, never a capture. Used
-    // at scope-end release of a non-escaping closure local.
-    void emitClosureRelease(llvm::Value* c) {
-        if (!c) return;
-        auto* fn = runtime_.declare("bz_closure_release",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        builder_.CreateCall(fn, {c});
-    }
-
     // ---- #9543 (§28.9, v0.361): uniform +1 function values ----
     // Every function-value slot (local, field, element, capture cell,
     // runtime handoff) and every return holds +1; a parameter is +0; a +1
@@ -7788,15 +7663,10 @@ private:
     }
     // The take of a function value into a slot that holds +1: a reference
     // no cleanup releases any more is adopted, any other is retained.
-    void retainFnValue(const ManagedValue& mv) {
-        if (mv.adopts()) return;
-        emitClosureRetain(mv.value());
-    }
+    void retainFnValue(const ManagedValue& mv);
     // The release of a function value the caller dropped: a parked temp is
     // released by its cleanup instead.
-    void releaseFnValue(const ManagedValue& mv) {
-        if (!mv.parked()) emitClosureRelease(mv.value());
-    }
+    void releaseFnValue(const ManagedValue& mv);
     // The arms of the last join a conditional built (`lowerConditional`):
     // the K8 temp of `lowerExpr` reads them for that join, at once.
     llvm::Value* joinPhi_ = nullptr;
@@ -7829,11 +7699,6 @@ private:
     void releaseSlot(llvm::Value* slotAddr, RcKind k,
                      const sema::TypeRef* slotTy,
                      const char* name = "slot.rel");
-    // Low level; the callers are the operations above and the cleanups.
-    void emitRetainValue(llvm::Value* v, RcKind k, const sema::TypeRef* ty);
-    void emitReleaseValue(llvm::Value* v, RcKind k, const sema::TypeRef* ty);
-    // A violated managed-value invariant: a compiler defect.
-    void managedValueDefect(const std::string& what);
 
     // ---- #9543 step P0.4 (§28.9, v0.363): result register, consumer mode,
     // census (design note 3.1 - 3.4) ----
@@ -8331,33 +8196,6 @@ private:
         bool close(const ManagedValue& keep);
     };
     // ----------------------------------------------------------------------
-
-    // #422 / §8.6 / §28.9: emit a call to bz_box_retain(b) — increments the box
-    // wrapper's rc (no-op on null). Provided for the symmetric retain-on-copy
-    // when it lands; not armed in this increment.
-    void emitBoxRetain(llvm::Value* b) {
-        if (!b) return;
-        auto* fn = runtime_.declare("bz_box_retain",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        boxRetainFn_ = fn;
-        builder_.CreateCall(fn, {b});
-    }
-
-    // #422 / #2960 / §8.6 / §28.9: emit a call to bz_box_release(b) —
-    // decrements the box wrapper's rc and, at zero, frees the wrapper (no-op on
-    // null). The boxed value is a value-type leaf, so this frees ONLY the
-    // wrapper. Emitted only when placement proves the current pointer is a box:
-    // for an initializer-only local that proof is its +1 producer; for a
-    // reassignable local it is the #2960 state bit updated at every known store.
-    // A class instance coerced to Object/interface records false and never reaches
-    // this helper.
-    void emitBoxRelease(llvm::Value* b) {
-        if (!b) return;
-        auto* fn = runtime_.declare("bz_box_release",
-                                    llvm::Type::getVoidTy(llvm_), {ptrTy()});
-        boxReleaseFn_ = fn;
-        builder_.CreateCall(fn, {b});
-    }
 
     // fix #1747 / §28.9 / §9.7 / §28.3: GEP every string storage member of
     // record `ts` at struct ADDRESS `recAddr` (the slot in a plain-`var`
@@ -15935,15 +15773,7 @@ private:
     // leak is the conservative direction; a UAF is not.
     llvm::Value* lowerUniversalEqualsDispatch(llvm::Value* recv,
                                               const ast::Expr& argExpr,
-                                              bool recvIsKnownBox) {
-        llvm::Value* mint = nullptr;
-        llvm::Value* other = lowerUniversalEqualsArg(argExpr, &mint);
-        if (!recv || !other) return nullptr;
-        llvm::Value* r = lowerObjectEquals(recv, other);
-        if (!r) return nullptr;
-        if (recvIsKnownBox && mint) emitBoxRelease(mint);  // null-safe (§28.9)
-        return r;
-    }
+                                              bool recvIsKnownBox);
 
     // fix #9793 (§28.3.11 / §28.9, v0.360): discharge the +1 of a FRESH owned
     // handle temporary passed as the argument of an identity `Equals` on a
@@ -24495,7 +24325,7 @@ private:
     SourceLocation callSiteLoc_{};
     // #9543 (design note step P0.1): the start of the full expression
     // currently open (scoped by FullExprScope), or `{}` outside one. Only
-    // consumer: managedValueDefect, so an invariant violation names the
+    // consumer: reportManagedValueDefect, so an invariant violation names the
     // statement whose lowering broke it.
     SourceLocation fullExprLoc_{};
 
@@ -28515,15 +28345,7 @@ private:
     // fix #9025 / #9039: mint the cell's reference to its seed `seed`, read
     // from the pre-boxing slot `origSlot`, if lowerLambda armed that slot.
     void emitCellSeedRetain(const llvm::AllocaInst* origSlot,
-                            llvm::Value* seed) {
-        if (!origSlot) return;
-        auto it = cellSeedRetainSlots_.find(origSlot);
-        if (it == cellSeedRetainSlots_.end()) return;
-        if (it->second == CellSeedKind::Closure)
-            emitClosureRetain(seed);
-        else
-            emitStringRetain(seed);
-    }
+                            llvm::Value* seed);
     // fix #2706 / §27.5 / §28.9 (v0.240): does this capture's cell need BOTH its
     // per-capture retain and its envdtor release suppressed? True iff
     //   (a) the capture is of a runtime-managed type the envdtor releases at all
@@ -29367,10 +29189,6 @@ private:
     // finalizeVtableTable(), after every body is lowered. A no-op unless
     // dispatchedBoxProducerModule_.
     void installGuardedBoxOps();
-    // The runtime box operations as declared by emitBoxRetain/emitBoxRelease
-    // (null until one is emitted); installGuardedBoxOps redirects their uses.
-    llvm::Function* boxRetainFn_ = nullptr;
-    llvm::Function* boxReleaseFn_ = nullptr;
 
     // fix #2760 (§8.6 / §28.9 / §23.3, v0.306): the PROPERTY analogue of
     // `boxReturnMethods_`, memoized per PropertySymbol. §28.9's *Accessor
@@ -35645,12 +35463,9 @@ private:
     // (lowerStringLocalReassign), §19.3 naming both runtime-managed kinds.
     llvm::AllocaInst* casePinSlotFor(const ast::Expr& target);
     llvm::MapVector<llvm::AllocaInst*, llvm::AllocaInst*> casePinSlots_;
-    // #10767 (§19.3 / §28.9, v0.361): one spelling of the retain, the release
-    // and the scope-end release (nulling the slot) of a runtime-managed
-    // reference of either kind §19.3 names — `string` (isStr) or a function
-    // value. Null-safe.
-    void emitRcRetain(llvm::Value* v, bool isStr);
-    void emitRcRelease(llvm::Value* v, bool isStr);
+    // #10767 (§19.3 / §28.9, v0.361): the scope-end release (nulling the slot)
+    // of a reference of either kind §19.3 names — `string` (isStr) or a
+    // function value.
     void armRcSlotRelease(std::vector<Disposal>& scope, llvm::AllocaInst* slot,
                           bool isStr);
     const sema::TypeRef* patternBindingType(const ast::BindingPattern* bp);

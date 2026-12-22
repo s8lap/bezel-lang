@@ -1,5 +1,6 @@
 #include <llvm/ADT/ScopeExit.h>
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 
 #include <set>
@@ -962,7 +963,7 @@ void Emitter::armAsyncObjectReturnPin(const ast::Node* declNode,
     builder_.CreateCondBr(builder_.CreateICmpNE(isFnval, builder_.getInt32(0)),
                           doBB, contBB);
     builder_.SetInsertPoint(doBB);
-    emitClosureRetain(v);
+    refs_->emitClosureRetain(v);
     builder_.CreateStore(v, pin);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);
@@ -1049,7 +1050,7 @@ Emitter::AsyncResultRef Emitter::emitAsyncObjectResultTake(
         llvm::BasicBlock::Create(llvm_, "fnvalres.taken", currentFn_);
     builder_.CreateCondBr(same, takeBB, contBB);
     builder_.SetInsertPoint(takeBB);
-    emitClosureRetain(v);
+    refs_->emitClosureRetain(v);
     builder_.CreateStore(v, taken);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);
@@ -1968,7 +1969,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             if (it == paramSlots_.end() || !it->second) continue;
             llvm::Value* v =
                 builder_.CreateLoad(ptrTy(), it->second, "async.pinparam");
-            emitStringRetain(v);
+            refs_->emitStringRetain(v);
             // Record the frame capture field holding this parameter, so
             // emitAsyncStringParamRelease drops the SAME value at teardown.
             // The capture list is `this` followed by the params, in the order
@@ -2024,7 +2025,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 builder_.CreateStructGEP(frame.structTy, st, fieldIdx);
             llvm::Value* cl =
                 builder_.CreateLoad(ptrTy(), fptr, "async.clcap");
-            emitClosureRetain(cl);
+            refs_->emitClosureRetain(cl);
             asyncClosurePinFields_.push_back(fieldIdx);
         }
         // fix #7841 (§30.1, §26.7, §28.9, v0.355): the same hold for the
@@ -2045,7 +2046,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 if (fi >= frame.structTy->getNumElements() ||
                     !frame.structTy->getElementType(fi)->isPointerTy())
                     break;
-                emitStringRetain(builder_.CreateLoad(
+                refs_->emitStringRetain(builder_.CreateLoad(
                     ptrTy(), builder_.CreateStructGEP(frame.structTy, st, fi),
                     "async.pinthis"));
                 asyncStringPinFields_.push_back(
@@ -4521,7 +4522,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 builder_.CreateStructGEP(stateStructTy, st, fieldIdx);
             llvm::Value* cl =
                 builder_.CreateLoad(ptrTy(), fptr, "asynciter.clcap");
-            emitClosureRetain(cl);
+            refs_->emitClosureRetain(cl);
         }
         // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): the string twin of the
         // closure retain above (the sync iterator's construction retain,
@@ -4537,7 +4538,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             unsigned fieldIdx = frame.captureStart + (unsigned)ci;
             llvm::Value* fptr =
                 builder_.CreateStructGEP(stateStructTy, st, fieldIdx);
-            emitStringRetain(
+            refs_->emitStringRetain(
                 builder_.CreateLoad(ptrTy(), fptr, "asynciter.strcap"));
         }
         builder_.CreateRet(st);
@@ -5650,7 +5651,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 llvm::Value* fptr =
                     builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
                 llvm::Value* cl = builder_.CreateLoad(ptrTy(), fptr, "aitc.cl");
-                emitClosureRelease(cl);   // null-safe
+                refs_->emitClosureRelease(cl);   // null-safe
             }
             // fix #7798 (§28.9 / §29.4 / §30.7, v0.350): drop THIS frame's +1
             // on each string capture, paired 1:1 with the
@@ -5663,7 +5664,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                 unsigned fieldIdx = frame.captureStart + (unsigned)i;
                 llvm::Value* fptr =
                     builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
-                emitStringRelease(
+                refs_->emitStringRelease(
                     builder_.CreateLoad(ptrTy(), fptr, "aits.str"));
             }
             // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): the frame's own
@@ -5818,9 +5819,9 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             llvm::Value* held =
                                 builder_.CreateLoad(ptrTy(), fptr, "fref.held");
                             if (ac.disposal.stringRelease)
-                                emitStringRelease(held);
+                                refs_->emitStringRelease(held);
                             else
-                                emitClosureRelease(held);
+                                refs_->emitClosureRelease(held);
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else if (ac.kind == IterCleanup::Kind::CellRelease) {
@@ -7221,7 +7222,7 @@ void Emitter::emitAsyncStringParamRelease(llvm::Value* self) {
         llvm::Value* v = builder_.CreateLoad(ptrTy(), fptr, "aspin.arg");
         // null-safe by construction: §28.9's bz_string_release is a no-op on
         // null, which is also what makes a `string?` formal safe to pin.
-        emitStringRelease(v);
+        refs_->emitStringRelease(v);
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
     }
 }
@@ -7252,7 +7253,7 @@ void Emitter::emitAsyncClosureParamRelease(llvm::Value* self) {
         // null-safe by construction: §28.9's bz_closure_release is a no-op on
         // null, which is also what makes a nullable function-typed formal safe
         // to hold.
-        emitClosureRelease(v);
+        refs_->emitClosureRelease(v);
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
     }
 }

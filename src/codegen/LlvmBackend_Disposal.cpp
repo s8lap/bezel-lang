@@ -1,4 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ManagedValueDefect.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -2612,7 +2614,7 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             llvm::Value* addr = builder_.CreateStructGEP(sst, currentThis_, idx,
                                                          "strf.addr");
             llvm::Value* val = builder_.CreateLoad(ptrTy(), addr, "strf.val");
-            emitStringRelease(val);
+            refs_->emitStringRelease(val);
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
         }
     }
@@ -2649,7 +2651,7 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             llvm::Value* addr = builder_.CreateStructGEP(cst, currentThis_, idx,
                                                          "clf.addr");
             llvm::Value* val = builder_.CreateLoad(ptrTy(), addr, "clf.val");
-            emitClosureRelease(val);
+            refs_->emitClosureRelease(val);
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), addr);
         }
     }
@@ -2695,7 +2697,7 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
             if (dynBox)
                 emitObjectSlotBoxOp(val, /*retain=*/false);
             else if (!dynFnval)
-                emitBoxRelease(val);
+                refs_->emitBoxRelease(val);
             // fix #9061 (§28.9, v0.359): the field's own reference to a
             // function value it holds (see dynFnvalStorageFields_).
             if (dynFnval) emitObjectSlotFnvalOp(val, /*retain=*/false);
@@ -3914,7 +3916,7 @@ llvm::BasicBlock* Emitter::closureArgUnwindCleanup(
     auto* cleanupBB =
         llvm::BasicBlock::Create(llvm_, "clarg.throw.cleanup", currentFn_);
     builder_.SetInsertPoint(cleanupBB);
-    for (llvm::Value* cl : closures) emitClosureRelease(cl);  // null-safe
+    for (llvm::Value* cl : closures) refs_->emitClosureRelease(cl);  // null-safe
     builder_.CreateBr(enclosingUnwind);
     if (savedInsert) builder_.SetInsertPoint(savedInsert);
     return cleanupBB;
@@ -4003,7 +4005,7 @@ llvm::BasicBlock* Emitter::stringPinArgUnwindCleanup(
     auto* cleanupBB =
         llvm::BasicBlock::Create(llvm_, "strpin.throw.cleanup", currentFn_);
     builder_.SetInsertPoint(cleanupBB);
-    for (llvm::Value* pv : pins) emitStringRelease(pv);  // null-safe (§28.9)
+    for (llvm::Value* pv : pins) refs_->emitStringRelease(pv);  // null-safe (§28.9)
     builder_.CreateBr(enclosingUnwind);
     if (savedInsert) builder_.SetInsertPoint(savedInsert);
     return cleanupBB;
@@ -4573,8 +4575,8 @@ void Emitter::emitObjectSlotFnvalOp(llvm::Value* obj, bool retain) {
     builder_.CreateCondBr(builder_.CreateICmpNE(isFnval, builder_.getInt32(0)),
                           opBB, contBB);
     builder_.SetInsertPoint(opBB);
-    if (retain) emitClosureRetain(obj);
-    else emitClosureRelease(obj);
+    if (retain) refs_->emitClosureRetain(obj);
+    else refs_->emitClosureRelease(obj);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);
 }
@@ -5683,9 +5685,11 @@ void Emitter::emitValueLikeChoiceActiveCaseStrRelease(
             llvm::Value* strPtr = builder_.CreateExtractValue(
                 casePayload, {c->slot}, "vlcsr.str.field");
             if (retain)
-                emitRetainValue(strPtr, RcKind::String, c->type);  // fix #6170 step 2
+                refs_->emitRetainValue(strPtr, RcKind::String, c->type,
+                                       fullExprLoc_);  // fix #6170 step 2
             else
-                emitReleaseValue(strPtr, RcKind::String, c->type);
+                refs_->emitReleaseValue(strPtr, RcKind::String, c->type,
+                                        fullExprLoc_);
         }
         builder_.CreateBr(joinBB);
     }
@@ -6247,8 +6251,8 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
     auto leaf = [&](llvm::Value* leafAddr, const sema::TypeRef* t,
                     const std::string& valName) {
         if (retain)
-            emitRetainValue(builder_.CreateLoad(ptrTy(), leafAddr, valName), k,
-                            t);
+            refs_->emitRetainValue(builder_.CreateLoad(ptrTy(), leafAddr, valName),
+                                   k, t, fullExprLoc_);
         else
             releaseSlot(leafAddr, k, t, valName.c_str());
     };
@@ -7125,7 +7129,7 @@ void Emitter::disposeFreshNewStringReceiverTemp(
     // literal receivers are null-safely released by `bz_string_release`
     // anyway, but the guard keeps the IR shape identical to the class twin.
     if (!recvPtr->getType()->isPointerTy()) return;
-    emitStringRelease(recvPtr);
+    refs_->emitStringRelease(recvPtr);
 }
 
 
@@ -10089,7 +10093,7 @@ void Emitter::emitDrainedEntryDischarge(llvm::Value* slotAddr,
             builder_.CreateStructGEP(entStTy, slotAddr, 0, "de.key.ptr");
         llvm::Value* keyPtr =
             builder_.CreateLoad(ptrTy(), keyFldPtr, "de.key");
-        emitStringRelease(keyPtr);
+        refs_->emitStringRelease(keyPtr);
         builder_.CreateStore(
             llvm::ConstantPointerNull::get(ptrTy()), keyFldPtr);
     }
@@ -13081,7 +13085,7 @@ void Emitter::emitIterDisposeK8SpillSlot(llvm::Value* self,
     // #10767 (§19.3 / §28.9 / §29.7, v0.361): a case binding's pin holds a
     // runtime-managed reference, not an object (pinFnCaseArmBindings).
     if (d.stringRelease || d.closureRelease)
-        emitRcRelease(obj, d.stringRelease);
+        refs_->emitRcRelease(obj, d.stringRelease);
     else
         emitDisposeAndReclaim(obj);
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
@@ -13152,7 +13156,7 @@ void Emitter::emitIterDisposeBoxSpillSlot(llvm::Value* self,
     builder_.SetInsertPoint(dispBB);
     // §8.6 / §28.9: the box is runtime-managed — `bz_box_release` drops the
     // wrapper's reference and frees it at zero (null-safe).
-    emitBoxRelease(box);
+    refs_->emitBoxRelease(box);
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(contBB);
@@ -13176,7 +13180,7 @@ void Emitter::flushK8RecvTemps() {
         // user extension call (`deferExtStringReceiverReleaseToK8`). Released
         // and nulled; the registered `stringRelease` entry then reads null.
         if (t.stringRelease) {
-            emitStringRelease(
+            refs_->emitStringRelease(
                 builder_.CreateLoad(ptrTy(), t.slot, "k8recv.str"));
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                  t.slot);
@@ -13491,7 +13495,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // which is not a holder, and release the value there.
             if (cellVars_.count(it->slot)) continue;
             llvm::Value* s = builder_.CreateLoad(ptrTy(), it->slot, "str.rel");
-            emitStringRelease(s);
+            refs_->emitStringRelease(s);
             // fix #2641 / §22.4 / §22.3: an inline `out var` recipient's slot is
             // read back after this release — the next loop iteration's callee
             // store through the hidden `out` reference loads it to release what
@@ -13532,7 +13536,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                     pre->second->getAllocatedType()->isPointerTy()) {
                     // An `out var` recipient whose cells each took their
                     // own reference: the slot gives back the one it kept.
-                    emitClosureRelease(builder_.CreateLoad(
+                    refs_->emitClosureRelease(builder_.CreateLoad(
                         ptrTy(), pre->second, "fn.preslot"));
                     builder_.CreateStore(
                         llvm::ConstantPointerNull::get(ptrTy()), pre->second);
@@ -13546,7 +13550,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                         builder_.CreateICmpEQ(cell, nullp, "fn.cell.unset");
                     llvm::Value* inSlot = builder_.CreateLoad(
                         ptrTy(), pre->second, "fn.preslot");
-                    emitClosureRelease(
+                    refs_->emitClosureRelease(
                         builder_.CreateSelect(unset, inSlot, nullp));
                     // Either way the slot no longer holds a reference: a
                     // callee `out` store on the next pass must not see one.
@@ -13558,7 +13562,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 continue;
             }
             llvm::Value* c = builder_.CreateLoad(ptrTy(), it->slot, "cl.rel");
-            emitClosureRelease(c);
+            refs_->emitClosureRelease(c);
             // fix #9551 (§22.4 / §28.9, v0.360): an inline `out var`
             // recipient's slot is read back after this release — the next
             // loop iteration's callee store loads it to release what it
@@ -13642,7 +13646,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 }
                 llvm::Value* keyVal =
                     builder_.CreateLoad(ptrTy(), keyAddr, "dictek.val");
-                emitStringRelease(keyVal);
+                refs_->emitStringRelease(keyVal);
                 builder_.CreateStore(
                     llvm::ConstantPointerNull::get(ptrTy()), keyAddr);
             }
@@ -13688,7 +13692,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 }
                 llvm::Value* valVal =
                     builder_.CreateLoad(ptrTy(), valAddr, "dictev.val");
-                emitStringRelease(valVal);
+                refs_->emitStringRelease(valVal);
                 builder_.CreateStore(
                     llvm::ConstantPointerNull::get(ptrTy()), valAddr);
             }
@@ -13730,7 +13734,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                         st, it->dictEntryForVarSlot, 0, "def.key.addr");
                     llvm::Value* keyVal =
                         builder_.CreateLoad(ptrTy(), keyAddr, "def.key.val");
-                    emitStringRelease(keyVal);
+                    refs_->emitStringRelease(keyVal);
                 }
             }
             // Free the remaining per-key snapshot boxes at [idx, cnt) — the
@@ -13800,7 +13804,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             if (!it->boxReleaseState) {
                 llvm::Value* b =
                     builder_.CreateLoad(ptrTy(), it->slot, "box.rel");
-                emitBoxRelease(b);
+                refs_->emitBoxRelease(b);
                 // fix #8444 (§28.9, v0.357): a box-borrow PIN slot outlives
                 // one activation of its scope (a loop body re-enters it), and
                 // a later exit may run this release on a path that never
@@ -13822,7 +13826,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             builder_.SetInsertPoint(releaseBB);
             llvm::Value* b =
                 builder_.CreateLoad(ptrTy(), it->slot, "box.rel");
-            emitBoxRelease(b);
+            refs_->emitBoxRelease(b);
             builder_.CreateStore(builder_.getFalse(), it->boxReleaseState);
             builder_.CreateBr(contBB);
             builder_.SetInsertPoint(contBB);
@@ -13846,7 +13850,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             if (!it->objectStringReleaseState) {
                 llvm::Value* s = builder_.CreateLoad(
                     ptrTy(), it->slot, "ostr.rel");
-                emitStringRelease(s);
+                refs_->emitStringRelease(s);
                 continue;
             }
             llvm::Value* armed = builder_.CreateLoad(
@@ -13860,7 +13864,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             builder_.SetInsertPoint(releaseBB);
             llvm::Value* s = builder_.CreateLoad(
                 ptrTy(), it->slot, "ostr.rel");
-            emitStringRelease(s);
+            refs_->emitStringRelease(s);
             builder_.CreateStore(builder_.getFalse(),
                                  it->objectStringReleaseState);
             builder_.CreateBr(contBB);
@@ -13966,7 +13970,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                     // bz_string_release is a no-op on null; the null store
                     // keeps a pass reached again (a loop's next iteration
                     // unwinding before the bind) from releasing twice.
-                    emitStringRelease(
+                    refs_->emitStringRelease(
                         builder_.CreateLoad(ptrTy(), gep, "res.held"));
                     builder_.CreateStore(
                         llvm::ConstantPointerNull::get(ptrTy()), gep);
@@ -13998,7 +14002,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                         hit = hit ? builder_.CreateOr(hit, eq) : eq;
                     }
                     // bz_string_release is a no-op on null.
-                    emitStringRelease(builder_.CreateSelect(
+                    refs_->emitStringRelease(builder_.CreateSelect(
                         hit, sv, llvm::ConstantPointerNull::get(ptrTy()),
                         "res.slot.own"));
                 }
@@ -14038,9 +14042,9 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 if (it->capturedCellContentBox)
                     emitObjectSlotBoxOp(v, /*retain=*/false);
                 else if (it->capturedCellContentString)
-                    emitStringRelease(v);
+                    refs_->emitStringRelease(v);
                 else
-                    emitClosureRelease(v);
+                    refs_->emitClosureRelease(v);
             };
             // fix #9696 (§28.9, §27.5, v0.360): registered at the declaration
             // and not yet boxed - no capture site has been lowered, so the
@@ -14180,7 +14184,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                             st, structPtr, 0, "dictek.addr");
                         llvm::Value* keyVal = builder_.CreateLoad(
                             ptrTy(), keyAddr, "dictek.val");
-                        emitStringRelease(keyVal);
+                        refs_->emitStringRelease(keyVal);
                     }
                 }
             }
@@ -16550,7 +16554,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                             st, cellTyped, 0, "dictek.deferred.addr");
                         llvm::Value* keyVal = builder_.CreateLoad(
                             ptrTy(), keyAddr, "dictek.deferred.val");
-                        emitStringRelease(keyVal);
+                        refs_->emitStringRelease(keyVal);
                         builder_.CreateBr(contBB);
                         builder_.SetInsertPoint(contBB);
                     } else {
@@ -16559,7 +16563,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                             st, d.slot, 0, "dictek.deferred.addr");
                         llvm::Value* keyVal = builder_.CreateLoad(
                             ptrTy(), keyAddr, "dictek.deferred.val");
-                        emitStringRelease(keyVal);
+                        refs_->emitStringRelease(keyVal);
                     }
                 }
             }
@@ -17487,7 +17491,7 @@ void Emitter::laneEEmitReturnTake(const ast::ReturnStmt* rs, llvm::Value* v) {
         if (laneEReturnPlan(currentMethod_) != LaneEPlan::Keep) return;
         if (const sema::TypeRef* rt = laneERetTy_[currentMethod_])
             laneEForEachFnCell(v, rt, nullptr,
-                               [&](llvm::Value* c) { emitClosureRetain(c); });
+                               [&](llvm::Value* c) { refs_->emitClosureRetain(c); });
         return;
     }
     const sema::TypeRef* rt = it->second.retTy;
@@ -17495,10 +17499,10 @@ void Emitter::laneEEmitReturnTake(const ast::ReturnStmt* rs, llvm::Value* v) {
     const LaneEReturnAction& act = it->second;
     if (act.takeAll)
         laneEForEachFnCell(v, rt, nullptr,
-                           [&](llvm::Value* c) { emitClosureRetain(c); });
+                           [&](llvm::Value* c) { refs_->emitClosureRetain(c); });
     else if (!act.takeMembers.empty())
         laneEForEachFnCell(v, rt, &act.takeMembers,
-                           [&](llvm::Value* c) { emitClosureRetain(c); });
+                           [&](llvm::Value* c) { refs_->emitClosureRetain(c); });
     if (act.withSrcLocal && !act.withSrcReleaseMembers.empty()) {
         // The source local's own scope-end release (if the escape walk ever
         // admitted it) would also drop these cells: then do nothing here.
@@ -17513,7 +17517,7 @@ void Emitter::laneEEmitReturnTake(const ast::ReturnStmt* rs, llvm::Value* v) {
             if (llvm::StructType* st = recordStruct(rt->declaration))
                 sv = builder_.CreateLoad(st, sv, "lanee.src");
         laneEForEachFnCell(sv, rt, &act.withSrcReleaseMembers,
-                           [&](llvm::Value* c) { emitClosureRelease(c); });
+                           [&](llvm::Value* c) { refs_->emitClosureRelease(c); });
     }
 }
 
@@ -17539,13 +17543,13 @@ void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
                          !smStateStruct_;
     laneEForEachFnCell(v, rt, only, [&](llvm::Value* c) {
         if (!canHold) {
-            emitClosureRelease(c);  // the take given straight back: base
+            refs_->emitClosureRelease(c);  // the take given straight back: base
             return;
         }
         llvm::AllocaInst* slot = allocCleanupSlot();
         // A slot re-entered (a loop with no scope of its own) gives back the
         // previous take first.
-        emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "lanee.old"));
+        refs_->emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "lanee.old"));
         builder_.CreateStore(c, slot);
         Disposal d{slot, nullptr};
         d.closureRelease = true;
@@ -17568,8 +17572,10 @@ void Emitter::laneETakeCallResult(const ast::CallExpr& call, llvm::Value* v) {
 // registration (a loop condition) drops the previous iteration's value first.
 CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k, bool* adopt) {
     if (k != RcKind::Closure) {
-        managedValueDefect("a cleanup of a kind other than a function value "
-                           "is pushed before its migration step");
+        reportManagedValueDefect(
+            ctx_.diagnostics(), fullExprLoc_,
+            "a cleanup of a kind other than a function value "
+            "is pushed before its migration step");
         return {};
     }
     if (!v || !v->getType()->isPointerTy() || !currentFn_) return {};
@@ -17582,11 +17588,13 @@ CleanupHandle Emitter::pushCleanup(llvm::Value* v, RcKind k, bool* adopt) {
     // Design note 5 rule 6: a full expression no statement encloses opens a
     // root cleanup scope (`RootCleanupScope`), so a cleanup always has one.
     if (disposeStack_.empty()) {
-        managedValueDefect("a cleanup is pushed where no scope is open");
+        reportManagedValueDefect(
+            ctx_.diagnostics(), fullExprLoc_,
+            "a cleanup is pushed where no scope is open");
         return {};
     }
     llvm::AllocaInst* slot = allocCleanupSlot();
-    emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
+    refs_->emitClosureRelease(builder_.CreateLoad(ptrTy(), slot, "proto.tmp.prev"));
     builder_.CreateStore(v, slot);
     CleanupHandle h;
     h.id = cleanupLedger_.push();
@@ -17620,17 +17628,13 @@ void Emitter::emitFullExprCleanups(std::size_t mark) {
     protoFnTemps_.resize(mark);
 }
 
-void Emitter::managedValueDefect(const std::string& what) {
-    ctx_.diagnostics().report(
-        Severity::Error, fullExprLoc_,
-        "internal: managed-value invariant violated: " + what + " (#9543)");
-}
-
 void Emitter::deactivateCleanup(const CleanupHandle& h) {
     if (!h.valid()) return;
     // Invariant 4 of design note 2.4: forward at most once.
     if (!cleanupLedger_.forward(h.id)) {
-        managedValueDefect("a cleanup is forwarded twice");
+        reportManagedValueDefect(
+            ctx_.diagnostics(), fullExprLoc_,
+            "a cleanup is forwarded twice");
         return;
     }
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), h.slot);
@@ -17640,7 +17644,9 @@ llvm::Value* Emitter::borrow(const ManagedValue& mv) {
     if (mv.isOwned()) {
         const CleanupHandle& h = mv.cleanup();
         if (h.valid() && !cleanupLedger_.active(h.id))
-            managedValueDefect("a forwarded value is borrowed");
+            reportManagedValueDefect(
+                ctx_.diagnostics(), fullExprLoc_,
+                "a forwarded value is borrowed");
     }
     return mv.value();
 }
@@ -17654,7 +17660,8 @@ llvm::Value* Emitter::forward(const ManagedValue& mv) {
         break;
     case Ownership::Borrowed:
         // A reference no cleanup releases any more is adopted.
-        if (!mv.adopts()) emitRetainValue(mv.value(), mv.kind(), nullptr);
+        if (!mv.adopts()) refs_->emitRetainValue(mv.value(), mv.kind(),
+                                                 nullptr, fullExprLoc_);
         break;
     }
     return mv.value();
@@ -17670,60 +17677,24 @@ void Emitter::retainForSlot(llvm::Value* slotAddr, const ManagedValue& mv,
         ? builder_.CreateLoad(ptrTy(), slotAddr, oldName)
         : nullptr;
     builder_.CreateStore(forward(mv), slotAddr);
-    if (old) emitReleaseValue(old, mv.kind(), slotTy);
+    if (old) refs_->emitReleaseValue(old, mv.kind(), slotTy, fullExprLoc_);
 }
 
 void Emitter::releaseSlot(llvm::Value* slotAddr, RcKind k,
                           const sema::TypeRef* slotTy, const char* name) {
     if (!slotAddr || k == RcKind::None) return;
-    emitReleaseValue(builder_.CreateLoad(ptrTy(), slotAddr, name), k, slotTy);
+    refs_->emitReleaseValue(builder_.CreateLoad(ptrTy(), slotAddr, name), k,
+                            slotTy, fullExprLoc_);
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slotAddr);
 }
 
-void Emitter::emitRetainValue(llvm::Value* v, RcKind k,
-                              const sema::TypeRef* ty) {
-    (void)ty;
-    switch (k) {
-    case RcKind::None:
-        return;
-    case RcKind::String:
-        emitStringRetain(v);
-        return;
-    case RcKind::Closure:
-        emitClosureRetain(v);
-        return;
-    case RcKind::Box:
-        emitBoxRetain(v);
-        return;
-    case RcKind::ObjectView:
-    case RcKind::Aggregate:
-        break;
-    }
-    managedValueDefect("a retain of an Object view or an aggregate is "
-                       "emitted before its migration step");
+void Emitter::retainFnValue(const ManagedValue& mv) {
+    if (mv.adopts()) return;
+    refs_->emitClosureRetain(mv.value());
 }
 
-void Emitter::emitReleaseValue(llvm::Value* v, RcKind k,
-                               const sema::TypeRef* ty) {
-    (void)ty;
-    switch (k) {
-    case RcKind::None:
-        return;
-    case RcKind::String:
-        emitStringRelease(v);
-        return;
-    case RcKind::Closure:
-        emitClosureRelease(v);
-        return;
-    case RcKind::Box:
-        emitBoxRelease(v);
-        return;
-    case RcKind::ObjectView:
-    case RcKind::Aggregate:
-        break;
-    }
-    managedValueDefect("a release of an Object view or an aggregate is "
-                       "emitted before its migration step");
+void Emitter::releaseFnValue(const ManagedValue& mv) {
+    if (!mv.parked()) refs_->emitClosureRelease(mv.value());
 }
 
 // The normal end of a root cleanup scope (design note 5 rule 6): release
@@ -17732,8 +17703,9 @@ bool Emitter::RootCleanupScope::close(const ManagedValue& keep) {
     if (!open) return false;
     open = false;
     if (e.disposeStack_.size() != 1) {
-        e.managedValueDefect("a root cleanup scope is not the only scope at "
-                             "its end");
+        reportManagedValueDefect(
+            e.ctx_.diagnostics(), e.fullExprLoc_,
+            "a root cleanup scope is not the only scope at its end");
         return false;
     }
     std::vector<Disposal>& scope = e.disposeStack_.back();
@@ -18434,7 +18406,7 @@ void Emitter::retainReturnedSlotsIdenticalToStringParams(const ast::Expr* src,
         }
         if (!hit) continue;
         // bz_string_retain is a no-op on null (and on a literal).
-        emitStringRetain(builder_.CreateSelect(
+        refs_->emitStringRetain(builder_.CreateSelect(
             hit, slot, llvm::ConstantPointerNull::get(ptrTy()),
             "ret.slot.own"));
     }
@@ -18481,7 +18453,7 @@ void Emitter::releaseResultSlotsIdenticalTo(
         const std::vector<llvm::Value*>* andAlso) {
     for (llvm::Value* own : resultSlotsIdenticalTo(v, args, andAlso))
         if (!llvm::isa<llvm::ConstantPointerNull>(own))
-            emitStringRelease(own);
+            refs_->emitStringRelease(own);
 }
 
 const ast::Expr* Emitter::resultIdentityDiscardCandidate(
@@ -18573,7 +18545,7 @@ void Emitter::ResultIdentityDiscardScope::finish(llvm::Value* v) {
             llvm::Value* gep = em.builder_.CreateGEP(
                 sty, shadow,
                 {em.builder_.getInt32(0), em.builder_.getInt32(i)});
-            em.emitStringRelease(
+            em.refs_->emitStringRelease(
                 em.builder_.CreateLoad(em.ptrTy(), gep, "res.held.old"));
             em.builder_.CreateStore(held[i], gep);
         }
@@ -18776,7 +18748,7 @@ void Emitter::retainGenericThunkResultIdentity(const sema::MethodSymbol* ms,
             llvm::Value* eq = builder_.CreateICmpEQ(slot, a, "ret.slot.isarg");
             hit = hit ? builder_.CreateOr(hit, eq) : eq;
         }
-        emitStringRetain(builder_.CreateSelect(
+        refs_->emitStringRetain(builder_.CreateSelect(
             hit, slot, llvm::ConstantPointerNull::get(ptrTy()),
             "ret.slot.own"));
     }

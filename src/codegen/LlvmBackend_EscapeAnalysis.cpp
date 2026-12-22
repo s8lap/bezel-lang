@@ -6,6 +6,7 @@
 // emits IR goes to the lowering of its construct instead.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -3511,7 +3512,7 @@ void Emitter::closureRefFormalForwardBackstop(
                 mayWrite = refFormalMayWriteMethod(ctx_, callee, calleeIdx,
                                                    isMainModule_);
             if (mayWrite)
-                emitClosureRetain(builder_.CreateLoad(
+                refs_->emitClosureRetain(builder_.CreateLoad(
                     ptrTy(), addr, "recfn.refarg.own"));
         }
     }
@@ -3533,7 +3534,7 @@ void Emitter::closureRefFormalForwardBackstop(
     const bool calleeFires = callee && isFnRefAliasFormal(callee, calleeIdx);
     if (ownerFires == calleeFires) return;
     if (calleeFires) {
-        emitClosureRetain(
+        refs_->emitClosureRetain(
             builder_.CreateLoad(ptrTy(), addr, "clrp.fwd.borrow"));
         return;
     }
@@ -4436,7 +4437,7 @@ void Emitter::retainAssignedStringParams(
     for (const sema::Symbol* sym : assigned) {
         llvm::AllocaInst* slot = paramSlots_[const_cast<sema::Symbol*>(sym)];
         if (!slot) continue;
-        emitStringRetain(builder_.CreateLoad(ptrTy(), slot, "str.parm"));
+        refs_->emitStringRetain(builder_.CreateLoad(ptrTy(), slot, "str.parm"));
         retainedSet.insert(sym);
         // fix #5253 (§28.9, v0.313): the slot now owns exactly one reference
         // (the retain above, kept balanced by every drop-on-overwrite write).
@@ -4467,7 +4468,7 @@ void Emitter::retainAssignedStringParams(
                        ? ctx_.resolvedType(*setterValueAnchor->type)
                        : nullptr);
         if (isStringTypeRefNonNull(vty))
-            emitStringRetain(
+            refs_->emitStringRetain(
                 builder_.CreateLoad(ptrTy(), valueSlot, "str.value"));
     }
 }
@@ -4795,7 +4796,7 @@ void Emitter::retainAssignedClosureParams(
     for (const sema::Symbol* sym : assigned) {
         llvm::AllocaInst* slot = paramSlots_[const_cast<sema::Symbol*>(sym)];
         if (!slot) continue;
-        emitClosureRetain(builder_.CreateLoad(ptrTy(), slot, "clo.parm"));
+        refs_->emitClosureRetain(builder_.CreateLoad(ptrTy(), slot, "clo.parm"));
         // fix #9039: record the frame's +1 so a capture of this parameter
         // knows its cell inherits a reference (isOwnedClosureParamSlot).
         retainedClosureParams_[currentFn_].insert(sym);

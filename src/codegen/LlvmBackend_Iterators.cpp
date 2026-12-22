@@ -1,5 +1,6 @@
 #include <llvm/ADT/ScopeExit.h>
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 
 #include <set>
@@ -2496,7 +2497,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             llvm::Value* fptr =
                 builder_.CreateStructGEP(frame.structTy, st, fieldIdx);
             llvm::Value* cl = builder_.CreateLoad(ptrTy(), fptr, "iter.clcap");
-            emitClosureRetain(cl);
+            refs_->emitClosureRetain(cl);
         }
         // fix #7798 (§28.9 / §29.3 / §29.4, v0.350): the string twin of the
         // closure retain above. A plain `string` parameter (or the `this` of
@@ -2518,7 +2519,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
             unsigned fieldIdx = frame.captureStart + (unsigned)ci;
             llvm::Value* fptr =
                 builder_.CreateStructGEP(frame.structTy, st, fieldIdx);
-            emitStringRetain(
+            refs_->emitStringRetain(
                 builder_.CreateLoad(ptrTy(), fptr, "iter.strcap"));
         }
         // Return the state struct (as ptr)
@@ -3681,7 +3682,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 llvm::Value* fptr =
                     builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
                 llvm::Value* cl = builder_.CreateLoad(ptrTy(), fptr, "itc.cl");
-                emitClosureRelease(cl);   // null-safe
+                refs_->emitClosureRelease(cl);   // null-safe
             }
             // fix #7798 (§28.9 / §29.4, v0.350): drop THIS frame's +1 on each
             // string capture. Unlike the closures above this runs for the
@@ -3699,7 +3700,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 unsigned fieldIdx = frame.captureStart + (unsigned)i;
                 llvm::Value* fptr =
                     builder_.CreateStructGEP(stateStructTy, self, fieldIdx);
-                emitStringRelease(
+                refs_->emitStringRelease(
                     builder_.CreateLoad(ptrTy(), fptr, "its.str"));
             }
         };
@@ -3768,7 +3769,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 builder_.CreateCondBr(isOwned, dispBB, skipBB);
                 builder_.SetInsertPoint(dispBB);
                 // emitStringRelease is null-safe.
-                emitStringRelease(yv);
+                refs_->emitStringRelease(yv);
                 builder_.CreateBr(afterBB);
                 builder_.SetInsertPoint(skipBB);
                 builder_.CreateBr(afterBB);
@@ -3834,7 +3835,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                         // a borrowed +1 on scope exit). emitDisposeAndReclaim
                         // would dispatch through the class dispatch table and
                         // is wrong for a non-class element type.
-                        emitStringRelease(yv);
+                        refs_->emitStringRelease(yv);
                     } else {
                         // §29 (#1120): class element — emitDisposeAndReclaim
                         // walks the vtable dispatch chain.
@@ -4006,9 +4007,9 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             llvm::Value* held =
                                 builder_.CreateLoad(ptrTy(), fptr, "fref.held");
                             if (ac.disposal.stringRelease)
-                                emitStringRelease(held);
+                                refs_->emitStringRelease(held);
                             else
-                                emitClosureRelease(held);
+                                refs_->emitClosureRelease(held);
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else if (ac.kind == IterCleanup::Kind::CellRelease) {

@@ -3,6 +3,7 @@
 // using-variables, and building a local from a collection literal.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -648,7 +649,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                             sema::TypeRef::Kind::Primitive &&
                         elemSemaTyForRetain->primitive ==
                             sema::PrimitiveType::String) {
-                        emitStringRetain(ev);
+                        refs_->emitStringRetain(ev);
                     }
                 }
                 // §28.9 (v0.361): an inline `[N]F` element keeps the
@@ -2397,7 +2398,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         !objectStringLateLocals_.count(static_cast<const void*>(declNode)) &&
         !disposeStack_.empty()) {
         // Retain: the Object slot now owns an independent +1.
-        emitStringRetain(v);
+        refs_->emitStringRetain(v);
         bool reassigned = objectStringReassignedLocals_.count(
             // LOCALDECL-ONLY: this set holds only AssignmentStmt TARGETS;
             // reassigning a §21.1 `const` is a compile error (verified:
@@ -2526,7 +2527,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     }
     if (!protoFnLocal && v && v->getType()->isPointerTy() &&
         closureAliasOwned_.count(static_cast<const void*>(declNode))) {
-        emitClosureRetain(v);
+        refs_->emitClosureRetain(v);
         // #9543 lane B (§28.9, v0.361): a `Dequeue()` / `Pop()` bind's
         // move-out read is confirmed by the reference just taken.
         confirmSeqFnTakeOut(v);
@@ -10705,7 +10706,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
                 ev = coerceNumericToType(ev, elTy, isUnsignedTargetExpr(*elemPtr));
             }
             if (llitIsStrElem && !isPlusOneStringProducer(elemPtr.get()))
-                emitStringRetain(ev);   // fix #2686
+                refs_->emitStringRetain(ev);   // fix #2686
             llvm::AllocaInst* slot = entryAlloca(ev->getType());
             builder_.CreateStore(ev, slot);
             builder_.CreateCall(addFn, {ll, slot, builder_.getInt64(es)});
@@ -11149,7 +11150,7 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
             // loop (they are loop-invariant) so the TAKE the loop performs and
             // the GIVE-BACK the throw edge performs read the same predicate.
             if (litIsStrArr && !isPlusOneStringProducer(elemPtr.get()))
-                emitStringRetain(ev);
+                refs_->emitStringRetain(ev);
             // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the FUNCTION-typed
             // twin — a function element is a shared-reference slot (§28.11's
             // *runtime-managed reference* row), so a literal-built
@@ -12603,7 +12604,7 @@ llvm::Value* Emitter::materializeHeapSetLiteral(
         // takes an INDEPENDENT +1.  A +1 producer is transferred (no retain);
         // a borrow / literal / identifier is retained.
         if (isStrSet && !isPlusOneStringProducer(elemPtr.get()))
-            emitStringRetain(ev);
+            refs_->emitStringRetain(ev);
         // Spill to a stack slot and pass its byte address to the generic runtime
         // (mirrors the elemPtr lambda in the Set.Add branch of
         // tryLowerCollectionInstanceCall).
@@ -12915,7 +12916,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
         // bz_string*; encodeVal returns a pointer value unchanged). Mirrors the
         // retain-before-encode ordering of the `.Add(k,v)` lowering.
         if (dictIsStringValue && !isPlusOneStringProducer(cl->elements[i].get()))
-            emitStringRetain(v);
+            refs_->emitStringRetain(v);
         // #9543 lane A: each value takes a reference of the slot's own.
         if (dictFnValuePaired) emitDictFnValueTake(managedAs(vMv, v), cl->elements[i].get());
         llvm::Value* vPtr = encodeVal(v, cl->elements[i].get());
@@ -12942,7 +12943,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
             // producer is never referenced again, so release it here, right
             // after the sole use of its buffer.
             if (isPlusOneStringProducer(cl->keys[i].get()))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
         }
         // #9543 lane C (§28.9 / §8.1, v0.361): an `Object` value / key
         // column of the (stamped) table.

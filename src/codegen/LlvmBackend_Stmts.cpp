@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
 #include "common/AwaitScan.hpp"  // #7867: forEachSyncSubExpr — the returned-frame provenance walk (§28.3)
@@ -1412,7 +1413,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // and its +1 is never stored anywhere.
                             if (rhs->getType()->isPointerTy() &&
                                 isPlusOneStringProducer(as->value.get()))
-                                emitStringRelease(rhs);
+                                refs_->emitStringRelease(rhs);
                             // fix-forward #4952 (§4.6/§28.3/§28.9, v0.307): #4952
                             // made a dynamically-slotted (vtable/itable) string
                             // property read UNCONDITIONALLY a +1 producer (the
@@ -1427,7 +1428,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // `cur` cannot UAF `res`.
                             if (cur->getType()->isPointerTy() &&
                                 isPlusOneStringProducer(as->target.get()))
-                                emitStringRelease(cur);
+                                refs_->emitStringRelease(cur);
                             return false;
                         }
                     }
@@ -2496,14 +2497,14 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 else if (isStringFieldLvalue(*as->target) &&
                     rhs->getType()->isPointerTy() &&
                     !isPlusOneStringProducer(as->value.get()))
-                    emitStringRetain(rhs);
+                    refs_->emitStringRetain(rhs);
                 // fix #4965 (§4.6 / §28.9 / §14.1, v0.307): the bare-`T`
                 // field at `T = string` twin — always retain (see
                 // lowerStringFieldStore); the slot is null here, so there is
                 // no old value either way.
                 else if (isTypeParamStringFieldLvalue(*as->target) &&
                          rhs->getType()->isPointerTy())
-                    emitStringRetain(rhs);
+                    refs_->emitStringRetain(rhs);
                 // fix #10202 (§28.9 / §14.1 / §8.6, v0.361): the `??=` twin
                 // of the TYPE-PARAMETER source store — a source whose static
                 // type is a bare type parameter that the ACTIVE substitution
@@ -2524,7 +2525,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                     isPlusOneStringProducer(tt->operand.get());
                         }
                     }
-                    if (!producer) emitStringRetain(rhs);
+                    if (!producer) refs_->emitStringRetain(rhs);
                 }
                 // narrow #8214 (§28.9 / §6.6 / §8.6, v0.355): the `??=` twin
                 // of lowerObjectStringFieldStore — a string-typed source
@@ -2547,7 +2548,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                     isPlusOneStringProducer(tt->operand.get());
                         }
                     }
-                    if (!producer) emitStringRetain(rhs);
+                    if (!producer) refs_->emitStringRetain(rhs);
                 }
                 // fix #5245 (§4.6 / §28.9 / §6.6, v0.313): a `string?` LOCAL
                 // that owns a +1 for its value (a classified producer/borrow
@@ -2559,7 +2560,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 else if (rhs->getType()->isPointerTy() &&
                          stringLocalSlotOwnsRef(*as->target) &&
                          !isPlusOneStringProducer(as->value.get()))
-                    emitStringRetain(rhs);
+                    refs_->emitStringRetain(rhs);
                 // fix #9365 (§28.9, §6.6, v0.360): the CLOSURE twin of the
                 // `string?` local arm just above — a NULLABLE function-typed
                 // local that OWNS a reference to its value
@@ -2578,7 +2579,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // `bz_closure_release`).
                 else if (rhs->getType()->isPointerTy() &&
                          closureLocalSlotOwnsRef(*as->target))
-                    emitClosureRetain(rhs);
+                    refs_->emitClosureRetain(rhs);
                 // fix #5253 (§22.3 / §28.9, v0.313): a `ref` / `out` string
                 // PARAMETER — the `??=` twin of lowerStringRefParamStore. The
                 // caller's slot this aliases owns one reference for whatever
@@ -2593,7 +2594,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                              as->target.get()) &&
                          refParams_.count(ctx_.exprSymbol(*as->target)) &&
                          !isPlusOneStringProducer(as->value.get()))
-                    emitStringRetain(rhs);
+                    refs_->emitStringRetain(rhs);
                 builder_.CreateStore(rhs, addr);
                 // fix #8595 (§8.6 / §28.9): the §8.6 BOX the `??=` just
                 // stored is the SLOT's own +1 (§28.9: "boxed values are
@@ -3025,7 +3026,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                     isPlusOneStringProducer(tt->operand.get());
                         }
                     }
-                    if (!producer) emitStringRetain(rhs);
+                    if (!producer) refs_->emitStringRetain(rhs);
                     // The DISPLACED value keeps the discipline the base's store
                     // had (the dynamic-box / dynamic-fnval arms): a displaced
                     // box is released under the run-time box test, a displaced
@@ -3297,7 +3298,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         builder_.SetInsertPoint(releaseBB);
                         llvm::Value* oldBox = builder_.CreateLoad(
                             ptrTy(), addr, "box.reassign.old");
-                        emitBoxRelease(oldBox);
+                        refs_->emitBoxRelease(oldBox);
                         builder_.CreateBr(contBB);
                         builder_.SetInsertPoint(contBB);
                     }
@@ -3348,7 +3349,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     const bool ostrRetained =
                         objectStringReassignRetain_.count(as) && rhs &&
                         rhs->getType()->isPointerTy();
-                    if (ostrRetained) emitStringRetain(rhs);
+                    if (ostrRetained) refs_->emitStringRetain(rhs);
                     // The bit says "the slot holds a reference of its own to
                     // a string": a string source the site did NOT retain
                     // leaves it false, so the scope end never releases a
@@ -3366,7 +3367,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         builder_.SetInsertPoint(releaseBB);
                         llvm::Value* oldStr = builder_.CreateLoad(
                             ptrTy(), addr, "ostr.reassign.old");
-                        emitStringRelease(oldStr);
+                        refs_->emitStringRelease(oldStr);
                         builder_.CreateBr(contBB);
                         builder_.SetInsertPoint(contBB);
                     }
@@ -3672,8 +3673,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                 ctx_.exprType(*as->target))
                             emitRecordClosureFieldRetains(addr, tty);
                     }
-                    if (protoStaticOld) emitClosureRelease(protoStaticOld);
-                    if (protoRecOld) emitClosureRelease(protoRecOld);
+                    if (protoStaticOld) refs_->emitClosureRelease(protoStaticOld);
+                    if (protoRecOld) refs_->emitClosureRelease(protoRecOld);
                     // fix #6566 (§28.11 *The element slot policy*, v0.357):
                     // `t := rows[i]` re-binds a local that holds its own
                     // reference on the strings of the element it copied out
@@ -4178,7 +4179,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // (emitPrimitiveToString, rc=1) — release it after the
                         // concat borrows it. (#2157: defensive — sema rejects
                         // `s += <non-string>` upstream.)
-                        if (rStr != rhs) emitStringRelease(rStr);
+                        if (rStr != rhs) refs_->emitStringRelease(rStr);
                         // #1481 / §4.6 / §28.9: a STRING-typed RHS that is itself
                         // a +1 PRODUCER (`i.ToString()`, a call returning string,
                         // a nested `+`/interpolation, `string.Join`, a
@@ -4189,7 +4190,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // named local/field, §28.9) is not a producer and is left
                         // untouched. (Mirrors the string `+` operand discipline.)
                         else if (isPlusOneStringProducer(as->value.get()))
-                            emitStringRelease(rhs);
+                            refs_->emitStringRelease(rhs);
                         bool isLocal = localSlot(*as->target) &&
                                        elemTy->isPointerTy() &&
                                        !tgtTy->nullable &&
@@ -4201,7 +4202,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // for a capture cell too — the cell owns a reference
                         // to every value it holds (cellSeedRetainSlots_).
                         if (isLocal || isField)
-                            emitStringRelease(curS);  // release the old value
+                            refs_->emitStringRelease(curS);  // release the old value
                         if (llvm::AllocaInst* ns = localSlot(*as->target))
                             syncCellToOrigSlot(ns, res);
                         invExit4682();  // §22.16 setter NORMAL EXIT (#4682)
@@ -4906,7 +4907,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 if (loc && loc->decl &&
                     closureEscapingScopeEndRelease_.count(
                         static_cast<const void*>(loc->decl))) {
-                    emitClosureRetain(v);
+                    refs_->emitClosureRetain(v);
                     armedClosureLocalReturnMinted = true;
                 }
             }
@@ -5478,7 +5479,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          // fix #9772: the cell keeps its reference too.
                          capturedStringReturnedCellOwned(
                              static_cast<const void*>(mloc->decl)))) {
-                        emitStringRetain(v);
+                        refs_->emitStringRetain(v);
                         asyncStringSlotMinted = true;
                     }
                 }
@@ -5538,7 +5539,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                      e.capturedCellFallbackSlot == rslot))
                                     mintResult = true;
                     if (mintResult) {
-                        emitStringRetain(v);
+                        refs_->emitStringRetain(v);
                         asyncStringSlotMinted = true;
                     }
                 }
@@ -5763,7 +5764,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     (!bodySemaTy->nullable || protoUniformFn()) &&
                     !arrivesFromCallee &&
                     !armedClosureLocalReturnMinted) {  // fix-forward #8479
-                    emitClosureRetain(v);
+                    refs_->emitClosureRetain(v);
                     // #9543 lane D: this mint is a reference the result has
                     // always kept. It is given back only where the operand
                     // is alive BY CONSTRUCTION at this point (a counted
@@ -5866,10 +5867,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     resultRefMintedHere ? asyncFnResultPinnedSlot
                                         : asyncObjectResultTookSlot;
                 if (pinnedTook)
-                    emitClosureRelease(builder_.CreateLoad(  // null-safe
+                    refs_->emitClosureRelease(builder_.CreateLoad(  // null-safe
                         ptrTy(), pinnedTook, "fnvalres.tookv.unwind"));
                 else if (resultRefMintedHere)
-                    emitClosureRelease(v);  // the mint's own retain
+                    refs_->emitClosureRelease(v);  // the mint's own retain
                 else
                     emitObjectSlotFnvalOp(v, /*retain=*/false);
                 builder_.CreateBr(enclosingUnwind);
@@ -6300,7 +6301,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 if (accRetTy6449 && stringUnderActiveSubst(accRetTy6449) &&
                     !isPlusOneStringProducer(rs->value.get()) &&
                     !returnedStringLocalOwnsPlusOne(rs->value.get())) {
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
                     retMintedString = true;
                 }
                 // fix #8537 (§28.9 / §8.6, v0.357): the block getter of an
@@ -6352,7 +6353,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             lamRet->primitive == sema::PrimitiveType::String &&
             !isPlusOneStringProducer(rs->value.get()) &&
             !returnedStringLocalOwnsPlusOne(rs->value.get())) {
-            emitStringRetain(v);
+            refs_->emitStringRetain(v);
             retMintedString = true;
         }
         // fix #8537 (§28.9 / §8.6, v0.357): a block-bodied lambda whose
@@ -6398,7 +6399,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             v->getType()->isPointerTy() &&
             lamRet->kind == sema::TypeRef::Kind::Function &&
             !armedClosureLocalReturnMinted)  // fix-forward #8479
-            emitClosureRetain(v);
+            refs_->emitClosureRetain(v);
         // ⚠ fix #2703 (v0.240) — THIS ARM DELIBERATELY KEEPS `currentReturnType
         // Node_` AND MUST NOT BE MOVED TO `returnReprTypeNode()`. It is a +1
         // MINT, not a representation conversion: it hands the caller an owned
@@ -6434,7 +6435,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 declRet->primitive == sema::PrimitiveType::String &&
                 !isPlusOneStringProducer(rs->value.get()) &&
                 !returnedStringLocalOwnsPlusOne(rs->value.get())) {
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
                 retMintedString = true;
             }
             // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 / §28.9,
@@ -6499,7 +6500,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // reads it as one.
                 if (!isPlusOneStringProducer(rs->value.get()) &&
                     !returnedStringLocalOwnsPlusOne(rs->value.get())) {
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
                     retMintedString = true;
                 }
             }
@@ -6638,7 +6639,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 (declRet->kind == sema::TypeRef::Kind::Function ||
                  bareTypeCopy) &&
                 !armedClosureLocalReturnMinted)  // fix-forward #8479
-                emitClosureRetain(v);
+                refs_->emitClosureRetain(v);
         }
         // fix #1747 / §28.9 / §9.7 / §28.3: a method whose declared return
         // type is a RECORD with at least one `string` field does NOT mint
@@ -6923,7 +6924,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     llvm::Value* own = builder_.CreateSelect(
                         live, v, llvm::ConstantPointerNull::get(ptrTy()),
                         "ret.cell.ref");
-                    emitClosureRetain(own);
+                    refs_->emitClosureRetain(own);
                 }
             }
         }
@@ -7312,7 +7313,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // and no-ops, the heap-str branch releases properly.
         if (es->expr && isPrimitiveToStringCG27c(es->expr.get())) {
             llvm::Value* v = lowerExpr(*es->expr);
-            if (!diverged_ && v) emitStringRelease(v);
+            if (!diverged_ && v) refs_->emitStringRelease(v);
             return diverged_;
         }
         // fix #8506 (§21.9, §28.9, v0.357): the same release for EVERY
@@ -7330,7 +7331,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         if (es->expr && isPlusOneStringProducer(es->expr.get())) {
             llvm::Value* v = lowerExpr(*es->expr);
             if (!diverged_ && v && v->getType()->isPointerTy())
-                emitStringRelease(v);
+                refs_->emitStringRelease(v);
             return diverged_;
         }
         // fix #6366 (§28.3 K8 *Unbound owned temporaries*, §28.9, §17.13, stdlib
@@ -8079,7 +8080,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // for not being.
                 if (!diverged_ && v && v->getType()->isPointerTy() &&
                     isPlusOneStringProducer(ds->value.get()))
-                    emitStringRelease(v);
+                    refs_->emitStringRelease(v);
                 // fix #2728 / §32.6 + §28.3 + §17.13 (v0.240): the same reclaim
                 // for a DISCARDED FFI-buffer factory (`_ := CString.From(s);`).
                 // Neither existing path covered it: the helper just above is a
@@ -8652,7 +8653,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // null- and sentinel-safe, so the owned-flag gate is
                             // sufficient (no separate null guard needed beyond
                             // the prev non-null check above).
-                            emitStringRelease(prevVal);
+                            refs_->emitStringRelease(prevVal);
                             builder_.CreateBr(afterDispBB);
                             builder_.SetInsertPoint(skipBB);
                             builder_.CreateBr(afterDispBB);
@@ -8677,7 +8678,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // fix #9864: see `yieldBorrowsK8Temp` above.
                             if (!yieldIsProducer && yieldBorrowsK8Temp &&
                                 v->getType()->isPointerTy()) {
-                                emitStringRetain(v);
+                                refs_->emitStringRetain(v);
                                 yieldIsProducer = true;
                             }
                             builder_.CreateStore(
@@ -8735,7 +8736,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             builder_.SetInsertPoint(dispBB);
                             // emitStringRelease is null-safe for both the
                             // nullable and non-nullable cases.
-                            emitStringRelease(prevVal);
+                            refs_->emitStringRelease(prevVal);
                             builder_.CreateBr(afterDispBB);
                             builder_.SetInsertPoint(skipBB);
                             builder_.CreateBr(afterDispBB);
@@ -8753,7 +8754,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             // fix #9864: see `yieldBorrowsK8Temp` above.
                             if (!yieldIsProducer && yieldBorrowsK8Temp &&
                                 v->getType()->isPointerTy()) {
-                                emitStringRetain(v);
+                                refs_->emitStringRetain(v);
                                 yieldIsProducer = true;
                             }
                             builder_.CreateStore(
@@ -11012,8 +11013,8 @@ void Emitter::syncWhileCondOutVarsAtBreak(
                 builder_.SetInsertPoint(syncBB);
                 llvm::Value* v =
                     builder_.CreateLoad(ptrTy(), cell, "wcbrk.val");
-                if (mv->second.isString) emitStringRetain(v);
-                else emitClosureRetain(v);
+                if (mv->second.isString) refs_->emitStringRetain(v);
+                else refs_->emitClosureRetain(v);
                 builder_.CreateStore(v, slot);
                 builder_.CreateBr(contBB);
                 builder_.SetInsertPoint(contBB);
@@ -11038,7 +11039,7 @@ void Emitter::syncWhileCondOutVarsAtBreak(
             const bool isStr = dcr->capturedCellContentString;
             llvm::Value* v = builder_.CreateLoad(
                 ptrTy(), cellHolderAddress(dcr->slot, slot), "wcbrk.keep");
-            emitRcRetain(v, isStr);
+            refs_->emitRcRetain(v, isStr);
             restoreAfter->push_back({slot, v});
             auto& owner = disposeStack_[enc->second - 1];
             bool already = false;
@@ -13035,7 +13036,7 @@ bool Emitter::lowerDictKeysFor(const ast::ForStmt& fs) {
     // is a no-op on normal completion (bz_string_release is null-safe).
     {
         llvm::Value* so = builder_.CreateLoad(ptrTy(), varSlot);
-        emitStringRelease(so);
+        refs_->emitStringRelease(so);
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), varSlot);
     }
     // Free this iteration's strndup'd key bytes from bz_dict_keys_str.
@@ -13051,7 +13052,7 @@ bool Emitter::lowerDictKeysFor(const ast::ForStmt& fs) {
     // so bz_string_release(null) is a no-op (no double-free).
     {
         llvm::Value* so = builder_.CreateLoad(ptrTy(), varSlot);
-        emitStringRelease(so);  // null-safe
+        refs_->emitStringRelease(so);  // null-safe
     }
     builder_.CreateCall(freeFn, {keysArr});
     builder_.CreateCall(freeFn, {lensArr});
@@ -13732,7 +13733,7 @@ bool Emitter::lowerDictEntryFor(const ast::ForStmt& fs) {
             if (!forVarCapturedEscaping) {
                 llvm::Value* so = builder_.CreateLoad(
                     ptrTy(), builder_.CreateStructGEP(entryStTy, varSlot, 0));
-                emitStringRelease(so);
+                refs_->emitStringRelease(so);
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                     builder_.CreateStructGEP(entryStTy, varSlot, 0));
             }
@@ -13773,7 +13774,7 @@ bool Emitter::lowerDictEntryFor(const ast::ForStmt& fs) {
     if (isStringKey && !forVarCapturedEscaping) {
         llvm::Value* so = builder_.CreateLoad(
             ptrTy(), builder_.CreateStructGEP(entryStTy, varSlot, 0));
-        emitStringRelease(so);  // null-safe
+        refs_->emitStringRelease(so);  // null-safe
     }
     // #1057: the increment block frees each per-iteration key box (string /
     // generic keys are separately malloc'd), but a `break` out of the loop skips
@@ -13940,7 +13941,7 @@ bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
     const bool forBorrowsK8Temp =
         k8RecvTempCountHere() > k8ForBefore &&
         !isPlusOneStringProducer(fs.iterable.get());
-    if (forBorrowsK8Temp) emitStringRetain(strPtr);
+    if (forBorrowsK8Temp) refs_->emitStringRetain(strPtr);
     k8ForHold.reset();  // the K8 boundary: after `__source` holds the string
     llvm::AllocaInst* ownedIterSlot = nullptr;
     // The +1-PRODUCER half stays excluded from a disposer body (that is the

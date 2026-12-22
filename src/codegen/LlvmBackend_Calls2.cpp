@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -537,7 +538,7 @@ llvm::Value* Emitter::tryLowerEncodingCall(const ast::CallExpr& call) {
                   builder_.CreateSExt(ln, i64())}, "enc.ss.str");
         return ownedSrc;
     };
-    auto releaseSrc = [&] { if (ownedSrc) emitStringRelease(ownedSrc); };
+    auto releaseSrc = [&] { if (ownedSrc) refs_->emitStringRelease(ownedSrc); };
     // Throwing guard that frees the materialized window on the throw edge too
     // (fix #6979 review): a plain emitGuardThrow would leak it.
     auto guardRel = [&](llvm::Value* cond, const char* name) {
@@ -1742,7 +1743,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* outAddr = resolveBuiltinOutArg(
             call.args[1], lowerPrimitive(P::Decimal), et, outArgs);
         if (!outAddr) {
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
             return nullptr;
         }
@@ -1775,7 +1776,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         // #5296: drop the window materialization. Safe here — bz_decimal_try_parse
         // swallows the parser's FormatException/OverflowException into its 0
         // return, so this path never throws and nothing unwinds past this.
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         // fix #2938 / §22.3: flush any bracket on the normal-return edge.
         emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
         return okDec;
@@ -1820,7 +1821,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* wrapV = wrapNullablePrim(P::Decimal, dv);
         llvm::Value* res = builder_.CreateSelect(ok, wrapV, nullV, "decpon.sel");
         // #5296: drop the window materialization (see the integer arm).
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         return res;
     }
 
@@ -2187,7 +2188,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
             auto* fnS = runtime_.declare("bz_str_repeat", ptrTy(), {ptrTy(), i64()});
             llvm::Value* rs =
                 builder_.CreateCall(fnS, {ch, cnt64}, "reps.result");
-            if (unitOwned) emitStringRelease(ch);
+            if (unitOwned) refs_->emitStringRelease(ch);
             return rs;
         }
         llvm::Value* cnt = lowerExpr(*call.args[cntArgIdx].value);
@@ -2666,7 +2667,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* outAddr = resolveBuiltinOutArg(
             call.args[1], lowerPrimitive(pt), et, outArgs);
         if (!outAddr) {
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
             return nullptr;
         }
@@ -2676,7 +2677,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         // IParsable<double>/<float> dispatch into a `out T?`); bare otherwise.
         storeTryParseOut(outAddr, et, parsedVal, okD);
         // #5296: drop the window materialization (see the integer arm).
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         // fix #2938 / §22.3: flush any bracket on the normal-return edge.
         emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
         return okD;
@@ -2716,7 +2717,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* wrapV = wrapNullablePrim(pt, parsedVal);
         llvm::Value* res = builder_.CreateSelect(ok, wrapV, nullV, "fpon.sel");
         // #5296: drop the window materialization (see the integer arm).
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         return res;
     }
 
@@ -2926,7 +2927,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* outAddr = resolveBuiltinOutArg(
             call.args[1], lowerPrimitive(pt), et, outArgs);
         if (!outAddr) {
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
             return nullptr;
         }
@@ -2941,7 +2942,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         // and this path never throws (TryParse is shape (c) of the §1 Try
         // convention — the failure is a `false` return, not an unwind), so
         // nothing can escape past this release.
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         // fix #2938 / §22.3: flush any bracket on the normal-return edge.
         // The TryParse path never throws, so emit is always true.
         emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
@@ -2990,7 +2991,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* wrapV = wrapNullablePrim(pt, parsedVal);
         llvm::Value* res = builder_.CreateSelect(ok, wrapV, nullV, "pon.sel");
         // #5296: drop the window materialization (see the TryParse arm).
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         return res;
     }
 
@@ -3105,7 +3106,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
         llvm::Value* outAddr = resolveBuiltinOutArg(
             call.args[2], lowerPrimitive(pt), et, outArgs);
         if (!outAddr) {
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
             return nullptr;
         }
@@ -3196,7 +3197,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
             llvm::Value* selV = builder_.CreateSelect(ok, truncV, zeroV, "tryp.sel");
             storeTryParseOut(outAddr, et, selV, ok);
         }
-        if (win.owned) emitStringRelease(win.owned);
+        if (win.owned) refs_->emitStringRelease(win.owned);
         emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
         return ok;
     }
@@ -3604,7 +3605,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
                 fn, {win.str, slot, vt("OverflowException"), vt("FormatException")});
             emitPendingCheck();
             // Release the materialized window on the normal (non-throw) exit.
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             return builder_.CreateLoad(runtimeTypes_.decimalStructType(), slot, "dec.parsed");
         }
         // If the argument is a string, use atoi/atoll/atof.
@@ -3931,7 +3932,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
                 emitGuardThrow(builder_.CreateOr(tooLow, tooHigh, "parse.ovf"),
                                "OverflowException");
                 // Release the window on the normal (non-throw) exit.
-                if (win.owned) emitStringRelease(win.owned);
+                if (win.owned) refs_->emitStringRelease(win.owned);
                 return (pt == P::Int || pt == P::UInt)
                            ? builder_.CreateTrunc(v64, i32())
                            : builder_.CreateTrunc(v64, lowerPrimitive(pt));
@@ -3969,7 +3970,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
                                "FormatException");
                 // §9.1's range failure (see the string form above).
                 emitGuardThrow(rangeFailL, "OverflowException");
-                if (win.owned) emitStringRelease(win.owned);
+                if (win.owned) refs_->emitStringRelease(win.owned);
                 return v64L;
             }
             if (pt == P::Double || pt == P::Float) {
@@ -4124,7 +4125,7 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
                 // and the release cannot invalidate them.
                 llvm::Value* ovfF = emitFloatParseOverflow(win.data, dVal);
                 llvm::Value* fmtBadF = builder_.CreateNot(validF, "parse.fmtbadF");
-                if (win.owned) emitStringRelease(win.owned);
+                if (win.owned) refs_->emitStringRelease(win.owned);
                 emitGuardThrow(fmtBadF, "FormatException");
                 emitGuardThrow(ovfF, "OverflowException");
                 return dVal;
@@ -4711,7 +4712,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
             llvm::Value* left =
                 builder_.CreateLoad(ptrTy(), slot, "tryout.fn.left");
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
-            emitClosureRelease(left);
+            refs_->emitClosureRelease(left);
         } else if (!loc || !loc->declType ||
             !sema::isNonNullableReferenceType(loc->declType)) {
             builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
@@ -8691,7 +8692,7 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
         // consume is a harmless no-op.
         if (dynamic_cast<const ast::LambdaExpr*>(call.args[0].value.get()))
             consumeLastLambdaCapturedCells();
-        if (protoUniformFn()) emitClosureRetain(closure);  // #9543
+        if (protoUniformFn()) refs_->emitClosureRetain(closure);  // #9543
         auto* subFn =
             runtime_.declare("bz_event_subscribe", ptrTy(), {ptrTy(), ptrTy()});
         return std::optional<llvm::Value*>(
@@ -9315,16 +9316,10 @@ llvm::Value* Emitter::drainedEntryOwnedValueSlot(const ast::Expr& receiver,
                 llvm_, "de.after_key", currentFn_);
             builder_.CreateCondBr(isNullKey, afterKeyBB, relBB);
             builder_.SetInsertPoint(relBB);
-            // fix #10735 / #9543's ownership-machinery ratchet (v0.361): the
-            // release goes through the EMITTER's `bz_string_release`
-            // DECLARATION (`stringReleaseFn()` — the one the `emitStringRelease`
-            // wrapper calls), not a runtime-name literal of this site's own: a
-            // literal in a .cpp is a `raw_sites` site in #9543's
-            // ownership-machinery ratchet, and those counts may only FALL
-            // (#10219's box pair is the same shape). `declare` returns the
-            // module's existing declaration, so the emitted call is the SAME
-            // one the wrapper emits (no behaviour change).
-            builder_.CreateCall(stringReleaseFn(), {keyPtr});
+            // `stringReleaseFn()` rather than the function's name: a name in a
+            // .cpp is a `raw_sites` site of the ownership ratchet (#9543), which
+            // may only fall.
+            builder_.CreateCall(refs_->stringReleaseFn(), {keyPtr});
             builder_.CreateStore(nullVal, keyFldPtr);
             builder_.CreateBr(afterKeyBB);
             builder_.SetInsertPoint(afterKeyBB);
@@ -12587,7 +12582,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
             llvm_, "argtmp.throw.cleanup", currentFn_);
         builder_.SetInsertPoint(cleanupBB);
         for (llvm::Value* t : temps)
-            emitStringRelease(t);  // null-safe (§28.9)
+            refs_->emitStringRelease(t);  // null-safe (§28.9)
         builder_.CreateBr(enclosingUnwind);
         if (savedInsert) builder_.SetInsertPoint(savedInsert);
         unwindTarget_ = cleanupBB;
@@ -13360,7 +13355,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         if (pv && pv->getType()->isPointerTy() &&
                             valueLikeChoiceStrReleaseEligible_.count(
                                 static_cast<const void*>(a->value.get())))
-                            emitStringRetain(pv);
+                            refs_->emitStringRetain(pv);
                     } else {
                         // Defensive — sema should reject; use undef of the
                         // right type so the InsertValue below stays well-
@@ -14016,7 +14011,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // whether or not it is a producer local. The pin is a
                         // retain paired with a release on each edge of the
                         // call, so it cannot leak or over-release.
-                        emitStringRetain(v);
+                        refs_->emitStringRetain(v);
                         closureStringPins.push_back(v);
                     }
                 }
@@ -14728,7 +14723,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (!protoUniformFn() &&  // #9543: every fn local is scope-armed
                     !isCapturedCell && isReassigned && !scopeEndArmed &&
                     isFirstCall) {
-                    emitClosureRelease(closurePtr);
+                    refs_->emitClosureRelease(closurePtr);
                 }
             }
             return r;
@@ -14815,7 +14810,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // back after it — §28.3.11's discharge at the end of the full
             // expression, here the end of the call expression.
             const bool calleeIsField = calleeReadsClosureField(call.callee.get());
-            if (calleeIsField) emitClosureRetain(closurePtr);
+            if (calleeIsField) refs_->emitClosureRetain(closurePtr);
             llvm::Value* r = emitClosureCall(closurePtr, rt, &call);
             // `!diverged_` mirrors #4078's release discipline in
             // `emitClosureCall` and #8763's property twin: the release is
@@ -14824,7 +14819,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // released TWICE).
             if (calleeIsField && !diverged_ && closurePtr &&
                 closurePtr->getType()->isPointerTy())
-                emitClosureRelease(closurePtr);
+                refs_->emitClosureRelease(closurePtr);
             return r;
         }
     }
@@ -15059,7 +15054,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     propertyGetterLendsClosureField(ps);
                 const bool calleeTakesOwnRef =
                     calleeIsField || calleeIsIfaceProp || calleeIsLentGetterProp;
-                if (calleeTakesOwnRef) emitClosureRetain(closurePtr);
+                if (calleeTakesOwnRef) refs_->emitClosureRetain(closurePtr);
                 llvm::Value* r = emitClosureCall(closurePtr, rt, &call);
                 // `!diverged_` mirrors #4078's release discipline in
                 // `emitClosureCall` and #9096's field arm: the release is
@@ -15068,7 +15063,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // released TWICE).
                 if (calleeTakesOwnRef && !diverged_ && closurePtr &&
                     closurePtr->getType()->isPointerTy())
-                    emitClosureRelease(closurePtr);
+                    refs_->emitClosureRelease(closurePtr);
                 return r;
             }
         }
@@ -15206,7 +15201,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             iifeStringPins.push_back(v);
                         } else if (!isLit && !isProdLocal) {
                             // Retain+release for other cases.
-                            emitStringRetain(v);
+                            refs_->emitStringRetain(v);
                             iifeStringPins.push_back(v);
                         }
                     }
@@ -15264,7 +15259,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         unwindTarget_ = savedUnwind;
         if (!diverged_) releaseBorrowedStringArgPins(iifeStringPins);
         // #422 / §28.9: release the transient closure after the call.
-        emitClosureRelease(closureObj);
+        refs_->emitClosureRelease(closureObj);
         return retTy->isVoidTy() ? nullptr : result;
     }
     // CG60: call through an indexed array element of function type —
@@ -17109,7 +17104,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // could keep it: the receiver has none). Discharge the
                         // producer's +1 here, on the same reasoning fix #3480's
                         // value-receiver arm discharges its argument box.
-                        emitBoxRelease(argMint);  // null-safe (§28.9)
+                        refs_->emitBoxRelease(argMint);  // null-safe (§28.9)
                         // fix #9793: a fresh handle temporary argument too.
                         if (r) releaseFreshHandleEqualsArg(
                             *call.args[0].value, other);
@@ -18627,7 +18622,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                     builder_.CreateCondBr(
                                         isNullKey, afterKeyBB, relBB);
                                     builder_.SetInsertPoint(relBB);
-                                    emitStringRelease(keyPtr);
+                                    refs_->emitStringRelease(keyPtr);
                                     builder_.CreateStore(
                                         llvm::ConstantPointerNull::get(
                                             ptrTy()),
@@ -22518,7 +22513,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // from the class disposer cascade) reclaims the +1 on the string
         // argument at the class instance's disposal — the Class twin of
         // recordStringFields for a record-typed local.
-        for (llvm::Value* t : argProducerReleaseTemps) emitStringRelease(t);
+        for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
         // fix #9533 (§28.9 / §28.11 / §27.5, v0.360): the DICTIONARY-ENTRY
         // twin of the release above — the UNBOUND TEMPORARY's rebuilt Key.
         //
@@ -22582,7 +22577,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     keyVal = builder_.CreateExtractValue(args[ai], 0,
                                                          "dictek.argkey");
             }
-            if (keyVal) emitStringRelease(keyVal);
+            if (keyVal) refs_->emitStringRelease(keyVal);
         }
 
         // fix #9719 (§28.9, §28.3, §35.3, v0.360): a FRESH value-shaped
@@ -22670,7 +22665,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     (wasRecordCallResultInitOutermost ||
                      recordCallResultInitOutermostClassWithRecordField_);
                 if (!recvEscapes)
-                    emitStringRelease(args[0]);
+                    refs_->emitStringRelease(args[0]);
                 else if (recvMayAlias && !recvClaimedByLocal &&
                          k8ExtStringRecvCalls_.count(&call) &&
                          extStringRecvK8Eligible(ms))
@@ -24027,7 +24022,7 @@ llvm::Value* Emitter::retainForwardedScopedHandler(const ast::Expr* handlerExpr,
     // #9543: every storing sink takes its own +1 (uniform slots)
     if (!protoUniformFn() && !forwardedScopedFormalRead(handlerExpr))
         return closure;
-    emitClosureRetain(closure);  // null-safe; atomic rc inc
+    refs_->emitClosureRetain(closure);  // null-safe; atomic rc inc
     return closure;
 }
 
@@ -24121,12 +24116,12 @@ void Emitter::releaseCallClosureArgs(const CallClosureArgRelease& rel) {
         if (!rel.callBounded.empty()) consumeLastLambdaCapturedCells();
         return;
     }
-    for (llvm::Value* cl : rel.syncIter) emitClosureRelease(cl);
+    for (llvm::Value* cl : rel.syncIter) refs_->emitClosureRelease(cl);
     // fix #1073 release site (1/2) — the NORMAL-return edge. Straight-line
     // code in the pending check's `cont` block, with no branch between the
     // producer's evaluation and here, so it runs exactly once per evaluation
     // of the call and is mutually exclusive with the unwind cleanup above.
-    for (llvm::Value* cl : rel.callBounded) emitClosureRelease(cl);
+    for (llvm::Value* cl : rel.callBounded) refs_->emitClosureRelease(cl);
     // fix #8867 (§28.14 / §28.9 / §30.1, v0.359): the plain-async callee's
     // release — the producer's +1 on a callback passed to a PLAIN (non-
     // iterator) ASYNC method's call-bounded formal. The callee's frame took
@@ -24139,7 +24134,7 @@ void Emitter::releaseCallClosureArgs(const CallClosureArgRelease& rel) {
     // arm's `consumeLastLambdaCapturedCells` below): the frame still holds the
     // closure across the call, so the cells must outlive it — the same
     // reason the iterator arms decline that consumption.
-    for (llvm::Value* cl : rel.callBoundedAsync) emitClosureRelease(cl);
+    for (llvm::Value* cl : rel.callBoundedAsync) refs_->emitClosureRelease(cl);
     // fix #3498 (§28.14 / §27.5 / §28.9, v0.283): the CAPTURE-CELL half of
     // the release above. #1073 drops the producer's +1 on the CLOSURE here
     // because §28.14 makes the callee's hold end with the call; the cells
@@ -24164,7 +24159,7 @@ void Emitter::releaseCallClosureArgs(const CallClosureArgRelease& rel) {
     // fix #3195: the same NORMAL-return release for the scoped arm —
     // the producer's +1 on a closure passed to a `scoped` parameter
     // whose callee provably doesn't store it.
-    for (llvm::Value* cl : rel.scoped) emitClosureRelease(cl);
+    for (llvm::Value* cl : rel.scoped) refs_->emitClosureRelease(cl);
 }
 
 
@@ -28613,7 +28608,7 @@ void Emitter::dischargeArgBoxCall(std::size_t idx) {
                 if (llvm::Function* owner = inst->getFunction())
                     if (scope && owner != scope) continue;
             }
-            emitBoxRelease(b);
+            refs_->emitBoxRelease(b);
         }
         // fix #8444 (§28.9 / §8.6, v0.357): the call is over, so its
         // argument pins are released and their slots nulled (the slot's
@@ -28621,7 +28616,7 @@ void Emitter::dischargeArgBoxCall(std::size_t idx) {
         // guard as the boxes above.
         for (llvm::AllocaInst* pin : pendingArgBoxReleases_[i].pinSlots) {
             if (!pin || (scope && pin->getFunction() != scope)) continue;
-            emitBoxRelease(builder_.CreateLoad(ptrTy(), pin, "boxpin.arg.rel"));
+            refs_->emitBoxRelease(builder_.CreateLoad(ptrTy(), pin, "boxpin.arg.rel"));
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), pin);
         }
     }
@@ -31837,7 +31832,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     declRetStr->primitive == sema::PrimitiveType::String &&
                     !isPlusOneStringProducer(ci.exprBody) &&
                     !returnedStringLocalOwnsPlusOne(ci.exprBody))
-                    emitStringRetain(rv);
+                    refs_->emitStringRetain(rv);
             }
             // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 / §28.9,
             // v0.361): the ENCLOSING-type-parameter COPY — the MONOMORPHIZED
@@ -31876,7 +31871,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                     bareTypeParamResultIsCopiedString(ms, declRet) &&
                     !isPlusOneStringProducer(ci.exprBody) &&
                     !returnedStringLocalOwnsPlusOne(ci.exprBody))
-                    emitStringRetain(rv);
+                    refs_->emitStringRetain(rv);
             }
             // fix #8141 (§22.2 / §28.9 / §21.7, v0.355): the closure +1 mint
             // of the ReturnStmt arm's "#429 (closure RETURN category)"
@@ -31916,7 +31911,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                 if (declRet &&
                     (declRet->kind == sema::TypeRef::Kind::Function ||
                      bareTypeCopy))
-                    emitClosureRetain(rv);
+                    refs_->emitClosureRetain(rv);
             }
             // #2491 (twin of #2434): expression-body return failed to lower —
             // emitReturn's `v ? v : null` fallback would silently substitute a
@@ -34155,7 +34150,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                 !methodReturnsBareTypeParam(ctx_, ms) &&
                 !isPlusOneStringProducer(ci.exprBody) &&
                 !returnedStringLocalOwnsPlusOne(ci.exprBody))
-                emitStringRetain(result);
+                refs_->emitStringRetain(result);
             // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 / §28.9,
             // v0.361): the ENCLOSING-type-parameter COPY — the expression-body
             // twin of the ReturnStmt arm's mint (LlvmBackend_Stmts.cpp). A
@@ -34184,7 +34179,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
                 bareTypeParamResultIsCopiedString(ms, declRet) &&
                 !isPlusOneStringProducer(ci.exprBody) &&
                 !returnedStringLocalOwnsPlusOne(ci.exprBody))
-                emitStringRetain(result);
+                refs_->emitStringRetain(result);
         }
         // fix #9874 (§28.3.11 *The return slot*, K8, v0.360): the body's
         // unbound temporaries outlive the mint above. Inlined into a caller's
@@ -35796,7 +35791,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                                 // the producer's `+1` here, on the same
                                 // reasoning fix #8296's `bltn.eq.ref` arm
                                 // discharges its argument box.
-                                emitBoxRelease(ncoArgMint);  // null-safe (§28.9)
+                                refs_->emitBoxRelease(ncoArgMint);  // null-safe (§28.9)
                                 if (ncoEq) ncoRes = ncoEq;
                             }
                         } else if (isToString) {
@@ -37520,7 +37515,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // argument branched the current BB to `unwindBB_`, and the exception
     // edge is the unwind cleanup's job.
     if (!diverged_)
-        for (llvm::Value* t : argProducerReleaseTemps) emitStringRelease(t);
+        for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
     genericSubst_ = std::move(savedNcSubst);
     genericSubstSemaTy_ = std::move(savedNcSemaTy);
     // fix #1302 / §22.3: the copy-OUT half of every accessor-mediated
@@ -38488,6 +38483,18 @@ sema::MethodSymbol* Emitter::valueReceiverWitness(
             boundInterfaceWitness(ms, recvTy, concrete->declaration))
         return at;
     return witnesses_->findInterfaceImpl(concrete->declaration, ms);
+}
+
+llvm::Value* Emitter::lowerUniversalEqualsDispatch(llvm::Value* recv,
+                                                   const ast::Expr& argExpr,
+                                                   bool recvIsKnownBox) {
+    llvm::Value* mint = nullptr;
+    llvm::Value* other = lowerUniversalEqualsArg(argExpr, &mint);
+    if (!recv || !other) return nullptr;
+    llvm::Value* r = lowerObjectEquals(recv, other);
+    if (!r) return nullptr;
+    if (recvIsKnownBox && mint) refs_->emitBoxRelease(mint);  // null-safe (§28.9)
+    return r;
 }
 
 }  // namespace bezel::codegen

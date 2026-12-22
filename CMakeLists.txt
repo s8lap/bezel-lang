@@ -513,6 +513,8 @@ add_library(bezel_core STATIC
     src/codegen/CodeGen.cpp
     src/codegen/LlvmBackend.cpp
     src/codegen/ExprQueries.cpp
+    src/codegen/ManagedValueDefect.cpp
+    src/codegen/RefCounting.cpp
     src/codegen/RuntimeFunctions.cpp
     src/codegen/RuntimeTypes.cpp
     src/codegen/SymbolQueries.cpp

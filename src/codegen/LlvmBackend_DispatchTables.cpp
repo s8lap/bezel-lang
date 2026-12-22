@@ -3,6 +3,7 @@
 // descriptors and thunks of boxed values.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -1031,7 +1032,7 @@ llvm::Function* Emitter::ensureVirtualStringGetterOwnershipThunk(
     llvm::Value* result = builder_.CreateCall(fnTy, fn, args, "vsg.ret");
     // #422: bz_string_retain is null/sentinel-safe, so this is correct even
     // when the borrow-bodied getter's read returns a null string reference.
-    emitStringRetain(result);
+    refs_->emitStringRetain(result);
     builder_.CreateRet(result);
 
     currentFn_ = savedFn2;
@@ -9292,7 +9293,8 @@ void Emitter::installGuardedBoxOps() {
     auto* voidTy = llvm::Type::getVoidTy(llvm_);
     llvm::GlobalVariable* seen = nullptr;
     for (bool retain : {true, false}) {
-        llvm::Function* raw = retain ? boxRetainFn_ : boxReleaseFn_;
+        llvm::Function* raw =
+            retain ? refs_->boxRetainFn() : refs_->boxReleaseFn();
         if (!raw || raw->use_empty()) continue;
         if (!seen) {
             auto* seenTy = llvm::ArrayType::get(i64(), 256);

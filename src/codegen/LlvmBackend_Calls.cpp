@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9255: the ONE SYNTACTIC console-writer
@@ -821,7 +822,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
             // `ToString`, through the one renderer.
             strPtr = emitValueToString(arg, argTy);
             if (!strPtr) return false;
-            if (freshFnArg) emitClosureRelease(arg);
+            if (freshFnArg) refs_->emitClosureRelease(arg);
             releaseRender = true;
         } else if (argTy->kind == sema::TypeRef::Kind::Named &&
                    (argTy->declaration || isVtablelessBuiltinRef(argTy) ||
@@ -1030,7 +1031,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
     // here used to emit — and is a no-op on the literal/sentinel and shared
     // arms that free() corrupted (see the `releaseRender` declaration above).
     if (releaseRender) {
-        emitStringRelease(strPtr);
+        refs_->emitStringRelease(strPtr);
         // fix #2879 (spec §8.5 / §28.3 / §28.9, v0.240): an OBJECT-typed argument
         // that is itself a +1 string producer METHOD CALL (`m.Fresh()` where
         // `Fresh(): Object => "x" + S`) transfers exactly +1 from the callee —
@@ -1057,7 +1058,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
         // (render) to 0 (producer) → free at the second decrement.
         if (call.args[0].value &&
             isUserMethodObjectStringReturnCall(call.args[0].value.get())) {
-            emitStringRelease(arg);
+            refs_->emitStringRelease(arg);
         }
         // fix #2876 (spec §8.6 / §28.3 / §28.9, v0.278): the BOX twin of #2879.
         // An Object-typed argument that is a +1 BOX producer method call
@@ -1091,7 +1092,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
         // double-release on the same call.
         if (call.args[0].value &&
             isUserMethodBoxReturnCall(call.args[0].value.get())) {
-            emitBoxRelease(arg);
+            refs_->emitBoxRelease(arg);
         }
         // fix #3352 (spec §8.6 / §23.4 / §28.3 / §28.9, v0.240): the inline
         // §8.6 box mint in call-arg position — the indexer/property inline-
@@ -1133,7 +1134,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
         //     provably boxable-value producer, so the inline mint path
         //     never sees a borrowed box pointer from a callee.
         if (inlineBoxMint && arg && arg->getType()->isPointerTy()) {
-            emitBoxRelease(arg);
+            refs_->emitBoxRelease(arg);
         }
     } else if (strPtr == arg && call.args[0].value &&
                isPlusOneStringProducer(call.args[0].value.get())) {
@@ -1146,7 +1147,7 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
         // is not released (no premature free of the shared reference).
         // emitStringRelease is null/sentinel-safe; gated on `strPtr == arg` so a
         // converted render (released above) is never double-released here.
-        emitStringRelease(strPtr);
+        refs_->emitStringRelease(strPtr);
     }
     return true;
 }
@@ -5406,7 +5407,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         isStrSet && !emittingDisposerBody_ &&
                         isPlusOneStringProducer(call.args[0].value.get());
                     if (isStrSet && !ownedStrItem)
-                        emitStringRetain(item);
+                        refs_->emitStringRetain(item);
                     auto* fn = runtime_.declare("bz_dict_set_gen",
                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
                     if (ownedStrItem) {
@@ -5431,7 +5432,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         builder_.CreateCall(fn, {recv, ep, sentinel});
                         builder_.CreateBr(doneBB);
                         builder_.SetInsertPoint(dupBB);
-                        emitStringRelease(item);
+                        refs_->emitStringRelease(item);
                         builder_.CreateBr(doneBB);
                         builder_.SetInsertPoint(doneBB);
                     } else {
@@ -5469,7 +5470,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             llvm_, "ta.dup", currentFn_);
                         builder_.CreateCondBr(notPresent, insertBB, dupBB);
                         builder_.SetInsertPoint(dupBB);
-                        emitStringRelease(item);
+                        refs_->emitStringRelease(item);
                         builder_.CreateBr(afterBB);
                     } else {
                         builder_.CreateCondBr(notPresent, insertBB, afterBB);
@@ -5479,7 +5480,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     // co-owns the +1 only if TryAdd actually inserts, so emit the
                     // retain inside the insertBB arm). A +1 producer is transferred.
                     if (isStrSet && !isPlusOneStringProducer(call.args[0].value.get()))
-                        emitStringRetain(item);
+                        refs_->emitStringRetain(item);
                     auto* setFn = runtime_.declare("bz_dict_set_gen",
                         llvm::Type::getVoidTy(llvm_), {ptrTy(), ptrTy(), ptrTy()});
                     builder_.CreateCall(setFn, {recv, ep, sentinel});
@@ -5939,7 +5940,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* phi = builder_.CreatePHI(i1(), 2, "any.r");
             phi->addIncoming(builder_.getFalse(), condBB);
             phi->addIncoming(builder_.getTrue(), bodyBB);
-            if (relCl) emitClosureRelease(closure);  // #422: inline-lambda transient
+            if (relCl) refs_->emitClosureRelease(closure);  // #422: inline-lambda transient
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
             return phi;
@@ -5988,7 +5989,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* phi = builder_.CreatePHI(i1(), 2, "all.r");
             phi->addIncoming(builder_.getTrue(), condBB);
             phi->addIncoming(builder_.getFalse(), bodyBB);
-            if (relCl) emitClosureRelease(closure);  // #422: inline-lambda transient
+            if (relCl) refs_->emitClosureRelease(closure);  // #422: inline-lambda transient
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
             return phi;
@@ -6030,7 +6031,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);  // #422: inline-lambda transient
+            if (relCl) refs_->emitClosureRelease(closure);  // #422: inline-lambda transient
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
             return builder_.CreateLoad(i32(), cntSlot, "cnt.r");
@@ -6312,7 +6313,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
                         builder_.CreateBr(condBB);
                         builder_.SetInsertPoint(endBB);
-                        if (relCl && closure) emitClosureRelease(closure);
+                        if (relCl && closure) refs_->emitClosureRelease(closure);
                         freeLazyTemp();
                         freeFreshInputTemp();
                         return builder_.CreateLoad(accTy, accSlot, "sum.r");
@@ -6427,7 +6428,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
                 builder_.CreateBr(condBB);
                 builder_.SetInsertPoint(endBB);
-                if (relCl && closure) emitClosureRelease(closure);
+                if (relCl && closure) refs_->emitClosureRelease(closure);
                 freeLazyTemp();
                 freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
                 return builder_.CreateLoad(decTy, accSlot, "sum.r");
@@ -6639,7 +6640,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl && closure) emitClosureRelease(closure);  // #422: inline-lambda
+            if (relCl && closure) refs_->emitClosureRelease(closure);  // #422: inline-lambda
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             // fix #6366 (§28.3 *Unbound owned temporaries*, §28.9, stdlib
             // §4.6/§4.7/§4.8, v0.338): the `Sum` twin of the `.Length`/
@@ -6879,14 +6880,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (aggAccIsManagedRef) {
                 // Release the PREVIOUS fold output — the one this store is about
                 // to orphan — before overwriting `prevSlot` with the new one.
-                emitStringRelease(builder_.CreateLoad(ptrTy(), prevSlot, "agg.prev"));
+                refs_->emitStringRelease(builder_.CreateLoad(ptrTy(), prevSlot, "agg.prev"));
                 builder_.CreateStore(next, prevSlot);
             }
             if (seedSlot) {
                 // First step only: the seed has now been read once and `accSlot`
                 // holds the fold's output instead. Re-arm with null so the
                 // release cannot recur on later iterations.
-                emitStringRelease(builder_.CreateLoad(ptrTy(), seedSlot, "agg.seed"));
+                refs_->emitStringRelease(builder_.CreateLoad(ptrTy(), seedSlot, "agg.seed"));
                 builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
                                      seedSlot);
             }
@@ -6894,7 +6895,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(foldCl);  // #422: inline-lambda transient
+            if (relCl) refs_->emitClosureRelease(foldCl);  // #422: inline-lambda transient
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return builder_.CreateLoad(accTy, accSlot, "agg.r");
@@ -6997,7 +6998,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                                {ptrTy(), ptrTy(), ptrTy(), ptrTy()});
                 builder_.CreateCall(divFn, {accSlot, cntSlot, divSlot, getOVEVtable()});
                 emitPendingCheck();
-                if (relCl && closure) emitClosureRelease(closure);
+                if (relCl && closure) refs_->emitClosureRelease(closure);
                 freeLazyTemp();
                 freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
                 return builder_.CreateLoad(decTy, divSlot, "avg.r");
@@ -7064,7 +7065,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(endBB);
             llvm::Value* total = builder_.CreateLoad(dblTy, accSlot, "avg.sum");
             llvm::Value* cnt = builder_.CreateSIToFP(len, dblTy, "avg.cnt");
-            if (relCl && closure) emitClosureRelease(closure);  // #422: inline-lambda
+            if (relCl && closure) refs_->emitClosureRelease(closure);  // #422: inline-lambda
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
             return builder_.CreateFDiv(total, cnt, "avg.r");
@@ -7225,7 +7226,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateCondBr(isEmpty, errBB, cont);
                 builder_.SetInsertPoint(errBB);
                 if (closureP && argIsInlineLambda(0))
-                    emitClosureRelease(closureP);
+                    refs_->emitClosureRelease(closureP);
                 emitThrowBuiltin("InvalidOperationException");
                 builder_.SetInsertPoint(cont);
             };
@@ -7396,7 +7397,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
                 builder_.CreateBr(condBB);
                 builder_.SetInsertPoint(endBB);
-                if (relClMM) emitClosureRelease(closure);
+                if (relClMM) refs_->emitClosureRelease(closure);
                 freeLazyTemp();
                 freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                 return builder_.CreateLoad(decTy, accSlot, "mm.r");
@@ -8502,12 +8503,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     builder_.CreateCondBr(shouldUpdate, updBB,
                                           keepBB ? keepBB : nextBB);
                     builder_.SetInsertPoint(updBB);
-                    if (uIsStr) emitStringRelease(acc);
+                    if (uIsStr) refs_->emitStringRelease(acc);
                     builder_.CreateStore(pv, accSlot);
                     builder_.CreateBr(nextBB);
                     if (keepBB) {
                         builder_.SetInsertPoint(keepBB);
-                        emitStringRelease(pv);
+                        refs_->emitStringRelease(pv);
                         builder_.CreateBr(nextBB);
                     }
                     builder_.SetInsertPoint(nextBB);
@@ -8515,7 +8516,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
-                    if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
+                    if (relCl) refs_->emitClosureRelease(closureP);  // #422 inline-lambda
                     freeLazyTemp();
                     freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     llvm::Value* mmResult =
@@ -8546,7 +8547,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             builder_.CreateICmpSGT(rcv, builder_.getInt64(1)),
                             relBB, doneBB);
                         builder_.SetInsertPoint(relBB);
-                        emitStringRelease(mmResult);
+                        refs_->emitStringRelease(mmResult);
                         builder_.CreateBr(doneBB);
                         builder_.SetInsertPoint(doneBB);
                     }
@@ -8735,7 +8736,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                         builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
                     builder_.CreateBr(condBB);
                     builder_.SetInsertPoint(endBB);
-                    if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
+                    if (relCl) refs_->emitClosureRelease(closureP);  // #422 inline-lambda
                     freeLazyTemp();
                     freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                     return builder_.CreateLoad(recLLTy, accSlot, "mmr.r");
@@ -8894,7 +8895,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
                         builder_.CreateBr(condBB);
                         builder_.SetInsertPoint(endBB);
-                        if (relCl) emitClosureRelease(closureP);  // #422 inline-lambda
+                        if (relCl) refs_->emitClosureRelease(closureP);  // #422 inline-lambda
                         freeLazyTemp();
                         freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
                         return builder_.CreateLoad(enumLLTy, accSlot, "mme.r");
@@ -9154,7 +9155,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl && closure) emitClosureRelease(closure);  // #422: inline-lambda
+            if (relCl && closure) refs_->emitClosureRelease(closure);  // #422: inline-lambda
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return builder_.CreateLoad(accLLTy, accSlot, "mm.r");
@@ -9659,7 +9660,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);  // #422: inline-lambda transient
+            if (relCl) refs_->emitClosureRelease(closure);  // #422: inline-lambda transient
             // per stdlib §5 (`First`): throw InvalidOperationException if no match.
             llvm::Value* notFound = builder_.CreateNot(
                 builder_.CreateLoad(i1(), foundSlot));
@@ -9709,7 +9710,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);
+            if (relCl) refs_->emitClosureRelease(closure);
             llvm::Value* notFound = builder_.CreateNot(builder_.CreateLoad(i1(), foundSlot));
             emitGuardThrow(notFound, "InvalidOperationException");
             llvm::Value* lstv = builder_.CreateLoad(elemTy, resultSlot, "lstp.r");
@@ -9769,7 +9770,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);
+            if (relCl) refs_->emitClosureRelease(closure);
             llvm::Value* finalCnt = builder_.CreateLoad(i32(), matchCountSlot);
             llvm::Value* notOne = builder_.CreateICmpNE(finalCnt, builder_.getInt32(1));
             emitGuardThrow(notOne, "InvalidOperationException");
@@ -9817,7 +9818,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateStore(builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);
+            if (relCl) refs_->emitClosureRelease(closure);
             // fix #3795 (stdlib §5.1 / §9.6, v0.286): a STRING receiver's
             // `recvTy` is the bare `string` Primitive TypeRef, which carries
             // no `genericArgs` — so the generic-collection derivation below
@@ -10142,7 +10143,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);
+            if (relCl) refs_->emitClosureRelease(closure);
 
             // Build T? result — same logic as the no-predicate *OrNull path.
             // fix #3795 (stdlib §5.1 / §9.6, v0.286): a STRING receiver's
@@ -10264,7 +10265,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateAdd(idx, builder_.getInt64(1)), idxSlot);
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
-            if (relCl) emitClosureRelease(closure);
+            if (relCl) refs_->emitClosureRelease(closure);
 
             // Build T? result: valid iff matchCount == 1.
             // fix #3795 (stdlib §5.1 / §9.6, v0.286): a STRING receiver's
@@ -10981,7 +10982,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateCall(sortClFn, {recv, builder_.getInt64(esz), closure, tramp});
             emitPendingCheck();  // fix #4748: bz_array_sort_closure raises IOE on mutation during sort
             // Release inline-lambda closure after the sort completes (#422).
-            if (argIsInlineLambda(0)) emitClosureRelease(closure);
+            if (argIsInlineLambda(0)) refs_->emitClosureRelease(closure);
             return llvm::ConstantInt::get(i32(), 0);
         }
 
@@ -11335,7 +11336,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateCall(sortClFn2, {copy, builder_.getInt64(esz), closure, tramp2});
             emitPendingCheck();  // fix #4748: bz_array_sort_closure raises IOE on mutation during sort
             // Release inline-lambda closure after the sort completes (#422).
-            if (argIsInlineLambda(0)) emitClosureRelease(closure);
+            if (argIsInlineLambda(0)) refs_->emitClosureRelease(closure);
             freeFreshInputTemp();  // #1004: reclaim a fresh ownerless input temp
             return copy;
         }
@@ -12177,7 +12178,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // arrIsStringElem is derived from arrElemPol (hoisted above).
             if (arrIsStringElem &&
                 !isPlusOneStringProducer(call.args[0].value.get()))
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
             // fix #10185 (§28.9 / §28.11 / §9.7, v0.361): the T-ERASED twin
             // of that rule — the store into an `Object` / interface element
             // slot of a value whose STATIC SOURCE TYPE is a runtime-managed
@@ -12245,7 +12246,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (isObjectOrInterfaceTarget(arrElemRef)) {
                 if (objectStringSourceIsString(call.args[0].value.get()) &&
                     !isPlusOneStringProducer(call.args[0].value.get()))
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
             }
             // fix #9104 / #9112 / §28.11 (v0.359): the FUNCTION-typed twin of
             // that rule. §28.11's element-slot policy puts a function type in
@@ -12865,7 +12866,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // retain anything else. arrIsStringElem derived from arrElemPol.
             if (arrIsStringElem &&
                 !isPlusOneStringProducer(call.args[1].value.get()))
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
             // fix #10185 (§28.9 / §28.11 / §9.7, v0.361): the T-ERASED twin
             // of that rule — the Insert into an `Object` / interface element
             // slot of a value whose STATIC SOURCE TYPE is a runtime-managed
@@ -12884,7 +12885,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (isObjectOrInterfaceTarget(arrElemRef)) {
                 if (objectStringSourceIsString(call.args[1].value.get()) &&
                     !isPlusOneStringProducer(call.args[1].value.get()))
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
             }
             // fix #9104 / #9112 / §28.11 (v0.359): the FUNCTION-typed twin of
             // that rule — a function element is the same §28.11 *runtime-managed
@@ -13040,7 +13041,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // is moved into the slot, so no retain.
                 if (arrIsStringElem &&
                     !isPlusOneStringProducer(call.args[1].value.get()))
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
                 // fix #9104 / #9112 / §28.11 (v0.359): the function twin —
                 // the slot takes a reference of its own on the new value (the
                 // store "stores the reference"), and the disposer installed
@@ -13841,7 +13842,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // element, consumed by the receiver's own release-on-removal thunk.
             if (arrIsStringElem) {
                 llvm::Value* elemVal = builder_.CreateLoad(ptrTy(), ep, "ar.elem");
-                emitStringRetain(elemVal);
+                refs_->emitStringRetain(elemVal);
             }
             // fix #9104 / #9112 / §28.11 (v0.359): the FUNCTION-typed twin — a
             // function element is the same §28.11 *runtime-managed reference*
@@ -13854,7 +13855,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (recvTy &&
                 isFunctionElementSlotPaired(recvTy, arrElemRef)) {
                 llvm::Value* elemVal = builder_.CreateLoad(ptrTy(), ep, "ar.elem");
-                emitClosureRetain(elemVal);
+                refs_->emitClosureRetain(elemVal);
             }
             auto* addFn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
                                            {ptrTy(), ptrTy(), i64()});
@@ -13960,10 +13961,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 noteObjFnScanGuarded(call, nullptr);
             // fix #10733 (§28.9 / §28.11, v0.361): the walk's own reference of
             // the element, for the duration of the comparison.
-            if (seqFnElemSlot) emitClosureRetain(el);
+            if (seqFnElemSlot) refs_->emitClosureRetain(el);
             llvm::Value* eq =
                 emitRemoveElementEquality(el, target, elemRef, arrElemIsClass);
-            if (seqFnElemSlot) emitClosureRelease(el);
+            if (seqFnElemSlot) refs_->emitClosureRelease(el);
             if (!eq) return nullptr;
             builder_.CreateCondBr(eq, foundBB, nextBB);
             builder_.SetInsertPoint(foundBB);
@@ -15169,7 +15170,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 !dtRecvVEl->nullable &&
                 dtRecvVEl->kind == sema::TypeRef::Kind::Primitive &&
                 dtRecvVEl->primitive == sema::PrimitiveType::String;
-            if (dtValueIsString) emitStringRetain(dtValDecoded);
+            if (dtValueIsString) refs_->emitStringRetain(dtValDecoded);
 
             // Free every per-key blob (bz_dict_keys_gen mallocs one per
             // entry regardless of which index is chosen — mirrors
@@ -15631,7 +15632,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (dtIsStringKey) {
                 llvm::Value* dtCandKey =
                     builder_.CreateLoad(ptrTy(), dtCandKeySlot);
-                emitStringRelease(dtCandKey);
+                refs_->emitStringRelease(dtCandKey);
             }
             builder_.CreateBr(dtNextBB);
             // The MATCH arm: the match REPLACES the entry held so far, so the
@@ -15652,7 +15653,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* dtKeyToRelease = builder_.CreateSelect(
                         builder_.CreateLoad(i1(), dtFoundSlot), dtOldKey,
                         llvm::ConstantPointerNull::get(ptrTy()));
-                    emitStringRelease(dtKeyToRelease);
+                    refs_->emitStringRelease(dtKeyToRelease);
                 }
                 builder_.CreateStore(dtEntryVal, dtEntrySlot);
                 if (dtIsStringKey)
@@ -15681,7 +15682,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateBr(dtCondBB);
             // ---- the scan's end ----
             builder_.SetInsertPoint(dtEndBB);
-            if (dtRelCl) emitClosureRelease(dtClosure);
+            if (dtRelCl) refs_->emitClosureRelease(dtClosure);
             // Free every per-key blob and the three snapshot spines — the
             // SAME free the no-argument tier performs. It DOMINATES the throw
             // below, so the reject path leaks nothing (the predicate tier's
@@ -15747,7 +15748,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Value* dtKeyToRelease = builder_.CreateSelect(
                         dtThrowCond, dtOldKey,
                         llvm::ConstantPointerNull::get(ptrTy()));
-                    emitStringRelease(dtKeyToRelease);
+                    refs_->emitStringRelease(dtKeyToRelease);
                 }
                 emitGuardThrow(dtThrowCond, "InvalidOperationException");
             }
@@ -15770,7 +15771,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 llvm::Value* dtStored = builder_.CreateLoad(dtEntryStTy, dtEntrySlot);
                 llvm::Value* dtStoredVal =
                     builder_.CreateExtractValue(dtStored, {1u});
-                emitStringRetain(dtStoredVal);
+                refs_->emitStringRetain(dtStoredVal);
             }
             // The receiver's own temporary reclaim (a fresh unbound
             // Dictionary/SortedDictionary materializer receiver — e.g.
@@ -15875,7 +15876,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 result = llvm::ConstantInt::get(i32(), 0);  // unit result
             }
             if (!keyTy && isPlusOneStringProducer(ctrKeyExpr))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
             freeUnboundOwnedBorrowingArrayTemp(ma->target.get(), recv, recvTy);
             return result;
         }
@@ -15992,7 +15993,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // never referenced again and must be released now, after the
             // sole (already-completed) use of its buffer.
             if (isPlusOneStringProducer(call.args[0].value.get()))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
             // fix #6419: the twin of the generic-key reclaim above — the bool
             // aliases nothing, so the receiver's own obligation is discharged at
             // this return (§28.3's end-of-full-expression boundary).
@@ -16047,7 +16048,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.SetInsertPoint(insBB);
             if (dictIsStringValue &&
                 !isPlusOneStringProducer(call.args[1].value.get()))
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
             if (dictFnValuePaired)
                 emitDictFnValueTake(managedAs(vMv, v), call.args[1].value.get());
             llvm::Value* vPtr = encodeValue(v);
@@ -16098,7 +16099,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // non-string key expression anyway, but `!keyTy` keeps the
             // release scoped to the branch it belongs to).
             if (!keyTy && isPlusOneStringProducer(call.args[0].value.get()))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
             // fix #6419: `endBB` is the join of BOTH arms — the duplicate edge
             // (value disposed, table untouched) and the insert edge (value
             // transferred into the table) — so it is the one point at which
@@ -16180,7 +16181,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             llvm_, "add.cont", currentFn_);
                         builder_.CreateCondBr(isDup, dupBB, contBB);
                         builder_.SetInsertPoint(dupBB);
-                        emitStringRelease(k);
+                        refs_->emitStringRelease(k);
                         emitThrowBuiltin("ArgumentException");
                         builder_.SetInsertPoint(contBB);
                     } else {
@@ -16222,7 +16223,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // after it) never run on this duplicate edge; release a fresh
                 // +1 KEY producer here, before throwing, instead.
                 if (!keyTy && isPlusOneStringProducer(keyExpr))
-                    emitStringRelease(k);
+                    refs_->emitStringRelease(k);
                 emitThrowBuiltin("ArgumentException");
                 builder_.SetInsertPoint(contBB);
             }
@@ -16231,7 +16232,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // returns it as-is for pointers). dictIsStringValue derived from dictValPol.
             if (dictIsStringValue &&
                 !isPlusOneStringProducer(valExpr))
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
             if (dictFnValuePaired) emitDictFnValueTake(managedAs(vMv, v), valExpr);
             llvm::Value* vPtr = encodeValue(v);
             if (keyTy) {
@@ -16286,7 +16287,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // dup-then-release-then-throw branches, both arms), so this is
             // exactly-once regardless of which edge fires.
             if (isPlusOneStringProducer(keyExpr))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
             // fix #6419: the twin of the generic-key reclaim above, on this
             // arm's one non-throwing return. §28.3's boundary is the end of
             // the full expression, which for a `unit`-returning arm IS its
@@ -16394,7 +16395,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // false), so `k`'s single use above (kd/kl) is unconditionally
             // complete by this point — release a fresh +1 KEY producer now.
             if (isPlusOneStringProducer(keyExpr))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
             // fix #6419: the twin of the generic-key reclaim above, placed at
             // this arm's single return so BOTH the disposing and the plain
             // `bz_dict_remove_str` variants are covered by the one call — and
@@ -16526,7 +16527,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // now, before the found/not-found guard below — both
                 // outcomes are covered since the read already happened.
                 if (isPlusOneStringProducer(call.args[0].value.get()))
-                    emitStringRelease(k);
+                    refs_->emitStringRelease(k);
             }
             // Raise InvalidOperationException when key is not found.
             llvm::Value* notFound = builder_.CreateNot(found, "pv.notfound");
@@ -16596,7 +16597,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // fix #3703 / §28.9: sole use of `k`'s buffer; TryPopValue
                 // never throws, so release a fresh +1 KEY producer now.
                 if (isPlusOneStringProducer(call.args[0].value.get()))
-                    emitStringRelease(k);
+                    refs_->emitStringRelease(k);
             }
             llvm::Value* valPtr = builder_.CreateLoad(ptrTy(), tmpSlot, "tpv.vptr");
             // Decode the stored void* into *outAddr — mirror TryGetValue: a
@@ -16715,7 +16716,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // fix #3703 / §28.9: sole use of `k`'s buffer; TryGetValue
                 // never throws, so release a fresh +1 KEY producer now.
                 if (isPlusOneStringProducer(call.args[0].value.get()))
-                    emitStringRelease(k);
+                    refs_->emitStringRelease(k);
             }
             llvm::Value* valPtr = builder_.CreateLoad(ptrTy(), tmpSlot);
             // v0.171 (#1336): the out param is `V?`. Assign null on the miss
@@ -16810,7 +16811,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 // fix #3703 / §28.9: sole use of `k`'s buffer; GetOrNull
                 // never throws, so release a fresh +1 KEY producer now.
                 if (isPlusOneStringProducer(call.args[0].value.get()))
-                    emitStringRelease(k);
+                    refs_->emitStringRelease(k);
             }
             auto* hitBB = llvm::BasicBlock::Create(llvm_, "gon.hit", currentFn_);
             auto* endBB = llvm::BasicBlock::Create(llvm_, "gon.end", currentFn_);
@@ -17096,7 +17097,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // the HIT path the closure was never called, but it was still
             // allocated and must be reclaimed. Null-safe.
             if (factoryIsInlineLambda && !protoUniformFn())  // #9543
-                emitClosureRelease(closure);
+                refs_->emitClosureRelease(closure);
             // fix #3703 / §28.9: strKd/strKl (computed once above) alias `k`'s
             // own buffer and are read on the hit path AND, again, the miss
             // path (probe + insert + re-read) — only now, after the join, is
@@ -17104,7 +17105,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // scopes this to the string-key branch (strKd/strKl are only
             // populated there).
             if (!keyTy && isPlusOneStringProducer(call.args[0].value.get()))
-                emitStringRelease(k);
+                refs_->emitStringRelease(k);
             return phi;
         }
 
@@ -17377,7 +17378,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 freshPlusOne = rendered || isPlusOneStringProducer(sExpr);
             }
             if (s) {
-                if (!freshPlusOne) emitStringRetain(s);  // borrow → builder's own +1
+                if (!freshPlusOne) refs_->emitStringRetain(s);  // borrow → builder's own +1
                 llvm::AllocaInst* slot = entryAlloca(ptrTy());
                 builder_.CreateStore(s, slot);
                 auto* fn = runtime_.declare("bz_array_add", llvm::Type::getVoidTy(llvm_),
@@ -17534,7 +17535,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = runtime_.declare("bz_sb_insert", llvm::Type::getVoidTy(llvm_),
                                         {ptrTy(), i64(), ptrTy()});
             builder_.CreateCall(fn, {recv, idx64, val});
-            if (ownedVal) emitStringRelease(ownedVal);
+            if (ownedVal) refs_->emitStringRelease(ownedVal);
             return recv;
         }
         // §3.1: Remove(startIndex: int, length: int): StringBuilder.
@@ -17639,7 +17640,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             auto* fn = runtime_.declare("bz_sb_replace", llvm::Type::getVoidTy(llvm_),
                                         {ptrTy(), ptrTy(), ptrTy()});
             builder_.CreateCall(fn, {recv, oldV, newV});
-            for (llvm::Value* o : ownedRep) emitStringRelease(o);
+            for (llvm::Value* o : ownedRep) refs_->emitStringRelease(o);
             return recv;
         }
         // §3.1 AppendFormat(format: string, args: Array<Object>): StringBuilder.
@@ -17677,7 +17678,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // is a fresh string), so a `format` that is itself a fresh +1
             // string PRODUCER is released here, after its sole use.
             if (isPlusOneStringProducer(call.args[fmtArgIdx].value.get()))
-                emitStringRelease(fmtV);
+                refs_->emitStringRelease(fmtV);
             return recv;  // allow chaining
         }
         if (m == "Length" || m == "Count") {
@@ -18890,7 +18891,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                             llvm::Type::getVoidTy(llvm_),
                             {ptrTy(), ptrTy(), ptrTy()});
                         if (protoUniformFn())  // #9543: the scope owns +1
-                            emitClosureRetain(closure);
+                            refs_->emitClosureRetain(closure);
                         builder_.CreateCall(fn, {sc, closure, ioeVt});
                         emitPendingCheck();  // Spawn-after-close IOE (§6.10)
                         return nullptr;  // unit
@@ -22234,11 +22235,11 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     // every mixed-kind call leaked the 24-byte box — 4800 B in
                     // 200 allocations for a 200-iteration loop.
                     if (aNeedsBox)
-                        emitBoxRelease(builder_.CreateSelect(
+                        refs_->emitBoxRelease(builder_.CreateSelect(
                             le, llvm::ConstantPointerNull::get(ptrTy()), aI,
                             "math.iface.box.release.a"));
                     if (bNeedsBox)
-                        emitBoxRelease(builder_.CreateSelect(
+                        refs_->emitBoxRelease(builder_.CreateSelect(
                             le, bI, llvm::ConstantPointerNull::get(ptrTy()),
                             "math.iface.box.release.b"));
                     return result;
@@ -22609,15 +22610,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     llvm::Value* isVal =
                         builder_.CreateAnd(notLo, builder_.CreateNot(gtHi));
                     if (valNeedsBox)
-                        emitBoxRelease(builder_.CreateSelect(
+                        refs_->emitBoxRelease(builder_.CreateSelect(
                             isVal, llvm::ConstantPointerNull::get(ptrTy()),
                             valI, "clamp.iface.box.release.val"));
                     if (loNeedsBox)
-                        emitBoxRelease(builder_.CreateSelect(
+                        refs_->emitBoxRelease(builder_.CreateSelect(
                             ltLo, llvm::ConstantPointerNull::get(ptrTy()), loI,
                             "clamp.iface.box.release.lo"));
                     if (hiNeedsBox)
-                        emitBoxRelease(builder_.CreateSelect(
+                        refs_->emitBoxRelease(builder_.CreateSelect(
                             isHi, llvm::ConstantPointerNull::get(ptrTy()), hiI,
                             "clamp.iface.box.release.hi"));
                     return result;
@@ -23123,7 +23124,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // a + b / slice / numeric ToString) is otherwise unreferenced after the
             // write — release it (rc-aware) so it does not leak. A borrow (string
             // local/field/literal) is not a plus-one producer → not released.
-            if (freshStr) emitStringRelease(msgPtr);
+            if (freshStr) refs_->emitStringRelease(msgPtr);
             return nullptr;
         }
     }
@@ -23821,7 +23822,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             builder_.CreateCall(fn, {win.str, slot, getOVEVtable(), getFEVtable()});
             emitPendingCheck();  // per fix #521: runtime sets bz_exc on parse failure
             // Release the materialized window on the normal (non-throw) exit.
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             return builder_.CreateLoad(dst, slot, "dec.parsed");
         }
 
@@ -23870,7 +23871,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* outAddr = resolveBuiltinOutArg(
                 call.args[1], dst, et, outArgs);
             if (!outAddr) {
-                if (win.owned) emitStringRelease(win.owned);
+                if (win.owned) refs_->emitStringRelease(win.owned);
                 emitAccessorRefArgWriteBacks(outArgs, /*emit=*/false);
                 return nullptr;
             }
@@ -23880,7 +23881,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // bz_decimal_try_parse swallows the parser's
             // FormatException/OverflowException into its 0 return, so this path
             // never throws and nothing unwinds past this.
-            if (win.owned) emitStringRelease(win.owned);
+            if (win.owned) refs_->emitStringRelease(win.owned);
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
             return builder_.CreateICmpNE(ok, builder_.getInt32(0), "dec.tryp.bool");
         }
@@ -24092,7 +24093,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // disposal (isFreshOwnedClassProducer + emitDisposeAndReclaim),
             // adapted to the runtime-managed string (emitStringRelease).
             if (isPlusOneStringProducer(parseArg))
-                emitStringRelease(strVal);
+                refs_->emitStringRelease(strVal);
             llvm::Value* failed =
                 builder_.CreateICmpEQ(ok, builder_.getInt32(0), "guid.parse.bad");
             emitGuardThrow(failed, "FormatException");  // §2.6 / §2.18, #2004
@@ -24140,7 +24141,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // release. The bool result is returned by value, so the call's end
             // is the full-expression boundary for the argument (§28.3).
             if (isPlusOneStringProducer(parseArg))
-                emitStringRelease(strVal);
+                refs_->emitStringRelease(strVal);
             // fix #2938 / §22.3: flush any bracket on the normal-return edge.
             emitAccessorRefArgWriteBacks(outArgs, /*emit=*/true);
             return builder_.CreateICmpNE(ok, builder_.getInt32(0), "guid.tryp.bool");
@@ -24166,7 +24167,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // fix #1998 / §28.3: the `s: string` parameter is a BORROW, so a
             // fresh +1 string producer argument is released here (the same
             // shape Guid.Parse / Guid.TryParse release).
-            if (isPlusOneStringProducer(parseArg)) emitStringRelease(strVal);
+            if (isPlusOneStringProducer(parseArg)) refs_->emitStringRelease(strVal);
             llvm::Value* val = builder_.CreateLoad(runtimeTypes_.guidStructType(), slot, "guid.pon.val");
             sema::TypeRef guidTy = builtinValueTypeRef(ctx_, "Guid", true);
             llvm::StructType* st = nullableValueStructTy(&guidTy);
@@ -24444,7 +24445,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // fix #1998 / §28.3: the `s: string` parameter is a BORROW, so a
             // fresh +1 string producer argument is released here (the same
             // shape Guid.Parse / Guid.TryParse release).
-            if (isPlusOneStringProducer(parseArg)) emitStringRelease(strVal);
+            if (isPlusOneStringProducer(parseArg)) refs_->emitStringRelease(strVal);
             llvm::Value* ticks = builder_.CreateLoad(i64(), ticksSlot, "dt.pon.ticks");
             sema::TypeRef dtTy = builtinValueTypeRef(ctx_, "DateTime", true);
             llvm::StructType* st = nullableValueStructTy(&dtTy);
@@ -25189,7 +25190,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         auto releaseProducerArg = [&](const ast::Expr* e, llvm::Value* v) {
             if (!e || !v || !v->getType()->isPointerTy()) return;
             if (!isPlusOneStringProducer(e)) return;
-            emitStringRelease(v);
+            refs_->emitStringRelease(v);
         };
         auto make1arg = [&](const char* fnName) -> llvm::Value* {
             if (call.args.size() != 1 || !call.args[0].value) return nullptr;
@@ -26440,7 +26441,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             auto* ticksSlot = entryAlloca(i64());
             auto* tryFn = runtime_.declare("bz_datetime_try_parse", i32(), {ptrTy(), ptrTy()});
             llvm::Value* ok = builder_.CreateCall(tryFn, {strVal, ticksSlot}, "do.pon.ok");
-            if (isPlusOneStringProducer(parseArg)) emitStringRelease(strVal);
+            if (isPlusOneStringProducer(parseArg)) refs_->emitStringRelease(strVal);
             llvm::Value* ticks = builder_.CreateLoad(i64(), ticksSlot, "do.pon.ticks");
             llvm::Value* tpd = builder_.getInt64(864000000000LL);
             llvm::Value* dn = builder_.CreateTrunc(
@@ -26629,7 +26630,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // fix #1998 / §28.3: the `s: string` parameter is a BORROW, so a
             // fresh +1 string producer argument is released here (the same
             // shape Guid.Parse / Guid.TryParse release).
-            if (isPlusOneStringProducer(parseArg)) emitStringRelease(strVal);
+            if (isPlusOneStringProducer(parseArg)) refs_->emitStringRelease(strVal);
             llvm::Value* ms = builder_.CreateLoad(i32(), msSlot, "to.pon.ms");
             sema::TypeRef toTy = builtinValueTypeRef(ctx_, "TimeOnly", true);
             llvm::StructType* st = nullableValueStructTy(&toTy);

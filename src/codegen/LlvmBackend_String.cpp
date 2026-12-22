@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 
 namespace bezel::codegen {
 
@@ -936,7 +937,7 @@ llvm::Value* Emitter::emitWithFormatSpec(llvm::Value* val,
         // than re-derived from the type.
         bool strValIsBorrow = rt && rt->kind == sema::TypeRef::Kind::Primitive &&
                               rt->primitive == P::String;
-        if (!strValIsBorrow) emitStringRelease(strVal);
+        if (!strValIsBorrow) refs_->emitStringRelease(strVal);
         return padded;
     }
     char specCh = spec[0];
@@ -1482,7 +1483,7 @@ void Emitter::emitGuardThrowReleasingString(llvm::Value* cond, const char* name,
     auto* cont = llvm::BasicBlock::Create(llvm_, "chk.cont", currentFn_);
     builder_.CreateCondBr(cond, errBB, cont);
     builder_.SetInsertPoint(errBB);
-    for (llvm::Value* v : ownedProducers) if (v) emitStringRelease(v);
+    for (llvm::Value* v : ownedProducers) if (v) refs_->emitStringRelease(v);
     emitThrowBuiltin(name);
     builder_.SetInsertPoint(cont);
 }
@@ -1773,7 +1774,7 @@ llvm::Value* Emitter::tryLowerStringMethod(const ast::CallExpr& call,
             if (E->diverged_) return;
             llvm::BasicBlock* bb = E->builder_.GetInsertBlock();
             if (!bb || terminatorOrNull(bb)) return;
-            for (llvm::Value* v : *Producers) E->emitStringRelease(v);
+            for (llvm::Value* v : *Producers) E->refs_->emitStringRelease(v);
         }
     };
     ArgProducerDischarge argProducerDischarge{this, &strArgProducers};
@@ -4346,7 +4347,7 @@ llvm::Value* Emitter::lowerFnValObjectMemberCall(const ast::CallExpr& call) {
     if (isHash || isToStr) {
         llvm::Value* r = isHash ? lowerObjectGetHashCode(recv)
                                 : lowerObjectToString(recv);
-        if (freshRecv) emitClosureRelease(freshRecv);
+        if (freshRecv) refs_->emitClosureRelease(freshRecv);
         return r;
     }
     const ast::Expr& argE = *call.args[0].value;
@@ -4368,8 +4369,8 @@ llvm::Value* Emitter::lowerFnValObjectMemberCall(const ast::CallExpr& call) {
             other = fnValToObjectView(other);
         r = lowerObjectEquals(recv, other);
     }
-    if (freshArg) emitClosureRelease(freshArg);
-    if (freshRecv) emitClosureRelease(freshRecv);
+    if (freshArg) refs_->emitClosureRelease(freshArg);
+    if (freshRecv) refs_->emitClosureRelease(freshRecv);
     return r;
 }
 
@@ -4449,7 +4450,7 @@ llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
     // `bz_string_retain` is null-safe and a no-op on the literal sentinel.
     builder_.SetInsertPoint(strBB);
     llvm::Value* strResult = recv;
-    emitStringRetain(strResult);
+    refs_->emitStringRetain(strResult);
     builder_.CreateBr(endBB);
 
     // class/box: dispatch vtable[kToStringSlot](recv).
@@ -4700,7 +4701,7 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
         if (!first) {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, lowerStringLiteral("\", \"", false));
-            if (accIsPlusOne) emitStringRelease(prev);
+            if (accIsPlusOne) refs_->emitStringRelease(prev);
             accIsPlusOne = true;
         }
         first = false;
@@ -4710,7 +4711,7 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, lowerStringLiteral(
                 std::string("\"") + std::string(m->name) + ": \"", false));
-            if (accIsPlusOne) emitStringRelease(prev);
+            if (accIsPlusOne) refs_->emitStringRelease(prev);
             accIsPlusOne = true;
         }
         llvm::Value* fieldVal = builder_.CreateExtractValue(recVal, {idx});
@@ -4722,7 +4723,7 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
         {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, fieldStr);
-            if (accIsPlusOne) emitStringRelease(prev);
+            if (accIsPlusOne) refs_->emitStringRelease(prev);
             accIsPlusOne = true;
         }
         // #2066 / §4.6 / §28.9: a value-typed field's ToString is a fresh +1
@@ -4742,13 +4743,13 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
         bool fieldStrIsBorrow = fieldTy &&
             fieldTy->kind == K::Primitive &&
             fieldTy->primitive == P::String;
-        if (!fieldStrIsBorrow) emitStringRelease(fieldStr);
+        if (!fieldStrIsBorrow) refs_->emitStringRelease(fieldStr);
         ++idx;
     }
     {
         llvm::Value* prev = acc;
         acc = emitStringConcat(acc, lowerStringLiteral("\")\"", false));
-        if (accIsPlusOne) emitStringRelease(prev);
+        if (accIsPlusOne) refs_->emitStringRelease(prev);
         // `acc` is the FINAL +1 result the caller binds — keep it.
     }
     return acc;
@@ -4875,7 +4876,7 @@ llvm::Value* Emitter::emitChoiceToString(llvm::Value* val,
                 llvm::Value* prev = acc;
                 acc = emitStringConcat(acc,
                                        lowerStringLiteral("\", \"", false));
-                if (accIsPlusOne) emitStringRelease(prev);
+                if (accIsPlusOne) refs_->emitStringRelease(prev);
                 accIsPlusOne = true;
             }
             {
@@ -4885,7 +4886,7 @@ llvm::Value* Emitter::emitChoiceToString(llvm::Value* val,
                              std::string("\"") + std::string(pf.name) +
                                  ": \"",
                              false));
-                if (accIsPlusOne) emitStringRelease(prev);
+                if (accIsPlusOne) refs_->emitStringRelease(prev);
                 accIsPlusOne = true;
             }
             llvm::Value* fieldVal = builder_.CreateExtractValue(
@@ -4900,18 +4901,18 @@ llvm::Value* Emitter::emitChoiceToString(llvm::Value* val,
             {
                 llvm::Value* prev = acc;
                 acc = emitStringConcat(acc, fieldStr);
-                if (accIsPlusOne) emitStringRelease(prev);
+                if (accIsPlusOne) refs_->emitStringRelease(prev);
                 accIsPlusOne = true;
             }
             bool fieldStrIsBorrow =
                 pTy.kind == sema::TypeRef::Kind::Primitive &&
                 pTy.primitive == sema::PrimitiveType::String;
-            if (!fieldStrIsBorrow) emitStringRelease(fieldStr);
+            if (!fieldStrIsBorrow) refs_->emitStringRelease(fieldStr);
         }
         {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, lowerStringLiteral("\")\"", false));
-            if (accIsPlusOne) emitStringRelease(prev);
+            if (accIsPlusOne) refs_->emitStringRelease(prev);
             // `acc` is this arm's final +1 result — keep it for the PHI.
         }
         auto* armEnd = builder_.GetInsertBlock();
@@ -4991,9 +4992,9 @@ llvm::Value* Emitter::emitSpanToString(llvm::Value* spanVal,
     auto appendStr = [&](llvm::Value* s, bool releaseS) {
         llvm::Value* prev = acc;
         acc = emitStringConcat(acc, s);
-        if (accIsPlusOne) emitStringRelease(prev);
+        if (accIsPlusOne) refs_->emitStringRelease(prev);
         accIsPlusOne = true;
-        if (releaseS) emitStringRelease(s);
+        if (releaseS) refs_->emitStringRelease(s);
     };
 
     // `Start` and `Length` are `int` (stdlib §4.14/§4.15); each render is a
@@ -5174,9 +5175,9 @@ llvm::Value* Emitter::emitRangeToString(llvm::Value* rangeVal,
     auto appendStr = [&](llvm::Value* s, bool releaseS) {
         llvm::Value* prev = acc;
         acc = emitStringConcat(acc, s);
-        if (accIsPlusOne) emitStringRelease(prev);
+        if (accIsPlusOne) refs_->emitStringRelease(prev);
         accIsPlusOne = true;
-        if (releaseS) emitStringRelease(s);
+        if (releaseS) refs_->emitStringRelease(s);
     };
     // A `T?` endpoint: the text `null` when its openness flag is set (§18.5's
     // rule, which §8.5 defers to for a null component), else the integer.
@@ -5617,5 +5618,89 @@ llvm::Value* Emitter::emitRecordHashCode(llvm::Value* recVal,
     return builder_.CreateLoad(i32(), hashSlot);
 }
 
+void Emitter::releaseBorrowedStringQuery(const ast::Expr* query, llvm::Value* q) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
+    if (!query || !q || !q->getType()->isPointerTy()) return;
+    if (emittingDisposerBody_) return;
+    if (isPlusOneStringProducer(query)) refs_->emitStringRelease(q);
+}
+
+std::vector<llvm::Value*> Emitter::emitBorrowedStringArgPins(
+    const std::vector<llvm::Value*>& args,
+    const std::vector<const ast::Expr*>* argExprs,
+    const std::vector<sema::Symbol*>& formals, std::size_t argOffset) {
+        LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
+    std::vector<llvm::Value*> pinned;
+    if (!argExprs) return pinned;
+    for (std::size_t fi = 0; fi < formals.size(); ++fi) {
+        const std::size_t ai = fi + argOffset;
+        if (ai >= args.size() || ai >= argExprs->size()) break;
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(formals[fi]);
+        if (!ps || !ps->modifier.empty()) continue;
+        const sema::TypeRef* pty =
+            ps->resolvedDeclType
+                ? ps->resolvedDeclType
+                : (ps->declType ? ctx_.resolvedType(*ps->declType)
+                                : nullptr);
+        if (!isStringPinFormalType(pty)) continue;
+        if (!args[ai] || !args[ai]->getType()->isPointerTy()) continue;
+        if (isPlusOneStringProducer((*argExprs)[ai])) continue;
+        if (dynamic_cast<const ast::StringLiteralExpr*>((*argExprs)[ai]))
+            continue;
+        refs_->emitStringRetain(args[ai]);
+        pinned.push_back(args[ai]);
+    }
+    return pinned;
+}
+
+void Emitter::releaseBorrowedStringArgPins(const std::vector<llvm::Value*>& pins) {
+    for (llvm::Value* pv : pins) refs_->emitStringRelease(pv);
+}
+
+std::vector<llvm::Value*> Emitter::emitBorrowedStringArgPinsForClosure(
+    const std::vector<llvm::Value*>& args,
+    const std::vector<const ast::Expr*>* argExprs,
+    const std::vector<sema::TypeRef::FuncParam>& funcParams,
+    std::size_t argStartIndex) {
+    std::vector<llvm::Value*> pinned;
+    if (!argExprs) return pinned;
+    // argExprs[fi] maps to args[argStartIndex + fi].
+    // Check fi against argExprs->size() and ai against args.size().
+    for (std::size_t fi = 0; fi < funcParams.size(); ++fi) {
+        if (fi >= argExprs->size()) break;
+        const std::size_t ai = argStartIndex + fi;
+        if (ai >= args.size()) break;
+        if (!funcParams[fi].modifier.empty()) continue;
+        const sema::TypeRef* pty =
+            funcParams[fi].type
+                ? resolveTypeParamRef(funcParams[fi].type)
+                : nullptr;
+        if (!isStringPinFormalType(pty)) continue;
+        if (!args[ai] || !args[ai]->getType()->isPointerTy()) continue;
+        // fix #5441 (§4.6 / §28.9 / §28.3, v0.315): skip the pin for a
+        // string literal (static, never needs a pin) OR for an IdentifierExpr
+        // arg whose local is a +1 string producer (stringLocalCandidates_).
+        // For a producer-local, the scope-end release handles cleanup; adding
+        // a pin would double-release it.  For a direct +1 producer (not in
+        // stringLocalCandidates_), no scope-end release exists and the pin
+        // MUST be emitted to prevent the temporary from leaking.
+        // NOTE: argExprs[fi] (not argExprs[ai]) — argExprs has user args only,
+        // args[ai] has envPtr at index 0, so user args start at argStartIndex.
+        const ast::Expr* argE = (*argExprs)[fi];
+        bool isLit = dynamic_cast<const ast::StringLiteralExpr*>(argE);
+        bool isProdLocal = false;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(argE)) {
+            if (auto* sym = ctx_.exprSymbol(*id)) {
+                isProdLocal = stringLocalCandidates_.count(
+                    static_cast<const void*>(sym->decl)) != 0;
+            }
+        }
+        if (!isLit && !isProdLocal) {
+            refs_->emitStringRetain(args[ai]);
+            pinned.push_back(args[ai]);
+        }
+    }
+    return pinned;
+}
 
 }  // namespace bezel::codegen

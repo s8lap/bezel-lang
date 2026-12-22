@@ -1,4 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ManagedValueDefect.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10169: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
@@ -938,7 +940,8 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // narrow #10762: a P1-Owned function-value read is the same temp, holding
     // the reference it takes here (a fresh load, never a parked temp, so a
     // plain retain), which the cleanup below then owns.
-    if (p1OwnedFnRead) emitRetainValue(v, RcKind::Closure, ctx_.exprType(e));
+    if (p1OwnedFnRead) refs_->emitRetainValue(v, RcKind::Closure,
+                                              ctx_.exprType(e), fullExprLoc_);
     if (censusPath_)
         noteFnValueCensus(e, v, fnDecl, p1OwnedFnRead, fnMv && fnMv->parked());
     // A declared +1 is parked when the value's static type is a function
@@ -1109,7 +1112,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
                                 paramRawStoreRetainArgs_.count(&e) &&
                                 stringUnderActiveSubst(ctx_.exprType(e));
     if (rawStoreRetain || p1OwnedStrRead) {
-        emitStringRetain(v);
+        refs_->emitStringRetain(v);
         if (p1OwnedStrRead) deferExtStringReceiverReleaseToK8(v);
     }
     return v;
@@ -1122,8 +1125,9 @@ ManagedValue Emitter::lowerManaged(const ast::Expr& e) {
     const RcKind k = rcKindOf(ctx_.exprType(e));
     if (k == RcKind::Closure) return fnValueRef(v);
     if (k == RcKind::None || !v) return ManagedValue::trivial(v);
-    managedValueDefect("lowerManaged reached a producer that declares no "
-                       "ownership");
+    reportManagedValueDefect(
+        ctx_.diagnostics(), fullExprLoc_,
+        "lowerManaged reached a producer that declares no ownership");
     return ManagedValue::borrowed(v, k);
 }
 
@@ -2400,7 +2404,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                               const ast::Expr* srcExpr) {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, pv);
-            emitStringRelease(prev);
+            refs_->emitStringRelease(prev);
             // #1482 / §4.6 / §28.9: a STRING-typed hole that is itself a +1
             // PRODUCER (a call returning `string`, `i.ToString()`, a nested
             // `+`/interpolation, `string.Join`, a `() -> string` closure call)
@@ -2427,9 +2431,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // positions close the leak in lockstep.
             if ((pv != srcEv && !nullableStringSlotBorrow) ||
                 (srcExpr && isPlusOneStringProducer(srcExpr)))
-                emitStringRelease(pv);
+                refs_->emitStringRelease(pv);
             if (srcExpr && isUserMethodObjectStringReturnCall(srcExpr)) {
-                emitStringRelease(srcEv);
+                refs_->emitStringRelease(srcEv);
             }
             // fix #2876 (spec §8.6 / §28.3 / §28.9, v0.278): the BOX twin of
             // #2879. An Object-typed hole that is a +1 BOX producer method call
@@ -2449,7 +2453,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // `isUserMethodBoxReturnCall`) classify disjoint sets, so this
             // branch does not double-release on the same hole.
             if (srcExpr && isUserMethodBoxReturnCall(srcExpr)) {
-                emitBoxRelease(srcEv);
+                refs_->emitBoxRelease(srcEv);
             }
             // fix #3352 (spec §8.6 / §23.4 / §28.3 / §28.9, v0.240): the inline
             // §8.6 box mint in a §18.5 interpolation hole — the
@@ -2488,7 +2492,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (inlineBoxMint && srcEv &&
                 inlineBoxMint == srcEv &&
                 srcEv->getType()->isPointerTy()) {
-                emitBoxRelease(srcEv);
+                refs_->emitBoxRelease(srcEv);
             }
             // fix #8143 (§18.5 / §28.3.11 / §28.3 K8.1, v0.355): an OWNED
             // temporary produced by the hole EXPRESSION itself — `new C(...)`,
@@ -3073,7 +3077,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             frt->primitive == sema::PrimitiveType::String &&
                             ev->getType()->isPointerTy() &&
                             isPlusOneStringProducer(part.expr.get()))
-                            emitStringRelease(ev);
+                            refs_->emitStringRelease(ev);
                     };
                     // §18.5 / §7: a nullable VALUE part WITH a format spec —
                     // branch on hasValue (absent → "null"; present → apply the
@@ -3373,7 +3377,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             ev->getType()->isPointerTy() &&
                             ev == static_cast<llvm::Value*>(lastStampedFnCell_);
                         pv = emitValueToString(ev, rt);
-                        if (pv && fresh) emitClosureRelease(ev);
+                        if (pv && fresh) refs_->emitClosureRelease(ev);
                         // fix #7610 (§18.5, v0.355): the alignment applies to
                         // the rendered text of EVERY hole, a function value
                         // (and its `null`) included; the FORMAT part is never
@@ -4347,7 +4351,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 // method has been lowered (result is in hand;
                                 // string still live for the method's reads).
                                 if (selfIsProducer && selfV)
-                                    emitStringRelease(selfV);
+                                    refs_->emitStringRelease(selfV);
                                 return v;
                             }
                             // tryLowerStringMethod returned nullptr (method not
@@ -4365,7 +4369,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             // receiver was a producer and tryLowerStringMethod
                             // happened to not recognise the method.
                             if (selfIsProducer && selfV)
-                                emitStringRelease(selfV);
+                                refs_->emitStringRelease(selfV);
                         }
                         // CG27c: ToString() on any primitive (no arg). §8.5/§8.6
                         // (#417): an OBJECT-typed receiver is NOT a value
@@ -6831,7 +6835,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // *function value itself* — the heap-allocated closure object that
         // backs it".
         const bool calleeIsField = calleeReadsClosureField(nc->callee.get());
-        if (calleeIsField) emitClosureRetain(closurePtr);
+        if (calleeIsField) refs_->emitClosureRetain(closurePtr);
         // Closure ABI { ptr fn, ptr env }: call fn(env, user args...).
         llvm::Value* fnPtr = builder_.CreateLoad(ptrTy(), closurePtr);
         llvm::Value* envSlot =
@@ -6936,7 +6940,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // `throw` argument branched the current BB to `unwindBB_`, and the
         // exception edge is the unwind cleanup's job.
         if (!diverged_)
-            for (llvm::Value* t : argProducerReleaseTemps) emitStringRelease(t);
+            for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
         // Wrap the non-void result into R? in THIS (call) block so it dominates
         // its PHI edge; the void case has no result to wrap.
         llvm::Value* wrapped =
@@ -6951,7 +6955,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // never released TWICE).
         if (calleeIsField && !diverged_ && closurePtr &&
             closurePtr->getType()->isPointerTy())
-            emitClosureRelease(closurePtr);
+            refs_->emitClosureRelease(closurePtr);
         auto* callEndBB = builder_.GetInsertBlock();
         builder_.CreateBr(endBB);
 
@@ -9593,7 +9597,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // owner and no scope-end release, so discharge it here, after the
             // length read. Only the non-null edge holds a reference.
             if (isPlusOneStringProducer(nm->target.get()))
-                emitStringRelease(obj);
+                refs_->emitStringRelease(obj);
         } else if (stringIsEmpty) {
             // stdlib §9.6: `IsEmpty: bool` — "Length = 0". The code-point
             // count is the string header's field 1 (`loadStringLen`), the very
@@ -9606,7 +9610,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // (fix #5290): a producer receiver has no named owner, so it is
             // released here, on the non-null edge only.
             if (isPlusOneStringProducer(nm->target.get()))
-                emitStringRelease(obj);
+                refs_->emitStringRelease(obj);
         } else if (stringIsAscii) {
             // stdlib §9.6: `IsAscii: bool` — "true iff every code point < 128".
             // The SAME runtime helper the `.` spelling's CG27a `IsAscii` arm
@@ -9618,7 +9622,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // The same +1 producer discharge the `Length` arm does above
             // (fix #5290).
             if (isPlusOneStringProducer(nm->target.get()))
-                emitStringRelease(obj);
+                refs_->emitStringRelease(obj);
         } else {
             llvm::Value* addr = builder_.CreateStructGEP(st, obj, memIdx);
             val = builder_.CreateLoad(memTy, addr);
@@ -10031,7 +10035,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         // enough for the length-field read.  bz_string_release on a
                         // sentinel is a no-op (safe for literal receivers).
                         if (isPlusOneStringProducer(ma->target.get()))
-                            emitStringRelease(strPtr);
+                            refs_->emitStringRelease(strPtr);
                         return builder_.CreateTrunc(len64, i32(), "str.len.i32");
                     }
                     // stdlib §9.6 (v0.231, #2348): IsEmpty — `Length = 0`, the
@@ -10040,7 +10044,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     if (ma->member == "IsEmpty") {
                         llvm::Value* len64 = loadStringLen(strPtr);
                         if (isPlusOneStringProducer(ma->target.get()))
-                            emitStringRelease(strPtr);
+                            refs_->emitStringRelease(strPtr);
                         return builder_.CreateICmpEQ(
                             len64, llvm::ConstantInt::get(len64->getType(), 0),
                             "str.isempty");
@@ -10052,7 +10056,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         auto* fn = runtime_.declare("bz_string_is_ascii", i32(), {ptrTy()});
                         llvm::Value* r = builder_.CreateCall(fn, {strPtr}, "str.ascii");
                         if (isPlusOneStringProducer(ma->target.get()))
-                            emitStringRelease(strPtr);
+                            refs_->emitStringRelease(strPtr);
                         return builder_.CreateICmpNE(r, builder_.getInt32(0),
                                                      "str.isascii");
                     }
@@ -14334,7 +14338,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // full expression's end ("after their uses"), like #4552's
                 // string-result receiver, not reclaimed inline.
                 if (isFreshTempStringFieldRead(ma)) {
-                    emitStringRetain(val);
+                    refs_->emitStringRetain(val);
                     queueFreshReceiverTempK8(recvPtr);
                 } else if (recvPtr && isFreshOwnedClassProducer(ma->target.get()) &&
                            ctx_.exprType(e) &&
@@ -15146,7 +15150,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (cell && recv && recv->getType()->isPointerTy() &&
                 methodRefRetainsBoxReceiver(
                     *ma, currentFn_ == boxReleaseEligibleFn_)) {
-                emitBoxRetain(recv);
+                refs_->emitBoxRetain(recv);
                 if (isInterfaceInstanceMethod(emitMs))
                     builder_.CreateStore(
                         boxReceiverEnvdtor(),
@@ -15186,9 +15190,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (cell && recv && recv->getType()->isPointerTy() && recvTy &&
                 recvTy->kind == sema::TypeRef::Kind::Primitive &&
                 recvTy->primitive == sema::PrimitiveType::String) {
-                emitStringRetain(recv);
+                refs_->emitStringRetain(recv);
                 if (isPlusOneStringProducer(ma->target.get()))
-                    emitStringRelease(recv);
+                    refs_->emitStringRelease(recv);
                 builder_.CreateStore(
                     makeStringReceiverEnvdtor(
                         *module_, llvm_, llvm::Type::getVoidTy(llvm_), ptrTy(),
@@ -16477,11 +16481,11 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
         // class vtable (records cannot be virtual per §9). Mirrors #2576's
         // res-release structure in lowerPropertyCompound exactly.
         if (valueIsPlusOne && v && v->getType()->isPointerTy()) {
-            emitStringRelease(v);
+            refs_->emitStringRelease(v);
             return;
         }
         if (valueExpr && isPlusOneStringProducer(valueExpr))
-            emitStringRelease(v);
+            refs_->emitStringRelease(v);
         else if (valueExpr && v->getType()->isPointerTy()) {
             // fix #2500 (§23.3/§28.9, v0.236): the box twin of the string/
             // closure release above — same isProducer predicate as
@@ -16495,7 +16499,7 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
                 if ((srcTy && (isBoxableValueType(srcTy) ||
                                isNullableValueTy(srcTy))) ||
                     isUserMethodBoxReturnCall(valueExpr))
-                    emitBoxRelease(v);
+                    refs_->emitBoxRelease(v);
             }
         }
     };
@@ -16581,7 +16585,7 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
             // scope-end release on the local has a balanced +1 to drop.
             builder_.SetInsertPoint(recordBB);
             if (ifaceNamedLocalEligible)
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
             builder_.CreateBr(doneBB);
             builder_.SetInsertPoint(doneBB);
         }
@@ -17381,7 +17385,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 // itself (unlike a VALUE slot, per #429). Release a fresh +1
                 // KEY producer now, after the sole use of its buffer.
                 if (isPlusOneStringProducer(bin.left.get()))
-                    emitStringRelease(key);
+                    refs_->emitStringRelease(key);
                 return r;
             }
         }
@@ -17505,11 +17509,11 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     // reference of the element, for the duration of the
                     // comparison — the twin that records no lend is the one a
                     // reader that takes a reference of its own reads through.
-                    if (llFnElemSlot) emitClosureRetain(el);
+                    if (llFnElemSlot) refs_->emitClosureRetain(el);
                     llvm::Value* eq = emitRemoveElementEquality(el, tgt,
                                                                 elemRef,
                                                                 elemIsClass);
-                    if (llFnElemSlot) emitClosureRelease(el);
+                    if (llFnElemSlot) refs_->emitClosureRelease(el);
                     if (!eq) return nullptr;
                     builder_.CreateCondBr(eq, foundBB, nextBB);
                     builder_.SetInsertPoint(foundBB);
@@ -17565,10 +17569,10 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 llvm::Value* ep = builder_.CreateCall(
                     ptrFn, {coll, idx, builder_.getInt64(esz)});
                 llvm::Value* el = builder_.CreateLoad(elemTy, ep);
-                if (seqFnElemSlot) emitClosureRetain(el);
+                if (seqFnElemSlot) refs_->emitClosureRetain(el);
                 llvm::Value* eq =
                     emitRemoveElementEquality(el, elem, elemRef, elemIsClass);
-                if (seqFnElemSlot) emitClosureRelease(el);
+                if (seqFnElemSlot) refs_->emitClosureRelease(el);
                 if (!eq) return nullptr;
                 builder_.CreateCondBr(eq, foundBB, nextBB);
                 builder_.SetInsertPoint(foundBB);
@@ -17886,7 +17890,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     llvm::ConstantPointerNull::get(
                         llvm::cast<llvm::PointerType>(pv->getType())),
                     "nullcmp.tmp");
-                emitStringRelease(pv);
+                refs_->emitStringRelease(pv);
                 return op == "=" ? isNull : builder_.CreateNot(isNull);
             }
         }
@@ -18476,9 +18480,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                         "eq6686");
                 }
                 if (lStr6686 && isPlusOneStringProducer(bin.left.get()))
-                    emitStringRelease(l);
+                    refs_->emitStringRelease(l);
                 if (rStr6686 && isPlusOneStringProducer(bin.right.get()))
-                    emitStringRelease(r);
+                    refs_->emitStringRelease(r);
                 return op == "=" ? eq : builder_.CreateNot(eq);
             }
         }
@@ -18653,9 +18657,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // its reference.  Release it after emitStringEq has produced the
             // boolean result.  Both sides may be producers independently.
             if (bin.left  && isPlusOneStringProducer(bin.left.get()))
-                emitStringRelease(l);
+                refs_->emitStringRelease(l);
             if (bin.right && isPlusOneStringProducer(bin.right.get()))
-                emitStringRelease(r);
+                refs_->emitStringRelease(r);
             return cmpResult;
         }
         // FINDING [2] / §4.6 / §28.9: release a concat OPERAND that is itself a
@@ -18672,7 +18676,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         auto releaseConcatIntermediate = [&](const ast::Expr* operandExpr,
                                              llvm::Value* operandVal) {
             if (operandExpr && isPlusOneStringProducer(operandExpr))
-                emitStringRelease(operandVal);
+                refs_->emitStringRelease(operandVal);
         };
         // §4.6: string concat when at least one side is a known string and
         // both operands are ptr-typed (handles e.g. string.From(ch) + s where
@@ -18719,7 +18723,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 // no conversion happened `rStr == r` is a borrow and is left
                 // alone. Both run after the concat result is produced.
                 releaseConcatIntermediate(bin.left.get(), l);
-                if (rStr != r) emitStringRelease(rStr);
+                if (rStr != r) refs_->emitStringRelease(rStr);
                 return res;
             }
             // CG27b (§4.6): ordinal comparison operators.
@@ -18735,9 +18739,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 // string producer operands after the ordinal comparison, mirroring
                 // the equality-operator release above.
                 if (bin.left  && isPlusOneStringProducer(bin.left.get()))
-                    emitStringRelease(l);
+                    refs_->emitStringRelease(l);
                 if (bin.right && isPlusOneStringProducer(bin.right.get()))
-                    emitStringRelease(r);
+                    refs_->emitStringRelease(r);
                 return ordResult;
             }
         }
@@ -18751,7 +18755,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 // FINDING [2]: lStr is a fresh +1 conversion temporary; release
                 // it (consumed by the concat). Release the right operand too if
                 // it is a fresh +1 string intermediate. Both after the result.
-                emitStringRelease(lStr);
+                refs_->emitStringRelease(lStr);
                 releaseConcatIntermediate(bin.right.get(), r);
                 return res;
             }

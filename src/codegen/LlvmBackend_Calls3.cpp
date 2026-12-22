@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -2595,17 +2596,12 @@ llvm::Function* Emitter::buildSelectManyTrampoline(llvm::Type* elemTy,
         // points are copied. `bz_string_release` is a no-op on null and on a
         // literal (the sentinel rc).
         //
-        // The release goes through the EMITTER's `bz_string_release`
-        // declaration (`stringReleaseFn()` — the one the `emitStringRelease`
-        // wrapper calls), not a runtime-name literal of this site's own: a
-        // literal in a .cpp is a `raw_sites` site in #9543's ownership-machinery
-        // ratchet, and those counts may only FALL (#10219's box pair
-        // `boxRetainFn_` / `boxReleaseFn_` is the same shape). `declare`
-        // returns the module's existing declaration, so this is the SAME call
-        // the literal lookup made.
+        // `stringReleaseFn()` rather than the function's name: a name in a
+        // .cpp is a `raw_sites` site of the ownership ratchet (#9543), which
+        // may only fall.
         auto* toArrFn = runtime_.declare("bz_str_to_char_array", ptrTy(), {ptrTy()});
         llvm::Value* chars = builder_.CreateCall(toArrFn, {coll}, "fs.chars");
-        builder_.CreateCall(stringReleaseFn(), {coll});
+        builder_.CreateCall(refs_->stringReleaseFn(), {coll});
         // The char array's element size is 4 (one i32 code point per slot) —
         // the same width the caller sized the SelectMany slot at, because the
         // flattened element of a `string` inner is a `char` (§4.5 / §9.6).
@@ -3376,7 +3372,7 @@ llvm::Value* Emitter::materializeVtableIEnumerableToArray(
         matStrRef->kind == sema::TypeRef::Kind::Primitive &&
         matStrRef->primitive == sema::PrimitiveType::String &&
         elemTy->isPointerTy()) {
-        emitStringRetain(curVal);
+        refs_->emitStringRetain(curVal);
     }
     // Spill the by-value element to a stack slot and append its bytes.
     auto* elemSlot = entryAlloca(elemTy);
@@ -3987,7 +3983,7 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     if (strRef && strRef->kind == sema::TypeRef::Kind::Primitive &&
         strRef->primitive == sema::PrimitiveType::String &&
         elemTy->isPointerTy())
-        emitStringRetain(curVal);
+        refs_->emitStringRetain(curVal);
     // Spill the by-value element to a stack slot and append its bytes.
     auto* elemSlot = entryAlloca(elemTy);
     builder_.CreateStore(curVal, elemSlot);
@@ -5469,7 +5465,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
                     call.args[0].value.get()) != nullptr ||
                 isPrimIntrinsicMethodRef(call.args[0].value.get()) ||
                 ctx_.typeQualifiedPropertyRef(call.args[0].value.get());  // #9811
-            if (predIsInline) emitClosureRelease(closure);
+            if (predIsInline) refs_->emitClosureRelease(closure);
             llvm::Value* found = builder_.CreateLoad(i1(), foundSlot);
             llvm::Value* result = nullptr;
             if (m == "FirstOrNull" || m == "LastOrNull") {
@@ -6046,8 +6042,8 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         // (fix #5421); under +0 params the call lends them, so lend it a +1
         // the runtime may drop and give it back on the normal path.
         if (protoUniformFn()) {
-            emitClosureRetain(keyClosure);
-            if (valClosure) emitClosureRetain(valClosure);
+            refs_->emitClosureRetain(keyClosure);
+            if (valClosure) refs_->emitClosureRetain(valClosure);
         }
         llvm::Value* result = builder_.CreateCall(toDict,
             {lazy, builder_.getInt64(valEsz), builder_.getInt64(keyEsz),
@@ -6140,12 +6136,12 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             (dynamic_cast<const ast::LambdaExpr*>(call.args[0].value.get()) ||
              isPrimIntrinsicMethodRef(call.args[0].value.get()) ||
              ctx_.typeQualifiedPropertyRef(call.args[0].value.get())))  // #9811
-            emitClosureRelease(keyClosure);
+            refs_->emitClosureRelease(keyClosure);
         if (!protoUniformFn() && hasValueSel && call.args[1].value &&
             (dynamic_cast<const ast::LambdaExpr*>(call.args[1].value.get()) ||
              isPrimIntrinsicMethodRef(call.args[1].value.get()) ||
              ctx_.typeQualifiedPropertyRef(call.args[1].value.get())))  // #9811
-            emitClosureRelease(valClosure);
+            refs_->emitClosureRelease(valClosure);
         return result;
     }
 
@@ -7266,7 +7262,7 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
     // `argExpr` is the element argument (arg 0 for AddFirst/AddLast, arg 1 for
     // AddBefore/AddAfter, whose arg 0 is the anchor node).
     auto llRetainElem = [&](llvm::Value* v, const ast::Expr* argExpr) {
-        if (llIsStrElem && !isPlusOneStringProducer(argExpr)) emitStringRetain(v);
+        if (llIsStrElem && !isPlusOneStringProducer(argExpr)) refs_->emitStringRetain(v);
     };
     // #9543 lane B (§28.9 / §28.11, v0.361): a stamped `LinkedList<F>` node
     // took a reference of its own in the runtime (`llist_node_alloc`); a fresh
@@ -7718,9 +7714,9 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         // element, for the duration of the comparison — the twin that records
         // no lend is the one a reader that takes a reference of its own reads
         // through (the same discipline `s.First!()`'s chain call takes).
-        if (llFnElemSlot) emitClosureRetain(el);
+        if (llFnElemSlot) refs_->emitClosureRetain(el);
         llvm::Value* eq = emitRemoveElementEquality(el, tgt, elemRef, llElemIsClass);
-        if (llFnElemSlot) emitClosureRelease(el);
+        if (llFnElemSlot) refs_->emitClosureRelease(el);
         if (!eq) return nullptr;
         builder_.CreateCondBr(eq, matchBB, nextBB);
         // Match: save the node pointer and exit the loop.
@@ -7880,9 +7876,9 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         // element, for the duration of the comparison — the twin that records
         // no lend is the one a reader that takes a reference of its own reads
         // through (the same discipline `s.First!()`'s chain call takes).
-        if (llFnElemSlot) emitClosureRetain(el);
+        if (llFnElemSlot) refs_->emitClosureRetain(el);
         llvm::Value* eq = emitRemoveElementEquality(el, tgt, elemRef, llElemIsClass);
-        if (llFnElemSlot) emitClosureRelease(el);
+        if (llFnElemSlot) refs_->emitClosureRelease(el);
         if (!eq) return nullptr;
         builder_.CreateCondBr(eq, matchBB, nextBB);
         // Match: save the node pointer and exit the loop.
@@ -8021,9 +8017,9 @@ llvm::Value* Emitter::tryLowerLinkedListInstanceCall(const ast::CallExpr& call) 
         // element, for the duration of the comparison — the twin that records
         // no lend is the one a reader that takes a reference of its own reads
         // through (the same discipline `s.First!()`'s chain call takes).
-        if (llFnElemSlot) emitClosureRetain(el);
+        if (llFnElemSlot) refs_->emitClosureRetain(el);
         llvm::Value* eq = emitRemoveElementEquality(el, tgt, elemRef, llElemIsClass);
-        if (llFnElemSlot) emitClosureRelease(el);
+        if (llFnElemSlot) refs_->emitClosureRelease(el);
         if (!eq) return nullptr;
         builder_.CreateCondBr(eq, foundBB, nextBB);
         builder_.SetInsertPoint(foundBB);
@@ -8846,7 +8842,8 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
             isPlusOneStringProducer(call.args[0].value.get())) {
             llvm::Value* fillVal = builder_.CreateLoad(v->getType(), fillValSlot,
                                                        "fill.v");
-            emitReleaseValue(fillVal, RcKind::String, nullptr);
+            refs_->emitReleaseValue(fillVal, RcKind::String, nullptr,
+                                    fullExprLoc_);
         }
         return llvm::ConstantInt::get(i32(), 0);  // unit
     }
@@ -12267,8 +12264,8 @@ llvm::Value* Emitter::tryLowerInlineArrayCall(const ast::CallExpr& call) {
                     return nullptr;
                 llvm::Value* r = lowerObjectEquals(box, other);
                 if (!r) return nullptr;
-                emitBoxRelease(box);
-                if (mint) emitBoxRelease(mint);  // null-safe (§28.9)
+                refs_->emitBoxRelease(box);
+                if (mint) refs_->emitBoxRelease(mint);  // null-safe (§28.9)
                 return r;
             }
         }

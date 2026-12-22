@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IdentityCall.hpp"  // fix #10764: the ONE identity-call rule (the escape walk + the `with` store)
@@ -257,7 +258,7 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
             coalResTy->primitive == sema::PrimitiveType::String;
         if (coalStringResult && !diverged_ && r->getType()->isPointerTy() &&
             bin.right && !isPlusOneStringProducer(bin.right.get()))
-            emitStringRetain(r);
+            refs_->emitStringRetain(r);
         if (diverged_) {
             // The right operand DIVERGED (§17.12's `throw`): the join is
             // unreachable, but the SHAPE must stay valid — the caller
@@ -612,7 +613,7 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
     // above for the measurement and the two-half argument.
     if (coalStringResult && l->getType()->isPointerTy() && bin.left &&
         !isPlusOneStringProducer(bin.left.get()))
-        emitStringRetain(l);
+        refs_->emitStringRetain(l);
     builder_.CreateCondBr(isNull, rhsBB, endBB);
 
     builder_.SetInsertPoint(rhsBB);
@@ -687,7 +688,7 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
     // over-released the same way.
     if (coalStringResult && !rhsDiverged && r->getType()->isPointerTy() &&
         bin.right && !isPlusOneStringProducer(bin.right.get()))
-        emitStringRetain(r);
+        refs_->emitStringRetain(r);
     llvm::BasicBlock* rhsEndBB = nullptr;
     if (!rhsDiverged) {
         rhsEndBB = builder_.GetInsertBlock();
@@ -2884,11 +2885,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (isStringTypeRef(ce.semaTy)) {
                 llvm::Value* str =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "str.pcap");
-                emitStringRetain(str);
+                refs_->emitStringRetain(str);
             } else if (ce.closureContent) {
                 llvm::Value* cl =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap");
-                emitClosureRetain(cl);
+                refs_->emitClosureRetain(cl);
             }
         }
         // §27.5 / §28.9 / #694: free the capture CELL in the envdtor when this
@@ -3025,7 +3026,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             ce.sym != nullptr && isDictEntryStringKeyTypeRef(ce.semaTy)) {
             llvm::Value* key =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "dictek.pcap");
-            emitStringRetain(key);
+            refs_->emitStringRetain(key);
         }
         // fix #7611 (§27.5 / §28.9, v0.359): #4509's refcounted cell for a
         // captured PARAMETER, the shape that note below excluded because a
@@ -4445,7 +4446,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 if (ce.releaseBoxDiscriminated)   // fix #10120: see above
                     emitObjectSlotBoxOp(box, /*retain=*/true);
                 else
-                    emitBoxRetain(box);
+                    refs_->emitBoxRetain(box);
             }
         }
         // §27.5 / §28.9 / #672: string and closure (function-typed) captures need
@@ -4732,7 +4733,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             capturedStringReturnedEscaping(static_cast<const void*>(decl))) {
             llvm::Value* str =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "str.escret");
-            emitStringRetain(str);
+            refs_->emitStringRetain(str);
             contentDeferredToOwner = true;
         }
         // fix #10752 (§27.5 / §8.6 / §28.9, v0.361): a §8.6 BOX capture joins
@@ -4866,11 +4867,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (isStringTypeRefNonNull(ce.semaTy)) {
                 llvm::Value* str =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "str.vcap");
-                emitStringRetain(str);
+                refs_->emitStringRetain(str);
             } else if (ce.closureContent) {
                 llvm::Value* cl =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "cl.vcap");
-                emitClosureRetain(cl);
+                refs_->emitClosureRetain(cl);
             }
         }
         if (alreadyBoxed && !wasGuardedLocal && !isAccessorValueParam &&
@@ -4878,11 +4879,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (isStringTypeRefNonNull(ce.semaTy)) {
                 llvm::Value* str =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "str.recap");
-                emitStringRetain(str);
+                refs_->emitStringRetain(str);
             } else if (ce.closureContent) {
                 llvm::Value* cl =
                     builder_.CreateLoad(ptrTy(), ce.envValue, "cl.recap");
-                emitClosureRetain(cl);
+                refs_->emitClosureRetain(cl);
             }
         }
         // fix #9370 (§28.9 / §27.5 / §28.3.4, v0.360): the FIRST capture of a
@@ -4929,7 +4930,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             !capturedLocalOwnsRef) {
             llvm::Value* cl =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cl.pcap0");
-            emitClosureRetain(cl);
+            refs_->emitClosureRetain(cl);
         } else if (storedCapturerTakesRef && !ce.suppressContentRcInEnvdtor &&
                    !isAccessorValueParam &&
                    (!alreadyBoxed || wasGuardedLocal)) {
@@ -4939,7 +4940,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // one `return <local>;` transfers.
             llvm::Value* cl =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cl.storedcap");
-            emitClosureRetain(cl);
+            refs_->emitClosureRetain(cl);
         }
         // fix #9706 (§19.3 / §27.5 / §28.9, v0.360): the `string` twin of the
         // #9370 arm above, for a PATTERN BINDING. The note above says a
@@ -4987,7 +4988,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             isStringTypeRefNonNull(ce.semaTy)) {
             llvm::Value* str =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "str.pbcap0");
-            emitStringRetain(str);
+            refs_->emitStringRetain(str);
         }
         // fix #9736 (§27.5 / §28.9, v0.360): the ESCAPING twin of the
         // overwritable-capturer deferral above. When some capturing lambda
@@ -5071,9 +5072,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             llvm::Value* content =
                 builder_.CreateLoad(ptrTy(), ce.envValue, "cap.frame.ref");
             if (contentIsString)
-                emitStringRetain(content);
+                refs_->emitStringRetain(content);
             else
-                emitClosureRetain(content);
+                refs_->emitClosureRetain(content);
             // fix #9747 (§27.5 / §28.9, v0.360): a closure local the
             // declaration armed a PENDING release for
             // (armClosureLocalPendingRelease) already carries the frame's own
@@ -5855,7 +5856,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // receiver temporary.
         if (!ce.thisCopyTy && currentThis_->getType()->isPointerTy() &&
             isStringExtensionMethod(currentMethod_)) {
-            emitStringRetain(currentThis_);
+            refs_->emitStringRetain(currentThis_);
             ce.thisStringRetained = true;
         }
         captures.push_back(ce);
@@ -7448,7 +7449,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     retRcSemaTy->primitive == sema::PrimitiveType::String &&
                     !isPlusOneStringProducer(lam.exprBody.get()) &&
                     !returnedStringLocalOwnsPlusOne(lam.exprBody.get()))
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
                 // fix #8537 (§28.9 / §8.6, v0.357): an expression-bodied
                 // lambda whose result type is `Object`/an interface,
                 // returning a `string` (`lambda(s: string): Object => s`).
@@ -7474,7 +7475,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 if (v && v->getType()->isPointerTy() &&
                     retRcSemaTy &&
                     retRcSemaTy->kind == sema::TypeRef::Kind::Function)
-                    emitClosureRetain(v);
+                    refs_->emitClosureRetain(v);
                 // fix #6480 / §28.3.11 (v0.359): the scope's disposals run
                 // AFTER the retains above, never before. A `string`-returning
                 // body retains the value it read out of the receiver, and a
@@ -7832,7 +7833,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // capture took (see the capture site).
                     llvm::Value* fld = builder_.CreateStructGEP(
                         envTyD, envArg, static_cast<unsigned>(i));
-                    emitStringRelease(
+                    refs_->emitStringRelease(
                         builder_.CreateLoad(ptrTy(), fld, "this.str"));
                     continue;
                 }
@@ -7884,12 +7885,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // suppressed one), and that accounting is unchanged.
                     llvm::Value* str =
                         builder_.CreateLoad(ptrTy(), cell, "str");
-                    emitStringRelease(str);
+                    refs_->emitStringRelease(str);
                 } else if (ce.closureContent) {
                     // Closure capture: load and release the +1 we retained.
                     llvm::Value* cl =
                         builder_.CreateLoad(ptrTy(), cell, "cl");
-                    emitClosureRelease(cl);
+                    refs_->emitClosureRelease(cl);
                 } else if (ce.releaseBoxInEnvdtor) {
                     // §8.6 / §28.9 / #672: boxed-VALUE capture, held by exactly
                     // one env (boxCaptureLocals_). BoxEscapeWalker
@@ -7911,7 +7912,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     if (ce.releaseBoxDiscriminated)
                         emitObjectSlotBoxOp(box, /*retain=*/false);
                     else
-                        emitBoxRelease(box);
+                        refs_->emitBoxRelease(box);
                 } else if ((ce.sym != nullptr || ce.freeCellInEnvdtor) &&
                            isDictEntryStringKeyTypeRef(ce.semaTy)) {
                     // fix #4127 (§27.5/§28.9, stdlib §4.8, v0.295): a
@@ -7964,7 +7965,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // env is the cell's one free site.
                     llvm::Value* key =
                         builder_.CreateLoad(ptrTy(), cell, "dictek.envdtor");
-                    emitStringRelease(key);
+                    refs_->emitStringRelease(key);
                 } else if (ce.freeCellInEnvdtor &&
                            isDrainedEntryTypeRef(ce.semaTy)) {
                     // fix #4135 (§27.5/§28.9, stdlib §4.9, v0.295): a
@@ -8007,7 +8008,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                                 builder_.CreateStructGEP(entStTy, cell, 0, "dde.key.ptr");
                             llvm::Value* keyPtr =
                                 builder_.CreateLoad(ptrTy(), keyFldPtr, "dde.key");
-                            emitStringRelease(keyPtr);
+                            refs_->emitStringRelease(keyPtr);
                         }
                     }
                 }
@@ -9851,7 +9852,7 @@ void Emitter::storePrimaryCtorPositionalArgs(
                       (isStringStorageMember(fs) ||
                        isTypeParamStringStorageMember(fs)) &&
                       !isPlusOneStringProducer(argExpr))
-                      emitStringRetain(v);
+                      refs_->emitStringRetain(v);
                   forwardIntoHeapSlot(followManaged(ManagedValue{}, v),
                                       argExpr);  // #9543: the field holds +1
                   builder_.CreateStore(
@@ -10508,7 +10509,7 @@ void Emitter::prePopulateBasePositionalFields(
             (isStringStorageMember(fs) ||
              isTypeParamStringStorageMember(fs)) &&
             !(srcExpr && isPlusOneStringProducer(srcExpr)))
-            emitStringRetain(v);
+            refs_->emitStringRetain(v);
         llvm::Type* fieldTy = baseSt->getElementType(idxIt->second);
         v = coerceNumericToType(v, fieldTy, /*srcUnsigned=*/false);
         builder_.CreateStore(v, builder_.CreateStructGEP(baseSt, obj, idxIt->second));
@@ -11172,7 +11173,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         // (bz$exDisposeMsg) on disposal; before this the +1
                         // from `new Exception($"...")` leaked (#1033).
                         if (!isPlusOneStringProducer(ne.args[msgArgIdx].value.get()))
-                            emitStringRetain(msgStr);
+                            refs_->emitStringRetain(msgStr);
                         llvm::Value* msgSlot = builder_.CreateGEP(
                             i8Ty2, obj, builder_.getInt64(kExcMsgOffset));
                         builder_.CreateStore(msgStr, msgSlot);
@@ -11194,7 +11195,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             // string slot, same retain/transfer model as the
                             // Message above (released by bz$exDisposeMsg).
                             if (!isPlusOneStringProducer(ne.args[pnArgIdx].value.get()))
-                                emitStringRetain(pn);
+                                refs_->emitStringRetain(pn);
                             llvm::Value* pnSlot = builder_.CreateGEP(
                                 i8Ty2, obj, builder_.getInt64(kExcParamOffset));
                             builder_.CreateStore(pn, pnSlot);
@@ -11651,10 +11652,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                 // and cannot disagree.
                                 if (isStringTypeRefNonNull(rt->genericArgs[0]) &&
                                     !isPlusOneStringProducer(valExprs[0]))
-                                    emitStringRetain(k0);
+                                    refs_->emitStringRetain(k0);
                                 if (isStringTypeRefNonNull(rt->genericArgs[1]) &&
                                     !isPlusOneStringProducer(valExprs[1]))
-                                    emitStringRetain(v0);
+                                    refs_->emitStringRetain(v0);
                                 llvm::StructType* entryStTy =
                                     llvm::StructType::get(llvm_, {kTy, vTy});
                                 llvm::Value* v = llvm::UndefValue::get(entryStTy);
@@ -11844,7 +11845,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     kCls->primitive == sema::PrimitiveType::String;
                 if (keyIsString &&
                     !isPlusOneStringProducer(valExprs[0]))
-                    emitStringRetain(keyVal);
+                    refs_->emitStringRetain(keyVal);
                 llvm::StructType* entryStTy =
                     llvm::StructType::get(llvm_, {kTy, vTy});
                 llvm::Value* v = llvm::UndefValue::get(entryStTy);
@@ -12267,7 +12268,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     if (ctorRetainStr) {
                         llvm::Value* sv =
                             builder_.CreateLoad(ptrTy(), ep, "ll.ctor.s");
-                        emitStringRetain(sv);
+                        refs_->emitStringRetain(sv);
                     }
                     // bz_llist_add_last memcpy's elemSize bytes FROM ep, so the
                     // snapshot slot address can be handed over directly.
@@ -12698,7 +12699,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         // slot — but this loop byte-copied the fill pointer
                         // into every slot and took none. Each slot now takes
                         // its own (a no-op on a literal).
-                        if (fillIsString) emitStringRetain(fillVal);
+                        if (fillIsString) refs_->emitStringRetain(fillVal);
                         // fix #9104 / #9112 / §28.11 / §28.9 (v0.359): the
                         // FUNCTION-typed twin — a function type is the same
                         // §28.11 *runtime-managed reference* row as `string`
@@ -12715,7 +12716,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         // at the INSTANTIATION — so the take and the
                         // give-back halves must read the same substituted
                         // type. The kind gate is the PAIRED one (`Array`).
-                        if (fillIsFunction) emitClosureRetain(fillVal);
+                        if (fillIsFunction) refs_->emitClosureRetain(fillVal);
                         builder_.CreateStore(
                             builder_.CreateAdd(iv, builder_.getInt64(1)), iSlot);
                         builder_.CreateBr(hdrBB);
@@ -12726,7 +12727,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         if (fillIsString &&
                             isPlusOneStringProducer(
                                 ne.args[fillArgIdx].value.get()))
-                            emitStringRelease(fillVal);
+                            refs_->emitStringRelease(fillVal);
                     }
                     // fix #6557: stamped AFTER the fill, so the stamp's walk
                     // takes one Key reference per pre-populated slot.
@@ -12998,7 +12999,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         // initial part — retain a borrow, TRANSFER a +1
                         // producer (mirrors Append in LlvmBackend_Calls.cpp).
                         if (!isPlusOneStringProducer(sExpr))
-                            emitStringRetain(s);
+                            refs_->emitStringRetain(s);
                         llvm::AllocaInst* slot = entryAlloca(ptrTy());
                         builder_.CreateStore(s, slot);
                         auto* addFn = runtime_.declare("bz_array_add",
@@ -14895,7 +14896,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         if (formalIsObjectOrInterface(cs, ai - 1) &&
                             !objectFormalArgNonEscaping(cs, ai - 1))
                             continue;
-                        emitStringRelease(args[ai]);
+                        refs_->emitStringRelease(args[ai]);
                     }
                 }
             } else {
@@ -15648,7 +15649,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             isByRefMod(importedFormalMod(ai)))
                             continue;
                         if (isPlusOneStringProducer(a.value.get()))
-                            emitStringRelease(args[ai + 1]);
+                            refs_->emitStringRelease(args[ai + 1]);
                     }
                 }
             }
@@ -16202,7 +16203,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             llvm_, "ctorargtmp.throw.cleanup", currentFn_);
                         builder_.SetInsertPoint(cleanupBB);
                         for (llvm::Value* t : temps)
-                            emitStringRelease(t);  // null-safe (§28.9)
+                            refs_->emitStringRelease(t);  // null-safe (§28.9)
                         builder_.CreateBr(enclosingUnwind);
                         if (savedInsert) builder_.SetInsertPoint(savedInsert);
                         return cleanupBB;
@@ -16267,7 +16268,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // unwind cleanup above).
                     if (!diverged_) {
                         for (llvm::Value* cl : ctorClosureArgs)
-                            if (!protoUniformFn()) emitClosureRelease(cl);
+                            if (!protoUniformFn()) refs_->emitClosureRelease(cl);
                         // fix #6628 (§28.14 / §27.5 / §28.9, v0.359): the
                         // CAPTURE-CELL half, as lowerCall's #3498 site. The
                         // pre-scan (collectCellFreeEligible's NewExpr arm)
@@ -16525,7 +16526,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // lets the throw edge drop the same set.
                 if (!diverged_) {
                     for (llvm::Value* t : ctorProducerTemps)
-                        emitStringRelease(t);
+                        refs_->emitStringRelease(t);
                 }
             } else {
                 // fix #2319: the ctor body / call never ran (buildOrderedArgs
@@ -17680,7 +17681,7 @@ llvm::Value* Emitter::tryLowerEnumFromNameOrNull(
     // The release runs AFTER the comparison chain: the chain is the
     // argument's LAST use, and the result (an `E?`) never aliases it.
     if (!diverged_ && isPlusOneStringProducer(call.args[0].value.get()))
-        emitStringRelease(nameVal);
+        refs_->emitStringRelease(nameVal);
     return result;
 }
 
@@ -18001,7 +18002,7 @@ void Emitter::retainReturnedRecordLocalStrings(const ast::Expr* src,
         llvm::Value* cur =
             builder_.CreateExtractValue(v, h.fieldIdx, "rec.ret.cur");
         llvm::Value* same = builder_.CreateICmpEQ(held, cur, "rec.ret.same");
-        emitStringRetain(builder_.CreateSelect(
+        refs_->emitStringRetain(builder_.CreateSelect(
             same, held, llvm::ConstantPointerNull::get(ptrTy()),
             "rec.ret.take"));
     }
@@ -18740,7 +18741,7 @@ llvm::Value* Emitter::buildRecordValue(
                     !returnedRecordStringArgsToRetain_.empty() &&
                     returnedRecordStringArgsToRetain_.erase(
                         fieldArg[i]->value.get()) != 0) {
-                    emitStringRetain(v);
+                    refs_->emitStringRetain(v);
                     retainedStr = v;
                 }
                 // §9.1 / §14.1 (#769): resolve the field's type through the
@@ -19465,7 +19466,7 @@ void Emitter::pinFnCaseArmBindings(const ast::Pattern* pat,
             continue;
         llvm::AllocaInst* pin = allocCleanupSlot();
         llvm::Value* v = builder_.CreateLoad(ptrTy(), slot, "case.pin.bound");
-        emitRcRetain(v, isStr);
+        refs_->emitRcRetain(v, isStr);
         // #10758 (§19.3 / §28.9, v0.361): the pin IS the binding slot's
         // reference — the +1 the arm took for the value the name is bound to.
         // A reassignment of the binding moves that reference from the
@@ -19482,29 +19483,11 @@ void Emitter::pinFnCaseArmBindings(const ast::Pattern* pat,
             llvm::Value* old =
                 builder_.CreateLoad(ptrTy(), pin, "case.pin.old");
             builder_.CreateStore(v, pin);
-            emitRcRelease(old, isStr);
+            refs_->emitRcRelease(old, isStr);
         }
         armRcSlotRelease(scope, pin, isStr);
         scope.back().k8ConstructExtended = smStateStruct_ != nullptr;
     }
-}
-
-// #10767 (§19.3 / §28.9, v0.361): the two runtime-managed reference kinds
-// §19.3 names ("string, function values") retained, released, or released at
-// a scope's end through ONE spelling each; only the runtime entry point
-// differs. All three are null-safe (the wrappers are no-ops on null).
-void Emitter::emitRcRetain(llvm::Value* v, bool isStr) {
-    if (isStr)
-        emitStringRetain(v);
-    else
-        emitClosureRetain(v);
-}
-
-void Emitter::emitRcRelease(llvm::Value* v, bool isStr) {
-    if (isStr)
-        emitStringRelease(v);
-    else
-        emitClosureRelease(v);
 }
 
 void Emitter::armRcSlotRelease(std::vector<Disposal>& scope,
@@ -20293,7 +20276,7 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
                  typeParamStringArmMeet(ce)) &&
                 v->getType()->isPointerTy() &&
                 !isPlusOneStringProducer(arm.exprBody.get()))
-                emitStringRetain(v);
+                refs_->emitStringRetain(v);
             // fix #573 / §19.2 / §7.1 / §7.5: defer the branch-to-endBB so
             // nullable widening can emit into this block after all arms are
             // seen (same discipline as lowerConditional — see Path A/B there).
@@ -23689,12 +23672,12 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
         if (tv && !thenDiv && tv->getType()->isPointerTy() &&
             !isPlusOneStringProducer(c.thenValue.get())) {
             builder_.SetInsertPoint(thenEnd);
-            emitStringRetain(tv);
+            refs_->emitStringRetain(tv);
         }
         if (ev && !elseDiv && ev->getType()->isPointerTy() &&
             !isPlusOneStringProducer(c.elseValue.get())) {
             builder_.SetInsertPoint(elseEnd);
-            emitStringRetain(ev);
+            refs_->emitStringRetain(ev);
         }
     }
 

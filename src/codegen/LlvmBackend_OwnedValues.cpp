@@ -3,6 +3,8 @@
 // owning fields and locals, and the pins that keep a value alive across a statement.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ManagedValueDefect.hpp"
+#include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -3888,12 +3890,12 @@ bool Emitter::lowerStringFieldStore(const ast::Expr& target,
         if (inlinedSetterBareTFieldReleaseSafe_) {
             llvm::Value* oldVal = builder_.CreateLoad(
                 ptrTy(), fieldAddr, "tpstrf.old");
-            emitStringRetain(newVal);
+            refs_->emitStringRetain(newVal);
             builder_.CreateStore(newVal, fieldAddr);
-            emitStringRelease(oldVal);
+            refs_->emitStringRelease(oldVal);
             return true;
         }
-        emitStringRetain(newVal);
+        refs_->emitStringRetain(newVal);
         builder_.CreateStore(newVal, fieldAddr);
         return true;
     }
@@ -3902,9 +3904,9 @@ bool Emitter::lowerStringFieldStore(const ast::Expr& target,
     if (!newVal->getType()->isPointerTy()) return false;
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), fieldAddr, "strf.old");
     if (!isPlusOneStringProducer(valueExpr))
-        emitStringRetain(newVal);
+        refs_->emitStringRetain(newVal);
     builder_.CreateStore(newVal, fieldAddr);
-    emitStringRelease(oldVal);
+    refs_->emitStringRelease(oldVal);
     return true;
 }
 
@@ -4065,7 +4067,7 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), pin ? pin : slotAddr,
                                               "strl.old");
     if (!isPlusOneStringProducer(valueExpr))
-        emitStringRetain(newVal);
+        refs_->emitStringRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);
     if (pin) builder_.CreateStore(newVal, pin);
     // fix #9025 / #9026 / §27.5 / §28.9 (v0.359): for a CAPTURE CELL this
@@ -4085,7 +4087,7 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
     // value leaks (the same trade #4965's `ref`-typed-by-a-type-parameter store
     // makes in the frame, and the one #4982's regression test records).
     if (!refAlias)
-        emitStringRelease(oldVal);
+        refs_->emitStringRelease(oldVal);
     return true;
 }
 
@@ -4160,7 +4162,7 @@ void Emitter::lowerDictEntryKeyReassign(const ast::Expr& target,
                                               "dentry.key.old");
     // Release it. `bz_string_release` is null-safe, so a slot that holds no
     // Key yet is a no-op rather than a crash.
-    emitStringRelease(oldKey);
+    refs_->emitStringRelease(oldKey);
 }
 
 
@@ -4211,7 +4213,7 @@ bool Emitter::lowerStringRefParamStore(const ast::Expr& target,
     if (!sym) return false;
     if (refParams_.find(sym) == refParams_.end()) return false;
     if (tpString) {
-        emitStringRetain(newVal);
+        refs_->emitStringRetain(newVal);
         builder_.CreateStore(newVal, slotAddr);
         return true;
     }
@@ -4226,9 +4228,9 @@ bool Emitter::lowerStringRefParamStore(const ast::Expr& target,
     // parameter is the same pre-existing gap for both spellings.
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "strrp.old");
     if (!isPlusOneStringProducer(valueExpr))
-        emitStringRetain(newVal);
+        refs_->emitStringRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);
-    emitStringRelease(oldVal);
+    refs_->emitStringRelease(oldVal);
     return true;
 }
 
@@ -4339,9 +4341,9 @@ bool Emitter::lowerClosureRefParamStore(const ast::Expr& target,
         if (!isFnRefAliasFormal(owner, idx)) return false;
     }
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), slotAddr, "clrp.old");
-    emitClosureRetain(newVal);
+    refs_->emitClosureRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);
-    emitClosureRelease(oldVal);
+    refs_->emitClosureRelease(oldVal);
     return true;
 }
 
@@ -4368,7 +4370,9 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     // #9543 step P0.2 (design note 5 rule 6): a local is declared inside a
     // statement's scope or a full expression's root cleanup scope.
     if (disposeStack_.empty()) {
-        managedValueDefect("a local's cleanup is armed where no scope is open");
+        reportManagedValueDefect(
+            ctx_.diagnostics(), fullExprLoc_,
+            "a local's cleanup is armed where no scope is open");
         return;
     }
     // Gated on the analyzed function: a body no pin names is not walked, so the
@@ -4387,7 +4391,7 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     // no-op. A producer-bound local is NOT in stringBorrowAll_ and so is NOT
     // retained (its single producer reference is transferred into the slot).
     if (stringBorrowAll_.count(declNode))
-        emitStringRetain(v);
+        refs_->emitStringRetain(v);
     // Release at scope end iff the local was proven NON-escaping — producers via
     // stringReleaseEligible_ (transfer + release), borrows via
     // stringBorrowRetainEligible_ (retain + release). An escaping local is in
@@ -4586,7 +4590,9 @@ void Emitter::armClosureLocalRefcount(const void* declNode,
     if (!v || !v->getType()->isPointerTy()) return;
     // #9543 step P0.2: as in armStringLocalRefcount.
     if (disposeStack_.empty()) {
-        managedValueDefect("a local's cleanup is armed where no scope is open");
+        reportManagedValueDefect(
+            ctx_.diagnostics(), fullExprLoc_,
+            "a local's cleanup is armed where no scope is open");
         return;
     }
     // Gated on the analyzed function: a body no pin names is not walked, so the
@@ -4603,7 +4609,7 @@ void Emitter::armClosureLocalRefcount(const void* declNode,
     // here (its single producer reference is transferred into the slot, and the
     // dedicated producer arm in lowerLocalDecl releases it at scope end).
     if (closureBorrowAll_.count(declNode))
-        emitClosureRetain(v);
+        refs_->emitClosureRetain(v);
     // Release at scope end iff the local was proven NON-escaping via
     // closureBorrowRetainEligible_. An escaping borrow local is in
     // closureBorrowAll_ (it was just retained above) but NOT in
@@ -4717,7 +4723,7 @@ bool Emitter::retainValueLikeChoiceConstructionBorrows(
                     dynamic_cast<const ast::StringLiteralExpr*>(arg) ||
                     dynamic_cast<const ast::VerbatimStringExpr*>(arg)))
             continue;
-        emitStringRetain(builder_.CreateExtractValue(
+        refs_->emitStringRetain(builder_.CreateExtractValue(
             nv, {1 + (unsigned)tag, (unsigned)i}, "vlcrb.str"));
     }
     return true;
@@ -6948,7 +6954,7 @@ bool Emitter::lowerImportedRecordFnPropertyStore(const ast::Expr& target,
                 builder_.CreateLoad(ptrTy(), slot, "proto.rec.imp.old");
             forwardIntoHeapSlot(managedAs(vMv, v), &value);
             builder_.CreateStore(v, slot);
-            emitClosureRelease(old);
+            refs_->emitClosureRelease(old);
             return true;
         }
         auto* tid = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
@@ -7227,7 +7233,7 @@ bool Emitter::lowerClosureFieldStore(const ast::Expr& target,
             builder_.CreateLoad(ptrTy(), fieldAddr, "tpclf.old");
         llvm::Value* changed =
             builder_.CreateICmpNE(oldVal, newVal, "tpclf.changed");
-        emitClosureRetain(builder_.CreateSelect(
+        refs_->emitClosureRetain(builder_.CreateSelect(
             changed, newVal, llvm::ConstantPointerNull::get(ptrTy()),
             "tpclf.retain"));
         builder_.CreateStore(newVal, fieldAddr);
@@ -7245,7 +7251,7 @@ bool Emitter::lowerClosureFieldStore(const ast::Expr& target,
     // but for closure-valued expressions.
     retainFnValue(newMv);
     builder_.CreateStore(newVal, fieldAddr);
-    emitClosureRelease(oldVal);
+    refs_->emitClosureRelease(oldVal);
     return true;
 }
 
@@ -7450,10 +7456,10 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     if (llvm::AllocaInst* pin = casePinSlotFor(target)) {
         llvm::Value* pinOld =
             builder_.CreateLoad(ptrTy(), pin, "clol.pin.old");
-        emitClosureRetain(newVal);
+        refs_->emitClosureRetain(newVal);
         builder_.CreateStore(newVal, slotAddr);
         builder_.CreateStore(newVal, pin);
-        emitClosureRelease(pinOld);
+        refs_->emitClosureRelease(pinOld);
         if (auto* loc = dynamic_cast<sema::LocalSymbol*>(
                 ctx_.exprSymbol(target)))
             if (loc->decl &&
@@ -7462,7 +7468,7 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
                 closureLocalReassigned_.insert(static_cast<const void*>(loc->decl));
         return true;
     }
-    emitClosureRetain(newVal);
+    refs_->emitClosureRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);
     // fix #8753 (§28.9, v0.359): the old value may be one a store kept
     // without taking a reference (`fs.Add(b); b := g;`); the slot's
@@ -7479,7 +7485,7 @@ bool Emitter::lowerClosureLocalReassign(const ast::Expr& target,
     if (protoUniformFn() ? !protoBorrowedParam
                          : !closureReassignKeepsOld_.count(
                                static_cast<const void*>(&target)))
-        emitClosureRelease(oldVal);
+        refs_->emitClosureRelease(oldVal);
     // fix #4422 (§27.5, v0.298): record the reassignment for
     // `emitClosureCall`'s call-site release. fix #8480 (§28.9, v0.357): the
     // slot owns its FINAL value's reference until scope end, and that is
@@ -7526,9 +7532,9 @@ bool Emitter::lowerCapturedClosureLocalReassign(const ast::Expr& target,
     if (tt->nullable && !protoUniformFn() && !ownedNullableAliasTarget(target))
         return false;  // #9543
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), cellAddr, "clccr.old");
-    emitClosureRetain(newVal);
+    refs_->emitClosureRetain(newVal);
     builder_.CreateStore(newVal, cellAddr);
-    emitClosureRelease(oldVal);
+    refs_->emitClosureRelease(oldVal);
     return true;
 }
 
@@ -7965,14 +7971,14 @@ bool Emitter::lowerBoxFieldStore(const ast::Expr& target,
         (srcTy && (isBoxableValueType(srcTy) || isNullableValueTy(srcTy))) ||
         isUserMethodBoxReturnCall(valueExpr);
     if (!isProducer)
-        emitBoxRetain(newVal);
+        refs_->emitBoxRetain(newVal);
     builder_.CreateStore(newVal, fieldAddr);
     // fix #8344: release the DISPLACED value only when the slot provably held
     // a box (see the comment above). Before the fix this release was
     // UNGATED: the displaced value's kind was never checked, so a displaced
     // string or class instance was released as a box.
     if (displacedIsBox)
-        emitBoxRelease(oldVal);
+        refs_->emitBoxRelease(oldVal);
     else if (dynField)
         emitObjectSlotBoxOp(oldVal, /*retain=*/false);
     // Record this field as a box storage field so the disposer releases it.
@@ -8252,7 +8258,7 @@ bool Emitter::lowerImportedBoxFieldStore(const ast::Expr& target,
     builder_.CreateCall(fnTy, thunk, {fieldAddr, newVal});
     // The thunk took the field's own reference; the +1 a producer minted for
     // this store is this store's to drop.
-    if (producer) emitBoxRelease(newVal);
+    if (producer) refs_->emitBoxRelease(newVal);
     builder_.CreateBr(contBB);
     builder_.SetInsertPoint(plainBB);
     builder_.CreateStore(newVal, fieldAddr);
@@ -9555,7 +9561,7 @@ void Emitter::rebindBoxBorrowPin(const ast::Expr& target,
     if (rhs && rhs->getType()->isPointerTy() &&
         isBoxBorrowPinSource(value, /*forArgument=*/false))
         emitObjectSlotBoxOp(rhs, /*retain=*/true, pin);
-    emitBoxRelease(oldPin);
+    refs_->emitBoxRelease(oldPin);
 }
 
 llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
@@ -9571,7 +9577,7 @@ llvm::AllocaInst* Emitter::pinBoxBorrowArgument(llvm::Value* v) {
     llvm::Value* oldPin = builder_.CreateLoad(ptrTy(), pin, "boxpin.arg.old");
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), pin);
     emitObjectSlotBoxOp(v, /*retain=*/true, pin);
-    emitBoxRelease(oldPin);
+    refs_->emitBoxRelease(oldPin);
     Disposal d{pin, nullptr};
     d.boxRelease = true;
     d.nullSlotAfterRelease = true;
@@ -10006,7 +10012,7 @@ void Emitter::mintObjectReturnStringRef(llvm::Value* v, const ast::Expr* value,
             }
         }
     }
-    emitStringRetain(v);
+    refs_->emitStringRetain(v);
 }
 
 // fix #8214 (§28.9 / §4.6 / §8.6, v0.355): store `newVal` (a string) into the
@@ -10042,7 +10048,7 @@ bool Emitter::lowerObjectStringFieldStore(const ast::Expr& target,
                 producer = isPlusOneStringProducer(tt->operand.get());
         }
     }
-    if (!producer) emitStringRetain(newVal);
+    if (!producer) refs_->emitStringRetain(newVal);
     // fix #8215 (§28.9, v0.357): a dynamic box-storage field's displaced value
     // may be a box this field owns; release it (guarded by the run-time box
     // test -- a displaced string or class instance is left alone).
