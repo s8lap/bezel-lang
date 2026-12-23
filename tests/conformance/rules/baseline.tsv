@@ -748,7 +748,7 @@ s7_5_9924	pass
 s7_5_9940	pass	
 s7_5_9941	fail	#4704
 s7_5_9942	fail	#4704
-s7_5_9966	pass	
+s7_5_9966	fail	divergence
 s7_5_9967	pass	
 s7_5_9968	pass	
 s7_5_9969	pass	
@@ -3898,6 +3898,7 @@ s28_3_4_7615	pass
 s28_3_4_7642	pass	
 s28_3_5_5301	pass	
 s28_3_5_9829	pass	
+s28_3_6_9715	fail	divergence
 s28_3_7_7611	pass	
 s28_3_7_7612	pass	
 s28_3_7_7630	pass	

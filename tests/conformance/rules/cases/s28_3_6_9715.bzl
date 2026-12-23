@@ -10,6 +10,7 @@
 //! notes: Harvested from the #9783 review (r43-rev-c231-9783, probe r09). IOrderedEnumerable<T> is a
 //!   derived interface, outside the mint-announcing head set, so the call lends (28.3.6) and the
 //!   result borrows from o, which lives to the end of Main. Rejected at the declaration until v0.371.
+//! issue: 3054
 module Conf;
 
 public class Program

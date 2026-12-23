@@ -12,6 +12,7 @@
 //!   plain-typed receiver spelling only; the type-parameter-bound receiver is #9941 and is not
 //!   harvested). e is a null SerializationException?, so e?.Offset, e?.Line and e?.Column are
 //!   null. Trace: True, True, then the coalesce arm -5.
+//! issue: 3054
 module Conf;
 
 import System.Serialization;
