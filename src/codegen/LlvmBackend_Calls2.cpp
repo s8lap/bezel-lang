@@ -4623,14 +4623,16 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
             isDictTryGetValueFnOutVar(call, pos);
         // #11050 (§28.9, v0.368): so is a `string` recipient whose slot is
         // released at its scope end, whoever filled it.
+        const bool userCallee =
+            ms || expr_queries::functionValueParam(call, pos, ctx_);
         const TryOutString tryOut =
-            ms ? TryOutString::None
-               : builtinTryOutString(call.callee.get(), pos, ctx_);
+            userCallee ? TryOutString::None
+                       : builtinTryOutString(call.callee.get(), pos, ctx_);
         const bool stringReleased =
-            ms ? registerOutVarStringRelease(*id, loc, ms, pos, slot)
-               : tryOut != TryOutString::None &&
-                     ownOutVarString(*id, slot,
-                                     tryOut == TryOutString::Removed);
+            userCallee ? registerOutVarStringRelease(*id, loc, call, pos, slot)
+                       : tryOut != TryOutString::None &&
+                             ownOutVarString(*id, slot,
+                                             tryOut == TryOutString::Removed);
         const bool daTracked = loc && loc->declType &&
                                sema::isNonNullableReferenceType(loc->declType);
         // A slot that holds +1 is nulled once, in the entry block, and the
@@ -4670,7 +4672,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
             d.nullSlotAfterRelease = true;
             outVarDisposeScope().push_back(d);
             protoOwnedFnDecls_.insert(static_cast<const void*>(loc->decl));
-        } else if (ms && !smStateStruct_ && !disposeStack_.empty() &&
+        } else if (userCallee && !smStateStruct_ && !disposeStack_.empty() &&
             (fnRecipient ||
              (currentFn_ == closureReleaseEligibleFn_ &&
               closureOutVarReleaseEligible_.count(
@@ -4681,7 +4683,7 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
             outVarDisposeScope().push_back(d);
             if (fnRecipient && loc->decl)
                 protoOwnedFnDecls_.insert(static_cast<const void*>(loc->decl));
-        } else if (fnRecipient && ms && smStateStruct_ && loc->decl) {
+        } else if (fnRecipient && userCallee && smStateStruct_ && loc->decl) {
             fnRecipientsWithoutOwner_.insert(
                 static_cast<const void*>(loc->decl));
             // fix #10264 (§28.9, v0.361): "every reference to a function value
@@ -4809,8 +4811,9 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
 //     raw `char*` through the out slot with no refcount discipline at all
 //     (§32.5) — releasing that would free memory the C side owns. A Bezel
 //     method, local or imported, is compiled by this same backend and therefore
-//     by #2321. Builtin `TryParse`-family callees reach here with no
-//     MethodSymbol and are excluded on the same conservative footing.
+//     by #2321. So is the body that a function value names (§27.1, #11022): its
+//     formal is the function type's parameter. Builtin `TryParse`-family
+//     callees reach here with neither and are excluded.
 //
 //  2. The FORMAL is `out`-modified and its DECLARED type is non-nullable
 //     `string`. Reading the formal (not the recipient's substituted type) keeps
@@ -4880,23 +4883,28 @@ bool Emitter::ownOutVarString(const ast::IdentifierExpr& id,
 
 bool Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
                                           const sema::LocalSymbol* loc,
-                                          const sema::MethodSymbol* ms,
+                                          const ast::CallExpr& call,
                                           std::size_t pos,
                                           llvm::AllocaInst* slot) {
-    if (!slot || !loc || !ms) return false;                        // gate 1
+    auto* ms =
+        dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+    const sema::TypeRef::FuncParam* fnParam =
+        expr_queries::functionValueParam(call, pos, ctx_);
+    if (!slot || !loc || (!ms && !fnParam)) return false;          // gate 1
     if (disposeStack_.empty()) return false;                       // gate 5
     if (currentFn_ != stringReleaseEligibleFn_) return false;      // gate 3
     // gate 2 — read the FORMAL's own modifier + declared type.
-    std::string_view formalMod;
-    const sema::TypeRef* formalTy = nullptr;
-    if (pos < ms->params.size()) {
+    std::string_view formalMod = fnParam ? fnParam->modifier : "";
+    const sema::TypeRef* formalTy = fnParam ? fnParam->type : nullptr;
+    if (ms && pos < ms->params.size()) {
         if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(
                 ms->params[pos])) {
             formalMod = ps->modifier;
             formalTy = ps->resolvedDeclType;
         }
     }
-    if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
+    if (auto* md = ms ? dynamic_cast<const ast::MethodDecl*>(ms->decl)
+                      : nullptr) {
         if (pos < md->params.size()) {
             formalMod = md->params[pos].modifier;
             if (!formalTy && md->params[pos].type)

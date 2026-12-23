@@ -17,6 +17,12 @@ const ast::CollectionLiteralExpr* degenerateCoalesceCollectionLiteral(const ast:
 const ast::CollectionLiteralExpr* localInitCollectionLiteral(const ast::Expr* init);
 bool calleeResolvedBySema(const ast::CallExpr& call, const sema::SemaContext& ctx);
 
+// §27.1: the parameter that the argument at `pos` binds in a call through a
+// function value. Null for a call of a method or of a builtin.
+const sema::TypeRef::FuncParam* functionValueParam(const ast::CallExpr& call,
+                                                   std::size_t pos,
+                                                   const sema::SemaContext& ctx);
+
 // §22.4: the type of the variable that the inline `out` argument at `pos` of
 // `creation` declares: that of the constructor's parameter there. `created` is
 // the type constructed. Null when it has no such constructor.

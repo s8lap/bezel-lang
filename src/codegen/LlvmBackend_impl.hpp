@@ -26492,15 +26492,16 @@ private:
     // `string` type — the arm of `ensureOutVarSlots` that, unlike its
     // `out owned var` / `out using var` siblings, registered no disposal at all
     // and so leaked one heap string per call. `id` is the introducing
-    // IdentifierExpr, `loc` its LocalSymbol, `ms`/`pos` the resolved callee and
-    // this argument's index, `slot` the freshly created recipient alloca. Every
+    // IdentifierExpr, `loc` its LocalSymbol, `call`/`pos` the call of a method
+    // or of a function value (#11022) and this argument's index, `slot` the
+    // freshly created recipient alloca. Every
     // gate it applies (and why each is load-bearing) is documented at the
     // definition in LlvmBackend_Calls2.cpp; a no-op whenever any of them fails,
     // which leaves the pre-existing leak exactly as it was — the deliberate
     // leak-over-UAF direction. Returns whether the release was registered.
     bool registerOutVarStringRelease(const ast::IdentifierExpr& id,
                                      const sema::LocalSymbol* loc,
-                                     const sema::MethodSymbol* ms,
+                                     const ast::CallExpr& call,
                                      std::size_t pos, llvm::AllocaInst* slot);
 
     // §22.4 / §28.9 (v0.368): the inline `out var` recipient `id` holds one

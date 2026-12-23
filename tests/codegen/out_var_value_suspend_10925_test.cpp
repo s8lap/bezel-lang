@@ -344,8 +344,8 @@ BEZEL_TEST(codegen_out_var_value_suspend_10925, async_iterator) {
 
 // ---- A call through a function value ---------------------------------------
 
-// §22.4, §27.1: sema gives this recipient no type (#11022). The slot takes the
-// fallback type, which is right for an `int`.
+// §22.4, §27.1: the recipient has the type of the function type's `out`
+// parameter (#11022).
 BEZEL_TEST(codegen_out_var_value_suspend_10925, function_value_call) {
     JitResult r = runAot(program(R"BZL(
 var f: (int, out int) -> bool := Twice;
@@ -356,9 +356,9 @@ _ := f(i, out var b); SUSPEND Console.WriteLine(b);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("10\n12\n14\n"));
 }
 
-// Boundary control, green before #10925: it is red when a recipient without a
-// type gets no frame field, because the holder of its capture cell (§27.5) is
-// then null in the next activation.
+// Boundary control, green before #10925: it is red when the recipient of a call
+// through a function value gets no frame field, because the holder of its
+// capture cell (§27.5) is then null in the next activation.
 BEZEL_TEST(codegen_out_var_value_suspend_10925,
            function_value_call_with_a_captured_recipient) {
     JitResult r = runAot(program(R"BZL(

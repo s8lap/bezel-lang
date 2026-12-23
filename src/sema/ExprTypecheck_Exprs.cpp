@@ -18292,6 +18292,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         return ps2->resolvedDeclType;
                 return nullptr;
             }
+            // fix #11022 (§22.4 / §27.1, v0.368): a call through a function
+            // value binds its arguments to the function type's own parameters.
+            if (const TypeRef* fnTy =
+                    ce->callee ? ctx_.exprType(*ce->callee) : nullptr;
+                fnTy && fnTy->kind == TypeRef::Kind::Function &&
+                pos < fnTy->funcParams.size())
+                return fnTy->funcParams[pos].type;
             return nullptr;
         };
         // fix #10483 (§14.5 phase 2 / §2.8.2 clause 1 / §27.4, v0.361): the

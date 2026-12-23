@@ -230,6 +230,18 @@ bool calleeResolvedBySema(const ast::CallExpr& call,
     return ctx.exprSymbol(*call.callee) != nullptr;
 }
 
+const sema::TypeRef::FuncParam* functionValueParam(
+    const ast::CallExpr& call, std::size_t pos, const sema::SemaContext& ctx) {
+    if (!call.callee ||
+        dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*call.callee)))
+        return nullptr;
+    const sema::TypeRef* fnTy = ctx.exprType(*call.callee);
+    if (!fnTy || fnTy->kind != sema::TypeRef::Kind::Function ||
+        pos >= fnTy->funcParams.size())
+        return nullptr;
+    return &fnTy->funcParams[pos];
+}
+
 const sema::TypeRef* inlineOutRecipientType(const ast::NewExpr& creation,
                                             const sema::TypeRef* created,
                                             std::size_t pos,

@@ -996,10 +996,9 @@ void Emitter::collectOutVarSuspendLocals(
             type = expr_queries::inlineOutRecipientType(
                 *site.creation, created, site.pos, ctx_);
         }
-        // Without a type (a call through a function value, #11022) the slot has
-        // one of the fallback types, at most 8 bytes wide, and the field is a
-        // pointer. A captured recipient needs its field for the holder of its
-        // capture cell (§27.5) too.
+        // Without a type the slot has one of the fallback types, at most 8
+        // bytes wide, and the field is a pointer. A captured recipient needs
+        // its field for the holder of its capture cell (§27.5) too.
         out.push_back({site.recipient,
                        suspendLocalSlotTy(site.recipient, /*declType=*/nullptr,
                                           /*init=*/nullptr, type)});
