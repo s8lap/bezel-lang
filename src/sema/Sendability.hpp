@@ -25,6 +25,7 @@
 // The recursion through a class's own fields is coinductive and stays inside
 // the implementation: one call asks one question and keeps nothing after it.
 
+#include <optional>
 #include <string>
 
 #include "sema/SemaContext.hpp"
@@ -113,5 +114,15 @@ bool crossesDomainAsClass(const TypeRef* rt);
 // `isStdlibValueBuiltinType`, whose other readers still take `Ptr<T>`,
 // `DictionaryEntry<K, V>` and `ExceptionInfo` for classes.
 bool isStdlibValueType(const TypeRef* rt);
+
+// What the components of such a record hold, or none for any other type. The
+// one classification that §30.14 (sendable) and §35.4 (a choice payload that
+// carries a borrow, #11090) both read.
+enum class StdlibValueHolds {
+    Copies,         // primitives, enums and `string` only: sendable
+    TypeArguments,  // its type arguments are its components
+    Borrow,         // a reference to a class: borrow-bearing (§9.7)
+};
+std::optional<StdlibValueHolds> stdlibValueHolds(const TypeRef* rt);
 
 }  // namespace bezel::sema

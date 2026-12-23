@@ -13,6 +13,7 @@
 #include "ast/Node.hpp"
 #include "sema/FieldSymbolAccessors.hpp"
 #include "sema/SemaContext.hpp"
+#include "sema/Sendability.hpp"  // stdlibValueHolds
 #include "sema/SubstArgs.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
@@ -2175,41 +2176,39 @@ bool payloadFieldTypeIsBorrowCarrying(
     ChoiceClassMemo* memo =
         nullptr) {
     if (!ft) return false;
+    if (ft->kind == sema::TypeRef::Kind::Named && !ft->declaration) {
+        // §35.11 / §9.7 / §30.1 (v0.226, #2183): a bare (unmarked)
+        // type-parameter payload — resolve through the instantiation env and
+        // classify the SUBSTITUTED type in its own env, exactly as the §9.7
+        // record field walk does (#2145). `Opt<int>` → int (a value, not
+        // borrow), `Opt<ArraySpan<int>>` → span (borrow), `Opt<Res>` → class
+        // (borrow).
+        const RecordSubstEnv::Entry sub = resolveRecordFieldSubst(ft, env);
+        if (sub.ty && sub.ty != ft)
+            return payloadFieldTypeIsBorrowCarrying(sub.ty, ctx, choiceSeen,
+                                                    sub.env, memo);
+    }
+    // §9.7 for the records of the standard library, declaration-less or with a
+    // compiler-made symbol whose kind reads `Class` (#11090).
+    if (const auto holds = sema::stdlibValueHolds(ft)) {
+        if (*holds != sema::StdlibValueHolds::TypeArguments)
+            return *holds == sema::StdlibValueHolds::Borrow;
+        return std::any_of(
+            ft->genericArgs.begin(), ft->genericArgs.end(),
+            [&](const sema::TypeRef* arg) {
+                return payloadFieldTypeIsBorrowCarrying(arg, ctx, choiceSeen,
+                                                        env, memo);
+            });
+    }
     switch (ft->kind) {
         case sema::TypeRef::Kind::Named: {
-            if (!ft->declaration) {
-                // §35.11 / §9.7 / §30.1 (v0.226, #2183): a bare (unmarked)
-                // type-parameter payload — resolve through the instantiation
-                // env and classify the SUBSTITUTED type in its own env, exactly
-                // as the §9.7 record field walk does (#2145). `Opt<int>` → int
-                // (a value builtin, not borrow), `Opt<ArraySpan<int>>` → span
-                // (borrow), `Opt<Res>` → class (borrow). Unresolvable — no env,
-                // or a still-generic use whose substituted type is itself a bare
-                // parameter — keeps the conservative reading: it MIGHT carry a
-                // borrow (the documented uninstantiated-template posture, which
-                // per-instantiation reclassification can only RELAX).
-                const RecordSubstEnv::Entry sub =
-                    resolveRecordFieldSubst(ft, env);
-                if (sub.ty && sub.ty != ft)
-                    return payloadFieldTypeIsBorrowCarrying(sub.ty, ctx,
-                                                            choiceSeen, sub.env,
-                                                            memo);
-                // §35.4 rule 3 (v0.355, #7845): a `DateTime` / `TimeSpan` /
-                // `DateOnly` / `TimeOnly` / `Guid` payload is a value (stdlib
-                // §2.5: records of value fields). Those names keep
-                // `declaration == nullptr` after resolution, so they reached
-                // the bare-parameter conservative `true` below. A type
-                // parameter of that name is resolved by the env above.
-                {
-                    const std::string_view n = ft->headName();
-                    if (ft->genericArgs.empty() &&
-                        (n == "DateTime" || n == "TimeSpan" ||
-                         n == "DateOnly" || n == "TimeOnly" || n == "Guid"))
-                        return false;
-                }
-                return true;  // uninstantiated / still-generic bare param
-            }
-            if (ft->declaration->isValueBuiltin) return false;
+            // A built-in class, or a parameter that nothing here resolves: no
+            // env, or a still-generic use whose substituted type is itself a
+            // bare parameter. The latter keeps the conservative reading: it
+            // MIGHT carry a borrow (the documented uninstantiated-template
+            // posture, which per-instantiation reclassification can only
+            // RELAX).
+            if (!ft->declaration) return true;
             if (ft->declaration->kind == ast::TypeDeclKind::Class ||
                 ft->declaration->kind == ast::TypeDeclKind::Interface)
                 return true;

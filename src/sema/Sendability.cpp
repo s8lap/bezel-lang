@@ -16,6 +16,7 @@
 #include "sema/Sendability.hpp"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -65,11 +66,7 @@ bool isUserRecord(const TypeRef* rt) {
 // classifies the standard library's own value types"), so what matters is what
 // their components hold.
 struct StdlibValueType {
-    enum class Holds {
-        Copies,         // primitives, enums and `string` only: sendable
-        TypeArguments,  // its type arguments are its components
-        Borrow,         // a reference to a class: borrow-bearing (§9.7)
-    };
+    using Holds = StdlibValueHolds;
     std::string_view name;
     Holds holds;
     bool lowersToStruct;  // §30.15: a channel item of it needs a cell
@@ -1628,6 +1625,11 @@ bool crossesDomainAsClass(const TypeRef* rt) {
 
 bool isStdlibValueType(const TypeRef* rt) {
     return stdlibValueType(rt) != nullptr;
+}
+
+std::optional<StdlibValueHolds> stdlibValueHolds(const TypeRef* rt) {
+    const StdlibValueType* row = stdlibValueType(rt);
+    return row ? std::optional(row->holds) : std::nullopt;
 }
 
 }  // namespace bezel::sema
