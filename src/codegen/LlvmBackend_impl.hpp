@@ -27312,7 +27312,36 @@ private:
     // commitment reads (`common::builtinDeclaredProperty`), so the two
     // spellings commit to the same surface.
     bool isNullCondRangeMember(const ast::Expr& e);
-    llvm::Value* lowerNullCondRangeMember(const ast::Expr& e);
+    // fix #11172 / #7966 / #10844 (§7.5 / §7.2 / §9.5 / stdlib §2.15 /
+    // stdlib §9.8 / spec §31.4, v0.376): the ONE lowering of the `?.` MEMBER
+    // READ over a BUILT-IN RECORD's DECLARED COMPONENT — `Range<T>`
+    // (stdlib §9.8), `JsonOptions` (stdlib §2.15) and `ExceptionInfo`
+    // (spec §31.4).
+    //
+    // §7.5 (v0.376): "`x?.M` returns null if `x` is null; otherwise it
+    // performs the access. The result type is always nullable", and §7.5
+    // rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does."
+    //
+    // The unit is ONE evaluation: the RECEIVER is lowered once and
+    // null-tested once, and — on the non-null edge — the member is read
+    // through the `.` spelling's OWN lowering (a synthetic `.` node over a
+    // pinned placeholder carrying the carrier's PAYLOAD, the #6681 / #6024
+    // pattern the `?.` arms use), typed as the receiver's NON-nullable type
+    // — the value the access meets on the path where it runs.
+    //
+    // The result is the member's DECLARED type lifted to nullable (§7.5): a
+    // VALUE-typed member wraps into the tagged `{i8 hasValue; T}` carrier
+    // (§7.2); a member whose DECLARED type is ALREADY nullable
+    // (`Range<T>.Start: T?`) stays FLAT — its own carrier IS the result; a
+    // REFERENCE-typed member keeps the null-pointer-as-null representation
+    // (§8.3).
+    //
+    // `twinTy` — the member's PLAIN (declared) type, which the caller
+    // computes from §9.5's table (`sema::builtinRecordComponent`); the
+    // RESULT type is the `?.` node's own type, which sema typed as the
+    // member's declared type lifted to nullable (§7.5).
+    llvm::Value* lowerNullCondBuiltinMember(const ast::Expr& e,
+                                             sema::TypeRef* twinTy);
     // fix #6070 (§7.5, v0.357): keep-alive for the synthetic `.`-spelled
     // nodes the chain continuation builds — the segment's twin and the
     // continuation's twin (the latter inside the synthetic call). Their
