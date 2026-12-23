@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.375 — December 2026**
+**Companion to the Bezel Language Specification, v0.376 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17172,5 +17172,33 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Citations: none. Clause numbers are unchanged.
 
   Rule corpus: no expectation changes. Requoted: `s28_2_4804` and `s28_2_8413`. `coverage.py` now counts the text below a heading without a number as part of its section. It stopped reading there, so the counts of 51 sections rise (§9.8 from 1 to 41), and none of them turns out to be uncovered.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.376 changelog (v0.375 → v0.376)
+
+**Four rulings on what a member or an expression inherits (2026-12-23).** Each settles a case the text left open, and each keeps the stricter reading.
+
+- **§12.1, §12.3, §12.5: an override declares the accessors of the member it overrides (ruling; [#11266](https://github.com/s8lap/bezel-lang/issues/11266)).** An override of a property or an indexer declares `get` where the overridden member has a `get` and `set` where it has a `set`, and no others. The visibility of each accessor and `set(owned)` match too. An accessor that the override cannot see, such as a base class's `private set`, is left out. This applies the rule of §12.1 that an invisible member is no override target.
+  - §12.5 now says what the short abstract form declares: `abstract property P: T;` has a `get` and a `set`, and `abstract readonly property P: T;` has only a `get`. This follows from §23.1 and §23.2, and the standard library already uses both forms on `Stream`. The example in §12.5 is now `readonly`.
+  - §12.3 now says that `base.P` and `base[i]` reach the base accessors, and that a `base` access to an abstract member is a compile error.
+  - Declined: inheriting the missing accessor. `property P: int` with only a `set` already means a write-only property, and `get => base.P;` keeps the base behavior in one line.
+- **§14.2: a variance conversion establishes no conformance (ruling; [#11264](https://github.com/s8lap/bezel-lang/issues/11264)).** A class that lists `IProducer<Dog>` does not satisfy `where T: IProducer<Animal>`, and `IProducer<Dog>` does not either. Rule 3 of *Interface conformance* now also says that an interface conforms to itself, so it satisfies a constraint that names it. The compiler already accepts that. Declined: satisfying the constraint by the conversion, since `where T: U` excludes it by name.
+- **§17.15, §36.4, §37.4: a named owned binding as the body of a binding atom is a borrow (ruling; [#11263](https://github.com/s8lap/bezel-lang/issues/11263)).** `h.F := (var z := 1; o);` over an `owned` field and an owned local `o` is a compile error, and so is `using var y := (var z := 1; o);`. The body is classified as an arm of an `if` expression is. A move-only binding is classified by the position of the atom. Declined: reading the body as if the atom were not there, because it would consume `o` with no marker.
+- **§22.16: a method inherits no clause it may not declare (ruling; [#11265](https://github.com/s8lap/bezel-lang/issues/11265)).** An `async` method that overrides or implements a member with an `ensures` clause is a compile error, and so is an iterator method over a member with any clause. An inherited `requires` is admitted on an `async` method. In `ensures`, `result` on a member that returns a `Task` is the task. Declined: admitting the method and ignoring the clause.
+
+**Classification.** Kernel: the ruling on §17.15 is a derivation from K3.13 and K8.4, and no axiom changes. The other three have no contact with the kernel. Body-locality: all four are local, because they read declarations and the expression itself.
+
+**Documents touched.** Spec §12.1, §12.3, §12.5, §14.2, §17.15, §22.16, §36.3, §36.4, §37.4 and Appendix C.1, C.3, C.4 and C.15. Rationale §3.12, §8.4 (new), §9.8 and §10.4.3. The code-generation reference (class hierarchies, contract clauses). Guide 6 §1. Four rows in the decline index. The pins of the standard library, the rationale and the code-generation reference (v0.376).
+
+**Migration.**
+
+  Newly rejected: an override whose accessors differ from those it overrides. The common shape is a get-only override of `abstract property P: T;`. Write `abstract readonly property P: T;` in the base class, or give the override a `set`. Also an override that repeats a base class's `private set`; the four shapes of the other rulings above; and an `override` that changes an accessor's visibility.
+
+  Newly accepted: an override with a `get` and a `set` over the short abstract form, and an override that leaves out an accessor it cannot see.
+
+  Spec-ahead-of-impl, measured on the prerelease `r48-25714df8`: #11266 (the short abstract form is read as get-only, a set-only override is accepted, and accessor visibility and `set(owned)` are not compared), #11264 (the constraint of an extension block), #11263 (the store and the `using var` are accepted) and #11265 (every inherited clause is accepted, and `result` is not type-checked). #11082 already tracks a `requires` clause that an `async` method never checks.
+
+  Rule corpus: 30 new cases: `s12_1_0082`–`0091`, `s12_3_0002`, `s12_3_0003`, `s12_5_0003`, `s12_5_0004`, `s14_2_0918`–`0921`, `s17_15_0009`–`0013` and `s22_16_0036`–`0042`. Six cases declared `abstract property Current` with get-only overrides, and are now `readonly`: `s11_7_9101`, `s12_1_9101`, `s12_4_9102`, `s12_5_9101`, `s29_2_0037` and `s29_2_9000`. Their expectations are unchanged. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

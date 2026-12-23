@@ -20,7 +20,7 @@ public abstract class AbsG<T>: IEnumerator<long>
     _i := _i + 1;
     return _i <= 4;
   end MoveNext;
-  public abstract property Current: long;
+  public abstract readonly property Current: long;
 end AbsG;
 public class Mid: AbsG<string>
   public constructor() end constructor;
