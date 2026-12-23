@@ -8,6 +8,8 @@
 
 #include "common/BuiltinRegistry.hpp"  // isBuiltinExceptionName — §31.4 (#2950)
 #include "common/OwnershipFacts.hpp"   // isMoveOnlyValueType — §14.4 / §15.3 (#3794)
+#include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName — the ONE alias-transparent
+                                                // simple-name read (§27.8 / §2.2) — fix #6118
 #include "sema/ConstFold.hpp"
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
@@ -1789,8 +1791,34 @@ void Resolver::resolveTypeDecl(const ast::TypeDecl& td, Scope* parent) {
             tsym->builtinExceptionBase.empty() && bt->name &&
             !bt->name->parts.empty() &&
             !(ref && ref->kind == TypeRef::Kind::Named && ref->declaration)) {
-            std::string_view bn = bt->name->parts.back();
-            if (common::isBuiltinExceptionName(bn))
+            //
+            // fix #6118 (§31.4 / §27.8 / §2.2, v0.376): the name recorded is
+            // the base's RESOLVED head, not the spelling the source wrote. A
+            // base class named through a TYPE ALIAS — `type EAlias :=
+            // IOException; class MyEx : EAlias` — names the built-in
+            // `IOException` itself: §27.8 says "a type alias is a pure synonym
+            // — it does not create a new type", and §2.2 says "identity,
+            // equality, and method dispatch all see through the alias". This
+            // field IS the class's §31.4 base for every consumer (the LAYOUT's
+            // header, the member surface, the runtime descriptor chain, the
+            // vtable chain), so reading the spelling left the class with NO
+            // built-in base at all.
+            //
+            // MEASURED on the base (r30-c1 @ 026880a83): the class inherited
+            // NOTHING — `e.Message` was rejected ("no member `Message` on type
+            // `MyEx` (§11.3, §12.1)"), `e is IOException` answered `False`,
+            // and the class was laid out WITHOUT the §31.4 header, so the
+            // upcast `var a: IOException := e;` read the header's field at an
+            // offset the object did not have: a SEGFAULT (SIGSEGV) at run
+            // time.
+            //
+            // The head is read through `namedTypeSimpleName` — the ONE
+            // alias-transparent simple-name read (sema/BuiltinInterfaceAncestors.hpp,
+            // fix #4570's leg for §27.8) — and not through a second reader
+            // written here. For a base spelled directly the read is the
+            // spelling, unchanged.
+            std::string_view bn = namedTypeSimpleName(ref);
+            if (!bn.empty() && common::isBuiltinExceptionName(bn))
                 tsym->builtinExceptionBase = std::string(bn);
         }
         // §12.4 (v0.338, #5636): a compiler-known class is a valid base only

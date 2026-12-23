@@ -204,3 +204,89 @@ BEZEL_TEST(sema_user_exception_conversion_6118,
     auto r = runBody(R"bzl(if ex is not MyEx then return -1; end if; ex := other; var back: MyEx := ex; return back.code;)bzl", "MyEx");
     expectUserDowncastRejected(r, "MyEx");
 }
+
+// fix #6118 (§5.1 "Reference conversions", §27.8 "Type aliases", §2.2,
+// v0.376): the same rules, with the user class's BASE CLASS spelled through
+// a TYPE ALIAS.
+//
+// §27.8: "A type alias is a pure synonym — it does not create a new type."
+// §2.2: "An alias is not a separate kind of type; it is a naming convenience
+// for an existing one. Identity, equality, and method dispatch all see
+// through the alias." So `type EAlias := IOException; class MyEx : EAlias;`
+// declares a class whose base class IS `IOException`, and §5.1's "class to
+// base class, transitively" admits the upcast.
+//
+// WHAT WAS BROKEN. The ancestor walk that answers "is `IOException` a base of
+// this class?" compared the chain by SPELLING, and the chain entry for a base
+// named through an alias carries the alias's name — never the aliased
+// built-in's. MEASURED on the base (r30-c1 @ 026880a83): the upcast below was
+// REFUSED with the false diagnostic "the built-in exception type
+// `IOException` is not a base of `MyEx` (§31.4)" — a VALID program refused,
+// while the compiler's own runtime type test (`e is IOException`) said `True`
+// on that same compiler. The walk also STOPPED at the alias, so
+// `IOException`'s own base `Exception` was not reached either.
+//
+// The rows below are RED on the base and green with the fix (lane contract
+// §7).
+namespace {
+
+// A user class whose base class is spelled through a type alias of the
+// built-in `IOException`.
+const char* kAliasPrelude = R"bzl(module M6118Alias;
+type EAlias := IOException;
+public class MyEx : EAlias
+  public constructor() end constructor;
+  public code: int := 4;
+end MyEx;
+public class P
+  public static method Main(): int
+)bzl";
+
+JitResult runAliasBody(const char* body) {
+    return runAot(std::string(kAliasPrelude) + body + R"bzl(
+  end Main;
+end P;
+)bzl");
+}
+
+}  // namespace
+
+// The alias names the built-in exception itself: the §5.1 "class to base
+// class" row.
+BEZEL_TEST(sema_user_exception_conversion_6118,
+           user_exception_with_alias_base_into_that_exception_spec_5_1) {
+    auto r = runAliasBody(
+        R"bzl(using var e := new MyEx(); var a: IOException := e; Console.WriteLine(a.Message.Length); return 0;)bzl");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+}
+
+// The aliased exception's OWN base is on the chain too — §5.1's "class to
+// base class, TRANSITIVELY". The walk reached `Exception` only through the
+// alias.
+BEZEL_TEST(sema_user_exception_conversion_6118,
+           user_exception_with_alias_base_into_that_exception_base_spec_5_1) {
+    auto r = runAliasBody(
+        R"bzl(using var e := new MyEx(); var a: Exception := e; Console.WriteLine(a.Message.Length); return 0;)bzl");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+}
+
+// THE BOUNDARY CONTROL (the ONE base-green row this commit adds to this
+// suite; lane contract §7, the owner ruling of 2026-11-12: at most two
+// base-green rows per suite, each named in the commit body with the wrong fix
+// it would catch).
+//
+// The same class at an UNRELATED built-in exception is still refused: §5.1's
+// closed list has no row for it, and resolving the alias must not make the
+// unrelated upcast admissible. THE WRONG FIX IT CATCHES: an ancestor match
+// that accepts ANY built-in exception instead of the one on the chain.
+//
+// This row is REFUSED on both arms (it is a raise row): the base refuses it
+// and so does the fix.
+BEZEL_TEST(sema_user_exception_conversion_6118,
+           user_exception_with_alias_base_into_unrelated_exception_still_refused_spec_5_1) {
+    auto r = runAliasBody(
+        R"bzl(using var e := new MyEx(); var a: ArgumentException := e; Console.WriteLine(a.Message.Length); return 0;)bzl");
+    expectNotABase(r, "ArgumentException");
+}

@@ -15796,7 +15796,27 @@ ExprTC::namedAncestorChain(TypeRef* ty) {
             // list to walk) — consult the built-in exception hierarchy to keep
             // walking upward, so two sibling built-ins still meet at their
             // shared built-in ancestor.
-            std::string_view parentName = common::builtinExceptionParentOf(curName);
+            //
+            // fix #6118 (§5.1, §27.8, v0.376): the hierarchy is consulted by
+            // the ancestor's RESOLVED head, not by its spelling. A base class
+            // spelled through a type alias (`type IOAlias := IOException;
+            // class MyEx : IOAlias`) resolves to the built-in `IOException`
+            // itself — §27.8: "a type alias is a pure synonym — it does not
+            // create a new type" — so the walk must continue from
+            // `IOException` and reach `Exception`, exactly as it does for a
+            // directly-spelled base. Read through the spelling it stopped at
+            // the alias (`IOAlias`), the built-in table had no row for it and
+            // the chain ended one level too early: `var b: Exception := e;`
+            // over such a class was REFUSED although §5.1's "class to base
+            // class, transitively" admits it.
+            //
+            // The read is `namedTypeSimpleName` — the ONE alias-transparent
+            // simple-name read (sema/BuiltinInterfaceAncestors.hpp; §2.2: "an
+            // alias is not a separate kind of type … identity, equality, and
+            // method dispatch all see through the alias") — and not a second
+            // one written here.
+            std::string_view parentName =
+                common::builtinExceptionParentOf(namedTypeSimpleName(cur));
             if (!parentName.empty())
                 queue.push_back(builtinAncestorTypeRef(parentName));
         }
@@ -15806,13 +15826,36 @@ ExprTC::namedAncestorChain(TypeRef* ty) {
 
 // #1621 / §31.2.1: does `ty` (or an ancestor reached by `namedAncestorChain`)
 // carry the simple name `ancestorName`?
+//
+// fix #6118 (§5.1, §27.8, v0.376): the ancestor is matched by its RESOLVED
+// head as well as by its spelling. A type alias is a pure synonym (§27.8:
+// "a type alias is a pure synonym — it does not create a new type"; §2.2:
+// "identity, equality, and method dispatch all see through the alias"), so a
+// base class spelled through an alias — `type EAlias := IOException; class
+// MyEx : EAlias` — IS the aliased built-in, and the walk that answers "is
+// `IOException` a base of this class?" must see it.
+//
+// MEASURED on the base (r30-c1 @ 026880a83): with the spelling-only match,
+// `var b: IOException := e;` over such a class was REFUSED with the false
+// diagnostic "the built-in exception type `IOException` is not a base of
+// `MyEx` (§31.4)" — a VALID program refused, and the compiler's own runtime
+// type test (`e is IOException`) said `True` on the same compiler.
+//
+// The resolved head is read through `namedTypeSimpleName` — the ONE
+// alias-transparent simple-name read (sema/BuiltinInterfaceAncestors.hpp,
+// fix #4570's leg for §27.8) — and not through a second reader written here.
+// The SPELLING match is kept as well: the chain's own entries are spellings
+// (`namedAncestorChain` records the name it read), and `catchArmNcb`'s §31.2.1
+// walk hands those names back to this predicate.
 bool ExprTC::hasNamedAncestor(TypeRef* ty, std::string_view ancestorName) {
     if (ancestorName.empty()) return false;
     // Direct name match (the type IS the ancestor).
     if (namedRefSimpleName(ty) == ancestorName) return true;
-    for (const auto& [name, unused] : namedAncestorChain(ty)) {
-        (void)unused;
+    // fix #6118: the same type, named through an alias.
+    if (namedTypeSimpleName(ty) == ancestorName) return true;
+    for (const auto& [name, ref] : namedAncestorChain(ty)) {
         if (name == ancestorName) return true;
+        if (namedTypeSimpleName(ref) == ancestorName) return true;
     }
     return false;
 }
