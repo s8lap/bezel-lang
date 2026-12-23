@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-23, with the decisions in §7; not yet in the spec |
+| **Status** | graduated-v0.372 — 2026-12-23, with the decisions in §7 (spec §28.3.9 *Pending tasks* clause 8, §28.14); compiler half outstanding |
 | **Tracking issue** | [#11184](https://github.com/s8lap/bezel-lang/issues/11184), [#11189](https://github.com/s8lap/bezel-lang/issues/11189) |
 | **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K5.7), §28.3.8 (the domain clause and *Reach*), §28.3.9 (*Pending tasks*; *Scope* clause 1), §28.3.12 (clauses 1 and 5), §28.14 (*The caller's captures are storage-bounded*, the registration-lifetime residual, *Quiescence*, the no-quiescence bullet), §28.15 (*The freeze*), §30.14, Appendix C.3. stdlib §2.21 (one remedy) and §6.1 (one phrase). rationale §5.26 (A11) and §12.10. code-generation reference (one entry). Guide 01 §10 (one remedy). `DECLINED.md` (two rows annotated). The rule corpus's `s28_14_0032` quotes a sentence that changes. No grammar change and no library member. |
 | **Written against** | spec v0.371 |

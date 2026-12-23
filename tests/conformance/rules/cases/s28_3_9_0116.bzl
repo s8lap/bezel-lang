@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: under the report mode, a transfer out of a parameter that may be the borrowed one reports
-//! rule: is reported while a live local borrow, or a pending task's (§28.3.9), may be the transferred value or lie
+//! rule: is reported while a live local borrow, or a pending task's or a stored value's (§28.3.9), may be the transferred value or lie
 //!   inside it and only the caller, or code the body does not show, decides which
 //! cites: 28.3.12, 28.3.9
 //! expect: warn

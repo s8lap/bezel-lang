@@ -380,6 +380,8 @@ using var sub := orders.Subscribe(async lambda(id: int) => do
 end);
 ```
 
+What a handler captured stays put while its subscription lives. Until the scope of `sub` ends, the compiler rejects sending a captured object to another domain, or passing it on in any other way, even when the handler reached it through a borrow of a field (spec §28.3.9 *Pending tasks*). To hand the object on afterwards, put the subscription in a `do … end` block.
+
 ---
 
 ## 9. Cancellation is cooperative

@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: a completed Join settles the scope's children
-//! rule: A callback given to a `TaskScope` counts as a task started over its captures, which settles at a
-//!   completed `Join()` or when the scope ends
+//! rule: Where its bounding object is a `using var` or `await using var` local, it settles when that
+//!   local's scope ends, and in a `TaskScope` also at a completed `Join()`
 //! cites: 28.3.9, 28.3.1
 //! expect: accept
 //! issue: 11182

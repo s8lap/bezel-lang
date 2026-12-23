@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 28.14
 //! title: under the report mode, a scoped construction over a field's current value reports nothing
-//! rule: not a new admission and not a K4.3 clause — the trust-admission report
-//!   (§28.3) stays silent at a scoped construction
+//! rule: A `scoped` argument draws a line under the registration-lifetime residual above, and under
+//!   the storage-held clause, a value given to a `scoped` parameter whose bounding object is `this`
 //! cites: 28.14, 28.3
 //! expect: quiet
 //! flags: --report-trust-admissions
