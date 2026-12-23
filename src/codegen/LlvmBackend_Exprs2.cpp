@@ -10589,46 +10589,17 @@ llvm::Value* Emitter::emitExcCauseSnapshot(llvm::Value* cause,
 }
 
 
+// `target.TypeName` / `.Message` / `.StackTrace` on an `ExceptionInfo`
+// (§31.4: a record of three strings, component `fieldIdx`). The receiver is an
+// ordinary record value however it is spelled, so it is lowered as one. A read
+// of an `ExceptionInfo?` that null-flow proved present (§7.4) still lowers to
+// the tagged nullable, whose payload is the record.
 llvm::Value* Emitter::lowerExceptionInfoField(const ast::Expr& target,
                                               unsigned fieldIdx) {
-    // ExceptionInfo lowers to a 24-byte {TypeName, Message, StackTrace} record
-    // of three bz_string* (LlvmBackend_Layout.cpp).
     auto* eiTy = llvm::StructType::get(llvm_, {ptrTy(), ptrTy(), ptrTy()});
-    // Common case: `<array>[i]` where <array> is Array<ExceptionInfo>. Copy the
-    // element out with bz_array_get (bounds-checked) and read the field.
-    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&target)) {
-        if (ix->target && !ix->indices.empty() && ix->indices[0].value) {
-            llvm::Value* arr = lowerExpr(*ix->target);
-            llvm::Value* idx = lowerExpr(*ix->indices[0].value);
-            if (!arr || !idx) return nullptr;
-            llvm::Value* idx64 = idx->getType() == i64()
-                ? idx
-                : builder_.CreateSExt(idx, i64(), "ei.idx64");
-            // §15.1: bounds-check (unsigned, so a negative index is rejected too).
-            auto* lenFn = runtime_.declare("bz_array_len", i64(), {ptrTy()});
-            llvm::Value* len = builder_.CreateCall(lenFn, {arr}, "ei.len");
-            emitGuardThrow(builder_.CreateICmpUGE(idx64, len, "ei.oor"),
-                           "IndexOutOfRangeException");
-            llvm::AllocaInst* tmp = entryAlloca(eiTy);
-            auto* getFn = runtime_.declare("bz_array_get", llvm::Type::getVoidTy(llvm_),
-                                           {ptrTy(), i64(), ptrTy(), i64()});
-            builder_.CreateCall(getFn,
-                {arr, idx64, tmp, builder_.getInt64(24)});
-            llvm::Value* fp =
-                builder_.CreateStructGEP(eiTy, tmp, fieldIdx, "ei.fld");
-            return builder_.CreateLoad(ptrTy(), fp, "ei.val");
-        }
-    }
-    // Fallback: an addressable ExceptionInfo value — lower it and re-store to a
-    // temp so the field can be GEP'd.
-    if (llvm::Value* v = lowerExpr(target)) {
-        llvm::AllocaInst* tmp = entryAlloca(eiTy);
-        builder_.CreateStore(v, tmp);
-        llvm::Value* fp =
-            builder_.CreateStructGEP(eiTy, tmp, fieldIdx, "ei.fld");
-        return builder_.CreateLoad(ptrTy(), fp, "ei.val");
-    }
-    return nullptr;
+    llvm::Value* v = unwrapNarrowedNullable(lowerExpr(target), eiTy);
+    if (!v || v->getType() != eiTy) return nullptr;
+    return builder_.CreateExtractValue(v, {fieldIdx}, "ei.val");
 }
 
 
