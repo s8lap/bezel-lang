@@ -26537,8 +26537,9 @@ private:
     // The full rationale (and the WHY of each gate) is at the definition in
     // LlvmBackend_Calls2.cpp; a no-op whenever any gate fails, which leaves
     // the pre-existing leak untouched — the deliberate leak-over-UAF
-    // direction carried over from #2641.
-    void registerCtorOutVarStringRelease(
+    // direction carried over from #2641. Returns whether the release was
+    // registered.
+    bool registerCtorOutVarStringRelease(
         const ast::IdentifierExpr& id,
         const sema::LocalSymbol* loc,
         const ast::ConstructorDecl* ctorDecl,

@@ -6,6 +6,7 @@
 #include <cstddef>
 
 #include "ast/Node.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/TypeRef.hpp"
 
@@ -23,9 +24,16 @@ const sema::TypeRef::FuncParam* functionValueParam(const ast::CallExpr& call,
                                                    std::size_t pos,
                                                    const sema::SemaContext& ctx);
 
+// The constructor that `creation` calls: the one that sema resolved (§22.6),
+// or by the number of arguments when sema left the choice open. `created` is
+// the type constructed.
+symbol_queries::ConstructorChoice calledConstructor(
+    const ast::NewExpr& creation, const sema::TypeRef* created,
+    const sema::SemaContext& ctx);
+
 // §22.4: the type of the variable that the inline `out` argument at `pos` of
-// `creation` declares: that of the constructor's parameter there. `created` is
-// the type constructed. Null when it has no such constructor.
+// `creation` declares: the variable's own type, else that of the parameter of
+// the called constructor there. Null when there is no such constructor.
 const sema::TypeRef* inlineOutRecipientType(const ast::NewExpr& creation,
                                             const sema::TypeRef* created,
                                             std::size_t pos,

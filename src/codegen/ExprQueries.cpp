@@ -242,14 +242,30 @@ const sema::TypeRef::FuncParam* functionValueParam(
     return &fnTy->funcParams[pos];
 }
 
+symbol_queries::ConstructorChoice calledConstructor(
+    const ast::NewExpr& creation, const sema::TypeRef* created,
+    const sema::SemaContext& ctx) {
+    if (const sema::ConstructorSymbol* cs = ctx.resolvedNewCtor(&creation.args)) {
+        // SEAM-ACCESSOR: an imported constructor is answered by its symbol.
+        if (auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl))
+            return {cd, nullptr};
+        return {nullptr, cs};
+    }
+    if (!created || !created->declaration) return {};
+    return symbol_queries::constructorByArity(created->declaration,
+                                              creation.args.size());
+}
+
 const sema::TypeRef* inlineOutRecipientType(const ast::NewExpr& creation,
                                             const sema::TypeRef* created,
                                             std::size_t pos,
                                             const sema::SemaContext& ctx) {
-    if (!created || !created->declaration) return nullptr;
+    if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(
+            ctx.exprSymbol(*creation.args[pos].value));
+        loc && loc->declType)
+        return loc->declType;
     const symbol_queries::ConstructorChoice ctor =
-        symbol_queries::constructorByArity(created->declaration,
-                                           creation.args.size());
+        calledConstructor(creation, created, ctx);
     if (ctor.decl && pos < ctor.decl->params.size() &&
         ctor.decl->params[pos].type)
         return ctx.resolvedType(*ctor.decl->params[pos].type);

@@ -6712,6 +6712,25 @@ private:
     // is deferred, so skip.
     void checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t);
 
+    // fix #11021 (§22.4 / §22.6, v0.368): an inline `out` argument takes its
+    // type from the parameter, so it has none to rank the candidates by.
+    // Removes its column from `resolveOverload`'s argument-ordered inputs.
+    static void dropInlineOutColumns(
+        const std::vector<ast::CallArgument>& args,
+        std::vector<std::vector<const TypeRef*>>& paramTypes,
+        std::vector<const TypeRef*>& argTypes,
+        std::vector<const ast::Expr*>& argExprs, std::vector<bool>& refOutCol);
+
+    // fix #11021 (§22.4 / §22.6 / §14.1, v0.368): `ne` calls the constructor
+    // `ctor` of `t`, and `paramToArg` is the §22.5 binding. Gives every
+    // inline `out` recipient the type of the `out` parameter that it binds, at
+    // the constructed type. Before the constructor was known the recipient
+    // could only take the type of the first one with the same number of
+    // parameters, as declared.
+    void typeInlineOutArguments(const ast::NewExpr& ne, TypeSymbol* t,
+                                const ConstructorSymbol& ctor,
+                                const std::vector<int>& paramToArg);
+
     // fix #5099 (§22.6 stage 7 / §22.7 / §22.10, v0.307): at `new C(...)` on a
     // LOCAL class that has both a primary constructor and body constructors,
     // rank the primary together with the body constructors and report a

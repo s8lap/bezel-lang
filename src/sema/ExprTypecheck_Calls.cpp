@@ -44002,6 +44002,50 @@ bool ExprTC::recordAllowsZeroArgNew(const TypeSymbol& t) {
     return !hasBodyFieldOrProperty;
 }
 
+// See the declaration.
+void ExprTC::dropInlineOutColumns(
+    const std::vector<ast::CallArgument>& args,
+    std::vector<std::vector<const TypeRef*>>& paramTypes,
+    std::vector<const TypeRef*>& argTypes,
+    std::vector<const ast::Expr*>& argExprs, std::vector<bool>& refOutCol) {
+    for (std::size_t i = args.size(); i-- > 0;) {
+        if (args[i].modifier != "out var" && args[i].modifier != "out using var")
+            continue;
+        const auto at = static_cast<std::ptrdiff_t>(i);
+        for (auto& row : paramTypes) row.erase(row.begin() + at);
+        argTypes.erase(argTypes.begin() + at);
+        argExprs.erase(argExprs.begin() + at);
+        refOutCol.erase(refOutCol.begin() + at);
+    }
+}
+
+// See the declaration.
+void ExprTC::typeInlineOutArguments(const ast::NewExpr& ne, TypeSymbol* t,
+                                    const ConstructorSymbol& ctor,
+                                    const std::vector<int>& paramToArg) {
+    for (std::size_t j = 0; j < paramToArg.size(); ++j) {
+        if (paramToArg[j] < 0) continue;
+        const auto& a = ne.args[static_cast<std::size_t>(paramToArg[j])];
+        if ((a.modifier != "out var" && a.modifier != "out using var") ||
+            !a.value)
+            continue;
+        auto* recipient = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(*a.value));
+        if (!recipient) continue;
+        TypeRef* declared = nullptr;
+        if (const ast::Type* written = formalParamDeclType(ctor, j))
+            declared = ctx_.resolvedType(*written);
+        else if (j < ctor.params.size())
+            if (auto* ps = dynamic_cast<ParameterSymbol*>(ctor.params[j]))
+                declared = ps->resolvedDeclType;
+        TypeRef* formal = substituteMemberType(declared, &ne, t);
+        if (!formal) continue;
+        recipient->declType = formal;
+        recipient->outVarNeedsDefiniteAssignment =
+            isNonNullableReferenceType(formal);
+        ctx_.setExprType(a.value.get(), formal);
+    }
+}
+
 // Slice T7 / §22.6: check `new T(args)` against T's constructors. Zero
 // declared constructors → the implicit default ctor takes no arguments.
 // One constructor → argument count/type check. Multiple constructors →
@@ -44964,6 +45008,7 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             // also §5.1-applicable). Publish it so codegen's `ctorForArgs`
             // lowers the constructor sema checked rather than re-deriving one.
             ctx_.setResolvedNewCtor(&ne.args, declSyms[0]);
+            typeInlineOutArguments(ne, t, *declSyms[0], binds[0].paramToArg);
             checkArgsAgainstParams(
                 decls[0]->params, ne.args, ne.span.begin,
                 std::string("`new ") + std::string(t->name) + "`",
@@ -45193,6 +45238,7 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             // publish it exactly as the pre-filter single-candidate arm does.
             checkDeferredLambdasAgainst(0);
             ctx_.setResolvedNewCtor(&ne.args, declSyms[0]);
+            typeInlineOutArguments(ne, t, *declSyms[0], binds[0].paramToArg);
             checkArgsAgainstParams(
                 decls[0]->params, ne.args, ne.span.begin,
                 std::string("`new ") + std::string(t->name) + "`",
@@ -45341,23 +45387,21 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         // `(n: int)` candidate that §5.1 makes INAPPLICABLE to a `long`
         // argument, truncating it. Only a `Resolved` outcome is published;
         // on Undecidable (unjudgeable types) codegen keeps the proxy.
+        std::vector<const ast::Expr*> argExprs;
+        // fix #6593 (a): a `ref`/`out` column keeps the declared type
+        // (§22.6, §22.3).
+        std::vector<bool> refOutCol;
+        for (const auto& a : ne.args) {
+            argExprs.push_back(a.value.get());
+            refOutCol.push_back(isRefOutArgModifier(a.modifier));
+        }
+        dropInlineOutColumns(ne.args, paramTypes, argTypes, argExprs,
+                             refOutCol);
         OverloadResult newRes = resolveOverload(
                         paramTypes, argTypes, fillsDefault, candNames,
                         ne.span.begin,
                         std::string("`new ") + std::string(t->name) + "`",
-                        /*extraNote=*/std::string(),
-                        // ne.args is the call's argument list (NewExpr
-                        // shares the §A.5 CallArgument shape with the
-                        // call-method path). Skip discard positions (whose
-                        // value is null) — the inner loop's `argExprs[i]`
-                        // check sees null and bypasses the re-type.
-                        [&]() {
-                            std::vector<const ast::Expr*> es;
-                            es.reserve(ne.args.size());
-                            for (const auto& a : ne.args)
-                                es.push_back(a.value.get());
-                            return es;
-                        }(),
+                        /*extraNote=*/std::string(), argExprs,
                         /*isGeneric=*/std::vector<bool>(),
                         /*inferenceFailed=*/std::vector<bool>(),
                         // fix #6642 (§22.6 *Lambda-literal arguments*,
@@ -45373,16 +45417,7 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                         // `Undecidable` (the literal has no standalone type),
                         // no candidate was selected, and codegen's `ctorForArgs`
                         // proxy adopted the exact-arity candidate instead.
-                        /*gradeCollectionArgs=*/true,
-                        // fix #6593 (a): a `ref`/`out` column keeps the
-                        // declared type (§22.6, §22.3).
-                        [&]() {
-                            std::vector<bool> ro;
-                            ro.reserve(ne.args.size());
-                            for (const auto& a : ne.args)
-                                ro.push_back(isRefOutArgModifier(a.modifier));
-                            return ro;
-                        }());
+                        /*gradeCollectionArgs=*/true, refOutCol);
         // fix #4780 (§22.6 stage 7, v0.307): resolveOverload returns
         // Ambiguous when it finds multiple applicable candidates with
         // identical conversions. The caller must not fall through silently.
@@ -45394,6 +45429,8 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             newRes.winnerIndex < declSyms.size()) {
             checkDeferredLambdasAgainst(newRes.winnerIndex);
             ctx_.setResolvedNewCtor(&ne.args, declSyms[newRes.winnerIndex]);
+            typeInlineOutArguments(ne, t, *declSyms[newRes.winnerIndex],
+                                   binds[newRes.winnerIndex].paramToArg);
             // fix #6642 (§22.6 stage 3, v0.359): a lambda cell is graded from
             // the lambda's parameter count, written parameter types and
             // inferred return type only, and the lambda arm suspended its own
@@ -45555,6 +45592,7 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
     BindResult b = bindArgsToParams(cd->params, ne.args, ne.span.begin,
                                     /*calleeDesc=*/std::string(), /*emit=*/false);
     if (b.ok && emitModifierMismatch(cd->params, b)) return;
+    if (b.ok) typeInlineOutArguments(ne, t, *ctors[0], b.paramToArg);
     checkArgsAgainstParams(
         cd->params, ne.args, ne.span.begin,
         std::string("`new ") + std::string(t->name) + "`",

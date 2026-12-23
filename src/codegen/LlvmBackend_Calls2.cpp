@@ -5014,16 +5014,16 @@ bool Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
 // iteration of an enclosing loop has the callee load it to release what it
 // displaces. Without the null that load sees freed memory. See that flag's
 // comment for the full rationale.
-void Emitter::registerCtorOutVarStringRelease(
+bool Emitter::registerCtorOutVarStringRelease(
     const ast::IdentifierExpr& id,
     const sema::LocalSymbol* loc,
     const ast::ConstructorDecl* ctorDecl,
     const sema::ConstructorSymbol* ctorSym,
     std::size_t pos, llvm::AllocaInst* slot) {
-    if (!slot || !loc) return;                                      // gate 1
-    if (!ctorDecl && !ctorSym) return;                              // gate 1
-    if (disposeStack_.empty()) return;                             // gate 5
-    if (currentFn_ != stringReleaseEligibleFn_) return;            // gate 3
+    if (!slot || !loc) return false;                               // gate 1
+    if (!ctorDecl && !ctorSym) return false;                       // gate 1
+    if (disposeStack_.empty()) return false;                       // gate 5
+    if (currentFn_ != stringReleaseEligibleFn_) return false;      // gate 3
     // gate 2 — read the FORMAL's own modifier + declared type, mirroring
     // registerOutVarStringRelease's exact dual-sourcing (imported symbol
     // first, AST decl second, AST-declared type wins on the type).
@@ -5041,18 +5041,18 @@ void Emitter::registerCtorOutVarStringRelease(
         if (!formalTy && ctorDecl->params[pos].type)
             formalTy = ctx_.resolvedType(*ctorDecl->params[pos].type);
     }
-    if (formalMod != "out") return;
+    if (formalMod != "out") return false;
     // fix #5253 (§22.3/§28.9, v0.313): widen from non-nullable `string` to nullable
     // `string?` — bz_string_retain/release are null-safe, and the scope-end release
     // registered here balances the callee's release of the old value.
     if (!formalTy ||
         formalTy->kind != sema::TypeRef::Kind::Primitive ||
         formalTy->primitive != sema::PrimitiveType::String)
-        return;
+        return false;
     // fix #5253 (§22.3 / §28.9, v0.313): the callee's out-store
     // (lowerStringRefParamStore) leaves this recipient's slot owning one
     // reference.
-    ownOutVarString(id, slot);                                     // gate 4
+    return ownOutVarString(id, slot);                              // gate 4
 }
 
 // §22.4 / §7.9 (v0.235, #2395) — see the declaration in LlvmBackend_impl.hpp.
@@ -5124,7 +5124,7 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
     // The constructor whose `out` parameters type the recipients. An imported
     // one has only its symbol (§2.5, #2639).
     const symbol_queries::ConstructorChoice ctor =
-        symbol_queries::constructorByArity(rt->declaration, ne.args.size());
+        expr_queries::calledConstructor(ne, rt, ctx_);
     const ast::ConstructorDecl* ctorDecl = ctor.decl;
     const sema::ConstructorSymbol* ctorSym = ctor.symbol;
 
@@ -5317,39 +5317,9 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         // non-nullable value type — #2402's issue and this fix's own
         // regression tests).
         //
-        // Deliberately checked against `pt` — the constructor parameter's
-        // type resolved FRESH from `ctorDecl->params[pos].type` (already
-        // computed above for slotTy) — rather than `loc->declType`, unlike
-        // ensureOutVarSlots' otherwise-identical predicate. Reason: the
-        // sema-side registration for a CONSTRUCTOR out-var
-        // (ExprTypecheck_Exprs.cpp's NewExpr `out var` handling,
-        // ~line 5071-5091) unconditionally STRIPS the declared-nullable flag
-        // off `lsym->declType` before storing it — a latent divergence from
-        // the METHOD-call registration (ExprTypecheck_Exprs.cpp ~line 4321),
-        // which stopped doing that per #1597 specifically because it made
-        // `isNonNullableReferenceType` unable to tell a nullable recipient
-        // from a non-nullable one. Confirmed empirically while verifying
-        // this fix: `var x: int := n;` (an implicit non-nullable narrowing
-        // that would be a compile error against a genuine `n: int?`)
-        // compiles CLEAN for a ctor out-var, i.e. sema already believes `n`
-        // is non-nullable regardless of the constructor parameter's own
-        // declared nullability. Using `loc->declType` here would inherit
-        // that bug and wrongly classify a NULLABLE reference recipient
-        // (`out n: string?`) as `isNonNullableReferenceType == true`, and
-        // skip storing its `null` default — reintroducing this fix's own
-        // bug for that one case. `pt` is resolved before any such stripping
-        // (identical to what codegen already uses to size the slot itself,
-        // and to what sema's own registration reads before it mutates the
-        // copy), so it reflects the constructor parameter's TRUE declared
-        // nullability. The sema stripping bug itself is a separate,
-        // sema-level defect (affects narrowing/definite-assignment, not
-        // codegen) — filed separately, not fixed here (different function,
-        // different subsystem, per this project's small-PR discipline).
-        //
         // §22.3 (v0.236, #2629) — the previously-exempt shape is now
-        // initialized too, in the ENTRY block rather than here. The `pt`-vs-
-        // `loc->declType` note above still governs which branch is taken (and
-        // `pt` still sizes the slot). See the matching paragraph in
+        // initialized too, in the ENTRY block rather than here. See the matching
+        // paragraph in
         // ensureOutVarSlots for the full reasoning and the LSan measurements:
         // the predicate only ever considered what the CALLER could read back,
         // and so skipped the one shape — a non-nullable REFERENCE-typed
@@ -5360,32 +5330,29 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         // Entry-block placement (not here) so that a `new` inside a LOOP does
         // not reset the slot each iteration and strand the previous
         // iteration's reference before the callee can release it.
-        if (!pt || !sema::isNonNullableReferenceType(pt)) {
-            builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
-        } else {
+        //
+        // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268): a `string` recipient
+        // holds +1, as at a method call. The gates are at
+        // registerCtorOutVarStringRelease.
+        const bool stringReleased = registerCtorOutVarStringRelease(
+            *id, loc, ctorDecl, ctorSym, pos, slot);
+        const bool daTracked = pt && sema::isNonNullableReferenceType(pt);
+        // As in ensureOutVarSlots: a slot that holds +1 is nulled once, and the
+        // per-evaluation default gives back what an earlier evaluation left.
+        if (stringReleased || daTracked) {
             llvm::IRBuilder<> init(slot->getParent(),
                                    std::next(slot->getIterator()));
             init.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
         }
+        if (stringReleased && !daTracked)
+            releaseSlot(slot, RcKind::String, pt, "outvar.left");
+        else if (!daTracked)
+            builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
         locals_[id] = slot;
         if (loc && loc->decl) locals_[loc->decl] = slot;
         noteInlineOutVarSlot(slot,  // fix #9691, #9717
                              loc ? loc->decl : nullptr);
         mapSuspendLocalSlot(id, slot);  // §29.3 / §30
-        // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268): constructor sibling
-        // of the #2641 method-call string release. The `out owned var` (above)
-        // and `out using var` (above) arms already register a scope-end
-        // disposal, but the PLAIN `out var` arm — this one — registered
-        // nothing, so a `string` recipient at a constructor call site leaked
-        // one heap string per call. The full gating + rationale is at
-        // registerCtorOutVarStringRelease; on the kind of recipient this
-        // arm actually creates (a fresh, never-pre-declared local at a
-        // constructor call site), gates 1/3/5 always pass and gate 2 is what
-        // decides. The escape walk (gate 4) is the same
-        // `outVarStringReleaseEligible` walk the method variant uses,
-        // keyed on the introducing `IdentifierExpr` which IS the recipient's
-        // `LocalSymbol::decl` for the inline form.
-        registerCtorOutVarStringRelease(*id, loc, ctorDecl, ctorSym, pos, slot);
         // fix #5672 (§22.4 / §28.3 / §28.11 / §28.1): the constructor twin of
         // ensureOutVarSlots' `out var`-at-an-`out owned`-formal block (that
         // function's final `if (loc && isOutOwnedArgPosition(call, pos))`,
@@ -5425,16 +5392,7 @@ void Emitter::ensureCtorOutVarSlots(const ast::NewExpr& ne,
         // second with the AST winning), so the two ctor arms cannot drift on
         // which position is `out owned`.
         //
-        // `pt` — the constructor formal's type resolved FRESH from
-        // `ctorDecl->params[pos].type`, already computed above to size the
-        // slot — is the recip type here, NOT `loc->declType`: sema's
-        // constructor-out-var registration STRIPS declared-nullability off
-        // `lsym->declType` (see the long `pt`-vs-`loc->declType` note above
-        // this arm). `outOwnedRecipientDisposes` does not read nullability, so
-        // either source classifies identically TODAY; `pt` is used because it
-        // is the same value the slot itself is sized from, so the disposal can
-        // never be registered against a differently-shaped type than the
-        // storage it will free.
+        // `pt`, the type that the slot is sized from, is the recipient's type.
         {
             std::string_view formalMod;
             const sema::TypeRef* formalTy = nullptr;
