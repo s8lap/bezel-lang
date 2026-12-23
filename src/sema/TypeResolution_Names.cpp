@@ -2465,10 +2465,37 @@ void Resolver::resolveMember(const ast::Member& m, Scope* parent) {
             // head's params live there (parent == extScope).  Skip the immediate
             // type's typeScope when currentOuterType_ is set (already checked
             // via currentOuterType_->genericParams) to avoid double-reporting.
+            //
+            // fix #11313 (§14.1, v0.376): only a TYPE PARAMETER in scope
+            // forbids the reuse.  §14.1 says "a generic method's type parameter
+            // does not reuse the name of a type parameter in scope at its
+            // declaration, including its enclosing type's or its generic
+            // extension block's" — a same-named TYPE (a class, a record, an
+            // enum, an interface, a type alias) is NOT a type parameter, so it
+            // does not forbid the name.  The scope walk compared the NAME
+            // alone, so any same-named declaration in an enclosing scope
+            // rejected the program: `import System.Serialization;` injects the
+            // stdlib §2.15 facades into the unit, and their methods declare a
+            // type parameter `T`, so a program that declares its own `class T`
+            // was refused with "type parameter `T` reuses the name of a type
+            // parameter in enclosing scope" although it declares no type
+            // parameter at all.
+            //
+            // §2.7 rule 1 (v0.376) puts the type parameter at the link of the
+            // declaration that declares it — a method's in LOCAL SCOPE — so the
+            // method's own `T` still wins over a same-named module
+            // declaration; see ExprTC::lookupName's own comment for the
+            // expression position.
+            //
+            // The scope table's null value is the generic-parameter MARKER
+            // (the same sentinel resolveTypeDecl writes for a type's own
+            // parameters), so a null value is exactly "a type parameter is in
+            // scope here" and a non-null value is a real declaration of the
+            // name.
             for (Scope* s = parent; s && !methodOfNestedType; s = s->parent) {
                 if (currentOuterType_ && s == parent) continue;
                 auto it = s->names.find(g.name);
-                if (it != s->names.end()) {
+                if (it != s->names.end() && it->second == nullptr) {
                     ctx_.diagnostics().report(
                         Severity::Error, md->span.begin,
                         "type parameter `" + std::string(g.name) +

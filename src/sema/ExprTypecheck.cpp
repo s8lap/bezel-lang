@@ -25638,6 +25638,42 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
             if (!forbiddenForwardParams_.empty() &&
                 forbiddenForwardParams_.count(it->second))
                 forwardParamRef_ = std::string(name);
+            // fix #11313 (§2.7 rule 1, v0.376): a TYPE PARAMETER in scope is
+            // found at the link of the declaration that declares it — "a
+            // method's or a generic extension block's (§26.4) in LOCAL SCOPE" —
+            // and rule 1 reads "local scope, then the enclosing type's
+            // accessible members ..., then the current module's declarations".
+            // So an in-scope type parameter OUTRANKS a same-named module-level
+            // TYPE declaration, and this scope table's module-level hit must
+            // not capture it.
+            //
+            // The shape: the module declares `class T` (or a record, an enum,
+            // an interface, a type alias) and the enclosing declaration has a
+            // type parameter `T`. The member-access TARGET `T` then names the
+            // TYPE PARAMETER, not the module's type — "inside `class
+            // Box<Array>`, a bare `Array` is the type parameter" (§2.7 rule 1,
+            // v0.376).
+            //
+            // MEASURED (issue #11313): with `import System.Serialization;` the
+            // stdlib §2.15 facades are injected into the unit and their
+            // methods declare a type parameter `T`; a program declaring its
+            // own `class T` had the facade's `T.Deserialize(d)` resolve to the
+            // USER's class, so the facade could not be typed at all.
+            //
+            // NARROW BY DESIGN: only a module-level TYPE declaration is
+            // displaced (a local, a parameter, an enclosing-type member and
+            // every other module-level name keep their rank), and only at a
+            // member-access TARGET — the one position where a bare type name
+            // appears in an expression (§2.7 rule 1). The caller
+            // (`ExprTypecheck_Exprs.cpp`'s IdentifierExpr visitor) turns the
+            // null answer into the type-parameter marker, exactly as it does
+            // for a name no scope binds.
+            if (s == moduleScope_.get() && node == maTargetHint_ &&
+                it->second && isInScopeTypeParam(name) &&
+                (dynamic_cast<TypeSymbol*>(it->second) ||
+                 dynamic_cast<NestedTypeSymbol*>(it->second) ||
+                 dynamic_cast<TypeAliasSymbol*>(it->second)))
+                return nullptr;
             return it->second;
         }
     }
