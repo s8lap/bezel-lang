@@ -180,8 +180,8 @@ find_program(BEZEL_CCACHE ccache)
 #        the runtime archive; one generated TU for the test harness — see
 #        tests/CMakeLists.txt), so those few TUs miss, correctly, and the rest
 #        hit;
-#      - `-Xclang -fno-pch-timestamp` on the test PCH (tests/CMakeLists.txt);
-#      - the test PCH itself is NEVER served from ccache (#5073): a clang PCH
+#      - `-Xclang -fno-pch-timestamp` on every PCH and its consumers;
+#      - a PCH itself is NEVER served from ccache (#5073): a clang PCH
 #        embeds its own tree's absolute input paths, so a PCH from tree A is
 #        unusable once A is removed. It is compiled per tree, and its
 #        consumers key on a content-derived, tree-independent `<pch>.sum`
@@ -571,6 +571,22 @@ if(BEZEL_CORE_LINE_TABLES_ONLY AND CMAKE_BUILD_TYPE MATCHES "Deb"
 endif()
 target_link_libraries(bezel_core PRIVATE bezel_warnings)
 target_link_libraries(bezel_core PUBLIC ${BEZEL_LLVM_LIBS})
+
+# Precompiled headers for bezel_core. Reading the header of the code generator
+# costs more than half of what one of its smaller files costs to compile, and
+# every change of it recompiles them all. Off in the static release, which is
+# built once. A PCH is read before a file's own first include, so it can hide
+# that an include is missing. scripts/check_dangling_capture.py, a part of every
+# ratchet sweep, compiles all these sources without it.
+include(cmake/BezelPch.cmake)
+option(BEZEL_CORE_PCH "Precompile the large headers of bezel_core" ON)
+if(BEZEL_CORE_PCH AND NOT BEZEL_STATIC_RELEASE)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-Xclang -fno-pch-timestamp" BEZEL_HAS_FNO_PCH_TIMESTAMP)
+    if(BEZEL_HAS_FNO_PCH_TIMESTAMP)
+        bezel_core_pch(codegen codegen/LlvmBackend_impl.hpp "codegen/LlvmBackend[^/]*\\.cpp$")
+    endif()
+endif()
 
 # --- Compiler driver executable --------------------------------------------
 add_executable(bezelc src/main.cpp)

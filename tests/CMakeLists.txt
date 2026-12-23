@@ -342,73 +342,9 @@ target_precompile_headers(bezel_tests_pch PRIVATE
     <llvm/IR/Module.h>
     <llvm/ExecutionEngine/Orc/LLJIT.h>
     <llvm/ExecutionEngine/Orc/ExecutionUtils.h>)
-if(BEZEL_CCACHE_RELOCATABLE)
-    # #5073: in relocatable-ccache mode the PCH is compiled per tree, never
-    # served from ccache (a clang PCH embeds its tree's absolute input paths,
-    # so a PCH cached by tree A breaks every consumer in tree B once A is
-    # removed). The launcher also writes a content-derived, tree-independent
-    # <pch>.sum that the consumers' ccache hashes instead of the PCH bytes
-    # (ccache pch_external_checksum=true, set on the launcher in the top-level
-    # CMakeLists.txt), so PCH'd test TUs still hit across trees. The .sum is
-    # deleted before every PCH compile and written only after it succeeds;
-    # with no .sum ccache falls back to the PCH bytes. See the script header.
-    # BEZEL_BUILD_TOKEN_LAUNCHER (top-level CMakeLists.txt) goes first here
-    # too: this property replaces the global launcher for the PCH compile.
-    # Unquoted, so an unset launcher adds no empty argument.
-    set(_bezel_pch_launcher ${BEZEL_BUILD_TOKEN_LAUNCHER}
-        "${CMAKE_CURRENT_SOURCE_DIR}/pch_sum_launcher.sh" "${CMAKE_SOURCE_DIR}"
-        "${BEZEL_SOURCE_DIR_REAL}" ${BEZEL_CCACHE_RELOCATABLE_LAUNCHER} "--")
-    set_target_properties(bezel_tests_pch PROPERTIES CXX_COMPILER_LAUNCHER
-        "${_bezel_pch_launcher}")
-    set_property(TARGET bezel_tests_pch APPEND PROPERTY ADDITIONAL_CLEAN_FILES
-        ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/bezel_tests_pch.dir/cmake_pch.hxx.pch.sum
-        ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/bezel_tests_pch.dir/cmake_pch.hxx.pch.inputs)
-    # #5085: before every build, re-check the content of every PCH input
-    # against the hashes the launcher recorded, and delete a PCH whose inputs
-    # changed. make alone keys on mtimes, which a package update can leave OLDER
-    # than the PCH, and clang does not revalidate system headers from a PCH.
-    # Always-run (a SYMBOLIC output); ordered before the PCH rule by the
-    # target dependency, and every group reaches the PCH through REUSE_FROM.
-    #
-    # #5088: under Ninja, deleting the .pch is not enough. Ninja computes its
-    # dirty set before the build starts and never re-stats the .pch, so the
-    # build would finish rc=0 on stale objects and recover only on the NEXT
-    # build. So verify also owns a stamp, declared as a BYPRODUCT (which gives
-    # the edge `restat = 1` under Ninja) and as an OBJECT_DEPENDS of the PCH
-    # compile. It is touched ONLY when the PCH is deleted. Ninja then keeps the
-    # PCH and its consumers dirty, or restat-cleans them when the stamp did not
-    # move. make needs no help: it evaluates the PCH rule after verify ran. The
-    # stamp is deliberately NOT in the target's DEPENDS, because the Makefile
-    # generator has no rule for a byproduct.
-    #
-    # #5092: pre-create the stamp at configure time with mtime 1 so it is always
-    # present when the build starts. Without this, a missing stamp goes 0→1 on
-    # first run under Ninja (restat thinks it changed), which forces a full PCH+
-    # consumer rebuild even though verify deleted nothing. The configure-time
-    # creation also fixes `make bezel_tests_pch/fast` in a fresh build dir.
-    # NOTE: shell `touch -d @1` (GNU coreutils), NOT cmake `-E touch -d`
-    # (cmake's -E touch does not support -d and creates three files instead).
-    if(NOT EXISTS ${CMAKE_CURRENT_BINARY_DIR}/bezel_tests_pch_verify.stamp)
-        execute_process(COMMAND touch -d @1 bezel_tests_pch_verify.stamp
-            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
-    endif()
-    set(_pch_verify_stamp ${CMAKE_CURRENT_BINARY_DIR}/bezel_tests_pch_verify.stamp)
-    set(_pch_verify_always ${CMAKE_CURRENT_BINARY_DIR}/bezel_tests_pch_verify.always)
-    add_custom_command(OUTPUT ${_pch_verify_always}
-        BYPRODUCTS ${_pch_verify_stamp}
-        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/pch_verify.sh
-                CMakeFiles/bezel_tests_pch.dir/cmake_pch.hxx.pch
-                ${_pch_verify_stamp}
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        COMMENT "Checking the test PCH inputs (#5085)"
-        VERBATIM)
-    set_source_files_properties(${_pch_verify_always} PROPERTIES SYMBOLIC TRUE)
-    add_custom_target(bezel_tests_pch_verify DEPENDS ${_pch_verify_always})
-    set_source_files_properties(
-        ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/bezel_tests_pch.dir/cmake_pch.hxx.cxx
-        PROPERTIES OBJECT_DEPENDS ${_pch_verify_stamp})
-    add_dependencies(bezel_tests_pch bezel_tests_pch_verify)
-endif()
+# Compiled in this tree, checked before every build, consumers cacheable across
+# trees: #5073, #5085, #5088, #5092 in cmake/BezelPch.cmake.
+bezel_pch_per_tree(bezel_tests_pch)
 
 # The AOT harness, compiled once with the settings every group uses. An OBJECT
 # library, like bezel_test_build_paths, so that building one group compiles it

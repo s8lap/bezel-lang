@@ -77,9 +77,12 @@ SCOPE — src/ ONLY, AND WHY IT IS NOT WEAKER FOR IT
     tests/ here would be a checker that reports green while validating
     nothing, which is strictly worse than not sweeping it.
 
-    `src/` has no such dependency: no src/ TU references a PCH
-    (MEASURED), so the whole scope compiles standalone from
-    compile_commands.json with -fsyntax-only.
+    The PCHs of `src/` (cmake/BezelPch.cmake) are different: each precompiles
+    one header that its users include themselves, so without the PCH arguments
+    the same source compiles standalone with -fsyntax-only. sanitize() takes
+    them out. It must: the PCH exists only after a build, and clang does not
+    repeat a warning for a line that it reads from a PCH, so a capture in
+    LlvmBackend_impl.hpp would go unreported.
 
     The tests/ scope is NOT uncovered by accident — it is covered by the
     sibling text ratchet, which is build-free and scans `src/` AND `tests/`
@@ -200,14 +203,33 @@ def clang_jobs():
     return int(os.environ.get('BEZEL_DANGLING_CAPTURE_JOBS', '8'))
 
 
+def without_pch(cmd):
+    """Drop the forced PCH include of cmake/BezelPch.cmake from a command.
+
+    It is two pairs, `-Xclang -include-pch -Xclang <x>.pch` and
+    `-Xclang -include -Xclang <x>`. The source includes the header itself.
+    """
+    out = []
+    i = 0
+    while i < len(cmd):
+        if (cmd[i:i + 3:2] == ['-Xclang', '-Xclang']
+                and cmd[i + 1] in ('-include-pch', '-include')):
+            i += 4
+            continue
+        out.append(cmd[i])
+        i += 1
+    return out
+
+
 def sanitize(cmd):
     """Turn a compile_commands entry into a -fsyntax-only check command.
 
-    Drops the ccache launcher (it would replay a cached result and hide a
-    changed header), drops `-c` and the object output, and forces
+    Drops the PCH (see SCOPE), drops the ccache launcher (it would replay a
+    cached result and hide a changed header), drops `-c` and the object output, and forces
     `-Wdangling-capture` explicitly so the check does not silently depend on
     the flag staying in the default group.
     """
+    cmd = without_pch(cmd)
     out = []
     i = 0
     while i < len(cmd):
@@ -432,6 +454,12 @@ def self_test():
           'x.o' not in san and '-o' not in san)
     check('sanitize forces -fsyntax-only', '-fsyntax-only' in san)
     check('sanitize forces -Wdangling-capture', '-Wdangling-capture' in san)
+    check('sanitize drops the PCH arguments and no other -Xclang argument',
+          sanitize(['clang++', '-Xclang', '-fno-pch-timestamp',
+                    '-Xclang', '-include-pch', '-Xclang', 'p.hxx.pch',
+                    '-Xclang', '-include', '-Xclang', 'p.hxx', 'f.cpp'])
+          == ['clang++', '-Xclang', '-fno-pch-timestamp', 'f.cpp',
+              '-fsyntax-only', '-Wdangling-capture'])
 
     print('check_dangling_capture --self-test: '
           + ('PASS' if ok else 'FAIL'))

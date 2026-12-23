@@ -7,12 +7,15 @@
 # CMAKE_EXPORT_COMPILE_COMMANDS ON — the CMakeLists.txt default) using the
 # repo-root .clang-tidy config (clang-analyzer-* + bugprone-*, curated).
 #
-# Two compile-database caveats WS7 found, sanitized here before clang-tidy
-# sees the database (report §1):
+# Three compile-database caveats, sanitized here before clang-tidy sees the
+# database (the first and the last are from WS7, report §1):
 #  - CMake's native compile_commands.json carries the CMAKE_CXX_COMPILER_LAUNCHER
 #    prefix (ccache, when present) as the first token of each `command`;
 #    clang-tidy's driver detection wants the compiler itself first, so the
 #    launcher token is stripped.
+#  - A source of bezel_core names its PCH (cmake/BezelPch.cmake). The PCH exists
+#    only after a build and hides the findings in the header that it contains;
+#    the source includes that header itself, so the arguments are taken out.
 #  - Defensively drop any entry whose `file` ends `.o` or whose command
 #    contains `&&` — a stray archive-compound entry `ninja -t compdb` produced
 #    in WS7's run. CMake's native export hasn't shown this, but the filter is
@@ -60,7 +63,8 @@ DB_OUT="$TIDY_DIR/compile_commands.json"
 "$JQ" '[ .[]
       | select((.file // "") | endswith(".o") | not)
       | select((.command // ((.arguments // []) | join(" "))) | contains("&&") | not)
-      | if .command then .command |= sub("^\\S*ccache\\S*\\s+"; "") else . end
+      | if .command then .command |= (sub("^\\S*ccache\\S*\\s+"; "")
+          | gsub(" -Xclang -include(-pch)? -Xclang \\S+"; "")) else . end
     ]' "$DB_SRC" > "$DB_OUT" || { echo "check-tidy: failed to sanitize compile database — skipping"; exit 0; }
 
 n_out=$("$JQ" 'length' "$DB_OUT")
