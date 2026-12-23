@@ -20,6 +20,8 @@ std::string mangledTypeName(const sema::TypeSymbol* ts) {
     }
     if (!ts->genericParams.empty())
         cls += "." + std::to_string(ts->genericParams.size());
+    if (!ts->localPlace.empty()) cls = ts->localPlace + "+" + cls;
+    if (ts->localOwner) return mangledTypeName(ts->localOwner) + "#" + cls;
     if (ts->moduleName.empty()) return cls;
     return ts->moduleName + "." + cls;
 }

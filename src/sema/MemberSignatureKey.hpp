@@ -50,7 +50,7 @@
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 
-namespace bezel::codegen {
+namespace bezel::sema {
 
 // The canonical TEXT of one parameter type — the §14/#705 signature identity
 // (ModuleLoader's `typeRefSigText`), with the AST spelling added for the
@@ -182,19 +182,14 @@ inline std::string memberSignatureKeyText(const std::vector<SignatureParam>& par
     return key;
 }
 
-// The LINKAGE SUFFIX a member's signature contributes to its symbol name:
-// "$" + the ENCODED key, or the empty string for a parameterless member.
-//
-// The encoding maps every character outside [A-Za-z0-9] to "_<hex>_", so the
-// suffix is a legal (and unquoted) linker symbol tail and the mapping is
-// INJECTIVE — two different signatures can never encode to the same suffix.
-inline std::string memberSignatureKeySuffix(const std::vector<SignatureParam>& params) {
-    const std::string key = memberSignatureKeyText(params);
-    if (key.empty()) return "";
+// `text` as a part of a linker symbol: every character outside [A-Za-z0-9]
+// becomes "_<hex>_". The result is legal unquoted, and two different texts never
+// encode to the same one.
+inline std::string encodeForSymbolName(std::string_view text) {
     static const char kHex[] = "0123456789abcdef";
-    std::string out = "$";
-    out.reserve(out.size() + key.size() + 8);
-    for (char c : key) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (char c : text) {
         const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                           (c >= '0' && c <= '9');
         if (safe) {
@@ -210,4 +205,11 @@ inline std::string memberSignatureKeySuffix(const std::vector<SignatureParam>& p
     return out;
 }
 
-}  // namespace bezel::codegen
+// The LINKAGE SUFFIX a member's signature contributes to its symbol name:
+// "$" + the ENCODED key, or the empty string for a parameterless member.
+inline std::string memberSignatureKeySuffix(const std::vector<SignatureParam>& params) {
+    const std::string key = memberSignatureKeyText(params);
+    return key.empty() ? "" : "$" + encodeForSymbolName(key);
+}
+
+}  // namespace bezel::sema

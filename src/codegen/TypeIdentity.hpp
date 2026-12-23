@@ -5,7 +5,7 @@
 // built from declaration addresses, so they may only key tables inside one
 // compilation. Two related spellings live elsewhere:
 // `Emitter::mangleTypeArgName` and the member signature key in
-// LlvmBackend_SignatureKey.hpp.
+// sema/MemberSignatureKey.hpp.
 
 #include <string>
 #include <vector>
@@ -21,11 +21,18 @@ namespace bezel::codegen::type_identity {
 // the whole §2.8.3 rule 3 identity of a declaration, and an exporter and every
 // importer compute the same string from their own TypeSymbol.
 //
+// A type declared in a body (§21.10) has the identity of its declaration, not
+// of its name, so it is spelled after the place of that declaration:
+// `<declaring type>#<TypeSymbol::localPlace>+<name>`. The place is made from
+// the member's name and signature and a count, so it too is the same in every
+// run and in an importer that compiles the body again.
+//
 // The separators are chosen so that the parts can be told apart:
 //  * '+' joins an enclosing type to a nested one. A '.' there would let class
 //    `Ord` of module `M.Outer1` collide with `Outer1.Ord` of module `M`.
 //  * ".<digits>" at the end is the type's own generic arity, present only when
 //    it is generic, so `Box` and `Box<T>` in one module differ.
+//  * '#' occurs only in the place of a local type.
 //  * '$' never occurs: the symbol names use it to separate their fields.
 //
 // This is a linker spelling. For the source spelling of a nested type see

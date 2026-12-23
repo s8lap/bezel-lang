@@ -391,7 +391,8 @@ Symbol* collectMemberImpl(const ast::Member& m, TypeSymbol& parent,
             // half cost the emitted symbol namespace.
             wrapper->type =
                 collectTypeDecl(*nt->decl, ctx, parent.memberScope,
-                                parent.arityEnclosingPath());
+                                parent.arityEnclosingPath(),
+                                parent.localOwner, parent.localPlace);
         }
         return wrapper;
     }
@@ -667,10 +668,14 @@ Symbol* collectTopDecl(const ast::TopDecl& decl, SemaContext& ctx,
 // an ambiguity with the anonymous-namespace declaration.
 inline TypeSymbol* collectTypeDecl(const ast::TypeDecl& td, SemaContext& ctx,
                             ScopeId parentScope,
-                            std::string_view enclosingTypePath) {
+                            std::string_view enclosingTypePath,
+                            const TypeSymbol* localOwner,
+                            std::string_view localPlace) {
     auto* sym = ctx.makeSymbol<TypeSymbol>();
     sym->name = td.name;
     sym->enclosingTypePath = std::string(enclosingTypePath);
+    sym->localOwner = localOwner;
+    sym->localPlace = std::string(localPlace);
     if (isReservedPrimitiveAliasName(td.name)) {
         ctx.diagnostics().report(
             Severity::Error, td.span.begin,

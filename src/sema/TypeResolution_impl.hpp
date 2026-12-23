@@ -1501,6 +1501,8 @@ private:
         const std::vector<std::unique_ptr<ast::Stmt>>& body, Scope* scope,
         std::uint32_t blockEndOffset);
     void resolveTypesInStmt(const ast::Stmt& s, Scope* scope);
+    std::string localTypePlace(const TypeSymbol* owner,
+                               std::string_view typeName) const;
     void resolveTypesInExpr(const ast::Expr& e, Scope* scope);
 
     // §19: resolve the Type nodes embedded in a case-arm pattern (a typed
@@ -2083,6 +2085,9 @@ private:
     // localScopeEndOffset, where resolveNamed's module-children fallback
     // consults it before admitting a reference.
     std::uint32_t currentBlockEndOffset_ = 0;
+
+    // The member being resolved, for `localTypePlace`.
+    const ast::Member* currentMember_ = nullptr;
 
     // §14.6 (v0.262, #3271): the METHOD declaration whose signature and body
     // are being resolved, so a self-naming generic call inside that body can be

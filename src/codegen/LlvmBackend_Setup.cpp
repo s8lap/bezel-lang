@@ -7,7 +7,7 @@
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
-#include "codegen/LlvmBackend_SignatureKey.hpp"  // fix #10630: the ONE member SIGNATURE KEY (§22.6 overload identity) that keys a linkage symbol
+#include "sema/MemberSignatureKey.hpp"  // fix #10630: the ONE member SIGNATURE KEY (§22.6 overload identity) that keys a linkage symbol
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
@@ -27,6 +27,9 @@ extern "C" void bz_decimal_parse_cstr(const char* s, void* out,
                                       void* ove_vtable, void* fe_vtable);
 
 namespace bezel::codegen {
+
+using sema::memberSignatureKeySuffix;
+using sema::SignatureParam;
 
 // #1309 / §22.13: the constant-literal initializer shapes that constInitForExpr
 // can fold into an LLVM Constant for a static field's backing global. Factored
@@ -3199,7 +3202,7 @@ void Emitter::declareImportedFunctions() {
         // DERIVED class's vtable (left NULL, the call jumped to address 0).
         // The name is `functionName(ms)`, whose signature-key suffix the
         // importer renders from the wire's parameter spellings exactly as
-        // the exporter did (LlvmBackend_SignatureKey.hpp), so no signature
+        // the exporter did (sema/MemberSignatureKey.hpp), so no signature
         // type is LOWERED — lowering one would hit the "cannot lower
         // imported Named type" refusal for the hidden type it names. The
         // declaration is only ever an ADDRESS stored in a vtable: the

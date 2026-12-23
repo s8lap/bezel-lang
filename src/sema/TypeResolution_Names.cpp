@@ -12,6 +12,7 @@
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/MemberSignatureKey.hpp"
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/QualifiedTypeArity.hpp"  // fix #10485: §2.2's arity selection among a module's
@@ -2093,7 +2094,61 @@ void Resolver::resolveTypeDecl(const ast::TypeDecl& td, Scope* parent) {
     if (tsym) typeBodyScopes_.pop_back();
 }
 
+// §21.10: the `TypeSymbol::localPlace` of a local type `typeName` whose
+// declaration is being resolved now.
+std::string Resolver::localTypePlace(const TypeSymbol* owner,
+                                     std::string_view typeName) const {
+    std::string member;
+    const std::vector<ast::Param>* params = nullptr;
+    if (auto* md = dynamic_cast<const ast::MethodDecl*>(currentMember_)) {
+        member = std::string(md->name);
+        if (!md->genericParams.empty())
+            member += "." + std::to_string(md->genericParams.size());
+        params = &md->params;
+    } else if (auto* od =
+                   dynamic_cast<const ast::OperatorDecl*>(currentMember_)) {
+        member = "operator " + std::string(od->opToken);
+        params = &od->params;
+    } else if (auto* cd =
+                   dynamic_cast<const ast::ConstructorDecl*>(currentMember_)) {
+        member = cd->isStatic ? "static constructor" : "constructor";
+        params = &cd->params;
+    } else if (dynamic_cast<const ast::DestructorDecl*>(currentMember_)) {
+        member = "destructor";
+    } else if (auto* pd =
+                   dynamic_cast<const ast::PropertyDecl*>(currentMember_)) {
+        member = std::string(pd->name);
+        params = &pd->indexerParams;
+    } else if (auto* fd =
+                   dynamic_cast<const ast::FieldDecl*>(currentMember_)) {
+        member = std::string(fd->name);
+    }
+    if (params) {
+        std::vector<SignatureParam> sig;
+        for (const ast::Param& p : *params)
+            sig.push_back({p.modifier,
+                           p.type ? ctx_.resolvedType(*p.type) : nullptr});
+        member += "(" + memberSignatureKeyText(sig) + ")";
+    }
+    const std::string prefix = encodeForSymbolName(member) + "#";
+    std::size_t earlier = 0;
+    if (ctx_.module())
+        for (const Symbol* child : ctx_.module()->children) {
+            auto* ts = dynamic_cast<const TypeSymbol*>(child);
+            if (ts && ts->isLocalType && ts->name == typeName &&
+                ts->localOwner == owner && ts->localPlace.starts_with(prefix))
+                ++earlier;
+        }
+    return prefix + std::to_string(earlier);
+}
+
 void Resolver::resolveMember(const ast::Member& m, Scope* parent) {
+    // Saved, because a local type's own members are resolved inside a member.
+    struct MemberGuard {
+        const ast::Member*& slot; const ast::Member* saved;
+        ~MemberGuard() { slot = saved; }
+    } memberGuard{currentMember_, currentMember_};
+    currentMember_ = &m;
     // fix #5111 (§14.6, v0.307): each member's body is walked exactly once
     // here (resolveMember is not re-entrant for a single member), so
     // clearing the annotated-locals side table on entry scopes it to THIS
@@ -8296,7 +8351,11 @@ void Resolver::resolveTypesInStmt(const ast::Stmt& s, Scope* scope) {
         }
         // If not found, create it via collectTypeDecl and register.
         if (!tsym) {
-            tsym = collectTypeDecl(*localType->decl, ctx_, kModuleScope, {});
+            const TypeSymbol* owner =
+                typeBodyScopes_.empty() ? nullptr : typeBodyScopes_.back().second;
+            tsym = collectTypeDecl(*localType->decl, ctx_, kModuleScope, {},
+                                   owner,
+                                   localTypePlace(owner, localType->decl->name));
             if (tsym) {
                 tsym->isLocalType = true;
                 // §21.10: record where this name's scope ENDS — the end of the

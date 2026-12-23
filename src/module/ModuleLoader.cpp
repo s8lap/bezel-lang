@@ -2737,6 +2737,12 @@ static void rebindSelfTypeRefsIn(sema::SemaContext& freshCtx,
         rebindSelfTypeRefs(ref, freshType, importedType, seen);
     for (const auto& [expr, ref] : freshCtx.allExprTypes())
         rebindSelfTypeRefs(ref, freshType, importedType, seen);
+    // §21.10: a local type of the body is declared in the imported type too, so
+    // it gets the name the exporting module gives it.
+    for (const auto& sym : freshCtx.symbols())
+        if (auto* ts = dynamic_cast<sema::TypeSymbol*>(sym.get());
+            ts && ts->localOwner && ts->localOwner == freshType)
+            ts->localOwner = importedType;
 }
 
 // Build a synthetic Bezel source string for a mini class containing only the

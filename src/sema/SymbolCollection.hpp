@@ -37,8 +37,11 @@ bool collectSymbols(const ast::SourceFile& src, SemaContext& ctx);
 // SemaContext. Used by ExprTC::visitStmt when walking method bodies.
 // `parentScope` is the ScopeId of the enclosing region (a fresh
 // ScopeId allocated by the caller for method-body-lifetime types).
+// `localOwner` and `localPlace` are the TypeSymbol fields of those names.
 TypeSymbol* collectTypeDecl(const ast::TypeDecl& td, SemaContext& ctx,
                             ScopeId parentScope,
-                            std::string_view enclosingTypePath = {});
+                            std::string_view enclosingTypePath = {},
+                            const TypeSymbol* localOwner = nullptr,
+                            std::string_view localPlace = {});
 
 } // namespace bezel::sema

@@ -250,6 +250,15 @@ struct TypeSymbol : Symbol {
     // without it the name stayed visible for the rest of the module — a
     // `do … end`-declared record was still resolvable from a LATER METHOD.
     std::uint32_t localScopeEndOffset = 0;
+    // §21.10 *Semantics*, "Identity is per-declaration": the place of a local
+    // type's declaration, which tells two local types of one name apart.
+    // `localOwner` is the type whose member's body holds the declaration, null
+    // for an extension's member. `localPlace` is `<member>#<n>`: the member's
+    // name and signature, encoded for a symbol name, and the number of earlier
+    // local types of the same name in that member. A type nested in a local type
+    // has the place of that type. Both are unset for every other type.
+    const TypeSymbol* localOwner = nullptr;
+    std::string localPlace;
     // §10.3 (#740): for an ENUM, the resolved underlying-type TypeRef from the
     // `: byte|short|int|long|...` annotation. Null means the default `int`.
     // A primitive base type does not become a `baseTypes` entry (those hold
