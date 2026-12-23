@@ -138,7 +138,9 @@ run_bg() {  # name, command...
   ( "$@" > "$OUT/$name.log" 2>&1; echo $? > "$OUT/$name.rc" ) &
 }
 
-run_bg ratchets scripts/ratchet_sweep.sh
+# --fresh: what decides whether a gate may start is measured now, never read
+# from the sweep's store of earlier results.
+run_bg ratchets scripts/ratchet_sweep.sh --fresh
 
 # The skip cap is the GATE's (scripts/gate/selftest_limits.sh, sourced by both).
 # -v so the skipped test names and reasons are in the log.

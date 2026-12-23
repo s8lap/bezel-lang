@@ -11,11 +11,13 @@
 # its dominant defect generator. So: never enumerate the checks. DERIVE them
 # from the gate, which is the single authority for what a cycle runs.
 #
-# Usage:  scripts/ratchet_sweep.sh          # run them all, print a verdict table
+# Usage:  scripts/ratchet_sweep.sh          # print a verdict table
 #         scripts/ratchet_sweep.sh --quiet  # only print failures
+#         scripts/ratchet_sweep.sh --fresh  # never reuse a stored result
 #
 # Exit 0 = every ratchet PASS. Exit 1 = at least one RED (do NOT launch a gate).
-# Build-free; takes ~70s. Safe to run while lanes are building.
+# Build-free, but not cheap: about 1000 CPU seconds, 14 minutes on a machine
+# full of lanes. Safe to run while lanes are building.
 #
 # WHAT COUNTS AS A RED (#10365).  Two, and both are REDs the sweep already
 # had a way to say:
@@ -26,6 +28,13 @@
 #     drops the identity is a drift this family keeps paying for: two
 #     checkers had landed without one and nothing noticed, because nothing
 #     asked.  So the sweep asks, on the bytes the checker just printed.
+#
+# REUSE. A sweep that was all PASS on a clean tree is stored, and a later sweep
+# of the SAME state prints that table and marks its summary line "reused".
+# scripts/ratchet_sweep_store.py holds the key and the rules; whenever it is in
+# doubt the sweep runs. A RED is never stored. Two sweeps of one state do not run
+# side by side: the second waits for the first. scripts/pregate.sh passes
+# --fresh, and so must anything else that decides whether a gate may start.
 set -uo pipefail
 
 # Repo-relative, never an absolute checkout path: this script must work in any
@@ -37,7 +46,14 @@ GATE="scripts/gate_full_cycle.sh"
 [ -r "$GATE" ] || { echo "ratchet_sweep: cannot read $GATE" >&2; exit 1; }
 
 QUIET=0
-[ "${1:-}" = "--quiet" ] && QUIET=1
+FRESH=0
+for arg in "$@"; do
+  case "$arg" in
+    --quiet) QUIET=1 ;;
+    --fresh) FRESH=1 ;;
+    *) echo "ratchet_sweep: unknown argument '$arg'" >&2; exit 2 ;;
+  esac
+done
 
 mapfile -t CHECKS < <(grep -oE 'scripts/check_[a-z_]+\.py' "$GATE" | sort -u)
 if [ "${#CHECKS[@]}" -eq 0 ]; then
@@ -46,11 +62,56 @@ if [ "${#CHECKS[@]}" -eq 0 ]; then
   exit 1
 fi
 
+# Creating a __pycache__ would look like a change to the tree during the sweep.
+export PYTHONDONTWRITEBYTECODE=1
+STORE=scripts/ratchet_sweep_store.py
+# Longer than a sweep takes on a loaded machine (838 s measured): a waiter that
+# gave up earlier would repeat the work it waited for.
+LOCK_WAIT_S=1800
+KEY=""
+LOCK=""
+if [ -r "$STORE" ]; then
+  # Two lines, or nothing plus the reason on stderr.
+  { read -r KEY; read -r LOCK; } < <(python3 "$STORE" key "$REPO")
+  [ -n "$LOCK" ] || KEY=""
+fi
+REUSED=""
+if [ -n "$KEY" ] && [ "$FRESH" -eq 0 ]; then
+  # The lock lives on this shell's descriptor, so it dies with this shell. The
+  # checkers must not inherit it (9>&- below): one that outlives a killed sweep
+  # would keep every later sweep of this state waiting.
+  if exec 9>"$LOCK"; then
+    flock -n 9 || {
+      echo "ratchet_sweep: another sweep of this state is running; waiting for it" >&2
+      flock -w "$LOCK_WAIT_S" 9 || echo "ratchet_sweep: waited ${LOCK_WAIT_S}s; running without it" >&2
+    }
+  fi
+fi
+# Taken before the last look at the state, so an edit after that look is seen.
+START_NS="$(date +%s%N)"
+if [ -n "$KEY" ] && [ "$FRESH" -eq 0 ]; then
+  rc=0
+  stored="$(python3 "$STORE" get "$REPO" "$KEY" "${CHECKS[@]}" 9>&-)" || rc=$?
+  case "$rc" in
+    0) REUSED="${stored%%$'\n'*}" ;;
+    1) ;;
+    *) KEY="" ;;
+  esac
+fi
+if [ -n "$REUSED" ]; then
+  [ "$QUIET" -eq 1 ] || printf '%s\n' "$stored" | tail -n +2 | while IFS= read -r s; do
+    printf '%-42s PASS\n' "$(basename "$s" .py)"
+  done
+  CHECKS_TO_RUN=()
+else
+  CHECKS_TO_RUN=("${CHECKS[@]}")
+fi
+
 red=0
-for s in "${CHECKS[@]}"; do
+for s in "${CHECKS_TO_RUN[@]}"; do
   name="$(basename "$s" .py)"
   rc=0
-  out="$(timeout 300 python3 "$s" --strict 2>&1)" || rc=$?
+  out="$(exec 9>&-; timeout 300 python3 "$s" --strict 2>&1)" || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf '%-42s FAIL\n' "$name"
     printf '%s\n' "$out" | tail -6 | sed 's/^/      | /'
@@ -107,8 +168,14 @@ echo "----"
 RATCHET_IDENT="$(python3 scripts/ratchet_identity.py "$REPO" scripts/ratchet_sweep.sh 2>/dev/null || true)"
 [ -n "$RATCHET_IDENT" ] || RATCHET_IDENT=' [tree=unknown checker=unknown dirty=unknown]'
 if [ "$red" -eq 0 ]; then
-  echo "ratchet_sweep: ${#CHECKS[@]}/${#CHECKS[@]} PASS$RATCHET_IDENT"
+  if [ -z "$REUSED" ] && [ -n "$KEY" ]; then
+    # A state that cannot be stored says why on stderr; the PASS stands.
+    python3 "$STORE" put "$REPO" "$KEY" "$START_NS" \
+      $(( ($(date +%s%N) - START_NS) / 1000000000 )) "${CHECKS[@]}" 9>&-
+  fi
+  echo "ratchet_sweep: ${#CHECKS[@]}/${#CHECKS[@]} PASS$RATCHET_IDENT${REUSED:+ reused: $REUSED}"
 else
+  [ -z "$KEY" ] || python3 "$STORE" red "$KEY" 9>&-
   echo "ratchet_sweep: $red of ${#CHECKS[@]} RED — do NOT launch a gate$RATCHET_IDENT"
 fi
 exit $(( red == 0 ? 0 : 1 ))

@@ -205,6 +205,8 @@ def _balanced_body(text, open_brace_idx):
 
 _RAW_STRING_START = re.compile(r'R"([^(\\\s]{0,16})\(')
 _WORDCHAR = re.compile(r'[0-9A-Za-z_]')
+# Characters that open nothing: _strip_comments copies a run of them in one step.
+_PLAIN_RUN = re.compile(r'''[^R"'/]+''')
 
 
 def _is_digit_separator(text, i):
@@ -222,6 +224,11 @@ def _strip_comments(text):
     out = []
     i, n = 0, len(text)
     while i < n:
+        plain = _PLAIN_RUN.match(text, i)
+        if plain:
+            out.append(plain.group())
+            i = plain.end()
+            continue
         m = _RAW_STRING_START.match(text, i)
         if m:
             end_marker = ')' + m.group(1) + '"'
@@ -251,9 +258,10 @@ def _strip_comments(text):
                     break
             continue
         if c == '/' and i + 1 < n and text[i + 1] == '/':
-            while i < n and text[i] != '\n':
-                out.append(' ')
-                i += 1
+            end = text.find('\n', i)
+            end = n if end == -1 else end
+            out.append(' ' * (end - i))
+            i = end
             continue
         if c == '/' and i + 1 < n and text[i + 1] == '*':
             out.append('  ')

@@ -521,6 +521,10 @@ check_ratchets() {
   # pinned by scripts/gate/tests/test_handback_check_ratchet_row.py, so such
   # a weakening is caught by the self-test suite instead of by this row.
   #
+  # THE SWEEP MAY ANSWER FROM ITS STORE. When this very state was swept before
+  # and was all PASS, the summary line says "reused: measured <when>". A RED is
+  # never stored, and scripts/pregate.sh sweeps with --fresh.
+  #
   # The tree under review is the branch TIP, and it is measured in the
   # worktree that has the branch checked out: that worktree is the tip's tree
   # (git keeps a branch's worktree at the branch ref) AND it is the only tree

@@ -97,6 +97,9 @@ RE_RUNJIT_CHECKED = re.compile(r'\brunJitChecked\(')
 # `runJitChecked(` does not contain the substring `runJit(`.  The control
 # differs from live_calls ONLY by dropping the two filters.
 RE_BARE = re.compile(r'runJit\(')
+# Every pattern above contains this text. Most files under tests/ do not, and
+# the substring test is far cheaper than three regex scans.
+NEEDLE = 'runJit'
 
 SUPPORT_DIR = 'support'
 
@@ -127,6 +130,8 @@ def measure(root):
             text = p.read_text(errors='replace')
         except OSError:
             continue
+        if NEEDLE not in text:
+            continue
         n = len(RE_RUNJIT.findall(text))
         c = len(RE_RUNJIT_CHECKED.findall(text))
         live += n
@@ -139,7 +144,8 @@ def measure(root):
             text = p.read_text(errors='replace')
         except OSError:
             continue
-        bare += len(RE_BARE.findall(text))
+        if NEEDLE in text:
+            bare += len(RE_BARE.findall(text))
     return live, bare, checked, per_file
 
 

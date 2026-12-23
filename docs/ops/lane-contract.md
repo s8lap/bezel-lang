@@ -165,7 +165,9 @@ SPECIFIC to its assignment.*
     script's docstring says "~70 s" and a MEASURED full sweep on an idle box took **237 s
     (3m56s)** — budget minutes, not a minute) and quote its summary line in the handback:
     `ratchet_sweep: N/N PASS`, or the RED count with every RED's
-    ratchet named. This is the lane's own evidence; it does **not** replace the coordinator's
+    ratchet named. A sweep of a clean tree that was all PASS is stored, and a second sweep of the
+    same state prints that table with `reused: measured …` on its summary line; `--fresh` forces a
+    run (`scripts/ratchet_sweep_store.py` says what the state is). This is the lane's own evidence; it does **not** replace the coordinator's
     pre-gate sweep on the staging tip (runbook, *Gate protocol*, step 4), which is the sweep that
     certifies the tree a gate runs on. Run it with a **fresh `build/bezelc`** — a `build/bezelc`
     older than the newest `src/` file makes `check_internal_residual` refuse to measure

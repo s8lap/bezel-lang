@@ -488,6 +488,8 @@ BEZEL_TEST_LINE = re.compile(r'BEZEL_TEST\s*\(\s*\w+\s*,\s*(\w+)\s*\)')
 # necessary but not sufficient - an identifier abutting a char literal,
 # e.g. `return'a'`, has the same shape and is valid C++).
 _WORDCHAR = re.compile(r'[0-9A-Za-z_]')
+# Characters that open nothing: _strip_comments copies a run of them in one step.
+_PLAIN_RUN = re.compile(r'''[^R"'/]+''')
 
 
 # Partial numeric-literal grammar for the C3 completion item. The
@@ -712,6 +714,11 @@ def _strip_comments(text):
     out = []
     i, n = 0, len(text)
     while i < n:
+        plain = _PLAIN_RUN.match(text, i)
+        if plain:
+            out.append(plain.group())
+            i = plain.end()
+            continue
         m = _RAW_STRING_START.match(text, i)
         if m:
             end_marker = ')' + m.group(1) + '"'
@@ -749,9 +756,10 @@ def _strip_comments(text):
                     break  # closed normally, or bail out at an unterminated EOL
             continue
         if c == '/' and i + 1 < n and text[i + 1] == '/':
-            while i < n and text[i] != '\n':
-                out.append(' ')
-                i += 1
+            end = text.find('\n', i)
+            end = n if end == -1 else end
+            out.append(' ' * (end - i))
+            i = end
             continue
         if c == '/' and i + 1 < n and text[i + 1] == '*':
             out.append('  ')

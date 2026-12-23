@@ -189,6 +189,8 @@ def strip_noncode(line):
     and on its own prose. Matching code only is what keeps the ratchet honest
     about what it counts.
     """
+    if '"' not in line and '//' not in line:
+        return line
     out = []
     i, n = 0, len(line)
     in_str = False
@@ -239,11 +241,7 @@ def brace_depths(lines):
     for line in lines:
         code = strip_noncode(line)
         depths.append(depth)
-        for ch in code:
-            if ch == '{':
-                depth += 1
-            elif ch == '}':
-                depth -= 1
+        depth += code.count('{') - code.count('}')
     return depths
 
 
@@ -276,17 +274,19 @@ def local_container_scopes(lines):
     for i, name, is_view in order:
         decls.setdefault(depths[i], {})[name] = is_view
 
-    visible = {}
-    for i in range(len(lines)):
+    # The visible names depend on the depth alone, so one set serves every line
+    # at that depth.
+    at_depth = {}
+    for here in set(depths):
         names = set()
-        for depth in sorted(d for d in decls if d <= depths[i]):
+        for depth in sorted(d for d in decls if d <= here):
             for name, is_view in decls[depth].items():
                 if is_view:
                     names.add(name)
                 else:
                     names.discard(name)
-        visible[i] = names
-    return visible
+        at_depth[here] = names
+    return {i: at_depth[depth] for i, depth in enumerate(depths)}
 
 
 def container_names_by_file(files):
