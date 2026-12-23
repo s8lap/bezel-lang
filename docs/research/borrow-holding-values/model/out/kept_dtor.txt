@@ -1,0 +1,79 @@
+    different runs : new a / vnew b a / newh c b / vfld d a / fst a / hput c d || new a / vnew b a / brw c b / vfld d a / fst a / asgb c d accept ['FAULT'] ['ok']
+    different runs : new a / vnew b a / newh c b / vfld d a / hput c d / fst a || new a / vnew b a / brw c b / vfld d a / asgb c d / fst a accept ['FAULT'] ['ok']
+    different runs : new a / vnew b a / newh c b / fst a / vfld d a / fst a / hput c d || new a / vnew b a / brw c b / fst a / vfld d a / fst a / asgb c d accept ['FAULT'] ['ok']
+programs with a value or a holder: 230230  (4 variables, up to 4 statements)
+accepted programs that store a value, against the same program with the stored value kept in a local: {'same runs': 14381, 'has no local twin': 69559, 'different runs': 60}
+
+the rule: accepted 84000, rejected 146230, can race 35, can fault 2214, stuck 0
+    FAULT by huse             object ended by explicit              1   e.g. new a / vnew b a / newh c b / hself c / htake d c / disp d / huse c
+    FAULT by huse             object ended by slot-overwrite       70   e.g. new a / vnew b a / newh c b / hself c / hrenew c / huse c
+    FAULT by kdtor            object ended by explicit             32   e.g. new a / vnew b a / newh c b / hself c / htake d c / disp d
+    FAULT by kdtor            object ended by scope-end           381   e.g. new a / vnew b a / newh c b / hself c / htake d c
+    FAULT by kdtor            object ended by slot-overwrite     1505   e.g. new a / vnew b a / newh c b / hself c / hrenew c
+    FAULT by task over a holder object ended by explicit             62   e.g. new a / vnew b a / newh c b / fire c / disp c / tick
+    FAULT by task over a holder object ended by slot-overwrite        3   e.g. new a / vnew b a / newh c b / hself c / hrenew c / fire c / tick
+    FAULT by task over an object object ended by explicit              3   e.g. new a / vnew b a / newh c b / fire a / disp c / disp a / tick
+    FAULT by task over an object object ended by overwrite             3   e.g. new a / vnew b a / newh c b / fire a / disp c / asg a / tick
+    FAULT by vuse             object ended by explicit             44   e.g. new a / vnew b a / newh c b / hview d c / disp c / vuse d
+    FAULT by vuse             object ended by slot-overwrite      110   e.g. new a / vnew b a / newh c b / vfld d a / fst a / vuse d
+    RACE  by huse             object ended by taken-sent            1   e.g. new a / vnew b a / newh c b / hself c / htake d c / send d / huse c
+    RACE  by kdtor            object ended by taken-sent           31   e.g. new a / vnew b a / newh c b / hself c / htake d c / send d
+    RACE  by task over an object object ended by sent                  3   e.g. new a / vnew b a / newh c b / fire a / disp c / send a / tick
+
+with v_self_excluded: accepted 62531, rejected 167699, can race 3, can fault 288, stuck 0
+    FAULT by huse             object ended by slot-overwrite        2   (rule: 70)
+    FAULT by kdtor            object ended by slot-overwrite       83   (rule: 1505)
+    FAULT by task over a holder object ended by explicit             60   (rule: 62)
+    FAULT by vuse             object ended by explicit             40   (rule: 44)
+    FAULT by vuse             object ended by slot-overwrite       97   (rule: 110)
+
+without v_erasure_barred: accepted 112918, rejected 117312, can race 41, can fault 2607, stuck 0
+    FAULT by huse             object ended by slot-overwrite       74   (rule: 70)
+    FAULT by kdtor            object ended by explicit             36   (rule: 32)
+    FAULT by kdtor            object ended by scope-end           482   (rule: 381)
+    FAULT by kdtor            object ended by slot-overwrite     1754   (rule: 1505)
+    FAULT by task over a holder object ended by explicit             66   (rule: 62)
+    FAULT by task over a value object ended by explicit              4   NEW CLASS: new a / vnew b a / newh c b / fire b / disp c / disp a / tick
+    FAULT by task over a value object ended by overwrite             2   NEW CLASS: new a / vnew b a / newh c b / fire b / disp c / asg a / tick
+    FAULT by task over a value object ended by slot-overwrite        4   NEW CLASS: new a / vnew b a / newh c b / vfld d a / fst a / fire d / tick
+    FAULT by vuse             object ended by explicit             51   (rule: 44)
+    FAULT by vuse             object ended by slot-overwrite      124   (rule: 110)
+    RACE  by kdtor            object ended by taken-sent           35   (rule: 31)
+    RACE  by task over a value object ended by sent                  2   NEW CLASS: new a / vnew b a / newh c b / fire b / disp c / send a / tick
+
+without v_mint_carries: accepted 124230, rejected 106000, can race 7016, can fault 22518, stuck 0
+    FAULT by huse             object ended by explicit            941   (rule: 1)
+    FAULT by huse             object ended by overwrite          1458   NEW CLASS: new a / vnew b a / newh c b / asg a / huse c
+    FAULT by huse             object ended by slot-overwrite       82   (rule: 70)
+    FAULT by kdtor            object ended by explicit           6652   (rule: 32)
+    FAULT by kdtor            object ended by overwrite         10021   NEW CLASS: new a / vnew b a / newh c b / asg a
+    FAULT by kdtor            object ended by scope-end           645   (rule: 381)
+    FAULT by kdtor            object ended by slot-overwrite     2005   (rule: 1505)
+    FAULT by task over a holder object ended by explicit            157   (rule: 62)
+    FAULT by task over a holder object ended by overwrite           125   NEW CLASS: new a / vnew b a / newh c b / asg a / fire c / tick
+    FAULT by task over an object object ended by explicit             60   (rule: 3)
+    FAULT by task over an object object ended by overwrite            72   (rule: 3)
+    FAULT by vuse             object ended by explicit             79   (rule: 44)
+    FAULT by vuse             object ended by overwrite            93   NEW CLASS: new a / vnew b a / newh c b / asg a / hget d c / vuse d
+    FAULT by vuse             object ended by slot-overwrite      125   (rule: 110)
+    RACE  by direct           object ended by -                    71   NEW CLASS: new a / vnew b a / newh c b / send a / hget d c / asgb b d
+    RACE  by direct           object ended by sent                  4   NEW CLASS: new a / vnew b a / newh c b / hget d c / fst a / send a / asgb b d
+    RACE  by huse             object ended by sent                842   NEW CLASS: new a / vnew b a / newh c b / send a / huse c
+    RACE  by kdtor            object ended by sent               5838   NEW CLASS: new a / vnew b a / newh c b / send a
+    RACE  by kdtor            object ended by taken-sent           43   (rule: 31)
+    RACE  by task over a holder object ended by sent                 90   NEW CLASS: new a / vnew b a / newh c b / send a / fire c / tick
+    RACE  by task over an object object ended by sent                 58   (rule: 3)
+    RACE  by vuse             object ended by sent                 69   NEW CLASS: new a / vnew b a / newh c b / send a / hget d c / vuse d
+
+without v_store_carries: accepted 84000, rejected 146230, can race 35, can fault 2214, stuck 0
+
+without v_read_back: accepted 83924, rejected 146306, can race 37, can fault 2173, stuck 0
+    FAULT by vuse             object ended by explicit              3   (rule: 44)
+    FAULT by vuse             object ended by overwrite             1   NEW CLASS: new a / vnew b a / newh c b / hget d c / disp c / asg a / vuse d
+    FAULT by vuse             object ended by slot-overwrite      109   (rule: 110)
+    RACE  by direct           object ended by sent                  1   NEW CLASS: new a / vnew b a / newh c b / hget d c / disp c / send a / asgb b d
+    RACE  by vuse             object ended by sent                  1   NEW CLASS: new a / vnew b a / newh c b / hget d c / disp c / send a / vuse d
+
+without v_read_binding: accepted 84000, rejected 146230, can race 35, can fault 2214, stuck 0
+
+without v_paths: accepted 84000, rejected 146230, can race 35, can fault 2214, stuck 0
