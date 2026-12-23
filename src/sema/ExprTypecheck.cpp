@@ -6034,9 +6034,11 @@ bool ExprTC::isConcreteSlotReturnType(const TypeRef* t) const {
     }
     // Class/interface declaration — accept. Value builtins and primitives
     // are filtered by the Named-only check above (except for Object above).
-    return t->declaration != nullptr &&
-           (t->declaration->kind == ast::TypeDeclKind::Class ||
-            t->declaration->kind == ast::TypeDeclKind::Interface);
+    // A built-in class has no declaration and is the same row: row 4 names "a
+    // trivial-dispose class such as `Array<T>`" (§36.5, v0.376; #6710).
+    if (!t->declaration) return common::isBorrowBearingBuiltinClassRef(t);
+    return t->declaration->kind == ast::TypeDeclKind::Class ||
+           t->declaration->kind == ast::TypeDeclKind::Interface;
 }
 
 // fix #9127 / fix #9146 (§27.1.1 fourth bullet, §28.3.5 rows 1 and 4, v0.359):
@@ -6184,53 +6186,27 @@ void ExprTC::noteLocalWrite(const Symbol* local, const ast::Expr& value,
         held |= kind;
 }
 
-// fix #1820 (§28.3, v0.223 ruling): is `e` a fresh owned-producing
-// expression — `new T()` over a class/interface, or a call whose callee
-// returns `owned` (per `common::calleeReturnsOwned`, which covers
-// methods, function values, extern calls, and operators)? A `move e;`
-// expression is encoded as a UnaryExpr with `op == "move"`, whose
-// semantic is "transfer the binding's ownership"; sema's other callee-
-// side paths reject a non-owned move upstream, so flagging every UnaryExpr
-// `move` at this gate is the conservative rule the ruling records.
-bool ExprTC::isFreshOwnedProducerExpr(const ast::Expr& e) const {
-    if (dynamic_cast<const ast::NewExpr*>(&e)) {
-        // `new T()` over a class/interface is owned. Records/primitives are
-        // value-typed and never form an owned production; their `new` does
-        // not need this check.
-        const TypeRef* t = ctx_.exprType(e);
-        return t && t->kind == TypeRef::Kind::Named && t->declaration &&
-               (t->declaration->kind == ast::TypeDeclKind::Class ||
-                t->declaration->kind == ast::TypeDeclKind::Interface);
-    }
-    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(&e)) {
-        // `move e;` is encoded as `UnaryExpr{op = "move", operand = e}` per
-        // A.7 / §28.6. Conservatively flag it at this gate; a non-owned
-        // move is rejected upstream (§28.6/§28.8.1).
-        if (ue->op == "move") return true;
-    }
-    if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
-        // §28.3 (v0.190) + §30.1 / §30.5: a CALL mints an OWNED frame when
-        // the callee's DECLARED (pre-substitution) return is `Task`-family —
-        // the §28.3 producer row's "Calls mint for the mint-announcing
-        // families" claim. The explicit `owned` keyword is a separate path;
-        // both are rejected at the concrete-slot callee-side rule.
-        if (const ast::MethodDecl* md = common::calleeMethodDecl(*ce, ctx_)) {
-            if (md->returnType) {
-                if (const TypeRef* declRet =
-                        ctx_.resolvedType(*md->returnType)) {
-                    if (declRet->kind == TypeRef::Kind::Named &&
-                        common::isTaskFamilyHead(declRet->headName()))
-                        return true;
-                }
-            }
-            if (md->returnOwned) return true;  // explicit `owned` marker
+// See the header. A local is judged by what it holds at the return, and only a
+// local of the lambda's own body leaves with the value: a captured one stays with
+// its frame, a borrow. An `owned` parameter is the body's own to hand on.
+// // per §36.4, §36.5 row 4 (v0.371)
+bool ExprTC::lambdaReturnIsFreshOwned(const ast::LambdaExpr& lam,
+                                      const ast::Expr& retVal) const {
+    if (auto* id =
+            dynamic_cast<const ast::IdentifierExpr*>(&peelBang(retVal))) {
+        Symbol* sym = ctx_.exprSymbol(*id);
+        if (auto* param = dynamic_cast<ParameterSymbol*>(sym)) {
+            if (param->modifier != "owned") return false;
+            for (const ast::Param& p : lam.params)
+                if (p.name == param->name) return true;
+            return false;
         }
-        // Function-valued callee path (a lambda or function-value with
-        // declared `owned` return); mirrors calleeReturnsOwned's
-        // Function-typed arm.
-        if (common::calleeReturnsOwned(*ce, ctx_)) return true;
+        auto* local = dynamic_cast<LocalSymbol*>(sym);
+        return local && local->decl && ctx_.localReturn(*id).fresh &&
+               local->decl->span.begin.offset >= lam.span.begin.offset &&
+               local->decl->span.end.offset <= lam.span.end.offset;
     }
-    return false;
+    return common::producesFreshOwnedValue(retVal, ctx_);
 }
 
 // fix #1820 (§28.3): walk a lambda body and invoke `fn` on every value-
@@ -6245,6 +6221,14 @@ bool ExprTC::isFreshOwnedProducerExpr(const ast::Expr& e) const {
 // the `checkConcreteSlotLambdaBody` call site, but `ExprTypecheck_Exprs.cpp`
 // now also needs it for fix #4340.)
 
+
+void ExprTC::checkAscribedLambdaInitializer(const ast::Expr* init) {
+    const auto* lam = dynamic_cast<const ast::LambdaExpr*>(init);
+    if (lam && lam->retType)
+        checkConcreteSlotLambdaBody(*lam, ctx_.resolvedType(*lam->retType),
+                                    /*targetOwnedMarker=*/false,
+                                    /*savedCurrentReturnType=*/nullptr);
+}
 
 // fix #1820 (§28.3, v0.223 ruling; carried in v0.282): the callee-side
 // check for the §28.3 "function-value invocation of a concrete class /
@@ -6265,7 +6249,7 @@ bool ExprTC::isFreshOwnedProducerExpr(const ast::Expr& e) const {
 // "every lambda has a target" case stays cheap.
 //
 // The check walks every body return path (expression body + each
-// `return e;` in the block body), consulting isFreshOwnedProducerExpr.
+// `return e;` in the block body), consulting lambdaReturnIsFreshOwned.
 // We do NOT exclude `null` (one of the row's admitted sources) — a
 // `null` literal against a nullable slot is the legitimate `null`
 // source. Likewise we do not exclude a captured-local/parameter read —
@@ -6299,7 +6283,7 @@ void ExprTC::checkConcreteSlotLambdaBody(
         if (targetSlot->nullable &&
             dynamic_cast<const ast::NullLiteralExpr*>(retVal))
             return;
-        if (isFreshOwnedProducerExpr(*retVal)) {
+        if (lambdaReturnIsFreshOwned(lam, *retVal)) {
             ctx_.diagnostics().report(
                 Severity::Error, retVal->span.begin,
                 std::string("a lambda body's return path produces a "
@@ -35348,6 +35332,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         phase3TargetCall_ = phase3InitCall;
         if (ld->initializer) visitExpr(*ld->initializer);
         phase3TargetCall_ = savedPhase3Call;
+        if (!ld->type) checkAscribedLambdaInitializer(ld->initializer.get());
         if (phase3InitCall)
             completeBareNullLambdaFromTarget(phase3InitCall,
                                              ctx_.resolvedType(*ld->type));
@@ -35967,6 +35952,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             }
         }
         if (lc->value) visitExpr(*lc->value);
+        if (!lc->type) checkAscribedLambdaInitializer(lc->value.get());
         pendingLambdaReturnType_ = savedLamRetC;
         pendingLambdaParamTypes_ = savedLamParamsC;
         pendingLambdaTargetReturn_ = savedLamTargetRetC;

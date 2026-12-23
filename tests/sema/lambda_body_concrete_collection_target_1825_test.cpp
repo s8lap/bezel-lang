@@ -50,7 +50,7 @@ BEZEL_TEST(lambda_body_concrete_collection_target_1825,
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "class C public static method Main(): int "
-        "  var f: (int) -> Array<int> := lambda(x) => [x, x + 10]; "
+        "  var f: (int) -> owned Array<int> := lambda(x) => [x, x + 10]; "
         "  var r := f(5); "
         "  return r.Count; "                         // 2 = [5, 15]
         "end Main; end C;"), 2);
@@ -68,7 +68,7 @@ BEZEL_TEST(lambda_body_concrete_collection_target_1825,
     auto r = runAot(
         "module M; "
         "class C "
-        "  public static method Apply(f: (int) -> Array<int>): int "
+        "  public static method Apply(f: (int) -> owned Array<int>): int "
         "    var arr := f(5); "
         "    var s := 0; "
         "    for var v in arr do s := s + v; end; "
@@ -100,7 +100,7 @@ BEZEL_TEST(lambda_body_concrete_collection_target_1825,
         "  public constructor(v: int) V := v; end constructor; "
         "end Cell; "
         "class C public static method Main(): int "
-        "  var f: (int) -> OwningArray<Cell> := lambda(x) => "
+        "  var f: (int) -> owned OwningArray<Cell> := lambda(x) => "
         "    [new Cell(x), new Cell(x + 10)]; "
         "  var r := f(5); "
         "  return r.Count; "                         // 2

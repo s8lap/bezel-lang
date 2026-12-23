@@ -12,6 +12,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
@@ -157,16 +158,20 @@ BEZEL_TEST(frozen_array_from_function_value_source_6983,
         repeatLine("2 f2", 100));
 }
 
-// Row 9 — a `var` reassigned from an owned lambda to a borrow lambda stays a
-// borrow (the final value is the borrow; a write makes the decl untrusted).
+// Row 9 — #6710 flip: `f` is inferred `() -> owned Array<string>` from its
+// first lambda, so a lambda that lends `h.Xs` does not fit the slot
+// (§27.1.1, §28.3.5 row 1: "a borrow is rejected"). The row ran while the
+// inferred slot of a built-in class lost its `owned`.
 BEZEL_TEST(frozen_array_from_function_value_source_6983,
-           reassigned_var_lambda_ending_borrow_is_borrow_spec_28_3) {
-    expectClean(runAotChecked(program(
+           reassigned_var_lambda_ending_borrow_is_rejected_spec_28_3_5) {
+    const JitResult r = runAotChecked(program(
         "using var h := new Prov(); var f := lambda() => M.MkArr(); "
         "f := lambda() => h.Xs; "
         "using var x := FrozenArray<string>.From(f()); "
-        "Console.WriteLine($\"{x.Length} {h.Xs[1]}\");")),
-        repeatLine("2 f2", 100));
+        "Console.WriteLine($\"{x.Length} {h.Xs[1]}\");"));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "a borrow cannot be returned as an `owned` value: the lambda"));
 }
 
 // Row 10 — review of d467bd53: a block-body lambda returning a CAPTURED outer

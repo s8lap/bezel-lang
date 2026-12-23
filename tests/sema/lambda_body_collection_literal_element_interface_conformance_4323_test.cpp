@@ -163,7 +163,7 @@ BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
            heap_array_lambda_target_noconform_rejected_spec_5_1_11_2) {
     auto r = run(
         "var s := \"he\" + \"llo\"; "
-        "var f: () -> Array<IHolder> := lambda() => [new Widget3(s)]; "
+        "var f: () -> owned Array<IHolder> := lambda() => [new Widget3(s)]; "
         "var outer := f(); "
         "return outer[0].GetV().Length;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
@@ -186,7 +186,7 @@ BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
            conforming_single_element_accepted_control) {
     auto r = run(
         "var s := \"he\" + \"llo\"; "
-        "var f: () -> Array<IHolder> := lambda() => [new Widget3Ok(s)]; "
+        "var f: () -> owned Array<IHolder> := lambda() => [new Widget3Ok(s)]; "
         "var outer := f(); "
         "return outer[0].GetV().Length;");
     BEZEL_EXPECT_TRUE(r.ran);
@@ -197,7 +197,7 @@ BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
 BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
            two_different_conforming_implementors_accepted_control) {
     auto r = run(
-        "var f: () -> Array<IHolder> := lambda() => "
+        "var f: () -> owned Array<IHolder> := lambda() => "
         "  [new Widget3Ok(\"ab\"), new Widget4Ok(\"cde\")]; "
         "var outer := f(); "
         "return outer[0].GetV().Length + outer[1].GetV().Length;");
@@ -211,7 +211,7 @@ BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
 BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
            nullable_interface_element_defaulted_null_accepted_control) {
     auto r = run(
-        "var f: () -> Array<IHolder?> := lambda() => "
+        "var f: () -> owned Array<IHolder?> := lambda() => "
         "  [new Widget3Ok(\"ab\"), null]; "
         "var outer := f(); "
         "return (if outer[1] = null then 1 else 0) + outer[0]!.GetV().Length;");
@@ -225,7 +225,7 @@ BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
 BEZEL_TEST(lambda_body_collection_literal_element_interface_conformance_4323,
            class_and_record_element_mixed_accepted_control) {
     auto r = run(
-        "var f: () -> Array<IHolder> := lambda() => "
+        "var f: () -> owned Array<IHolder> := lambda() => "
         "  [new Widget3Ok(\"ab\"), new RecHolderOk(\"cde\")]; "
         "var outer := f(); "
         "return outer[0].GetV().Length + outer[1].GetV().Length;");

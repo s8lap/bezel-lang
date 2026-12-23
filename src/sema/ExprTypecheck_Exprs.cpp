@@ -23642,35 +23642,29 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             //     lambda-literal type itself would still read as owned) and
             //     flip the classifier when called against an unannotated
             //     local — keep the two regimes separate.
-            // Gated on a class result type: a record/struct/enum/value-
-            // builtin return carries no heap obligation; the body's
-            // classification is correct but the call classifier never
-            // promotes such a return to Owned regardless of `owned`. // per
-            // §28.3, #4027
+            // Gated on a class-typed result (§36.5 row 4's slot, the built-in
+            // classes included): a record/struct/enum/value-builtin return
+            // carries no heap obligation. // per §36.4, #4027, #10903
             if (!hasAscription && !lamTargetRetOwned && !lamTargetRet &&
-                inferredReturn &&
-                inferredReturn->kind == sema::TypeRef::Kind::Named &&
-                inferredReturn->declaration &&
-                inferredReturn->declaration->kind ==
-                    ast::TypeDeclKind::Class &&
-                !inferredReturn->declaration->isValueBuiltin) {
-                auto identityResolver =
-                    [](const sema::TypeRef* t) { return t; };
-                bool bodyIsFreshOwned = false;
-                if (lam->exprBody) {
-                    bodyIsFreshOwned =
-                        common::isFreshOwnedClassProducer(
-                            lam->exprBody.get(), ctx_, identityResolver);
-                } else if (!lam->stmts.empty()) {
-                    bool sawReturn = false;
-                    bool allFresh = true;
-                    for (const auto& s : lam->stmts)
-                        common::scanReturnsAllFreshOwned(
-                            s.get(), ctx_, identityResolver,
-                            sawReturn, allFresh);
-                    bodyIsFreshOwned = sawReturn && allFresh;
-                }
-                if (bodyIsFreshOwned) lamTy->funcReturnOwned = true;
+                isConcreteSlotReturnType(inferredReturn)) {
+                bool sawFresh = false;
+                bool allFresh = true;
+                forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
+                    // A `null` path has no value to own (K7.5).
+                    if (dynamic_cast<const ast::NullLiteralExpr*>(retVal))
+                        return;
+                    if (lambdaReturnIsFreshOwned(*lam, *retVal))
+                        sawFresh = true;
+                    else
+                        allFresh = false;
+                });
+                lamTy->funcReturnOwned = sawFresh && allFresh;
+                // One path lends, so the slot is plain and a fresh value on
+                // another path would have no owner. // per §36.5 row 4 (v0.371)
+                if (sawFresh && !allFresh)
+                    checkConcreteSlotLambdaBody(*lam, inferredReturn,
+                                                /*targetOwnedMarker=*/false,
+                                                /*savedCurrentReturnType=*/nullptr);
             }
             ctx_.setExprType(lam, lamTy);
         }

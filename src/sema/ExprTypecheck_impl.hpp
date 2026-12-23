@@ -1697,13 +1697,14 @@ private:
         const std::vector<ast::CallArgument>& args, const TypeRef* instTy,
         const std::string& what);
 
-    // fix #1820 (§28.3, v0.223 ruling): is `e` a fresh owned-producing
-    // expression — `new T()` over a class/interface, or a call whose callee
-    // returns `owned` (per `common::calleeReturnsOwned`, which covers
-    // methods, function values, extern calls, and operators)? Used by the
-    // Concrete-slot function bodies callee-side rule to reject fresh mints
-    // at concrete class/interface return slots.
-    bool isFreshOwnedProducerExpr(const ast::Expr& e) const;
+    // fix #1820, #6710 (§36.5 row 4, §37.3, v0.376): does this return value of
+    // `lam` hand out a fresh owned value — a producer
+    // (`common::producesFreshOwnedValue`), its own `owned` parameter, or a local
+    // of its own body that holds one at the return? The slot check rejects it at a plain class or
+    // interface slot, and an inferred lambda whose every return path does it has
+    // an `owned` return slot (#4027).
+    bool lambdaReturnIsFreshOwned(const ast::LambdaExpr& lam,
+                                  const ast::Expr& retVal) const;
 
     // What the values written so far to each local are: freshly produced ones,
     // others, or both. A `null` has no value to own and counts as neither, and
@@ -1796,6 +1797,13 @@ private:
         const ast::LambdaExpr& lam, const TypeRef* targetSlot,
         bool targetOwnedMarker,
         TypeRef* savedCurrentReturnType);
+
+    // fix #6710: `var f := lambda(): W => new W();` (or `const`) has no
+    // target, so the ascription is the slot `f` is called through: it "behaves
+    // exactly as a method's declared return type". Every other position may
+    // supply an `owned` target, which decides instead.
+    // // per §27.3, §36.5 row 4
+    void checkAscribedLambdaInitializer(const ast::Expr* init);
 
     // fix #9539 (§28.3 *Bare-type-parameter returns* / *Calls mint* clause 7,
     // v0.360): the §28.3 producer-row callee-side admission for a LAMBDA

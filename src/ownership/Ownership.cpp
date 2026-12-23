@@ -15833,12 +15833,12 @@ void MethodOwnership::checkLambdaTaskFamilyBorrowReturns(
 // x: T;` with no initializer); a null `init` is simply not a lambda and not
 // a ConditionalExpr, so it falls out the bottom as a no-op.
 void MethodOwnership::recordLocalDeclDirectLambdaTarget(
-        const ast::Type* declType, const ast::Expr* init,
+        const sema::TypeRef* slotType, const ast::Expr* init,
         std::unordered_map<const ast::LambdaExpr*, const sema::TypeRef*>&
             out) const {
     if (!init) return;
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(init)) {
-        out[lam] = ctx_.resolvedType(*declType);
+        out[lam] = slotType;
         return;
     }
     // §20 / A.7: `(if cond then X else Y)` — an elif chain right-nests as a
@@ -15849,8 +15849,8 @@ void MethodOwnership::recordLocalDeclDirectLambdaTarget(
     // Res(1) else lambda() => b)`, where the borrow-returning arm is
     // `elseValue`).
     if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(init)) {
-        recordLocalDeclDirectLambdaTarget(declType, ce->thenValue.get(), out);
-        recordLocalDeclDirectLambdaTarget(declType, ce->elseValue.get(), out);
+        recordLocalDeclDirectLambdaTarget(slotType, ce->thenValue.get(), out);
+        recordLocalDeclDirectLambdaTarget(slotType, ce->elseValue.get(), out);
     }
 }
 
@@ -15861,7 +15861,17 @@ void MethodOwnership::collectLocalDeclDirectLambdaTargets(
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         if (ld->type)
             recordLocalDeclDirectLambdaTarget(
-                ld->type.get(), ld->initializer.get(), out);
+                ctx_.resolvedType(*ld->type), ld->initializer.get(), out);
+        return;
+    }
+    // An assignment supplies the same target. The place may never have been
+    // written with a type: `var f := lambda() => Mk(); f := lambda() => h.Xs;`
+    // infers `() -> owned T`, so the second body must supply an owned value
+    // too. // per §27.1.1, §36.5 row 1
+    if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
+        if (as->op == ":=" && as->target)
+            recordLocalDeclDirectLambdaTarget(ctx_.exprType(*as->target),
+                                              as->value.get(), out);
         return;
     }
     // fix #4031 (review follow-up, check_localdecl_only_walkers): §21.1
@@ -15877,7 +15887,7 @@ void MethodOwnership::collectLocalDeclDirectLambdaTargets(
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
         if (lc->type)
             recordLocalDeclDirectLambdaTarget(
-                lc->type.get(), lc->value.get(), out);
+                ctx_.resolvedType(*lc->type), lc->value.get(), out);
         return;
     }
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
@@ -20473,8 +20483,6 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
         reportTaskScopeInOwningPosition(re, "an `owned` function-type slot");
         if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&re))
             if (un->op == "move") return;  // owned transfer, not a borrow
-        if (sub.exprIsOwnedFieldRead(*lookThroughForceUnwrap(&re)))
-            return;  // legal receiver-sourced owned transfer
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&re))
             if (sub.isCatchBorrow(ctx_.exprSymbol(*id)))
                 return;  // its own unconditional rejection elsewhere
@@ -20489,7 +20497,11 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
                 }
             }
         }
-        bool isBorrow = sub.ownedArgSourceIsBorrow(re);
+        // A bare read of an `owned` field is a borrow; the `move` above is
+        // the transfer. The holder frees the field again. // per §36.4
+        bool isBorrow =
+            sub.exprIsOwnedFieldRead(*lookThroughForceUnwrap(&re)) ||
+            sub.ownedArgSourceIsBorrow(re);
         if (!isBorrow) {
             // `ownedArgSourceIsBorrow` classifies a bare LOCAL (as opposed to
             // a parameter/field) purely off `states_` (Owned vs Borrowed) —
@@ -20562,12 +20574,23 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
                                      dynamic_cast<const ast::LocalConstDecl*>(
                                          ls->decl))
                             init = lc->value.get();
-                        if (init)
-                            isBorrow = sub.producerState(*init) ==
-                                       OwnershipState::Borrowed;
-                        // No initializer reachable (an inline `out var`,
-                        // a destructuring pattern binding, or a
-                        // no-initializer `var` later assigned):
+                        // A literal or built-in materializer reads Borrowed
+                        // there for disposal bookkeeping only; it is fresh.
+                        // A `null` holds no value (§36.4); a later write does.
+                        // // per §36.3, §36.5 row 1 (v0.371)
+                        const auto holds = ctx_.localReturn(*id);
+                        if (!init ||
+                            dynamic_cast<const ast::NullLiteralExpr*>(init))
+                            isBorrow = holds.lends;
+                        else
+                            isBorrow =
+                                (holds.fresh && holds.lends) ||
+                                (!common::producesFreshOwnedValue(*init,
+                                                                  ctx_) &&
+                                 sub.producerState(*init) ==
+                                     OwnershipState::Borrowed);
+                        // No initializer and no recorded write (an inline
+                        // `out var`, a destructuring pattern binding):
                         // conservatively NOT flagged, matching
                         // `ownedArgSourceIsBorrow`'s own "cannot positively
                         // classify -> not a borrow" tail.
