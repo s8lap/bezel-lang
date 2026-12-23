@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — 2026-12-23, awaits the decisions in §7 |
+| **Status** | accepted — 2026-12-23, with the three decisions of §7 as recommended; step 0 (the corrections) is spec v0.373; the move and the split are outstanding |
 | **Tracking issue** | none yet |
 | **Target documents** | spec §28 (all of it), new §36–§41 and Appendix F, the table of contents, and the visible section numbers in links to §28 across the spec, stdlib, rationale, code-generation reference and guides. The changelog is not edited. |
 | **Written against** | spec v0.372 |
@@ -61,7 +61,7 @@ One check gets weaker. `check_src_citations.py` compares a cited clause number w
 
 ## 4. The steps
 
-**Step 0, corrections.** The work on the sample found five sentences of today's text that are wrong or too broad (§5). They are corrected first, in a revision of their own, so that the later steps stay free of rule changes.
+**Step 0, corrections.** The work on the sample found five sentences of today's text that are wrong or too broad (§5). They are corrected first, in a revision of their own (v0.373), so that the later steps stay free of rule changes. Both samples show the text of v0.372.
 
 **Step 1, the move.** One revision. The text goes to its new place unchanged, apart from headings, visible section numbers and a few phrases such as "below" and "this chapter". A script proves it: with numbers and headings set aside, the paragraphs before and after are the same set, and the few exceptions are listed in the commit.
 
@@ -94,7 +94,7 @@ The comparison also found five sentences of today's text that are wrong or too b
 4. §28.3.7 says that every position of the consume table transfers ownership. An explicit disposal (K3.9) ends it.
 5. §28.7 speaks of the "moved-from-slot accounting" of an owning inline array. A slot is never moved-from (K9.2, §15.3).
 
-One point is open in today's text: §28.7 does not say whether an assignment to an `out owned` slot is frozen while a borrow of its value is live. It is settled with the corrections.
+One point is open in today's text: §28.7 does not say whether an assignment to an `out owned` slot is frozen while a borrow of its value is live. It is settled with the corrections: the slot is the callee's own for the call, so it is frozen as a local is, and the compiler already does this.
 
 ## 6. Alternatives
 
@@ -104,7 +104,9 @@ One point is open in today's text: §28.7 does not say whether an assignment to 
 4. Rewrite the chapters in full. The text would be shorter and clearer, at the risk that §5 shows.
 5. Split without moving. The long paragraphs go, and the spread of one subject over several sections stays.
 
-## 7. Decisions asked for
+## 7. Decisions
+
+All three are accepted as recommended (2026-12-23).
 
 1. The six chapters and the appendix of §2, numbered §36 to §41 after Choices. Recommended: yes.
 2. Corrections first, then the move, with the old numbers kept as one-line pointers. Recommended: yes.

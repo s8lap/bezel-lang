@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.372 — December 2026**
+**Companion to the Bezel Language Specification, v0.373 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17072,5 +17072,27 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Spec-ahead-of-impl: #11182 (pending tasks, stored callbacks included), #11189 (the bound).
 
   Rule corpus: no case stated an old rule; seven quoted a sentence that changed (`s28_3_9_0116`, `0118`–`0120`, `0158`, `0159`, `s28_14_0032`). New, unclassified: `s28_3_9_0164`–`0181`, `s28_3_12_0001`–`0003` and `s28_14_0372`–`0377`. The manifest and the coverage matrix are regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.373 changelog (v0.372 → v0.373)
+
+**Five corrections before §28 is regrouped (2026-12-23).** [Proposal 0225](proposals/0225-regrouping-section-28.md) moves §28 into new chapters without changing its text. The work on its samples found five sentences that were wrong or too broad beside the rule they cite. They are corrected first. No rule changes.
+
+- **A borrow of a value that `move` takes** (spec §28.8.1). The text said that the `move` itself is never frozen and that every later transfer by the taker is. By §28.3.9 *Field paths*, a `move` that stands directly at another frozen position, such as an `owned` argument, is frozen, and a later `move` into a local or store into an owned field is not.
+- **An unmarked read** (spec §28.3.7) is a borrow for a class- or interface-typed binding. A move-only value moves (K3.12, §15.3), and under `using var` the unmarked read is an error (§28.10).
+- **The bare field name** (spec §28.8.1). `move _resource` is a field `move`, as Appendix A.7 says. The text listed it among the forms of a named binding, which may not stand at a marker-free position, and so excluded `return move _resource with …`.
+- **The consume table** (spec §28.3.4, §28.3.7). A read in one of its positions consumes the local. The text said that it transfers ownership, which an explicit disposal (K3.9) does not.
+- **Slots of an owning inline array** (spec §28.7) are never moved-from (K9.2). The text spoke of accounting for such slots, and now names what §15.3 defines: slots whose object was already disposed.
+
+**An `out owned` slot is frozen against reassignment (2026-12-23).** After `r := new Item(); var b := r;` in a method with `out owned r: Item`, a second `r := new Item();` disposes the value that `b` borrows. §28.7 lists the slot among the locations whose old value an assignment disposes, but K5 named only locals and `owned` parameters as frozen. The slot is the callee's own for the call (§22.3), so its borrows are visible in the body as a local's are, and the reason of K5.2 applies: the assignment does not show that it disposes something. It is frozen (spec K5, §28.3.9, §28.7). The alternative, to leave it to checked disposal as for a field, was declined: a field may have aliases that the body does not see, and this slot has none.
+
+- **Kernel.** K5's opening names the slot. No axiom is added. Body locality: local.
+
+**Documents touched.** Spec as listed. Code-generation reference §4.4 and the pins (v0.373). The guides' and the Tour's pins are unchanged.
+
+**Migration.** None. The compiler already rejects the reassignment, with the diagnostic it gives for a local.
+
+  Rule corpus: new, classified on the prerelease compiler: `s28_7_0910`, `s28_7_0911`. Requoted: `s28_3_9904`, `s28_3_9905`, `s28_3_9908`. The manifest and the coverage matrix are regenerated.
 
   Doc-example corpus: not regenerated (#1380).

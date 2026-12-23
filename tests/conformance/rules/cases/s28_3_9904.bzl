@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: an owned local placed in an owning-array literal that is a call argument is consumed by the literal
-//! rule: the read transfers ownership out of `x` and `x` takes the
+//! rule: the read consumes `x`, and `x` takes the
 //! cites: 28.3, 28.3.4, 28.11
 //! expect: run
 //! stdout: 1
