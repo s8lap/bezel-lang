@@ -82,8 +82,8 @@ BEZEL_TEST(nullable_value_struct_builtin_2763, range_nullable_round_trip) {
         "  end Main; end Program;"), 111);
 }
 
-// §4.14 / spec §7.2 (#2763): a present `Span<int>?` over an `Array<int>` — the
-// bare array-span lowering truncated a 16-byte payload into a 9-byte slot AND
+// §4.14 / spec §7.2 (#2763): a present `Span<int>?` over an `OwningBuffer<int>` — the
+// bare span lowering truncated a 16-byte payload into a 9-byte slot AND
 // the `= null` read extracted a struct field rather than the (non-existent)
 // tag, so `bezelc` crashed with SIGSEGV during codegen on HEAD. With the fix
 // the has-value case is distinguished from null → 7.
@@ -91,16 +91,14 @@ BEZEL_TEST(nullable_value_struct_builtin_2763, span_nullable_present_no_crash) {
     BEZEL_EXPECT_EQ(run(
         "module M; class Program "
         "  public static method Main(): int "
-        "    using var a := new Array<int>(); "
-        "    a.Add(10); "
-        "    a.Add(20); "
-        "    var sn: Span<int>? := a.AsSpan(); "
+        "    using var b := new OwningBuffer<int>(2); "
+        "    var sn: Span<int>? := b.AsSpan(); "
         "    if sn = null then return 11; end; "       // present → must not fire
         "    return 7; "
         "  end Main; end Program;"), 7);
 }
 
-// §4.14 / spec §7.2 (#2763): a `Span<int>?` over an `Array<int>` round-trips
+// §4.14 / spec §7.2 (#2763): a `Span<int>?` over an `OwningBuffer<int>` round-trips
 // its value AND a real null `Span<int>?` compares equal to null. Encodes:
 // present(+1) & length-preserved(+10) & real-null-is-null(+100) → 111. On
 // HEAD the present arm crashed the compiler (-999); on the fix it returns 111.
@@ -108,10 +106,8 @@ BEZEL_TEST(nullable_value_struct_builtin_2763, span_nullable_round_trip) {
     BEZEL_EXPECT_EQ(run(
         "module M; class Program "
         "  public static method Main(): int "
-        "    using var a := new Array<int>(); "
-        "    a.Add(10); "
-        "    a.Add(20); "
-        "    var sn: Span<int>? := a.AsSpan(); "
+        "    using var b := new OwningBuffer<int>(2); "
+        "    var sn: Span<int>? := b.AsSpan(); "
         "    var acc: int := 0; "
         "    if sn <> null then acc := acc + 1; end; "    // present
         "    var live := sn!.Length; "                    // unwrap → payload

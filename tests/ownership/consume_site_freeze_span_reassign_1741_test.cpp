@@ -187,13 +187,22 @@ BEZEL_TEST(consume_site_freeze_span_reassign,
 // the old source is retired; consuming `buf` afterward is legal even though `s`
 // is read later (as a null span, it no longer views `buf`). ACCEPTED. (Over-
 // rejected before the fix: the stale `s -> buf` mapping kept `buf` frozen.)
+//
+// fix #11262 (stdlib §4.14, v0.370): the local is declared `Span<double>?`
+// now — the type `buf.AsSpan()` actually returns. It was declared
+// `ReadOnlySpan<double>?`, which wrote a `Span<double>` into a
+// `ReadOnlySpan<double>?` slot: a record-to-record conversion stdlib §4.14
+// does not admit ("Bezel has no implicit record-to-record conversions, so
+// passing a `Span<T>` where a `ReadOnlySpan<T>` is expected requires the
+// explicit call"). The row's subject — a NULLABLE span local whose borrow is
+// erased by a `null` reassignment — is unchanged.
 // ---------------------------------------------------------------------------
 
 BEZEL_TEST(consume_site_freeze_span_reassign,
            reassign_to_null_erases_source_accepted_spec_28_3) {
     auto r = parseAndCheckOwnership(mod(
         "    var buf := new OwningBuffer<double>(4); "
-        "    var s: ReadOnlySpan<double>? := buf.AsSpan(); "
+        "    var s: Span<double>? := buf.AsSpan(); "
         "    s := null; "                          // s carries no borrow now
         "    var frozen := Freeze.From(move buf); "  // buf no longer borrowed
         "    var n := s?.Length ?? 0; "            // read of the (null) s

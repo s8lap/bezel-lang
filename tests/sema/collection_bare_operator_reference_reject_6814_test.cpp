@@ -127,7 +127,14 @@ BEZEL_TEST(collection_bare_operator_reference_reject_6814,
 }
 BEZEL_TEST(collection_bare_operator_reference_reject_6814,
            dot_readonlyspan_first_rejected_spec_27_6) {
-    expectRejected("var e: ReadOnlySpan<int> := a.AsReadOnlySpan(); "
+    // fix #11262 (stdlib §4.14, v0.370): the local is declared over a
+    // BUFFER (`OwningBuffer<int>`), so it is a real `ReadOnlySpan<int>`: the
+    // array-backed `a.AsReadOnlySpan()` is a `ReadOnlyArraySpan<int>`, and
+    // writing that into a `ReadOnlySpan<int>` slot is the record-to-record
+    // conversion stdlib §4.14 does not admit — the row tests the §27.6
+    // bare-reference rejection, not the conversion.
+    expectRejected("using var buf := new OwningBuffer<int>(4); "
+                   "var e: ReadOnlySpan<int> := buf.AsReadOnlySpan(); "
                    "var f := e.First; return 0;",
                    "First", "ReadOnlySpan<T>");
 }
@@ -225,8 +232,15 @@ BEZEL_TEST(collection_bare_operator_reference_reject_6814,
 }
 BEZEL_TEST(collection_bare_operator_reference_reject_6814,
            user_extension_span_last_reference_prints_6_spec_26_5) {
+    // fix #11262 (stdlib §4.14, v0.370): the receiver is a real
+    // `Span<int>` over a BUFFER. `a.AsSpan()` (over an `Array<int>`) is an
+    // `ArraySpan<int>` — a different span family, and writing it into a
+    // `Span<int>` slot is the record-to-record conversion stdlib §4.14 does
+    // not admit. The row's subject (a user `extension Span<int>` member
+    // wins over §5's operator) is unchanged.
     JitResult r = runUserLast(
-        "Span<int>", "var e: Span<int> := a.AsSpan(); "
+        "Span<int>", "using var buf := new OwningBuffer<int>(3); "
+                     "var e: Span<int> := buf.AsSpan(); "
                      "var g: (int) -> int := e.Last; Console.WriteLine(g(5));");
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);

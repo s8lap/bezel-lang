@@ -26,15 +26,25 @@ std::string prog(const std::string& body) {
 }
 }  // namespace
 
+// fix #11262 (stdlib §4.14 / §4.15, v0.370): the rows below declare the
+// local as `ReadOnlySpan<byte>` over an ARRAY — a `ReadOnlyArraySpan<byte>`
+// written into a `ReadOnlySpan<byte>` slot, which is a record-to-record
+// conversion stdlib §4.14 does not admit ("Bezel has no implicit
+// record-to-record conversions, so passing a `Span<T>` where a
+// `ReadOnlySpan<T>` is expected requires the explicit call"). The rows test
+// something ELSE — that the byte-buffer builtins refuse a span argument —
+// so the local is declared `ReadOnlyArraySpan<byte>` (the type the array's
+// `AsReadOnlySpan()` actually returns) and the EXPECTED REJECTION is
+// unchanged.
 BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, rawbytes_from_readonlyspan_10_3) {
     auto r = runAot(prog(
-        "var a: Array<byte> := [1,2]; var sp: ReadOnlySpan<byte> := "
+        "var a: Array<byte> := [1,2]; var sp: ReadOnlyArraySpan<byte> := "
         "a.AsReadOnlySpan(); using var r := RawBytes.From(sp);"));
     BEZEL_EXPECT_TRUE(rejectedWith(r, "`RawBytes.From` expects `Array<byte>`"));
 }
 BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, cstring_frombytes_readonlyspan_10_1) {
     auto r = runAot(prog(
-        "var a: Array<byte> := [1,2]; var sp: ReadOnlySpan<byte> := "
+        "var a: Array<byte> := [1,2]; var sp: ReadOnlyArraySpan<byte> := "
         "a.AsReadOnlySpan(); using var c := CString.FromBytes(sp);"));
     BEZEL_EXPECT_TRUE(rejectedWith(r, "`CString.FromBytes` expects `Array<byte>`"));
 }
@@ -53,11 +63,18 @@ BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, encoding_getstring_array_int_
     BEZEL_EXPECT_TRUE(rejectedWith(r, "got `Array<int>`"));
 }
 // Controls: every declared overload still compiles and prints exact output.
+//
+// fix #11262 (stdlib §4.14, v0.370): the `ReadOnlySpan<byte>` local is
+// declared over an `OwningBuffer<byte>` now — the buffer-backed family the
+// type belongs to. The array-backed family has its own local (`asp`), and
+// the two are NOT interchangeable (no implicit record-to-record conversion).
 BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, legal_overloads_still_accepted) {
     auto r = runAot(
         "module M; class C public static method Main(): int "
         "  var b: Array<byte> := [104, 105]; "
-        "  var sp: ReadOnlySpan<byte> := b.AsReadOnlySpan(); "
+        "  using var ob := new OwningBuffer<byte>(2); "
+        "  ob[0] := 104; ob[1] := 105; "
+        "  var sp: ReadOnlySpan<byte> := ob.AsReadOnlySpan(); "
         "  var asp: ReadOnlyArraySpan<byte> := b.AsReadOnlySpan(); "
         "  Console.WriteLine(Encoding.UTF8.GetString(b)); "
         "  Console.WriteLine(Encoding.UTF8.GetString(sp)); "
@@ -117,13 +134,13 @@ BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, encoding_string_shaped_source
 BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, guid_frombytearray_readonlyspan_2_6) {
     auto r = runAot(prog(
         "var a: Array<byte> := [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]; "
-        "var sp: ReadOnlySpan<byte> := a.AsReadOnlySpan(); "
+        "var sp: ReadOnlyArraySpan<byte> := a.AsReadOnlySpan(); "
         "var g := Guid.FromByteArray(sp);"));
     BEZEL_EXPECT_TRUE(rejectedWith(r, "`Guid.FromByteArray` expects `Array<byte>`"));
 }
 BEZEL_TEST(sema_builtin_byte_span_encode_arg_6957, random_nextbytes_readonlyspan_2_7) {
     auto r = runAot(prog(
         "var rng := new Random(7L); var buf: Array<byte> := [0,0,0,0]; "
-        "var sp: ReadOnlySpan<byte> := buf.AsReadOnlySpan(); rng.NextBytes(sp);"));
+        "var sp: ReadOnlyArraySpan<byte> := buf.AsReadOnlySpan(); rng.NextBytes(sp);"));
     BEZEL_EXPECT_TRUE(rejectedWith(r, "`Random.NextBytes` expects `Array<byte>`"));
 }

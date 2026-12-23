@@ -27,6 +27,7 @@
 #include "common/OwnershipFacts.hpp"  // §35.4/§35.5 (#2208): substitutedChoicePayloadType
 #include "sema/ConstFold.hpp"
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
+#include "sema/TypeSpelling.hpp"    // spellTypeRefWithArgs: the one speller of a resolved type
 #include "sema/SpanFamily.hpp"      // fix #9272: isSpanFamilyHead — the §3.3 / §4.14 / §4.15 span-view heads (§9.1 / §9.4)
 #include "sema/Symbol.hpp"
 #include "sema/TypeBoundConformance.hpp"  // fix #10502: the §14.2 bound-adherence predicates (primitiveConformsToStdlibIface) — the ONE primitive-conformance answer
@@ -10597,6 +10598,92 @@ ExprTC::UserGenericConformance ExprTC::userSourceConformsToGenericTarget(
     return out;
 }
 
+// fix #11262 (stdlib §4.14 / §4.15, v0.370): the SPAN-VIEW conversion
+// refusal — a span view reaching another span view's type.
+//
+// THE TEXT. stdlib §4.14 (v0.370), verbatim: "`AsReadOnly()` returns a
+// `ReadOnlySpan<T>` viewing the same buffer range. Bezel has no implicit
+// record-to-record conversions, so passing a `Span<T>` where a
+// `ReadOnlySpan<T>` is expected requires the explicit call." §4.15's
+// `ArraySpan<T>` / `ReadOnlyArraySpan<T>` follow the same rule ("Callers
+// construct a `ReadOnlyArraySpan<T>` from the source array directly (via
+// `Array<T>.AsReadOnlySpan()`) or by calling `.AsReadOnly()` on an
+// `ArraySpan<T>`"), and spec §5.1's conversion table lists no
+// record-to-record row at all.
+//
+// THE REFUSAL. The five span views are RECORDS (stdlib §3.3 / §4.14 /
+// §4.15), so §5.1 — whose table has no record-to-record row — refuses the
+// conversion between any two of them, and the explicit `AsReadOnly()` call
+// is what the standard library offers instead. The refusal is decided here
+// for every site that asks `checkAssignable`: an argument, an initializer,
+// an assignment, a return, an operator operand, a field, a collection-literal
+// element, a generic method's argument, a `??` right operand. Three sites do
+// not ask it and still admit the conversion: the return slot of a
+// target-typed lambda, `yield return`, and the standard library's own
+// span-taking members (`Span<T>.CopyFrom`, `Stream.Read`,
+// `Encoding.GetBytes`).
+//
+// THE MESSAGES. A WRITABLE span reaching its own read-only TWIN is the case
+// the library has a remedy for, and the message names it: `.AsReadOnly()`.
+// Every other pair of span views names the two types and says why no member
+// converts them: the array-backed and the buffer-backed spans view
+// DIFFERENT storage (an `Array<T>` and an `OwningBuffer<T>`), so no member
+// bridges them, and two spans of one family with different element types
+// view different slots.
+
+// fix #11262 (stdlib §4.14 / §4.15, v0.370): the WRITABLE span's read-only
+// twin — the pair `.AsReadOnly()` converts. The two families are separate:
+// §4.14's `Span<T>` views an `OwningBuffer<T>` and §4.15's `ArraySpan<T>`
+// views an `Array<T>`, so a twin never crosses the two.
+static std::string_view readOnlyTwinOfSpanView(std::string_view head) {
+    if (head == "Span") return "ReadOnlySpan";
+    if (head == "ArraySpan") return "ReadOnlyArraySpan";
+    return {};
+}
+
+// fix #11262: the STORAGE family a span view reads — the buffer-backed
+// family (stdlib §4.14), the array-backed family (stdlib §4.15) or the
+// string-backed one (stdlib §3.3). Two spans of DIFFERENT families view
+// different storage, so no member converts one to the other.
+static std::string_view spanViewStorageFamily(std::string_view head) {
+    if (head == "Span" || head == "ReadOnlySpan") return "buffer";
+    if (head == "ArraySpan" || head == "ReadOnlyArraySpan") return "array";
+    if (head == "ReadOnlyStringSpan") return "string";
+    return {};
+}
+
+// fix #11262 (stdlib §4.14 / §4.15, v0.370): the refusal's message. The
+// writable-twin pair gets the library's own remedy; every other pair names
+// the two types and the reason no member converts them.
+static std::string spanViewConversionRefusedMessage(const TypeRef* from,
+                                                     const TypeRef* to,
+                                                     const std::string& what) {
+    const std::string fromName = spellTypeRefWithArgs(from);
+    const std::string toName = spellTypeRefWithArgs(to);
+    const std::string_view fromHead = namedTypeSimpleName(from);
+    const std::string_view toHead = namedTypeSimpleName(to);
+    std::string msg = "the " + what + " has type `" + fromName +
+        "`, which does not implicitly convert to `" + toName +
+        "`: Bezel has no implicit record-to-record conversions "
+        "(stdlib §4.14 / §4.15, v0.370)";
+    const std::string_view twin = readOnlyTwinOfSpanView(fromHead);
+    const bool sameElementType =
+        from->genericArgs.size() == to->genericArgs.size() &&
+        (from->genericArgs.empty() ||
+         typeRefEqual(from->genericArgs[0], to->genericArgs[0]));
+    if (!twin.empty() && twin == toHead && sameElementType) {
+        msg += " — call `.AsReadOnly()` on the writable span";
+        return msg;
+    }
+    if (spanViewStorageFamily(fromHead) == spanViewStorageFamily(toHead)) {
+        msg += " — the two span views have different element types";
+        return msg;
+    }
+    msg += " — the two spans view different storage and no member converts "
+           "one to the other";
+    return msg;
+}
+
 void ExprTC::checkAssignable(
     TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
     const ast::Expr* fromExpr,
@@ -15320,14 +15407,32 @@ void ExprTC::checkAssignable(
         const Side source = sideOf(from);
         const Side target = sideOf(to);
         const bool eitherIsValueType = source.valueType || target.valueType;
-        // A span view passes to the other span views today. Stdlib §4.14 asks
-        // for an explicit `AsReadOnly()` there; that is not decided here.
-        const bool bothAreSpans =
-            isSpanFamilyHead(source.name) && isSpanFamilyHead(target.name);
+        // fix #11262 (stdlib §4.14 / §4.15, v0.370): a SPAN VIEW does not
+        // implicitly convert to another span view. The five span views are
+        // RECORDS (stdlib §3.3 / §4.14 / §4.15) and §5.1's conversion table
+        // lists no record-to-record row, so §4.14's own sentence governs:
+        // "Bezel has no implicit record-to-record conversions, so passing a
+        // `Span<T>` where a `ReadOnlySpan<T>` is expected requires the
+        // explicit call" — the call is `AsReadOnly()`.
+        //
+        // The pair is read through `isIntrinsicSpanRecord`, so a USER's own
+        // `record Span<T>` (which carries a declaration) is not one of these
+        // and keeps the ordinary nominal rules. The refusal is decided HERE,
+        // in the house check every §5.1 conversion site asks, so an argument,
+        // an initializer, an assignment, a return, an operator operand, a
+        // field, a collection-literal element, a generic method's argument
+        // and a `??` right operand are all refused by ONE rule.
+        if (isIntrinsicSpanRecord(from) && isIntrinsicSpanRecord(to) &&
+            namedTypeSimpleName(from) != namedTypeSimpleName(to)) {
+            ctx_.diagnostics().report(
+                Severity::Error, loc,
+                spanViewConversionRefusedMessage(from, to, what));
+            return;
+        }
         if ((source.builtIn && target.declared) ||
             (source.declared && target.builtIn && eitherIsValueType) ||
             (source.builtIn && target.builtIn && eitherIsValueType &&
-             source.name != target.name && !bothAreSpans)) {
+             source.name != target.name)) {
             reportNotConvertible();
             return;
         }

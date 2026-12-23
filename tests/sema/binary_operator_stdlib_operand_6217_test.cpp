@@ -6,9 +6,14 @@
 // generic arguments, so a non-convertible operand selected the user operator
 // and the program ran (printing 1001). The compound form (#6091) graded them
 // by a closed name table instead, which rejected legal conversions the call
-// admits (SortedSet<int> / ICollection<int> -> IEnumerable<int>,
-// Span<int> -> ReadOnlySpan<int>, a user exception -> Exception). Both forms
-// now share one grade (ExprTC::operatorNamedOperandMatch).
+// admits (SortedSet<int> / ICollection<int> -> IEnumerable<int>, a user
+// exception -> Exception). Both forms now share one grade
+// (ExprTC::operatorNamedOperandMatch).
+//
+// fix #11262 (stdlib §4.14, v0.370): `Span<int> -> ReadOnlySpan<int>` is NOT
+// one of those legal conversions — "Bezel has no implicit record-to-record
+// conversions, so passing a `Span<T>` where a `ReadOnlySpan<T>` is expected
+// requires the explicit call" — so the a4/c4 rows below are REJECTIONS now.
 
 #include <string>
 
@@ -160,11 +165,21 @@ BEZEL_TEST(binary_operator_stdlib_operand_6217,
                      "var r: IReadOnlyList<int> := new Array<int>();");
 }
 
+// stdlib §4.14 (v0.370): "Bezel has no implicit record-to-record conversions,
+// so passing a `Span<T>` where a `ReadOnlySpan<T>` is expected requires the
+// explicit call" — and §25.2 matches an operator's parameter against its
+// operand "by the ordinary argument rules", so a `Span<int>` operand does not
+// reach a `ReadOnlySpan<int>` parameter. The operand must be converted
+// explicitly (`.AsReadOnly()`) before the operator applies.
+//
+// RENAMED from `a4_span_into_readonly_span_spec_5_1`: §5.1's implicit-
+// conversion table has NO record-to-record row, so §5.1 never admitted this
+// conversion — the rule that REFUSES it is stdlib §4.14.
 BEZEL_TEST(binary_operator_stdlib_operand_6217,
-           a4_span_into_readonly_span_spec_5_1) {
-    expectBinaryRuns("ReadOnlySpan<int>",
-                     "using var buf := new OwningBuffer<int>(4); "
-                     "var r := buf.AsSpan();");
+           a4_span_into_readonly_span_rejected_stdlib_4_14) {
+    expectBinaryRejected("ReadOnlySpan<int>",
+                         "using var buf := new OwningBuffer<int>(4); "
+                         "var r := buf.AsSpan();");
 }
 
 BEZEL_TEST(binary_operator_stdlib_operand_6217,
@@ -213,11 +228,18 @@ BEZEL_TEST(binary_operator_stdlib_operand_6217,
                               "var r: IReadOnlyList<int> := new Array<int>();");
 }
 
+// The compound form agrees with the binary form (stdlib §4.14, v0.370): a
+// `Span<int>` operand does not reach a `ReadOnlySpan<int>` operator
+// parameter, so `v += r` has no valid result either.
+//
+// RENAMED from `c4_compound_span_into_readonly_span_runs_spec_5_1`: §5.1's
+// implicit-conversion table has NO record-to-record row, so §5.1 never
+// admitted this conversion — the rule that REFUSES it is stdlib §4.14.
 BEZEL_TEST(binary_operator_stdlib_operand_6217,
-           c4_compound_span_into_readonly_span_runs_spec_5_1) {
-    expectCompoundRuns("ReadOnlySpan<int>",
-                              "using var buf := new OwningBuffer<int>(4); "
-                              "var r := buf.AsSpan();");
+           c4_compound_span_into_readonly_span_rejected_stdlib_4_14) {
+    expectCompoundRejected("ReadOnlySpan<int>",
+                           "using var buf := new OwningBuffer<int>(4); "
+                           "var r := buf.AsSpan();");
 }
 
 BEZEL_TEST(binary_operator_stdlib_operand_6217,
