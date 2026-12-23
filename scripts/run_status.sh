@@ -487,7 +487,14 @@ probe_pool() {
 probe_lanes() {
   local out n procs heavy
   out="$("$HERE/lane_status.sh" 2>/dev/null)" || true
-  if printf '%s' "$out" | grep -q 'no lane worktrees active'; then n=0
+  # The marker is looked for with a HERE-STRING, never with a pipe: `grep -q`
+  # exits at the FIRST match and closes the read end, so the producer still
+  # has bytes to write, dies of SIGPIPE, and `set -o pipefail` then hands the
+  # PIPELINE's status (141) to the caller -- which reads "no lane worktrees
+  # active" for a table that has lanes.  A false miss HERE is a SILENT
+  # UNDER-COUNT: the lanes row says 0 active worktrees while the pool is
+  # full, and the heartbeat that reads it never refills a slot.
+  if grep -q 'no lane worktrees active' <<<"$out"; then n=0
   else n="$(printf '%s\n' "$out" | sed -n '2,/^$/p' | grep -c .)"; fi
   local stall; stall="$(printf '%s\n' "$out" | grep -c 'STALL?')"
   # The table's 6th column is the live build/test process count rooted in each

@@ -194,7 +194,7 @@ check_trailers() {
 }
 
 check_author() {
-  local want="${AUTHOR:-$(g log -1 --format='%an <%ae>' "$BASESHA")}" a bad="" odd=""
+  local want="${AUTHOR:-$(g log -1 --format='%an <%ae>' "$BASESHA")}" a bad="" odd="" aname
   while IFS= read -r a; do
     [ -n "$a" ] || continue
     [ "$a" = "$want" ] && continue
@@ -202,7 +202,22 @@ check_author() {
     # forbids it) names itself, e.g. "Claude Opus 5 <noreply@…>" (seen on
     # main), or leaves the name or email empty. Only the NAME is tested: the
     # harness default identity itself uses an anthropic address.
-    if printf '%s' "${a%% <*}" | grep -qiE 'claude|^ *$' || [[ "$a" == *"<>" ]]; then bad+="$a; "
+    #
+    # The name is matched with a HERE-STRING, never with a pipe: `grep -q`
+    # exits at the FIRST match and closes the read end, so a producer that
+    # still has bytes to write dies of SIGPIPE -- and `set -o pipefail` then
+    # hands the PIPELINE's status (141) to the caller, which reads "no leak"
+    # for a name that names one.  A false miss HERE is a SILENT GREEN: the
+    # author row says PASS while the leak is there.
+    #
+    # `<<<` appends a newline, so an EMPTY name becomes one empty line and
+    # would match `^ *$` -- the old `printf '%s' ""` produced NO line at all,
+    # so an empty name was never matched by that alternative.  The guard
+    # keeps that verdict exactly as it was: an empty name stays "odd", not
+    # "bad".  (That the empty name is not caught at all is a SEPARATE
+    # defect; it is not this lane's to change here.)
+    aname="${a%% <*}"
+    if { [ -n "$aname" ] && grep -qiE 'claude|^ *$' <<<"$aname"; } || [[ "$a" == *"<>" ]]; then bad+="$a; "
     else odd+="$a; "; fi
   done < <(g log --format='%an <%ae>' "$BASESHA..$TIP" | sort -u)
   if [ -n "$bad" ]; then row FAIL author "looks like a git-config leak: ${bad%; }"
@@ -239,7 +254,14 @@ check_scripts() {
   local pat='^[^#]*/home/[A-Za-z0-9_.-]+' f hits="" wt wt_disp untracked=""
   while IFS= read -r f; do
     [ -n "$f" ] || continue
-    g show "$TIP:$f" 2>/dev/null | grep -qE "$pat" && hits+="$f "
+    # The file's bytes are matched with a HERE-STRING, never with a pipe:
+    # `grep -q` exits at the FIRST match and closes the read end, so `git
+    # show` -- which still has bytes to write -- dies of SIGPIPE, and `set -o
+    # pipefail` then hands the PIPELINE's status (141) to the caller, which
+    # reads "no absolute path" for a file that has one.  A false miss HERE
+    # is a SILENT GREEN: the scripts row says PASS while the hardcoded path
+    # is there.
+    grep -qE "$pat" <<<"$(g show "$TIP:$f" 2>/dev/null)" && hits+="$f "
   done < <(g diff --name-only --diff-filter=AM "$MB" "$TIP" -- 'scripts/*.sh' 'scripts/**/*.sh' 'scripts/hooks/*')
   wt=""
   IFS= read -r -d '' wt < <(wt_for_branch "refs/heads/$BRANCH")
@@ -642,8 +664,16 @@ $chk: the tree has no scripts/$chk.py, so its RED cannot be classified - treated
     # ONLY rc2 == 0 is re-classified.  exit 1 stays a violation, exit 2 stays
     # a refusal, and every other exit code keeps its "did not reproduce"
     # meaning: this ADDS a class, it does not move an existing one.
-    if [ "$rc2" -eq 0 ] && ! printf '%s\n' "$out2" \
-        | grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]'; then
+    #
+    # The identity is asked with a HERE-STRING, never with a pipe: `grep -q`
+    # exits at the FIRST match and closes the read end, so a checker whose
+    # output is longer than the pipe holds still has bytes to write, dies of
+    # SIGPIPE, and `set -o pipefail` then hands the PIPELINE's status (141)
+    # to the caller -- which reads "printed NO ratchet identity" for a
+    # checker that printed one.  A false miss HERE is a FALSE RED: this row
+    # reports a VIOLATION that is not there, and the handback check FAILs on
+    # a clean tree.
+    if [ "$rc2" -eq 0 ] && ! grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]' <<<"$out2"; then
       viol="$viol $chk"
       why="$why
 $chk: VIOLATION (exit 0, but it printed NO ratchet identity) - its verdict names no tree, so it cannot be traced to one (#10365). The sweep calls this RED too, and the gate judges the sweep by its exit code, so no gate may be launched on this tree.

@@ -141,7 +141,17 @@ for s in "${CHECKS_TO_RUN[@]}"; do
   # check-12 sweep -- instead of passing quietly.  The per-check row keeps
   # its shape (NAME then FAIL), so scripts/handback_check.sh's END-ANCHORED
   # RED match still finds it.
-  if ! printf '%s\n' "$out" | grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]'; then
+  # The identity is asked with a HERE-STRING, never with a pipe.  `grep -q`
+  # exits at the FIRST match and closes the read end, so a producer that still
+  # has bytes to write dies of SIGPIPE -- and `set -o pipefail` then hands the
+  # PIPELINE's status (141) to the caller, which reads "no identity" for a
+  # checker that printed one.  MEASURED on this tree: a checker whose output is
+  # 1115 bytes (check_seam_accessor_conformance) missed its identity 1 time in
+  # 1500 runs, and one of 829 KB missed it in EVERY run; with the here-string,
+  # 0 misses in 30 000 runs.  A false miss HERE is a FALSE RED: a green ratchet
+  # reported as "printed NO ratchet identity", which is the verdict that says
+  # "do NOT launch a gate" -- so the sweep refused to certify a green tree.
+  if ! grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]' <<<"$out"; then
     printf '%-42s FAIL\n' "$name"
     printf '      | %s printed NO ratchet identity: its verdict names no tree,\n' "$name"
     printf '      | so it cannot be traced to one (#10365). Give it the identity.\n'

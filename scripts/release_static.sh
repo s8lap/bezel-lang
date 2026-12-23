@@ -230,25 +230,43 @@ if [ "$FULL" = ON ]; then
   BIN="$MB_OUT/bezelc"
   [ -x "$BIN" ] && [ -s "$MB_OUT/pins.txt" ] || die "the musl stage produced no bezelc / pins.txt"
   # Fully static: no program interpreter, no dynamic section at all.
-  file "$BIN" | grep -q 'statically linked' \
-    || { file "$BIN" >&2; die "the musl bezelc is not statically linked"; }
+  #
+  # Every check below matches with a HERE-STRING over a CAPTURED output, never
+  # with a pipe: `grep -q` exits at the FIRST match and closes the read end,
+  # so the producer -- which still has bytes to write -- dies of SIGPIPE, and
+  # `set -o pipefail` then hands the PIPELINE's status (141) to the caller,
+  # which reads "no match" for a match that is there.  A false miss in a
+  # release check is a SILENT GREEN: the binary that was to be caught is
+  # released.  The file already says it of nm: "grep -q on a live pipe can
+  # SIGPIPE nm into a false pass".
+  #
+  # A producer that FAILS is treated exactly as it was: the old pipeline
+  # failed too, so its `if` was false and the check did not fire.  (That a
+  # failing producer passes the check is a hole of its own -- the same one
+  # this file calls out for nm -- but it is not this lane's to change here.)
+  FILE_OUT="$(file "$BIN" 2>/dev/null)" || FILE_OUT=""
+  grep -q 'statically linked' <<<"$FILE_OUT" \
+    || { printf '%s\n' "$FILE_OUT" >&2; die "the musl bezelc is not statically linked"; }
   RELF=$(readelf -lW "$BIN") || die "readelf -l failed on $BIN"
   ! grep -q 'INTERP' <<<"$RELF" || die "the musl bezelc has a PT_INTERP"
   ! grep -q 'DYNAMIC' <<<"$RELF" || die "the musl bezelc has a dynamic section"
-  if strings "$BIN" | grep -qF /bezel-musl-build; then
+  BIN_STRINGS="$(strings "$BIN")" || BIN_STRINGS=""
+  if grep -qF /bezel-musl-build <<<"$BIN_STRINGS"; then
     die "bezelc embeds the container build-dir path /bezel-musl-build"
   fi
 else
   BIN="$BUILD_DIR/bezelc"
   [ -x "$BIN" ] || die "build produced no bezelc"
-  if strings "$BIN" | grep -qF "$BUILD_DIR"; then
+  BIN_STRINGS="$(strings "$BIN")" || BIN_STRINGS=""
+  if grep -qF "$BUILD_DIR" <<<"$BIN_STRINGS"; then
     die "bezelc embeds the build-dir path $BUILD_DIR"
   fi
 fi
 
 # The release binary must not depend on the shared libLLVM or name the build
 # tree's runtime archive.
-if ldd "$BIN" 2>/dev/null | grep -q 'libLLVM'; then
+LDD_OUT="$(ldd "$BIN" 2>/dev/null)" || LDD_OUT=""
+if grep -q 'libLLVM' <<<"$LDD_OUT"; then
   die "bezelc links libLLVM dynamically -- BEZEL_STATIC_RELEASE did not take effect"
 fi
 # Users link the runtime against THEIR glibc: it must not reference the
@@ -281,7 +299,11 @@ if [ "$BUNDLE" = 1 ]; then
            libbezel_runtime.a LICENSES/README; do
     [ -e "$BUNDLE_OUT/x86_64-linux-musl/$f" ] || die "the toolchain bundle has no $f"
   done
-  file "$BUNDLE_OUT/x86_64-linux-musl/bin/ld.lld" | grep -q 'statically linked' \
+  # Captured, then matched with a here-string: `grep -q` on a live pipe exits
+  # at the first match and SIGPIPEs the producer, and `pipefail` then turns
+  # that into "no match" -- a silent green for a binary that is not static.
+  LLD_FILE_OUT="$(file "$BUNDLE_OUT/x86_64-linux-musl/bin/ld.lld" 2>/dev/null)" || LLD_FILE_OUT=""
+  grep -q 'statically linked' <<<"$LLD_FILE_OUT" \
     || die "the bundled ld.lld is not statically linked"
 fi
 
@@ -421,9 +443,15 @@ if [ "$BUNDLE" = 1 ]; then
   cp "$ROOT/scripts/release_smoke/hello.bzl" "$PROBE/probe.bzl"
   (cd "$PROBE" && "$STAGE/$NAME/bin/bezelc" probe.bzl -o probe) \
     || die "the staged compiler could not link a program with its bundled toolchain"
-  file "$PROBE/probe" | grep -q 'statically linked' \
-    || { file "$PROBE/probe" >&2; die "the self-contained link did not produce a static executable"; }
-  ! objdump -p "$PROBE/probe" | grep -q NEEDED \
+  # Captured, then matched with a here-string: `grep -q` on a live pipe exits
+  # at the first match and SIGPIPEs the producer, and `pipefail` then turns
+  # that into "no match" -- a silent green for an executable that is not
+  # static, and for a NEEDED entry that is there.
+  PROBE_FILE_OUT="$(file "$PROBE/probe" 2>/dev/null)" || PROBE_FILE_OUT=""
+  grep -q 'statically linked' <<<"$PROBE_FILE_OUT" \
+    || { printf '%s\n' "$PROBE_FILE_OUT" >&2; die "the self-contained link did not produce a static executable"; }
+  PROBE_NEEDED_OUT="$(objdump -p "$PROBE/probe" 2>/dev/null)" || PROBE_NEEDED_OUT=""
+  ! grep -q NEEDED <<<"$PROBE_NEEDED_OUT" \
     || die "the self-contained executable has NEEDED entries"
   rm -rf "$PROBE"
 fi

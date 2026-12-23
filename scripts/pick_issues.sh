@@ -64,10 +64,16 @@ subject() { if [ -n "${1:-}" ]; then git log -1 --format=%s "$1"; else head -n 1
 if [ "${1:-}" = --infer-kind ]; then
   s="$(subject "${2:-}")"
   area='^([A-Za-z0-9_./-]+( [A-Za-z0-9_./-]+)?: )?'
-  if printf '%s\n' "$s" | grep -qiE "${area}(fix|fix-forward|narrow|close)([^A-Za-z]|$)"; then
+  # The subject is matched with a HERE-STRING, never with a pipe: `grep -q`
+  # exits at the FIRST match and closes the read end, so the producer still
+  # has bytes to write, dies of SIGPIPE, and `set -o pipefail` then hands the
+  # PIPELINE's status (141) to the caller -- which reads "no match" for a
+  # subject that matches.  A false miss HERE is a SILENT MISS: a `fix #N`
+  # subject is not recognised as a fix, so the pick never reaches it.
+  if grep -qiE "${area}(fix|fix-forward|narrow|close)([^A-Za-z]|$)" <<<"$s"; then
     echo fix
-  elif printf '%s\n' "$s" | grep -qE '\(#[0-9]{3,}\)[[:space:]]*$' \
-       && ! printf '%s\n' "$s" | grep -qiE '^(bank|test|lit|regression pin)'; then
+  elif grep -qE '\(#[0-9]{3,}\)[[:space:]]*$' <<<"$s" \
+       && ! grep -qiE '^(bank|test|lit|regression pin)' <<<"$s"; then
     echo fix
   else
     echo other
