@@ -76,6 +76,8 @@ using var t := DoTelemetryAsync();        // unsupervised: disposed at scope end
 
 Both are abandonment idioms, and abandonment carries the one temporal obligation in this chapter (spec §30.1): a suspended frame holds borrows of its receiver and plain arguments until the task settles. Once you stop supervising, nothing lexically bounds that moment. Awaiting before your borrows' owners go away discharges the obligation trivially; `TaskScope` (§4) discharges it structurally. Abandon only tasks whose inputs are owned (transferred in), copied, `string`/value-typed, or otherwise guaranteed to outlive the operation. A violation faults as `DisposedAccessException` in checked disposal mode.
 
+Moving a value away is stricter, because no run-time check would catch the mistake. While a task you started may still be using `a`, the compiler rejects `Domain.Spawn(Serve, move a)`, and every other transfer of `a` (spec §28.3.9 *Pending tasks*). An `await` of the task, or of a `Task.WhenAll` over it, ends that. An abandoned task never does, so give it its own input.
+
 **The trap: a borrowing collection slot is not a holder.** A borrowing `Array<Task<T>>` slot takes no ownership, so pushing a freshly-minted task into one would abandon the task at the end of the statement (stdlib §6.7, the recorded #1813 ruling). The compiler rejects it right here (spec §15.4's fresh-store rule, which covers the task family): the diagnostic names the abandonment and the two sanctioned spellings, so the trap announces itself at compile time instead of waiting for checked mode:
 
 ```bezel

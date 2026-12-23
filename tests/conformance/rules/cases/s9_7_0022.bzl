@@ -2,10 +2,7 @@
 //! doc: spec
 //! section: 9.7
 //! title: the same Box<T> return is admitted at Wrap<int>
-//! rule: Over `record Pair(Item: Item)` and `record Box<T>(V: T)`: `static method
-//!   Wrap<T>(a: T): Box<T> => new Box<T>(a);` is admitted at the declaration
-//!   and at `Wrap<int>`, and rejected at `Wrap<Item>` by the return bullet,
-//!   its return carrying a borrow of a plain parameter
+//! rule: it is checked at each instantiation at which that type is a value type that holds borrows
 //! cites: 9.7, 3.6
 //! expect: accept
 module Conf;

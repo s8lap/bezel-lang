@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.5
 //! title: a record of an outer borrow and an int from the payload may be captured and stored
-//! rule: an `owned` argument, and a `null`-literal, other value-typed or other runtime-managed argument, contributes nothing.
+//! rule: any other `owned` argument, and a `null`-literal, other value-typed or other runtime-managed argument, contributes nothing.
 //! cites: 28.3.5, 28.3.8, 35.5, 9.7
 //! expect: run
 //! stdout: 21307

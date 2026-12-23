@@ -119,7 +119,7 @@ var e := move holder.slot with fresh; // takes the field's value, stores `fresh`
 
 The rule of thumb: `new`, and any method whose return type says `owned`, give you an owned value, which you must discharge. A plain field read is a borrow, and so is a plain (non-`owned`) return from an instance method, outside the mint-announcing families described below. You must not discharge a borrow. Three refinements cover the rest:
 
-- A static method's class-typed return must say `owned`, outside the mint-announcing families. The compiler rejects the unmarked form, so a static signature always tells you whether you own the result.
+- A static method's unmarked class-typed return lends from its arguments: the result of `static method Longer(a: Item, b: Item): Item` borrows from both `a` and `b`. A static method that creates an object says `owned`, and one with no argument to lend from must say it. So a static signature always tells you whether you own the result.
 - A call whose declared return type is mint-announcing is owned whatever the callee. The mint-announcing types are `Task`, `Task<T>` and `OwningTask<T>`, the iterable and enumerator interfaces, and lazy queries. Such calls mint a fresh frame, so no marker is needed. A stored task or collection view is exposed as a property instead, and reading a property is a borrow.
 - A generic call returning bare `T` at a class or interface type argument, like `Math.Max(a, b)` over two class-typed values, is a borrow of its arguments.
 

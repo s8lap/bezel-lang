@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 28.3
 //! title: a lambda in an instance method may return its own plain Array parameter, in both body forms
-//! rule: Lambda into such a slot: `null` (nullable slot), a capture-sourced borrow, a
-//!   plain-parameter-sourced borrow, or static storage
+//! rule: Static: `null`, a plain-parameter-sourced borrow, or static storage (§28.3.6 clause 2). Lambda
+//!   into such a slot: the same, or a capture-sourced borrow
 //! cites: 27.3
 //! expect: run
 //! output: 4

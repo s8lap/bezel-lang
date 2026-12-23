@@ -28,7 +28,7 @@ module Conf;
 public class Sub
 end Sub;
 public class Program
-  public static method Make(): ISerializer
+  public static method Make(): owned ISerializer
     return new Sub();
   end Make;
   public static method Main(): int

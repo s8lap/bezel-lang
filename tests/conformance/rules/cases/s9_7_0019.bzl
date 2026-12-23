@@ -1,16 +1,11 @@
 //! case: s9_7_0019
 //! doc: spec
 //! section: 9.7
-//! title: a where T: value identity is rejected at a borrow-bearing record substitution
-//! rule: Over `record Pair(Item: Item)`, `static method Pass<T>(owned a: T):
-//!   owned T => a;` is therefore rejected at `Pass<Pair>`, its return
-//!   carrying a borrow of an `owned` parameter, and so are ... and `static
-//!   method Id<T>(a: T): T where T: value => a;` at `Id<Pair>`; each stays
-//!   admitted at the declaration and at every substitution that carries no
-//!   borrow.
+//! title: a where T: value identity is admitted at a borrow-bearing record substitution
+//! rule: Over `record Pair(Item: Item)`, `static method Id<T>(a: T): T where T: value => a;` is
+//!   admitted at `Id<Pair>`, its result carrying what the argument carries
 //! cites: 9.7, 28.3
-//! expect: reject
-//! diagnostic: plain parameter
+//! expect: accept
 //! issue: 5630
 module Conf;
 

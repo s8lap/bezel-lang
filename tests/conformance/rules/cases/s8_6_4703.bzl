@@ -11,14 +11,14 @@
 module Conf;
 
 public class Program
-  public static method F(n: Guid?): Object?
+  public static method F(n: Guid?, other: Object?): Object?
     var o: Object? := n;
     return o;
   end F;
 
   public static method Main()
-    var a := Program.F(Guid.Empty);
-    var b := Program.F(null);
+    var a := Program.F(Guid.Empty, null);
+    var b := Program.F(null, null);
     Console.WriteLine(a <> null);
     Console.WriteLine(b <> null);
     if a <> null then

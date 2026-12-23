@@ -15,7 +15,7 @@
 module Conf;
 
 public class Program
-  static method Mk(a: Array<int>): IOrderedEnumerable<int>
+  static method Mk(a: Array<int>): owned IOrderedEnumerable<int>
     var o: IOrderedEnumerable<int> := a.OrderByDescending(lambda(x) => x / 10);
     return o;
   end Mk;

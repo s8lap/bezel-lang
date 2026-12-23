@@ -14,16 +14,16 @@ import System.IO;
 //   null: w2?.Write(t) returns null and performs nothing, so "b" is never written. Output "a".
 
 public class Program
-  public static method Pick(b: bool): TextWriter?
+  public static method Pick(b: bool, none: TextWriter?): TextWriter?
     if b then return Console.Out; end;
-    return null;
+    return none;
   end Pick;
 
   public static method Main()
     var s := $"a";
     var t := $"b";
-    var w1: TextWriter? := Pick(true);
-    var w2: TextWriter? := Pick(false);
+    var w1: TextWriter? := Pick(true, null);
+    var w2: TextWriter? := Pick(false, null);
     w1?.Write(s);
     w2?.Write(t);
   end Main;

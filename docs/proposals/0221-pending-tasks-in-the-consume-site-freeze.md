@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-23, with the decisions in §8; not yet in the spec |
-| **Tracking issue** | none yet |
+| **Status** | graduated-v0.371 — 2026-12-23, with the decisions in §8 (spec §28.3.9 *Pending tasks*); compiler half outstanding |
+| **Tracking issue** | [#11182](https://github.com/s8lap/bezel-lang/issues/11182) |
 | **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K6.4), §28.3.8 (*Reach*), §28.3.9 (*Frame locals*, *Field paths*), §28.3.12 (clause 5), §28.14 (one sentence), §30.1 (*Borrowed parameters, `this`, and captures are held until settlement*), §30.14 (its example of a pending frame). rationale §12.10 and the sentence that pending frames are invisible to a body-local rule. code-generation reference (the freeze entry and one rejected shape). Guide 04 (§1's abandonment paragraph). No grammar change and no standard-library change. |
 | **Written against** | spec v0.370, `origin/main` at `3c4589d43` |
 | **Change class** | Design change (spec-change process §2): it rejects programs that compile today, and it reopens one `DECLINED.md` row without meeting its stated bar (§5). |
@@ -204,3 +204,5 @@ One independent critique, 2026-12-23. Verdict: sound with fixes. Its programs we
 | The count called awaited starts unawaited, and stopped too early | script replaced, figures corrected in §4 |
 
 The same critic read the revised text once more. The remaining holes and gaps it found are closed in §2: an owned field that another domain can reach (item 3), an `OwningTask` awaited by a closure first (item 4), collections that a call hands over (items 1 and 5), and `Join()` (item 8). A task that a callee stores in an argument is now listed as staying with the programmer.
+
+The review of the spec text (v0.371) found two more ways in which a task is handed over unseen, as the result of an awaited task and as an iterator's element. They are listed with the shapes that stay with the programmer (spec §28.3.9 *Pending tasks*), as is the transfer that is only reported. It also found that an `out` parameter could be read as a local in item 3's exception; the spec excludes it.

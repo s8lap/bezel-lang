@@ -2,15 +2,9 @@
 //! doc: spec
 //! section: 28.3
 //! title: a caller keeps a static witness's result as a borrow within its sources' scope
-//! rule: A `static` method or `operator` declaration ... whose declared return
-//!   type is a class or interface type is a **compile error** unless the
-//!   declared type itself announces the classification ... a static method
-//!   implementing a static interface member so declared (§11.8) takes that
-//!   row too: its witness signature is spelled at the conforming type and
-//!   classified at the interface member ..., its return paths are checked
-//!   under row 5's callee-side admission against the positionally
-//!   corresponding source parameters
-//! cites: 28.3, 11.8
+//! rule: A static method that implements a static interface member (§11.8) is read by that member's declared
+//!   return and by the parameters the member's row counts, in its body and at every call
+//! cites: 28.3.6, 11.8
 //! expect: run
 //! stdout: 1
 //! issue: 5818
