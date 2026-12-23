@@ -1362,6 +1362,13 @@ private:
     bool overrideParamsMatch(MethodSymbol* derived, MethodSymbol* base,
                              bool* viaWidening = nullptr);
 
+    // §12.1 (v0.340): does `over` override the virtual member `slot`? "Where
+    // the override's signature matches one such member exactly and others only
+    // through the `T`-to-`T?` widening above, it overrides the exact one
+    // alone", so a widened match counts only when no other visible virtual
+    // member of `over`'s base classes matches exactly. Non-reporting.
+    bool overrideFillsSlot(MethodSymbol* over, MethodSymbol* slot);
+
     // §12.1: the member of `bases` (same-name base members, most-derived
     // first) that `derived` is checked against: the nearest declaration its
     // signature matches. A declaration that a nearer `override` in `bases`

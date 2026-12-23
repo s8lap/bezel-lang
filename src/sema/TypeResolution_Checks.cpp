@@ -9019,6 +9019,28 @@ static std::string diagnosticMemberName(const MemberSymbol* member) {
                                : std::string(member->name);
 }
 
+// `F(int, ref string)`: a method's name, its own type parameters and its
+// parameter list as declared, for a diagnostic that tells overloads apart.
+static std::string spelledSignature(SemaContext& ctx, const MethodSymbol* m) {
+    std::string out(m->name);
+    for (std::size_t i = 0; i < m->genericParams.size(); ++i) {
+        out += i ? ", " : "<";
+        if (m->genericParams[i]) out += m->genericParams[i]->name;
+    }
+    if (!m->genericParams.empty()) out += ">";
+    out += "(";
+    for (std::size_t i = 0; i < m->params.size(); ++i) {
+        if (i) out += ", ";
+        const auto* p = dynamic_cast<const ParameterSymbol*>(m->params[i]);
+        if (!p) continue;
+        if (!p->modifier.empty()) out += std::string(p->modifier) + " ";
+        out += spellTypeRefWithArgs(p->declType
+                                        ? ctx.resolvedType(*p->declType)
+                                        : p->resolvedDeclType);
+    }
+    return out + ")";
+}
+
 // How a diagnostic names why `member` is out of sight (§13.1).
 static std::string hiddenMemberPhrase(const MemberSymbol* member) {
     std::string cls(member->parent ? member->parent->name : "the base class");
@@ -9026,6 +9048,32 @@ static std::string hiddenMemberPhrase(const MemberSymbol* member) {
            (member->visibility == ast::Visibility::Internal
                 ? "`internal` to another module"
                 : "`private`");
+}
+
+bool Resolver::overrideFillsSlot(MethodSymbol* over, MethodSymbol* slot) {
+    bool viaWidening = false;
+    if (!overrideParamsMatch(over, slot, &viaWidening)) return false;
+    if (!viaWidening) return true;
+    std::unordered_set<const TypeSymbol*> seen;
+    TypeSymbol* cls = over->parent;
+    while (cls && seen.insert(cls).second) {
+        TypeSymbol* base = nullptr;
+        for (TypeSymbol* b : cls->baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Class) base = b;
+        if (base)
+            for (Symbol* sym : base->members) {
+                auto* other = dynamic_cast<MethodSymbol*>(sym);
+                bool widens = false;
+                if (other && other != slot && !other->isOperator &&
+                    other->name == over->name &&
+                    baseMemberOverridable(other) &&
+                    baseMemberVisibleAt(ctx_, over->parent, base, other) &&
+                    overrideParamsMatch(over, other, &widens) && !widens)
+                    return false;
+            }
+        cls = base;
+    }
+    return true;
 }
 
 // True when `t` lists a built-in class or interface whose members the resolver
@@ -10800,18 +10848,14 @@ void Resolver::checkAbstractImplementations() {
         // the concrete subclass is checked on its own.
         const bool witnessOnly = isAbstract;
 
-        // §12.5 (v0.365, #10839): "A class that inherits an abstract member it
-        // cannot see (§12.1) cannot override it, so it must itself be
-        // `abstract`". True when `ms`, abstract on the ancestor class `cur`, is
-        // one: no name in `t`'s chain can then discharge it, so it is reported
-        // here and kept out of the name-matched obligations below.
-        auto unreachableAbstract = [&](TypeSymbol* cur, MemberSymbol* ms) {
-            if (baseMemberVisibleAt(ctx_, t, cur, ms)) return false;
-            // A class between the two that does see it (one nested in `cur`,
-            // or one in `cur`'s own module) may override it; `t` then inherits
-            // the implementation. An imported class's `override` was checked
-            // by its exporter.
-            const auto* am = dynamic_cast<const MethodSymbol*>(ms);
+        // fix #10932 (§12.5, v0.368): "every concrete subclass must override
+        // it". True when a class from `t` up to `cur` overrides `ms`, which
+        // `cur` declares abstract. A class that does not see `ms` cannot
+        // override it; an imported class's `override` was checked by its
+        // exporter. A method is identified by its whole signature
+        // (`overrideFillsSlot`), a property or indexer by its name.
+        auto abstractIsOverridden = [&](TypeSymbol* cur, MemberSymbol* ms) {
+            auto* am = dynamic_cast<MethodSymbol*>(ms);
             std::unordered_set<TypeSymbol*> seen;
             for (TypeSymbol* c = t; c && c != cur && seen.insert(c).second;) {
                 if (ctx_.isImported(c) ||
@@ -10820,10 +10864,9 @@ void Resolver::checkAbstractImplementations() {
                         auto* m = dynamic_cast<MemberSymbol*>(sym);
                         if (!m || m->name != ms->name || !hasMod(m, "override"))
                             continue;
-                        const auto* cm = dynamic_cast<const MethodSymbol*>(m);
-                        if (!am ||
-                            (cm && cm->params.size() == am->params.size()))
-                            return false;
+                        if (!am || overrideFillsSlot(
+                                       dynamic_cast<MethodSymbol*>(m), am))
+                            return true;
                     }
                 }
                 TypeSymbol* next = nullptr;
@@ -10831,6 +10874,17 @@ void Resolver::checkAbstractImplementations() {
                     if (b && b->kind == ast::TypeDeclKind::Class) next = b;
                 c = next;
             }
+            return false;
+        };
+        // §12.5 (v0.365, #10839): "A class that inherits an abstract member it
+        // cannot see (§12.1) cannot override it, so it must itself be
+        // `abstract`". True when `ms`, abstract on the ancestor class `cur`, is
+        // one: no name in `t`'s chain can then discharge it, so it is reported
+        // here and kept out of the name-matched obligations below.
+        auto unreachableAbstract = [&](TypeSymbol* cur, MemberSymbol* ms) {
+            if (baseMemberVisibleAt(ctx_, t, cur, ms) ||
+                abstractIsOverridden(cur, ms))
+                return false;
             if (!witnessOnly) {
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
@@ -10904,6 +10958,9 @@ void Resolver::checkAbstractImplementations() {
                     "across an interface implementation (\xC2\xA7""22.15)");
             };
 
+        // fix #10932 (§12.5): the visible abstract METHODS of `t`'s base
+        // classes that no class of the chain overrides, in the order found.
+        std::vector<MethodSymbol*> unimplementedAbstracts;
         std::unordered_set<std::string_view> abstractNames;
         std::unordered_set<std::string_view> concreteNames;
         // R39 / §11.2 + §12.1: also track each abstract/interface method's
@@ -11343,14 +11400,20 @@ void Resolver::checkAbstractImplementations() {
                     if (ms->isOperator) continue;
                     if (curIsIface && hasMod(ms, "static")) continue;
                     if (methodIsAbstract(ms)) {
-                        if (!curIsIface && unreachableAbstract(cur, ms))
+                        if (!curIsIface) {
+                            // fix #10932: a class's own abstract method is
+                            // judged by its signature, not by name and count.
+                            if (!unreachableAbstract(cur, ms) &&
+                                !abstractIsOverridden(cur, ms))
+                                unimplementedAbstracts.push_back(ms);
                             continue;
+                        }
                         abstractNames.insert(ms->name);
                         abstractArities[ms->name].insert(ms->params.size());
                         // fix #5095: see `equalsNeedsRealWitness` above.
                         if (ms->name == "Equals") {
                             const TypeRef* selfArg = nullptr;
-                            if (curIsIface && cur == builtinIEq &&
+                            if (cur == builtinIEq &&
                                 !builtinIEq->genericParams.empty()) {
                                 auto sit = curSubst.find(
                                     builtinIEq->genericParams[0]->name);
@@ -11362,16 +11425,11 @@ void Resolver::checkAbstractImplementations() {
                         }
                         // #1685: record the interface's own MethodSymbol so
                         // the `scoped` match below can inspect its per-
-                        // parameter modifiers directly (curIsIface implies
-                        // every non-static member here is interface-declared,
-                        // since methodIsAbstract is true for ALL interface
-                        // members — see methodIsAbstract above).
+                        // parameter modifiers directly.
                         // #2186: carry this visit's substitution so the
                         // signature comparison below substitutes both sides.
-                        if (curIsIface) {
-                            ifaceObligationsByName[ms->name].push_back(
-                                IfaceObligation{ms, cur, curSubst});
-                        }
+                        ifaceObligationsByName[ms->name].push_back(
+                            IfaceObligation{ms, cur, curSubst});
                     } else {
                         // fix #9398 (§11.2, v0.360): a non-public member does
                         // not MATCH an interface member, so for an ENUM it
@@ -11765,6 +11823,29 @@ void Resolver::checkAbstractImplementations() {
                     "` does not implement inherited abstract member `" +
                     std::string(name) + "` (§12.5)");
             }
+        }
+        // fix #10932 (§12.5, v0.368): a base class's abstract method no class
+        // of the chain overrides. The name alone is reported when the class
+        // declares nothing of that name; otherwise the signature is spelled,
+        // because an overload of it is there. An interface member of the same
+        // name reported above stands for both.
+        for (MethodSymbol* am : unimplementedAbstracts) {
+            if (witnessOnly) break;  // abstract / `closed`: no report
+            const bool nameDeclared = concreteNames.count(am->name) != 0;
+            if (!nameDeclared && !abstractNames.insert(am->name).second)
+                continue;
+            ctx_.diagnostics().report(
+                Severity::Error, t->declLoc,
+                std::string("concrete ") + kindWord + " `" +
+                std::string(t->name) +
+                "` does not implement inherited abstract member `" +
+                (nameDeclared
+                     ? spelledSignature(ctx_, am) +
+                           "` (§12.5): no override in `" +
+                           std::string(t->name) +
+                           "` or its base classes matches that signature "
+                           "(§12.1)"
+                     : std::string(am->name) + "` (§12.5)"));
         }
         // fix #4020 / §12.5: the NAMED-property twin of the method check just
         // above (see `abstractPropertyNames`' declaration comment). Reports

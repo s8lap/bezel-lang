@@ -149,4 +149,24 @@ BEZEL_TEST(module_override_imported_overloads_6701,
     BEZEL_EXPECT_EQ(r.out, std::string("2324\n"));
 }
 
+// #10932 (§12.5, v0.368): the same for an imported abstract base.
+BEZEL_TEST(module_abstract_overload_same_count_10932,
+           unimplemented_overload_of_an_imported_base_is_refused_spec_12_5) {
+    auto r = build6001x(
+        "module LibX; "
+        "public abstract class A "
+        "public abstract method F(x: int): int; "
+        "public abstract method F(x: string): int; "
+        "public method Use(): int => this.F(\"s\"); end A;",
+        "module AppY; import LibX; "
+        "class C: A public override method F(x: int): int => 2; end C; "
+        "class P public static method Main(): int "
+        "  using var c := new C(); Console.WriteLine(c.Use()); "
+        "  return 0; end Main; end P;");
+    BEZEL_EXPECT_TRUE(r.libBuilt);
+    BEZEL_EXPECT_FALSE(r.appCompiled);
+    BEZEL_EXPECT_TRUE(r.err.find("does not implement inherited abstract member "
+                                 "`F(string)`") != std::string::npos);
+}
+
 }  // namespace bezel::module
