@@ -181,6 +181,55 @@ BEZEL_TEST(nullable_target_11098, dictionary_add_and_try_add_spec_5_1) {
         "42 -2e+09 200 True\n200 -2000000000\n");
 }
 
+// §5.1 at `Send(owned item: T)` and `SendAsync` with `T` = `long?`: an `int?`
+// was stored in a cell of its own size (the receiver read past it), and an
+// unsigned argument was sign-extended.
+BEZEL_TEST(nullable_target_10924, number_sent_to_a_channel_of_a_nullable_item_spec_30_15) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static async method Main(): Task<int> "
+        "using var ch := new Channel<long?>(); using var tx := ch.NewSender(); "
+        "var i: int? := -2000000000; var n: int? := null; var b: byte := 200; var u: uint := 4000000000u; "
+        "tx.Send(i); tx.Send(n); tx.Send(b); await tx.SendAsync(u); "
+        "var p := await ch.Receive(); var q := await ch.Receive(); "
+        "var r := await ch.Receive(); var s := await ch.Receive(); "
+        "Console.WriteLine($\"{p ?? 1L} {q is null} {r ?? 1L} {s ?? 1L}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "-2000000000 True 200 4000000000\n");
+}
+
+// §5.1 at `Send(owned item: T)` with a `T` that is not nullable: the
+// argument's own bits went into the cell.
+BEZEL_TEST(nullable_target_11013, number_sent_to_a_channel_of_a_wider_number_spec_30_15) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static async method Main(): Task<int> "
+        "using var cl := new Channel<long>(); using var tl := cl.NewSender(); "
+        "using var cd := new Channel<double>(); using var td := cd.NewSender(); "
+        "using var cm := new Channel<decimal>(); using var tm := cm.NewSender(); "
+        "var i: int := -3; tl.Send(i); td.Send(i); tm.Send(3); "
+        "var l := await cl.Receive(); var d := await cd.Receive(); var m := await cm.Receive(); "
+        "Console.WriteLine($\"{l} {d} {m}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "-3 -3 3\n");
+}
+
 // §5.1 at a record component: the lifted `int?` argument of `new`, and the
 // replacement of `with`, which did not convert at all.
 BEZEL_TEST(nullable_target_conversion, record_component_of_a_constructor_and_of_with_spec_9_5) {
@@ -200,4 +249,26 @@ BEZEL_TEST(nullable_target_conversion, record_component_of_a_constructor_and_of_
         "end Main; "
         "end P; ",
         "-2000000000 4000000000 4000000000 -2000000000 True\n");
+}
+
+// §30.15: `Send` on a `Channel<float>` was an internal error for every value,
+// so `float` as the item type and `int` converted to it (§5.1) are both here.
+BEZEL_TEST(nullable_target_11013, float_item_of_a_channel_spec_30_15) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static async method Main(): Task<int> "
+        "using var ch := new Channel<float>(); using var tx := ch.NewSender(); "
+        "var i: int := -3; tx.Send(-1.5f); tx.Send(i); "
+        "var p := await ch.Receive(); var q := await ch.Receive(); "
+        "Console.WriteLine($\"{p} {q}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "-1.5 -3\n");
 }

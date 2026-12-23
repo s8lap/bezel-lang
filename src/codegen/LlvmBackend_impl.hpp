@@ -16346,8 +16346,10 @@ private:
     // `sema::isAggregateChannelElement(elemTy)`, never on the lowered LLVM
     // type, so the encode and decode decisions are made from one predicate
     // over one TypeRef. See the definition comments in LlvmBackend_Calls3.cpp.
+    // `itemExpr` is the sent expression, converted to T (§5.1).
     llvm::Value* encodeChannelItemWord(llvm::Value* item,
                                        const sema::TypeRef* elemTy,
+                                       const ast::Expr* itemExpr,
                                        const std::string& prefix);
     llvm::Value* decodeChannelItemWord(llvm::Value* rawPtr,
                                        const sema::TypeRef* elemTy,

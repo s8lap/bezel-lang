@@ -9588,8 +9588,12 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
 //       (The bound task of #10923 is not covered.)
 llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
                                             const sema::TypeRef* elemTy,
+                                            const ast::Expr* itemExpr,
                                             const std::string& prefix) {
     if (!item) return nullptr;
+    // The cell holds a T, so the item is converted to T first (§5.1). Stored
+    // as it was, the receiver read a T past the cell's end (#10924, #11013).
+    item = convertToDeclaredType(item, elemTy, itemExpr);
     llvm::Type* ity = item->getType();
     // #5305 / #5305-ff2: the aggregate case, checked BEFORE the float/double
     // bitcast arm below (which is where the pre-fix malformed
@@ -9606,13 +9610,6 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
     // drift" true. `ity` is still used below to SIZE the cell, which is a
     // property of the value actually being sent.
     if (sema::isAggregateChannelElement(elemTy)) {
-        // fix #10924 (§5.1 "Nullable conversions", v0.368): the cell holds the
-        // ELEMENT, so an `SBox` sent to a `Channel<SBox?>` is converted first.
-        // Stored as it was, the receiver read an `SBox?` past the cell's end.
-        if (elemTy->nullable) {
-            item = coerceToNullableSlot(lowerTypeRef(elemTy), item);
-            ity = item->getType();
-        }
         auto* allocFn = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
         // The DataLayout's ALLOC size, not `Type::getPrimitiveSizeInBits()`:
         // for a STRUCT that intrinsic reports the size of the FIRST ELEMENT
@@ -9636,8 +9633,14 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
     if (ity->isIntegerTy(64))
         return builder_.CreateIntToPtr(item, ptrTy(), prefix + ".cast");
     if (!ity->isPointerTy()) {
-        // double/float: bitcast to i64 then inttoptr.
-        llvm::Value* bits = builder_.CreateBitCast(item, i64(), prefix + ".bits");
+        // double: its bits; float: its bits in the low half, where the decoder
+        // reads them.
+        llvm::Value* bits =
+            ity->isFloatTy()
+                ? builder_.CreateZExt(
+                      builder_.CreateBitCast(item, i32(), prefix + ".f32b"),
+                      i64(), prefix + ".bits")
+                : builder_.CreateBitCast(item, i64(), prefix + ".bits");
         return builder_.CreateIntToPtr(bits, ptrTy(), prefix + ".cast");
     }
     return item;
@@ -9825,7 +9828,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 llvm::Value* itemArg = encodeChannelItemWord(
                     item, recvTy->genericArgs.empty() ? nullptr
                                                      : recvTy->genericArgs[0],
-                    "send");
+                    call.args[0].value.get(), "send");
                 auto* fn = runtime_.declare("bz_channel_send",
                                             llvm::Type::getVoidTy(llvm_),
                                             {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i32()});
@@ -10197,7 +10200,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 llvm::Value* itemArg = encodeChannelItemWord(
                     item, recvTy->genericArgs.empty() ? nullptr
                                                      : recvTy->genericArgs[0],
-                    "send");
+                    call.args[0].value.get(), "send");
                 auto* fn = runtime_.declare("bz_channel_sender_send",
                                             llvm::Type::getVoidTy(llvm_),
                                             {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i32()});
@@ -10280,7 +10283,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 llvm::Value* itemArg = encodeChannelItemWord(
                     item, recvTy->genericArgs.empty() ? nullptr
                                                      : recvTy->genericArgs[0],
-                    "sendasync");
+                    call.args[0].value.get(), "sendasync");
                 auto* fn = runtime_.declare("bz_channel_sender_send_async", ptrTy(),
                                             {ptrTy(), ptrTy(), ptrTy(), i32()});
                 return builder_.CreateCall(
