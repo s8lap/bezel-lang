@@ -254,7 +254,7 @@ spec	28.3.12	Diagnostics	3	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.13	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.4	The destructor	1	1	9	0	0	2	0	7	covered
 spec	28.5	Owned fields	9	1	28	8	0	10	0	10	covered
-spec	28.6	Leak prevention	3	5	113	17	0	75	0	21	covered
+spec	28.6	Leak prevention	3	5	130	17	0	83	0	30	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
 spec	28.8.1	The move expression	2	2	65	7	0	30	0	28	covered
@@ -283,7 +283,7 @@ spec	30	Asynchronous Programming	0	0	4	0	0	0	0	4	covered
 spec	30.1	async methods	19	7	34	6	0	10	1	17	covered
 spec	30.2	await	2	0	12	1	0	1	0	10	covered
 spec	30.3	The Task, Task<T>, and OwningTask<T> types	7	1	52	1	0	16	0	35	covered
-spec	30.4	Multiple awaiters	3	1	4	0	0	1	0	3	covered
+spec	30.4	Multiple awaiters	3	1	6	0	0	1	0	5	covered
 spec	30.5	Result lifetime and task disposal	0	5	49	9	0	11	0	29	covered
 spec	30.6	Async lambdas	1	0	7	2	0	1	0	4	covered
 spec	30.7	Async iterators	0	1	13	4	0	5	0	4	covered
@@ -294,7 +294,7 @@ spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	1	0	26	0	0	
 spec	30.12	Thread synchronization	1	1	14	3	0	6	0	5	covered
 spec	30.13	Runtime model	0	0	7	0	0	0	0	7	covered
 spec	30.14	Multiple domains and sendable types	0	1	58	10	0	17	0	31	covered
-spec	30.15	Channels	5	0	15	0	0	1	0	14	covered
+spec	30.15	Channels	5	0	25	0	0	1	0	24	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
 spec	31.1	Throwing	2	1	58	1	0	33	0	24	covered
 spec	31.2	try/catch/finally	5	1	31	0	0	4	0	27	covered
