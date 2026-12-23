@@ -413,14 +413,32 @@ warn_stale_other_areas() {
 # Which binaries hold at least one test matching $1? BEZEL_TEST_ENUMERATE lists
 # what a process WOULD run without running it (~30 ms), so this is free — and it
 # means a lane never has to know which area its test lives in.
+#
+# A binary whose ENUMERATION FAILS (a missing shared library, a crash, a
+# non-zero exit) is NOT a binary that holds zero matching tests: it is a binary
+# whose tests were never counted. Dropping it silently is a FALSE GREEN: the
+# filter looks green because the OTHER binary matched, while the rows of the
+# binary that could not be enumerated were never run and never counted. So a
+# failed enumeration is reported and makes the whole run a FAILURE (the
+# function's exit status says so; the caller reads it).
 binaries_matching() {  # $1 = filter -> "<path> <count>" per matching binary
-  local filter="$1" b n
+  local filter="$1" b n out rc bad=0
   while IFS= read -r b; do
     [ -n "$b" ] || continue
-    n=$(BEZEL_TEST_ENUMERATE=1 BEZEL_TEST_FILTER="$filter" "$b" 2>/dev/null | grep -c .)
+    # The enumeration's exit status is read DIRECTLY (not through a pipe: a
+    # pipe hands back the LAST command's status, so `| grep -c .` reported
+    # grep's 0 and the enumeration's failure vanished). Its stderr is NOT
+    # swallowed: it says WHY the binary could not be enumerated.
+    out="$(BEZEL_TEST_ENUMERATE=1 BEZEL_TEST_FILTER="$filter" "$b")"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "agent_check: ENUMERATION FAILED for $(basename "$b") (exit $rc) — the filter '$filter' could not be resolved in that binary; a binary that cannot be enumerated is NOT a binary that holds 0 matching tests." >&2
+      bad=1
+      continue
+    fi
+    n="$(printf '%s\n' "$out" | grep -c . || true)"
     [ "${n:-0}" -gt 0 ] && echo "$b ${n}"
   done < <(test_binaries)
-  return 0
+  return "$bad"
 }
 
 # --- the OUTER test binary's OWN summary line (#11134) -----------------------
@@ -536,7 +554,14 @@ run_sharded() {  # $1 filter $2 bin $3 shards $4 merged-log
   # a test may run the binary again as a CHILD, and the child's summary lands
   # in the same log). run_counts says so loudly when a shard's summary is
   # missing, or when the counts do not add up.
-  run_counts "${sl[@]}" || rc=1
+  #
+  # A TIMEOUT (124) is NOT overwritten by that failure: a shard that timed out
+  # has no summary, so run_counts fails, and `|| rc=1` replaced the 124 with a
+  # 1 -- the run stayed red, but it was reported as a crash/abort and the
+  # "timed out after Ns (exit 124)" line was LOST (#5450). The timeout is the
+  # more precise verdict, so it survives; only a NON-timeout failure turns it
+  # into a plain 1.
+  run_counts "${sl[@]}" || { [ "$rc" -eq 124 ] || rc=1; }
   {
     cat "${sl[@]}" | grep -a -vE '^[0-9]+ passed, [0-9]+ failed|^(NATIVE SANITIZER( INFRA)?|CHECKED TOOLCHAIN|INFRA|SELF-CONTAINED LINK|RESULTS CACHE): [0-9]+ '
     # The merged summary, in the harness's own format: the OUTER binary's
@@ -851,12 +876,22 @@ for f in "$@"; do
   # Which per-area binaries hold this filter? Enumerating is ~30 ms per binary
   # and runs NOTHING, so the lane never has to know the area — and a filter that
   # legitimately spans two areas runs in BOTH.
-  matches="$(binaries_matching "$f")"
+  matches="$(binaries_matching "$f")"; enum_rc=$?
+  # A binary whose ENUMERATION FAILED is not a binary that holds zero matching
+  # tests: its rows were neither counted nor run. Dropping it silently is a
+  # FALSE GREEN whenever another binary matched the filter, so the failed
+  # enumeration is a FAILURE of the whole filter.
+  if [ "$enum_rc" -ne 0 ]; then
+    echo "agent_check: ERROR filter '$f' — the ENUMERATION FAILED in at least one test binary (see the message above). The rows of that binary were neither counted nor run; treating as FAILURE (not a false green)."
+    enum_failed=1
+  else
+    enum_failed=0
+  fi
   # A filter matching ZERO tests is almost always a typo — or the file basename
   # passed instead of the gtest SUITE-or-name substring. The harness exits 0 on
   # 0 matches, so without this check it would report a FALSE GREEN. With the
   # suite split this must be judged over ALL binaries, never one.
-  if [ -z "$matches" ]; then
+  if [ -z "$matches" ] && [ "$enum_failed" -eq 0 ]; then
     echo "agent_check: ERROR filter '$f' matched 0 tests in any of $(test_binaries | wc -l) test binaries — a typo, or you passed the FILE basename instead of the gtest suite-or-name substring. Nothing was verified; treating as FAILURE (not a false green)."
     # Suggest what they probably meant. Suite names are area-prefixed and
     # abbreviated, so they routinely differ from the FILE name that inspired
@@ -884,6 +919,7 @@ for f in "$@"; do
     continue
   fi
   f_ran=0; f_rc=0
+  [ "$enum_failed" -eq 0 ] || f_rc=1
   while read -r bin want; do
     [ -n "$bin" ] || continue
     echo "-- $(basename "$bin"): $want matching test(s) --"
@@ -911,6 +947,20 @@ for f in "$@"; do
       f_rc=1
     elif [ "$rc" -ne 0 ]; then
       f_rc=1
+    fi
+    # The SUMMARY is the truth about the ROWS, and it outranks the exit code.
+    # A summary that reports FAILED rows is a FAILURE even when the process
+    # exited 0: the exit code can be lost (a wrapper, a pipe, a shim that
+    # swallows the status), and then a red run would be reported green. The
+    # counts are the ones run_counts just read from the OUTER binary's own
+    # summary line (#11134), so this reads the same number the guard below
+    # compares with the enumeration.
+    if [ "$TRUSTED" -eq 1 ] && [ -n "$COUNTS" ]; then
+      read -r c_p c_f c_k c_t <<< "$COUNTS"
+      if [ "${c_f:-0}" -gt 0 ]; then
+        echo "agent_check: $(basename "$bin") reports $c_f FAILED row(s) in its summary — a failure, even if the exit code says 0." >&2
+        f_rc=1
+      fi
     fi
     rc_commit "$bin"
     cat "$blog" >> "$log"

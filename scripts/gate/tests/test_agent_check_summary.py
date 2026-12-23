@@ -84,6 +84,11 @@ SCRATCH = WORKTREE / "scratch" / "test_agent_check_summary"
 #               all that is left.  The pre-fix merge counted the children's
 #               rows and the cut-short run passed unnoticed.
 #   fail        one row FAILS, and the binary exits 1.
+#   failzero    one row FAILS, the summary says so, and the binary exits 0:
+#               the shape a LOST exit code produces.
+#   enumfail    the ENUMERATION exits 3 (a missing shared library): the
+#               binary's rows can neither be counted nor run.
+#   hang        the binary never returns: the shard TIMES OUT.
 #   bogus       the summary claims MORE rows than the binary has: the shape
 #               #11134 quotes ("276 passed, 0 failed, 274 total"). The counts
 #               do not add up, so the run must fail loudly.
@@ -108,11 +113,18 @@ TESTS="$2"
 TOTAL="$3"
 FILT="\${BEZEL_TEST_FILTER:-}"
 if [ -n "\${BEZEL_TEST_ENUMERATE:-}" ]; then
+  if [ "\$MODE" = enumfail ] && [ -n "\${FAKE_ENUM_FAIL:-}" ]; then
+    echo "error while loading shared libraries: libfake.so: cannot open shared object file" >&2
+    exit 3
+  fi
   for t in \$TESTS; do
     case "\$t" in *"\$FILT"*) echo "fake_suite.\$t" ;; esac
   done
   exit 0
 fi
+case "\$MODE" in
+  hang) exec sleep 600 ;;
+esac
 shardc="\${BEZEL_SHARD_COUNT:-1}"
 shardi="\${BEZEL_SHARD_INDEX:-0}"
 all=0; mine=0; idx=0; failed=0
@@ -121,7 +133,7 @@ for t in \$TESTS; do
   all=\$((all+1))
   if [ \$((idx % shardc)) -eq "\$shardi" ]; then
     echo "[ RUN      ] fake_suite.\$t"
-    if [ "\$MODE" = fail ] && [ \$failed -eq 0 ]; then
+    if { [ "\$MODE" = fail ] || [ "\$MODE" = failzero ]; } && [ \$failed -eq 0 ]; then
       echo "[  FAILED  ] fake_suite.\$t"
       failed=1
     else
@@ -144,6 +156,11 @@ passed=\$mine
 printf '\n%s passed, %s failed' "\$passed" "\$failed"
 [ "\$k" -gt 0 ] && printf ', %s filtered' "\$k"
 printf ', %s total\n' "\$TOTAL"
+# The failzero mode: a row FAILS, the summary says so, and the process still
+# exits 0 -- the shape a LOST exit code produces.
+case "\$MODE" in
+  failzero) exit 0 ;;
+esac
 [ \$failed -eq 0 ] || exit 1
 exit 0
 EOF
@@ -300,6 +317,62 @@ class AgentCheckSummaryTest(unittest.TestCase):
                             "counts that do not add up must never be green:\n%s%s"
                             % (r.stdout, r.stderr))
         self.assertIn("does not add up", r.stdout + r.stderr, r.stdout + r.stderr)
+
+    # --- the follow-up rows (rv-minimax-A findings A, B and C) ------------
+    def test_a_hanging_shard_is_reported_as_a_timeout(self):
+        """FINDING A: a hang must be reported as a TIMEOUT, not as a crash.
+
+        The sharded path ran `run_counts ... || rc=1`, and a shard that timed
+        out has NO summary line, so run_counts failed and the 124 was
+        OVERWRITTEN by a 1: the run stayed red, but it was reported as a
+        crash/abort and the "timed out after Ns (exit 124)" line was lost.
+        """
+        self.env["BEZEL_GTEST_TIMEOUT"] = "5"
+        self.publish(mode_a="hang")
+        r = self.ac("--use-shared", "HEAD", "fakea", timeout=180)
+        self.assertNotEqual(r.returncode, 0,
+                            "a hang must never be green:\n%s%s" % (r.stdout, r.stderr))
+        self.assertIn("timed out after 5s (exit 124)", r.stdout + r.stderr,
+                      "the timeout verdict was lost:\n%s%s" % (r.stdout, r.stderr))
+
+    def test_a_failed_enumeration_is_a_failure(self):
+        """FINDING B: a binary that cannot be enumerated is NOT a 0-match.
+
+        `binaries_matching` read the enumeration through `| grep -c .`, so the
+        enumeration's exit status was grep's and the failure vanished: the
+        binary was dropped, and the filter was GREEN because the OTHER binary
+        matched -- while the rows of the binary that could not be enumerated
+        were never run and never counted.
+        """
+        self.publish(mode_a="enumfail")
+        # The enumeration fails only NOW: the publish step verifies the
+        # binaries by enumerating them, so the failure is switched on after
+        # the build was published.
+        self.env["FAKE_ENUM_FAIL"] = "1"
+        r = self.ac("--use-shared", "HEAD", "fake")
+        self.assertNotEqual(r.returncode, 0,
+                            "a failed enumeration must never be green:\n%s%s"
+                            % (r.stdout, r.stderr))
+        self.assertIn("ENUMERATION FAILED", r.stdout + r.stderr,
+                      "the failed enumeration must be loud:\n%s%s"
+                      % (r.stdout, r.stderr))
+        self.assertIn("had failures", r.stdout, r.stdout)
+
+    def test_a_summary_with_failed_rows_is_a_failure_with_exit_zero(self):
+        """FINDING C: the summary outranks the exit code.
+
+        A summary that reports FAILED rows is a failure even when the process
+        exits 0: the exit code can be lost (a wrapper, a pipe, a shim), and
+        then a red run is reported green.
+        """
+        self.publish(mode_a="failzero")
+        r = self.ac("--use-shared", "HEAD", "fakea")
+        self.assertNotEqual(r.returncode, 0,
+                            "a summary with failed rows must never be green:\n%s%s"
+                            % (r.stdout, r.stderr))
+        self.assertIn("2 passed, 2 failed, 4 total", r.stdout,
+                      "the summary must still count the failed rows:\n%s" % r.stdout)
+        self.assertNotIn("CUT SHORT", r.stdout, r.stdout)
 
     # --- the CONTROLS (the same verdict before and after the fix) -----------
     def test_nested_summary_in_the_unsharded_path(self):
