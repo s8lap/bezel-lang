@@ -119,6 +119,13 @@ const StdlibValueType* stdlibValueType(const TypeRef* rt) {
     return nullptr;
 }
 
+// §37.8's runtime-managed set in the shape a BUILT-IN takes in a TYPE
+// position — `Type`, the interned, immutable type-identity token — is read
+// by `isRuntimeManagedBuiltinReference` at the end of this file: the ONE
+// classification that §30.14 (sendable) and §35.4 (a choice payload that
+// carries a borrow) both read, so the two cannot disagree about one type
+// (#11151).
+
 // fix #10040 (§9.7 / §30.14, v0.361): is `rt` a REFERENCE TYPE — a class or
 // an interface — in the DECLARATION-LESS shape a BUILT-IN takes in a TYPE
 // position?
@@ -159,7 +166,7 @@ bool isDeclarationlessBuiltinReferenceType(const TypeRef* rt) {
     // A record of the standard library is a value type, not a reference type.
     if (isStdlibValueType(rt)) return false;
     // §28.9: `Type` is runtime-managed — a shared reference, never a borrow.
-    if (rt->headName() == "Type") return false;
+    if (isRuntimeManagedBuiltinReference(rt)) return false;
     // Every other declaration-less builtin is a CLASS or an INTERFACE.
     return true;
 }
@@ -619,6 +626,19 @@ bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
 
     // Named types:
     if (rt->kind == TypeRef::Kind::Named) {
+        // stdlib §2.13 / §37.8 / §30.14: `Type` — the runtime type-identity
+        // token — is sendable: a shared, immutable reference that crosses a
+        // domain boundary as a shared reference ("`string` and `Type` are
+        // sendable; each crosses as a shared reference, which is safe because
+        // both are immutable", §30.14).
+        //
+        // The reading is SHAPE-INDEPENDENT: the local spelling of the token
+        // and the IMPORTED one (whose name travels in `importedName` and has
+        // no AST node at all) are one type, and §2.2 / #10115's rule is that
+        // one type cannot answer two ways. The `bname` block below reads the
+        // AST leg only, so the answer lives here.
+        if (isRuntimeManagedBuiltinReference(rt)) return true;
+
         // #10002: the standard library's own records take the value-type rule
         // above, not a statement of their stdlib section.
         if (const StdlibValueType* row = stdlibValueType(rt)) {
@@ -870,11 +890,6 @@ bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
             // Stopwatch has never had an entry here and fell through to this
             // function's "conservatively not sendable" default. per §30.14
             if (bname == "Stopwatch")
-                return true;
-
-            // stdlib §2.13: Type is sendable — shared reference across domains
-            // (§30.14: interned immutable; crosses as a shared reference, like string).
-            if (bname == "Type")
                 return true;
 
             // stdlib §4.14: OwningBuffer<T> is sendable iff its element type is
@@ -1625,6 +1640,31 @@ bool crossesDomainAsClass(const TypeRef* rt) {
 
 bool isStdlibValueType(const TypeRef* rt) {
     return stdlibValueType(rt) != nullptr;
+}
+
+// §37.8's runtime-managed set in the shape a BUILT-IN takes in a TYPE
+// position: `Type` — the interned, immutable type-identity token. (`string`
+// is a primitive and a function value is a Function ref, so neither is a
+// Named built-in and neither reaches here.)
+//
+// §30.14: "`string` and `Type` are sendable; each crosses as a shared
+// reference, which is safe because both are immutable". §9.7 / §35.4: a
+// field or a choice payload of that type carries no borrow and is
+// classification-neutral — "runtime-managed values have unbounded lifetime
+// by construction".
+//
+// The name is read the #10115 way — `headName()` — so the LOCAL spelling
+// (a type position's AST node) and the IMPORTED one (an `importedName`,
+// with no AST at all) are one type and cannot answer differently.
+bool isRuntimeManagedBuiltinReference(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    // A user-declared type carries its own `TypeDecl` — the caller reads it
+    // (§2.2: a user declaration wins the bare name).
+    if (rt->declaration) return false;
+    // A type PARAMETER: its substitution decides (§3.6 rule 2) — and a
+    // parameter NAMED `Type` is a parameter, not the token.
+    if (rt->isResolvedTypeParam()) return false;
+    return rt->headName() == "Type";
 }
 
 std::optional<StdlibValueHolds> stdlibValueHolds(const TypeRef* rt) {

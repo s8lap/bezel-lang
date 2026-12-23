@@ -2202,13 +2202,31 @@ bool payloadFieldTypeIsBorrowCarrying(
     }
     switch (ft->kind) {
         case sema::TypeRef::Kind::Named: {
-            // A built-in class, or a parameter that nothing here resolves: no
-            // env, or a still-generic use whose substituted type is itself a
-            // bare parameter. The latter keeps the conservative reading: it
-            // MIGHT carry a borrow (the documented uninstantiated-template
-            // posture, which per-instantiation reclassification can only
-            // RELAX).
-            if (!ft->declaration) return true;
+            if (!ft->declaration) {
+                // §37.8 / §35.4 rule 3 / §9.7 (v0.375): a payload whose
+                // declared type is a RUNTIME-MANAGED reference type (`Type`)
+                // is classification-neutral: it holds no borrow ("runtime-
+                // managed values have unbounded lifetime by construction",
+                // §9.7), so it neither makes the choice hold borrows (§35.4)
+                // nor bars it from being sendable (§35.12). §35.4 says so
+                // of the runtime-managed set in as many words: "Payloads
+                // whose declared types are runtime-managed reference types
+                // (`string`, `Type`, function types) are classification-
+                // neutral — and neutral for holds-borrows".
+                //
+                // The reading is the ONE both walks share — the §30.14
+                // sendability rule and this §35.4 walk — so the payload's
+                // own sendability and its borrow-carrying cannot disagree
+                // about the same type (#11090's mechanism, extended).
+                if (sema::isRuntimeManagedBuiltinReference(ft)) return false;
+                // A built-in class, or a parameter that nothing here
+                // resolves: no env, or a still-generic use whose
+                // substituted type is itself a bare parameter. The latter
+                // keeps the conservative reading: it MIGHT carry a borrow
+                // (the documented uninstantiated-template posture, which
+                // per-instantiation reclassification can only RELAX).
+                return true;
+            }
             if (ft->declaration->kind == ast::TypeDeclKind::Class ||
                 ft->declaration->kind == ast::TypeDeclKind::Interface)
                 return true;

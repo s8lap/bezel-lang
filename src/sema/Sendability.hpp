@@ -108,6 +108,16 @@ bool isDeclarationlessBuiltinClassType(const TypeRef* rt);
 // not, though the kind of its compiler-made symbol reads `Class` (#8591).
 bool crossesDomainAsClass(const TypeRef* rt);
 
+// §37.8's runtime-managed set in the shape a BUILT-IN takes in a TYPE
+// position: `Type` — the interned, immutable type-identity token. §30.14:
+// "`string` and `Type` are sendable"; §9.7 / §35.4: a field or a choice
+// payload of that type carries no borrow and is classification-neutral.
+//
+// The one classification that §30.14 (sendable) and §35.4 (a choice payload
+// that carries a borrow, #11151) both read, and it is shape-independent: the
+// local spelling of the token and the imported one answer alike.
+bool isRuntimeManagedBuiltinReference(const TypeRef* rt);
+
 // Is `rt` a RECORD the standard library declares (`DateTime`, `Range<T>`,
 // `Ptr<T>`, `DictionaryEntry<K, V>`, a span view, …)? §30.14's value-type rule
 // classifies it; `isSendableType` gives the answer. Wider than
