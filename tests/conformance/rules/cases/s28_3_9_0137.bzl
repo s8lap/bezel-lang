@@ -6,6 +6,7 @@
 //! cites: 28.3.9, 28.3.1
 //! expect: reject
 //! diagnostic: `c`
+//! issue: 11182
 module Conf;
 
 public sealed class Conn(name: string)

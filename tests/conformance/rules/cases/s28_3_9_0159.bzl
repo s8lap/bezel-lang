@@ -6,6 +6,7 @@
 //!   completed `Join()` or when the scope ends
 //! cites: 28.3.9, 28.3.1
 //! expect: accept
+//! issue: 11182
 module Conf;
 
 public sealed class Box

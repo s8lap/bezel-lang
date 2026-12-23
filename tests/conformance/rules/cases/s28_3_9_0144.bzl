@@ -5,6 +5,7 @@
 //! rule: by being in the collection when a call handed it over
 //! cites: 28.3.9, 28.3.1
 //! expect: accept
+//! issue: 11182
 module Conf;
 
 public sealed class Conn(name: string)

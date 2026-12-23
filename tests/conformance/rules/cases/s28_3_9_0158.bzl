@@ -7,6 +7,7 @@
 //! cites: 28.3.9, 28.3.1
 //! expect: reject
 //! diagnostic: `h.F`
+//! issue: 11182
 module Conf;
 
 public sealed class Box

@@ -4,10 +4,11 @@
 //! title: under the report mode, a transfer out of an object lent to a running task reports
 //! rule: a transfer of `move h.F` is not rejected, since only the callee shows whether its task uses the
 //!   value of `h.F`. The trust-admission report names such a transfer
-//! cites: 28.3.9, 28.3.1
+//! cites: 28.3.9, 28.3.12
 //! expect: warn
 //! flags: --report-trust-admissions
 //! diagnostic: trust
+//! issue: 11182
 module Conf;
 
 public sealed class Box

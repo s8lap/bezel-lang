@@ -17018,7 +17018,7 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 - **Function values** (spec §27.1.1, §27.6). A value or a reference whose result is lent is not usable where the target's return is mint-announcing.
 - **Move-only arguments** (spec §28.3.5). One contributes the borrows it carries whether or not the parameter is spelled `owned`.
 
-**A value may not be transferred while a task started over it may still be running (2026-12-23).** [Proposal 0221](proposals/0221-pending-tasks-in-the-consume-site-freeze.md). Until now `using var t := Show(a); using var s := Domain.Spawn(Serve, move a);` compiled, and the two domains could use `a` at the same time.
+**A value may not be transferred while a task started over it may still be running (2026-12-23).** [Proposal 0221](proposals/0221-pending-tasks-in-the-consume-site-freeze.md). ([#11182](https://github.com/s8lap/bezel-lang/issues/11182).) Until now `using var t := Show(a); using var s := Domain.Spawn(Serve, move a);` compiled, and the two domains could use `a` at the same time.
 
 - **Pending tasks** (spec §28.3.9, a new rule; K4.3, K5.1, K5.5, K6.4; §28.3.8 *Reach*; §28.3.12 clause 5; §28.14; §30.1; §30.14; Appendix C). A task that the body starts counts as a live local borrow at a transfer until it has certainly settled: by an `await`, a completed `Wait()` or read of `Result`, either of these on a `Task.WhenAll` over it, a `Task.WhenEach` loop that runs to its end, or a completed `Join()` of its `TaskScope`. A `move` into a local and a store into an unfrozen owned field stay admitted, and so do a disposal and an overwrite.
 - **What is not rejected:** a transfer where the body does not show that the task holds the value, which the trust-admission report names, and a task that the body does not see, such as one that a callee starts and abandons. The rule lists them. They stay under the frame-held clause (K4.3).
@@ -17041,7 +17041,7 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
   Behaviour: none. The checks change no generated code.
 
-  Spec-ahead-of-impl: both rules, and the `case` arm (#3054, #11171).
+  Spec-ahead-of-impl: #11182 (pending tasks), #3054 (static results), #11171 (the `case` arm).
 
   Rule corpus: `s28_3_0001`, `s28_3_6_9715`, `s9_7_0019` and `s9_7_0021` stated the old return rule and are changed. Twenty cases declared a static method that no revision admitted, or one that hid the rule under test, and are repaired. `s28_5_9201` stored a borrow-carrying record in a field's collection, which §9.7 rejects ([#11180](https://github.com/s8lap/bezel-lang/issues/11180)); it stores the null-source form now. New, unclassified: `s28_3_9_0129`–`0163`, `s28_3_6_0001`–`0016`, `s19_2_0371`–`0374`, `s9_7_0371`, `s27_1_1_0371` and `s27_6_0371`. The manifest and the coverage matrix are regenerated.
 

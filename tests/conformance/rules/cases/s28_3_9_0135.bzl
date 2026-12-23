@@ -5,6 +5,7 @@
 //! rule: An overwrite (K5.2), a disposal, a discard and a `throw` are not affected
 //! cites: 28.3.9, 28.3.1
 //! expect: accept
+//! issue: 11182
 module Conf;
 
 public sealed class Conn(name: string)
