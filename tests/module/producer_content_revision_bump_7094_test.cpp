@@ -143,8 +143,12 @@ const char* kLocalSrc =
 // order — the slot layout an importer reproduces from the metadata is
 // importer-visible codegen ABI), so the loader's "expected" side moved once
 // more. The forged artifact still says 3.
+//
+// fixes #11110, #11111, #11112 and #11122 (§2.8.3, v0.370) bumped the stamp
+// 7 -> 8 (type references carry the identity of their declaration). The
+// forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 7)";
+const char* kStampMismatchPair = "(got 3, expected 8)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

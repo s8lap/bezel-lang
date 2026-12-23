@@ -373,7 +373,13 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // #10785 would reconstruct the class WITHOUT the hidden virtuals, compute
 // the OLD (short) slot list, and dispatch every later virtual call to the
 // WRONG slot — the silent wrong-value mix the stamp exists to prevent.
-inline constexpr std::uint32_t kProducerContentRevision = 7;
+// fixes #11110, #11111, #11112 and #11122 (§2.8.3 rules 1, 3 and 4, v0.370)
+// bumped 7 -> 8: a type reference now carries the module of its declaration,
+// an interface carries the unexported types that it refers to, and a boxed
+// value built-in has one type identity in the program. Under the old stamp a
+// consumer and a dependency from two compilers disagree on layouts and type
+// identities (heap corruption, or `is Guid` answering false).
+inline constexpr std::uint32_t kProducerContentRevision = 8;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
