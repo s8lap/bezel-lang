@@ -5919,6 +5919,18 @@ struct StringEscapeWalker {
     // every other walk is bit-identical.
     bool ignoreBareReturn_ = false;
     bool sawIgnoredBareReturn_ = false;
+    // #11050 (§27.5, §28.9, v0.368): the capture cell of the tracked local owns
+    // the string it holds, so a read that a lambda body makes of it is as safe
+    // as one of the frame. An async lambda's is not: its body can still run
+    // after the frame's last write. Set only for an inline `out var` recipient
+    // (outVarStringReleaseEligible), whose verdict lowerLambda reads.
+    bool cellOwnsCapture_ = false;
+    bool sawCapture_ = false;  // a lambda body names the tracked local
+    // The same, where the lambda sits in a loop that the recipient is declared
+    // outside of: each pass boxes the one variable in a cell of its own.
+    bool sawCapturePerPass_ = false;
+    int frameLoops_ = 0;  // loops of the frame around the walk's position
+    int introLoops_ = 0;  // the same at `outVarIntroSite`
     // FINDING [1] / §28.9 / §28.3: true while walking inside a lambda body. A
     // closure's heap env block captures (borrows) the target local and outlives
     // the producing scope (§28.9: the closure value itself is runtime-managed,
@@ -6964,14 +6976,31 @@ struct StringEscapeWalker {
     std::unordered_map<std::string_view, const sema::TypeRef*> localTypes_;
 
     bool isTargetIdent(const ast::Expr* e) {
-        if (outVarIntroSite && static_cast<const void*>(e) == outVarIntroSite)
+        if (outVarIntroSite && static_cast<const void*>(e) == outVarIntroSite) {
+            introLoops_ = frameLoops_;
             return false;
+        }
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
         if (!id) return false;
         if (targetSym) return ctx.exprSymbol(*id) == targetSym;  // fix #5253
         auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx.exprSymbol(*id));
-        return loc && loc->decl &&
-               static_cast<const void*>(loc->decl) == target;
+        const bool isTarget = loc && loc->decl &&
+                              static_cast<const void*>(loc->decl) == target;
+        if (isTarget && inLambda) {
+            sawCapture_ = true;
+            if (frameLoops_ > introLoops_) sawCapturePerPass_ = true;
+        }
+        return isTarget;
+    }
+
+    // §17.8: `x!` is `x`. In a string walk the tracked local under `!` reaches
+    // the consumer as the same borrowed `string` the bare name does, and a
+    // `string?` local reaches a `string` position in no other way.
+    bool isTargetString(const ast::Expr* e) {
+        if (stringReleaseMode)
+            while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+                e = pb->operand.get();
+        return isTargetIdent(e);
     }
 
     // fix #10177 (§28.9 / §28.11, v0.361): the members of a built-in
@@ -8367,7 +8396,7 @@ struct StringEscapeWalker {
             if ((stringReleaseMode || borrowingArrayMode) && ms &&
                 !calleeReturnMayAliasArgUnretained &&
                 a.modifier.empty() && fi < ms->params.size() &&
-                (isTargetIdent(a.value.get()) ||
+                (isTargetString(a.value.get()) ||
                  (stringReleaseMode &&
                   isTargetIdentThroughAs(a.value.get())) ||
                  isTargetThroughAsString(a.value.get()))) {
@@ -8386,7 +8415,7 @@ struct StringEscapeWalker {
                     // `<target> as string` (fix #8307) at a plain formal that
                     // is not `Object`/interface-typed is the bare string
                     // local's case: the callee holds the string discipline.
-                    else if (isTargetIdent(a.value.get()) ||
+                    else if (isTargetString(a.value.get()) ||
                              isTargetThroughAsString(a.value.get()))
                         safeArg = true;
                 } else if (ps && ps->modifier.empty() && tFormalString &&
@@ -8768,7 +8797,7 @@ struct StringEscapeWalker {
             // §32.6, #2222
             if (!safeArg && stringReleaseMode && xd &&
                 a.modifier.empty() && a.name.empty() &&
-                i < xd->params.size() && isTargetIdent(a.value.get())) {
+                i < xd->params.size() && isTargetString(a.value.get())) {
                 auto* ps =
                     dynamic_cast<sema::ParameterSymbol*>(xd->params[i]);
                 if (ps && ps->modifier.empty()) safeArg = true;
@@ -8777,7 +8806,7 @@ struct StringEscapeWalker {
             // string slot is non-escaping (the retaining builder owns a +1).
             if (!safeArg && a.modifier.empty() && a.name.empty() &&
                 isStringBuilderRetainingStringArg(callee, i) &&
-                (isTargetIdent(a.value.get()) ||
+                (isTargetString(a.value.get()) ||
                  isTargetThroughAsString(a.value.get())))  // fix #8307
                 safeArg = true;
             // #1994: a string local passed to Console.Write/WriteLine (or the
@@ -8795,7 +8824,7 @@ struct StringEscapeWalker {
             // alone left those spellings an escape (a leak per call).
             if (!safeArg && stringReleaseMode && a.modifier.empty() &&
                 a.name.empty() && isConsoleNonRetainingStringArg(callee, i) &&
-                (isTargetIdent(a.value.get()) ||
+                (isTargetString(a.value.get()) ||
                  isTargetThroughAliasWrappers(a.value.get())))
                 safeArg = true;
             // fix #7741 (stdlib §9.6, v0.353; spec §28.3.4 *Producers*,
@@ -8828,7 +8857,7 @@ struct StringEscapeWalker {
             // are collection backings, and no test asserts a string-argument
             // relaxation for them.
             if (!safeArg && stringReleaseMode && a.modifier.empty() &&
-                isTargetIdent(a.value.get()) &&
+                isTargetString(a.value.get()) &&
                 isBuiltinReaderStringArg(callee, i, a.name, a.value.get(), ctx))
                 safeArg = true;
             // fix-forward #3862 (review r42-rev-m10-3862, FINDING 1): a string
@@ -8877,7 +8906,7 @@ struct StringEscapeWalker {
             // are collection backings, and no test asserts a string-argument
             // relaxation for them.
             if (!safeArg && stringReleaseMode && a.modifier.empty() &&
-                isTargetIdent(a.value.get()) &&
+                isTargetString(a.value.get()) &&
                 (a.name.empty() || a.name == "name") &&
                 compilerProvidedEnumMemberKind(ctx, callee) ==
                     CompilerProvidedEnumMember::FromNameOrNull)
@@ -9009,7 +9038,7 @@ struct StringEscapeWalker {
             if (!safeArg && stringReleaseMode && !a.isDiscard &&
                 a.modifier == "out" && a.name.empty() &&
                 isTargetIdent(a.value.get()) &&
-                isBuiltinTryOutStringSlot(callee, i, ctx))
+                builtinTryOutString(callee, i, ctx) != TryOutString::None)
                 safeArg = true;
             // fix #5275 (§22.3 / §28.9, v0.313): the `ref` sibling of the #3304
             // arm above, and the answer to the objection that arm records
@@ -9055,7 +9084,7 @@ struct StringEscapeWalker {
             // arm above) still falls through to the conservative escape.
             if (!safeArg && dictMethodStrKeySafe && i == 0 &&
                 a.modifier.empty() && a.name.empty() && !a.isDiscard &&
-                isTargetIdent(a.value.get()))
+                isTargetString(a.value.get()))
                 safeArg = true;
             // fix #10177 (§28.9 / §28.11, v0.361): the DICTIONARY VALUE-SLOT
             // store's VALUE argument, for a RECORD value — the call-form twin
@@ -10094,8 +10123,9 @@ struct StringEscapeWalker {
             // so every other reuse of this walker keeps FINDING [1].
             if (isTargetIdent(id) &&
                 (!safeRead ||
-                 (inLambda && !(lambdaReadLiftArmed() &&
-                                lambdaValueReads.count(id) != 0) &&
+                 (inLambda && !(cellOwnsCapture_ && asyncLambdaDepth == 0) &&
+                  !(lambdaReadLiftArmed() &&
+                    lambdaValueReads.count(id) != 0) &&
                   !(dictEntryKeyReassignMode && captureNonEscaping &&
                     (*captureNonEscaping)(target)))))
                 escaped = true;
@@ -10552,7 +10582,7 @@ struct StringEscapeWalker {
                 const ast::CallArgument& ia = ix->indices[k];
                 if (idxPs && k < idxPs->indexerParams.size() &&
                     ia.modifier.empty() && ia.name.empty() && !ia.isDiscard &&
-                    isTargetIdent(ia.value.get())) {
+                    isTargetString(ia.value.get())) {
                     auto* pp = dynamic_cast<sema::ParameterSymbol*>(
                         idxPs->indexerParams[k]);
                     if (pp && pp->modifier.empty()) safeIdx = true;
@@ -10585,7 +10615,7 @@ struct StringEscapeWalker {
                 // reached.
                 if (!safeIdx && dictStrKeySafe && k == 0 &&
                     ia.modifier.empty() && ia.name.empty() && !ia.isDiscard &&
-                    isTargetIdent(ia.value.get()))
+                    isTargetString(ia.value.get()))
                     safeIdx = true;
                 expr(ix->indices[k].value.get(), safeIdx);
             }
@@ -11284,7 +11314,7 @@ struct StringEscapeWalker {
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
             // fix #9712 (§28.9, §27.5, v0.360): see ignoreBareReturn_.
             if (ignoreBareReturn_ && !inLambda && r->value &&
-                isTargetIdent(r->value.get())) {
+                isTargetString(r->value.get())) {
                 sawIgnoredBareReturn_ = true;
                 return;
             }
@@ -12499,6 +12529,9 @@ struct StringEscapeWalker {
             return;
         }
         if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
+            // The condition runs once per pass, as the body does.
+            const int savedLoops = frameLoops_;
+            if (!inLambda) ++frameLoops_;
             expr(ws->condition.get(), /*safeRead=*/true);
             // fix #4068: in pathSensitiveBranchMode, a while-loop body might
             // iterate zero times — the local is then provably alive at the
@@ -12528,9 +12561,11 @@ struct StringEscapeWalker {
                 // since we cannot prove zero-iteration, conservatively mark
                 // escaped (matches pre-fix conservative behavior).
                 escaped = outerEscaped || bodyEscaped;
+                frameLoops_ = savedLoops;
                 return;
             }
             for (auto& b : ws->body) stmt(b.get());
+            frameLoops_ = savedLoops;
             return;
         }
         if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
@@ -12615,7 +12650,9 @@ struct StringEscapeWalker {
             } else
                 expr(fs->iterable.get(), /*safeRead=*/false);
             expr(fs->withExpr.get(), /*safeRead=*/false);
+            if (!inLambda) ++frameLoops_;
             for (auto& b : fs->body) stmt(b.get());
+            if (!inLambda) --frameLoops_;
             return;
         }
         if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
@@ -21911,11 +21948,12 @@ bool Emitter::closureParamReleaseEligible(
 // holds the introducing IdentifierExpr, and runs while the body is the pinned
 // one — asks for a verdict on exactly the one recipient it is about to slot.
 //
-// The walk itself is byte-for-byte the producer-candidate walk above: same
-// StringEscapeWalker, same four opt-ins. That is deliberate — the question is
-// identical ("does any use of this string-typed local outlive its scope?"), and
-// the ANSWER must stay identical as those relaxations evolve, so this must not
-// grow a private variant of them.
+// The walk itself is the producer-candidate walk above: same StringEscapeWalker,
+// same opt-ins, and the same reading of a bare `return` (#9712), which mints the
+// caller's reference while the slot keeps its own. That is deliberate — the
+// question is identical ("does any use of this string-typed local outlive its
+// scope?"), and the ANSWER must stay identical as those relaxations evolve, so
+// this must not grow a private variant of them.
 bool Emitter::outVarStringReleaseEligible(const ast::IdentifierExpr* id) {
     if (!id) return false;
     // fix #4044 (§22.4 / §28.9 / §30.1 / §30.6, v0.295): a pinned
@@ -21946,6 +21984,8 @@ bool Emitter::outVarStringReleaseEligible(const ast::IdentifierExpr* id) {
                 return objectFormalArgNonEscaping(callee, i);
             };
     w.objectFormalNonEscaping = &objectFormalNonEscaping;
+    w.ignoreBareReturn_ = true;  // #11050: the return arm mints
+    w.cellOwnsCapture_ = isNullableStringExprType(*id);
     if (stringReleaseAnalyzedExpr_) {
         w.expr(stringReleaseAnalyzedExpr_, /*safeRead=*/false);
     } else {
@@ -21954,6 +21994,13 @@ bool Emitter::outVarStringReleaseEligible(const ast::IdentifierExpr* id) {
             if (w.escaped) break;
         }
     }
+    // An async body completes its task with the captured string itself (#9759).
+    if (smStateStruct_ && w.sawCapture_ && w.sawIgnoredBareReturn_) return false;
+    // One reference cannot serve the cells of several passes (§27.5). A local
+    // declared outside every loop has one cell (#9737).
+    if (w.sawCapturePerPass_ &&
+        (w.introLoops_ > 0 || !loopStack_.empty() || smStateStruct_))
+        return false;
     return !w.escaped;
 }
 

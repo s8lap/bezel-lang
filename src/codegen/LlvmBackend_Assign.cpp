@@ -22194,9 +22194,9 @@ llvm::Value* Emitter::resolveBuiltinOutArg(
 // string?` local that slot OWNS a reference (armStringLocalRefcount's bind-time
 // retain, released at scope end), so the scope-end release dropped the
 // table's reference and the table's own release then aborted with "refcount
-// over-release (string)". The inline `out var v` spelling was balanced only
-// because its slot owns nothing (registerOutVarStringRelease's gate 1 declines
-// a builtin callee) and gets no scope-end release. The transferring siblings
+// over-release (string)". The inline `out var v` spelling kept a slot
+// that owned nothing until #11050: the table's release freed the string the
+// recipient still named. The transferring siblings
 // (`TryPop`, `TryDequeue`) were balanced for the new value, which carries the
 // collection's moved reference, but leaked the displaced one.
 //
@@ -22224,10 +22224,18 @@ bool Emitter::tryOutTargetOwnsStringRef(const ast::Expr& target) {
 llvm::Value* Emitter::beginTryOutStringWrite(
     const ast::CallArgument& a, llvm::Value* outAddr, llvm::Type* outTy,
     const std::vector<AccessorRefArg>& sink) {
-    if (a.isDiscard || !a.value || a.modifier != "out") return nullptr;
+    if (a.isDiscard || !a.value) return nullptr;
     if (!outAddr || !outTy || !outTy->isPointerTy() || !sink.empty())
         return nullptr;
-    if (!tryOutTargetOwnsStringRef(*a.value)) return nullptr;
+    if (a.modifier == "out var") {
+        if (!isStringExprType(*a.value)) return nullptr;
+        // #11050 (§28.9, v0.368): the recipient takes its reference in any case. A slot
+        // that nothing releases gives none back for the value it displaces.
+        if (!stringReleaseEligible_.count(static_cast<const void*>(a.value.get())))
+            return llvm::ConstantPointerNull::get(ptrTy());
+    } else if (a.modifier != "out" || !tryOutTargetOwnsStringRef(*a.value)) {
+        return nullptr;
+    }
     return builder_.CreateLoad(ptrTy(), outAddr, "tryout.str.old");
 }
 

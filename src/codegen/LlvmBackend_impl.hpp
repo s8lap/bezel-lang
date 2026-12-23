@@ -475,6 +475,11 @@ inline bool isBuiltinDictionaryTypeRef(const sema::TypeRef* rt) {
     return common::isDictionaryName(rt->headName());
 }
 
+// What a builtin `Try*` call does with the string it writes to its `out` slot:
+// `Read` leaves the collection its reference, so the recipient takes one of its
+// own; `Removed` moves the collection's reference into the recipient.
+enum class TryOutString { None, Read, Removed };
+
 // fix #8268 (stdlib §4.8 / §4.11; spec §22.3, §28.9, v0.355): is argument
 // `i` of the call whose callee is `callee` the `out` slot of a builtin
 // collection `Try*` whose out-write Emitter::beginTryOutStringWrite /
@@ -487,14 +492,16 @@ inline bool isBuiltinDictionaryTypeRef(const sema::TypeRef* rt) {
 // exactly the receivers the Calls.cpp TryGetValue (`isDict` block) and
 // Stack/Queue `Try*` arms, and the Calls3.cpp `TryReceive` arm, lower. Shared by
 // the StringEscapeWalker, which may then treat a pre-declared string local
-// named there as written-and-balanced rather than escaped.
-inline bool isBuiltinTryOutStringSlot(const ast::Expr* callee, std::size_t i,
-                                      const sema::SemaContext& ctx) {
+// named there as written-and-balanced rather than escaped, and by
+// ensureOutVarSlots for an inline recipient (#11050).
+inline TryOutString builtinTryOutString(const ast::Expr* callee, std::size_t i,
+                                        const sema::SemaContext& ctx) {
+    using enum TryOutString;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
-    if (!ma || !ma->target) return false;
+    if (!ma || !ma->target) return None;
     const sema::TypeRef* rt = ctx.exprType(*ma->target);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-        return false;
+        return None;
     auto isStringArg = [&](std::size_t g) {
         const sema::TypeRef* a =
             g < rt->genericArgs.size() ? rt->genericArgs[g] : nullptr;
@@ -503,18 +510,19 @@ inline bool isBuiltinTryOutStringSlot(const ast::Expr* callee, std::size_t i,
     };
     const std::string_view head = rt->headName();
     if (common::isDictionaryName(head))
-        return ma->member == "TryGetValue" && i == 1 && isStringArg(1);
-    if (head == "Stack" || head == "Queue")
-        return i == 0 && isStringArg(0) &&
-               (ma->member == "TryPeek" ||
-                (head == "Stack" ? ma->member == "TryPop"
-                                 : ma->member == "TryDequeue"));
+        return ma->member == "TryGetValue" && i == 1 && isStringArg(1) ? Read
+                                                                       : None;
+    if (i != 0 || !isStringArg(0)) return None;
+    if (head == "Stack" || head == "Queue") {
+        if (ma->member == "TryPeek") return Read;
+        return ma->member == (head == "Stack" ? "TryPop" : "TryDequeue")
+                   ? Removed
+                   : None;
+    }
     // fix #10850 (§30.15, stdlib §6.9, v0.363): `Channel<string>.TryReceive`'s
     // item slot — a TRANSFERRING out, like `TryPop`: the channel's reference
     // moves into the recipient (tryLowerChannelAndDomainCall's TryReceive arm).
-    if (head == "Channel")
-        return ma->member == "TryReceive" && i == 0 && isStringArg(0);
-    return false;
+    return head == "Channel" && ma->member == "TryReceive" ? Removed : None;
 }
 
 // fix #4322 (§9.7 "Records and disposal" / §28.3 / §28.9, v0.298): does
@@ -19709,9 +19717,9 @@ private:
     std::unordered_set<const llvm::AllocaInst*> typeParamRefStringAliasHolders_;
     // fix #5253 (§22.3 / §28.9, v0.313): inline `out var` recipients (their
     // introducing IdentifierExpr) at a `string` / `string?` `out` formal of a
-    // compiled callee, in a pinned body — registerOutVarStringRelease /
-    // registerCtorOutVarStringRelease record them before their escape gate.
-    // The callee's out-store leaves such a slot owning one reference.
+    // compiled callee, or at a string slot of a builtin `Try*` (#11050), in
+    // a pinned body, whose slot owns one reference to whatever it holds, also
+    // after a later write (ownOutVarString).
     std::unordered_set<const void*> outVarOwnedStringRecipients_;
     // fix #2817 / §4.6 / §28.9 (v0.240): EVERY `var` string LocalDecl node the
     // last collectStringReleaseEligible walk ADMITTED as a candidate — producer,
@@ -19763,7 +19771,11 @@ private:
     // (ExprTypecheck_Exprs.cpp sets `lsym->decl = id` for the inline form), so
     // every later read of the recipient matches the walker's `isTargetIdent`.
     // The INTRODUCING occurrence itself is excluded (see `outVarIntroSite`):
-    // being the `out var` argument is the declaration, not a use.
+    // being the `out var` argument is the declaration, not a use. A bare
+    // `return` of the recipient is no escape: the return mints the caller's
+    // reference and the slot keeps its own (#11050; #9712 for a `var` local).
+    // Nor is a read by a lambda that is not async, for a `string?` recipient:
+    // lowerLambda gives the capture cell of a proven recipient its string.
     bool outVarStringReleaseEligible(const ast::IdentifierExpr* id);
     // #429: emit retain-or-transfer for a `var`-string local at bind time, and
     // arm its scope-end release. Returns true if it armed/handled the local's
@@ -24999,8 +25011,8 @@ private:
     // class one) — what ensureOutVarSlots gives an `out var` recipient (#1336).
     llvm::Type* tryOutNullableSlotTy(const sema::TypeRef* elem);
     // fix #8268 (stdlib §4.8 / §4.11; spec §22.3, §28.9, v0.355): the
-    // string refcount balance of a builtin collection `Try*` out-write into a
-    // PRE-DECLARED recipient. Such a write is §22.3's copy-out, an ordinary
+    // string refcount balance of a builtin collection `Try*` out-write into
+    // its recipient. Such a write is §22.3's copy-out, an ordinary
     // assignment to the recipient, so a recipient slot that owns an
     // independent reference for its value (the slots the assignment
     // statement's lowerStringFieldStore / lowerStringLocalReassign /
@@ -25013,7 +25025,9 @@ private:
     // and, for a BORROWING out (`TryGetValue`, `TryPeek`), retains the value
     // now in the slot; a TRANSFERRING out (`TryPop`, `TryDequeue`) already
     // moved the collection's reference into the slot. No-op on a null
-    // `oldVal`. Inline `out var` recipients and discards are never admitted.
+    // `oldVal`. An inline `out var` recipient always takes its reference
+    // (§28.9, v0.368; #11050); the value it displaces is released only when its slot is
+    // released at the scope end (ownOutVarString). A discard takes none.
     llvm::Value* beginTryOutStringWrite(const ast::CallArgument& a,
                                         llvm::Value* outAddr,
                                         llvm::Type* outTy,
@@ -26483,25 +26497,29 @@ private:
     // gate it applies (and why each is load-bearing) is documented at the
     // definition in LlvmBackend_Calls2.cpp; a no-op whenever any of them fails,
     // which leaves the pre-existing leak exactly as it was — the deliberate
-    // leak-over-UAF direction.
-    void registerOutVarStringRelease(const ast::IdentifierExpr& id,
+    // leak-over-UAF direction. Returns whether the release was registered.
+    bool registerOutVarStringRelease(const ast::IdentifierExpr& id,
                                      const sema::LocalSymbol* loc,
                                      const sema::MethodSymbol* ms,
                                      std::size_t pos, llvm::AllocaInst* slot);
 
-    // fix #8268 (stdlib §4.11; spec §22.4, §28.9, v0.355): the BUILTIN twin
-    // of `registerOutVarStringRelease`. `s.TryPop(out var v)` /
-    // `q.TryDequeue(out var v)` on a `Stack<string>` / `Queue<string>` MOVES
-    // the removed element's reference into the inline recipient, which then
-    // owns it — the same shape a user method's `out` string formal leaves —
-    // but gate 1 (no MethodSymbol) registered no scope-end release, so the
-    // moved reference leaked while the pre-declared spelling of the same call
-    // released it. Same gates 3/4/5 as the user-method form; TryPeek's and
-    // TryGetValue's out is a BORROW and registers nothing.
-    void registerBuiltinOutVarStringRelease(const ast::CallExpr& call,
-                                            const ast::IdentifierExpr& id,
-                                            std::size_t pos,
-                                            llvm::AllocaInst* slot);
+    // §22.4 / §28.9 (v0.368): the inline `out var` recipient `id` holds one
+    // reference to the string in `slot`, whoever filled it: a compiled callee,
+    // a builtin `Try*` call (#8268, #11050) or a constructor. The one tail of
+    // their registrations, with gates 3 to 5 (LlvmBackend_Calls2.cpp).
+    //
+    // When the escape walk proves that nothing outlives the scope without a
+    // reference of its own, the slot is a released string local like any other:
+    // released at its scope end, every write releases what it displaces, and a
+    // `return` mints the caller's reference (`stringReleaseEligible_`).
+    // Otherwise its reference is never given back: a leak, as for a declared
+    // local. `countUnproven`: the writes to an unproven recipient release what
+    // they displace all the same, as they always did for a compiled callee and
+    // a removing call. A reading call's do not: something that took no
+    // reference, a record for one (#8484), can still name the displaced string.
+    // Returns whether the release was registered.
+    bool ownOutVarString(const ast::IdentifierExpr& id, llvm::AllocaInst* slot,
+                         bool countUnproven = true);
 
     // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268): constructor analogue of
     // `registerOutVarStringRelease` (above) — same five gates, same Disposal

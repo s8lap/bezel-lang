@@ -3695,12 +3695,20 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // local's does in the same position: the env destructor's content
         // release is deferred to the recipient's own scope (the #3752 route,
         // which the recorded declaration depth now admits).
+        //
+        // #11050: a `string?` recipient released at its scope end moves too;
+        // its cell owns its content (nullableStringCellOwnedDecls_, below).
         bool outVarRefMovedIntoCell = false;
+        const bool outVarStringOwned =
+            declSym && isStringTypeRef(declSym->declType) &&
+            (!declSym->declType->nullable ||
+             (currentFn_ == stringReleaseEligibleFn_ &&
+              stringReleaseEligible_.count(static_cast<const void*>(decl))));
         if (!alreadyBoxed && !wasGuardedLocal &&
             !outVarDeclaredOutsideCaptureLoop && inlineOutVarSlots_.count(slot) &&
             declSym && declSym->declType &&
             (declSym->declType->kind == sema::TypeRef::Kind::Function ||
-             isStringTypeRefNonNull(declSym->declType)) &&
+             outVarStringOwned) &&
             slot->getAllocatedType()->isPointerTy()) {
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
             outVarRefMovedIntoCell = true;
@@ -3790,7 +3798,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             wcIt != whileCondOutVarEnclosingDepth_.end() &&
             !smStateStruct_ && wcIt->second > 0 &&
             wcIt->second <= disposeStack_.size()) {
-            const bool isStr = isStringTypeRefNonNull(declSym->declType);
+            const bool isStr = outVarStringOwned;
             whileCondMovedOutVars_[slot] = {newSlot, isStr};  // fix #9732
             auto& owner = disposeStack_[wcIt->second - 1];
             bool already = false;
@@ -4332,9 +4340,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // `refcount over-release (string)` on
         //     var s: string? := null; var f := lambda() => do s := t; end;
         //     f(); s := "x" + 2.ToString();
+        // An inline `out var` recipient whose slot is released at its scope end
+        // is such a local too (§22.4; #11050): the escape walk proved that no
+        // use needs the string longer than the frame and the cell do.
         // Declined, so the base stands: an unclassified local (its frame
         // writes are plain stores too), a loop, pattern or catch binding, an
-        // accessor `value`, and an inline-`out` recipient. A local the walk
+        // accessor `value`, and an unproven recipient. A local the walk
         // still releases at its own scope end (one a lambda only WRITES) is
         // admitted: that entry is rebound onto the cell holder and skipped
         // there (#9773), so the cell's accounting is the one release.
@@ -4352,9 +4363,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     !isPatternBinding &&
                     !(declSym && declSym->isCatchBinding) &&
                     dynamic_cast<const ast::PropertyDecl*>(decl) == nullptr &&
-                    !inlineOutVarSlots_.count(slot) &&
                     (stringBorrowAll_.count(dk) ||
-                     stringLocalCandidates_.count(dk));
+                     stringLocalCandidates_.count(dk) ||
+                     stringReleaseEligible_.count(dk));
                 if (owned) {
                     nullableStringCellOwnedDecls_.insert(dk);
                     if (declSym) cellOwnedContentParams_.insert(declSym);

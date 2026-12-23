@@ -4615,38 +4615,45 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
         // built-in `Dictionary` / `SortedDictionary` `TryGetValue` at a
         // function value type is a function-typed local like any other: its
         // slot holds +1 (the write takes it: beginTryOutFnWrite), released at
-        // the recipient's scope end below. The slot is nulled once, in the
-        // entry block, and the per-evaluation default (§22.4, §7.9) gives
-        // back what an earlier evaluation left (a `while` condition is
-        // evaluated again inside the recipient's scope) before it nulls.
+        // the recipient's scope end below.
         const bool dictFnOutVar =
             !ms && loc && loc->decl && !smStateStruct_ &&
             !disposeStack_.empty() && slotTy->isPointerTy() &&
             protoFnType(resolveTypeParamRef(loc->declType)) &&
             isDictTryGetValueFnOutVar(call, pos);
-        if (dictFnOutVar) {
-            llvm::IRBuilder<> init(slot->getParent(),
-                                   std::next(slot->getIterator()));
-            init.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
-            llvm::Value* left =
-                builder_.CreateLoad(ptrTy(), slot, "tryout.fn.left");
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
-            refs_->emitClosureRelease(left);
-        } else if (!loc || !loc->declType ||
-            !sema::isNonNullableReferenceType(loc->declType)) {
-            builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
-        } else {
+        // #11050 (§28.9, v0.368): so is a `string` recipient whose slot is
+        // released at its scope end, whoever filled it.
+        const TryOutString tryOut =
+            ms ? TryOutString::None
+               : builtinTryOutString(call.callee.get(), pos, ctx_);
+        const bool stringReleased =
+            ms ? registerOutVarStringRelease(*id, loc, ms, pos, slot)
+               : tryOut != TryOutString::None &&
+                     ownOutVarString(*id, slot,
+                                     tryOut == TryOutString::Removed);
+        const bool daTracked = loc && loc->declType &&
+                               sema::isNonNullableReferenceType(loc->declType);
+        // A slot that holds +1 is nulled once, in the entry block, and the
+        // per-evaluation default (§22.4, §7.9) gives back what an earlier
+        // evaluation left (a `while` condition is evaluated again inside the
+        // recipient's scope) before it nulls.
+        const RcKind left = dictFnOutVar ? RcKind::Closure
+                            : stringReleased && !daTracked ? RcKind::String
+                                                           : RcKind::None;
+        if (left != RcKind::None || daTracked) {
             llvm::IRBuilder<> init(slot->getParent(),
                                    std::next(slot->getIterator()));
             init.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
         }
+        if (left != RcKind::None)
+            releaseSlot(slot, left, loc->declType, "outvar.left");
+        else if (!daTracked)
+            builder_.CreateStore(llvm::Constant::getNullValue(slotTy), slot);
         locals_[id] = slot;
         if (loc && loc->decl) locals_[loc->decl] = slot;
         noteInlineOutVarSlot(slot,  // fix #9691, #9717
                              loc ? loc->decl : nullptr);
         mapSuspendLocalSlot(id, slot);  // §29.3 / §30
-        registerOutVarStringRelease(*id, loc, ms, pos, slot);
-        if (!ms) registerBuiltinOutVarStringRelease(call, *id, pos, slot);
         // fix #9551 (§22.3 / §22.4 / §28.9, v0.360): a closure recipient
         // filled through a firing callee store owns the reference that store
         // took (see `closureOutVarReleaseEligible_`); release it at scope end
@@ -4855,35 +4862,30 @@ void Emitter::ensureOutVarSlots(const ast::CallExpr& call) {
 // this slot is READ BACK after the release: the recipient's alloca is entry-
 // block hoisted, so the next iteration of an enclosing loop has the callee load
 // it to release what it displaces. See that flag's comment.
-// fix #8268: see the declaration in LlvmBackend_impl.hpp.
-void Emitter::registerBuiltinOutVarStringRelease(const ast::CallExpr& call,
-                                                 const ast::IdentifierExpr& id,
-                                                 std::size_t pos,
-                                                 llvm::AllocaInst* slot) {
-    if (!slot || disposeStack_.empty()) return;                    // gate 5
-    if (currentFn_ != stringReleaseEligibleFn_) return;            // gate 3
-    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
-    // fix #10850: `Channel<string>.TryReceive` is a transferring out too.
-    if (!ma || (ma->member != "TryPop" && ma->member != "TryDequeue" &&
-                ma->member != "TryReceive"))
-        return;
-    if (!isBuiltinTryOutStringSlot(call.callee.get(), pos, ctx_)) return;
-    outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
-    if (!outVarStringReleaseEligible(&id)) return;                 // gate 4
+bool Emitter::ownOutVarString(const ast::IdentifierExpr& id,
+                              llvm::AllocaInst* slot, bool countUnproven) {
+    if (!slot || disposeStack_.empty()) return false;              // gate 5
+    if (currentFn_ != stringReleaseEligibleFn_) return false;      // gate 3
+    const bool released = outVarStringReleaseEligible(&id);        // gate 4
+    if (released || countUnproven)
+        outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
+    if (!released) return false;
+    stringReleaseEligible_.insert(static_cast<const void*>(&id));
     Disposal d{slot, nullptr};
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
     outVarDisposeScope().push_back(d);
+    return true;
 }
 
-void Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
+bool Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
                                           const sema::LocalSymbol* loc,
                                           const sema::MethodSymbol* ms,
                                           std::size_t pos,
                                           llvm::AllocaInst* slot) {
-    if (!slot || !loc || !ms) return;                              // gate 1
-    if (disposeStack_.empty()) return;                             // gate 5
-    if (currentFn_ != stringReleaseEligibleFn_) return;            // gate 3
+    if (!slot || !loc || !ms) return false;                        // gate 1
+    if (disposeStack_.empty()) return false;                       // gate 5
+    if (currentFn_ != stringReleaseEligibleFn_) return false;      // gate 3
     // gate 2 — read the FORMAL's own modifier + declared type.
     std::string_view formalMod;
     const sema::TypeRef* formalTy = nullptr;
@@ -4901,25 +4903,18 @@ void Emitter::registerOutVarStringRelease(const ast::IdentifierExpr& id,
                 formalTy = ctx_.resolvedType(*md->params[pos].type);
         }
     }
-    if (formalMod != "out") return;
+    if (formalMod != "out") return false;
     // fix #5253 (§22.3/§28.9, v0.313): widen from non-nullable `string` to nullable
     // `string?` — bz_string_retain/release are null-safe, and the scope-end release
     // registered here balances the callee's release of the old value.
     if (!formalTy ||
         formalTy->kind != sema::TypeRef::Kind::Primitive ||
         formalTy->primitive != sema::PrimitiveType::String)
-        return;
+        return false;
     // fix #5253 (§22.3 / §28.9, v0.313): the callee's out-store
     // (lowerStringRefParamStore) leaves this recipient's slot owning one
-    // reference whether or not it escapes, so a later `s := …` / `s ??= …`
-    // must keep it owning one — record it for stringLocalSlotOwnsRef, which
-    // admits a `string?` reassign target only when its slot owns its value.
-    outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
-    if (!outVarStringReleaseEligible(&id)) return;                 // gate 4
-    Disposal d{slot, nullptr};
-    d.stringRelease = true;
-    d.nullSlotAfterRelease = true;
-    outVarDisposeScope().push_back(d);
+    // reference.
+    return ownOutVarString(id, slot);                              // gate 4
 }
 
 // fix #3305 / §22.4 / §22.3 / §28.9 (v0.268) — see the declaration in
@@ -5048,15 +5043,8 @@ void Emitter::registerCtorOutVarStringRelease(
         return;
     // fix #5253 (§22.3 / §28.9, v0.313): the callee's out-store
     // (lowerStringRefParamStore) leaves this recipient's slot owning one
-    // reference whether or not it escapes, so a later `s := …` / `s ??= …`
-    // must keep it owning one — record it for stringLocalSlotOwnsRef, which
-    // admits a `string?` reassign target only when its slot owns its value.
-    outVarOwnedStringRecipients_.insert(static_cast<const void*>(&id));
-    if (!outVarStringReleaseEligible(&id)) return;                 // gate 4
-    Disposal d{slot, nullptr};
-    d.stringRelease = true;
-    d.nullSlotAfterRelease = true;
-    outVarDisposeScope().push_back(d);
+    // reference.
+    ownOutVarString(id, slot);                                     // gate 4
 }
 
 // §22.4 / §7.9 (v0.235, #2395) — see the declaration in LlvmBackend_impl.hpp.

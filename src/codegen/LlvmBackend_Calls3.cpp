@@ -9888,7 +9888,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // carries the CHANNEL's reference (the send took one of its own,
                 // or took a producer's over), which moves into the slot, and the
                 // displaced value is released after the call. The escape walk
-                // admits this slot (`isBuiltinTryOutStringSlot`), so the slot's
+                // admits this slot (`builtinTryOutString`), so the slot's
                 // scope-end release is armed. The slot is nulled first, so an
                 // empty channel leaves it null rather than holding the released
                 // value.
