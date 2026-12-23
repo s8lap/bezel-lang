@@ -6,21 +6,14 @@
 //!   class type
 //! cites: 28.3.6, 11.8
 //! expect: reject
-//! diagnostic: owned
+//! diagnostic: `b`
 //! issue: 3054
 module Conf;
 
-public class Item(name: string)
-  public property Name: string => name;
-end Item;
-
 public interface IPick<T>
-  static method Pick(a: T, b: Item): T;
+  static method Pick(a: T, b: Res): T;
 end IPick;
 
 public class Res: IPick<Res>
-  private _i: Item?;
-  public static method Pick(a: Res, b: Item): Res
-    return new Res();
-  end Pick;
+  public static method Pick(a: Res, b: Res): Res => b;
 end Res;

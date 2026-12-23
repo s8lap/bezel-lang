@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: the borrow stays usable while the taker keeps the value
-//! rule: Two positions are excepted, a `move` into a local (K3.4) and a store into an owned field (K3.1)
+//! rule: Two positions are excepted, a `move` into a local that is not a `ref` or `out` parameter (K3.4) and a store into an owned field (K3.1)
 //! cites: 28.3.9, 28.3.1
 //! expect: run
 //! stdout: 1

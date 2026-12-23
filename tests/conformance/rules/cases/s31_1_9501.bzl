@@ -16,7 +16,7 @@ module Conf;
 //   parameter of type IFailure has the interface type, 5.1 gives no conversion from an interface to a class,
 //   so `new Exception("w", t)` is rejected at the cause argument.
 public class Program
-  public static method W(t: IFailure): Exception
+  public static method W(t: IFailure): owned Exception
     return new Exception("w", t);
   end W;
   public static method Main(): int

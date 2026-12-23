@@ -17021,7 +17021,7 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 **A value may not be transferred while a task started over it may still be running (2026-12-23).** [Proposal 0221](proposals/0221-pending-tasks-in-the-consume-site-freeze.md). Until now `using var t := Show(a); using var s := Domain.Spawn(Serve, move a);` compiled, and the two domains could use `a` at the same time.
 
 - **Pending tasks** (spec §28.3.9, a new rule; K4.3, K5.1, K5.5, K6.4; §28.3.8 *Reach*; §28.3.12 clause 5; §28.14; §30.1; §30.14; Appendix C). A task that the body starts counts as a live local borrow at a transfer until it has certainly settled: by an `await`, a completed `Wait()` or read of `Result`, either of these on a `Task.WhenAll` over it, a `Task.WhenEach` loop that runs to its end, or a completed `Join()` of its `TaskScope`. A `move` into a local and a store into an unfrozen owned field stay admitted, and so do a disposal and an overwrite.
-- **What is not seen:** a task that a callee starts and abandons, and the other shapes the rule lists. They stay under the frame-held clause (K4.3).
+- **What is not rejected:** a transfer where the body does not show that the task holds the value, which the trust-admission report names, and a task that the body does not see, such as one that a callee starts and abandons. The rule lists them. They stay under the frame-held clause (K4.3).
 
 **An arm of an expression-form `case` takes no type from the position of the `case` (2026-12-23).** ([#11171](https://github.com/s8lap/bezel-lang/issues/11171).) Spec §19.2 now says so, as §20 does for an `if` expression: a collection literal, the `new()` shorthand and a bare case construction are errors as an arm.
 
@@ -17033,7 +17033,7 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
   Newly accepted: static methods and operators that return a borrow of a plain parameter, or a value that holds one. A method made generic only to be accepted may drop the type parameter. The generic form still counts fewer arguments.
 
-  Newly rejected, static results: a function value or method reference with a lent result at a slot whose return is `IEnumerable<T>`, a `Task` or another mint-announcing type. Return the interface from the lambda through a fresh frame, or type the slot at the concrete collection. Also a use of a result beyond a move-only argument whose borrows it may carry, and a witness that returns a parameter its interface member does not count.
+  Newly rejected, static results: a function value or method reference with a lent result at a slot whose return is `IEnumerable<T>`, a `Task` or another mint-announcing type. Return the interface from the lambda through a fresh frame, or type the slot at the concrete collection. Also a use of a result beyond a move-only argument whose borrows it may carry, and a witness that returns a parameter its interface member does not count. And the result of a static method that returns a record or a choice that may hold a borrow is bounded by the arguments: `return Parse(s);` is rejected where `s` is a local and `Parse(s: Src): Loaded` returns such a type. Take the argument as `owned`, or return a type that holds no borrow.
 
   Newly rejected, tasks: a transfer of a value that a task started in the same body borrows, before the task has settled. Await the task first, give it the value (`owned`), or store the value first and start the task from its new holder. A transfer that stays in the domain is rejected too.
 
@@ -17043,6 +17043,6 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
   Spec-ahead-of-impl: both rules, and the `case` arm (#3054, #11171).
 
-  Rule corpus: `s28_3_0001`, `s28_3_6_9715`, `s9_7_0019` and `s9_7_0021` stated the old return rule and are changed. Seventeen cases declared a static method that no revision admitted, or one that hid the rule under test, and are repaired. New, unclassified: `s28_3_9_0129`–`0161`, `s28_3_6_0001`–`0016`, `s19_2_0371`–`0374`, `s27_1_1_0371` and `s27_6_0371`. The manifest and the coverage matrix are regenerated.
+  Rule corpus: `s28_3_0001`, `s28_3_6_9715`, `s9_7_0019` and `s9_7_0021` stated the old return rule and are changed. Twenty cases declared a static method that no revision admitted, or one that hid the rule under test, and are repaired. `s28_5_9201` stored a borrow-carrying record in a field's collection, which §9.7 rejects ([#11180](https://github.com/s8lap/bezel-lang/issues/11180)); it stores the null-source form now. New, unclassified: `s28_3_9_0129`–`0163`, `s28_3_6_0001`–`0016`, `s19_2_0371`–`0374`, `s9_7_0371`, `s27_1_1_0371` and `s27_6_0371`. The manifest and the coverage matrix are regenerated.
 
   Doc-example corpus: not regenerated (#1380).

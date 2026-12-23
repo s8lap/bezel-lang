@@ -204,3 +204,5 @@ One independent critique, 2026-12-23. Verdict: sound with fixes. Its programs we
 | The count called awaited starts unawaited, and stopped too early | script replaced, figures corrected in §4 |
 
 The same critic read the revised text once more. The remaining holes and gaps it found are closed in §2: an owned field that another domain can reach (item 3), an `OwningTask` awaited by a closure first (item 4), collections that a call hands over (items 1 and 5), and `Join()` (item 8). A task that a callee stores in an argument is now listed as staying with the programmer.
+
+The review of the spec text (v0.371) found two more ways in which a task is handed over unseen, as the result of an awaited task and as an iterator's element. They are listed with the shapes that stay with the programmer (spec §28.3.9 *Pending tasks*), as is the transfer that is only reported. It also found that an `out` parameter could be read as a local in item 3's exception; the spec excludes it.

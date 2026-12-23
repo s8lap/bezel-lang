@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: a move into a local is admitted under a pending task, and onward after it settles
-//! rule: Two positions are excepted, whatever the source: a `move` into a local, and a store into an owned field
+//! rule: Two positions are excepted, whatever the source: a `move` into a local that is not a `ref`
+//!   or `out` parameter, and a store into an owned field
 //! cites: 28.3.9, 28.3.1
 //! expect: accept
 module Conf;
