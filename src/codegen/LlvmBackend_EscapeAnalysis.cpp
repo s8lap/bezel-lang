@@ -29843,6 +29843,20 @@ struct BoxEscapeWalker {
     // reference to. Used only by `collectBoxCaptureLocals`'s #10160 arm; the
     // default (false) leaves every other use of this walker byte-identical.
     bool lambdaCaptureNotEscape = false;
+    // The VALUE mode (§41.1 *The element slot policy*, v0.376), set by
+    // `forVarOutlivesTurn` for an entry loop variable: the tracked variable
+    // holds a `DictionaryEntry<K, V>` value, not a box, and `copyRoot` is
+    // the loop. A copy of a value is raw, so four rules differ:
+    //   * a local that the body binds to the value is asked the same question
+    //     over the same loop, instead of being an escape;
+    //   * a comparison and `e in d` only read (no user operator takes an
+    //     entry), and some built-in collection members leave no raw copy
+    //     behind (`builtinKeepsNoRawEntry`);
+    //   * `return e.Value` leaves with the strings of the value when the
+    //     value is itself a record, a choice or an array (`copiesStrings`).
+    // A captured copy escapes: its cell gives back a key when it dies.
+    const ast::Stmt* copyRoot = nullptr;
+    std::function<bool(const sema::TypeRef*)> copiesStrings;
     // fix #6309 / §5.1 / §8.6 / §28.9 (v0.338): the per-candidate verdict map
     // for the box ALIAS relaxation. Keyed by the candidate node; the value is
     // `true` for a candidate that (a) does not escape and (b) is not itself
@@ -30134,12 +30148,16 @@ struct BoxEscapeWalker {
     void walkArgs(const ast::Expr* callee,
                   const std::vector<ast::CallArgument>& args) {
         noteSlotWrites(args);
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+        const bool readsEntry =
+            copyRoot && ma &&
+            builtinKeepsNoRawEntry(ma->target.get(), ma->member, args.size());
         for (std::size_t i = 0; i < args.size(); ++i) {
             bool safe = args[i].name.empty() && args[i].modifier.empty() &&
                         (isConsoleNonRetainingArg(callee, i, &ctx) ||
                          isSequenceEqualSpanNonRetainingArg(callee, i, ctx) ||
                          isNarrowedRead(args[i].value.get()) ||
-                         isKnownBoxEqualsArg(callee, args) ||
+                         isKnownBoxEqualsArg(callee, args) || readsEntry ||
                          (userCallArgNonEscaping &&           // fix #6149
                           userCallArgNonEscaping(callee, args, i)) ||
                          functionValueArgNonEscaping(callee, // fix #9206
@@ -30147,6 +30165,41 @@ struct BoxEscapeWalker {
                         !inLambda;
             expr(args[i].value.get(), safe);
         }
+    }
+
+    // VALUE mode: may the copy that `copy` holds outlive the turn?
+    bool copyEscapes(const ast::Node* copy) {
+        BoxEscapeWalker w = *this;
+        w.target = static_cast<const void*>(copy);
+        w.lambdaCaptureNotEscape = false;
+        w.stmt(copyRoot);
+        return w.escaped;
+    }
+
+    // VALUE mode: does `member` of the built-in collection `recv`, called with
+    // `argc` arguments, leave no raw copy of an entry behind? A slot of an
+    // `Array` takes a reference to the key it stores (fix #6557), a query
+    // only reads, and `Dictionary.Add(entry)` is `Add(entry.Key, entry.Value)`
+    // (stdlib §4.8).
+    bool builtinKeepsNoRawEntry(const ast::Expr* recv, std::string_view member,
+                                std::size_t argc) {
+        const sema::TypeRef* t = recv ? ctx.exprType(*recv) : nullptr;
+        if (!t || t->kind != sema::TypeRef::Kind::Named || t->declaration)
+            return false;
+        const std::string_view head = t->headName();
+        if (head == "Array" || head == "ArraySpan") return true;
+        if (member == "Contains" || member == "ContainsKey" ||
+            member == "Remove")
+            return true;
+        return head == "Dictionary" && member == "Add" && argc == 1;
+    }
+
+    // VALUE mode: is `e` a component of the tracked value that a caller
+    // receives together with strings it does not own?
+    bool leavesWithStrings(const ast::Expr* e) {
+        auto* m = dynamic_cast<const ast::MemberAccessExpr*>(e);
+        return copyRoot && m && isTargetIdent(m->target.get()) &&
+               copiesStrings(ctx.exprType(*m));
     }
 
     void expr(const ast::Expr* e, bool safeRead) {
@@ -30226,11 +30279,13 @@ struct BoxEscapeWalker {
                             isValueKindOperand(b->left.get());
                 bool rVal = !userOperator && !inLambda &&
                             isValueKindOperand(b->right.get());
-                expr(b->left.get(), /*safeRead=*/rNull || rVal);
-                expr(b->right.get(), /*safeRead=*/lNull || lVal);
+                expr(b->left.get(), /*safeRead=*/rNull || rVal || copyRoot);
+                expr(b->right.get(), /*safeRead=*/lNull || lVal || copyRoot);
                 return;
             }
-            expr(b->left.get(), /*safeRead=*/isNarrowedRead(b->left.get()));
+            const bool readsEntry = copyRoot && b->op == "in";
+            expr(b->left.get(),
+                 /*safeRead=*/readsEntry || isNarrowedRead(b->left.get()));
             expr(b->right.get(), /*safeRead=*/isNarrowedRead(b->right.get()));
             return;
         }
@@ -30400,7 +30455,9 @@ struct BoxEscapeWalker {
             // `walkArgs`, the three `NullCondCallExpr` loops, the indexer's
             // indices, and here — so "never written" really means never.
             noteSlotWrites(n->args);
-            for (auto& a : n->args) expr(a.value.get(), /*safeRead=*/false);
+            const bool fillsArray =
+                copyRoot && builtinKeepsNoRawEntry(n, "", n->args.size());
+            for (auto& a : n->args) expr(a.value.get(), /*safeRead=*/fillsArray);
             return;
         }
         if (auto* w = dynamic_cast<const ast::WithExpr*>(e)) {
@@ -30624,6 +30681,10 @@ struct BoxEscapeWalker {
             // (`isTargetIdent`) and out of a lambda body (a capture lives in an
             // env that outlives the scope). Withholding the relaxation is the
             // safe direction: the box keeps leaking, it is never double-freed.
+            if (copyRoot && isTargetIdent(ld->initializer.get())) {
+                escaped = inLambda || copyEscapes(ld);
+                return;
+            }
             if (!narrowedRead && !inLambda && boxAliasBorrowTargets &&
                 isTargetIdent(ld->initializer.get())) {
                 auto ait = boxAliasBorrowTargets->find(
@@ -30659,6 +30720,10 @@ struct BoxEscapeWalker {
             // automatically satisfied for a `const` destination, and it is
             // still consulted rather than assumed, so both paths answer from
             // one predicate.
+            if (copyRoot && isTargetIdent(lc->value.get())) {
+                escaped = inLambda || copyEscapes(lc);
+                return;
+            }
             if (!inLambda && boxAliasBorrowTargets &&
                 isTargetIdent(lc->value.get())) {
                 auto ait = boxAliasBorrowTargets->find(
@@ -30671,6 +30736,7 @@ struct BoxEscapeWalker {
             expr(lc->value.get(), /*safeRead=*/false); return;
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            if (leavesWithStrings(r->value.get())) { escaped = true; return; }
             expr(r->value.get(), /*safeRead=*/false); return;
         }
         if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
@@ -30730,7 +30796,10 @@ struct BoxEscapeWalker {
                 return;
             }
             expr(as->target.get(), /*safeRead=*/false);
-            expr(as->value.get(), /*safeRead=*/false);
+            auto* slot = dynamic_cast<const ast::IndexExpr*>(as->target.get());
+            expr(as->value.get(),
+                 /*safeRead=*/copyRoot && slot &&
+                     builtinKeepsNoRawEntry(slot->target.get(), "", 1));
             return;
         }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
@@ -31105,7 +31174,11 @@ void Emitter::collectBoxReleaseEligible(
 //
 // The verdict is a property of the AST, so it is computed ONCE per `for`
 // statement — not once per iteration.
-bool Emitter::forVarBoxEscapes(const ast::ForStmt* fs, bool* rebinds) {
+//
+// An ENTRY loop variable (`DictionaryEntry<K, V>`, stdlib §4.8) is asked the
+// same question about the entry itself (the walker's VALUE mode). A capture is
+// no answer there: `lowerDictEntryFor` decides it from `cellFreeEligible_`.
+bool Emitter::forVarOutlivesTurn(const ast::ForStmt* fs, bool* rebinds) {
     if (!fs) return true;
     BoxEscapeWalker w{
         ctx_, static_cast<const void*>(fs),
@@ -31113,6 +31186,18 @@ bool Emitter::forVarBoxEscapes(const ast::ForStmt* fs, bool* rebinds) {
             return boxLocalAssignmentSourceKind(value);
         },
         /*isKnownBoxReceiver=*/{}};
+    if (isDictEntryRecordTy(forVarType(fs))) {
+        w.copyRoot = fs;
+        w.lambdaCaptureNotEscape = true;
+        w.copiesStrings = [this](const sema::TypeRef* t) {
+            return rcKindOf(t) == RcKind::Aggregate;
+        };
+        w.userCallArgNonEscaping =
+            [this](const ast::Expr* callee,
+                   const std::vector<ast::CallArgument>& args, std::size_t i) {
+                return valueArgToUserCallNonEscaping(callee, args, i);
+            };
+    }
     w.stmt(fs);
     if (rebinds) *rebinds = w.sawManagedAssignment;
     return w.escaped;

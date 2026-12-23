@@ -27143,8 +27143,9 @@ bool Emitter::isCalleeValueParamNonEscaping(const ast::Member* callee,
         // read is a read — while every other occurrence (a store, a return,
         // an onward pass) stays an escape, the conservative (leak-over-UAF)
         // direction.
-        const bool dictEntryParam = effPt && !effPt->nullable &&
-                                    isDictEntryStringKeyTypeRef(effPt);
+        // The rules are the same for an entry with any other key: its value may
+        // hold strings of the dictionary's.
+        const bool dictEntryParam = effPt && isDictEntryRecordTy(effPt);
         if (!dictEntryParam) {
             if (!effPt || effPt->nullable ||
                 effPt->kind != sema::TypeRef::Kind::Named || !effPt->declaration)

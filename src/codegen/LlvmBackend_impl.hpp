@@ -20797,7 +20797,11 @@ private:
     // loop variable's value can reach a longer-lived place. See the .cpp.
     // fix #10017: `*rebinds`, when given, is set when the body REBINDS the loop
     // variable (a plain `:=` whose source the walker classified).
-    bool forVarBoxEscapes(const ast::ForStmt* fs, bool* rebinds = nullptr);
+    // An entry loop variable (`for var e in d`, stdlib §4.8) is asked the same
+    // question about the entry itself: may a whole copy of it outlive the turn?
+    bool forVarOutlivesTurn(const ast::ForStmt* fs, bool* rebinds = nullptr);
+    // The type of the loop variable (§21.4) under the active substitution.
+    const sema::TypeRef* forVarType(const ast::ForStmt* fs);
 
     // fix #2900 / §28.9 / §28.3 (v0.240): the set of `var` Object/interface
     // LocalDecl nodes whose initializer is a bare string-typed IDENTIFIER (e.g.

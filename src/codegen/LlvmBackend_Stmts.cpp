@@ -10920,6 +10920,13 @@ bool Emitter::lowerWhile(const ast::WhileStmt& ws) {
 }
 
 
+const sema::TypeRef* Emitter::forVarType(const ast::ForStmt* fs) {
+    return types_->substitute(fs->varType
+                                  ? ctx_.resolvedType(*fs->varType)
+                                  : sema::forInElementType(ctx_, fs),
+                              genericSubstSemaTy_);
+}
+
 // §27.5 / #754: lower a for-loop body, pre-boxing the loop variable into a
 // fresh per-iteration cell at body entry IF a closure in the body captures it.
 //
@@ -11054,7 +11061,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 // below, once the escape question is answered.
                 v = boxValue(v, srcElem);
                 forVarBoxed = true;
-                forVarBoxEscapesV = forVarBoxEscapes(&fs, &forVarRebinds);
+                forVarBoxEscapesV = forVarOutlivesTurn(&fs, &forVarRebinds);
             } else {
                 v = coerceNumericToType(v, want, uns);
             }
@@ -11086,6 +11093,31 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                 // spill-area home (no-op unless the body suspends).
                 registerForLoopSpillSlots(fs, {conv});
             }
+        }
+    }
+    // §41.1 *The element slot policy* (v0.376): a copy of a dictionary entry
+    // holds references of its own to the strings in it. The turn's reference to
+    // the key ends with the turn, and those of the value are the dictionary's,
+    // so an entry that may outlive the turn takes a reference to each. No
+    // holder of a record gives them back (#9543): such a copy leaks, as the
+    // copy of a user record does, and never reads a released string.
+    const sema::TypeRef* forVarTy = forVarType(&fs);
+    auto forVarSlot = locals_.find(&fs);
+    if (forVarSlot != locals_.end() && isDictEntryRecordTy(forVarTy) &&
+        forVarSlot->second->getAllocatedType() == lowerTypeRef(forVarTy) &&
+        forVarOutlivesTurn(&fs)) {
+        for (unsigned i = 0; i < 2; ++i) {
+            const sema::TypeRef* t =
+                resolveTypeParamRef(forVarTy->genericArgs[i]);
+            llvm::Value* addr = builder_.CreateStructGEP(
+                lowerTypeRef(forVarTy), forVarSlot->second, i, "for.entry.addr");
+            if (rcKindOf(t) == RcKind::String)
+                refs_->emitRetainValue(
+                    builder_.CreateLoad(ptrTy(), addr, "for.entry.str"),
+                    RcKind::String, t, fullExprLoc_);
+            else
+                emitPlanLeaves(addr, componentPlanOf(t), RcKind::String,
+                               LeafOp::Retain, LeafReach::Every);
         }
     }
     // #793 / §27.5: the fresh-per-iteration for-var capture cell (set below) when
@@ -11307,7 +11339,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
         // iteration — the same place the loop variable's own lifetime ends.
         //
         // The release is registered only when the escape question answers
-        // "the box cannot outlive the iteration" (`forVarBoxEscapes`): a
+        // "the box cannot outlive the iteration" (`forVarOutlivesTurn`): a
         // non-consuming read (`Console.WriteLine(x)`, a member call's
         // receiver, a type test) is a call-bounded borrow, while a binding
         // into a longer-lived place, a capture, or a call that may store the

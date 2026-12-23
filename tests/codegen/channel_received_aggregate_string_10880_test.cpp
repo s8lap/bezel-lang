@@ -148,6 +148,40 @@ BEZEL_TEST(channel_received_aggregate_string_10880, received_inline_array) {
     readsTheRightValue(r, "1090\n");
 }
 
+// A dictionary's entry, sent as `Channel<DictionaryEntry<string, int>>` and
+// received after the dictionary has died. The entry is a record without a
+// declaration (stdlib §4.8), and the cell now takes its key's reference by the
+// walk a box uses (#10047). Base (828a0a352): heap-use-after-free.
+BEZEL_TEST(channel_received_aggregate_string_10880, received_dictionary_entry) {
+    const JitResult r = runAotChecked(R"BZL(module M;
+import System;
+import System.Collections;
+import System.Threading;
+import System.Threading.Tasks;
+public class C
+  static method Send1(tx: ChannelSender<DictionaryEntry<string, int>>, i: int)
+    var d := new Dictionary<string, int>();
+    d.Add($"abc{i}", i);
+    for var kv in d do tx.Send(kv); end for;
+  end Send1;
+  static async method Step(i: int): Task<int>
+    using var ch := new Channel<DictionaryEntry<string, int>>();
+    using var tx := ch.NewSender();
+    Send1(tx, i);
+    var g := await ch.Receive();
+    return g.Key.Length;
+  end Step;
+  public static async method Main(): Task<int>
+    var t := 0;
+    for var i in 0..<200 do t := t + await Step(i); end for;
+    Console.WriteLine(t);
+    return 0;
+  end Main;
+end C;
+)BZL");
+    readsTheRightValue(r, "1090\n");
+}
+
 // The received value is an argument and has no local. Base:
 // heap-use-after-free.
 BEZEL_TEST(channel_received_aggregate_string_10880, received_temporary_argument) {
