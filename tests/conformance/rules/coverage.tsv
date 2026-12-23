@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	210	26	0	118	0	66	covered
+spec	5.1	Implicit conversions	4	5	221	26	0	118	0	77	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	6	3	8	0	0	1	0	7	covered
@@ -121,7 +121,7 @@ spec	14.2	Constraints	20	15	532	44	0	237	0	251	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	2	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	178	0	0	72	0	106	covered
-spec	14.6	Recursive instantiation	4	1	7	1	0	5	0	1	covered
+spec	14.6	Recursive instantiation	4	1	10	1	0	5	0	4	covered
 spec	15	Arrays	0	0	0	0	0	0	0	0	n/a
 spec	15.1	Inline arrays	12	4	30	0	0	20	0	10	covered
 spec	15.1.1	Owning inline arrays	3	1	8	0	0	2	0	6	covered
@@ -289,8 +289,8 @@ spec	32.8	Callbacks	10	2	23	5	0	14	0	4	covered
 spec	32.9	Error handling	0	0	1	1	0	0	0	0	covered
 spec	32.10	Boundary contract	0	0	7	1	0	2	0	4	covered
 spec	32.11	Symbol binding: names, aliases, and C-variadic imports	1	1	5	4	0	1	0	0	covered
-spec	32.12	Foreign memory: Ptr<T>	1	1	4	2	0	2	0	0	covered
-spec	32.13	C-compatible records	2	1	4	2	0	2	0	0	covered
+spec	32.12	Foreign memory: Ptr<T>	1	1	7	2	0	2	0	3	covered
+spec	32.13	C-compatible records	2	1	6	2	0	2	0	2	covered
 spec	32.14	Deferred FFI surface	0	0	0	0	0	0	0	0	n/a
 spec	33	Program Entry Point	0	0	0	0	0	0	0	0	n/a
 spec	33.1	The Main method	0	1	2	0	0	0	0	2	covered
@@ -304,7 +304,7 @@ spec	35	Choices	0	1	2	1	0	1	0	0	covered
 spec	35.1	Declaration	5	1	16	2	0	13	0	1	covered
 spec	35.2	Members	4	1	12	3	0	6	0	3	covered
 spec	35.3	Construction and payload ownership	2	0	50	3	0	24	0	23	covered
-spec	35.4	The classification	8	5	30	2	1	7	0	20	covered
+spec	35.4	The classification	8	5	31	2	1	7	0	21	covered
 spec	35.5	Matching	6	4	57	7	2	12	1	35	covered
 spec	35.6	Exhaustiveness	0	0	2	0	0	0	1	1	covered
 spec	35.7	Equality, hashing, ToString	5	2	11	0	0	5	0	6	covered
@@ -312,7 +312,7 @@ spec	35.8	Boxing and interfaces	3	1	23	1	0	16	0	6	covered
 spec	35.9	Nullable C?	0	0	2	0	0	0	0	2	covered
 spec	35.10	default, with, and the small surface	2	1	6	0	0	4	0	2	covered
 spec	35.11	Generics	0	0	4	0	0	2	0	2	covered
-spec	35.12	Sendability	0	1	20	0	0	15	0	5	covered
+spec	35.12	Sendability	0	1	23	0	0	16	0	7	covered
 spec	35.13	FFI and serialization	0	0	1	0	0	1	0	0	covered
 spec	36	Owned and borrowed values	1	0	0	0	0	0	0	0	covered-elsewhere
 spec	36.1	Local variables, ownership, and borrows	1	0	711	54	22	252	35	348	covered
@@ -408,7 +408,7 @@ stdlib	6.1	CancellationToken and CancellationTokenSource	10	0	13	0	0	0	0	13	cove
 stdlib	6.2	Mutex and Lock	2	0	3	0	0	0	0	3	covered
 stdlib	6.3	Semaphore	2	0	8	0	0	0	0	8	covered
 stdlib	6.4	Atomic<T> and AtomicInteger<T>	2	0	3	0	0	0	0	3	covered
-stdlib	6.5	Events: IEvent, EventSource, ISharedEvent, SharedEventSource	18	0	28	2	0	5	0	21	covered
+stdlib	6.5	Events: IEvent, EventSource, ISharedEvent, SharedEventSource	18	0	33	2	0	5	0	26	covered
 stdlib	6.6	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	2	0	6	1	0	3	0	2	covered
 stdlib	6.7	Task static helpers	15	0	3	0	0	0	0	3	covered
 stdlib	6.8	Domain	8	0	34	1	0	11	0	22	covered
