@@ -131,7 +131,8 @@ std::string factoryProg(const std::string& head, const std::string& ctor) {
 
 // §28.3 row 4 (v0.313, #5123): a plain static return of a builtin collection
 // class is rejected at the declaration, so the 8 borrowing-collection rows
-// below spell the factory's return `owned <head>` (the spec-legal producer
+// below, and since #8193 (every built-in class) the 4 vtable-less classes,
+// spell the factory's return `owned <head>` (the spec-legal producer
 // shape; the Make() signature is announced). The vacuity-lint assertions are
 // unchanged.
 // For factory bodies that aren't a single `new T(...)` expression —
@@ -252,7 +253,7 @@ BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
 BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
            stopwatch_factory_call_no_vacuous_spec_28_9_28_10) {
     auto r = parseAndCheckOwnership(factoryProgBody(
-        "Stopwatch",
+        "owned Stopwatch",
         "    return Stopwatch.StartNew(); "));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(hasInertRhsWarning(r, "x"));
@@ -262,7 +263,7 @@ BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
 BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
            random_factory_call_no_vacuous_spec_28_9_28_10) {
     auto r = parseAndCheckOwnership(factoryProgBody(
-        "Random",
+        "owned Random",
         "    return new Random(); "));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(hasInertRhsWarning(r, "x"));
@@ -282,7 +283,7 @@ BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
 BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
            atomic_int_factory_call_no_vacuous_spec_28_9_28_10) {
     auto r = parseAndCheckOwnership(factoryProgBody(
-        "Atomic<int>",
+        "owned Atomic<int>",
         "    return new Atomic<int>(0); "));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(hasInertRhsWarning(r, "x"));
@@ -292,7 +293,7 @@ BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
 BEZEL_TEST(vacuous_lint_factory_call_chain_claimed_3017,
            atomic_integer_int_factory_call_no_vacuous_spec_28_9_28_10) {
     auto r = parseAndCheckOwnership(factoryProgBody(
-        "AtomicInteger<int>",
+        "owned AtomicInteger<int>",
         "    return new AtomicInteger<int>(0); "));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_FALSE(hasInertRhsWarning(r, "x"));

@@ -168,43 +168,49 @@ BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
     expectClean(r, expect.c_str());
 }
 
+// #8193 flip: `Ret` is a static method with an unmarked `StringBuilder` return
+// and no parameter, so it has nothing to lend and is rejected at its declaration
+// (§36.6, v0.371). The three rows pinned the program as ACCEPTED ("until sema
+// rejects the escaping borrow", see the header); they now pin the rejection.
+// `Id` lends its argument and is legal.
 namespace {
 const char* kIdStatic =
     "  public static method Id(b: StringBuilder): StringBuilder => b;\n";
+
+void expectStaticReturnRejected(const JitResult& r) {
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "static method `Ret` returns class/interface type `StringBuilder` "
+           "without `owned`"));
+}
 }  // namespace
 
 BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
-           static_identity_result_returned_is_not_disposed_r04d_spec_28_3) {
-    // `return C.Id(new StringBuilder("abc"));` -- the returned value IS the
-    // argument; disposing it at Ret's scope end dangles it in Main.
-    expectClean(
+           static_identity_result_returned_is_rejected_8193_spec_36_6) {
+    expectStaticReturnRejected(
         loop100NoLeakCheck(
             "      tot := tot + C.Ret().Length;\n",
             std::string(kIdStatic) +
                 "  public static method Ret(): StringBuilder\n"
                 "    return C.Id(new StringBuilder(\"abc\"));\n"
-                "  end Ret;\n"),
-        "300\n");
+                "  end Ret;\n"));
 }
 
 BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
-           static_identity_result_bound_then_returned_r04e_spec_28_3) {
-    expectClean(
+           static_identity_result_bound_then_returned_is_rejected_8193_spec_36_6) {
+    expectStaticReturnRejected(
         loop100NoLeakCheck(
             "      tot := tot + C.Ret().Length;\n",
             std::string(kIdStatic) +
                 "  public static method Ret(): StringBuilder\n"
                 "    var x := C.Id(new StringBuilder(\"abc\"));\n"
                 "    return x;\n"
-                "  end Ret;\n"),
-        "300\n");
+                "  end Ret;\n"));
 }
 
 BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
-           static_identity_result_bound_mutated_returned_r04f_spec_28_3) {
-    // Ret: "abczz" then Main appends "y" -> 6; Ret2: "abczz".Length 5.
-    // 11 per iteration, 100 times.
-    expectClean(
+           static_identity_result_bound_mutated_returned_is_rejected_8193_spec_36_6) {
+    expectStaticReturnRejected(
         loop100NoLeakCheck(
             "      var r := C.Ret();\n"
             "      r.Append(\"y\");\n"
@@ -219,8 +225,7 @@ BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,
                 "    var x := C.Id(new StringBuilder(\"abc\"));\n"
                 "    x.Append(\"zz\");\n"
                 "    return x.Length;\n"
-                "  end Ret2;\n"),
-        "1100\n");
+                "  end Ret2;\n"));
 }
 
 BEZEL_TEST(stringbuilder_fresh_receiver_temp_7565,

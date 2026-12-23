@@ -6167,10 +6167,7 @@ bool MethodOwnership::isBorrowableType(const sema::TypeRef* rt) {
 // reference like a user class; `isBorrowableType` cannot see it because it reads
 // `declaration->kind`. // per §28.3 row 4, §28.9
 bool MethodOwnership::isBorrowableOwnedSinkType(const sema::TypeRef* rt) {
-    if (isBorrowableType(rt)) return true;
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-        return false;
-    return common::isBorrowBearingBuiltinClassHead(rt->headName());
+    return isBorrowableType(rt) || common::isBorrowBearingBuiltinClassRef(rt);
 }
 
 // §28.3: decide whether a returned expression could carry a borrow that
@@ -27068,27 +27065,7 @@ void MethodOwnership::checkOwnedReturnDirectBorrow(const ast::Expr& e) {
     // the chain and classify the root with the same predicate; a root that is a
     // producer (`new StringBuilder()`, a call returning `owned`) is not a place
     // read, so the unbound-temporary chain stays accepted.
-    const ast::Expr* classified = &e;
-    {
-        const ast::Expr* root = &e;
-        while (auto* ce = dynamic_cast<const ast::CallExpr*>(root)) {
-            auto* ma = ce->callee
-                           ? dynamic_cast<const ast::MemberAccessExpr*>(
-                                 ce->callee.get())
-                           : nullptr;
-            if (!ma || !ma->target) break;
-            auto isBareSb = [&](const ast::Expr& x) {
-                const sema::TypeRef* t = ctx_.exprType(x);
-                return t && t->kind == sema::TypeRef::Kind::Named &&
-                       !t->declaration && t->headName() == "StringBuilder";
-            };
-            if (!isBareSb(*ce) || !isBareSb(*ma->target)) break;
-            // A user extension method on StringBuilder is an ordinary call.
-            if (dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*ma))) break;
-            root = ma->target.get();
-        }
-        classified = root;
-    }
+    const ast::Expr* classified = &common::builderFluentRoot(e, ctx_);
     if (!ownedArgSourceIsBorrow(*classified)) return;
     report(
         Severity::Error, e.span.begin,
@@ -27364,8 +27341,24 @@ static const char* ownedFieldBorrowStoreDiagnostic() {
 }
 
 // #926 / §28.6 (v0.153): a getter may not return a fresh owned value. See header.
-void MethodOwnership::checkGetterFreshOwnedReturn(const ast::Expr& e) {
-    if (producerState(e) == OwnershipState::Owned) {
+bool MethodOwnership::getterReturnIsFreshOwned(
+        const ast::Expr& e, const sema::TypeRef* getterReturnType) {
+    // The declared type decides, not the expression's: `[1, 2, 3]` reads
+    // `Array<int>` and is a value at an inline-array getter (§15). The iterable
+    // heads are included, as §37.3 has the rule hold at every declared type.
+    const bool classTyped =
+        isBorrowableOwnedSinkType(getterReturnType) ||
+        (getterReturnType &&
+         getterReturnType->kind == sema::TypeRef::Kind::Named &&
+         !getterReturnType->declaration &&
+         common::isIterableInterfaceHead(getterReturnType->headName()));
+    return producerState(e) == OwnershipState::Owned ||
+           (classTyped && returnValueIsFreshOwned(e));
+}
+
+void MethodOwnership::checkGetterFreshOwnedReturn(
+        const ast::Expr& e, const sema::TypeRef* getterReturnType) {
+    if (getterReturnIsFreshOwned(e, getterReturnType)) {
         report(Severity::Error, e.span.begin,
                getterFreshOwnedEscapeDiagnostic());
     }
@@ -28193,7 +28186,8 @@ void MethodOwnership::scanGetterReturnsStmt(const ast::Stmt* s,
                                             const sema::TypeRef* getterReturnType) {
     if (!s) return;
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
-        if (rs->value) checkGetterFreshOwnedReturn(*rs->value);
+        if (rs->value)
+            checkGetterFreshOwnedReturn(*rs->value, getterReturnType);
     } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
         scanGetterReturns(is->ifBranch.body, getterReturnType);
         for (const auto& eb : is->elifBranches)
@@ -28267,16 +28261,11 @@ void MethodOwnership::scanGetterReturnsStmt(const ast::Stmt* s,
 // query's declared type is one of the eight heads in practice, so the head test
 // above covers what a getter can be DECLARED at.
 //
-// ⚠ THE DIRECT SPELLING OF THIS SHAPE IS STILL REJECTED TODAY (measured at
-// #6404): `property Items: IOwningEnumerable<Item> get => do return new
-// OwningArray<Item>(); end; end Items;` draws the §28.6 getter diagnostic,
-// because checkGetterFreshOwnedReturn has never carried this carve. So for the
-// mint-announcing families the compiler is INTERNALLY INCONSISTENT — direct
-// reject, laundered accept — and this carve keeps the laundered side where the
-// codebase's own pinned rows (#3355's block-bodied `IOwningEnumerable` getter,
-// whose caller discharges the elements with `using var y := owned x;`) put it.
-// Closing the direct-side gap would DELETE a rejection, which is the one
-// direction this fix may not travel; it is reported, not taken.
+// v0.339 withdrew this carve for getters: §37.3's getter rule "holds at every
+// declared type, a mint-announcing one included". An owned production is
+// refused by `getterReturnIsFreshOwned`, bound to a local or not. What the
+// carve still admits is a local bound to a `Task` or to a drained frame, which
+// no `owned` return announces; #6428 tracks it. // per §37.3, v0.376
 // // per §28.6, §28.3 (announcement table row 2), §28.3 "Returning a
 // // deferred-activation frame", K6.2, v0.338
 //
@@ -28520,7 +28509,7 @@ void MethodOwnership::scanGetterReturns(
         forEachNestedStmt(*s, [&](const ast::Stmt& inner) {
             const auto* rs = dynamic_cast<const ast::ReturnStmt*>(&inner);
             if (!rs || !rs->value) return;
-            if (producerState(*rs->value) == OwnershipState::Owned) return;
+            if (getterReturnIsFreshOwned(*rs->value, getterReturnType)) return;
             if (escapesFreshOwned(*rs->value))
                 report(Severity::Error, rs->value->span.begin,
                        getterFreshOwnedEscapeDiagnostic());

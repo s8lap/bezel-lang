@@ -16,15 +16,15 @@ using bezel::test::runAot;
 
 namespace {
 const char* kUserCls =
-    "class U\n  public method GroupBy(f: (int) -> int): Array<int>\n"
+    "class U\n  public method GroupBy(f: (int) -> int): owned Array<int>\n"
     "    return [10, 20, 30];\n  end GroupBy;\nend U;\n";
 const char* kExt =
     "class U\nend U;\n"
-    "extension U\n  public method GroupBy(f: (int) -> int): Array<int>\n"
+    "extension U\n  public method GroupBy(f: (int) -> int): owned Array<int>\n"
     "    return [10, 20, 30];\n  end GroupBy;\nend extension;\n";
 const char* kIface =
-    "interface IU\n  method GroupBy(f: (int) -> int): Array<int>;\nend IU;\n"
-    "class U: IU\n  public method GroupBy(f: (int) -> int): Array<int>\n"
+    "interface IU\n  method GroupBy(f: (int) -> int): owned Array<int>;\nend IU;\n"
+    "class U: IU\n  public method GroupBy(f: (int) -> int): owned Array<int>\n"
     "    return [10, 20, 30];\n  end GroupBy;\nend U;\n";
 
 std::string mainOf(const char* decl, const char* recvDecl, const std::string& body) {

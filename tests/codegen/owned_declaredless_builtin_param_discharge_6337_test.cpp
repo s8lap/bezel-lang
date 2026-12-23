@@ -240,7 +240,7 @@ BEZEL_TEST(codegen_owned_declaredless_builtin_param_discharge_6337,
     std::string src =
         "module M; "
         "class Q "
-        "  public static method Take(owned x: Exception): Exception return move x; end Take; "
+        "  public static method Take(owned x: Exception): owned Exception return x; end Take; "
         "end Q; "
         "class P public static method Main(): int "
         "  var t := 0; "

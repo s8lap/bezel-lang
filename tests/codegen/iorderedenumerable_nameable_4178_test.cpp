@@ -87,7 +87,7 @@ BEZEL_TEST(iorderedenumerable_nameable_4178, issue_repro_return_type_roundtrips)
     const std::string src =
         "module M; "
         "public static class Program "
-        "  public static method Foo(xs: Array<int>): IOrderedEnumerable<int> => "
+        "  public static method Foo(xs: Array<int>): owned IOrderedEnumerable<int> => "
         "      xs.OrderBy(lambda(x) => x); "
         "  public static method Main(): int "
         "    var sorted := Foo([3, 1, 2]); "
@@ -116,14 +116,14 @@ BEZEL_TEST(iorderedenumerable_nameable_4178, full_grid_local_param_return_generi
         "end Widget; "
         "public static class Program "
         // return type
-        "  public static method MakeOrdered(xs: Array<int>): IOrderedEnumerable<int> => "
+        "  public static method MakeOrdered(xs: Array<int>): owned IOrderedEnumerable<int> => "
         "      xs.OrderBy(lambda(x) => x); "
         // parameter type (+ return type again). #9783: the body returns a
         // FRESH query over the parameter, not the parameter itself — a
         // borrowed-parameter return through this row-4 return type is a
         // compile error (§28.3 *Calls mint* clause 2 and the announcement
         // table's row 4, K2.4, v0.360).
-        "  public static method PassThrough(seq: IOrderedEnumerable<int>): IOrderedEnumerable<int> => "
+        "  public static method PassThrough(seq: IOrderedEnumerable<int>): owned IOrderedEnumerable<int> => "
         "      seq.ThenBy(lambda(x) => x); "
         "  public static method Identity<T>(x: T): T => x; "
         "  public static method Main(): int "

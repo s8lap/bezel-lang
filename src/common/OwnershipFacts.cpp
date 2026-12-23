@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -676,6 +677,127 @@ bool conditionalCaseArmMeetIsOwned(const ast::Expr& e,
     return false;
 }
 
+bool isBorrowBearingBuiltinClassRef(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
+        return false;
+    // `__Buffer<T>` is a heap pointer and a value type (§36.2 bars `owned`).
+    if (sema::isValueBuiltinByName(rt->headName())) return false;
+    return isBorrowBearingBuiltinClassHead(rt->headName()) ||
+           isBuiltinExceptionName(rt->headName()) ||
+           isFfiBufferBuiltinName(rt->headName());
+}
+
+// Does `rt` denote a class or interface value, the only results an `owned`
+// return puts an obligation on?
+static bool isClassLikeResult(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    if (!rt->declaration) return isBorrowBearingBuiltinClassRef(rt);
+    return !rt->declaration->isValueBuiltin &&
+           (rt->declaration->kind == ast::TypeDeclKind::Class ||
+            rt->declaration->kind == ast::TypeDeclKind::Interface);
+}
+
+const ast::Expr& builderFluentRoot(const ast::Expr& e,
+                                   const sema::SemaContext& ctx) {
+    const auto isBuilder = [&ctx](const ast::Expr& x) {
+        const sema::TypeRef* t = ctx.exprType(x);
+        return t && t->kind == sema::TypeRef::Kind::Named && !t->declaration &&
+               t->headName() == "StringBuilder";
+    };
+    const ast::Expr* root = &e;
+    while (auto* call = dynamic_cast<const ast::CallExpr*>(root)) {
+        auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+        if (!ma || !ma->target || !isBuilder(*call) || !isBuilder(*ma->target))
+            break;
+        // A user extension method on StringBuilder is an ordinary call.
+        if (dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*ma))) break;
+        root = ma->target.get();
+    }
+    return *root;
+}
+
+bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx) {
+    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e))
+        return pb->operand && producesFreshOwnedValue(*pb->operand, ctx);
+    // The atom classifies as its body does (§17.15); a clause's binding named
+    // there is a read of that binding, a borrow.
+    if (auto* atom = dynamic_cast<const ast::BindExpr*>(&e))
+        return atom->body && producesFreshOwnedValue(*atom->body, ctx);
+    if (const ast::Expr& root = builderFluentRoot(e, ctx); &root != &e)
+        return producesFreshOwnedValue(root, ctx);
+    // A record or value builtin is a value: its `new` owes no disposal.
+    if (dynamic_cast<const ast::NewExpr*>(&e))
+        return isClassLikeResult(ctx.exprType(e));
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) return true;
+    // `arr[r]` is the `Slice(r): owned Array<T>` form (§15.6).
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e))
+        return isBuiltinArrayRangeSliceIndex(*ix, ctx);
+    if (dynamic_cast<const ast::MarkedTransferExpr*>(&e)) return true;
+    const auto operatorReturnsOwned = [&ctx](const ast::Expr& op) {
+        auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(op));
+        return ms && sema::methodReturnsOwned(*ms, ctx);
+    };
+    // A `move` of a borrow is rejected on its own (§37.3, §38.4).
+    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(&e))
+        return ue->op == "move" || operatorReturnsOwned(e);
+    // K7: a join is owned when every arm that has a value is; a `null`
+    // or `throw` arm absorbs (K7.5).
+    const auto armsProduce = [&ctx](std::initializer_list<const ast::Expr*> arms,
+                                    bool& saw) {
+        for (const ast::Expr* arm : arms) {
+            if (!arm) return false;
+            if (dynamic_cast<const ast::ThrowExpr*>(arm) ||
+                dynamic_cast<const ast::NullLiteralExpr*>(arm))
+                continue;
+            if (!producesFreshOwnedValue(*arm, ctx)) return false;
+            saw = true;
+        }
+        return true;
+    };
+    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        if (be->op != "??") return operatorReturnsOwned(e);
+        bool saw = false;
+        return armsProduce({be->left.get(), be->right.get()}, saw) && saw;
+    }
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        bool saw = false;
+        return armsProduce({c->thenValue.get(), c->elseValue.get()}, saw) && saw;
+    }
+    if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        bool saw = false;
+        for (const ast::CaseArm& arm : cx->arms)
+            if (arm.bodyKind != ast::CaseArmBodyKind::Expression ||
+                !armsProduce({arm.exprBody.get()}, saw))
+                return false;
+        return saw;
+    }
+    // Row 1's function-value cell, in the `f(..)` and `f?(..)` spellings.
+    const auto functionValueReturnsOwned = [&ctx](const ast::Expr& callee) {
+        const sema::TypeRef* fn = ctx.exprType(callee);
+        return fn && fn->kind == sema::TypeRef::Kind::Function &&
+               fn->funcReturnOwned;
+    };
+    if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e))
+        return nc->callee && functionValueReturnsOwned(*nc->callee);
+    auto* call = dynamic_cast<const ast::CallExpr*>(&e);
+    if (!call || !call->callee) return false;
+    if (calleeReturnsOwned(*call, ctx) || builtinOwnedReturnOf(*call, ctx))
+        return true;
+    // §36.5 rows 2-3: a `Task`-family call mints its frame.
+    if (const ast::MethodDecl* md = calleeMethodDecl(*call, ctx)) {
+        const sema::TypeRef* declared =
+            md->returnType ? ctx.resolvedType(*md->returnType) : nullptr;
+        return declared && declared->kind == sema::TypeRef::Kind::Named &&
+               isTaskFamilyHead(declared->headName());
+    }
+    // `T.Deserialize(d)` is declared by the user's type, not by a built-in.
+    if (!dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*call->callee)) &&
+        isBuiltinOwnedTransferCall(*call, ctx))
+        return isClassLikeResult(ctx.exprType(e));
+    return functionValueReturnsOwned(*call->callee);
+}
+
 bool isBuiltinOwnedTransferCall(const ast::CallExpr& call,
                                 const sema::SemaContext& ctx) {
     // §4.5/§4.7/§4.9/§4.11/§2.14/§29.1: builtin methods that TRANSFER an owned
@@ -704,34 +826,18 @@ bool isBuiltinOwnedTransferCall(const ast::CallExpr& call,
         else if (rt && !rt->importedName.empty())
             rcn = rt->importedName;
     }
-    // §4.7/§4.9/§4.11 (#1388 review): the positional/keyed removals transfer an
-    // owned element ONLY on an element-owning COLLECTION receiver. Sema leniently
-    // accepts these transfer-named calls on BORROWING collections too (Array /
-    // Dictionary hold borrows), so without the owning-receiver gate the caller's
-    // §28.3 auto-drop would dispose a value it does not own — a double-free.
-    // Gate on the registry's owning-collection set (not a hand-list — the miss-
-    // a-name bug class this refactor exists to kill). // per §5.11
-    if ((nm == "PopLast" || nm == "PopFirst" || nm == "PopAt" ||
-         nm == "PopValue") &&
-        isOwningCollectionHead(rcn))
-        return true;
     // §2.14: `T.Deserialize(d)` is a fresh owned producer for a class target
     // (the receiver is the TYPE, not a collection); a value-type target is
     // filtered out by the caller's class/interface-result guard.
     if (nm == "Deserialize")
         return true;
-    if ((nm == "Pop" || nm == "Dequeue") &&
-        (rcn == "OwningStack" || rcn == "OwningQueue"))
-        return true;
-    // #1349 / §29.1 v0.161: TakeCurrent on the owning enumerators (vtable
-    // slot 3) transfers the yielded element.
-    if (nm == "TakeCurrent" &&
-        (rcn == "IOwningEnumerator" || rcn == "IOwningAsyncEnumerator"))
-        return true;
-    // fix #5361 / stdlib §4.10 (v0.259): OwningSet<T>.Pop — same as Take
-    // (renamed per stdlib §4.10). Kept alongside Take until #5362's sema
-    // rejection of Take lands in this branch.
-    if (nm == "Pop" && rcn == "OwningSet")
+    // The removals and `TakeCurrent` hand over an element: the stdlib declares
+    // them `owned T` on the owning heads and plain `T` on the borrowing twins
+    // (`Stack.Pop`), whose result a caller must not dispose. Only a row of the
+    // receiver's own head counts here. // per §5.11, #1388, #1349, #5361
+    const BuiltinOwnedReturn* row =
+        builtinOwnedReturn(rcn, nm, /*isStatic=*/false, {});
+    if (row && row->head == rcn && row->result.empty())
         return true;
     return false;
 }
@@ -760,6 +866,81 @@ static std::pair<const ast::Expr*, std::string_view> builtinInstanceCallee(
     if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(callee))
         return {ncm->target.get(), ncm->member};
     return {nullptr, {}};
+}
+
+const BuiltinOwnedReturn* builtinOwnedReturnOf(const ast::CallExpr& call,
+                                               const sema::SemaContext& ctx) {
+    auto [target, member] = builtinInstanceCallee(call.callee.get());
+    if (!target) return nullptr;
+    // Sema resolves nothing on a built-in member's callee. A user method, and a
+    // function-typed field or property of the same name, carry their own symbol
+    // and are classified by their own declaration.
+    const sema::Symbol* calleeSym = ctx.exprSymbol(*call.callee);
+    if (dynamic_cast<const sema::MethodSymbol*>(calleeSym) ||
+        dynamic_cast<const sema::FieldSymbol*>(calleeSym) ||
+        dynamic_cast<const sema::PropertySymbol*>(calleeSym))
+        return nullptr;
+    const auto headOf = [](const sema::TypeRef& t) -> std::string_view {
+        if (t.kind == sema::TypeRef::Kind::Primitive)
+            return t.primitive == sema::PrimitiveType::String ? "String" : "";
+        if (t.kind != sema::TypeRef::Kind::Named) return {};
+        if (!t.headName().empty()) return t.headName();
+        return t.declaration ? t.declaration->name : std::string_view();
+    };
+    // Both result shapes sema stamps: a syntactic head (`Array<T>`) and a
+    // built-in declaration (`Stopwatch`).
+    // Sema leaves `Subscribe` untyped on an event face, an event member and a
+    // `SharedEventSource`. There the row alone decides: the one name that also
+    // has an overload without `owned` (`Encoding.GetBytes`) is always typed.
+    const sema::TypeRef* rt = ctx.exprType(call);
+    const std::string_view result = rt ? headOf(*rt) : std::string_view();
+    if (rt && result.empty()) return nullptr;
+    // A row that names its result (`Subscription`, `Shared`) is decided by
+    // that name. One whose result is a type parameter (`Pop(): owned T`) owns
+    // only what `T` is here.
+    const auto admitted =
+        [&](const BuiltinOwnedReturn* row) -> const BuiltinOwnedReturn* {
+        if (!row || !row->result.empty()) return row;
+        const bool ownable =
+            rt &&
+            (isClassLikeResult(rt) ||
+             (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
+              (isTaskFamilyHead(rt->headName()) ||
+               isIterableInterfaceHead(rt->headName()))));
+        return ownable ? row : nullptr;
+    };
+
+    // `evt.Subscribe(h)` on an event member. // per §24, stdlib §6.5
+    if (dynamic_cast<const sema::EventSymbol*>(ctx.exprSymbol(*target)))
+        return admitted(
+            builtinOwnedReturn("IEvent", member, /*isStatic=*/false, result));
+
+    const sema::TypeRef* recv = ctx.exprType(*target);
+    const bool namesType =
+        dynamic_cast<const sema::TypeSymbol*>(ctx.exprSymbol(*target)) || !recv;
+    if (!namesType)
+        return admitted(builtinOwnedReturn(headOf(*recv), member,
+                                           /*isStatic=*/false, result));
+
+    if (!rt) return nullptr;
+    // A static member: the class name is the last component of the receiver in
+    // each of `Stopwatch.`, `D.Stopwatch.` and `System.Diagnostics.Stopwatch.`.
+    // A user type that took the name (§2.3) is classified by its own
+    // declaration, on whichever component its symbol sits.
+    std::string_view typeName;
+    for (const ast::Expr* t = target; t;) {
+        if (sema::isUserDeclaredTypeSym(ctx.exprSymbol(*t))) return nullptr;
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(t)) {
+            if (typeName.empty()) typeName = id->name;
+            break;
+        }
+        auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(t);
+        if (!inner) return nullptr;
+        if (typeName.empty()) typeName = inner->member;
+        t = inner->target.get();
+    }
+    return admitted(
+        builtinOwnedReturn(typeName, member, /*isStatic=*/true, result));
 }
 
 bool isOwningCollectionDrainAliasCall(const ast::CallExpr& call,
@@ -835,113 +1016,10 @@ bool isBuiltinOwnedMaterializerCall(const ast::CallExpr& call,
                                     const sema::SemaContext& ctx) {
     // See the header contract. // per §21.1 v0.201, stdlib §5 / §4.4 / §9.6,
     // #2709, #2749
-    auto [maTarget, mm] = builtinInstanceCallee(call.callee.get());
-    if (!maTarget) return false;
-    // The stdlib's `owned`-returning materializer members, each verified to
-    // leak under `const` before being added (100-of-100 under LSan):
-    //   stdlib §5   ToArray / ToSet / ToDictionary  (LINQ terminals)
-    //   stdlib §4.4 Sorted / Reversed / Slice       (Array copy-forms)
-    //   stdlib §9.6 Split                           (string)
-    //   stdlib §3.2 GetBytes                        (Encoding; the
-    //               `(s, destination: Span<byte>): int` overload returns a
-    //               value type and is excluded by the result-head gate below)
-    // `ToList` is NOT here: stdlib §5 states "There is no `ToList()` because
-    // Bezel does not have a dynamic-array type named `List<T>`".
-    //
-    // NOT EXHAUSTIVE, and knowingly so — see #2749. Grepping the stdlib for
-    // `owned Array` returns also finds ToCharArray, ToByteArray, ToBytes,
-    // CopyToArray, ReadAll / ReadAllBytes / ReadAllLines, GetFiles and
-    // GetDirectories, which are the same shape but were not individually
-    // measured here. The list is deliberately measurement-gated rather than
-    // grep-gated — but note the rationale precisely, because an earlier draft of
-    // this comment stated it wrongly. §21.1 rejects "an `owned`-returning call",
-    // and the STDLIB DECLARATION is the authority for that, NOT whether today's
-    // codegen happens to leak: a `const` binding of `ToCharArray()` is illegal
-    // per spec whether or not it leaks. So the measurement is evidence of
-    // SEVERITY, not of APPLICABILITY, and this list UNDER-APPROXIMATES the rule
-    // rather than tracking it. Under-approximating is the right call for a
-    // diagnostic-only change — the file-I/O names are hard to probe.
-    //
-    // fix #2826 (§28.9 / §28.10, v0.240, stdlib §10.1): `ToBytes` enters the
-    // allowlist. Per stdlib §10.1, `CString.ToBytes()` returns `owned
-    // Array<byte>` — a fresh `bz_array_t*` (the runtime `bz_cstring_to_bytes`
-    // allocates a new buffer and copies the CString's bytes into it, so the
-    // returned array's `data` does NOT alias the source; see
-    // bezel_runtime_strings.cpp:1050-1061 and the round-trip comment).
-    // codegen's collection-family arm reclaims the result regardless of how
-    // the receiver was constructed (parameter annotation vs. local-from-factory
-    // — the result's TypeRef is the same `Array<byte>` Named/declaration-null
-    // shape in both), so the lint and §21.1 must both classify it as an
-    // owned production. Adding it here closes BOTH halves at once — the
-    // spurious §28.10 vacuity warning on `using var b := c.ToBytes();` (#2826)
-    // and the would-be-leak the lint steered authors toward
-    // (`const b := c.ToBytes();`, accepted by the pre-fix compiler but a leak
-    // under LSan). The result-head gate below (`head == "Array"`) still
-    // excludes BinarySerializer.ToBytes / JsonSerializer.ToBytes (those return
-    // `OwningBuffer<byte>`, head `OwningBuffer` — already covered by
-    // `isDisposableBuiltinHeadName` and the chain's `OwningBuffer` disposal
-    // arm, #2992). fix #7696: `Guid.ToByteArray` (stdlib §2.6) joins too. The
-    // remaining #2749 items (ToCharArray / ToByteArray on Random /
-    // CopyToArray / ReadAll* / GetFiles / GetDirectories) keep their
-    // measurement-gated philosophy and are filed separately.
-    if (mm != "ToArray" && mm != "ToSet" && mm != "ToDictionary" &&
-        mm != "Sorted" && mm != "Reversed" && mm != "Slice" &&
-        mm != "Split" && mm != "GetBytes" && mm != "ToBytes" &&
-        mm != "ToByteArray")
-        return false;
-    // BUILTIN only, and the test is "NO symbol at all" — not "no MethodSymbol".
-    // The builtin member-call typing path in sema lives entirely inside
-    // `if (!calleeSym)` (ExprTypecheck_Calls.cpp), so every one of the eight
-    // above reaches its declaration-less collection return type with NOTHING
-    // attached to the callee. Anything sema DID resolve is therefore, by
-    // construction, not one of these builtins.
-    //
-    // A `MethodSymbol`-only cast (which is what isOwningCollectionDrainAliasCall
-    // uses, and what this predicate first copied) is too weak: it lets a
-    // FUNCTION-TYPED FIELD through. `public Split: (string) -> Array<string>;`
-    // attaches a `FieldSymbol` — not a MethodSymbol — and the call is typed
-    // from the field's `funcReturn`, whose plain `Array<string>` slot is
-    // declaration-less, so the result-head gate below passes too. §28.3's
-    // producers table classifies a function-value invocation with a
-    // non-`owned` concrete return as BORROWED, and §21.1 admits borrows
-    // verbatim ("Admitted: […] and **borrows**"), so `const parts :=
-    // cfg.Split(line);` over such a field is LEGAL and must keep compiling.
-    // An `owned`-marked function-typed slot is a different matter and is
-    // already Owned via producerState's `funcReturnOwned` arm — §21.1's FIRST
-    // branch, not this one. // per §28.3, §21.1, #2709
-    //
-    // ⚠ THE SAME NARROWNESS ARGUMENT HOLDS ON THE `?.` PATH, and that is what
-    // makes #2749 item 3's widening safe rather than a false-reject risk. The
-    // null-conditional form is typed by a SEPARATE function with its own
-    // resolution mirror (`ExprTC::resolveNullCondMember`,
-    // sema/ExprTypecheck_Calls.cpp), so the premise had to be re-established
-    // there rather than assumed: it calls `setExprSymbol(&nm, member)`
-    // UNCONDITIONALLY once `lookupMember` (or `lookupExtensionMember`) resolved
-    // one, and returns EARLY without attaching anything when neither did — which
-    // is exactly the builtin case. So `obj?.Sorted()` over a USER method gets a
-    // MethodSymbol, `cfg?.Split(line)` over a function-typed FIELD gets a
-    // FieldSymbol, and both are excluded here by the same one line that excludes
-    // their `.` spellings; only the compiler-known builtins arrive symbol-less.
-    // // per §7.5, §28.3, §21.1, #2581, #2749
-    if (call.callee && ctx.exprSymbol(*call.callee) != nullptr)
-        return false;
-    // The RESULT must be a declaration-less BUILTIN collection head. This is
-    // the second half of the narrowness: it excludes any user type reached
-    // through a symbol-less callee, and the owning families (`OwningArray`,
-    // …), which the stdlib gives no value copy-form at all ("OwningArray<T>
-    // deliberately has **no** value copy-forms — neither `Reversed`/`Sorted`
-    // nor `ToArray`", stdlib §4.4).
-    const sema::TypeRef* rt = ctx.exprType(call);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-        return false;
-    std::string_view head;
-    if (!rt->aliasResolvedHead.empty())
-        head = rt->aliasResolvedHead;
-    else if (rt->astNode && rt->astNode->name && !rt->astNode->name->parts.empty())
-        head = rt->headName();
-    else if (!rt->importedName.empty())
-        head = rt->importedName;
-    return head == "Array" || head == "Set" || head == "Dictionary";
+    const BuiltinOwnedReturn* row = builtinOwnedReturnOf(call, ctx);
+    return row && !row->isStatic &&
+           (row->result == "Array" || row->result == "Set" ||
+            row->result == "Dictionary");
 }
 
 // fix #8165 (§28.3 *Producers*, §28.3.8, §28.3.9, stdlib §9.6 / §5 / §4.4 /
@@ -964,11 +1042,6 @@ bool isBuiltinOwnedMaterializerCall(const ast::CallExpr& call,
 //     they are dict-backed, reclaimed on a different path, so a binding over
 //     one is not scope-end-disposed by the borrowing-array reclaim;
 //   * `GetBytes` / `ToBytes` likewise (their reclaim is the byte-buffer path);
-//   * `ToCharArray` is NOT in the stdlib-`owned` list (that predicate's own
-//     comment records it as one of the #2749 items it left out) but IS here,
-//     because codegen's reclaim covers it (fix #8124) and stdlib §9.6
-//     declares it `owned Array<char>`.
-//
 // The stdlib declarations behind the list (each an `owned`-returning member
 // whose result is a fresh `Array<T>`):
 //   stdlib §5   ToArray
@@ -1042,181 +1115,11 @@ bool isFreshOwnedArrayMaterializerCall(const ast::CallExpr& call,
 // §2.7, stdlib §4.19/§6.1/§7.3/§7.4/§8.1
 bool isBuiltinOwnedStaticFactoryCall(const ast::CallExpr& call,
                                      const sema::SemaContext& ctx) {
-    // (a) The STATIC shape `Col.Member(...)`. There is no `?.` form: a static
-    // factory is reached through a TYPE NAME, which has no value to
-    // null-conditionally access, and `builtinInstanceCallee`'s NullCond arm
-    // exists for the INSTANCE materializer shape only. Extracting through the
-    // same helper anyway would be harmless (a NullCondMemberExpr target is a
-    // value, which (b) below rejects), but reading the MemberAccessExpr
-    // directly states the shape this predicate is about.
-    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
-        call.callee.get());
-    if (!ma || !ma->target) return false;
-
-    // The RECEIVER's class-name head, in all three spellings the surface
-    // admits. `D.Stopwatch.StartNew()` (import alias) and
-    // `System.Diagnostics.Stopwatch.StartNew()` (module-qualified) put the
-    // class name in the LAST component of a dotted receiver rather than in a
-    // bare IdentifierExpr, and MEASURED both were rejected identically
-    // pre-fix, so a bare-identifier-only read would fix one spelling of three
-    // — the #4698 alias trap. Read the last dotted component, which is the
-    // class name in all three.
-    std::string_view colName;
-    for (const ast::Expr* t = ma->target.get();;) {
-        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(t)) {
-            colName = id->name;
-            break;
-        }
-        if (auto* inner =
-                dynamic_cast<const ast::MemberAccessExpr*>(t)) {
-            t = inner->target.get();
-            continue;
-        }
-        return false;  // a non-name receiver: not a static-class shape
-    }
-    if (colName.empty()) return false;
-
-    // The stdlib table, transcribed from the `owned`-returning static
-    // declarations beside each class's own section. Each entry is
-    // (member name, the class head the stdlib declares the result as) — the
-    // second element is the (c) cross-check, not a re-derivation:
-    //
-    //   stdlib §8.1  Stopwatch.StartNew(): owned Stopwatch
-    //   stdlib §6.1  CancellationTokenSource.WithCancelAfter(delay): owned CTS
-    //   stdlib §6.1  CancellationTokenSource.CreateLinked(a, b): owned CTS
-    //   stdlib §6.1  CancellationTokenSource.CreateLinkedAll(parents): owned CTS
-    //   stdlib §7.3  File.ReadAllBytes(path): owned Array<byte>
-    //   stdlib §7.3  File.ReadAllLines(path): owned Array<string>
-    //   stdlib §7.4  Directory.GetFiles(path): owned Array<string>
-    //   stdlib §7.4  Directory.GetDirectories(path): owned Array<string>
-    //   stdlib §4.19 FrozenArray<T>.From(...): owned FrozenArray<T>
-    //
-    // MEASURED pre-fix on r23-c28 (4e996839): every one of these nine was
-    // rejected by the §28.8 "a borrow cannot be passed where an `owned` value
-    // is required" diagnostic at the `Take(move x)` call site.
-    //
-    // BUT THE LAST TWO ROWS ARE CURRENTLY INERT, and deliberately so. The
-    // (c) cross-check reads `ctx.exprType(call)`, and MEASURED (with
-    // temporary instrumentation: the factory table matched, the result
-    // TypeRef did not exist) sema types NO result for `Directory.GetFiles` /
-    // `Directory.GetDirectories` — the `colName == "Directory"` arm in
-    // ExprTypecheck_Calls.cpp types only `Exists`, and `src/` contains no
-    // other `GetFiles` arm. `ctx.exprType` is therefore null, (c) fails
-    // open, and the row returns false. The rows are kept because the table
-    // documents the stdlib's `owned` surface, and because the day sema gains
-    // the missing typing these two become correct with no further change.
-    // Claiming ownership of a value the front end never typed would classify
-    // a notional `owned` and dispose a zero — the wrong polarity to fail in.
-    // The two stay rejected for now; that residual is a SEPARATE
-    // missing-sema-typing defect, not a classification one.
-    //
-    // NOT listed, with the reason in each case (all MEASURED to already accept
-    // `Take(move x)`, i.e. already classified Owned by an earlier arm):
-    // `Task.FromOwnedResult` / `WhenAllOwned` / `WhenEachOwned` /
-    // `Domain.Spawn` / the whole Task family (producerState's SB01-A
-    // `isTaskFamilyHead` arm), `CString.From`/`FromBytes`, `WString.From`,
-    // `RawBytes.From` (producerState's FFI-buffer arm), and
-    // `JsonSerializer.ParseOwned` / `BinarySerializer.Deserialize` (the
-    // serializer arms).
-    //
-    // fix #7949 (stdlib §2.4, v0.355): `Environment.Variables(): owned
-    // Dictionary<string, string>` is a TENTH `owned` static and IS now
-    // listed. The note that used to exclude it here ("sema types no result
-    // for that call at all ... and `src/` contains no `Variables` arm") is
-    // STALE: sema's `colName == "Environment"` block types `Variables()` as
-    // `Dictionary<string, string>` (`makeDictResult`), and the same commit
-    // adds the codegen lowering (the `Environment` block of
-    // `src/codegen/LlvmBackend_Calls.cpp`), so the (c) cross-check has a
-    // TypeRef to read and the callee has a value to dispose. Admitting it
-    // BEFORE those two existed would have classified a notional `owned` and
-    // disposed a zero — the wrong polarity to fail in; admitting it now is
-    // what makes the freshly-allocated table the CALLER's to release
-    // (§2.4: "returns a freshly-allocated `owned Dictionary<string, string>`").
-    struct OwnedStaticFactory {
-        std::string_view colName;
-        std::string_view member;
-        std::string_view resultHead;
-    };
-    static const OwnedStaticFactory kOwnedStaticFactories[] = {
-        {"Stopwatch", "StartNew", "Stopwatch"},
-        {"CancellationTokenSource", "WithCancelAfter", "CancellationTokenSource"},
-        {"CancellationTokenSource", "CreateLinked", "CancellationTokenSource"},
-        {"CancellationTokenSource", "CreateLinkedAll", "CancellationTokenSource"},
-        {"File", "ReadAllBytes", "Array"},
-        {"File", "ReadAllLines", "Array"},
-        {"Directory", "GetFiles", "Array"},
-        {"Directory", "GetDirectories", "Array"},
-        {"FrozenArray", "From", "FrozenArray"},
-        // fix #7949 (stdlib §2.4, v0.355): `Environment.Variables(): owned
-        // Dictionary<string, string>` — §2.4's "freshly-allocated `owned
-        // Dictionary<string, string>`". The result head is the syntactic
-        // `Dictionary` head sema's `makeDictResult` stamps, which is what
-        // the (c) cross-check below reads.
-        {"Environment", "Variables", "Dictionary"},
-    };
-    const OwnedStaticFactory* hit = nullptr;
-    for (const OwnedStaticFactory& f : kOwnedStaticFactories)
-        if (f.colName == colName && f.member == ma->member) { hit = &f; break; }
-    if (!hit) return false;
-
-    // (b) The RECEIVER must be the BUILTIN class, not a user declaration that
-    // took the spelling. §2.3 (v0.313) puts every one of these names outside
-    // the §3.4 reserved row, so a user `class Stopwatch { static method
-    // StartNew(): owned Stopwatch }` is legal and MEASURED compiles today —
-    // through the ordinary user-MethodDecl path (`md->returnOwned`), which this
-    // predicate must not shadow. `isUserDeclaredTypeSym` is the §2.3/#5272
-    // discriminator: a builtinClassSym is `decl == nullptr &&
-    // moduleName.empty()`; a user's TypeSymbol is the exact complement. A
-    // receiver with NO symbol is NOT a user type, and the pre-existing builtin
-    // behaviour stands.
-    //
-    // Tested on EVERY component of a dotted receiver, not just the class-name
-    // one: a user `class Stopwatch` reached through a user alias
-    // (`using NS.Stopwatch.StartNew()`) puts the user TypeSymbol on the
-    // OUTER expression. Checking only `ma->target` would miss exactly that and
-    // claim a user type's factory as a builtin one.
-    for (const ast::Expr* t = ma->target.get(); t;) {
-        if (sema::isUserDeclaredTypeSym(ctx.exprSymbol(*t))) return false;
-        auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(t);
-        t = inner ? inner->target.get() : nullptr;
-    }
-
-    // (d) A USER / imported static method carries a MethodSymbol on the callee
-    // and is classified by the user-call rules, never here — the same
-    // "no symbol at all" test and the same premise
-    // `isBuiltinOwnedMaterializerCall` uses (the builtin member-call typing
-    // path lives entirely inside `if (!calleeSym)`, so a symbol-less callee is
-    // what a builtin static factory looks like).
-    if (dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*call.callee)))
-        return false;
-
-    // (c) The RESULT must be the class/head the stdlib declares. This is the
-    // fail-open cross-check: a shape this cannot read is NOT claimed (the
-    // caller then keeps the conservative Borrowed verdict, which over-rejects
-    // rather than over-accepts) — the same polarity
-    // `isBuiltinOwnedMaterializerCall`'s result-head gate documents.
-    //
-    // Two result shapes occur, matching the sema arms that type them: a
-    // `builtinClassSym` DECLARATION (Stopwatch / CancellationTokenSource /
-    // FrozenArray<T> — `rt->declaration` is the synthetic TypeSymbol, so
-    // `headName()` is empty and the head is read off the symbol), and a
-    // declaration-LESS `astNode`-carrying Named TypeRef (Array<T>). A
-    // value-builtin declaration is excluded: a value type carries no disposal
-    // obligation at all (§28.3), so claiming one would be claiming ownership
-    // of nothing.
-    const sema::TypeRef* rt = ctx.exprType(call);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-    if (rt->declaration) {
-        if (sema::isUserDeclaredTypeSym(rt->declaration)) return false;
-        if (rt->declaration->isValueBuiltin) return false;
-        if (rt->declaration->name != hit->resultHead) return false;
-        return true;
-    }
-    // Declaration-less: read the syntactic head (alias-aware, #1462), which is
-    // what `makeConcreteCollectionResult` stamps for the `Array<T>` results.
-    if (rt->astNode && rt->astNode->name && !rt->astNode->name->parts.empty())
-        return rt->headName() == hit->resultHead;
-    return !rt->importedName.empty() && rt->importedName == hit->resultHead;
+    // The Task family, the FFI buffers and the `T`-returning parsers have their
+    // own arms in the callers.
+    const BuiltinOwnedReturn* row = builtinOwnedReturnOf(call, ctx);
+    return row && row->isStatic && !row->result.empty() &&
+           !isTaskFamilyHead(row->result) && !isFfiBufferBuiltinName(row->result);
 }
 
 bool isBuiltinArrayRangeSliceIndex(const ast::IndexExpr& ix,
@@ -1281,51 +1184,8 @@ bool isBuiltinArrayRangeSliceIndex(const ast::IndexExpr& ix,
 bool isEventSubscribeCall(const ast::CallExpr& call,
                           const sema::SemaContext& ctx) {
     // See the header contract. // per §21.1 v0.286, stdlib §2.11 / §6.5, #3694
-    auto [maTarget, mm] = builtinInstanceCallee(call.callee.get());
-    if (!maTarget) return false;
-    if (mm != "Subscribe") return false;
-    // §6.5's signature is `Subscribe(handler)` — exactly one argument. The
-    // codegen-side structural test (LlvmBackend_Calls2.cpp:3847) has the same
-    // gate; an arity-0 or arity-2 spelling reaches a different stdlib surface
-    // and is excluded here on the same basis. The `AsyncSubscribe` member
-    // referenced in #3694's reproduction does not exist — the
-    // async-event-handler path is the same `Subscribe` member with a
-    // `(T) -> Task` handler type (stdlib §6.5, `IAsyncEvent<T>.Subscribe`'s
-    // signature) — so the single `Subscribe` name covers both.
-    if (call.args.size() != 1) return false;
-    // The direct-event path: `evt.Subscribe(handler)` / `this.Clicked.Subscribe(...)`
-    // — the EventSymbol-bearing shape (§24, the §17.2 desugaring of the
-    // `+=` operator stays in `Emitter::isSubscriptionExpr`'s recognition,
-    // which we mirror here for the §21.1 half). An event-member access on its
-    // own is a `MemberAccessExpr` / `IdentifierExpr` carrying an `EventSymbol`
-    // attached by sema to that expr.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get())) {
-        if (ma->target &&
-            dynamic_cast<sema::EventSymbol*>(ctx.exprSymbol(*ma->target)))
-            return true;
-    }
-    // The stored-face / sealed-source path: `face.Subscribe(handler)` /
-    // `src.Subscribe(handler)` where the receiver types as one of the six
-    // compiler-known event-family heads. Same shape predicate codegen's
-    // `Emitter::isIEventTypeName` / `isEventSourceTypeName` /
-    // `isISharedEventTypeName` / `isSharedEventSourceTypeName` (the latter two
-    // #1832 added for `SharedEventSource`; the same `SharedEventSource<T>`
-    // pair produces `owned Subscription` and is therefore in scope here) use:
-    // Named TypeRef, declaration-null, astNode name, head is in the set below.
-    // The declaration-null gate is what excludes a user type that happens to
-    // share the name `EventSource` / `IEvent` / etc.: such a type carries a
-    // declaration and reaches the user-method authority instead. Per stdlib
-    // §6.5 the `.Subscribe` member returns `owned Subscription` on every one
-    // of these receivers.
-    const sema::TypeRef* rt = ctx.exprType(*maTarget);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
-        return false;
-    if (!rt->astNode || !rt->astNode->name || rt->astNode->name->parts.empty())
-        return false;
-    const auto head = rt->headName();
-    return head == "IEvent" || head == "IAsyncEvent" ||
-           head == "ISharedEvent" || head == "EventSource" ||
-           head == "AsyncEventSource" || head == "SharedEventSource";
+    const BuiltinOwnedReturn* row = builtinOwnedReturnOf(call, ctx);
+    return row && row->member == "Subscribe";
 }
 
 // Recursively scan every `return EXPR;` reachable in statement `s` (the same

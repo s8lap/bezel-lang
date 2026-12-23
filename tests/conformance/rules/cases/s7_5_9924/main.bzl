@@ -19,7 +19,7 @@ public class Program
     var a: Array<int> := [1, 2, 3];
     Console.WriteLine(Src.Make(a)?.IsReadOnly ?? true);
     Console.WriteLine(Src.MakeL(a)?.IsReadOnly ?? true);
-    Console.WriteLine(Src.None()?.IsReadOnly ?? true);
+    Console.WriteLine(Src.None(a)?.IsReadOnly ?? true);
     const c := Src.Make(a);
     Console.WriteLine(c?.IsReadOnly ?? true);
   end Main;

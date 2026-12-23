@@ -140,7 +140,7 @@ BEZEL_TEST(thenby_named_ordered_receiver_9781,
     expectNoLeak(runAotChecked(R"BZL(
 module Conf;
 public class Program
-  static method Mk(a: Array<int>): IOrderedEnumerable<int>
+  static method Mk(a: Array<int>): owned IOrderedEnumerable<int>
     return a.OrderByDescending(lambda(x) => x / 10);
   end Mk;
   public static method Main()
@@ -218,7 +218,7 @@ public class Program
   static method F(o: IOrderedEnumerable<int>): int
     return o.ThenBy(lambda(x) => x).First();
   end F;
-  static method Mk(a: Array<int>): IOrderedEnumerable<int>
+  static method Mk(a: Array<int>): owned IOrderedEnumerable<int>
     return a.OrderByDescending(lambda(x) => x / 10);
   end Mk;
   public static method Main()

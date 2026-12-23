@@ -213,7 +213,7 @@ BEZEL_TEST(codegen_events_477, interface_parameter_event_subscribe_b7) {
         "end Source; "
         "class Tot public static V: int := 0; end Tot; "
         "class Helper "
-        "  public static method Wire(i: ISource): Subscription "
+        "  public static method Wire(i: ISource): owned Subscription "
         "    return i.Ready.Subscribe(lambda(e) => do Tot.V := Tot.V + e.V * 10; end); "
         "  end Wire; "
         "end Helper; "

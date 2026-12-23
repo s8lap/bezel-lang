@@ -134,18 +134,10 @@ BEZEL_TEST(instance_fresh_owned_return_0029_0039, receiver_owned_field_accepted)
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// A `move`d local IS an announced transfer via the caller's own binding —
-// but the receiving return type here is still not `owned`, so this remains a
-// transfer with nowhere to go. This positive control instead checks the
-// deliberately UNTOUCHED CallExpr-relay shape (#4009, cited in this fix's
-// comment as out of scope): a call to an owned-returning static factory,
-// relayed through the instance method's non-`owned` return, is NOT flagged
-// by this fix (it is a pre-existing, separately-tracked gap, not something
-// this narrowly-scoped fix should newly reject without its own spec-derived
-// test). Guards against silently widening the fix's blast radius beyond the
-// two corpus rows it targets.
+// A relayed `owned` call is a fresh owned value too (§28.3.5 row 4: "a fresh
+// owned value is rejected (§28.6) - declare `owned`"; narrow #8193, v0.368).
 BEZEL_TEST(instance_fresh_owned_return_0029_0039,
-          callexpr_relay_not_newly_rejected_4009_scope_guard) {
+          callexpr_relay_of_an_owned_call_rejected_28_3_5) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Widget public constructor() end constructor; "
@@ -157,5 +149,5 @@ BEZEL_TEST(instance_fresh_owned_return_0029_0039,
         "    return Factory.Build(); "
         "  end Relay; "
         "end Factory;");
-    BEZEL_EXPECT_FALSE(rejectsFreshOwnedInstanceReturn(r));
+    BEZEL_EXPECT_TRUE(rejectsFreshOwnedInstanceReturn(r));
 }

@@ -97,29 +97,24 @@
 #include <cstdlib>
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
 using bezel::test::runAotChecked;
 
-namespace {
-
 // No toolchain-SKIP guard here: a box without the C toolchain must FAIL
 // these rows loudly, not pass them vacuously (fix #3733's toolchain-SKIP
 // burn-down — the checker's remedy is to delete the guard, not to return
 // on it).
-
-constexpr int kExpectedSum = 35;  // 5 + 10 + 20
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // (A) BLOCK-BODIED getter, OwningArray<Item> source.
 //   per §29.2, §23.2 (issue #3355, value-element arm, BLOCK-BODIED cell)
 // ---------------------------------------------------------------------------
 BEZEL_TEST(iowningenumerable_getter_value_arm_3355,
-           block_bodied_getter_owning_array_no_segv_29_2) {
+           block_bodied_getter_owning_array_rejected_37_3) {
     const std::string src =
         "module M; "
         "class Item "
@@ -151,9 +146,13 @@ BEZEL_TEST(iowningenumerable_getter_value_arm_3355,
         "    return Run(); "
         "  end Main; "
         "end Main;";
-    JitResult r = runAotChecked(src);
-    BEZEL_EXPECT_TRUE(r.ran);          // no SIGSEGV on slot-4 read
-    BEZEL_EXPECT_EQ(r.exitCode, kExpectedSum);
+    // §37.3 (v0.376): a getter may not return a fresh owned value, "at every
+    // declared type", nor one "first bound to a getter-local". Ran and summed
+    // 35 until narrow #8193; cases (B)-(E) keep the wrapper's runtime coverage.
+    const JitResult r = bezel::test::runAot(src);
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "getter may not return a freshly-produced owned value"));
 }
 
 // ===========================================================================

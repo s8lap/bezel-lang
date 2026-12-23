@@ -87,7 +87,7 @@ std::string prog(const std::string& main, const std::string& extraDecls = "") {
         "  public static method Take(owned d: IDisposable)\n"
         "    d.Dispose();\n"
         "  end Take;\n"
-        "  public static method AsRet(): IDisposable?\n"
+        "  public static method AsRet(): owned IDisposable?\n"
         "    return null;\n"
         "  end AsRet;\n"
         "end G;\n" +
@@ -212,7 +212,7 @@ BEZEL_TEST(idisposable_slot_static_type_7554, stdlib_4_12_ienumerable_assignment
 BEZEL_TEST(idisposable_slot_static_type_7554, spec_8_7_object_return_rejected) {
     expectRejected(
         prog("", "public class R2\n"
-                 "  public static method Get(): IDisposable\n"
+                 "  public static method Get(): owned IDisposable\n"
                  "    return new Object();\n"
                  "  end Get;\n"
                  "end R2;\n"),

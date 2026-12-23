@@ -213,7 +213,7 @@ RunResult runCapture(const std::string& exe) {
 const std::string kLibSrc =
     "module Lib; "
     "public class Hub "
-    "  public static method Make(): Channel<int> "
+    "  public static method Make(): owned Channel<int> "
     "    return new Channel<int>(); "
     "  end Make; "
     "end Hub; ";
@@ -242,7 +242,7 @@ const std::string kAppSrc =
 const std::string kLocalAppSrc =
     "module App; "
     "class Hub "
-    "  public static method Make(): Channel<int> "
+    "  public static method Make(): owned Channel<int> "
     "    return new Channel<int>(); "
     "  end Make; "
     "end Hub; "

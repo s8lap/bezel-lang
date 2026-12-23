@@ -895,7 +895,11 @@ public:
     // block-form getter accessor body for `return <fresh owned>` statements (nested
     // in if/while/for/try/do). These run a NARROW check only (not the full
     // ownership pass), so accessor bodies surface no other new diagnostics.
-    void checkGetterFreshOwnedReturn(const ast::Expr& e);
+    // The gate is the getter's declared return type, as at a method return.
+    bool getterReturnIsFreshOwned(const ast::Expr& e,
+                                  const sema::TypeRef* getterReturnType);
+    void checkGetterFreshOwnedReturn(const ast::Expr& e,
+                                     const sema::TypeRef* getterReturnType);
     // fix #6404 (§28.6, v0.338): `getterReturnType` is the GETTER'S OWN declared
     // return type — the §28.6 bullet-2 mint-announcing carve keys on it, per
     // §28.3's "The classification stays by declared return type". Threaded (not
@@ -3487,6 +3491,7 @@ private:
     // and receiver-sourced returns. Fires from handleReturn and
     // runExprBodyOwningReturnCheck. // per §28.3, §26.7
     void checkInstanceBorrowReturn(const ast::Expr& e);
+    bool returnValueIsFreshOwned(const ast::Expr& e);
 
     // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S6) — the CALLEE-side,
     // per-instantiation-category admission that SUPERSEDES checkStaticBorrowReturn's

@@ -35,10 +35,12 @@
 // frame": "The classification stays by declared return type". The admitted set
 // is that section's announcement-table ROW 2 (v0.338): a `Task`-family type or
 // an iterable-family type (one of the eight §29.3/§30.7 heads, or a lazy
-// query). `concrete_owning_collection_head_frame_rejected` and
-// `owning_collection_frame_getter_accepted` are the byte-identical-bodies
-// discriminator pair for that key; `task_family_frame_getter_accepted` and
-// `plain_iterable_frame_getter_accepted` cover the other two arms.
+// query). Since v0.339 the getter bullet "holds at every declared type, a
+// mint-announcing one included", so an owned local is refused there too
+// (narrow #8193): `owning_collection_frame_getter_rejected` and
+// `plain_iterable_frame_getter_rejected`. What the carve still admits is a
+// local bound to a `Task` or to a drained frame
+// (`task_family_frame_getter_accepted`), which #6428 tracks.
 // `const_local_laundering_rejected` / `const_local_chain_rejected` cover
 // `ast::LocalConstDecl` (§21.1 *Runtime `const` locals*), the declaration node
 // the first attempt's `declared` set could not see, and
@@ -276,15 +278,11 @@ class C public static method Main(): int return 0; end Main; end C;
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
 }
 
-// §28.6 bullet 2's mint-announcing carve, pinned. A getter typed at an
-// iterable-interface head re-exposing a FRESH owning frame through a local is
-// the shape #3355's `block_bodied_getter_owning_array_no_segv_29_2` uses (its
-// caller discharges the elements with `using var y := owned x;`), and the
-// carve is what keeps that row green — without it the peel rejects it and flips
-// a pinned test. This row is the carve's own non-vacuity check: remove
-// isMintAnnouncingFrameType and both it and #3355 go red.
+// §37.3 (v0.376): the getter rule "holds at every declared type, a
+// mint-announcing one included", and "the fresh value first bound to a
+// getter-local and returned" is the same error. Accepted until narrow #8193.
 BEZEL_TEST(getter_return_binding_provenance_6404,
-           owning_collection_frame_getter_accepted) {
+           owning_collection_frame_getter_rejected) {
     auto r = parseAndCheckOwnership(R"(
 module M;
 class Item
@@ -302,7 +300,8 @@ class C
 end C;
 class Main public static method Main(): int return 0; end Main; end Main;
 )");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kGetterEscape));
 }
 
 // ── the carve's KEY, and the set it admits (#6404 review, parts 1 and 2) ─────
@@ -313,15 +312,9 @@ class Main public static method Main(): int return 0; end Main; end Main;
 // iterable-family type: one of the eight §29.3/§30.7 iterable/enumerator
 // interface heads, or a lazy query".
 //
-// This row is the DISCRIMINATOR that keeps the key honest. The BODY is
-// byte-identical to `owning_collection_frame_getter_accepted` — same `new
-// OwningArray<Item>()` producer, same local, same single-hop peel. The ONLY
-// difference is the declared return type: `IOwningEnumerable<Item>` (in the
-// carve) here, `OwningArray<Item>` (NOT in the carve) in the twin below. If
-// the carve were keyed on anything about the BODY — on the producer
-// expression's type, which is `OwningArray<Item>` in BOTH programs — it would
-// accept both. One local would then decide the verdict, which is exactly the
-// defect the review named.
+// The body is byte-identical to `owning_collection_frame_getter_rejected`; only
+// the declared return type differs. This one was rejected before the carve was
+// narrowed.
 //
 // The rejection is §28.6's own verdict for this spelling, and the spec writes
 // it out: "a freshly-produced owning value (`return new OwningArray<T>(...)`)
@@ -376,12 +369,9 @@ class Main public static method Main(): int return 0; end Main; end Main;
 }
 
 // `IEnumerable<Item>` — the plain (non-owning) member of the eight iterable
-// heads. Its twin above is one of the four OWNING iterable heads, which live in
-// `isIterableInterfaceHead` AND (before this fix) in `isOwningTypeHead`; this
-// row is the one that stays green only because the key is the HEAD and not the
-// owning/borrowing distinction.
+// heads: the same error as at `IOwningEnumerable<Item>`. // per §37.3, v0.376
 BEZEL_TEST(getter_return_binding_provenance_6404,
-           plain_iterable_frame_getter_accepted) {
+           plain_iterable_frame_getter_rejected) {
     auto r = parseAndCheckOwnership(R"(
 module M;
 class Item
@@ -399,7 +389,8 @@ class C
 end C;
 class Main public static method Main(): int return 0; end Main; end Main;
 )");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kGetterEscape));
 }
 
 // ── the local spellings, enumerated (#6404 review, part 3) ──────────────────

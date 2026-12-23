@@ -1321,6 +1321,9 @@ run_string_ratchet check_string_arity_table scripts/check_string_arity_table.py
 # transcription against them — so a change to §9.6's or §2.5's listing fails
 # the gate until the table is brought back into step with it.
 run_string_ratchet check_builtin_declared_params scripts/check_builtin_declared_params.py
+# #10903, #8193 (§36.5 row 1, v0.371): the built-in members that return `owned`
+# (`common::kBuiltinOwnedReturns`) against the stdlib's own declarations.
+run_string_ratchet check_builtin_owned_returns scripts/check_builtin_owned_returns.py
 
 # ── §7.4 NULLABLE-RECEIVER / STRING-PRODUCER GUARD PHASE (#7139) ───────────
 # `Emitter::isPlusOneStringProducer` classifies a §9.6 string-producing

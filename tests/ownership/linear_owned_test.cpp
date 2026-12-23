@@ -129,10 +129,15 @@ BEZEL_TEST(own_linear, nullable_var_undischarged_still_diagnosed) {
     BEZEL_EXPECT_TRUE(bezel::test::hasAutoDropWarning(r, "x"));
 }
 
+// #8193 flip: the row moved `x` out with `return move x;` under `Make(): T`,
+// which §28.3.5 row 4 rejects (a fresh owned value at a plain return; the
+// `move` is the producer). Under `owned T` the marker is redundant and
+// rejected too (§17.8), so the move goes into a binding: `x` is discharged.
 BEZEL_TEST(own_linear, plain_var_with_move_clean) {
     auto r = parseAndCheckOwnership(wrap(
-        "var x := new T(); return move x;", "Make(): T"));
+        "var x := new T(); using var y := move x;"));
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_FALSE(bezel::test::hasAutoDropWarning(r, "x"));
 }
 
 // §28.3 announcement table row 4 (v0.307): a plain (non-`owned`) instance

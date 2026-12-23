@@ -127,7 +127,7 @@ const char* kTheProjectedKey =
     "public class Bag<K> where K: hashable\n"
     "  private owned _d: Dictionary<K, int> := new Dictionary<K, int>();\n"
     "  public method Put(k: K, v: int) => _d[k] := v;\n"
-    "  public method Project(): Array<K>\n"
+    "  public method Project(): owned Array<K>\n"
     "    return _d.Select(lambda(kv) => kv.Key).ToArray();\n"
     "  end Project;\n"
     "end Bag;\n"

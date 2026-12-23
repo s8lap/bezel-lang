@@ -1684,6 +1684,28 @@ struct BuiltinMethodDecl {
 const BuiltinMethodDecl* builtinDeclaredMethod(std::string_view head,
                                                 std::string_view member);
 
+// A standard-library member whose declared return carries `owned`: the callee
+// side of §36.5's row 1 for a built-in. The rows are generated from the
+// standard library, and `scripts/check_builtin_owned_returns.py` keeps the two
+// in step. // per §36.5 row 1 (v0.371), #10903, #8193
+struct BuiltinOwnedReturn {
+    std::string_view head;    // the declaring built-in type
+    std::string_view member;
+    std::string_view result;  // the result's head; empty for a type parameter
+    bool isStatic;
+    bool inherited;  // declared by an interface or abstract class
+};
+
+// The `owned` return of `head.member`, or nullptr. `result` is the call's own
+// result head and separates overloads (`Encoding.GetBytes` also has one that
+// returns `int`); empty skips that test. An instance member that `head` does not
+// list itself is looked up on the interfaces and abstract classes, since a
+// built-in's base types are not recorded.
+const BuiltinOwnedReturn* builtinOwnedReturn(std::string_view head,
+                                             std::string_view member,
+                                             bool isStatic,
+                                             std::string_view result);
+
 // fix #9393 + #9480 (stdlib §7.1 / §7.2 / §4.4 / §2.5 / §9.8 / §3.2 /
 // §8.1, §23.3, §17.6, v0.360): does the built-in head `head` DECLARE the
 // property `member` READ-ONLY?

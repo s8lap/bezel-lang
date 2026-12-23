@@ -184,7 +184,7 @@ BEZEL_TEST(null_cond_builtin_followups, user_groupby_null_keeps_guard_6664_spec_
 BEZEL_TEST(null_cond_builtin_followups, user_groupby_nonnull_6664_spec_7_5) {
     JitResult r = runAot(
         "module M;\n"
-        "class U\n  public method GroupBy(f: (int) -> int): Array<int>?\n"
+        "class U\n  public method GroupBy(f: (int) -> int): owned Array<int>?\n"
         "    return [10, 20, 30];\n  end GroupBy;\nend U;\n"
         "class C\n  public static method Main(): int\n"
         "    using var u := new U();\n"

@@ -12,6 +12,7 @@
 
 #include "ast/Node.hpp"
 #include "common/BuiltinRegistry.hpp"  // #1414 stage 3: builtin name registry
+#include "sema/Sendability.hpp"        // stdlibValueHolds
 #include "common/DisposalKind.hpp"   // §28.9/§28.10: the shared disposal anchor
 #include "common/OwnershipFacts.hpp"   // #1414 stage 4: shared ownership-facts core
 #include "common/PatternAResultCollection.hpp"  // fix #4338: isPatternAResultCollectionHead
@@ -20597,6 +20598,30 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
         if (s) scanReturnsIn(*s, classifyReturn);
 }
 
+// Does `return e;` supply a fresh owned value: a producer, or a local or
+// `owned` parameter in the owned state? // per §36.4, §36.5 row 4 (v0.371)
+bool MethodOwnership::returnValueIsFreshOwned(const ast::Expr& e) {
+    const ast::Expr* core = peelTopCastBang(&e);
+    if (auto* mv = dynamic_cast<const ast::UnaryExpr*>(core);
+        mv && mv->op == "move") {
+        // `return move <field>;` is checkOwnedFieldReturn's report.
+        const auto* mid = dynamic_cast<const ast::IdentifierExpr*>(
+            peelTopCastBang(mv->operand.get()));
+        return mid &&
+               !dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*mid));
+    }
+    if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(core)) {
+        // A maybe-consumed local (K7.4 join) is checkRead's report.
+        const auto* st = lookupStateFor(*rid);
+        if (st && st->maybeConsumed) return false;
+        return (st && st->state == OwnershipState::Owned) ||
+               ctx_.localReturn(*rid).fresh;
+    }
+    // A mixed `??` or if/case is the K7.3 meet rule's report.
+    return common::producesFreshOwnedValue(*core, ctx_) ||
+           producerState(*core) == OwnershipState::Owned;
+}
+
 // §28.3 (v0.180, #1547): a STATIC method has no receiver, so the borrow-
 // lifetime rule's two admissible borrow-returning sources — a receiver-
 // sourced borrow from an INSTANCE method (`this`, a bare owned-field read,
@@ -20645,6 +20670,23 @@ void MethodOwnership::checkStaticBorrowReturn(const ast::Expr& e) {
     if (!isStatic_) return;
     if (returnOwned_) return;
     if (!returnType_) return;
+    // A built-in class return with a plain parameter to lend from passes the
+    // declaration check; the body may then supply no fresh value. A collection
+    // never passes it, so its one error is that check's. // per §36.6
+    // clause 2 (v0.371)
+    const sema::TypeRef* declared = ctx_.resolvedType(*returnType_);
+    if (common::isBorrowBearingBuiltinClassRef(declared) &&
+        !common::isPlainBuiltinCollectionHead(declared->headName()) &&
+        !(returnType_->name && !returnType_->name->parts.empty() &&
+          isOwningTypeNameHead(returnType_->name->parts.front())) &&
+        returnValueIsFreshOwned(e)) {
+        report(Severity::Error, e.span.begin,
+               "a static method without `owned` lends its result, so it may "
+               "return only what a parameter or static storage holds — a fresh "
+               "owned value is rejected here; declare the return type `owned` "
+               "to transfer ownership to the caller (§36.6)");
+        return;
+    }
     if (returnType_->kind == ast::TypeKind::Named && returnType_->name &&
         !returnType_->name->parts.empty() &&
         isOwningTypeNameHead(returnType_->name->parts.front()))
@@ -20771,24 +20813,16 @@ void MethodOwnership::checkInstanceBorrowReturn(const ast::Expr& e) {
     // same use-after-free; `isBorrowableType` alone reads `declaration->kind`
     // and answered false for it. Use the owned-sink twin that also recognises
     // the borrow-bearing builtin class heads. // per §28.3
-    // The row-4 fresh-owned-value rejection below stays on the narrower
-    // `isBorrowableType` gate: a fresh `new Array<X>(..)` returned unmarked is a
-    // separate question this fix does not decide (no #8170 rule covers it).
-    const bool declBorrowable =
-        isBorrowableType(ctx_.resolvedType(*returnType_));
-    if (!declBorrowable &&
-        !isBorrowableOwnedSinkType(ctx_.resolvedType(*returnType_)))
-        return;
+    if (!isBorrowableOwnedSinkType(ctx_.resolvedType(*returnType_))) return;
     // §28.3 announcement table row 4 (v0.307): an instance method's
     // non-`owned` plain concrete class/interface return admits ONLY a
     // receiver-sourced borrow — "return only a receiver-(parameter-)
     // sourced borrow; a fresh owned value is rejected (§28.6) — declare
-    // `owned`." Scope this rejection to the two shapes this fix's spec-
-    // cited corpus cases pin — a direct `new` expression (s28_3_0039) and
-    // a bare identifier naming a tracked local currently in the OWNED
-    // state (s28_3_0029) — so the CallExpr-relay gap (a fresh owned value
-    // returning through a CallExpr result, #4009) is left untouched rather
-    // than guessed at.
+    // `owned`." The row includes "a trivial-dispose class such as
+    // `Array<T>`" (v0.368), so the built-in class heads are gated as a user
+    // class is, and every owned producer is a fresh value here, not only a
+    // `new` and a bare identifier naming a local in the OWNED state
+    // (narrow #8193).
     //
     // fix #4986 (§17.8, §28.3 row 4, v0.307): peel a top-level `!` / `as`
     // so `return y!;` over a tracked OWNED plain local is classified the
@@ -20801,34 +20835,15 @@ void MethodOwnership::checkInstanceBorrowReturn(const ast::Expr& e) {
     // form STAYS classified as a borrow by it; the row-4 check therefore
     // runs this peel-based classification BEFORE the borrow classifier's
     // verdict is allowed to override it.
-    {
-        const ast::Expr* core = peelTopCastBang(&e);
-        bool isFreshOwnedProducer = false;
-        if (dynamic_cast<const ast::NewExpr*>(core)) {
-            isFreshOwnedProducer =
-                producerState(*core) == OwnershipState::Owned;
-        } else if (auto* rid =
-                       dynamic_cast<const ast::IdentifierExpr*>(core)) {
-            if (auto* st = lookupStateFor(*rid))
-                // Exclude a maybe-consumed local (K7.4 join): that is a
-                // narrower, separately-diagnosed hazard (checkRead's
-                // maybe-consumed report), not this rule's business —
-                // mirrors the `st.state == Owned && st.maybeConsumed`
-                // gating already established at the reassignment site
-                // above in this file.
-                isFreshOwnedProducer =
-                    st->state == OwnershipState::Owned && !st->maybeConsumed;
-        }
-        if (isFreshOwnedProducer && declBorrowable) {
-            report(
-                Severity::Error, e.span.begin,
-                "an instance method whose declared return type is a plain "
-                "concrete class or interface type may return only a "
-                "receiver-sourced borrow (§28.3 announcement table row 4) — a "
-                "fresh owned value is rejected here; declare the return type "
-                "`owned` to transfer ownership to the caller");
-            return;
-        }
+    if (returnValueIsFreshOwned(e)) {
+        report(
+            Severity::Error, e.span.begin,
+            "an instance method whose declared return type is a plain "
+            "concrete class or interface type may return only a "
+            "receiver-sourced borrow (§28.3 announcement table row 4) — a "
+            "fresh owned value is rejected here; declare the return type "
+            "`owned` to transfer ownership to the caller");
+        return;
     }
     if (!ownedArgSourceIsBorrow(e)) return;
     // Is the borrow's root a plain (non-`owned`) parameter? Only then is the
@@ -22609,6 +22624,29 @@ bool methodIsStatic(const ast::MethodDecl& md) {
     return false;
 }
 
+// Can a plain parameter of type `t` contribute a borrow to a static result: a
+// class, interface, function or type-parameter type, or a value type that may
+// hold borrows? A record or choice counts without a look at its fields; the body
+// check still rejects a fresh return. // per §36.6 clause 1 (v0.371)
+static bool parameterCanContribute(const sema::TypeRef* t) {
+    if (!t) return false;
+    switch (t->kind) {
+        case sema::TypeRef::Kind::Function: return true;
+        case sema::TypeRef::Kind::Primitive:
+            return t->primitive == sema::PrimitiveType::Object;
+        case sema::TypeRef::Kind::InlineArray:
+            return parameterCanContribute(t->arrayElement);
+        case sema::TypeRef::Kind::Named: break;
+        default: return false;
+    }
+    if (common::isRuntimeManagedValue(t)) return false;
+    if (t->declaration)
+        return !t->declaration->isValueBuiltin &&
+               t->declaration->kind != ast::TypeDeclKind::Enum;
+    const auto holds = sema::stdlibValueHolds(t);
+    return !holds || *holds != sema::StdlibValueHolds::Copies;
+}
+
 // §28.3 *Factory methods and sourceless returns* (v0.201, #2048 / proposal
 // 0048 — retires the v0.60 treated-owned-with-a-warning heuristic; the
 // declaration-site rule is now an ERROR, not a nudge). Spec §28.3:
@@ -22709,14 +22747,21 @@ static std::string_view staticReturnTypeRejected(
         return head;  // rejected — spell `owned <head>`
     }
 
-    // (A') PLAIN BUILTIN COLLECTION return (declaration-less `Array<T>` etc.).
-    // §28.3 row 4 (v0.313, #5123): a trivial-dispose class such as `Array<T>`
-    // carries the free obligation (K1.6), so an unmarked static return names no
-    // responsible party — rejected at the declaration, spell `owned <head>`.
-    if (rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
-        returnType.name->parts.size() == 1 &&
-        common::isPlainBuiltinCollectionHead(head))
+    // (A') BUILT-IN CLASS return (declaration-less `Array<T>`, `Exception`,
+    // `StringBuilder`, ...): rejected here where no plain parameter can
+    // contribute a source, and otherwise lent, with a fresh value rejected at the
+    // return (checkStaticBorrowReturn). The collections, like the user classes
+    // of (A), still take the older rule that no static return lends (#3054).
+    // // per §36.6 clause 1 (v0.371)
+    if (common::isBorrowBearingBuiltinClassRef(rt) &&
+        !common::isOwningTypeHead(head)) {  // §37.3 carve
+        if (common::isPlainBuiltinCollectionHead(head)) return head;
+        for (const ast::Param& p : params)
+            if (p.type && p.modifier.empty() &&
+                parameterCanContribute(ctx.resolvedType(*p.type)))
+                return {};
         return head;
+    }
 
     // (B) BARE-TYPE-PARAMETER return. A bare type parameter resolves to a
     // null-declaration Named TypeRef; the head must name a method-level or
@@ -23549,7 +23594,8 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // (`get => E` / `get => do … end`) are covered. // per §28.6
         if (pd->bodyKind == ast::PropertyBodyKind::Expression && pd->exprBody) {
             MethodOwnership mo(ctx, enclosingType);
-            mo.checkGetterFreshOwnedReturn(*pd->exprBody);
+            mo.checkGetterFreshOwnedReturn(
+                *pd->exprBody, pd->type ? ctx.resolvedType(*pd->type) : nullptr);
             // §28.3 SB01-B (v0.190, #1926): a lambda embedded in a
             // property/indexer getter body (`property X: T => … (t) => t …`)
             // carries the same lambda borrow-return obligation as one in a
@@ -23756,7 +23802,9 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                 if (acc.isSet) continue;  // §28.6 getter-fresh-owned: getters only
                 if (acc.bodyKind == ast::PropertyAccessorBodyKind::Expression &&
                     acc.exprBody) {
-                    mo.checkGetterFreshOwnedReturn(*acc.exprBody);
+                    mo.checkGetterFreshOwnedReturn(
+                        *acc.exprBody,
+                        pd->type ? ctx.resolvedType(*pd->type) : nullptr);
                 } else if (acc.bodyKind ==
                            ast::PropertyAccessorBodyKind::Block) {
                     // fix #8767 (§28.3.10, §28.9, v0.359): the getter body's

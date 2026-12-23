@@ -9,7 +9,7 @@ public class Src
     return a;
   end MakeL;
 
-  public static method None(): ICollection<int>?
+  public static method None(a: Array<int>): ICollection<int>?
     return null;
   end None;
 end Src;

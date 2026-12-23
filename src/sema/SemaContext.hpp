@@ -678,6 +678,23 @@ public:
         return narrowedValueReads_.count(&e) > 0;
     }
     bool hasNarrowedValueReads() const { return !narrowedValueReads_.empty(); }
+    // §36.3, §36.5 (v0.371), #8193, #6710: what the local named by this returned
+    // expression (its `!` peeled) holds at the `return`. `fresh`: a freshly
+    // produced value, so an unmarked return has no owner for it (row 4).
+    // `lends`: on some path a borrow, so an `owned` return has none to give
+    // (row 1). Both, when the assignments mismatch. Recorded by ExprTC as it
+    // visits the writes; the method, getter and lambda checks read it.
+    struct LocalReturn {
+        bool fresh = false;
+        bool lends = false;
+    };
+    void setLocalReturn(const ast::Expr& name, LocalReturn holds) {
+        localReturns_[&name] = holds;
+    }
+    LocalReturn localReturn(const ast::Expr& name) const {
+        auto it = localReturns_.find(&name);
+        return it == localReturns_.end() ? LocalReturn{} : it->second;
+    }
     // fix #6721 (§9.4 / §22.7 rule 3, v0.340): a lambda formed in a record
     // constructor body whose body names `this` — explicitly or through a bare
     // instance-member read resolving to the receiver. Its capture copies the
@@ -1765,6 +1782,7 @@ private:
         methodRefFormations_;
     // fix #6674 (§7.4 / §22.6, v0.339): see `markNarrowedValueRead` above.
     std::unordered_set<const ast::Expr*> narrowedValueReads_;
+    std::unordered_map<const ast::Expr*, LocalReturn> localReturns_;  // #8193
     std::unordered_set<const ast::LambdaExpr*> ctorLambdasCapturingThis_;  // #6721
     // fix #3628 (§22.15 rule 6 / §25.1 / §17.6, v0.286): resolved §25
     // operator for a STATEMENT operator form (`a += b`, `t++`). See

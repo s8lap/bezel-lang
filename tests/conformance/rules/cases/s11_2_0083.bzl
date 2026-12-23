@@ -10,13 +10,13 @@
 module Conf;
 
 public interface I
-  method P<T, U>(a: T): Array<(T) -> U>;
+  method P<T, U>(a: T): owned Array<(T) -> U>;
 end I;
 
 public class K: I
   public constructor() end constructor;
 
-  public method P<T, U>(a: T): Array<(T) -> U>
+  public method P<T, U>(a: T): owned Array<(T) -> U>
     return [];
   end P;
 end K;

@@ -33,7 +33,7 @@ BEZEL_TEST(iorderedenumerable_terminal_linq_named_receiver_4207,
     auto r = runAot(
         "module M; "
         "public static class Program "
-        "  public static method GetSorted(xs: Array<int>): IOrderedEnumerable<int> => "
+        "  public static method GetSorted(xs: Array<int>): owned IOrderedEnumerable<int> => "
         "      xs.OrderBy(lambda(x) => x); "
         "  public static method Test(): int "
         "    var xs: Array<int> := [3, 1, 2]; "
@@ -130,7 +130,7 @@ BEZEL_TEST(iorderedenumerable_terminal_linq_named_receiver_4207,
     auto r = runAot(
         "module M; "
         "public static class Program "
-        "  public static method GetSorted(xs: Array<int>): IOrderedEnumerable<int> => "
+        "  public static method GetSorted(xs: Array<int>): owned IOrderedEnumerable<int> => "
         "      xs.OrderBy(lambda(x) => x); "
         "  public static method Test(): int "
         "    var xs: Array<int> := [5, 2, 8, 1]; "

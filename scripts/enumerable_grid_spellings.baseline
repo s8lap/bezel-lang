@@ -17,7 +17,6 @@
 3    src/codegen/LlvmBackend_Async.cpp
 1    src/codegen/LlvmBackend_Exprs.cpp
 1    src/codegen/LlvmBackend_LocalDisposal.cpp
-1    src/common/OwnershipFacts.cpp
 2    src/sema/ExprTypecheck.cpp
 5    src/sema/ExprTypecheck_Calls.cpp
 1    src/sema/TypeResolution_Checks.cpp

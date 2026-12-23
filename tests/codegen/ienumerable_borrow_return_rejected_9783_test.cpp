@@ -261,7 +261,7 @@ public static class Program
   public static method F5(n: int): IEnumerable<int>
     for var k in 0..<n do yield return k; end;
   end F5;
-  public static method Mk(a: Array<int>): IOrderedEnumerable<int> => a.OrderByDescending(lambda(x) => x / 10);
+  public static method Mk(a: Array<int>): owned IOrderedEnumerable<int> => a.OrderByDescending(lambda(x) => x / 10);
   public static method Main(): int
     var bad := 0;
     for var i in 0..<200 do

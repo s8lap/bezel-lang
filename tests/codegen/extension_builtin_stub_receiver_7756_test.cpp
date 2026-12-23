@@ -239,7 +239,7 @@ BEZEL_TEST(extension_builtin_stub_receiver_7756, frozenarray_from_name_keyed_arm
     BEZEL_EXPECT_EQ(
         out("module R; extension FrozenArray<int> public method Peek(): int "
             "=> 7; public method Push(n: int): int => 8; end; class Mk "
-            "public static method F(a: Array<int>): FrozenArray<int> "
+            "public static method F(a: Array<int>): owned FrozenArray<int> "
             "Console.WriteLine(\"mk\"); return FrozenArray<int>.From(a); end "
             "F; end Mk; class Program public static method Main(): int var "
             "a: Array<int> := [1,2,3]; using var f := "

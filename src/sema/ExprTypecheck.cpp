@@ -6155,6 +6155,35 @@ bool ExprTC::checkBuiltinOwnedFnArg(
         a.value->span.begin);
 }
 
+static const ast::Expr& peelBang(const ast::Expr& e) {
+    const ast::Expr* core = &e;
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(core)) {
+        if (!pb->operand) break;
+        core = pb->operand.get();
+    }
+    return *core;
+}
+
+// See the header. // per §36.3 (v0.371), #8193
+void ExprTC::noteLocalWrite(const Symbol* local, const ast::Expr& value,
+                            bool replaces) {
+    unsigned& held = localHolds_[local];
+    if (replaces) held = 0;
+    if (dynamic_cast<const ast::NullLiteralExpr*>(&value)) return;
+    const bool fresh = common::producesFreshOwnedValue(value, ctx_);
+    // An `await` hands over what its task type says, which is not read here.
+    const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&peelBang(value));
+    const unsigned kind = fresh                             ? kHoldsFresh
+                          : unary && unary->op == "await" ? 0
+                                                            : kHoldsOther;
+    if (replaces)
+        held = kStateFixed | kind;
+    else if ((held & kStateFixed) && (kind & ~held))
+        held |= kind | kMismatch;
+    else
+        held |= kind;
+}
+
 // fix #1820 (§28.3, v0.223 ruling): is `e` a fresh owned-producing
 // expression — `new T()` over a class/interface, or a call whose callee
 // returns `owned` (per `common::calleeReturnsOwned`, which covers
@@ -35803,6 +35832,8 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 }
             }
             currentScope_->names[ld->name] = lsym;
+            if (ld->initializer)
+                noteLocalWrite(lsym, *ld->initializer, /*replaces=*/true);
             // §7.4 (issue #418): a nullable-declared local initialized with a
             // non-null value is known non-null until reassigned (parallel to
             // the assignment-narrowing in AssignmentStmt above).
@@ -36199,7 +36230,19 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                     ? dynamic_cast<const ast::CallExpr*>(rs->value.get())
                     : nullptr;
             phase3TargetCall_ = phase3RetCall;
-            if (rs->value) visitExpr(*rs->value);
+            if (rs->value) {
+                visitExpr(*rs->value);
+                const ast::Expr& core = peelBang(*rs->value);
+                auto* local = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(core));
+                auto it = localHolds_.find(local);
+                if (local && !local->isUsing && it != localHolds_.end()) {
+                    const unsigned held = it->second;
+                    ctx_.setLocalReturn(
+                        core, {(held & kMismatch) ||
+                                   ((held & kHoldsFresh) && !(held & kHoldsOther)),
+                               (held & kHoldsOther) != 0});
+                }
+            }
             phase3TargetCall_ = savedPhase3Call;
             if (phase3RetCall)
                 completeBareNullLambdaFromTarget(phase3RetCall,
@@ -37771,6 +37814,19 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             if (narrowedTargetSym && narrowedTargetTy)
                 narrowings_[narrowedTargetSym] = narrowedTargetTy;
             visitExpr(*as->value);
+            if (as->target && (as->op == ":=" || as->op == "??="))
+                if (auto* local = dynamic_cast<LocalSymbol*>(
+                        ctx_.exprSymbol(*as->target))) {
+                    // A write in the declaring block replaces what the local
+                    // held; one in a nested block may not have run.
+                    auto here = currentScope_
+                                    ? currentScope_->names.find(local->name)
+                                    : decltype(currentScope_->names.end()){};
+                    noteLocalWrite(local, *as->value,
+                                   as->op == ":=" && currentScope_ &&
+                                       here != currentScope_->names.end() &&
+                                       here->second == local);
+                }
             // fix #8347 (§28.8.1 / Appendix A.7 MoveExpr / §28.3 K3.13,
             // v0.355): a `move` marker written on a FRESH PRODUCER at this
             // assignment's RIGHT-HAND SIDE is a compile error — the operand

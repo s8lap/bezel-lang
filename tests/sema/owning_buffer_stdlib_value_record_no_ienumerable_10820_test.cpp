@@ -280,7 +280,7 @@ std::vector<ModuleSource> crossModuleNullConditionalSelectModules() {
     mods.push_back({"Lib",
                     "module Lib;\n"
                     "public class Lib\n"
-                    "  public static method MakeInt(): OwningBuffer<int>\n"
+                    "  public static method MakeInt(): owned OwningBuffer<int>\n"
                     "    return new OwningBuffer<int>(2);\n"
                     "  end MakeInt;\n"
                     "end Lib;\n"});

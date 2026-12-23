@@ -262,7 +262,7 @@ BEZEL_TEST(codegen_events_24, dispose_method_returned_subscription_unsubscribes)
         "class Button "
         "  public event Clicked: Ev; "
         "  public method Fire(n: int) Clicked.Raise(new Ev(n)); end Fire; "
-        "  public method Wire(): Subscription "                 // returns Subscription
+        "  public method Wire(): owned Subscription "  // hands it over (§36.5)
         "    return Clicked.Subscribe(lambda(e) => do Tot.V := Tot.V + e.N; end); "
         "  end Wire; "
         "end Button; "

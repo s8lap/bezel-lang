@@ -323,7 +323,7 @@ void expectClean(const JitResult& r, int exitCode, const std::string& out) {
     assertNoLeak(r);
 }
 
-// (1) The type parameter's class bound. `Wrap<TEx>(t: TEx): Exception where
+// (1) The type parameter's class bound. `Wrap<TEx>(t: TEx): owned Exception where
 // TEx: Exception` — inside the generic body `t` is an `Exception`-derived
 // class (§14.2), so it is a legal `cause` (§31.4's `cause: Exception`, §5.1's
 // reference conversion).
@@ -337,7 +337,7 @@ BEZEL_TEST(sema_builtin_exception_ctor_surface_8552,
     const std::string src =
         "module M;\n"
         "class C\n"
-        "  public static method Wrap<TEx>(t: TEx): Exception where TEx: Exception\n"
+        "  public static method Wrap<TEx>(t: TEx): owned Exception where TEx: Exception\n"
         "    return new Exception(\"wrapped\", t);\n"
         "  end Wrap;\n"
         "  public static method Main(): int\n"

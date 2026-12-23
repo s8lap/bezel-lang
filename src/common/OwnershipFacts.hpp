@@ -74,6 +74,8 @@ struct FieldSymbol;
 
 namespace bezel::common {
 
+struct BuiltinOwnedReturn;  // common/BuiltinRegistry.hpp
+
 // A hook that resolves a bare type-parameter TypeRef (`T` / `K`, a single-part
 // Named ref with no `declaration`) to its CONCRETE substituted sema type in the
 // caller's current context.  Codegen supplies `resolveTypeParamRef` (backed by
@@ -418,6 +420,36 @@ bool isFreshOwnedClassProducer(const ast::Expr* e,
                                const sema::SemaContext& ctx,
                                const TypeParamResolver& resolveParam);
 
+// §36.5 row 4 (v0.376), #8193: is `rt` a declaration-less BUILT-IN CLASS (or
+// built-in interface) whose value carries a disposal obligation, as a user class
+// does? The exception hierarchy (§31.1), the FFI buffers (stdlib §10) and the
+// heads of `isBorrowBearingBuiltinClassHead`. Every row-4 check asks this one question
+// of a built-in type: the static declaration check, the instance return check,
+// the `owned` sinks and the function-value slots.
+bool isBorrowBearingBuiltinClassRef(const sema::TypeRef* rt);
+
+// §36.5 row 4 (v0.376), §21.9, #7825: the receiver a chain of built-in
+// StringBuilder fluent members (`Append`, `Insert`, `Replace`, ...: declared
+// `: StringBuilder`, no `owned`) returns under another name; `e` itself when it
+// is no such chain. `return s.Append("x")` returns exactly what `return s` does.
+const ast::Expr& builderFluentRoot(const ast::Expr& e,
+                                   const sema::SemaContext& ctx);
+
+// §36.4 *Producers* / §36.5 row 4 / §37.3 (v0.376), #1820, #8193: does `e`
+// itself PRODUCE a fresh owned value? A `new` of a class, a collection literal,
+// a range slice, a `move`, a call or operator announced `owned` (or
+// `Task`-family) by the callee's declaration, function type or stdlib signature
+// (`builtinOwnedReturnOf`), a join (`??`, if, case) whose arms with a value all
+// do, a binding atom whose body does, and a builder chain whose root
+// (`builderFluentRoot`) does. A name is never a producer here: what
+// a local or parameter holds is its caller's question. A collection literal is
+// typed by its target, so the caller gates on a class-typed slot first.
+//
+// The ONE expression test behind row 4's callee side: the instance and static
+// returns (`returnValueIsFreshOwned`), the lambda at a plain slot
+// (`checkConcreteSlotLambdaBody`) and the inferred lambda's own return slot.
+bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx);
+
 // §28.3 K3.4 (v0.209, #2080; extended #4006 for the `move` spelling; #4016):
 // true when `e` is a BARE `move <identifier>` — the spec's CURRENT canonical
 // K3.4 marked-arm-transfer spelling (§28.3 consume table row K3.4; §7.7's own
@@ -464,6 +496,15 @@ bool isBareMoveArmValue(const ast::Expr& e);
 bool conditionalCaseArmMeetIsOwned(const ast::Expr& e,
                                    const sema::SemaContext& ctx,
                                    const TypeParamResolver& resolveParam);
+
+// Is `call` a call of a BUILT-IN member whose stdlib declaration returns
+// `owned`, and which one? The receiver's head (or the static class name) and the
+// call's own result select the row of the generated `builtinOwnedReturn` table;
+// a callee that resolves to a user declaration is never one. The predicates
+// below are this question narrowed to the results their readers dispose.
+// // per §36.5 row 1 (v0.371), #10903, #8193
+const BuiltinOwnedReturn* builtinOwnedReturnOf(const ast::CallExpr& call,
+                                               const sema::SemaContext& ctx);
 
 // EXPRESSION-SHAPE transfer classification (#1349 / #642 / §4.5–§4.11 / §2.14 /
 // §29.1): builtin methods that TRANSFER an owned class element to the caller.
@@ -809,15 +850,9 @@ bool isEventSubscribeCall(const ast::CallExpr& call,
 //       a user/imported static method carries one and is classified by the
 //       user-call rules, never by this predicate.
 //
-// NOT EXHAUSTIVE, knowingly — the same measurement-gated philosophy
-// `isBuiltinOwnedMaterializerCall` documents, for the same reason: a
-// measurement-free name is not evidence of severity. `Task.FromOwnedResult`,
-// `Domain.Spawn`, the `Task`-family heads, `CString`/`WString`/`RawBytes`
-// `.From`, `JsonSerializer.ParseOwned` and `BinarySerializer.Deserialize` all
-// declare `owned` statics too, and all are ALREADY classified Owned by earlier
-// `producerState` arms (MEASURED: `Take(move …)` accepted for each) — they are
-// omitted here because adding them would be redundant, not because they are
-// not `owned`.
+// The members come from the generated `builtinOwnedReturn` table. The `Task`
+// family, the FFI buffers and the parsers that return `owned T` are left to
+// `producerState`'s own arms, which classify them Owned already.
 bool isBuiltinOwnedStaticFactoryCall(const ast::CallExpr& call,
                                      const sema::SemaContext& ctx);
 

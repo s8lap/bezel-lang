@@ -124,9 +124,9 @@ BEZEL_TEST(owned_return_literal_local_5278, reassigned_literal_local_still_rejec
         hasErrorMessage(r, "a borrow cannot be returned as an `owned` value"));
 }
 
-// Control: a literal local returned through a PLAIN instance return is handled
-// as before this fix (accepted — unchanged by #5278).
-BEZEL_TEST(owned_return_literal_local_5278, plain_instance_return_of_literal_local_unchanged) {
+// A literal local returned through a PLAIN instance return is a fresh owned
+// value at §28.3.5 row 4, which is rejected (#8193, v0.368; accepted before).
+BEZEL_TEST(owned_return_literal_local_5278, plain_instance_return_of_literal_local_rejected_28_3_5) {
     auto r = parseAndCheckOwnership(
         "module M; class C "
         "  public method Make(): Array<int> "
@@ -134,5 +134,6 @@ BEZEL_TEST(owned_return_literal_local_5278, plain_instance_return_of_literal_loc
         "    return d; "
         "  end Make; "
         "end C;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(
+        hasErrorMessage(r, "may return only a receiver-sourced borrow"));
 }

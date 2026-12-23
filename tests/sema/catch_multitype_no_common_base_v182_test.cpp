@@ -516,7 +516,7 @@ BEZEL_TEST(catch_multitype_no_common_base_v182,
            if_expr_sibling_builtins_rejected_per_spec_20_1621) {
     const std::string src =
         "module M; class C "
-        "  public static method Pick(cond: bool): Exception "
+        "  public static method Pick(cond: bool): owned Exception "
         "    return (if cond then new OverflowException(\"of\") else "
         "            new ArgumentException(\"ae\")); "
         "  end Pick; "
@@ -541,7 +541,7 @@ BEZEL_TEST(catch_multitype_no_common_base_v182,
         "  public constructor(msg: string) base(msg); end constructor; "
         "end MyIoErr; "
         "class C "
-        "  public static method Pick(cond: bool): IOException "
+        "  public static method Pick(cond: bool): owned IOException "
         "    return (if cond then new MyIoErr(\"custom\") else "
         "            new IOException(\"plain\")); "
         "  end Pick; "

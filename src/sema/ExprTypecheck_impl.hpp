@@ -1705,6 +1705,23 @@ private:
     // at concrete class/interface return slots.
     bool isFreshOwnedProducerExpr(const ast::Expr& e) const;
 
+    // What the values written so far to each local are: freshly produced ones,
+    // others, or both. A `null` has no value to own and counts as neither, and
+    // so does an `await`, whose result this does not read.
+    // `noteLocalWrite` records an initializer or assignment as it is visited;
+    // a `return` of a local that held only fresh values there is recorded in the
+    // context (`setLocalReturn`). // per §36.3 (v0.371), #8193
+    static constexpr unsigned kHoldsFresh = 1;
+    static constexpr unsigned kHoldsOther = 2;
+    // A write that runs on every path fixed the local's state, and a later one
+    // must match it. A mismatch leaves the local holding a fresh value on one
+    // path and lending on another, so neither kind of return is right for it.
+    static constexpr unsigned kStateFixed = 4;
+    static constexpr unsigned kMismatch = 8;
+    std::unordered_map<const Symbol*, unsigned> localHolds_;
+    void noteLocalWrite(const Symbol* local, const ast::Expr& value,
+                        bool replaces);
+
     // fix #1820 (§28.3): walk a lambda body and call `fn` for every value-
     // carrying return statement and the expression body (if present). The
     // walker descends through do/end, if/elif/else, while, for,

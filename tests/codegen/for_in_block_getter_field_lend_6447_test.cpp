@@ -147,18 +147,12 @@ const char* kIfaceGetterTwoHops =
     "  end Seq; "
     "end HolderG; ";
 
-// CONTROL — THE REASSIGNMENT ESCAPE, and the row that says the fix did not
-// over-reach. The local starts on the field and is then OVERWRITTEN with a
-// fresh value, so the value the getter returns is NOT the holder's storage and
-// the loop's reclamation is still the right answer. A fix that followed the
-// local's INITIALIZER without asking what else defines it would classify this
-// as a lend, withdraw the loop's reclamation, and convert this row's clean run
-// into a 200-allocation leak. MEASURED green on BOTH sides (`s=200`: the
-// returned SelfA(1) yields exactly one element per iteration).
-//
-// Note this shape is the issue reporter's objection #2 verbatim, and it is
-// what the "every definition is a field read" rule in
-// `propertyGetterIsProvenLend` exists to answer.
+// THE REASSIGNMENT ESCAPE. The local starts on the field and is then
+// overwritten with a fresh value, so the getter returns a value it owns. §37.3
+// (v0.376) refuses that, "the fresh value first bound to a getter-local and
+// returned" included. Until narrow #8193 it ran, and the row guarded the loop's
+// reclamation (`s=200`) against a lend read off the local's initializer alone.
+// The compiler refuses the program now, so no such loop is left to guard.
 const char* kSelfAGetterReassigned =
     "public class HolderH "
     "  private owned _a: SelfA; "
@@ -283,19 +277,16 @@ BEZEL_TEST(for_in_block_getter_field_lend_6447,
 }
 
 // ===========================================================================
-// CONTROL — THE REASSIGNMENT ESCAPE. Green on BOTH sides, and it is the row
-// that fails if the fix reads a local's initializer without also asking what
-// ELSE defines that local. Its `s=200` is the tell: `SelfA(1)` yields one
-// element per iteration, and 200 iterations that ran to completion is what
-// distinguishes "the loop reclaimed the fresh value it owned" from "the loop
-// skipped reclamation and the value leaked".
+// The reassigned local (`kSelfAGetterReassigned`): a getter may not hand out a
+// fresh owned value. // per §37.3, v0.376
 // ===========================================================================
 BEZEL_TEST(for_in_block_getter_field_lend_6447,
-           reassigned_local_getter_still_reclaims_spec_28_9) {
-    JitResult r = checked(prog(kSelfAGetterReassigned, "HolderH"));
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_TRUE(r.stdoutText.find("s=200") != std::string::npos);
+           reassigned_local_getter_rejected_spec_37_3) {
+    const JitResult r =
+        bezel::test::runAot(prog(kSelfAGetterReassigned, "HolderH"));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "getter may not return a freshly-produced owned value"));
 }
 
 // ===========================================================================

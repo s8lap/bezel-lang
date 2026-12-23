@@ -309,7 +309,7 @@ std::string narrowProg(const std::string& body) {
     return "module M; static class C "
            "  private static method L(e: Exception): int => 1; "
            "  private static method L(s: string): int => 2; "
-           "  private static method F(): Exception? => new Exception(\"z\"); "
+           "  private static method F(): owned Exception? => new Exception(\"z\"); "
            "  private static method G(n: Exception?): int "
            "    if n <> null then return L(n); end if; return 0; "
            "  end G; "

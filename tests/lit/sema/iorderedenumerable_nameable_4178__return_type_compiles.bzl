@@ -23,7 +23,7 @@
 // RUN: %bezelc -c -o %t.o %s
 // RUN: %bezelc -c %s 2>&1 | FileCheck --check-prefix=NODIAG --allow-empty %s
 
-module Probe; public class C public static method Foo(xs: Array<int>): IOrderedEnumerable<int> => xs.OrderBy(lambda(x) => x); public static method Main(): int return 0; end Main; end C;
+module Probe; public class C public static method Foo(xs: Array<int>): owned IOrderedEnumerable<int> => xs.OrderBy(lambda(x) => x); public static method Main(): int return 0; end Main; end C;
 
 // NODIAG-NOT: error
 // NODIAG-NOT: unresolved type name
