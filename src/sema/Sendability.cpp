@@ -612,11 +612,25 @@ bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
 bool componentsMeetSendableRules(const TypeRef* rt, SemaContext& ctx,
                                  TypesUnderTest& underTest);
 
-// §30.14's value-type rule at ONE component — a record's field or an inline
-// array's element. Its two conditions "are independent and neither implies the
-// other": the component is no borrow of an object the origin domain owns, and
-// its own type is sendable. Every kind of component is judged; a kind this
-// file does not know is not sendable (#10879).
+// §30.14's value-type rule at ONE component — a record's field, an inline
+// array's element, or a COLLECTION's element slot. Its two conditions "are
+// independent and neither implies the other": the component is no borrow of
+// an object the origin domain owns, and its own type is sendable. Every kind
+// of component is judged; a kind this file does not know is not sendable
+// (#10879).
+//
+// fix #10982 (stdlib §4 / §41.1, v0.376): a collection's element slot is
+// such a component too, and the condition is the same two clauses read on
+// the element: "a borrowing collection … is sendable iff its element category
+// (spec §41.1) is sendable-value, `string` or `Type` — copy and
+// shared-immutable slots" (stdlib §4). `sendable-value` is §30.14's own
+// value-type rule: a primitive or an enum is sendable ("All primitives and
+// enums are sendable"), a record is sendable iff it is not borrow-bearing and
+// every field's type is sendable, an inline array is sendable iff its element
+// type is sendable, and a choice per §35.12. The FIRST clause is §41.1's
+// element slot policy: a class or interface element is a BORROW slot, so the
+// collection "carries borrows and is not sendable", whatever the element's
+// own sendability is.
 bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
                             TypesUnderTest& underTest) {
     return !isBorrowedReferenceComponent(rt) &&
@@ -800,76 +814,81 @@ bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
                 return sendableUnderTest(rt->genericArgs[0], ctx, underTest);
             }
             if (bname == "OwningDictionary") {
-                // Both K and V must be sendable.
+                // The VALUES are owned (§41.1): the element type is `V`, and
+                // the owning family admits only a class element type, so the
+                // collection is sendable iff that class is sendable. The KEYS
+                // are held as a borrowing map's are, so the borrowing
+                // condition applies to them as well.
                 if (rt->genericArgs.size() < 2) return false;
                 if (!rt->genericArgs[0] || !rt->genericArgs[1]) return false;
                 // fix #5597 / l4_9_0009 (§4.9 / §30.14, v0.330):
-                // "Its keys are held as a borrowing map's are (spec §28.11), so
+                // "Its keys are held as a borrowing map's are (spec §41.1), so
                 // the borrowing condition applies to them as well: K's category is
                 // sendable-value, string or Type. At a class- or interface-typed
                 // K the map carries borrows and is not sendable, whatever K's own
                 // sendability." §30.14.
-                const TypeRef* K = rt->genericArgs[0];
-                if (K->kind == TypeRef::Kind::Named && K->declaration &&
-                    (K->declaration->kind == ast::TypeDeclKind::Class ||
-                     K->declaration->kind == ast::TypeDeclKind::Interface))
+                //
+                // fix #10982 (stdlib §4 / §41.1, v0.376): that test read
+                // `K->declaration`, which a BUILT-IN class does not carry in a
+                // type position (#1463) — so `OwningDictionary<Mutex, Sess>`
+                // was admitted although `Mutex` is a class and the map carries
+                // borrows at its keys. The ONE condition — the borrowing
+                // slot's — reads a built-in's class-ness the §41.1 way now.
+                if (!valueComponentSendable(rt->genericArgs[0], ctx, underTest))
                     return false;
-                return sendableUnderTest(rt->genericArgs[0], ctx,
-                                         underTest) &&
-                       sendableUnderTest(rt->genericArgs[1], ctx, underTest);
+                return sendableUnderTest(rt->genericArgs[1], ctx, underTest);
             }
 
             // stdlib §4.20 (#8472): "`Counter<K>` is sendable iff `K`'s
-            // element category (language spec §28.11) is sendable-value,
+            // element category (language spec §41.1) is sendable-value,
             // `string` or `Type`, the borrowing maps' key condition; its counts
             // are `int`. `Counter<string>` is sendable; a `Counter<K>` at a
             // class- or interface-typed `K` carries borrows and is not." The
             // view's head is the Dictionary machinery's, so it is decided here,
             // before any Dictionary rule could claim it.
+            //
+            // fix #10982 (stdlib §4.20 / §4, v0.376): the key condition IS
+            // "the borrowing maps' key condition", so it is the ONE condition
+            // the borrowing collections read — the arm spelled its own list
+            // of element kinds and so missed an inline-array key.
             if (rt->counterView) {
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
-                const TypeRef* K = rt->genericArgs[0];
-                if (K->kind == TypeRef::Kind::Primitive)
-                    return K->primitive != PrimitiveType::Object;
-                if (builtinTypeName(K) == "Type") return true;
-                if (K->kind == TypeRef::Kind::Named && K->declaration &&
-                    (K->declaration->kind == ast::TypeDeclKind::Class ||
-                     K->declaration->kind == ast::TypeDeclKind::Interface))
-                    return false;
-                if (isUserClass(K)) return false;
-                // A value-category key (record, enum, choice, ...): a
-                // sendable-value key is sendable.
-                if (K->kind == TypeRef::Kind::Named && K->declaration)
-                    return sendableUnderTest(K, ctx, underTest);
-                return false;
+                return valueComponentSendable(rt->genericArgs[0], ctx, underTest);
             }
 
-            // stdlib §1 *Sendability statements*: borrowing collections
-            // (Array<T>, Stack<T>, etc.)
-            //   sendable iff element is a value-sendable type (primitive or string)
-            //   or a sendable class. Per spec: "A borrowing collection of sendable
-            //   value/string elements is sendable; a borrowing collection of class
-            //   elements (borrow slots) is NOT sendable."
+            // stdlib §4 *Sendability* + spec §41.1 (the element slot policy):
+            // the BORROWING collections — `Array<T>`, `LinkedList<T>`, `Set<T>`,
+            // `Stack<T>`, `Queue<T>`, `SortedSet<T>` — "is sendable iff its
+            // element category (spec §41.1) is sendable-value, `string` or
+            // `Type` — copy and shared-immutable slots".
+            //
+            // fix #10982 (stdlib §4 / §41.1, v0.376): the arm spelled its
+            // own list of element kinds — a primitive, a user record — and so
+            // refused every element kind §30.14's value-type rule admits: an
+            // ENUM ("All primitives and enums are sendable"), an INLINE ARRAY
+            // ("an inline array … iff its element type is sendable"), a CHOICE
+            // (per §35.12), a `Type` ("`string` and `Type` are sendable") and
+            // the standard library's own value records (`DateTime`, `Guid`, …,
+            // which §30.14's value-type rule classifies). The ONE condition
+            // — the element slot's — reads every element kind by §30.14's own
+            // rules.
             if (bname == "Array" || bname == "Stack" || bname == "Queue" ||
-                bname == "Set" || bname == "LinkedList") {
+                bname == "Set" || bname == "LinkedList" ||
+                bname == "SortedSet") {
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
-                const TypeRef* elem = rt->genericArgs[0];
-                // String element: sendable.
-                if (elem->kind == TypeRef::Kind::Primitive &&
-                    elem->primitive == PrimitiveType::String)
-                    return true;
-                // Primitive (non-Object) element: sendable.
-                if (elem->kind == TypeRef::Kind::Primitive &&
-                    elem->primitive != PrimitiveType::Object)
-                    return true;
-                // Class element: NOT sendable (array carries borrow slots).
-                if (isUserClass(elem)) return false;
-                // Record element: sendable iff not borrow-bearing.
-                if (isUserRecord(elem))
-                    return sendableUnderTest(elem, ctx, underTest);
-                return false;
+                return valueComponentSendable(rt->genericArgs[0], ctx, underTest);
+            }
+
+            // The MAPS — `Dictionary<K, V>`, `SortedDictionary<K, V>` — read
+            // the same condition on BOTH slots: "for the maps, the key's and
+            // the value's categories both" (stdlib §4).
+            if (bname == "Dictionary" || bname == "SortedDictionary") {
+                if (rt->genericArgs.size() < 2) return false;
+                if (!rt->genericArgs[0] || !rt->genericArgs[1]) return false;
+                return valueComponentSendable(rt->genericArgs[0], ctx, underTest) &&
+                       valueComponentSendable(rt->genericArgs[1], ctx, underTest);
             }
 
             // §30.14 / stdlib §6.9: Channel<T> and ChannelSender<T> are
