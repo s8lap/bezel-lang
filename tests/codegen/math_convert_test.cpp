@@ -378,36 +378,55 @@ BEZEL_TEST(math_comparable_1148, clamp_class_in_range) {
 // sema with a §14.2 diagnostic — it must not silently reach codegen and produce
 // a null-pointer CompareTo dispatch. The three operations Min/Max/Clamp all go
 // through the same comparableCompareTo path so all three are tested.
+//
+// fix #10968 (spec §7.4 / §22.6, v0.376): the three rows below were WRITTEN
+// over operands that §7.4 NARROWS — `using var a: Box? := new Box(150);` is
+// narrowed by its declaration's assignment (§7.4: "from a declaration whose
+// initializer is such an `expr` — `var x: T? := expr;`"), so at the call each
+// operand is of its NON-nullable type `Box` (§22.6: "The argument's static type
+// is its type at the call: a read of a binding §7.4 has narrowed non-null is of
+// its non-nullable type"). `Box` implements `IComparable<Box>` (stdlib §2.2),
+// so the call is well-typed — and the base REFUSED it ("nullable type `Box?`
+// does not satisfy the `where T: IComparable<T>` constraint"), the
+// over-rejection #10968 reports (its table: "narrowed from `int?` or
+// `string?` | accepted, correct" — a narrowed CLASS was not).
+//
+// The rows now assert the ADMITTED behaviour and its VALUE. The refusal
+// itself is still pinned — over an operand that is NOT narrowed, and over a
+// mutable field, which never narrows (§7.4) — in the #10968 regression file
+// (tests/codegen/math_narrowed_class_operand_10968_test.cpp), together with
+// the narrowed rows this file's three now cover.
 
-// #1215: Math.Min with nullable class args → sema error (§14.2).
-BEZEL_TEST(math_comparable_1215, min_nullable_class_rejected) {
-    BEZEL_EXPECT_TRUE(hasSemaError(
+// #10968: Math.Min over operands narrowed by their declaration → the lesser
+// operand (§2.2: "`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0`").
+BEZEL_TEST(math_comparable_1215, min_narrowed_nullable_class_admitted_7_4_22_6) {
+    BEZEL_EXPECT_EQ(run(
         std::string(kBox) +
         "class App public static method Main(): int "
         "  using var a: Box? := new Box(150); using var b: Box? := new Box(99); "
         "  return Math.Min(a, b).V;"
-        " end Main; end App;"));
+        " end Main; end App;"), 99);
 }
 
-// #1215: Math.Max with nullable class args → sema error (§14.2).
-BEZEL_TEST(math_comparable_1215, max_nullable_class_rejected) {
-    BEZEL_EXPECT_TRUE(hasSemaError(
+// #10968: Math.Max over the same operands → the greater operand (§2.2).
+BEZEL_TEST(math_comparable_1215, max_narrowed_nullable_class_admitted_7_4_22_6) {
+    BEZEL_EXPECT_EQ(run(
         std::string(kBox) +
         "class App public static method Main(): int "
         "  using var a: Box? := new Box(150); using var b: Box? := new Box(99); "
         "  return Math.Max(a, b).V;"
-        " end Main; end App;"));
+        " end Main; end App;"), 150);
 }
 
-// #1215: Math.Clamp with nullable class args → sema error (§14.2).
-BEZEL_TEST(math_comparable_1215, clamp_nullable_class_rejected) {
-    BEZEL_EXPECT_TRUE(hasSemaError(
+// #10968: Math.Clamp over the same operands → the value in range (§2.2).
+BEZEL_TEST(math_comparable_1215, clamp_narrowed_nullable_class_admitted_7_4_22_6) {
+    BEZEL_EXPECT_EQ(run(
         std::string(kBox) +
         "class App public static method Main(): int "
         "  using var v: Box? := new Box(120); "
         "  using var lo: Box? := new Box(99); using var hi: Box? := new Box(150); "
         "  return Math.Clamp(v, lo, hi).V;"
-        " end Main; end App;"));
+        " end Main; end App;"), 120);
 }
 
 // #1215: explicit type arg Box? (nullable) also rejected (§14.2).

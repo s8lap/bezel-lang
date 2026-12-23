@@ -32418,23 +32418,25 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     if (auto* nts =
                             dynamic_cast<TypeSymbol*>(ctx_.exprSymbol(*ntid)))
                         mathNarrowedOk = nts->decl == nullptr;
+        // §22.6: "The argument's static type is its type at the call: a read
+        // of a binding §7.4 has narrowed non-null is of its non-nullable
+        // type" — for EVERY kind, not only a primitive: a narrowed `K?` (a
+        // class) and a narrowed `R?` (a record) are of type `K` / `R` at the
+        // call, exactly as a narrowed `double?` is of type `double` (fix
+        // #7461 / #7902) and a narrowed `DateTime?` is of type `DateTime`
+        // (fix #7902). The peel is kind-general — the §19.1 scrutinee
+        // helper's own shape — so ONE rule answers every operand kind, and
+        // a `Math` call over a narrowed CLASS or RECORD operand reaches the
+        // same `where T: IComparable<T>` verdict as one over a narrowed
+        // primitive (fix #10968).
         auto mathArgType = [&](const ast::Expr& a) -> TypeRef* {
             TypeRef* t = ctx_.exprType(a);
-            if (mathNarrowedOk && t && t->nullable &&
-                !mathOrderedTimeValueHead(t).empty()) {
-                // fix #7902 (§7.4, §22.6, stdlib §2.2, §2.5, v0.350): a
-                // narrowed `DateTime?` / `TimeSpan?` read is of its
-                // non-nullable type at the call.
-                if (!isNarrowedNonNullRead(&a)) return t;
-                TypeRef* nonnull = ctx_.makeTypeRef();
-                *nonnull = *t;
-                nonnull->nullable = false;
-                return nonnull;
-            }
-            if (!mathNarrowedOk || !t || !t->nullable ||
-                t->kind != TypeRef::Kind::Primitive)
-                return t;
-            return operandStaticTypeAt(&a, t);
+            if (!mathNarrowedOk || !t || !t->nullable) return t;
+            if (!isNarrowedNonNullRead(&a)) return t;
+            TypeRef* nonnull = ctx_.makeTypeRef();
+            *nonnull = *t;
+            nonnull->nullable = false;
+            return nonnull;
         };
         if (mathNarrowedOk) {
             const auto* nma = static_cast<const ast::MemberAccessExpr*>(ce.callee.get());
@@ -32446,12 +32448,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 if (!a.value || !a.modifier.empty()) continue;
                 if (!(generic || (divRem && i < 2))) continue;
                 TypeRef* t = ctx_.exprType(*a.value);
-                // Publish the read, so codegen extracts the payload of the
-                // `{i8 hasValue; T}` carrier it still loads.
-                if (t && t->nullable &&
-                    (t->kind == TypeRef::Kind::Primitive ||
-                     (generic && !mathOrderedTimeValueHead(t).empty())) &&
-                    isNarrowedNonNullRead(a.value.get()))
+                // Publish the read: codegen reads the SAME §7.4 verdict from
+                // this table. A VALUE-kind read (a primitive, a record, an
+                // enum) still loads the `{i8 hasValue; T}` carrier, and codegen
+                // extracts the payload; a REFERENCE-kind read (a class, an
+                // interface) is the pointer itself, and the non-nullable type
+                // it denotes is what the comparison dispatches on (codegen's
+                // `comparableCompareTo` reads the operand's type through
+                // this table). Fix #10968.
+                if (t && t->nullable && isNarrowedNonNullRead(a.value.get()))
                     ctx_.markNarrowedValueRead(a.value.get());
             }
         }
@@ -33456,7 +33461,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // read: a `this` operand with no published type has no
                         // comparator to call, and the call then degrades (or is
                         // refused by the #2786 guard) whatever this arm types.
-                        TypeRef* argTy = ctx_.exprType(*ce.args[0].value);
+                        // §22.6: the operand's STATIC TYPE at the call — a
+                        // §7.4-narrowed read of a nullable CLASS / RECORD /
+                        // ENUM is of its non-nullable type (fix #10968), so
+                        // the arm below judges §14.2's bound at that type
+                        // and not at the declared `K?`.
+                        TypeRef* argTy = mathArgType(*ce.args[0].value);
                         if (!argTy) {
                             if (auto rec = admissibleImplicitReceiverType(
                                     ce.args[0].value.get())) {
@@ -33851,8 +33861,16 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                     bool uniformValueKind = true;
                                     for (const auto& arg : ce.args) {
                                         if (!arg.value) continue;
+                                        // §22.6: the operand's STATIC TYPE
+                                        // at the call — a §7.4-narrowed read
+                                        // is of its NON-nullable type (fix
+                                        // #10968), and the narrowing does
+                                        // not change the operand's KIND, so
+                                        // the uniformity question is asked
+                                        // at the same type the rest of this
+                                        // arm reads.
                                         const TypeRef* at =
-                                            ctx_.exprType(*arg.value);
+                                            mathArgType(*arg.value);
                                         if (!at) continue;
                                         if (!typeRefEqual(at, argTy)) {
                                             uniformValueKind = false;

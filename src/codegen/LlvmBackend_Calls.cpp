@@ -20832,6 +20832,63 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     }
 
     if (cls == "Math") {
+        // The operand's STATIC TYPE at the call — §22.6: "The argument's
+        // static type is its type at the call: a read of a binding §7.4 has
+        // narrowed non-null is of its non-nullable type". ONE helper reads it,
+        // for every operand kind, and the three arms below (the comparator
+        // lookup, the enum arm, the string arm) all dispatch on it.
+        //
+        // fix #10199 (stdlib §2.2, spec §14.5 / §9, v0.361): a `this` /
+        // `base` operand carries NO published expression type -- sema types
+        // the keyword through the enclosing declaration, not an `exprType`
+        // entry -- so `t` was null, no comparator was found, and
+        // `Math.Min(this, other)` degraded to a zero/null result (#2491
+        // warning only) or tripped the #2786 guard. The receiver's static
+        // type is the ENCLOSING type (`thisReceiverTypeRef`), the same
+        // recovery the §8.5 hole and the §27.6 method-reference sites use.
+        //
+        // fix #8312 (stdlib §2.2 / §2.8, spec §14.2 *Interface conformance*
+        // rule 6 / §14.1, v0.355): the argument may be a TYPE PARAMETER.
+        // Inside a generic body
+        // (`F<T>(a: T, b: T): T where T: IComparable<T> => Math.Max(a, b)`)
+        // the argument's STATIC type is the body's own parameter, and every
+        // probe below reads a DECLARATION — which a type parameter has none
+        // of. So no comparator was found, the comparison fell to the float
+        // fallback, and the #2786 guard refused the call: "`Math.Max` could
+        // not lower a comparison for this argument type (stdlib §2.2 requires
+        // `where T: IComparable<T>`): it is not a numeric primitive this
+        // intrinsic handles, not `string`, and exposes no `CompareTo`
+        // reachable from here. (#2786)". The argument is therefore read
+        // through the ACTIVE MONOMORPHIZATION (`resolveTypeParamRef`, the
+        // #567 mechanism), so at THIS instantiation the ordering is the
+        // CONCRETE type's own: the member's `CompareTo` for a class, the §13
+        // itable's for an interface, the §9.6 ordinal relation for a `string`
+        // (see `isStringArg` below), the numeric one for a primitive. §2.2's
+        // constraint IS the body's own (`where T: IComparable<T>`), so the
+        // ordering the constraint GUARANTEES is exactly the one the
+        // comparison must use (spec §14.2 *Interface conformance* rule 6).
+        //
+        // fix #10968 (spec §7.4 / §22.6, v0.376): a §7.4-NARROWED read of a
+        // nullable operand is of its NON-nullable type at the call. Sema
+        // publishes the narrowing (SemaContext::markNarrowedValueRead) and
+        // keeps the read's own type at the DECLARED `T?` (§7.4 is a FLOW fact
+        // and does not rewrite the carrier's published type), so the peel is
+        // read here — for EVERY kind (a primitive, a record, an enum, a
+        // class, an interface). Without it a narrowed `K?` (a class) reached
+        // no comparator and the call was refused by the #2786 guard.
+        auto mathOperandTypeAtCall = [&](const ast::Expr* e)
+            -> const sema::TypeRef* {
+            const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+            if (!t && e) t = thisReceiverTypeRef(e);
+            if (t) t = resolveTypeParamRef(t);
+            if (t && t->nullable && e && ctx_.isNarrowedValueRead(*e)) {
+                sema::TypeRef* nn = ctx_.makeTypeRef();
+                *nn = *t;
+                nn->nullable = false;
+                return nn;
+            }
+            return t;
+        };
         // #1141 / stdlib §1: Math.Min/Max/Clamp are declared ONLY as the generic
         // `Min<T>(a, b): T where T: IComparable<T>` (no numeric overload). For a
         // non-numeric value-type argument (a record/enum that implements
@@ -20867,41 +20924,12 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         };
         auto comparableCompareTo =
             [&](const ast::Expr* e) -> sema::MethodSymbol* {
-            const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
-            // fix #10199 (stdlib §2.2, spec §14.5 / §9, v0.361): a `this` /
-            // `base` operand carries NO published expression type -- sema
-            // types the keyword through the enclosing declaration, not an
-            // `exprType` entry -- so `t` was null, no comparator was found,
-            // and `Math.Min(this, other)` degraded to a zero/null result
-            // (#2491 warning only) or tripped the #2786 guard. The
-            // receiver's static type is the ENCLOSING type
-            // (`thisReceiverTypeRef`), the same recovery the §8.5 hole and
-            // the §27.6 method-reference sites use.
-            if (!t && e) t = thisReceiverTypeRef(e);
-            // fix #8312 (stdlib §2.2 / §2.8, spec §14.2 *Interface
-            // conformance* rule 6 / §14.1, v0.355): the argument may be a
-            // TYPE PARAMETER. Inside a generic body
-            // (`F<T>(a: T, b: T): T where T: IComparable<T> => Math.Max(a, b)`)
-            // the argument's STATIC type is the body's own parameter, and
-            // every probe below reads a DECLARATION — which a type parameter
-            // has none of. So no comparator was found, the comparison fell to
-            // the float fallback, and the #2786 guard refused the call:
-            // "`Math.Max` could not lower a comparison for this argument type
-            // (stdlib §2.2 requires `where T: IComparable<T>`): it is not a
-            // numeric primitive this intrinsic handles, not `string`, and
-            // exposes no `CompareTo` reachable from here. (#2786)".
-            //
-            // The argument is therefore read through the ACTIVE
-            // MONOMORPHIZATION (`resolveTypeParamRef`, the #567 mechanism), so
-            // at THIS instantiation the ordering is the CONCRETE type's own:
-            // the member's `CompareTo` for a class, the §13 itable's for an
-            // interface, the §9.6 ordinal relation for a `string` (see
-            // `isStringArg` below), the numeric one for a primitive.
-            //
-            // §2.2's constraint IS the body's own (`where T: IComparable<T>`),
-            // so the ordering the constraint GUARANTEES is exactly the one the
-            // comparison must use (spec §14.2 *Interface conformance* rule 6).
-            if (t) t = resolveTypeParamRef(t);
+            // fix #10199 (a `this` / `base` operand), fix #8312 (a TYPE
+            // PARAMETER operand read through the ACTIVE MONOMORPHIZATION) and
+            // fix #10968 (a §7.4-NARROWED read of a nullable operand) are all
+            // ONE question — the operand's STATIC TYPE at the call — so they
+            // are read through the ONE helper `mathOperandTypeAtCall` above.
+            const sema::TypeRef* t = mathOperandTypeAtCall(e);
             // fix #10192: an INTERFACE operand under an explicit interface T
             // is compared as T (see `mathExplicitIfaceT`).
             if (t && !t->nullable && t->kind == sema::TypeRef::Kind::Named &&
@@ -21077,13 +21105,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // pointers — `string?` shares `string`'s plain-pointer representation
         // (verified by measuring the narrowed shape end-to-end, not assumed).
         auto isStringArg = [&](const ast::Expr* e) -> bool {
-            const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
-            // fix #8312 (stdlib §2.2 / §9.6, spec §14.2 / §14.1, v0.355):
-            // the SAME resolution `comparableCompareTo` above reads — a
-            // TYPE-PARAMETER argument is read at its CONCRETE instantiation,
-            // so `T = string` takes the §9.6 ordinal relation instead of the
-            // float fallback (which the #2786 guard then refused).
-            if (t) t = resolveTypeParamRef(t);
+            // The operand's STATIC TYPE at the call (fix #8312's
+            // monomorphization and fix #10968's §7.4-narrowed peel are
+            // ONE helper). A NULLABLE `string?` is admitted here as well, and
+            // that is deliberate: the paired sema gate rejects an UN-narrowed
+            // nullable argument, and `string?` shares `string`'s plain-pointer
+            // representation.
+            const sema::TypeRef* t = mathOperandTypeAtCall(e);
             return t && t->kind == sema::TypeRef::Kind::Primitive &&
                    t->primitive == sema::PrimitiveType::String;
         };
@@ -21156,13 +21184,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // follow, so the paths cannot disagree about an enum with no
         // `CompareTo`.
         auto mathEnumTypeRef = [&](const ast::Expr* e) -> const sema::TypeRef* {
-            const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
-            // fix #10199: a `this` operand has no published exprType.
-            if (!t && e) t = thisReceiverTypeRef(e);
-            // fix #8312 (spec §14.1, v0.355): the operand is read through the
-            // ACTIVE MONOMORPHIZATION, so inside a generic body the ORDER is
-            // the CONCRETE type's own (spec §3.6 rule 2).
-            if (t) t = resolveTypeParamRef(t);
+            // The operand's STATIC TYPE at the call (fix #10199's `this`
+            // recovery, fix #8312's monomorphization and fix #10968's
+            // §7.4-narrowed peel are ONE helper).
+            const sema::TypeRef* t = mathOperandTypeAtCall(e);
             if (!t || t->nullable ||
                 t->kind != sema::TypeRef::Kind::Named || !t->declaration ||
                 t->declaration->kind != ast::TypeDeclKind::Enum)
@@ -21605,8 +21630,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // through to the floating fallback and emit malformed IR — worse than
         // the refusal this fixes. One definition, two sides.
         auto isGuidArg = [&](const ast::Expr* e) -> bool {
-            const sema::TypeRef* t =
-                e ? resolveTypeParamRef(ctx_.exprType(*e)) : nullptr;
+            const sema::TypeRef* t = mathOperandTypeAtCall(e);
             return sema::isStdlibGuidType(t);
         };
         // The `Guid` comparison: each operand is spilled to a 16-byte slot
