@@ -706,6 +706,18 @@ end Program;
 
 // The faulted task is never awaited: its teardown releases the last hold
 // and the deferred disposal runs there (a leak on base).
+//
+// The loop's 3 ms delay is NOT a synchronization. §30.9 (v0.376) disposes
+// the instance "at the later of the task's disposal and its settlement"
+// (§30.5), and the task here is disposed at the end of the iteration: when
+// it is disposed BEFORE it faults, the disposal runs in the continuation, on
+// another thread, and the counter can still be one short when the loop ends
+// (MEASURED: 10 of 280 runs of this program on a loaded box read
+// `xgone=99`; the instance is disposed shortly after — 140 of 140 runs
+// read `xgone=100` once the program waited for it). So the row waits for
+// the EVENT — the instance's destruction — with an upper bound, instead of
+// for a time. The expected text is unchanged, so an instance that is never
+// disposed still fails the row.
 BEZEL_TEST(counted_exception_holds_7954,
            spec_30_9_escaped_fault_frame_task_never_awaited) {
     expectOut(R"BZ(  public static async method R(i: int): Task
@@ -716,6 +728,10 @@ BEZEL_TEST(counted_exception_holds_7954,
     for var i in 0..<100 do
       var t1 := Program.R(i);
       await Task.Delay(3);
+    end for;
+    for var k in 0..<2000 do
+      if XC.gone >= 100 then break; end if;
+      await Task.Delay(5);
     end for;
     Console.WriteLine($"boom={K.boom} fboom={K.fboom} inner={K.inner} other={K.other} mark={K.mark} oda={K.oda} odt={K.odt} cells={Cell.n} xmade={XC.made} xgone={XC.gone}");
   end Main;
