@@ -1094,6 +1094,7 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
         refs_->emitStringRetain(v);
         if (p1OwnedStrRead) deferExtStringReceiverReleaseToK8(v);
     }
+    postGetterFootprint_[&e] = irFootprint();  // fix #10911: see there
     return v;
 }
 

@@ -10913,6 +10913,10 @@ static const ast::Expr* disposedFieldObject(const sema::SemaContext& ctx,
 
 llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
     const IrFootprint before = irFootprint();
+    // fix #10911: the receiver's footprint is this lowering's own; the same
+    // node may have been lowered before, in another instantiation.
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get()))
+        postGetterFootprint_.erase(ma->target.get());
     // fix #5009: scoped call-site location for emitInlineGenericMethod's
     // constraint-route backstop (see `callSiteLoc_`).
     struct CallSiteLocScope {
@@ -18909,118 +18913,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         !recvTy->astNode->name->parts.empty() &&
                         templateGenericParamNames_.count(
                             recvTy->astNode->name->parts.back());
-                    // fix #4171 (stdlib §8.1, v0.298): the same #2963
-                    // discriminator the `ftRecv` check above already applies
-                    // to its own "produced no value" Error belongs HERE too —
-                    // this Shape 1/2 Warning is the OTHER end-of-chain
-                    // fallthrough of the identical `if (auto* v =
-                    // tryLowerBuiltinClassCall(call)) return v;` ambiguity
-                    // (line ~4964): a void-returning arm that DID dispatch the
-                    // call (e.g. `Stopwatch.StartNew()`'s `sw.Stop()`, whose
-                    // dedicated instance-method block in LlvmBackend_Calls.cpp
-                    // ~13121 emits the real `bz_stopwatch_stop` call and
-                    // correctly returns nullptr for its unit result) looks
-                    // identical, from here, to an arm that declined outright.
-                    // `Stopwatch.StartNew()`'s receiver types with a non-null
-                    // `declaration` (ExprTypecheck_Calls.cpp ~8160,
-                    // ~21011 — `builtinClassSym("Stopwatch")`, so that
-                    // `isConcreteType` reads true), while `new Stopwatch()`'s
-                    // receiver resolves through TypeResolution_Names.cpp's
-                    // "nullary stdlib class" list with a NULL declaration —
-                    // an accident of how the two call shapes were typed, not a
-                    // difference in whether the member dispatches — so only
-                    // the `StartNew()` shape ever reached this warning.
-                    //
-                    // `emittedSideEffectSince(dispatchEntry)` is the same fact
-                    // #2963 already established for this ambiguity (see the
-                    // block above) — but MEASURED here to be unsafe on its
-                    // own: `dispatchEntry` is a snapshot from the top of
-                    // `lowerCallDispatch`, and when the RECEIVER expression is
-                    // itself a call (`Stopwatch.StartNew().Bogus();`, no
-                    // intermediate binding), evaluating the receiver — which
-                    // every candidate arm does unconditionally, including the
-                    // Stopwatch block's `lowerExpr(*ma2->target)`, BEFORE it
-                    // even compares the member name — emits `bz_stopwatch_
-                    // alloc`/`bz_stopwatch_start` and makes
-                    // `emittedSideEffectSince` read true regardless of
-                    // whether the MEMBER itself ever dispatched. Trusting it
-                    // there would silently drop the #2963 diagnostic for a
-                    // genuinely-undispatched chained member — measured:
-                    // `Stopwatch.StartNew().TotallyBogus();` went from
-                    // warning to ZERO diagnostics under a footprint-only
-                    // gate. So the footprint is trusted ONLY when the
-                    // receiver is a bare `IdentifierExpr` (a local/parameter
-                    // read — always exactly one non-side-effecting `load`,
-                    // per the #2963 comment above this block) — precisely
-                    // the issue's own repro shape (`using var sw :=
-                    // Stopwatch.StartNew(); sw.Stop();`). A receiver that is
-                    // itself a call keeps the PRE-existing (always-warn)
-                    // behaviour, unchanged. Scope boundary recorded rather
-                    // than silently narrowed, per CLAUDE.md rule 4 — issue
-                    // 4182 tracks the receiver-shape-general fix (e.g. a
-                    // plain field read) should one ever surface as more than
-                    // a hypothetical.
-                    //
-                    // fix issue 4193 (stdlib §8.1/§23.2-§23.3, v0.298): a bare
-                    // `IdentifierExpr` is NOT always "one non-side-effecting
-                    // load" — the paragraph above claims it, but that claim is
-                    // false whenever the identifier resolves to a COMPUTED or
-                    // BLOCK-FORM property getter (`property Sw: Stopwatch get
-                    // => Stopwatch.StartNew(); end;`). Reading a bare `Sw`
-                    // evaluates the getter body against `this`
-                    // (`lowerExprInner`'s own `IdentifierExpr` handling,
-                    // LlvmBackend_Exprs.cpp ~6369/~6391), which can emit a
-                    // real side-effecting call before `ma->member` is ever
-                    // compared — exactly the `Stopwatch.StartNew().Bogus()`
-                    // hazard above, one hop earlier. Measured pre-fix:
-                    // `Sw.TotallyBogusMember();` compiled with ZERO
-                    // diagnostics (`Sw`'s declared type is a declaration-less
-                    // builtin — the SAME accident of typing #4171's own
-                    // comment above records — so `isConcreteType` was already
-                    // false for it and this Warning never had a chance to
-                    // fire; the `ftRecv`/#2935 Error a few dozen lines up is
-                    // what actually diagnoses this repro, gated the same
-                    // `!emittedSideEffectSince` way).
-                    //
-                    // The fix is NOT to exclude getter-backed identifiers from
-                    // `receiverIsPlainLocalRead` (that was tried FIRST and is
-                    // measurably wrong the same way "any instruction" was
-                    // wrong for #2963 above: it also excludes the LEGITIMATE
-                    // dispatches through the identical receiver shape —
-                    // `Sw.Start()`/`Sw.Stop()`/`Sw.Reset()` reach this exact
-                    // fallthrough too, per the `tryLowerBuiltinClassCall` note
-                    // above, and reintroducing the always-warn fallback for
-                    // them regressed EXACTLY the class of spurious warning
-                    // #4171 was filed to fix — MEASURED: `Sw.Start();` under
-                    // that first attempt produced the same "internal: cannot
-                    // dispatch member 'Start'" warning `sw.Start()` used to,
-                    // pre-#4171). `receiverIsPlainLocalRead` therefore stays
-                    // exactly what it was before this fix: true for ANY bare
-                    // `IdentifierExpr`, getter-backed or not.
-                    //
-                    // Instead, `emittedSideEffectSince` below is asked against
-                    // `effectiveDispatchEntry` (computed above, right after
-                    // `recvTy`) rather than `dispatchEntry` directly, for
-                    // whichever receiver TYPE eventually DOES make
-                    // `isConcreteType` true for a getter-backed identifier
-                    // (a computed/block-form property of a PRIMITIVE type, or
-                    // of a declaration-HAVING builtin, should one exist).
-                    // `postGetterFootprint_` anchors the "did anything happen"
-                    // question to AFTER the getter finished, so the getter's
-                    // own side effects no longer masquerade as "the member
-                    // dispatched" — the same discriminator that makes the
-                    // `ftRecv` fix above sound. Every other identifier shape
-                    // (locals, parameters, fields, and a getter-backed
-                    // identifier whose declared type stays declaration-less
-                    // like `Sw` above) has no `postGetterFootprint_` entry, or
-                    // reaches `isConcreteType` == false regardless, so this
-                    // line is unchanged from before this fix for them.
-                    bool receiverIsPlainLocalRead =
-                        ma->target &&
-                        dynamic_cast<const ast::IdentifierExpr*>(
-                            ma->target.get()) != nullptr;
-                    bool memberAlreadyDispatched =
-                        receiverIsPlainLocalRead &&
+                    // fix #10911 (stdlib §6.1, §2.8.3, v0.368; #4171, #4193):
+                    // an arm that lowered a call without a value returns null
+                    // exactly as an arm that declined, so the IR decides:
+                    // did anything with an effect follow the RECEIVER? The
+                    // anchor is `effectiveDispatchEntry` (above), the
+                    // position after the receiver's own code, so a receiver
+                    // that calls (`Stopwatch.StartNew().Bogus()`, a getter)
+                    // is not taken for the member, whatever its shape.
+                    const bool memberAlreadyDispatched =
                         emittedSideEffectSince(effectiveDispatchEntry);
                     // fix #4200 (spec §10/§11, v0.298): `new
                     // Stopwatch().TotallyBogusMember()` is silently accepted
