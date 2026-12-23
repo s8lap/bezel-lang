@@ -93,6 +93,14 @@ if [ "$kind" != build ] && [ "${BEZEL_KEEP_CORES:-0}" != 1 ]; then
   ulimit -c 0 2>/dev/null || true
 fi
 
+# Every scope this script starts. The NAME is ours: systemd-run's default is made
+# from its pid, and a command that execs systemd-run again (a nested dev_heavy.sh,
+# or tests/conformance/rules/runner.py, which re-execs itself into its own cage)
+# keeps that pid, so the second scope was refused as "already loaded". And the
+# arguments are passed as they are: systemd-run replaces $x inside them by default.
+SCOPE=(systemd-run --user --scope -q --expand-environment=no
+       --unit="bezel-heavy-$$-${EPOCHREALTIME//[!0-9]/}.scope")
+
 case "$kind" in
   build)
     # Gate build (bezel_tests) is heavy + on the critical path -> priority.
@@ -126,7 +134,7 @@ case "$kind" in
     systemctl --user set-property bezel-probe.slice \
       MemoryMax=6G CPUQuota=600% CPUWeight=60 \
       ManagedOOMMemoryPressure=auto >/dev/null 2>&1 || true
-    exec systemd-run --user --scope -q -p Slice=bezel-probe.slice \
+    exec "${SCOPE[@]}" -p Slice=bezel-probe.slice \
       -p MemoryMax=4G -p MemorySwapMax=0 -- "$@" ;;
 esac
 
@@ -244,7 +252,7 @@ if [ -n "$_bd" ]; then
   fi
 fi
 
-exec systemd-run --user --scope -q \
+exec "${SCOPE[@]}" \
   -p Slice="$SLICE" -p MemoryMax="$mem" -p MemorySwapMax=0 \
   -p CPUWeight="$cw" -p IOWeight="$iw" \
   -- "$@"
