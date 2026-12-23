@@ -2196,7 +2196,10 @@ e.g. Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
 
 Cite the spec section **and** revision in the body (`§28.2, v0.303`); the gate
 runs `scripts/check_src_citations.py` and every `§`-citation in `src/` must
-resolve. `narrow #N` is the partial-fix convention — but a closing keyword in a
+resolve. A file in `src/` may not gain a citation of a section that moved (§28.x since
+v0.374), unless the citation names a revision before the move. The check prints the
+new number. When a split only moves lines between files, run it with `--update`.
+`narrow #N` is the partial-fix convention — but a closing keyword in a
 **sibling commit's body** still auto-closes the issue, so `git log --grep="#N"`
 before assuming work is outstanding. An OPEN issue is not evidence the work is
 undone, and the open count is not a metric.

@@ -28,9 +28,27 @@ Also detect fabricated version citations: any vN.N newer than the current
 spec revision is flagged.  Older and current versions are valid -- the spec
 is never edited retroactively.
 
-Exit 1 on any unresolvable citation, misattributed clause, or fabricated
-version.  Build-free: it is a text cross-reference, so it belongs in the
-fast gate phase, not the compile path.
+Also hold the citations of MOVED sections to a ceiling.  Since v0.374 the
+subsections of §28 are one-line pointers to §36-§41 and Appendix F.  The old
+citations still resolve, so nothing above objects to them, but new code should
+cite the new number.  scripts/moved_section_citations.baseline records how many
+each file has, and a file that gains one fails.
+  * A citation that names an older revision (`§28.2, v0.303`) is not counted:
+    it is right for that revision.
+  * The counts are ceilings, unlike the sibling baselines, which are exact.
+    An exact count would make every change that deletes a comment edit one
+    shared file, and the lanes would conflict there.  `--update` lowers them.
+  * `--update` also accepts citations that moved between files.  It refuses a
+    higher total without `--force`.
+  * `--moved` prints the table from old to new numbers.
+
+Exit 1 on any unresolvable citation, misattributed clause, fabricated
+version, or new citation of a moved section.  Exit 2 when it cannot measure.
+Build-free: it is a text cross-reference, so it belongs in the fast gate
+phase, not the compile path.
+
+Usage: check_src_citations.py [--strict] [--self-test] [--moved]
+                              [--update [--force]]
 """
 import glob, io, os, re, sys
 
@@ -149,6 +167,99 @@ def follow_moved_sections(section_items, root='.'):
             top = max([section_items.get(n, 0) for n in MOVED_TO.findall(m.group(2))] or [0])
             if top: section_items[m.group(1)] = top
     return section_items
+
+# The revision in which the sections of MOVED became pointers.
+MOVED_AT = (0, 374)
+MOVED_BASELINE = 'scripts/moved_section_citations.baseline'
+# What may stand between a section number and the revision it is cited at:
+# `§28.2, v0.303`, `§28.2 (v0.303)`, `§22.3/§28.14, v0.180`.
+DATED = re.compile(r"(?:\s*[/,]\s*§\d+(?:\.\d+)*)*(?:'s)?[,;]?\s*\(?v(\d+)\.(\d+)\b")
+
+def moved_sections(root='.'):
+    """Return {old number: the new places, as the pointer line names them}."""
+    out = {}
+    for doc in DOCS:
+        p = os.path.join(root, doc)
+        if not os.path.exists(p): continue
+        for m in MOVED.finditer(io.open(p, encoding='utf-8').read()):
+            out[m.group(1)] = [('§' if n[0].isdigit() else 'Appendix ') + n
+                               for n in MOVED_TO.findall(m.group(2))]
+    return out
+
+def moved_citations(root='.'):
+    """Return {file: [(line, old number), ...]} for the undated citations."""
+    moved = moved_sections(root)
+    out = {}
+    if not moved: return out
+    for base, _, files in os.walk(os.path.join(root, 'src')):
+        for f in sorted(files):
+            if not f.endswith(SRC_EXT): continue
+            p = os.path.join(base, f)
+            rel = os.path.relpath(p, root).replace(os.sep, '/')
+            for i, ln in enumerate(io.open(p, encoding='utf-8', errors='replace'), 1):
+                for m in CITE.finditer(ln):
+                    if m.group(1) not in moved: continue
+                    d = DATED.match(ln, m.end())
+                    if d and (int(d.group(1)), int(d.group(2))) < MOVED_AT: continue
+                    out.setdefault(rel, []).append((i, m.group(1)))
+    return out
+
+def read_moved_baseline(root='.'):
+    """Return {file: count}, or None when there is no readable baseline."""
+    p = os.path.join(root, MOVED_BASELINE)
+    if not os.path.exists(p): return None
+    out = {}
+    for ln in io.open(p, encoding='utf-8'):
+        if ln.startswith('#') or not ln.strip(): continue
+        parts = ln.split()
+        if len(parts) != 2 or not parts[1].isdigit(): return None
+        out[parts[0]] = int(parts[1])
+    return out
+
+def check_moved(root='.'):
+    """Return (exit code, [message, ...]) for the citations of moved sections."""
+    moved = moved_sections(root)
+    if not moved: return 0, []
+    base = read_moved_baseline(root)
+    if base is None:
+        return 2, ['  %s is missing or cannot be read' % MOVED_BASELINE]
+    bad = []
+    for f, cites in sorted(moved_citations(root).items()):
+        had = base.get(f, 0)
+        if len(cites) <= had: continue
+        bad.append('  %s: %d citation(s) of moved sections, the baseline allows %d'
+                   % (f, len(cites), had))
+        for s in sorted(set(s for _, s in cites),
+                        key=lambda s: [int(n) for n in s.split('.')]):
+            at = [str(i) for i, c in cites if c == s]
+            parts = any(k.startswith(s + '.') for k in moved)
+            bad.append('      §%s is now %s%s (line%s %s%s)'
+                       % (s, ', '.join(moved[s]),
+                          ' for its opening; its parts are listed in §%s of the spec'
+                          % s.split('.')[0] if parts else '', 's' if len(at) > 1 else '',
+                          ', '.join(at[:8]), ', ...' if len(at) > 8 else ''))
+    if bad:
+        bad.append('  Cite the new number in the lines you added (`git diff` shows them). If lines only moved '
+                   'between files, run --update.')
+    return (1 if bad else 0), bad
+
+def update_moved(root='.', force=False):
+    """Write the baseline.  Return (exit code, message)."""
+    now = dict((f, len(c)) for f, c in moved_citations(root).items())
+    old = read_moved_baseline(root)
+    total = sum(now.values())
+    if old is not None and total > sum(old.values()) and not force:
+        return 1, ('refused: the total would rise from %d to %d. Cite the new numbers, '
+                   'or pass --force.' % (sum(old.values()), total))
+    p = os.path.join(root, MOVED_BASELINE)
+    with io.open(p, 'w', encoding='utf-8') as fh:
+        fh.write('# moved_section_citations.baseline - how many citations of a moved spec\n'
+                 '# section (the old numbers under §28) each file in src/ may have.  Written by\n'
+                 '#   scripts/check_src_citations.py --update\n'
+                 '# The counts are ceilings and may only go down.  After a merge conflict here,\n'
+                 '# take either side and run --update.  The reasons are in that script.\n')
+        for f in sorted(now): fh.write('%s %d\n' % (f, now[f]))
+    return 0, '%d citation(s) in %d file(s) recorded' % (total, len(now))
 
 def scan(root='.'):
     known = defined_sections(root)
@@ -330,10 +441,59 @@ def selftest():
         assert len(bad3) == 1, bad3
         assert 'v0.320' in bad3[0], bad3
 
+    # Moved sections.
+    with tempfile.TemporaryDirectory() as d:
+        for sub in ('docs', 'src', 'scripts'): os.makedirs(os.path.join(d, sub))
+        def put(rel, text): io.open(os.path.join(d, rel), 'w', encoding='utf-8').write(text)
+        put('docs/Bezel_Language_Spec.md',
+            "# S\n\n**Version 0.375 — x**\n\n"
+            "### 28.2 Contract\n\nNow [§37.1](#a); *Use after* is in [§39.3](#b).\n\n"
+            "#### 28.3.1 Kernel\n\nNow [Appendix F.1](#k).\n\n"
+            "### 28.10 Not a pointer\n\nText.\n\n"
+            "### 37.1 Contract\n\n1. First\n2. Second\n\n### 39.3 After\n\n1. A\n2. B\n3. C\n\n"
+            "### F.1 Kernel\n\n1. A\n")
+        assert moved_sections(d) == {'28.2': ['§37.1', '§39.3'], '28.3.1': ['Appendix F.1']}, \
+            moved_sections(d)
+        put('src/a.cpp', "// per §28.2\n")
+        assert check_moved(d)[0] == 2, 'a missing baseline must fail closed'
+        assert update_moved(d)[0] == 0 and check_moved(d) == (0, [])
+        # A new one fails, in the same file and in a new file, and names the new place.
+        put('src/a.cpp', "// per §28.2\n// per §28.3.1\n")
+        rc, msg = check_moved(d)
+        assert rc == 1 and any('§28.3.1 is now Appendix F.1 (line 2)' in m for m in msg), msg
+        put('src/a.cpp', "// per §28.2\n"); put('src/b.cpp', 'err("(§28.2)");\n')
+        assert check_moved(d)[0] == 1
+        assert update_moved(d)[0] == 1 and check_moved(d)[0] == 1, '--update banked a rise'
+        # The new number, a section that is no pointer, and an old revision are fine.
+        put('src/b.cpp', "// §37.1, §28.10; §28.2, v0.303; §28.2's (v0.300) §28.3.1/§28.2, v0.180\n")
+        assert check_moved(d) == (0, []), check_moved(d)
+        # The old number at a revision that no longer has the rule there is not.
+        put('src/b.cpp', "// §28.2, v0.374\n")
+        assert check_moved(d)[0] == 1
+        # A line that moved to another file: refused until --update, which accepts it.
+        put('src/a.cpp', "// none\n"); put('src/b.cpp', "// per §28.2\n")
+        assert check_moved(d)[0] == 1 and update_moved(d)[0] == 0 and check_moved(d)[0] == 0
+        # A fall passes, and --update takes the room away.
+        put('src/b.cpp', "// none\n")
+        assert check_moved(d)[0] == 0 and update_moved(d)[0] == 0
+        put('src/b.cpp', "// per §28.2\n")
+        assert check_moved(d)[0] == 1
+        put('scripts/moved_section_citations.baseline', "<<<<<<< ours\n")
+        assert check_moved(d)[0] == 2, 'a conflicted baseline must fail closed'
+        # A clause of an old number is held to the clauses of its new places.
+        put('src/b.cpp', "// §28.2 clause 3 ok\n"); assert scan(d) == [], scan(d)
+        put('src/b.cpp', "// §28.2 clause 4\n"); assert len(scan(d)) == 1, scan(d)
+
     print("check_src_citations: self-test OK")
 
 if __name__ == '__main__':
     if '--self-test' in sys.argv: selftest(); sys.exit(0)
+    if '--moved' in sys.argv:
+        for old, new in moved_sections().items(): print('§%s -> %s' % (old, ', '.join(new)))
+        sys.exit(0)
+    if '--update' in sys.argv:
+        rc, msg = update_moved(force='--force' in sys.argv)
+        print('check_src_citations: ' + msg + _ratchet_suffix(os.getcwd())); sys.exit(rc)
     bad = scan()
     if bad:
         print(f"check_src_citations: {len(bad)} unresolvable §-citation(s), misattributed clause(s), or fabricated version(s):"
@@ -341,6 +501,14 @@ if __name__ == '__main__':
         print("\n".join(bad[:40]))
         if len(bad) > 40: print(f"  ... and {len(bad)-40} more")
         sys.exit(1)
+    rc, moved_bad = check_moved()
+    if rc:
+        print("check_src_citations: new citation(s) of moved sections:" if rc == 1 else
+              "check_src_citations: cannot check the citations of moved sections:",
+              _ratchet_suffix(os.getcwd()).strip())
+        print("\n".join(moved_bad))
+        sys.exit(rc)
     print("check_src_citations: clean (every §-citation in src/ resolves, "
           "every clause citation is within the section's numbered items, "
-          "and no version cites a future spec revision)" + _ratchet_suffix(os.getcwd()))
+          "no version cites a future spec revision, "
+          "and no file gained a citation of a moved section)" + _ratchet_suffix(os.getcwd()))

@@ -63,7 +63,7 @@ When the spec does not answer a design question, either implement the simplest i
 
 - **Match the existing style** of the code you're modifying.
 - **Naming** follows the implementation language's conventions (camelCase where the surrounding C++ uses it). Do not impose Bezel's conventions on C++.
-- **Comments** cite the spec section non-obvious code derives from: `// per §17.4`, `// per §28.3 Pattern B`. Every `§`-citation in `src/` must resolve (`scripts/check_src_citations.py`, gate-enforced).
+- **Comments** cite the spec section non-obvious code derives from: `// per §17.4`, `// per §30.5 Pattern B`. Every `§`-citation in `src/` must resolve (`scripts/check_src_citations.py`, gate-enforced), and no file in `src/` may gain a citation of a section that moved: `--moved` prints the new numbers.
 - **Tests** name the spec section and example they derive from (`test_lexer_string_interpolation_spec_1_5_example_3`, not `test_lexer_misc_5`).
 - **Commit messages**: imperative mood, short subject, body explains *why*; reference issues and spec sections (see **Commits** below).
 
