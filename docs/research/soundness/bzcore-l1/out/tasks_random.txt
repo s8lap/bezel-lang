@@ -1,0 +1,21 @@
+# tasks features=locals,asgm,fields,params,calls,kept,tasks vars=6 len=12 random=300000 race
+      457  last-use: SILENT RACE
+             e.g. new d / asg d / start t d / send d
+        1  last-use: newly rejected, may race
+             e.g. new e / new f / peek b / start t e / send e / while { /   wait t / } / peek c / send f / use b
+     1596  last-use: reported transfer, may race
+             e.g. mix / new e / start t e / peek f / send e / use f
+     1347  last-use: reported transfer, never races
+             e.g. mix / peek f / newx d / start t f / send d / use f
+    59672  programs
+        5  rule: newly rejected, NEEDLESS
+             e.g. new f / gbrw a f / gbrw b f / call f / start t a / fmove d f / asgb a d / fbrw e f / asgb b d / send f / use b
+     1359  rule: newly rejected, may race
+             e.g. new d / asg d / start t d / send d
+      695  rule: reported transfer, may race
+             e.g. new b / start t b / fmove c b / new f / send c
+     1735  rule: reported transfer, never races
+             e.g. par a / newx d / start t a / send d
+    11384  today: accepted
+     2054  today: may race
+             e.g. new d / asg d / start t d / send d

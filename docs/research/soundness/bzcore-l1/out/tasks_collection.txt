@@ -1,0 +1,15 @@
+# tasks features=locals,tasks vars=2 len=4 after=coll g / new a / start t a
+     2108  last-use: SILENT RACE
+             e.g. coll g / new a / start t a / send a
+      845  last-use: newly rejected, may race
+             e.g. coll g / new a / start t a / send a / drop t
+       12  last-use: reported transfer, may race
+             e.g. coll g / new a / start t a / asg a / start u a / send a / drop t
+    66206  programs
+     2965  rule: newly rejected, may race
+             e.g. coll g / new a / start t a / send a
+        7  rule: reported transfer, never races
+             e.g. coll g / new a / start t a / asg a / start u a / wait u / send a
+    25755  today: accepted
+     2965  today: may race
+             e.g. coll g / new a / start t a / send a

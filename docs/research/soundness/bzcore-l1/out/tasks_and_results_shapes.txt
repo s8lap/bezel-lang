@@ -1,0 +1,48 @@
+# today | last-use | rule
+OK  new a / start t a / send a / wait t                                      RACE | reject | reject 
+OK  new a / start t a / wait t / send a                                      ok | ok | ok 
+OK  new a / start t a / send a                                               RACE | RACE | reject 
+OK  new a / start t a / drop t / send a                                      RACE | RACE | reject 
+OK  new a / block [start t a] / send a                                       RACE | RACE | reject 
+OK  new a / start t a / if [wait t] [] / send a                              RACE | RACE | reject 
+OK  new a / start t a / if [wait t] [wait t] / send a                        ok | ok | ok 
+OK  new a / start t a / disp a / wait t                                      FAULT | FAULT | FAULT 
+OK  new a / start t a / asg a / wait t                                       FAULT | FAULT | FAULT 
+OK  new a / start t a / asg a / send a / wait t                              FAULT | FAULT | FAULT 
+OK  new a / start t a / move c a / wait t / send c                           ok | ok | ok 
+OK  new a / start t a / move c a / send c / wait t                           RACE | reject | reject 
+OK  new a / brw b a / start t b / send a / wait t                            RACE | reject | reject 
+OK  new a / fbrw b a / start t b / fmove c a / send c / wait t               RACE | reject | reject 
+OK  new a / start t a / fmove c a / send c / wait t                          RACE | RACE* | RACE* 
+OK  new a / start t a / wait t / fmove c a / send c                          ok | ok | ok 
+OK  new a / new d / start t a / restart t d / wait t / send a                RACE | RACE | reject 
+OK  new a / new d / start t a / start u d / wait t / send a / wait u         ok | ok* | ok* 
+OK  new a / new d / start t a / start u d / wait t / send d / wait u         RACE | reject | reject 
+OK  coll g / new a / start t a / add g t / all g / send a                    ok | ok | ok 
+OK  coll g / new a / start t a / add g t / send a / all g                    RACE | reject | reject 
+OK  coll g / new a / start t a / add g t / start u a / all g / send a        RACE | RACE | reject 
+OK  new b / new q / start t b / fbrw d b / fmove c b / fstm q c / send q / wait t RACE | RACE* | RACE* 
+OK  par p / start t p / fmove c p / send c / wait t                          RACE | RACE* | RACE* 
+OK  new a / start t a / take c a / send c / wait t                           RACE | RACE* | RACE* 
+OK  each round starts and awaits, then sends                                 ok | ok | ok 
+OK  each round starts over one value; all awaited after                      ok | ok | ok 
+OK  the same, the value sent before                                          RACE | reject | reject 
+OK  a loop drops the last round's task                                       RACE | RACE | reject 
+OK  awaited at the top of the next round                                     ok | ok | ok 
+OK  the second task is pending in the handler                                RACE | RACE | reject 
+OK  the awaited one is not                                                   ok | ok | ok* 
+# rule | first argument only | no argument
+OK  new a / new b / sta c a b / use c                                        ok | ok | ok 
+OK  new a / new b / sta c a b / send a / use c                               reject | reject | RACE* 
+OK  new a / new b / sta c a b / send b / use c                               reject | RACE* | RACE* 
+OK  new a / new b / sta c a b / use c / send b                               ok | ok | ok 
+OK  new a / new b / sta c a b / asg b / use c                                reject | FAULT | FAULT 
+OK  new a / new b / sta c a b / disp b / use c                               FAULT | FAULT | FAULT 
+OK  new a / new b / sta c a b / disp a / disp b / use c                      reject | reject | FAULT 
+OK  new a / decl r / block [new b] / use a                                   ok | ok | ok 
+OK  new a / new b / staf c a b / fmove d b / send d / use c                  RACE* | RACE* | RACE* 
+OK  new a / new b / sta c a b / sta d a c / send b / use d                   reject | RACE* | RACE* 
+OK  new a / new b / sta c a b / send c                                       reject | reject | reject 
+OK  new a / new b / sta c a b / disp c                                       reject | reject | reject 
+OK  new a / new b / sta c a b / start t c / send b / wait t                  reject | RACE* | RACE* 
+OK  a result kept in a wider scope than one argument                         reject | FAULT | FAULT 
