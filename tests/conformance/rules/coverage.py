@@ -23,8 +23,13 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corpus  # noqa: E402
 
-HEADING_RE = re.compile(r'^(#{2,4})\s+(?:(\d+(?:\.\d+)*)\.?\s+)?(.*)$')
-SECTION_REF_RE = re.compile(r'§(\d+(?:\.\d+)*)')
+HEADING_RE = re.compile(r'^(#{2,4})\s+(?:((?:F\.)?\d+(?:\.\d+)*)\.?\s+)?(.*)$')
+SECTION_REF_RE = re.compile(r'(?:§|Appendix (?=F\.))((?:F\.)?\d+(?:\.\d+)*)')
+
+# A section that has moved keeps its old heading, followed by one line that says
+# where it is now (`Now [§37.4](#...)`). Case ids and older citations keep the old
+# number; the matrix counts them at the first place the line names.
+MOVED_RE = re.compile(r'^Now \[(?:§|Appendix )([\dF.]+)\]\(#')
 
 # The phrases the documents use to state a compiler-enforced consequence.
 DENSITY_RE = re.compile(
@@ -74,6 +79,9 @@ def parse_sections(path, doc_tag):
         # permanently uncovered high-value gap, and every wave re-investigates it
         # and finds nothing. Spec §1 and §5 are both containers.
         s["container"] = not any(_is_prose(line) for line in s["body"])
+        prose = [line for line in s["body"] if _is_prose(line)]
+        m = MOVED_RE.match(prose[0]) if len(prose) == 1 else None
+        s["moved-to"] = m.group(1) if m else None
         del s["body"]
     return sections
 
@@ -112,6 +120,14 @@ def parse_appendix_c(path):
             refs = sorted(set(SECTION_REF_RE.findall(spec_only)))
             rows.append({"group": group, "text": line[2:].strip(), "refs": refs})
     return rows
+
+
+def current_section(path, number):
+    """The number a section has now, for one that has moved."""
+    for s in parse_sections(path, ""):
+        if s["section"] == number and s["moved-to"]:
+            return s["moved-to"]
+    return number
 
 
 def parse_sentences(path, prefix):
@@ -168,6 +184,9 @@ def build(docs_dir, base_dir):
     stdlib = os.path.join(docs_dir, "Bezel_Standard_Library.md")
     sections = parse_sections(spec, "spec") + parse_sections(stdlib, "stdlib")
     invariants = parse_appendix_c(spec)
+    moved = {(s["doc"], s["section"]): s["moved-to"]
+             for s in sections if s["moved-to"]}
+    sections = [s for s in sections if not s["moved-to"]]
 
     c_per_section = {}
     for row in invariants:
@@ -183,6 +202,7 @@ def build(docs_dir, base_dir):
     cases_per_section = {}
     for case in rows:
         key = (case["doc"], case["section"])
+        key = (key[0], moved.get(key, key[1]))
         bucket = cases_per_section.setdefault(key, _empty_counts())
         bucket["cases"] += 1
         bucket[case["expect"]] += 1
@@ -306,7 +326,7 @@ def main(argv, base_dir=None):
                          "its subsections), numbered, as an authoring checklist")
     ap.add_argument("--invariants", default="",
                     help="print the Appendix C rows citing SPEC sections under "
-                         "this prefix (e.g. 28, or 28.3) and exit. Appendix C "
+                         "this prefix (e.g. 36, or 36.1) and exit. Appendix C "
                          "indexes the spec only: a stdlib lane wants "
                          "--rules lib:<n>")
     args = ap.parse_args(argv)
@@ -316,6 +336,7 @@ def main(argv, base_dir=None):
         doc = "Bezel_Standard_Library.md" if want.startswith("lib:") \
             else "Bezel_Language_Spec.md"
         want = want[4:] if want.startswith("lib:") else want
+        want = current_section(os.path.join(args.docs, doc), want)
         n = 0
         for sec in parse_sentences(os.path.join(args.docs, doc), want):
             print("\n\u00a7{}  {}".format(sec["section"], sec["title"]))
@@ -337,7 +358,9 @@ def main(argv, base_dir=None):
                   "coverage.py --rules lib:{}"
                   .format(want.split(":", 1)[1]), file=sys.stderr)
             return 2
-        rows = parse_appendix_c(os.path.join(args.docs, "Bezel_Language_Spec.md"))
+        spec = os.path.join(args.docs, "Bezel_Language_Spec.md")
+        want = current_section(spec, want)
+        rows = parse_appendix_c(spec)
         hits = [r for r in rows
                 if any(ref == want or ref.startswith(want + ".")
                        for ref in r["refs"])]

@@ -26,7 +26,7 @@ Thirteen documents in `docs/`. Their roles are distinct; consult the right one f
 - **`Bezel_Tour.md`**: a non-normative half-hour introduction for programmers who know another language; it carries its own validated-against pin.
 - **`Bezel_Guide_01` … `07`** (Memory and Ownership, Errors and Nullability, Modeling Data, Concurrency, Collections and Iteration, Contracts and Purity, Style): short example-first guides to idiomatic Bezel.
 
-Filenames are stable since v0.131 (earlier revisions carried the version in the filename; such citations refer to that archived revision in git history). When citing the spec, cite the section **and** the revision (e.g. "spec §28.2, v0.131").
+Filenames are stable since v0.131 (earlier revisions carried the version in the filename; such citations refer to that archived revision in git history). When citing the spec, cite the section **and** the revision (e.g. "spec §28.2, v0.131"). Since v0.374 the ownership rules are §36–§41 and Appendix F, and the subsections of §28 only say where each one went: cite the new number.
 
 ## The rules of engagement
 

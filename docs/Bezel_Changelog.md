@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.373 — December 2026**
+**Companion to the Bezel Language Specification, v0.374 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17098,5 +17098,58 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Spec-ahead-of-impl: a slot in a lambda's body, and a slot of a move-only type. The compiler accepts both today.
 
   Rule corpus: new, `s28_7_0910`–`0914`. Requoted: `s28_3_9904`, `s28_3_9905`, `s28_3_9908`. The manifest and the coverage matrix are regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.374 changelog (v0.373 → v0.374)
+
+**§28 is regrouped into six chapters and an appendix (2026-12-23).** This is step 1 of [proposal 0225](proposals/0225-regrouping-section-28.md). The rules on ownership were one chapter of 74,000 words, in the order in which they were added. They now stand by subject: §36 Owned and borrowed values, §37 Disposal, §38 Moving and replacing, §39 Borrowing, §40 Storing borrows, §41 Owning collections and shared ownership, and Appendix F The ownership kernel. The text is moved, not rewritten, and no rule changes. Splitting the long paragraphs is a later step.
+
+- **What stays in §28.** The introduction, the table that says where each question is answered, and every old heading with one line that says where its text is now. Citations of the old numbers in the compiler, its tests and earlier documents therefore still resolve.
+- **What was divided.** Three rules on using a borrow whose value has ended, from §28.2 and §28.7, are together in §39.3. The rules on deferred activation, from §28.3.11, are in §39.4. The table of contents of §28.3 (*Map of this section*) is gone, since its parts are no longer in one place.
+- **What keeps its name.** Link targets, the numbered clauses, the named paragraphs, K1 to K9 and A1 to A15.
+- **What changed in the moved text.** Section numbers, and phrases such as "below" and "this chapter" where the thing they point at is now in another section. Each new chapter opens with one sentence on its subject.
+
+| Until v0.373 | Now |
+|---|---|
+| 28.1 | §36.2 |
+| 28.2 | §37.1; *Use after a dominating explicit disposal* is in §39.3 |
+| 28.3 | §36.1; the parts of §28.3 follow |
+| 28.3.1 | Appendix F.1 |
+| 28.3.2 | Appendix F.2 |
+| 28.3.3 | §36.3 |
+| 28.3.4 | §36.4 |
+| 28.3.5 | §36.5 |
+| 28.3.6 | §36.6 |
+| 28.3.7 | §38.1 |
+| 28.3.8 | §39.1 |
+| 28.3.9 | §39.2 |
+| 28.3.10 | §37.5 |
+| 28.3.11 | §37.6; deferred activation is in §39.4 |
+| 28.3.12 | §39.5 |
+| 28.3.13 | §37.7 |
+| 28.4 | §37.2 |
+| 28.5 | §36.7 |
+| 28.6 | §37.3 |
+| 28.7 | §38.3; *Use after a dominating field write* and *Use after a certain end* are in §39.3 |
+| 28.8 | §38.2 |
+| 28.8.1 | §38.4 |
+| 28.9 | §37.8 |
+| 28.10 | §37.4 |
+| 28.11 | §41.1 |
+| 28.12 | §37.9 |
+| 28.13 | §41.2 |
+| 28.14 | §40.1 |
+| 28.15 | §40.2 |
+
+**Documents touched.** Spec §28, §36–§41, Appendix F and the table of contents. Section numbers in links and text in the rest of the spec, the standard library, the rationale, the code-generation reference and Guides 1 to 5 and 7. The pins of the standard library, the rationale and the code-generation reference (v0.374).
+
+**Migration.**
+
+  Programs: none.
+
+  Citations: cite the new number in new text and code. An old number is still found through §28.
+
+  Rule corpus: case ids and sections keep the old numbers, and `coverage.py` counts them at the new ones. No expectation changes. Requoted: `s28_2_3605`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

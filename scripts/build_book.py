@@ -74,6 +74,8 @@ PARTS = [('Start here', ['tour']),
          ('Reference', ['spec', 'stdlib', 'writing']),
          ('Background', ['rationale', 'changelog'])]
 
+# Chapters listed under a heading of their own in the sidebar.
+GROUP = ('Ownership (the rules of §28)', re.compile(r'(3[6-9]|4[01])\. '))
 SPLIT_WORDS = 6000              # a longer section is split at its subsections
 TOC_WORDS = 1500                # a longer page starts with a list of its headings
 
@@ -414,6 +416,7 @@ def build(out, check):
             pages = pages_by_doc[fname]
             os.makedirs(os.path.join(src, dslug), exist_ok=True)
             summary.append(f'- [{dtitle}]({pages[0].path})')
+            grouped = None
             for p in pages:
                 body = rewrite(fname, p)
                 if p.slug == 'index' and not re.match(r'(?:<a id=[^\n]*\n|\s)*# ', body):
@@ -421,7 +424,12 @@ def build(out, check):
                 open(os.path.join(src, p.path), 'w', encoding='utf-8').write(body)
                 if p.slug != 'index':
                     title = p.title.replace('[', '(').replace(']', ')')
-                    summary.append('  ' * p.depth + f'- [{title}]({p.path})')
+                    if p.depth == 1:
+                        inside = dslug == 'spec' and GROUP[1].match(title)
+                        if inside and not grouped:
+                            summary.append(f'  - [{GROUP[0]}]()')
+                        grouped = inside
+                    summary.append('  ' * (p.depth + bool(grouped)) + f'- [{title}]({p.path})')
             json.dump({a: p.slug for p in reversed(pages) for a in sorted(p.anchors)},
                       open(os.path.join(src, dslug, 'anchors.json'), 'w', encoding='utf-8'))
         summary.append('')

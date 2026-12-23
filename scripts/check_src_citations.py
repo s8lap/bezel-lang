@@ -133,9 +133,26 @@ def build_section_items_map(root='.'):
                 section_items[sec_id] = max_n
     return section_items
 
+# A section that has moved keeps its old heading, followed by one line that
+# says where it is now: `Now [§37.4](#...)`, possibly with a second place
+# for a part of it.  A clause citation of the old number is held to the
+# clauses of the places the line names.
+MOVED = re.compile(r'(?m)^#{2,4}\s+(\d+(?:\.\d+)*)\.?\s.*\n+Now (\[.*)$')
+MOVED_TO = re.compile(r'\[(?:§|Appendix )([A-Z]?\.?\d+(?:\.\d+)*)\]\(#')
+
+def follow_moved_sections(section_items, root='.'):
+    """Give each moved section the highest clause of the places it moved to."""
+    for doc in DOCS:
+        p = os.path.join(root, doc)
+        if not os.path.exists(p): continue
+        for m in MOVED.finditer(io.open(p, encoding='utf-8').read()):
+            top = max([section_items.get(n, 0) for n in MOVED_TO.findall(m.group(2))] or [0])
+            if top: section_items[m.group(1)] = top
+    return section_items
+
 def scan(root='.'):
     known = defined_sections(root)
-    section_items = build_section_items_map(root)
+    section_items = follow_moved_sections(build_section_items_map(root), root)
     if not known:
         print("check_src_citations: no document headings found -- wrong root?"); sys.exit(2)
     spec_ver = get_spec_version(root)
