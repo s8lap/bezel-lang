@@ -136,15 +136,19 @@ FIELD = {TYPES_S: TYPES_R, TYPES_R: TYPES_Q, TYPES_N: TYPES_N}      # each class
 #   ('list',x)    var x := new N();   a node N whose owned field is another N, as long a list as is walked
 # With feature `tasks` (t, u name task locals; g names a local collection of tasks):
 #   ('start',t,x)   var t := Show(x);  an async body that may read x, and what x owns, until it settles
+#   ('cap',t,x)     var t := (async lambda() => … x …)();  the frame reads whatever the variable x holds
+#   ('swait',t)     t.Wait();          it may raise although the task still runs
+#   ('clear',g)     g.Clear();         the tasks g held run on
 #   ('restart',t,x) t := Show(x);      the old task is dropped and runs on
 #   ('wait',t)      await t;           ('drop',t)  Task.FireAndForget(move t);
 #   ('coll',g)      using var g := new OwningArray<Task>();
 #   ('add',g,t)     g.Add(move t);     ('all',g)   await Task.WhenAll(move g);
+# Features `cells` and `waits` add 'cap' and 'clear', and 'swait'.
 # With feature `statics`:
 #   ('sta',y,a,b)   var y := T.Pick(a, b);  a borrow of a, of b, or of static storage, unseen
 #   ('staf',y,a,b)  the same, of a field of a or of b
 # With feature `deep`: ('big',x)  var x := new S(new R(new Q()));  the field statements then apply at both levels
-DECL_KINDS = ('start', 'sta', 'staf', 'list', 'newx', 'peek', 'big', 'ret', 'par', 'gbrw', 'take', 'new', 'decl', 'using', 'brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'tbrw')
+DECL_KINDS = ('start', 'cap', 'sta', 'staf', 'list', 'newx', 'peek', 'big', 'ret', 'par', 'gbrw', 'take', 'new', 'decl', 'using', 'brw', 'move', 'usingm', 'usingb', 'fbrw', 'fmove', 'tbrw')
 PIN_KINDS = ('using', 'usingm', 'usingb')
 
 def show(prog, ind=''):
@@ -185,8 +189,8 @@ def reads(s):
     if k in ('fstm', 'swap', 'pick'):
         return {s[1], s[2]}
     if k in ('sta', 'staf'): return {s[2], s[3]}
-    if k in ('start', 'restart'): return {s[2]}
-    if k in ('wait', 'drop'): return {s[1]}
+    if k in ('start', 'restart', 'cap'): return {s[2]}
+    if k in ('wait', 'swait', 'drop', 'clear'): return {s[1]}
     if k == 'add': return {s[2]}
     if k == 'all': return {s[1]}
     return set()
@@ -215,6 +219,8 @@ def annotate(prog, live_out, exc_live):
         elif k == 'while':
             outs[i] = frozenset(live)
             live = loop_head_live(s[1], live, exc_live)
+        elif k == 'swait':
+            outs[i] = frozenset(live); live = live | set(exc_live) | reads(s)
         elif k in ('throw', 'tthrow'):
             outs[i] = frozenset(exc_live)
             live = set(exc_live) | reads(s)
@@ -296,6 +302,17 @@ def pending(G, live):
     """The running tasks that count as live borrows at a transfer."""
     if RULES['K6_pending'] == 'off': return []
     return [v for v in G if v[0] == PEND and (RULES['K6_pending'] == 'on' or v[1:] in live)]
+def run_on(old, new, G):
+    """The task recorded under `old` is one of those recorded under `new` from here."""
+    pend_add(new, G.pop(old), G)
+    G['__may'] |= {(new, c) for b, c in G['__may'] if b == old}; G['__cells'] |= {(c, new) for c, p in G['__cells'] if p == old}
+def assigned(x, G):
+    """The variable `x` was assigned: a task that captured it may hold each value it is ever given."""
+    for c, t in G['__cells']:
+        if c == x and t in G:
+            nb = borrow_of(x, G[x], G)
+            if on(): nb = nb[:4] + (frozenset({e[:2] + (True, False) for e in entries(x, G) if e != DEAD} or {GONE}),)
+            pend_add(t, nb, G); G['__may'] |= {(t, o) for b, o in G['__may'] if b == x}
 def pend_add(v, st, G): G[v] = st if v not in G else meet_cell(G[v], st)
 def is_brw(v, G): return not v.startswith('__') and G[v][0] == 'brw'
 def borrows(G): return [v for v in G if is_brw(v, G)]
@@ -505,7 +522,7 @@ def escape_check(x, st, ctx):
 def check(prog):
     """Returns (verdict, warnings, ctx). verdict in {'accept', 'reject:<rule>'}."""
     ctx = Ctx()
-    G = {'__killed': frozenset(), '__may': frozenset(), '__exp': frozenset(), '__stale': frozenset()}
+    G = {'__killed': frozenset(), '__cells': frozenset(), '__may': frozenset(), '__exp': frozenset(), '__stale': frozenset()}
     try:
         check_body(prog, (), G, frozenset(), frozenset(), ctx)
     except Reject as r:
@@ -539,6 +556,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             nb = borrow_of(x, G[x], G); escape_check(b, nb, ctx); o = G[b]
             G[b] = ('brw', o[1] | nb[1], o[2] or nb[2], o[3] | nb[3], o[4])
             if on(): result(b, x, G, ctx); set_entries(b, G[b][4] | (o[4] if o[4] != {DEAD} else {GONE}), G)
+            assigned(b, G)
         elif k == 'decl':                               # §7.9 / §28.3.3: uninitialized, adopts its first assignment
             G[s[1]] = ('uninit',); ctx.types[s[1]] = TYPES_R; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'using':                              # A5 / §28.10: an owned scope pin
@@ -583,6 +601,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             if st[0] == 'own': end_owned(x, G)
             forget(x, G)
             G[x] = ('own', frozenset({site}))               # moved/disposed/maybe LHS: owned-state, displaces nothing or per path
+            assigned(x, G)
         elif k == 'asgb':                               # §28.3.3 state match: a borrow RHS needs a borrowed-state or adopting LHS
             x, y = s[1], s[2]
             read_check(y, G, site, ctx)
@@ -597,6 +616,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             G[x] = nb
             G['__may'] |= {(x, c) for _, c in old}; G['__stale'] |= {x} if stale else frozenset()
             if any(e[0] == x for e in nb[4]): set_entries(x, {GONE if e[0] == x else e for e in nb[4]}, G)
+            assigned(x, G)
         elif k == 'asgm':                               # K3.4 assignment form + K3.11 at the LHS
             x, y = s[1], s[2]
             if x in ctx.pins and RULES['A5_pin']:
@@ -609,7 +629,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
                 raise Reject('K5.2-frozen-overwrite')
             ctx.asg_static[site] = sx[0]; ctx.releases.append((order, x, sx[0], loop))
             if sx[0] == 'own': end_owned(x, G)
-            forget(x, G); G[y] = ('moved',); G[x] = ('own', ids); hand_over(x, y, G)
+            forget(x, G); G[y] = ('moved',); G[x] = ('own', ids); hand_over(x, y, G); assigned(x, G)
         elif k == 'disp':                               # K3.9: explicit disposal, site-announced (K4.2), unfrozen (K5.3)
             x = s[1]; st = G[x]
             if st[0] in ('moved', 'maybe', 'uninit'):
@@ -678,7 +698,7 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             for x in xs: inherit(y, x, G)
             if on(): G['__may'] |= {(y, c) for c in owners(G) if c in G['__exp']}
             ctx.types[y] = ctx.types[xs[0]] if k == 'sta' else FIELD[ctx.types[xs[0]]]; declared.append(y); ctx.depth[y] = depth
-        elif k in ('start', 'restart'):                 # K6: a frame carries what its plain arguments contribute
+        elif k in ('start', 'restart', 'cap'):          # K6: a frame carries what its plain arguments contribute
             t, x = s[1], s[2]
             read_check(x, G, site, ctx)
             if on(): unseen([x], G)
@@ -686,20 +706,23 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             if on(): nb = nb[:4] + (frozenset({e[:2] + (True, False) for e in entries(x, G) if e != DEAD} or {GONE}),)
             if k == 'restart':
                 if G[t][0] != 'own': raise Reject('K1.3-read-of-moved')
-                if PEND + t in G: pend_add(PEND, G.pop(PEND + t), G)
+                if PEND + t in G: run_on(PEND + t, PEND, G)
             else: forget(t, G); G[t] = ('own', frozenset()); ctx.types[t] = 'T'; declared.append(t); ctx.depth[t] = depth
             G[PEND + t] = nb
             G['__may'] = frozenset(p for p in G['__may'] if p[0] != PEND + t) | {(PEND + t, c) for c in owners(G) if c in G['__exp']}
             inherit(PEND + t, x, G)
-        elif k in ('wait', 'drop', 'add', 'all'):
+            G['__cells'] = frozenset(p for p in G['__cells'] if p[1] != PEND + t) | ({(x, PEND + t)} if k == 'cap' else set())
+        elif k in ('wait', 'swait', 'drop', 'add', 'all', 'clear'):
             t = s[2] if k == 'add' else s[1]
-            if k == 'all' and t not in G: raise Reject('undeclared')
             if G[t][0] != 'own': raise Reject('K1.3-read-of-moved')
-            st = G.pop(PEND + t, None)
-            if k != 'wait': G[t] = ('moved',)
-            if k in ('drop', 'add') and st:             # nothing here awaits it, or the collection holds it now
-                to = PEND + s[1] if k == 'add' else PEND
-                pend_add(to, st, G); G['__may'] |= {(to, c) for b, c in G['__may'] if b == PEND + t}
+            if k == 'swait':                            # the raising edge leaves with the task pending
+                ctx.static[site] = dict(G)
+                ctx.releases += [(order, v, G[v][0], loop) for v in G if not v.startswith('__')]
+                if ctx.throw_stack: ctx.throw_stack[-1].append((dict(G), frozenset({site})))
+            if PEND + t in G and k in ('drop', 'add', 'clear'):    # nothing here awaits it, or the collection holds it now
+                run_on(PEND + t, PEND + s[1] if k == 'add' else PEND, G)
+            G.pop(PEND + t, None)
+            if k in ('drop', 'add', 'all'): G[t] = ('moved',)
         elif k == 'coll':
             G[s[1]] = ('own', frozenset()); ctx.types[s[1]] = 'T'; declared.append(s[1]); ctx.depth[s[1]] = depth
         elif k == 'fstm':                               # K3.1: store into an owned field, marker-free; frozen (K5.1)
@@ -798,9 +821,8 @@ def check_body(prog, path, G, live_out, exc_live, ctx, pre_declared=(), depth=0)
             if G[v][0] == 'own': end_owned(v, G)           # the implicit disposal at scope end (K3.14)
         for v in declared: forget(v, G)
         for v in declared:                              # a task whose local ends here runs on
-            if PEND + v in G:
-                pend_add(PEND, G.pop(PEND + v), G)
-                G['__may'] |= {(PEND, c) for b, c in G['__may'] if b == PEND + v}
+            if PEND + v in G: run_on(PEND + v, PEND, G)
+            G['__cells'] = frozenset(p for p in G['__cells'] if p[0] != v)
         G = {v: st for v, st in G.items() if v not in declared}
     return G
 
@@ -811,7 +833,7 @@ def meet(G1, G2):
     G = {v: st for v, st in G2.items() if v[0] == PEND and v not in G1}
     for v in G1:
         if v[0] == PEND: G[v] = meet_cell(G1[v], G2[v]) if v in G2 else G1[v]
-        elif v in ('__may', '__exp', '__stale'): G[v] = G1[v] | G2[v]
+        elif v in ('__may', '__exp', '__stale', '__cells'): G[v] = G1[v] | G2[v]
         elif v == '__killed':
             G[v] = G1[v] & G2[v]                        # a kill dominates only where it is on every path
         else:
@@ -981,8 +1003,10 @@ class Run:
     def tick(self):
         """Between statements every running task may read its argument, and what it saw inside it before."""
         for seen in self.frames.values():
-            for loc in list(seen): seen |= self.owned_by(loc)
-            for loc in seen:
+            for v in [v for v in seen if type(v) is str]:       # a captured variable is read as it is now
+                if self.env[v][1] in ('own', 'brw') and self.env[v][0] is not None: seen.add(self.env[v][0])
+            for loc in [l for l in seen if type(l) is int]: seen |= self.owned_by(loc)
+            for loc in [l for l in seen if type(l) is int]:
                 if self.heap[loc][0] == 'foreign': self.raced(loc); raise Halt('RACE', ('task', loc))
                 if self.heap[loc][0] == 'disposed': self.late = True
 
@@ -1003,7 +1027,7 @@ class Run:
 
     def step(self, s, site, declared):
         k = s[0]; env = self.env; heap = self.heap
-        if k in ('call', 'gbrw', 'take', 'ret', 'swap', 'pick', 'sta', 'staf', 'start', 'restart'):
+        if k in ('call', 'gbrw', 'take', 'ret', 'swap', 'pick', 'sta', 'staf', 'start', 'restart', 'cap'):
             for v in s[1:] if k in ('call', 'swap', 'pick') else s[2:]:
                 if env[v][0] not in self.kept: self.kept.append(env[v][0])
         for v in s[1:]:                                 # the next node is there when it is first looked at
@@ -1020,14 +1044,18 @@ class Run:
                 if cls not in self.statics: self.statics[cls] = self.alloc(cls); self.caller.append(self.statics[cls])
                 locs.append(self.statics[cls])
             env[s[1]] = (locs[c], 'brw'); declared.append(s[1])
-        elif k in ('start', 'restart'):
+        elif k in ('start', 'restart', 'cap'):
             loc = self.read(s[2]); self.started += 1; f = self.started; self.frames[f] = self.owned_by(loc); self.tasks[s[1]] = {f}
-            if k == 'start': env[s[1]] = (None, 'own'); declared.append(s[1])
+            if k == 'cap': self.frames[f].add(s[2])
+            if k != 'restart': env[s[1]] = (None, 'own'); declared.append(s[1])
         elif k == 'coll':
             env[s[1]] = (None, 'own'); self.tasks[s[1]] = set(); declared.append(s[1])
         elif k in ('wait', 'all'):
             for f in self.tasks[s[1]]: self.frames.pop(f, None)
-        elif k == 'drop': self.tasks[s[1]] = set()
+        elif k == 'swait':
+            if self.choose(2): raise Thrown(self.alloc(TYPES_R), site)
+            for f in self.tasks[s[1]]: self.frames.pop(f, None)
+        elif k in ('drop', 'clear'): self.tasks[s[1]] = set()
         elif k == 'add': self.tasks[s[1]] |= self.tasks[s[2]]; self.tasks[s[2]] = set()
         elif k == 'list':
             env[s[1]] = (self.alloc(TYPES_N), 'own'); declared.append(s[1])
@@ -1274,7 +1302,7 @@ FEATURE_SETS = {
 def decl_type(decl, s):
     k = s[0]
     if k in ('new', 'newx', 'decl', 'using', 'par'): return TYPES_R
-    if k in ('start', 'coll'): return 'T'
+    if k in ('start', 'cap', 'coll'): return 'T'
     if k == 'sta': return decl[s[2]]
     if k == 'staf': return FIELD[decl[s[2]]]
     if k in ('brw', 'move', 'usingm', 'usingb'): return decl[s[2]]
@@ -1332,10 +1360,16 @@ def atoms(vs, decl, feats, last, allow_decl=True):
             for x in vs:
                 if x in decl:
                     if t in decl: yield ('restart', t, x)
-                    elif allow_decl: yield ('start', t, x)
-            if t in decl: yield ('wait', t); yield ('drop', t)
+                    elif allow_decl:
+                        yield ('start', t, x)
+                        if 'cells' in feats: yield ('cap', t, x)
+            if t in decl:
+                yield ('wait', t); yield ('drop', t)
+                if 'waits' in feats: yield ('swait', t)
             if t in decl and 'g' in decl: yield ('add', 'g', t)
-        if 'g' in decl: yield ('all', 'g')
+        if 'g' in decl:
+            yield ('all', 'g')
+            if 'cells' in feats: yield ('clear', 'g')
     if 'kept' in feats: yield ('mix',)
     if 'temps' in feats:
         yield ('tuse',); yield ('tdisp',); yield ('tsend',)

@@ -13,7 +13,7 @@ they compile.
 | `r2_generic_pick` | yes | unchanged |
 | `r3_static_wrap` | no | accepted |
 | `r4_lambda_wrap` | yes | unchanged |
-| `r5_static_trim` | yes, against spec §9.7 | accepted |
+| `r5_static_trim` | yes: string spans are exempt from §9.7 | unchanged |
 | `r7_static_span` | no | accepted |
 | `r8_ext_second` | no | unchanged: an extension member lends only its receiver |
 | `r9_longer` | no | accepted |
@@ -21,3 +21,12 @@ they compile.
 | `r10_forgotten_owned` | no, at the declaration | rejected at the return |
 | `r11_ordered` | no: the generic call's result borrows from both arguments | unchanged |
 | `r12_null_source` | no: the compiler already bounds a static record result by its arguments | rejected |
+| `r13_choice_result` | yes, prints 4 | rejected at the caller's return: a cost of the rule |
+| `r14_retyped_reference` | no | rejected (item 6) |
+| `r15_owned_t_witness` | no | the witness accepted, the caller's assignment rejected |
+| `r16_retyped_lambda` | no | rejected (item 6) |
+
+`r13` to `r16` come from the critique of the first draft. The compiler refuses `r14` and `r16` already; the
+spec does not say so.
+
+`count_borrow_holders.py` is the count of static methods in proposal 0222 §4.

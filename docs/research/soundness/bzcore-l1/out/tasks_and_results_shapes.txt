@@ -24,6 +24,13 @@ OK  coll g / new a / start t a / add g t / start u a / all g / send a        RAC
 OK  new b / new q / start t b / fbrw d b / fmove c b / fstm q c / send q / wait t RACE | RACE* | RACE* 
 OK  par p / start t p / fmove c p / send c / wait t                          RACE | RACE* | RACE* 
 OK  new a / start t a / take c a / send c / wait t                           RACE | RACE* | RACE* 
+OK  new a / cap t a / asg a / send a / wait t                                RACE | reject | reject 
+OK  new a / cap t a / move c a / asg a / send a / wait t                     RACE | reject | reject 
+OK  new a / cap t a / asg a / wait t / send a                                FAULT | FAULT | FAULT 
+OK  new a / cap t a / asg a / move b a / send b / wait t                     RACE | reject | reject 
+OK  new a / new d / brw b a / cap t b / asgb b d / send d / wait t           RACE | reject | reject 
+OK  coll g / new a / start t a / add g t / clear g / all g / send a          RACE | RACE | reject 
+OK  coll g / new a / start t a / clear g / wait t / send a                   ok | ok | ok 
 OK  each round starts and awaits, then sends                                 ok | ok | ok 
 OK  each round starts over one value; all awaited after                      ok | ok | ok 
 OK  the same, the value sent before                                          RACE | reject | reject 
@@ -31,6 +38,8 @@ OK  a loop drops the last round's task                                       RAC
 OK  awaited at the top of the next round                                     ok | ok | ok 
 OK  the second task is pending in the handler                                RACE | RACE | reject 
 OK  the awaited one is not                                                   ok | ok | ok* 
+OK  Wait raises while the task runs                                          RACE | RACE | reject 
+OK  after Wait on the normal path                                            ok | ok | ok 
 # rule | first argument only | no argument
 OK  new a / new b / sta c a b / use c                                        ok | ok | ok 
 OK  new a / new b / sta c a b / send a / use c                               reject | reject | RACE* 

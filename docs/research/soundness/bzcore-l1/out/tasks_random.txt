@@ -1,21 +1,21 @@
-# tasks features=locals,asgm,fields,params,calls,kept,tasks vars=6 len=12 random=300000 race
-      457  last-use: SILENT RACE
-             e.g. new d / asg d / start t d / send d
-        1  last-use: newly rejected, may race
-             e.g. new e / new f / peek b / start t e / send e / while { /   wait t / } / peek c / send f / use b
-     1596  last-use: reported transfer, may race
-             e.g. mix / new e / start t e / peek f / send e / use f
-     1347  last-use: reported transfer, never races
-             e.g. mix / peek f / newx d / start t f / send d / use f
-    59672  programs
-        5  rule: newly rejected, NEEDLESS
-             e.g. new f / gbrw a f / gbrw b f / call f / start t a / fmove d f / asgb a d / fbrw e f / asgb b d / send f / use b
-     1359  rule: newly rejected, may race
-             e.g. new d / asg d / start t d / send d
-      695  rule: reported transfer, may race
-             e.g. new b / start t b / fmove c b / new f / send c
-     1735  rule: reported transfer, never races
-             e.g. par a / newx d / start t a / send d
-    11384  today: accepted
-     2054  today: may race
-             e.g. new d / asg d / start t d / send d
+# tasks features=locals,asgm,fields,params,calls,kept,tasks,cells,waits vars=6 len=12 random=300000 race
+      965  last-use: SILENT RACE
+             e.g. newx f / cap t f / send f / mix
+        3  last-use: newly rejected, may race
+             e.g. newx c / asg c / move d c / start t d / send d / wait t
+     3121  last-use: reported transfer, may race
+             e.g. peek f / mix / new e / cap t e / send e / use f
+     2280  last-use: reported transfer, never races
+             e.g. mix / peek a / cap t a / newx b / send b / use a
+   103041  programs
+       11  rule: newly rejected, NEEDLESS
+             e.g. peek d / newx e / gbrw f e / start t f / fmove a e / fmove b e / send e / use d
+     2710  rule: newly rejected, may race
+             e.g. newx f / cap t f / send f / mix
+     1379  rule: reported transfer, may race
+             e.g. new c / cap t c / take d c / send d
+     2905  rule: reported transfer, never races
+             e.g. par e / cap t e / newx c / send c
+    21127  today: accepted
+     4089  today: may race
+             e.g. newx f / cap t f / send f / mix

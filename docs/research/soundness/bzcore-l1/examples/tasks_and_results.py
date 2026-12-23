@@ -45,6 +45,13 @@ TASK_SHAPES = [   # program | today | the declined last-use form | the rule     
     ('new b / new q / start t b / fbrw d b / fmove c b / fstm q c / send q / wait t', 'RACE', 'RACE*', 'RACE*'),
     ('par p / start t p / fmove c p / send c / wait t', 'RACE', 'RACE*', 'RACE*'),
     ('new a / start t a / take c a / send c / wait t', 'RACE', 'RACE*', 'RACE*'),
+    ('new a / cap t a / asg a / send a / wait t', 'RACE', 'reject', 'reject'),
+    ('new a / cap t a / move c a / asg a / send a / wait t', 'RACE', 'reject', 'reject'),
+    ('new a / cap t a / asg a / wait t / send a', 'FAULT', 'FAULT', 'FAULT'),
+    ('new a / cap t a / asg a / move b a / send b / wait t', 'RACE', 'reject', 'reject'),
+    ('new a / new d / brw b a / cap t b / asgb b d / send d / wait t', 'RACE', 'reject', 'reject'),
+    ('coll g / new a / start t a / add g t / clear g / all g / send a', 'RACE', 'RACE', 'reject'),
+    ('coll g / new a / start t a / clear g / wait t / send a', 'ok', 'ok', 'ok'),
 ]
 W = 'while'
 TASK_LOOPS = [
@@ -55,6 +62,8 @@ TASK_LOOPS = [
     ('awaited at the top of the next round', [('new', 'a'), ('start', 't', 'a'), (W, [('wait', 't'), ('restart', 't', 'a')]), ('wait', 't'), ('send', 'a')], 'ok', 'ok', 'ok'),
     ('the second task is pending in the handler', [('new', 'a'), ('new', 'd'), ('start', 't', 'a'), ('start', 'u', 'd'), ('try', [('wait', 't'), ('tthrow',)], 'e', [('send', 'd')])], 'RACE', 'RACE', 'reject'),
     ('the awaited one is not', [('new', 'a'), ('new', 'd'), ('start', 't', 'a'), ('start', 'u', 'd'), ('try', [('wait', 't'), ('tthrow',)], 'e', [('send', 'a')])], 'ok', 'ok', 'ok*'),
+    ('Wait raises while the task runs', [('new', 'a'), ('start', 't', 'a'), ('try', [('swait', 't')], 'e', []), ('send', 'a')], 'RACE', 'RACE', 'reject'),
+    ('after Wait on the normal path', [('new', 'a'), ('start', 't', 'a'), ('try', [('swait', 't'), ('send', 'a')], 'e', [])], 'ok', 'ok', 'ok'),
 ]
 STATIC_SHAPES = [   # program | the rule | first argument only | no argument
     ('new a / new b / sta c a b / use c', 'ok', 'ok', 'ok'),
@@ -94,7 +103,7 @@ def shard(job):
     def note(key, prog):
         c[key] += 1; line = B.oneline(prog)
         if key not in wit or (len(line), line) < (len(wit[key]), wit[key]): wit[key] = line
-    kinds = ('start', 'restart') if which == 'tasks' else ('sta', 'staf')
+    kinds = ('start', 'restart', 'cap') if which == 'tasks' else ('sta', 'staf')
     for i, prog in enumerate(P.programs(nv, ln, feats, cons, after)):
         if i % P.SHARDS != n or not any(s[0] in kinds for s in B.iter_stmts(prog)): continue
         c['programs'] += 1
