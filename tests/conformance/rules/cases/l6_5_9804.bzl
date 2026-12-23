@@ -11,7 +11,6 @@
 //! output: mine
 //!   7
 //!   end
-//! issue: 10938
 //! notes: rv-10910 c8/lit10938
 module Conf;
 import System;

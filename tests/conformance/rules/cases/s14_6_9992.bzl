@@ -9,7 +9,6 @@
 //! cites: 27.8
 //! expect: run
 //! stdout: ok
-//! issue: 11067
 //! notes: rv-minimax-B corpus-candidates/g18_arrAliasDT
 module Conf;
 import System;

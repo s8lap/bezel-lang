@@ -11,7 +11,6 @@
 //! output: V
 //!   u
 //!   end
-//! issue: 10938
 //! notes: rv-10910 c8/unitpay
 module Conf;
 import System;

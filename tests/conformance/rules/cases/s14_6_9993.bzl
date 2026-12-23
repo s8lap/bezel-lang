@@ -9,7 +9,6 @@
 //! cites: 14.1
 //! expect: run
 //! stdout: 200
-//! issue: 11067
 //! notes: rv-minimax-B corpus-candidates/g28_real_nodes
 module Conf;
 import System;

@@ -8,7 +8,6 @@
 //! cites: 9.7, 15.3
 //! expect: run
 //! stdout: ok
-//! issue: 11151
 //! notes: rv-minimax-B corpus-candidates/t35_field_ok_Type
 module Conf;
 import System;

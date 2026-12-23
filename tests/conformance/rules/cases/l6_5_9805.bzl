@@ -13,7 +13,6 @@
 //!   D
 //!   2
 //!   end
-//! issue: 10938
 //! notes: rv-10910 c8/override
 module Conf;
 import System;

@@ -10,7 +10,6 @@
 //! expect: run
 //! output: no
 //!   end
-//! issue: 10938
 //! notes: rv-10910 c8/throws
 module Conf;
 import System;

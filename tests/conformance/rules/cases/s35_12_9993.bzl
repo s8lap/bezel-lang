@@ -6,7 +6,6 @@
 //! cites: 30.14, 35.4
 //! expect: run
 //! stdout: 7
-//! issue: 11151
 //! notes: rv-minimax-B corpus-candidates/t05_generic_mixed_res (accepting twin)
 module Conf;
 import System;

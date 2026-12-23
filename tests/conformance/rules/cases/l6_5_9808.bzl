@@ -12,7 +12,6 @@
 //!   1
 //!   2
 //!   end
-//! issue: 10938
 //! notes: rv-10910 c8/coll
 module Conf;
 import System;

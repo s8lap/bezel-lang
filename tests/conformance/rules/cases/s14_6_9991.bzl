@@ -9,7 +9,6 @@
 //! cites: 14.1
 //! expect: run
 //! stdout: ok
-//! issue: 11067
 //! notes: rv-minimax-B corpus-candidates/g09_enumint
 module Conf;
 import System;
