@@ -276,3 +276,46 @@ BEZEL_TEST(builtin_ext_method_ref_7518,
             "end Main; end C;\n"),
         "140\n");
 }
+
+// "The receiver is captured at formation": it is evaluated there, once. The
+// property reads of these receivers evaluated it first and then left the
+// access to the method-reference lowering, which evaluated it again.
+BEZEL_TEST(builtin_ext_method_ref_7518,
+           receiver_is_evaluated_once_spec_27_6) {
+    expectClean(
+        runAotChecked(
+            "module M; import System; import System.Threading;\n"
+            "import System.Diagnostics; import System.Collections.Generic;\n"
+            "extension CancellationTokenSource public method X(): int => 1; end;\n"
+            "extension Stopwatch public method X(): int => 2; end;\n"
+            "extension Range<int> public method X(): int => 3; end;\n"
+            "extension DateTime public method X(): int => 4; end;\n"
+            "extension TimeSpan public method X(): int => 5; end;\n"
+            "extension LinkedListNode<int> public method X(): int => 6; end;\n"
+            "class Q\n"
+            "  private owned readonly c: CancellationTokenSource := new CancellationTokenSource();\n"
+            "  private owned readonly w: Stopwatch := new Stopwatch();\n"
+            "  private owned readonly l: LinkedList<int> := [7];\n"
+            "  public N: int := 0;\n"
+            "  public method S(): CancellationTokenSource N := N + 1; return c; end S;\n"
+            "  public method W(): Stopwatch N := N + 1; return w; end W;\n"
+            "  public method R(): Range<int> N := N + 1; return 1..3; end R;\n"
+            "  public method D(): DateTime N := N + 1; return DateTime.FromTicks(0L); end D;\n"
+            "  public method T(): TimeSpan N := N + 1; return TimeSpan.FromSeconds(1.0); end T;\n"
+            "  public method L(): LinkedListNode<int> N := N + 1; return l.FirstNode!; end L;\n"
+            "  public method Show(f: () -> int)\n"
+            "    Console.WriteLine(f() * 10 + N); N := 0;\n"
+            "  end Show;\n"
+            "end Q;\n"
+            "class C public static method Main(): int\n"
+            "  using var q := new Q();\n"
+            "  var s: () -> int := q.S().X; q.Show(s);\n"
+            "  var w: () -> int := q.W().X; q.Show(w);\n"
+            "  var r: () -> int := q.R().X; q.Show(r);\n"
+            "  var d: () -> int := q.D().X; q.Show(d);\n"
+            "  var t: () -> int := q.T().X; q.Show(t);\n"
+            "  var n: () -> int := q.L().X; q.Show(n);\n"
+            "  return 0;\n"
+            "end Main; end C;\n"),
+        "11\n21\n31\n41\n51\n61\n");
+}

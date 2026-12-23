@@ -2318,6 +2318,17 @@ llvm::Value* Emitter::lowerCollectionElementAtTargetType(
     return lowerExpr(e);
 }
 
+// The member access `e`, unless it names a METHOD. That forms a reference, which
+// evaluates its receiver once, at the formation (§27.6); an arm that reads a
+// built-in property by name must not lower the receiver before it.
+static const ast::MemberAccessExpr* memberValueRead(const sema::SemaContext& ctx,
+                                                    const ast::Expr& e) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e);
+    return ma && !dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(e))
+               ? ma
+               : nullptr;
+}
+
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     diverged_ = false;  // CG40: cleared per expression; a `throw` sets it
@@ -10184,7 +10195,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // (accessed WITHOUT call parentheses — `tok.IsCancellationRequested` etc.).
     // Mirrors the pattern used for string.Length above: recognise the builtin
     // type name from the receiver's exprType astNode name part.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+    if (auto* ma = memberValueRead(ctx_, e)) {
         if (ma->target) {
             auto* tt = ctx_.exprType(*ma->target);
             std::string_view cn = builtinTypeName(tt);
@@ -10582,7 +10593,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // fix #499 / §9.8: Range<T> instance member access.
     // The Range struct is { i64 start, i64 end, i64 step, i8 flags }.
     // flags bit 0 = IsEndInclusive; bit 1 = startOpen; bit 2 = endOpen.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+    if (auto* ma = memberValueRead(ctx_, e)) {
         if (ma->target) {
             auto* tt = ctx_.exprType(*ma->target);
             if (isRangeType(tt)) {
@@ -10741,7 +10752,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // §2.5: DateTime and TimeSpan instance property reads.
     // DateTime/TimeSpan are scalar i64 tick values; properties are computed
     // by calling the appropriate bz_datetime_* / bz_timespan_* runtime helpers.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+    if (auto* ma = memberValueRead(ctx_, e)) {
         if (ma->target) {
             auto* tt = ctx_.exprType(*ma->target);
             std::string_view cn = builtinTypeName(tt);
@@ -12492,7 +12503,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // per §4.6/§4.7: LinkedList<T>/OwningLinkedList<T> node-returning properties
     // (FirstNode, LastNode, First, Last) and LinkedListNode<T> accessor
     // properties (Value, Next, Previous).
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+    if (auto* ma = memberValueRead(ctx_, e)) {
         if (ma->target) {
             auto* tt = ctx_.exprType(*ma->target);
             bool isLL = isLinkedListTypeName(tt);
