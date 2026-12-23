@@ -598,7 +598,7 @@ class TestVerdictCarriesTheIdentity(unittest.TestCase):
             self.assertEqual(0, proc.returncode,
                              'the synthetic tree must be green; got %r' % out)
             self.assertRegex(
-                out, r'\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]',
+                out, r'\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no|unknown)\]',
                 'the verdict line must carry the ratchet identity; got %r'
                 % out)
 

@@ -151,10 +151,24 @@ for s in "${CHECKS_TO_RUN[@]}"; do
   # 0 misses in 30 000 runs.  A false miss HERE is a FALSE RED: a green ratchet
   # reported as "printed NO ratchet identity", which is the verdict that says
   # "do NOT launch a gate" -- so the sweep refused to certify a green tree.
-  if ! grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]' <<<"$out"; then
+  if ! grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no|unknown)\]' <<<"$out"; then
     printf '%-42s FAIL\n' "$name"
     printf '      | %s printed NO ratchet identity: its verdict names no tree,\n' "$name"
     printf '      | so it cannot be traced to one (#10365). Give it the identity.\n'
+    red=$((red + 1))
+    findings=$((findings + 1))
+    continue
+  fi
+  # #11332: A TREE WHOSE STATE WAS NOT MEASURED is not a clean tree.  The
+  # identity says `dirty=unknown` when `git status` gave no answer (the call
+  # was killed at the module's 30 s limit, or failed), and a ratchet that
+  # certifies a tree whose state it does not know certifies nothing.  So the
+  # third value is a FAIL here, and it is a FAIL with its OWN message: the
+  # checker DID print an identity, so the row above does not apply.
+  if grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=unknown\]' <<<"$out"; then
+    printf '%-42s FAIL\n' "$name"
+    printf '      | %s printed dirty=unknown: the tree state was NOT MEASURED\n' "$name"
+    printf '      | (git status gave no answer), so its verdict names no state (#11332).\n'
     red=$((red + 1))
     findings=$((findings + 1))
     continue

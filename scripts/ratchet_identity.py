@@ -66,12 +66,18 @@ WHAT THE IDENTITY CONTAINS, and why each field earns its place:
                     issue's own point is that a stale CHECKER plus a stale
                     BASELINE are self-consistent, so the pair has to be
                     nameable.  Content-hashed, not path-hashed, so it is exact.
-  dirty=yes|no      WHETHER THAT TREE HOLDS BYTES NO COMMIT CONTAINS.  Without
+  dirty=yes|no|unknown
+                    WHETHER THAT TREE HOLDS BYTES NO COMMIT CONTAINS.  Without
                     it, ``tree=`` + ``@ <sha>`` does not determine the baseline
                     (or the sources) that were measured, so the identity would
                     be incomplete in exactly the case a bare hand-run reaches.
                     MEASURED cost: ``git status --porcelain`` is 0.01-0.02 s
                     here, so 28 of them add ~0.5 s to a sweep measured at 237 s.
+                    ``unknown`` is the THIRD value (issue #11332): it says the
+                    question was NOT ANSWERED -- ``git status`` was killed at
+                    this module's 30 s limit, or failed -- and a tree nobody
+                    measured is not a clean tree.  Every reader treats
+                    ``unknown`` as a FAILURE.
 
 WHAT IT DELIBERATELY DOES NOT CONTAIN:
 
@@ -213,9 +219,19 @@ _UNKNOWN = 'unknown'
 
 
 def _git(args, tree):
-    """Run ``git -C <tree> <args>``; return stripped stdout, or None.  Never raises."""
+    """Run ``git -C <tree> <args>``; return stripped stdout, or None.  Never raises.
+
+    ``--no-optional-locks`` (issue #11332).  Every call here is READ-ONLY, and
+    ``git status`` REFRESHES the index -- which takes ``index.lock`` for the
+    duration.  A process killed at the 30 s limit (this module's own timeout)
+    leaves that lock behind, and every later git command in that worktree
+    fails with "Unable to create ... index.lock: File exists".  Four lanes
+    measured a 0-byte ``index.lock`` with no holder on 2026-12-23.  The
+    option tells git not to take the optional lock at all, so the read is
+    lock-free and a kill leaves nothing behind.
+    """
     try:
-        r = subprocess.run(['git', '-C', tree] + list(args),
+        r = subprocess.run(['git', '--no-optional-locks', '-C', tree] + list(args),
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            timeout=30)
     except Exception:
@@ -236,16 +252,25 @@ def _git_head(tree):
 
 
 def _dirty(tree):
-    """``yes`` when the tree holds bytes no commit contains, else ``no``.
+    """``yes`` when the tree holds bytes no commit contains, ``no`` when it
+    holds none, and ``unknown`` when the question was NOT ANSWERED.
 
-    Never raises and never returns ``unknown``: a tree that is not a git
-    checkout at all has no uncommitted changes to report, and the reader is
-    better served by ``no`` plus a non-git ``@ unknown`` than by a third value
-    that every consumer would have to learn.
+    ``unknown`` is a THIRD value, and it exists because a tree that was not
+    measured is not a clean tree (issue #11332).  MEASURED on this tree: the
+    module's ``_git`` returns ``None`` whenever the call produced no answer
+    (its ``except Exception`` arm), and ``_dirty`` turned that ``None`` into
+    ``'no'`` -- so the identity line said ``dirty=no`` about a tree nobody
+    looked at, which a reader cannot tell from a measured clean tree.  The
+    30 s limit that produces that ``None`` is QUOTED from #11332.  The
+    readers (``scripts/ratchet_sweep.sh`` and ``scripts/handback_check.sh``)
+    treat ``unknown`` as a FAILURE, because a ratchet whose tree state is
+    unknown certifies nothing.
+
+    Never raises.
     """
     out = _git(['status', '--porcelain'], tree)
     if out is None:
-        return 'no'
+        return 'unknown'
     return 'yes' if out else 'no'
 
 

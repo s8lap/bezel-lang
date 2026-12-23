@@ -673,10 +673,24 @@ $chk: the tree has no scripts/$chk.py, so its RED cannot be classified - treated
     # checker that printed one.  A false miss HERE is a FALSE RED: this row
     # reports a VIOLATION that is not there, and the handback check FAILs on
     # a clean tree.
-    if [ "$rc2" -eq 0 ] && ! grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no)\]' <<<"$out2"; then
+    if [ "$rc2" -eq 0 ] && ! grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=(yes|no|unknown)\]' <<<"$out2"; then
       viol="$viol $chk"
       why="$why
 $chk: VIOLATION (exit 0, but it printed NO ratchet identity) - its verdict names no tree, so it cannot be traced to one (#10365). The sweep calls this RED too, and the gate judges the sweep by its exit code, so no gate may be launched on this tree.
+$(printf '%s\n' "$out2" | head -n 3 | sed 's/^/| /')"
+      continue
+    fi
+    # #11332: A TREE WHOSE STATE WAS NOT MEASURED is not a clean tree.  The
+    # identity says `dirty=unknown` when `git status` gave no answer, and a
+    # ratchet that certifies a tree whose state it does not know certifies
+    # nothing -- so the third value is a VIOLATION here too, with its own
+    # message (the checker DID print an identity, so the row above does not
+    # apply).  The two copies of the predicate must agree, so this row and
+    # the sweep's own check take the same shape.
+    if [ "$rc2" -eq 0 ] && grep -qE '\[tree=[^]]+ @ [^]]+ checker=[^]]+ dirty=unknown\]' <<<"$out2"; then
+      viol="$viol $chk"
+      why="$why
+$chk: VIOLATION (exit 0, but it printed dirty=unknown) - the tree state was NOT MEASURED (git status gave no answer), so its verdict names no state (#11332). The sweep calls this RED too, and the gate judges the sweep by its exit code, so no gate may be launched on this tree.
 $(printf '%s\n' "$out2" | head -n 3 | sed 's/^/| /')"
       continue
     fi

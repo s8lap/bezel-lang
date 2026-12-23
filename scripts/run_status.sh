@@ -340,7 +340,7 @@ probe_staging() {
   [ -n "$scripts_root" ] || scripts_root="$HERE"
   scripts_sha="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)"
   [ -n "$scripts_sha" ] || scripts_sha="unknown"
-  # Never `unknown`, like ratchet_identity.py's: a tree that is not a git
+  # Never `unknown`, unlike ratchet_identity.py's (#11332): a tree that is not a git
   # checkout at all holds no uncommitted bytes, and the reader is better
   # served by `no` beside a non-git `@ unknown` than by a third value.
   # Asked in $HERE -- the directory whose run_status.sh ran, so the WORKTREE
