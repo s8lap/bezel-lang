@@ -26451,6 +26451,11 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
     // return false;` short-circuit reached one call deeper; the fix
     // here is the conditional-expression arm of that classifier only.
     // // per §28.3, §20, #4008
+    //
+    // fix #11057 (§17.15, §28.3.4 *Producers*, the binding-atom row, v0.368):
+    // "The body's classification, transparently".
+    if (const ast::Expr* body = common::peelBindAtomToBody(e); body != e)
+        return ownedArgSourceIsBorrow(*body);
     if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e)) {
         return (ce->thenValue && ownedArgSourceIsBorrow(*ce->thenValue)) ||
                (ce->elseValue && ownedArgSourceIsBorrow(*ce->elseValue));
@@ -26675,6 +26680,16 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
         }
     }
     if (auto* loc = dynamic_cast<sema::LocalSymbol*>(sym)) {
+        // fix #11057 (§17.15, §28.3.4, v0.368): a clause binding of a binding
+        // atom, read as the atom's value. It is tracked only while the atom
+        // itself is walked, so a sink that receives the atom does not find it
+        // above. "An atom cannot transfer its own binding out as its result":
+        // the value is a borrow, unless the clause holds a `null`.
+        // LOCALDECL-ONLY: a clause is `var` or `using var`, never a `const`.
+        const auto* clause = dynamic_cast<const ast::LocalDecl*>(loc->decl);
+        if (clause && clause->isBindAtomClause && clause->initializer)
+            return !isAbsorbingCoalesceArm(*clause->initializer) &&
+                   isBorrowableOwnedSinkType(ctx_.exprType(*id));
         if (loc->decl &&
             dynamic_cast<const ast::BindingPattern*>(loc->decl)) {
             // fix #4734 (§35.5 *The owning match*, §28.8, v0.307): the branch
@@ -26712,13 +26727,14 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
 // announcement table* row 4; §28.6; v0.360): see the header. The CALL face
 // of the owned-location borrow-store rule.
 bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
-    const ast::Expr* e = &e0;
+    // A binding atom classifies as its body does (§17.15, #11057).
+    const ast::Expr* e = common::peelBindAtomToBody(&e0);
     // `f()!` over a nullable plain-class return is the same borrow (§17.8:
     // the `!` asserts non-null; it does not move, copy, or borrow beyond
     // what reading the operand already does).
     while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
         if (!pb->operand) return false;
-        e = pb->operand.get();
+        e = common::peelBindAtomToBody(pb->operand.get());
     }
     // An `(if c then A else B)` conditional is a borrow here when every arm
     // that carries a value is one — borrowed ⊓ borrowed is borrowed (§28.3.1
@@ -27183,6 +27199,18 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
             sawBorrow = true;
         }
         if (!sawBorrow) return false;
+        reportBorrowAtOwnedSink(argValue.span.begin);
+        return true;
+    }
+    // fix #11057 (§17.15, §28.3.4, §28.8, v0.368): a binding atom is judged by
+    // its body. A body that names an owned binding does not transfer it
+    // either: at an `owned` argument the transfer is spelled `move x` (K3.3),
+    // which an atom's body does not admit.
+    if (const ast::Expr *atom = lookThroughForceUnwrap(e),
+                        *body = common::peelBindAtomToBody(atom);
+        body != atom) {
+        if (!isNamedOwnedBinding(*body) && !ownedArgSourceIsBorrow(*body))
+            return false;
         reportBorrowAtOwnedSink(argValue.span.begin);
         return true;
     }

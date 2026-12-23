@@ -20455,7 +20455,9 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
     if (common::isNonOwningIterFormatEnumerableHead(effRet->headName()))
         return;
     MethodOwnership sub(ctx_, enclosingType_);
-    auto classifyReturn = [&](const ast::Expr& re) {
+    auto classifyReturn = [&](const ast::Expr& returned) {
+        // A binding atom classifies as its body does (§17.15, #11057).
+        const ast::Expr& re = *common::peelBindAtomToBody(&returned);
         // fix #8160 (stdlib §6.10, v0.355; #5657): the `owned` FUNCTION-TYPE
         // slot is an owning position §6.10 names ("a function-type slot"): the
         // lambda's target function type declares an `owned` return, so the
