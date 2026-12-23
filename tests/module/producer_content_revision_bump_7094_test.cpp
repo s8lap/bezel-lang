@@ -147,8 +147,12 @@ const char* kLocalSrc =
 // fixes #11110, #11111, #11112 and #11122 (§2.8.3, v0.370) bumped the stamp
 // 7 -> 8 (type references carry the identity of their declaration). The
 // forged artifact still says 3.
+//
+// #10047 (§37.8, v0.376) bumped the stamp 8 -> 9 (a box vtable has one more
+// slot, which the runtime reads at every box's last release). The forged
+// artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 8)";
+const char* kStampMismatchPair = "(got 3, expected 9)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

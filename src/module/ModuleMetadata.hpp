@@ -379,7 +379,11 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // value built-in has one type identity in the program. Under the old stamp a
 // consumer and a dependency from two compilers disagree on layouts and type
 // identities (heap corruption, or `is Guid` answering false).
-inline constexpr std::uint32_t kProducerContentRevision = 8;
+// #10047 (§37.8, v0.376) bumped 8 -> 9: a box vtable carries a payload-owner
+// slot after its six fixed ones, and `bz_box_release` reads it on every box's
+// last release. An artifact built before it exports six-slot box vtables, and
+// that read would run past their end.
+inline constexpr std::uint32_t kProducerContentRevision = 9;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
