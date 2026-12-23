@@ -423,6 +423,94 @@ binaries_matching() {  # $1 = filter -> "<path> <count>" per matching binary
   return 0
 }
 
+# --- the OUTER test binary's OWN summary line (#11134) -----------------------
+# The harness prints ONE summary line per run: "N passed, M failed[, K
+# filtered][, S selected][ (shard i/n)], T total" (tests/test_main.cpp:561).
+# A test may run the test binary again as a CHILD, and the child's own summary
+# lands in the SAME log: tests/support/scratch_dir_reap_test.cpp:54 execl's
+# /proc/self/exe WITHOUT redirecting stdout, and it starts TWO such children
+# (runReaper() and only_a_dead_process_loses_its_old_work_dirs). It is the
+# only test in the repo that does -- every other self-exec goes through
+# aot::spawnCaptured (tests/support/aot_support.cpp:315), which redirects the
+# child's stdout to a file.
+#
+# The outer binary prints its summary LAST -- after every test, and after
+# every child it waited for -- so the outer binary's summary is the LAST
+# summary line of its log. Counting EVERY summary line is what #11134
+# reports: the support area printed "276 passed, 0 failed, 274 total", i.e.
+# MORE rows passed than the binary has tests, because the child's summary was
+# counted as well. The extra rows also HIDE a cut-short run: the CUT SHORT
+# guard compares the count with the number of tests the enumeration said would
+# run, so two nested summaries can mask two rows that never ran.
+#
+# ONE rule, ONE place (run_counts): every count is read from the outer
+# binary's own summary line, and a run whose summary is MISSING, or whose
+# counts do not add up, is a FAILURE -- never a green.
+#
+# $1 = a run's log -> the outer binary's summary line, or "" if it has none.
+outer_summary() {
+  grep -a -E '^[0-9]+ passed, [0-9]+ failed' "$1" | tail -1
+}
+
+# $1 = a summary line -> "<passed> <failed> <filtered> <total>". The counts are
+# read by their FIELD NAME ("failed", "filtered", "total"), not by position,
+# because the line carries optional fields ("filtered", "selected", the shard
+# marker) between them. The harness prints "N passed, M failed, K filtered,"
+# -- the commas are part of the WORD, so they are stripped before the word is
+# compared.
+summary_counts() {
+  printf '%s\n' "$1" | awk '{
+      p = $1 + 0; f = 0; filt = 0; tot = 0
+      for (j = 1; j <= NF; j++) {
+        w = $j; sub(/,+$/, "", w)
+        v = (j > 1 ? $(j - 1) : 0); gsub(/,/, "", v)
+        if (w == "failed") f = v + 0
+        else if (w == "filtered") filt = v + 0
+        else if (w == "total") tot = v + 0
+      }
+      printf "%d %d %d %d\n", p, f, filt, tot }'
+}
+
+# $@ = the run logs of ONE binary (one log for an unsharded run, one per shard
+# for a sharded run). Sets COUNTS to "<passed> <failed> <filtered> <total>"
+# and TRUSTED to 1/0. Returns 1, and says why on stderr, when a run's summary
+# is MISSING or the counts do not add up: the rows that ran plus the rows that
+# were filtered can never exceed the number of tests the binary has.
+COUNTS=""     # "<passed> <failed> <filtered> <total>" of the last counted run
+TRUSTED=1     # 1 when the last counted run can be trusted
+run_counts() {
+  local log line p f filt tot P=0 F=0 T=0 bad=0
+  for log in "$@"; do
+    line="$(outer_summary "$log")"
+    if [ -z "$line" ]; then
+      echo "agent_check: $(basename "$log") printed NO summary line — the run died before its summary (crash/abort); not trustworthy." >&2
+      bad=1
+      continue
+    fi
+    read -r p f filt tot <<< "$(summary_counts "$line")"
+    if [ -z "$tot" ] || [ "$tot" -le 0 ] || [ $(( p + f + filt )) -gt "$tot" ]; then
+      echo "agent_check: $(basename "$log") summary '$line' does not add up ($p passed + $f failed + $filt filtered > $tot total) — not trustworthy." >&2
+      bad=1
+      continue
+    fi
+    P=$(( P + p ))
+    F=$(( F + f ))
+    if [ "$T" -eq 0 ]; then
+      T=$tot
+    elif [ "$tot" -ne "$T" ]; then
+      echo "agent_check: $(basename "$log") summary '$line' disagrees with the other runs of the same binary ($tot vs $T total) — not trustworthy." >&2
+      bad=1
+    fi
+  done
+  COUNTS="$P $F $(( T - P - F )) $T"
+  TRUSTED=1
+  if [ "$bad" -ne 0 ]; then
+    TRUSTED=0
+    return 1
+  fi
+  return 0
+}
+
 # Run one binary's matching tests as $3 disjoint shards (the harness's own
 # BEZEL_SHARD_COUNT/INDEX, as tests/run_parallel.sh uses), then print ONE merged
 # result: every shard's per-test output, then a single summary in the harness's
@@ -443,11 +531,26 @@ run_sharded() {  # $1 filter $2 bin $3 shards $4 merged-log
     wait "${pids[i]}"; r=$?
     if [ "$r" -eq 124 ]; then rc=124; elif [ "$r" -ne 0 ] && [ "$rc" -ne 124 ]; then rc=1; fi
   done
+  # The counts of this binary come from the OUTER binary's OWN summary line in
+  # each shard's log -- NEVER from every summary line the log carries (#11134:
+  # a test may run the binary again as a CHILD, and the child's summary lands
+  # in the same log). run_counts says so loudly when a shard's summary is
+  # missing, or when the counts do not add up.
+  run_counts "${sl[@]}" || rc=1
   {
     cat "${sl[@]}" | grep -a -vE '^[0-9]+ passed, [0-9]+ failed|^(NATIVE SANITIZER( INFRA)?|CHECKED TOOLCHAIN|INFRA|SELF-CONTAINED LINK|RESULTS CACHE): [0-9]+ '
+    # The merged summary, in the harness's own format: the OUTER binary's
+    # counts, and the filtered count derived from them (the merged run is ONE
+    # run of the binary, so passed+failed+filtered == total). No summary at
+    # all when the counts are not trustworthy -- a summary nobody can trust
+    # must not read like one.
+    if [ "$TRUSTED" -eq 1 ]; then
+      read -r m_p m_f m_k m_t <<< "$COUNTS"
+      printf '\n%s passed, %s failed' "$m_p" "$m_f"
+      [ "$m_k" -gt 0 ] && printf ', %s filtered' "$m_k"
+      printf ', %s total\n' "$m_t"
+    fi
     cat "${sl[@]}" | awk '
-      /^[0-9]+ passed, [0-9]+ failed/ { p += $1; fl += $3
-        for (j = 2; j <= NF; j++) if ($j == "total") tot = $(j-1) }
       /^(NATIVE SANITIZER( INFRA)?|CHECKED TOOLCHAIN|INFRA): [0-9]+ / {
         k = $0; sub(/: .*/, "", k)
         if (!(k in line)) { line[k] = $0; order[++no] = k }
@@ -460,10 +563,6 @@ run_sharded() {  # $1 filter $2 bin $3 shards $4 merged-log
       /^RESULTS CACHE: [0-9]+ reused/ { for (j = 1; j <= 6; j++) rcn[j] += $(2 * j + 1)
         if (rct == "") { rct = $0; sub(/^[^(]*/, "", rct) } }
       END {
-        filt = tot - p - fl
-        printf "\n%d passed, %d failed", p, fl
-        if (filt > 0) printf ", %d filtered", filt
-        printf ", %d total\n", tot
         for (q = 1; q <= no; q++) { k = order[q]; l = line[k]
           sub(/: [0-9]+ /, ": " cnt[k] " ", l); print l }
         if (scl != "") { n = split(scl, w, " "); m = 0; o = ""
@@ -798,6 +897,12 @@ for f in "$@"; do
     if [ "$nsh" -le 1 ]; then
       "$DH" suite timeout "$BEZEL_GTEST_TIMEOUT" env "${RC_ENV[@]}" BEZEL_TEST_FILTER="$f" "$bin" 2>&1 | tee "$blog"
       rc=${PIPESTATUS[0]}
+      # The count comes from the OUTER binary's OWN summary line — the LAST
+      # summary line of the log — and NEVER from every summary line in it
+      # (#11134): a test that runs the binary again as a CHILD puts the
+      # child's summary in the same log, and counting it made the guard
+      # below blind to the rows that never ran.
+      run_counts "$blog" || f_rc=1
     else
       run_sharded "$f" "$bin" "$nsh" "$blog"; rc=$?
     fi
@@ -810,13 +915,19 @@ for f in "$@"; do
     rc_commit "$bin"
     cat "$blog" >> "$log"
     rc_tally "$blog"
-    summ="$(grep -a -oE '[0-9]+ passed, [0-9]+ failed' "$blog" | tail -1)"
-    n="$(printf '%s' "$summ" | awk '{print $1 + $3}')"   # passed + failed
-    f_ran=$(( f_ran + ${n:-0} ))
+    n=0
+    if [ -n "$COUNTS" ]; then
+      read -r c_p c_f c_k c_t <<< "$COUNTS"
+      n=$(( c_p + c_f ))
+    fi
+    f_ran=$(( f_ran + n ))
     # Enumeration said this binary holds $want matching tests; anything less
     # actually running means the process died mid-run. Never a green.
-    if [ "${n:-0}" -lt "$want" ]; then
-      echo "agent_check: $(basename "$bin") ran ${n:-0} of $want matching tests — the run was CUT SHORT (crash/abort); not trustworthy."
+    if [ "$n" -lt "$want" ]; then
+      echo "agent_check: $(basename "$bin") ran $n of $want matching tests — the run was CUT SHORT (crash/abort); not trustworthy."
+      f_rc=1
+    elif [ "$n" -gt "$want" ]; then
+      echo "agent_check: $(basename "$bin") ran $n of $want matching tests — MORE than the enumeration found; the counts do not add up; not trustworthy."
       f_rc=1
     fi
   done <<< "$matches"
