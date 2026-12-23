@@ -11105,21 +11105,9 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
     auto forVarSlot = locals_.find(&fs);
     if (forVarSlot != locals_.end() && isDictEntryRecordTy(forVarTy) &&
         forVarSlot->second->getAllocatedType() == lowerTypeRef(forVarTy) &&
-        forVarOutlivesTurn(&fs)) {
-        for (unsigned i = 0; i < 2; ++i) {
-            const sema::TypeRef* t =
-                resolveTypeParamRef(forVarTy->genericArgs[i]);
-            llvm::Value* addr = builder_.CreateStructGEP(
-                lowerTypeRef(forVarTy), forVarSlot->second, i, "for.entry.addr");
-            if (rcKindOf(t) == RcKind::String)
-                refs_->emitRetainValue(
-                    builder_.CreateLoad(ptrTy(), addr, "for.entry.str"),
-                    RcKind::String, t, fullExprLoc_);
-            else
-                emitPlanLeaves(addr, componentPlanOf(t), RcKind::String,
-                               LeafOp::Retain, LeafReach::Every);
-        }
-    }
+        forVarOutlivesTurn(&fs))
+        emitPlanLeaves(forVarSlot->second, componentPlanOf(forVarTy),
+                       RcKind::Aggregate, LeafOp::Retain);
     // #793 / §27.5: the fresh-per-iteration for-var capture cell (set below) when
     // the for-var is captured ONLY by non-escaping lambdas — eligible to free at
     // the end of each iteration's body.

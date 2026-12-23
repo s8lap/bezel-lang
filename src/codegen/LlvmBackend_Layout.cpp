@@ -3874,15 +3874,16 @@ Emitter::GenericRecvSubstGuard::~GenericRecvSubstGuard() {
 // returns null (no posParam, no FieldDecl AST), but the field type lives in the
 // imported-member-type side table (ctx_.importedMemberType).  Fall back to that
 // table so the substitution lookup below can still resolve T → the concrete type.
-const sema::TypeRef* Emitter::recordMemberTypeResolved(const sema::Symbol* m) {
-    const sema::TypeRef* declared = recordMemberType(m);
+const sema::TypeRef* Emitter::recordMemberTypeWritten(const sema::Symbol* m) {
+    if (const sema::TypeRef* declared = recordMemberType(m)) return declared;
     // #428: imported field fallback — importedMemberType carries the TypeRef for
     // members whose declaration is null (all imported symbols).
-    if (!declared) {
-        if (auto* ms = dynamic_cast<const sema::MemberSymbol*>(m))
-            if (ms->decl == nullptr)
-                declared = ctx_.importedMemberType(ms);
-    }
+    auto* ms = dynamic_cast<const sema::MemberSymbol*>(m);
+    return ms && ms->decl == nullptr ? ctx_.importedMemberType(ms) : nullptr;
+}
+
+const sema::TypeRef* Emitter::recordMemberTypeResolved(const sema::Symbol* m) {
+    const sema::TypeRef* declared = recordMemberTypeWritten(m);
     if (!declared || genericSubstSemaTy_.empty()) return declared;
     if (declared->kind != sema::TypeRef::Kind::Named || declared->declaration)
         return declared;
@@ -6547,6 +6548,12 @@ llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy,
         }
     }
     if (!vt) return value;  // no descriptor (e.g. unsupported value kind)
+    // §37.8: the box owns what its value owns exactly when its vtable can give
+    // it back. Read before an imported callee's vtable replaces `vt`: that is
+    // the same type's, declared here without its slots.
+    const bool ownsPayload = !vt->getInitializer()
+                                  ->getAggregateElement(kBoxPayloadOwnerSlot)
+                                  ->isNullValue();
     // fix #10661 (§8.6 / §2.8.3 rule 4, v0.362): a box that crosses into an
     // IMPORTED callee carries the vtable that callee can recognise — and a
     // source type that has none is not boxed at all (the caller reports it).
@@ -6630,6 +6637,9 @@ llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy,
         llvm::Value* pptr = builder_.CreateGEP(
             ptrTy(), box, {builder_.getInt32(2)}, "box.valptr");
         builder_.CreateStore(payload, pptr);
+        if (ownsPayload)
+            emitPlanLeaves(pptr, componentPlanOf(boxedTypeOf(srcTy)),
+                           RcKind::Aggregate, LeafOp::Retain);
         return box;
     };
 

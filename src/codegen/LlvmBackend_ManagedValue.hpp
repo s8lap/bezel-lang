@@ -251,23 +251,21 @@ enum class SlotWrite : std::uint8_t { Init, Assign };
 // stores null into its slot.
 enum class LeafOp : std::uint8_t { Retain, Release };
 
-// Which leaves a walk of a component plan visits.
+// Which leaves of ONE kind a walk of a component plan visits. (A walk of the
+// kind Aggregate visits every managed leaf; see `ComponentPlan::everyLeaf`.)
 //  * Positions: the plan's reach for the kind (`stringReach` /
 //    `closureReach`), what every scope-end release and its copy visit today.
 //  * NullableStringSlots: Positions, and the slots of a `[N]string?` at the
 //    walked address itself (fix #10221). Release only.
-//  * Every: every `string` the value holds, whatever holds it: also a slot
-//    of a `[N]string?`, the value of a nullable record or choice (when it
-//    has one), an inline array in a choice's payload, and a generic choice.
-//    It is the walk of a slot that takes its references by this same walk
-//    when the value is stored, so that the two sides cannot disagree: a
-//    channel's item cell (fix #10880). String leaves only.
-enum class LeafReach : std::uint8_t { Positions, NullableStringSlots, Every };
+enum class LeafReach : std::uint8_t { Positions, NullableStringSlots };
 
 // What a component plan describes: a type with no components, a record (its
 // storage members), a choice (each case's payload, selected by the active
-// case) or an inline array (each slot).
-enum class PlanShape : std::uint8_t { Scalar, Record, Choice, InlineArray };
+// case), an inline array (each slot) or a `DictionaryEntry` (its key and
+// value; the type has no declaration).
+enum class PlanShape : std::uint8_t {
+    Scalar, Record, Choice, InlineArray, DictEntry
+};
 
 // The managed components of a type (design note 2.7, step P0.3), built by
 // `Emitter::componentPlanOf` under the substitution active where it is asked.
@@ -289,9 +287,15 @@ enum class PlanShape : std::uint8_t { Scalar, Record, Choice, InlineArray };
 //     records only.
 //   * `anyLeaf`: a `string` or function-typed leaf through every
 //     non-nullable aggregate component, generic choices included; what
-//     `rcKindOf` reads.
-//   * `everyString`: a `string` leaf anywhere in the value, nullable
-//     components included; what `LeafReach::Every` reads.
+//     `rcKindOf` reads. A `DictionaryEntry` is not followed.
+//   * `everyLeaf`: a `string` or function-typed leaf anywhere in the value:
+//     also a slot of a `[N]string?`, the value of a nullable component (when
+//     it has one), an inline array in a choice's payload, a generic choice,
+//     and a `DictionaryEntry`. It is what the Aggregate walk visits: the walk
+//     of a place that keeps a copy of a value and takes the copy's references
+//     itself. The place takes and gives back by this one walk, so the two
+//     sides cannot disagree. There are two: a box (§8.6) and a channel's item
+//     cell (§30.15, fix #10880).
 struct ComponentPlan {
     struct Component {
         // Resolved under the enclosing plan's substitution.
@@ -303,23 +307,26 @@ struct ComponentPlan {
         unsigned slot = 0;
         // The component's own kind: String, Closure, ObjectView or None.
         RcKind leaf = RcKind::None;
-        // The plan of a non-nullable record, choice or inline-array component.
+        // The plan of a non-nullable aggregate component.
         std::shared_ptr<const ComponentPlan> nested;
-        // The plan of a NULLABLE record or choice component, whose slot is
-        // `{hasValue, value}`. No reach flag reads it; only
-        // `LeafReach::Every` follows it.
-        std::shared_ptr<const ComponentPlan> optional;
+        // What only `everyLeaf` counts: the plan of the value inside a nullable
+        // aggregate component, or of an aggregate whose type names a type
+        // parameter below its head (`[2]T`), read at the instantiation.
+        std::shared_ptr<const ComponentPlan> full;
+        const ComponentPlan* whole() const {
+            return full ? full.get() : nested.get();
+        }
     };
     struct Case {
         bool declared = false;    // the case has a declaration (tag = index)
         bool ownsString = false;  // `stringReach` of this case's payload
-        bool everyString = false; // `everyString` of this case's payload
         std::vector<Component> payload;
     };
     PlanShape shape = PlanShape::Scalar;
     const sema::TypeRef* type = nullptr;
     const sema::TypeSymbol* decl = nullptr;  // Record / Choice
-    std::vector<Component> fields;           // Record, in storage order
+    std::vector<Component> fields;           // Record, in storage order;
+                                             // DictEntry: key, value
     std::vector<Case> cases;                 // Choice, in tag order
     Component element;                       // InlineArray: every slot
     int count = -1;                          // InlineArray: N; negative if unknown
@@ -327,7 +334,7 @@ struct ComponentPlan {
     bool stringReach = false;
     bool closureReach = false;
     bool anyLeaf = false;
-    bool everyString = false;
+    bool everyLeaf = false;
 };
 
 }  // namespace bezel::codegen

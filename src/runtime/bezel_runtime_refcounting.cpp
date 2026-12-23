@@ -1116,11 +1116,13 @@ extern "C" int8_t bz_closure_is_disposed(void* c) {
 // matter the boxed value's size; codegen's payload accessors advance past TWO
 // words (offset 16). boxValue initializes rc to 1 (the producer's reference).
 //
-// LEAF with respect to ownership. The boxed value is a VALUE type
-// (record/enum/primitive/nullable value): it owns no heap sub-objects that need
-// disposing (records/enums/primitives are leaves; a record's only reference
-// fields are runtime-managed, §9.7). So release frees ONLY the box wrapper —
-// like a string. Acyclic reference counting is therefore sound.
+// THE PAYLOAD. The box owns what its value owns: a reference of its own on every
+// string and function value in it, at any depth, taken where the box is made. A
+// value type holds nothing else the box could own (§9.7: a class-typed field is
+// a borrow). The last release gives them back through the box vtable's
+// payload-owner slot, then frees the wrapper. The slot is null when the value
+// holds none. A box whose function value captures a variable that refers to the
+// box is a cycle, which §37.8 allows never to be reclaimed.
 //
 // SAFETY — never handed a class instance. A class instance coerced to `Object`
 // (the #399 reference path) keeps its bare pointer: boxValue is NOT invoked, no
@@ -1146,6 +1148,10 @@ extern "C" int8_t bz_closure_is_disposed(void* c) {
 // Byte offset of the rc field inside the box cell (after the vtable word).
 static const int64_t BZ_BOX_RC_OFFSET = 8;
 
+// The box vtable's payload-owner slot, `void(void* box)` or null: past the six
+// slots every vtable has. `Emitter::kBoxPayloadOwnerSlot` must agree.
+static const int BZ_BOX_PAYLOAD_OWNER_SLOT = 6;
+
 extern "C" void bz_box_retain(void* b) {
     if (!b) return;
     int64_t* rcp = (int64_t*)((uint8_t*)b + BZ_BOX_RC_OFFSET);
@@ -1164,11 +1170,11 @@ extern "C" void bz_box_release(void* b) {
     // second free() below (see bz_refcount_overrelease_fail's comment).
     if (new_count < 0)
         bz_refcount_overrelease_fail("box");
-    // Last reference gone: free the box wrapper. The boxed value is a value type
-    // (a leaf — no owned sub-objects), so nothing else is freed; the single
-    // calloc'd cell is released exactly once. The box was proven non-escaping by
-    // codegen, so no other reference exists — no UAF, no double-free.
-    //
+    // Last reference gone: give back what the payload owns, then free the
+    // wrapper. Only a cell the runtime's own tests build has no vtable (#4547).
+    if (void** vtable = *(void***)b)
+        if (void* owner = vtable[BZ_BOX_PAYLOAD_OWNER_SLOT])
+            ((void (*)(void*))owner)(b);
     // §8.3 / #2058: a box whose default GetHashCode was called has an entry in
     // the identity-hash side-table; reap it BEFORE the free so the table tracks
     // live objects, not all-time allocations. The box pointer is still valid

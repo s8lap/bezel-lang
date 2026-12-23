@@ -9537,8 +9537,10 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
 // follows it.
 //
 //   What the cell holds: one reference to each `string` of the value in it,
-//   for as long as the cell exists. "Each string" is the `LeafReach::Every`
-//   walk of the element type's component plan, the same walk on both sides.
+//   for as long as the cell exists. "Each string" is the Aggregate walk of
+//   the element type's component plan, the walk a box uses too, and the same
+//   walk on both sides. (It would visit a function value as well, but none is
+//   ever sendable, §30.14.)
 //
 //   Who takes them: the encoder, always, whatever expression was sent. So
 //   `Send` and `SendAsync` take nothing from their argument: a sent local,
@@ -9610,8 +9612,8 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
             prefix + ".cell");
         builder_.CreateStore(item, cell);
         // fix #10880: the cell takes its references (the rule above).
-        emitPlanLeaves(cell, componentPlanOf(elemTy), RcKind::String,
-                       LeafOp::Retain, LeafReach::Every);
+        emitPlanLeaves(cell, componentPlanOf(elemTy), RcKind::Aggregate,
+                       LeafOp::Retain);
         return cell;
     }
     if (ity->isIntegerTy() && !ity->isIntegerTy(64)) {
@@ -9661,8 +9663,8 @@ llvm::Function* Emitter::channelCellFreer(const sema::TypeRef* elemTy) {
                            : decltype(savedBB->begin()){};
     currentFn_ = fn;
     builder_.SetInsertPoint(doBB);
-    emitPlanLeaves(cell, componentPlanOf(elemTy), RcKind::String,
-                   LeafOp::Release, LeafReach::Every);
+    emitPlanLeaves(cell, componentPlanOf(elemTy), RcKind::Aggregate,
+                   LeafOp::Release);
     b.SetInsertPoint(builder_.GetInsertBlock());
     b.CreateCall(freeFn(), {cell});
     b.CreateBr(retBB);

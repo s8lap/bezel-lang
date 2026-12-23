@@ -205,7 +205,7 @@ BEZEL_TEST(runtime_refcount_overrelease_4547, string_release_normal_last_drop_fr
 // ---------------------------------------------------------------------------
 BEZEL_TEST(runtime_refcount_overrelease_4547, box_release_negative_count_aborts_loudly) {
     ChildResult r = runChild([] {
-        void* box = std::calloc(1, kBoxCellSize);  // vtable=null (box_release never derefs it)
+        void* box = std::calloc(1, kBoxCellSize);  // vtable=null: a box that owns nothing (§28.9)
         setRc(box, kBoxRcOffset, 0);
         bz_box_release(box);
     });

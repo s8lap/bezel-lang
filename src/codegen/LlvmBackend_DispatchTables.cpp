@@ -2547,7 +2547,7 @@ void Emitter::declareVtables() {
     // has no descriptor registered), which would silently leave the four
     // heads undefined and the consumer-side declarations above unresolved
     // at link time.  The fallback below mints each head as a stub
-    // ExternalLinkage def with the canonical `kVirtualMethodsBase`-element
+    // ExternalLinkage def with the canonical `kBoxVTableSlots`-element
     // shape (slot [0] = `btd$spanbox`, slots [1..5] = null), no itmap or
     // itable — the discriminator's "not in table ⇒ string" gate only needs
     // the symbol's address, and the stub's null vtable slots are never
@@ -2593,9 +2593,9 @@ void Emitter::declareVtables() {
                 "bvt$spanbox$" + ownModName2 + "." + head;
             if (!module_->getNamedGlobal(stubVtName)) {
                 auto* stubArrTy = llvm::ArrayType::get(
-                    ptrTy(), kVirtualMethodsBase);
+                    ptrTy(), kBoxVTableSlots);
                 std::vector<llvm::Constant*> stubElems(
-                    kVirtualMethodsBase,
+                    kBoxVTableSlots,
                     llvm::ConstantPointerNull::get(ptrTy()));
                 stubElems[0] = stubDesc;
                 auto* stubGV = new llvm::GlobalVariable(
@@ -6949,13 +6949,22 @@ void Emitter::setupBoxDescriptors() {
         // Vtable (§8.6/§8.5 #417 + §9.6 #946): [0]=td, [1]=itmap$box$C,
         // [2]=Dispose (no-op), [3]=ToString (synthesized record/enum form, or
         // user override), [4]=Equals, [5]=GetHashCode (box defaults — see below).
-        std::vector<llvm::Constant*> elems(kVirtualMethodsBase,
+        std::vector<llvm::Constant*> elems(kBoxVTableSlots,
                                            llvm::ConstantPointerNull::get(
                                                ptrTy()));
         elems[0] = descArray_[ts];
         elems[1] = llvm::ConstantExpr::getPointerCast(boxItmapGV, ptrTy());
         if (builtinDisposeFn_) elems[2] = builtinDisposeFn_;
         elems[kToStringSlot] = boxToStringThunk(ts);
+        // §37.8: a generic declaration's boxes get theirs per instantiation
+        // (specializedBoxVtableFor).
+        if (ts->genericParams.empty()) {
+            auto boxed = std::make_unique<sema::TypeRef>();
+            boxed->kind = sema::TypeRef::Kind::Named;
+            boxed->declaration = const_cast<sema::TypeSymbol*>(ts);
+            elems[kBoxPayloadOwnerSlot] =
+                boxPayloadOwner(types_->adopt(std::move(boxed)));
+        }
         // §9.1 / §9.6 (#961): structural Equals / GetHashCode for boxed
         // records and enums so an Object-typed receiver gets value-semantics
         // equality (§9.1: field-by-field for records; underlying-integer for
@@ -7155,7 +7164,7 @@ void Emitter::setupBoxDescriptors() {
             if (llvm::GlobalVariable* itmap = buildPrimBoxItmap(p, nm))
                 itmapSlot = llvm::ConstantExpr::getPointerCast(itmap, ptrTy());
         }
-        std::vector<llvm::Constant*> vtElems(kVirtualMethodsBase,
+        std::vector<llvm::Constant*> vtElems(kBoxVTableSlots,
             llvm::ConstantPointerNull::get(ptrTy()));
         vtElems[0] = desc;
         vtElems[1] = itmapSlot;  // itmap (interfaces the primitive implements)
@@ -7164,7 +7173,7 @@ void Emitter::setupBoxDescriptors() {
         vtElems[3] = tostr;          // ToString
         vtElems[4] = eqThunk;        // Equals
         vtElems[5] = hashThunk;      // GetHashCode
-        auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
+        auto* vtTy = llvm::ArrayType::get(ptrTy(), kBoxVTableSlots);
         // #2301 (§8.6 / §2.8.3 rule 4): LinkOnceODR (matching the descriptor
         // above and the per-slot thunks — `builtinDisposeFn_`,
         // `primBox{ToString,Equals,Hash}Thunk`, and the empty itmap all now
@@ -7238,7 +7247,7 @@ void Emitter::setupBoxDescriptors() {
                 "itmap$box$valuebuiltin");
         }
         std::vector<llvm::Constant*> vtElems(
-            kVirtualMethodsBase, llvm::ConstantPointerNull::get(ptrTy()));
+            kBoxVTableSlots, llvm::ConstantPointerNull::get(ptrTy()));
         vtElems[0] = desc;                                        // type descriptor
         vtElems[1] = llvm::ConstantExpr::getPointerCast(vbEmptyItmap, ptrTy());
         if (builtinDisposeFn_)
@@ -7246,7 +7255,7 @@ void Emitter::setupBoxDescriptors() {
         vtElems[kToStringSlot]    = valueBuiltinBoxToStringThunk(nm);
         vtElems[kEqualsSlot]      = boxDefaultEqualsThunk();
         vtElems[kGetHashCodeSlot] = boxDefaultHashCodeThunk();
-        auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
+        auto* vtTy = llvm::ArrayType::get(ptrTy(), kBoxVTableSlots);
         // #2301 (§8.6 / §2.8.3 rule 4): LinkOnceODR — the value-builtin
         // box vtable is the twin of the primitive one. All six slots are
         // LinkOnceODR (the descriptor is the `ptd$<nm>` above; the
@@ -9782,7 +9791,7 @@ llvm::GlobalVariable* Emitter::ensureSpanBoxVtable(llvm::Type* elemTy,
         descArrTy, {boxDesc, llvm::ConstantPointerNull::get(ptrTy())}));
 
     // --- Build box vtable ---
-    std::vector<llvm::Constant*> vtElems(kVirtualMethodsBase,
+    std::vector<llvm::Constant*> vtElems(kBoxVTableSlots,
                                           llvm::ConstantPointerNull::get(ptrTy()));
     vtElems[0] = boxDesc;
     vtElems[1] = llvm::ConstantExpr::getPointerCast(itmapGV, ptrTy());
@@ -10103,7 +10112,7 @@ llvm::GlobalVariable* Emitter::ensureInlineArrayBoxVtable(
     }
 
     std::vector<llvm::Constant*> vtElems(
-        kVirtualMethodsBase, llvm::ConstantPointerNull::get(ptrTy()));
+        kBoxVTableSlots, llvm::ConstantPointerNull::get(ptrTy()));
     vtElems[0] = desc;
     vtElems[1] = llvm::ConstantExpr::getPointerCast(inlineArrayBoxItmap_,
                                                     ptrTy());
@@ -10112,7 +10121,8 @@ llvm::GlobalVariable* Emitter::ensureInlineArrayBoxVtable(
     vtElems[kToStringSlot]    = toStrFn;
     vtElems[kEqualsSlot]      = eqFn;
     vtElems[kGetHashCodeSlot] = hashFn;
-    auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
+    vtElems[kBoxPayloadOwnerSlot] = boxPayloadOwner(rt);
+    auto* vtTy = llvm::ArrayType::get(ptrTy(), kBoxVTableSlots);
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage,
@@ -10197,7 +10207,7 @@ llvm::GlobalVariable* Emitter::ensureUnitBoxVtable() {
     // is filled in at the end. `bz$uniteq` below needs to name it, and creating
     // it up front is the same device #2906 used in `specializedVtableFor` for
     // the same reason (a body that must refer to the vtable it will occupy).
-    auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
+    auto* vtTy = llvm::ArrayType::get(ptrTy(), kBoxVTableSlots);
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
         llvm::GlobalValue::InternalLinkage, /*Initializer=*/nullptr,
@@ -10280,7 +10290,7 @@ llvm::GlobalVariable* Emitter::ensureUnitBoxVtable() {
     }
 
     std::vector<llvm::Constant*> vtElems(
-        kVirtualMethodsBase, llvm::ConstantPointerNull::get(ptrTy()));
+        kBoxVTableSlots, llvm::ConstantPointerNull::get(ptrTy()));
     vtElems[0] = desc;
     vtElems[1] = llvm::ConstantExpr::getPointerCast(inlineArrayBoxItmap_,
                                                     ptrTy());
@@ -10621,7 +10631,7 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     // bodies differ only in the per-module helper thunks they name, and the
     // merged copy is the one both modules dispatch through — the same shape
     // the `td$<inst>` merge (#3359) already relies on.
-    auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
+    auto* vtTy = llvm::ArrayType::get(ptrTy(), kBoxVTableSlots);
     auto* vtGV = new llvm::GlobalVariable(
         *module_, vtTy, /*isConstant=*/true,
         llvm::GlobalValue::LinkOnceODRLinkage, /*Initializer=*/nullptr,
@@ -10740,7 +10750,7 @@ llvm::GlobalVariable* Emitter::ensureRangeBoxVtable(const sema::TypeRef* rt) {
     }
 
     std::vector<llvm::Constant*> vtElems(
-        kVirtualMethodsBase, llvm::ConstantPointerNull::get(ptrTy()));
+        kBoxVTableSlots, llvm::ConstantPointerNull::get(ptrTy()));
     vtElems[0] = desc;
     vtElems[1] = llvm::ConstantExpr::getPointerCast(rangeBoxItmap_,
                                                     ptrTy());
@@ -11183,6 +11193,7 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
         vtElems[kEqualsSlot] = boxRecordEqualsThunkFor(ts, args, readable);
     if (kGetHashCodeSlot < vtElems.size())
         vtElems[kGetHashCodeSlot] = boxRecordHashThunkFor(ts, args, readable);
+    vtElems[kBoxPayloadOwnerSlot] = boxPayloadOwner(rt);
     // fix #5068 (§9.1 / §14.1 / stdlib §2.9, v0.307): the same swap for the
     // `IEquatable<T>.Equals` itable slot when its witness is the synthesized
     // `Equals(T)`. The shared itmap's thunk (Pass C) was compiled against the
@@ -11261,6 +11272,42 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
 }
 
 // §8.6: the box vtable for a boxable value type.
+const sema::TypeRef* Emitter::boxedTypeOf(const sema::TypeRef* rt) {
+    rt = types_->substitute(rt, genericSubstSemaTy_);
+    if (!rt || !rt->nullable) return rt;
+    auto present = std::make_unique<sema::TypeRef>(*rt);
+    present->nullable = false;
+    return types_->adopt(std::move(present));
+}
+
+
+// §8.6 / §37.8 (v0.376): a box owns what its value owns. Its payload is a copy of the
+// value's bytes, so `boxValue` takes a reference of its own on every `string`
+// and function value in it, at any depth (`ComponentPlan::everyLeaf`), and this
+// thunk gives them back when the last reference to the box ends. Null when the
+// value holds none. Built once per type and module.
+llvm::Constant* Emitter::boxPayloadOwner(const sema::TypeRef* rt) {
+    const sema::TypeRef* boxed = boxedTypeOf(rt);
+    const ComponentPlan plan = componentPlanOf(boxed);
+    if (!plan.everyLeaf) return llvm::ConstantPointerNull::get(ptrTy());
+    const std::string name =
+        "bz$boxown$" + type_identity::typeIdentitySpelling(boxed);
+    if (llvm::Function* fn = module_->getFunction(name)) return fn;
+    auto* fn = llvm::Function::Create(
+        llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_), {ptrTy()},
+                                /*isVarArg=*/false),
+        llvm::Function::InternalLinkage, name, module_.get());
+    auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
+    ThunkScope scope(currentFn_, builder_, fn, entry);
+    ThunkUnwindIsolation unwindIso(*this);
+    llvm::Value* payload = builder_.CreateGEP(
+        ptrTy(), fn->getArg(0), {builder_.getInt32(2)}, "box.valptr");
+    emitPlanLeaves(payload, plan, RcKind::Aggregate, LeafOp::Release);
+    builder_.CreateRetVoid();
+    return fn;
+}
+
+
 llvm::GlobalVariable* Emitter::boxVtableFor(const sema::TypeRef* rt) {
     if (!rt) return nullptr;
     using K = sema::TypeRef::Kind;

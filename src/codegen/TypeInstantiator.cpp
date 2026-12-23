@@ -22,9 +22,12 @@ const sema::TypeRef* TypeInstantiator::substitute(
     if (!t || map.empty()) return t;
     if (t->kind == sema::TypeRef::Kind::Named) {
         if (!t->declaration) {
-            // A bare parameter placeholder — resolve by head name.
+            // A bare parameter placeholder — resolve by head name, unless the
+            // resolver recorded that this spelling names a type: a built-in
+            // `Guid` declared outside `class Box<Guid>` is not Box's parameter
+            // (§14.1, fix #8174).
             std::string_view head = t->headName();
-            if (!head.empty()) {
+            if (!head.empty() && !t->isResolvedNonTypeParam()) {
                 auto it = map.find(head);
                 if (it != map.end() && it->second) {
                     // Preserve `T?` nullability of the placeholder occurrence.

@@ -6550,12 +6550,13 @@ private:
         std::unordered_set<const sema::TypeRef*>& path);
     // The copy (Retain) or the release (Release) of the `k` leaves of the
     // aggregate at ADDRESS `addr`, as the plan's reach for `k` says
-    // (`stringReach` for String, `closureReach` for Closure). A choice is
-    // walked on its active case. `reach` widens the walk (see `LeafReach`):
+    // (`stringReach` for String, `closureReach` for Closure). With `k`
+    // Aggregate it visits EVERY managed leaf, of either kind (`everyLeaf`):
+    // what a box (§8.6) and a channel's item cell (§30.15) own, asked by each
+    // for both its copy and its release. A choice is walked on its active
+    // case. `reach` widens a String walk (see `LeafReach`):
     // NullableStringSlots (fix #10221) also releases an inline array of
-    // `string?`, asked only by a local's own scope-end release; Every visits
-    // every `string` the value holds, asked by a channel's item cell for both
-    // its copy and its release (fix #10880).
+    // `string?`, asked only by a local's own scope-end release.
     //
     // Today the COPY is called at these positions (design note 1.6 item 10):
     // a record element of an `Array` (`arrayEmbeddedStringThunk`, and the
@@ -9088,6 +9089,8 @@ private:
     // type-erased shape fallback. A non-generic record (empty subst, or a
     // declared type that is not a bound param) keeps its declared type unchanged.
     const sema::TypeRef* recordMemberTypeResolved(const sema::Symbol* m);
+    // The member's type as declared, here or in the exporting module.
+    const sema::TypeRef* recordMemberTypeWritten(const sema::Symbol* m);
 
     // issue #460 / #462 / §14.1: a save/restore guard that installs the
     // type-parameter substitution for a CONCRETE generic-record instantiation
@@ -10602,6 +10605,18 @@ private:
     static constexpr unsigned kEqualsSlot       = 4u;
     static constexpr unsigned kGetHashCodeSlot  = 5u;
     static constexpr unsigned kVirtualMethodsBase = 6u;
+    // A box vtable (§8.6) has the same prefix and one more slot: the thunk
+    // `void(ptr box)` that gives back what the box owns, or null when its value
+    // holds nothing runtime-managed. `bz_box_release` calls it on the last
+    // release; `BZ_BOX_PAYLOAD_OWNER_SLOT` in the runtime must agree. A box
+    // has no user virtuals, so the slot is not one of theirs.
+    static constexpr unsigned kBoxPayloadOwnerSlot = kVirtualMethodsBase;
+    static constexpr unsigned kBoxVTableSlots = kBoxPayloadOwnerSlot + 1;
+    // The payload-owner slot of a box of `rt` (§37.8).
+    llvm::Constant* boxPayloadOwner(const sema::TypeRef* rt);
+    // The type a box of an `rt` value holds (§8.6): `rt` under the active
+    // substitution, at any depth, without its nullable wrapper.
+    const sema::TypeRef* boxedTypeOf(const sema::TypeRef* rt);
 
     // §8.5 / §8.6 (#417): emit (once) a ToString thunk `ptr(ptr this)` for a
     // CLASS — the user override if present (walking the class chain), else a
