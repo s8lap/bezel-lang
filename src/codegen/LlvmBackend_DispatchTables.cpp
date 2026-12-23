@@ -3,6 +3,7 @@
 // descriptors and thunks of boxed values.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EventFaceDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -17,6 +18,20 @@ namespace bezel::codegen {
 // name for a boxable value-builtin (DateTime/…) by spelling; used by
 // descriptorForPatternName above its definition.
 static const char* valueBuiltinBoxNameStr(std::string_view n);
+
+// The type arguments of the instantiation of `ts` that `subst` describes, in
+// declaration order. Empty when one is missing.
+static std::vector<sema::TypeRef*> typeArgsUnder(
+    const sema::TypeSymbol* ts,
+    const std::unordered_map<std::string_view, const sema::TypeRef*>& subst) {
+    std::vector<sema::TypeRef*> args;
+    for (std::string_view name : sema::genericParamNames(ts)) {
+        auto it = subst.find(name);
+        if (it == subst.end() || !it->second) return {};
+        args.push_back(const_cast<sema::TypeRef*>(it->second));
+    }
+    return args;
+}
 
 void Emitter::buildVtable(const sema::TypeSymbol* t) {
     if (vtableMethods_.count(t)) return;
@@ -2350,6 +2365,14 @@ void Emitter::declareVtables() {
             itmapElems.push_back(
                 llvm::ConstantExpr::getPointerCast(agentItab, ptrTy()));
         }
+        // fix #10938 (§11.2, stdlib §6.5, v0.368): the event faces it lists.
+        event_face::appendItables(
+            *module_, ctx_, ts, /*args=*/{}, /*suffix=*/"",
+            [&](sema::MethodSymbol* m) -> llvm::Constant* {
+                auto fit = methodFns_.find(m);
+                return fit == methodFns_.end() ? nullptr : fit->second;
+            },
+            itmapElems);
         // Null terminator.
         itmapElems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
         auto* itmapArrTy = llvm::ArrayType::get(ptrTy(), itmapElems.size());
@@ -4096,6 +4119,23 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 llvm::ConstantExpr::getPointerCast(itabGV, ptrTy()));
         }
     }
+    // fix #10938 (§14.1, §2.5, stdlib §6.5, v0.368): the event faces. The
+    // exporter's body serves only an instantiation with its layout.
+    event_face::appendItables(
+        *module_, ctx_, ts, typeArgsUnder(ts, genericSubstSemaTy_), suffix,
+        [&](sema::MethodSymbol* m) -> llvm::Constant* {
+            llvm::FunctionType* fty = methodFnType(m);
+            CallableInfo ci;
+            // SEAM-ACCESSOR: decl-PRESENCE test, did the loader rebuild a body.
+            if (dynamic_cast<const ast::MethodDecl*>(m->decl) && fty &&
+                callableInfo(m, ci))
+                return buildSpecializedMethodFn(
+                    m, ci, {fty->param_begin(), fty->param_end()});
+            auto fit = methodFns_.find(m);
+            return importedLayoutMoves || fit == methodFns_.end() ? nullptr
+                                                                  : fit->second;
+        },
+        itmapElems);
     itmapElems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
     auto* itmapArrTy = llvm::ArrayType::get(ptrTy(), itmapElems.size());
     // fix #3543: see the itab$ sibling comment above for the rationale. The
@@ -4469,6 +4509,10 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
             if (needsSpecItable) break;
         }
     }
+
+    // fix #10938 (§14.1, stdlib §6.5): and for a class that lists an event
+    // face, whose `Subscribe` is compiled for the instantiation.
+    if (event_face::listsAny(ts)) needsSpecItable = true;
 
     // fix #2928: (b) is ALSO required when an interface PROPERTY / INDEXER
     // accessor slot holds an accessor compiled against a layout this
@@ -5257,6 +5301,18 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                     llvm::ConstantExpr::getPointerCast(newItabGV, ptrTy()));
             }
         }
+        // fix #10938 (§14.1, stdlib §6.5, v0.368): the event faces, at this
+        // instantiation.
+        event_face::appendItables(
+            *module_, ctx_, ts, typeArgsUnder(ts, genericSubstSemaTy_), suffix,
+            [&](sema::MethodSymbol* m) -> llvm::Constant* {
+                llvm::FunctionType* fty = methodFnType(m);
+                CallableInfo ci;
+                if (!fty || !callableInfo(m, ci)) return nullptr;
+                return buildSpecializedMethodFn(
+                    m, ci, {fty->param_begin(), fty->param_end()});
+            },
+            newItmapElems);
         newItmapElems.push_back(llvm::ConstantPointerNull::get(ptrTy()));
         auto* newItmapArrTy =
             llvm::ArrayType::get(ptrTy(), newItmapElems.size());

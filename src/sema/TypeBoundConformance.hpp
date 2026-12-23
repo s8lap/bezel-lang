@@ -453,6 +453,23 @@ MethodSymbol* builtinIfaceMethodWitness(SemaContext& ctx,
                                         std::string_view member,
                                         std::size_t arity);
 
+// fix #10938 (§11.1, §11.2, v0.368): one instantiation of a built-in interface
+// that a type lists, and the method of the type that implements the member
+// there.
+struct BuiltinIfaceWitness {
+    const TypeRef* listed;
+    MethodSymbol* method;
+};
+
+// The witnesses of `iface`'s method `member` for the user type `decl` at
+// `args`, one for each instantiation of `iface` that the type or a base of it
+// lists, the type's own first. A type may list an interface at several
+// instantiations (§11.1), and §11.2 matches each on its own. A witness may be
+// abstract.
+std::vector<BuiltinIfaceWitness> builtinIfaceMethodWitnesses(
+    SemaContext& ctx, const TypeSymbol* decl, const std::vector<TypeRef*>& args,
+    std::string_view iface, std::string_view member, std::size_t arity);
+
 // fix #10486 / #10564 (spec §14.2 *Interface conformance* rule 5, stdlib §2.8
 // / §2.9 / §2.19 / §9, v0.361): does this PRIMITIVE type argument conform to
 // this STDLIB-PROVIDED interface bound — `IComparable<Q>` / `IEquatable<Q>`

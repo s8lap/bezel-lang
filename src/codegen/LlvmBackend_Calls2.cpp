@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EventFaceDispatch.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -8341,10 +8342,59 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
     // es == null: the target is not a direct event access. Its static type
     // determines the dispatch.
     const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+    // fix #10938 (§11.2, stdlib §6.5, v0.368): `Subscribe` on a value of an
+    // event face runs the member of the object the value holds. A user class
+    // that lists the face has its own `Subscribe` in its itmap
+    // (EventFaceDispatch.hpp); it borrows the handler, as any `scoped`
+    // parameter does. Otherwise the object is a stdlib source, which keeps the
+    // handler and so takes a reference of its own.
+    auto subscribeOnFace = [&](llvm::Value* obj, llvm::Value* closure) {
+        const std::string head(recvTy->headName());
+        llvm::Value* key = event_face::sharedKey(*module_, head);
+        sema::TypeRef face = *recvTy;
+        for (sema::TypeRef*& arg : face.genericArgs)
+            arg = const_cast<sema::TypeRef*>(
+                types_->substitute(arg, genericSubstSemaTy_));
+        llvm::Value* instKey = event_face::instanceKey(*module_, &face);
+        if (!instKey) instKey = key;
+        llvm::Value* vptr = builder_.CreateLoad(ptrTy(), obj, "face.vptr");
+        llvm::Value* itmap = builder_.CreateLoad(
+            ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}),
+            "face.itmap");
+        llvm::Value* itab = builder_.CreateCall(
+            runtime_.declare("bz_itable_lookup_inst", ptrTy(),
+                             {ptrTy(), ptrTy(), ptrTy()}),
+            {itmap, instKey, key}, "face.itab");
+        auto* userBB = llvm::BasicBlock::Create(llvm_, "face.user", currentFn_);
+        auto* srcBB = llvm::BasicBlock::Create(llvm_, "face.source", currentFn_);
+        auto* joinBB = llvm::BasicBlock::Create(llvm_, "face.join", currentFn_);
+        builder_.CreateCondBr(builder_.CreateIsNull(itab), srcBB, userBB);
+
+        builder_.SetInsertPoint(userBB);
+        llvm::Value* own = builder_.CreateCall(
+            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
+            builder_.CreateLoad(ptrTy(), itab, "face.fn"), {obj, closure});
+        emitPendingCheck();
+        llvm::BasicBlock* userEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(joinBB);
+
+        builder_.SetInsertPoint(srcBB);
+        // fix #9056 / #9543: see retainForwardedScopedHandler.
+        retainForwardedScopedHandler(call.args[0].value.get(), closure);
+        llvm::Value* sub = builder_.CreateCall(
+            runtime_.declare("bz_event_subscribe", ptrTy(), {ptrTy(), ptrTy()}),
+            {obj, closure});
+        llvm::BasicBlock* srcEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(joinBB);
+
+        builder_.SetInsertPoint(joinBB);
+        llvm::PHINode* result = builder_.CreatePHI(ptrTy(), 2, "subscription");
+        result->addIncoming(own, userEnd);
+        result->addIncoming(sub, srcEnd);
+        return static_cast<llvm::Value*>(result);
+    };
     // §24 (#747): `.Subscribe` on a STORED IEvent<T>/IAsyncEvent<T> value
-    // (`var ev := s.Happened; ev.Subscribe(h)`). IEvent<T> has no itable, but
-    // its runtime value IS the bz_event_source_t* (via the event-as-value
-    // read), so dispatch directly to bz_event_subscribe. The payload is the
+    // (`var ev := s.Happened; ev.Subscribe(h)`). The payload is the
     // receiver type's genericArgs[0] (the upcast type, variance-safe per §12.9).
     // Add/Remove/Raise are NOT on the IEvent<T> interface (§24) and stay
     // rejected (no IEvent member-dispatch block admits them).
@@ -8373,13 +8423,7 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
         // using-var local).
         if (dynamic_cast<const ast::LambdaExpr*>(call.args[0].value.get()))
             consumeLastLambdaCapturedCells();
-        // fix #9056: the storing sink takes its own +1 on a forwarded
-        // `scoped` formal (see retainForwardedScopedHandler).
-        retainForwardedScopedHandler(call.args[0].value.get(), closure);
-        auto* subFn =
-            runtime_.declare("bz_event_subscribe", ptrTy(), {ptrTy(), ptrTy()});
-        return std::optional<llvm::Value*>(
-            builder_.CreateCall(subFn, {src, closure}, "subscription"));
+        return std::optional<llvm::Value*>(subscribeOnFace(src, closure));
     }
     // fix #4901 / stdlib §6.5 (v0.307): `.Subscribe` on a STORED
     // ISharedEvent<T> value — the cross-domain publication point's public,
@@ -8442,11 +8486,7 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
         // consume is a harmless no-op.
         if (dynamic_cast<const ast::LambdaExpr*>(call.args[0].value.get()))
             consumeLastLambdaCapturedCells();
-        if (protoUniformFn()) refs_->emitClosureRetain(closure);  // #9543
-        auto* subFn =
-            runtime_.declare("bz_event_subscribe", ptrTy(), {ptrTy(), ptrTy()});
-        return std::optional<llvm::Value*>(
-            builder_.CreateCall(subFn, {src, closure}, "subscription"));
+        return std::optional<llvm::Value*>(subscribeOnFace(src, closure));
     }
     // §6.5 / §24 (#1610): a value held in a local/param/field of static type
     // EventSource<T>/AsyncEventSource<T>. Its runtime value is the same

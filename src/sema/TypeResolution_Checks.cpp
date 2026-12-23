@@ -15864,12 +15864,15 @@ static bool memberIsAbstractDeclaration(const MemberSymbol* m) {
 //   "Name"        — a declaration-less named type (`Task`, `Subscription`,
 //                   `IEnumerator`, `CancellationToken`, …).
 //   "Name<Arg>"   — a declaration-less named type with ONE argument.
+//   "(Arg)->Ret"  — a function type with ONE parameter, for §6.5's handlers.
 struct BuiltinIfaceType {
-    enum class Kind : unsigned char { None, Unit, Primitive, Named, TypeArg };
+    enum class Kind : unsigned char {
+        None, Unit, Primitive, Named, TypeArg, Function
+    };
     Kind kind = Kind::None;
     PrimitiveType primitive = PrimitiveType::None;
-    std::string_view name;   // Named: the head's name
-    std::string_view arg;    // Named: the ONE argument's spelling
+    std::string_view name;   // Named: the head's name; Function: the return
+    std::string_view arg;    // Named, Function: the ONE argument's spelling
     int typeArgIndex = -1;    // TypeArg: the interface's type-argument index
 };
 
@@ -15907,6 +15910,13 @@ static BuiltinIfaceType parseBuiltinIfaceType(std::string_view spec) {
     if (p != PrimitiveType::None) {
         t.kind = BuiltinIfaceType::Kind::Primitive;
         t.primitive = p;
+        return t;
+    }
+    const std::size_t arrow = spec.find(")->");
+    if (spec[0] == '(' && arrow != std::string_view::npos) {
+        t.kind = BuiltinIfaceType::Kind::Function;
+        t.arg = spec.substr(1, arrow - 1);
+        t.name = spec.substr(arrow + 3);
         return t;
     }
     const std::size_t lt = spec.find('<');
@@ -16014,6 +16024,27 @@ static BuiltinIfaceExpected builtinIfaceExpectedOf(
             ref->declaration = actual->declaration;
             ref->importedName = expected.name;
             if (argRef) ref->genericArgs.push_back(argRef);
+            out.ref = ref;
+            return out;
+        }
+        case BuiltinIfaceType::Kind::Function: {
+            if (!actual || actual->kind != TypeRef::Kind::Function ||
+                actual->funcParams.size() != 1) {
+                out.mismatch = true;
+                return out;
+            }
+            const BuiltinIfaceExpected param = builtinIfaceExpectedOf(
+                ctx, parseBuiltinIfaceType(expected.arg), subst,
+                actual->funcParams[0].type);
+            const BuiltinIfaceExpected ret = builtinIfaceExpectedOf(
+                ctx, parseBuiltinIfaceType(expected.name), subst,
+                actual->funcReturn);
+            out.mismatch = param.mismatch || ret.mismatch;
+            if (out.mismatch || !param.ref || !ret.ref) return out;
+            TypeRef* ref = ctx.makeTypeRef();
+            ref->kind = TypeRef::Kind::Function;
+            ref->funcParams.push_back({{}, {}, param.ref});
+            ref->funcReturn = ret.ref;
             out.ref = ref;
             return out;
         }
@@ -16175,11 +16206,20 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
         if (expected.mismatch) return false;
         if (!expected.ref) continue;  // NO OPINION
         // §11.2's ONE parameter-type comparison — the house's own rule, with
-        // its `T -> T?` widening admitted for EVERY declared type.
-        if (!cmp.parameterTypesMatch(expected.ref, ptInst,
-                                     /*im=*/nullptr, /*impl=*/nullptr,
-                                     /*interfaceSubstEmpty=*/subst.empty()))
+        // its `T -> T?` widening admitted for EVERY declared type. A function
+        // type is compared part by part, as a function-typed return is.
+        if (expected.ref->kind == TypeRef::Kind::Function) {
+            TypeRef bare = *ptInst;
+            bare.nullable = false;
+            if (!cmp.returnTypesMatch(expected.ref, &bare, /*im=*/nullptr,
+                                      /*impl=*/nullptr))
+                return false;
+        } else if (!cmp.parameterTypesMatch(
+                       expected.ref, ptInst,
+                       /*im=*/nullptr, /*impl=*/nullptr,
+                       /*interfaceSubstEmpty=*/subst.empty())) {
             return false;
+        }
         if (viaWidening && ptInst->nullable && !expected.ref->nullable)
             *viaWidening = true;
     }
@@ -16573,6 +16613,30 @@ MethodSymbol* builtinIfaceMethodWitness(SemaContext& ctx,
         }
     }
     return nullptr;
+}
+
+// fix #10938 (§11.1, §11.2, v0.368): see sema/TypeBoundConformance.hpp.
+std::vector<BuiltinIfaceWitness> builtinIfaceMethodWitnesses(
+    SemaContext& ctx, const TypeSymbol* decl, const std::vector<TypeRef*>& args,
+    std::string_view iface, std::string_view member, std::size_t arity) {
+    std::vector<BuiltinIfaceWitness> out;
+    std::vector<const TypeRef*> listed;
+    collectCandidateBuiltinBases(ctx, decl, args, listed);
+    for (const TypeRef* head : listed) {
+        if (namedLeafName(head) != iface) continue;
+        std::vector<CollectedBuiltinIfaceMember> declared;
+        collectBuiltinIfaceMembers(iface, head->genericArgs, declared);
+        for (const CollectedBuiltinIfaceMember& m : declared) {
+            if (m.member->isProperty || m.member->member != member ||
+                m.member->arity != arity)
+                continue;
+            if (auto* ms = dynamic_cast<MethodSymbol*>(
+                    candidateOrBaseDeclaresMember(ctx, decl, args, m,
+                                                  /*skipAbstract=*/false)))
+                out.push_back(BuiltinIfaceWitness{head, ms});
+        }
+    }
+    return out;
 }
 
 // fix #10541 (spec §11.2 / §12.5 / §14.2 rule 1, v0.363): does the class —

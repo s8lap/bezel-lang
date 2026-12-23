@@ -265,10 +265,10 @@ constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     {"IOwningList", "Insert", 2, false, "int,T0", "unit"},
     // §5 — the LINQ grouping and ordering interfaces.
     {"IGrouping", "Key", 0, true, "", "T0"},
-    // §6.5 — the event faces.
-    {"IEvent", "Subscribe", 1, false, "", "Subscription"},
-    {"IAsyncEvent", "Subscribe", 1, false, "", "Subscription"},
-    {"ISharedEvent", "Subscribe", 1, false, "", "Subscription"},
+    // §6.5 — the event faces. `(T0)->unit` spells the handler `(T) -> ()`.
+    {"IEvent", "Subscribe", 1, false, "(T0)->unit", "Subscription"},
+    {"IAsyncEvent", "Subscribe", 1, false, "(T0)->Task", "Subscription"},
+    {"ISharedEvent", "Subscribe", 1, false, "(T0)->unit", "Subscription"},
 }};
 
 // fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 /

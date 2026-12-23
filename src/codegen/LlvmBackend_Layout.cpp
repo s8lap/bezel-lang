@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EventFaceDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -2504,6 +2505,33 @@ void Emitter::patchConcreteDerivedGenericBaseItables() {
         if (changed)
             gv->setInitializer(llvm::ConstantArray::get(init->getType(), elems));
     }
+
+    // fix #10938 (§14.1, stdlib §6.5, v0.368): the same for an event face the
+    // class lists through a generic base.
+    std::vector<const sema::TypeSymbol*> faceClasses;
+    for (const auto& [ts, gv] : vtables_)
+        if (ts && gv && gv->hasInitializer() && ts->genericParams.empty() &&
+            ts->kind == ast::TypeDeclKind::Class && !ctx_.isImported(ts) &&
+            event_face::listsAny(ts))
+            faceClasses.push_back(ts);
+    std::sort(faceClasses.begin(), faceClasses.end(),
+              [&](const sema::TypeSymbol* a, const sema::TypeSymbol* b) {
+                  return vtables_[a]->getName() < vtables_[b]->getName();
+              });
+    for (const sema::TypeSymbol* ts : faceClasses)
+        event_face::patchItables(
+            *module_, ctx_, ts,
+            [&](sema::MethodSymbol* m) -> llvm::Constant* {
+                if (!installAncestorSubst(ts, m->parent)) return nullptr;
+                llvm::FunctionType* fty = methodFnType(m);
+                CallableInfo ci;
+                llvm::Function* spec = nullptr;
+                if (fty && callableInfo(m, ci))
+                    spec = buildSpecializedMethodFn(
+                        m, ci, {fty->param_begin(), fty->param_end()});
+                restore();
+                return spec;
+            });
 }
 
 
