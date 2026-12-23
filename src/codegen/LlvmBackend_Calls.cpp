@@ -4568,6 +4568,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // The materialized-array temp to free before the terminal returns its
     // result (null unless we materialized a lazy receiver above).
     llvm::Value* lazyTempArr = nullptr;
+    // lazyTempArr holds `DictionaryEntry<string, V>` values and a reference
+    // to the key of each.
+    bool lazyTempOwnsEntryKeys = false;
+    llvm::AllocaInst* lazyTempUnwindSlot = nullptr;
     // fix #7170 / #7215: set when lazyTempArr's free was moved to the K8
     // boundary (the string-element snapshot below) — freeLazyTemp emits nothing.
     bool lazyTempAtK8 = false;
@@ -4722,27 +4726,35 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // co-owning drain takes each Key's reference before that dispose, and
         // `freeLazyTemp`'s `bz_array_free` discharges it after the fold — the
         // same pairing (and the same predicate) as the `ToArray` snapshot in
-        // `lowerToLazyEnumerator`'s callers (fix #6550).
-        bool dictEntryStrKey = false;
-        if (dictRecvTerm && elemRef &&
-            elemRef->kind == sema::TypeRef::Kind::Named &&
-            builtinTypeName(elemRef) == "DictionaryEntry" &&
-            elemRef->genericArgs.size() >= 2 && elemRef->genericArgs[0]) {
-            const sema::TypeRef* keyTy =
-                resolveTypeParamRef(elemRef->genericArgs[0]);
-            dictEntryStrKey =
-                keyTy->kind == sema::TypeRef::Kind::Primitive &&
-                keyTy->primitive == sema::PrimitiveType::String;
-        }
+        // `lowerToLazyEnumerator`'s callers (fix #6550). The entries may as
+        // well come through a chain (`d.Where(p).First()`).
+        lazyTempOwnsEntryKeys = snapshotOwnsEntryKeys(elemRef);
         int64_t esz = isStringRecvTerm ? 4 : collectionElemSize(recvTy);
-        auto* toArr = runtime_.declare(dictEntryStrKey
+        auto* toArr = runtime_.declare(lazyTempOwnsEntryKeys
                                            ? "bz_lazy_to_array_str_dict_keys"
                                            : "bz_lazy_to_array",
                                        ptrTy(), {ptrTy(), i64()});
         recv = builder_.CreateCall(toArr, {lazy, builder_.getInt64(esz)},
                                    "linq.term.mat");
-        if (dictEntryStrKey) emitStringDeathTrackingCtor();
+        if (lazyTempOwnsEntryKeys) emitStringDeathTrackingCtor();
         lazyTempArr = recv;
+        // Give the snapshot back on the exception edge: a collection cleanup in
+        // the current scope that the normal edge skips.
+        auto registerSnapshotUnwind = [&]() -> llvm::AllocaInst* {
+            llvm::AllocaInst* slot = allocCleanupSlot();
+            builder_.CreateStore(recv, slot);
+            Disposal coll = buildCollectionTempDisposal(
+                slot, elementArrayTypeRef(elemRef));
+            coll.unwindOnly = false;
+            coll.dynamicDispose = false;
+            coll.releaseOnUnwindOnly = true;
+            disposeStack_.back().push_back(coll);
+            return slot;
+        };
+        // §37.5 (v0.376): a terminal that throws (`Single` over two entries)
+        // leaves before `freeLazyTemp`.
+        if (lazyTempOwnsEntryKeys && !disposeStack_.empty() && currentFn_)
+            lazyTempUnwindSlot = registerSnapshotUnwind();
         // fix #7170 / #7215 (§28.3 K8.1, stdlib §5, §28.9, v0.361): a terminal
         // that hands one `string` ELEMENT out of the snapshot (`First`,
         // `Last`, `ElementAt`, `Min`, `Aggregate`, …) returns it as a borrow
@@ -4763,7 +4775,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // (ownResultsIfString) and its snapshot CO-OWNED, so the element-out
         // terminal's snapshot has to live past the consumer's take of the
         // element exactly as the non-nullable one does.
-        if (!dictEntryStrKey && !isStringRecvTerm && elemRef &&
+        if (!lazyTempOwnsEntryKeys && !isStringRecvTerm && elemRef &&
             isStringTypeRef(resolveTypeParamRef(elemRef))) {
             const sema::TypeRef* callTy = ctx_.exprType(call);
             // fix #10141 (§28.3 K8.1, §28.9, stdlib §5, v0.361): a
@@ -4783,25 +4795,17 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             if (callTy && callTy->kind == sema::TypeRef::Kind::Primitive &&
                 callTy->primitive == sema::PrimitiveType::String &&
                 !disposeStack_.empty() && currentFn_) {
-                llvm::AllocaInst* slot = allocCleanupSlot();
                 // The `Array<string>` slot pair: a reference per element,
                 // given back by the collection free's string-element
                 // disposer (buildCollectionTempDisposal).
                 auto* rf = runtime_.declare("bz_array_retain_strings",
                                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
                 builder_.CreateCall(rf, {recv});
-                builder_.CreateStore(recv, slot);
                 // The registerFreshOwnedVtablelessBuiltinReceiverTempK8
                 // collection shape: skipped on the normal edge (the K8 flush
                 // frees it, found by its slot), fired on the exception edge.
-                Disposal coll = buildCollectionTempDisposal(
-                    slot, elementArrayTypeRef(elemRef));
-                coll.unwindOnly = false;
-                coll.dynamicDispose = false;
-                coll.releaseOnUnwindOnly = true;
-                disposeStack_.back().push_back(coll);
-                k8RecvTemps_.push_back(
-                    K8RecvTemp{slot, currentFn_, std::string("Array")});
+                k8RecvTemps_.push_back(K8RecvTemp{
+                    registerSnapshotUnwind(), currentFn_, std::string("Array")});
                 lazyTempAtK8 = true;
             } else if (callTy &&
                        callTy->kind == sema::TypeRef::Kind::Primitive &&
@@ -4936,10 +4940,27 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateCall(gfree, {lazyTempArr});
             }
         }
+        if (lazyTempUnwindSlot)
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                 lazyTempUnwindSlot);
         auto* fn = runtime_.declare("bz_array_free", llvm::Type::getVoidTy(llvm_),
                                     {ptrTy(), ptrTy()});
         builder_.CreateCall(fn,
             {lazyTempArr, llvm::ConstantPointerNull::get(ptrTy())});
+    };
+
+    // §41.1 *The element slot policy* (v0.376): the entry that a terminal hands
+    // out holds a reference of its own to its key; the snapshot gives its own
+    // back when it is freed. `result` is the entry, or the `T?` around it (a
+    // null `T?` holds a null key).
+    auto keepEntryKey = [&](llvm::Value* result) {
+        if (!lazyTempOwnsEntryKeys) return;
+        if (!result->getType()->getStructElementType(0)->isPointerTy())
+            result = builder_.CreateExtractValue(result, {1u}, "entry.out");
+        refs_->emitRetainValue(
+            builder_.CreateExtractValue(result, {0u}, "entry.out.key"),
+            RcKind::String, ctx_.primitiveTypeRef(sema::PrimitiveType::String),
+            fullExprLoc_);
     };
 
     // #1004 / stdlib §5 / §3 / §28: free the INPUT array of a copy-form
@@ -6896,9 +6917,12 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             builder_.CreateBr(condBB);
             builder_.SetInsertPoint(endBB);
             if (relCl) refs_->emitClosureRelease(foldCl);  // #422: inline-lambda transient
+            llvm::Value* result = builder_.CreateLoad(accTy, accSlot, "agg.r");
+            // The accumulator may be one of the snapshot's entries.
+            if (snapshotOwnsEntryKeys(ctx_.exprType(call))) keepEntryKey(result);
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
-            return builder_.CreateLoad(accTy, accSlot, "agg.r");
+            return result;
         }
         // per §5/§5.1 LINQ: .Average(fn: (T)->numeric): double  /  .Average(): double
         // — eager. Accumulate each element (or selector result) as a double and
@@ -9666,6 +9690,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 builder_.CreateLoad(i1(), foundSlot));
             emitGuardThrow(notFound, "InvalidOperationException");
             llvm::Value* fstv = builder_.CreateLoad(elemTy, resultSlot, "fst.r");
+            keepEntryKey(fstv);
             freeLazyTemp();  // FINDING [5]: release materialized lazy snapshot
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return fstv;
@@ -9714,6 +9739,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* notFound = builder_.CreateNot(builder_.CreateLoad(i1(), foundSlot));
             emitGuardThrow(notFound, "InvalidOperationException");
             llvm::Value* lstv = builder_.CreateLoad(elemTy, resultSlot, "lstp.r");
+            keepEntryKey(lstv);
             freeLazyTemp();
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return lstv;
@@ -9775,6 +9801,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             llvm::Value* notOne = builder_.CreateICmpNE(finalCnt, builder_.getInt32(1));
             emitGuardThrow(notOne, "InvalidOperationException");
             llvm::Value* sglv = builder_.CreateLoad(elemTy, resultSlot, "sgl.r");
+            keepEntryKey(sglv);
             freeLazyTemp();
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return sglv;
@@ -9863,6 +9890,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 resultV = builder_.CreateSelect(notFound,
                     llvm::Constant::getNullValue(elemTy), loadedV, "lon.ptr");
             }
+            keepEntryKey(resultV);
             freeLazyTemp();
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return resultV;
@@ -9906,6 +9934,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 noteFnSlotLentRead(fstv, getCall);
             // #1930: over a bare GroupBy this returns a live grouping — keep it,
             // free its siblings + the array spine (else free the borrow snapshot).
+            keepEntryKey(fstv);
             freeLazyTemp(keepGroupByGrouping ? fstv : nullptr);
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return fstv;
@@ -9926,6 +9955,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // #10584 (§28.9 / §28.11, v0.361): see the `First` arm above.
             if (esz == 8 && isSeqObjFnSlotPaired(recvTy))
                 noteFnSlotLentRead(lstv, getCall);
+            keepEntryKey(lstv);
             freeLazyTemp(keepGroupByGrouping ? lstv : nullptr);  // #1930: keep the returned grouping
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return lstv;
@@ -9947,6 +9977,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                            {ptrTy(), i64(), ptrTy(), i64()});
             builder_.CreateCall(getFn, {recv, idx, out, builder_.getInt64(esz)});
             llvm::Value* eav = builder_.CreateLoad(retTy, out, "elemat.r");
+            keepEntryKey(eav);
             freeLazyTemp(keepGroupByGrouping ? eav : nullptr);  // #1930: keep the returned grouping
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return eav;
@@ -10078,6 +10109,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::ConstantInt::get(nullablePrimHasValTy(), 1), loadBB);
                 hvPhi->addIncoming(
                     llvm::ConstantInt::get(nullablePrimHasValTy(), 0), preBB);
+                keepEntryKey(valPhi);
                 // Free AFTER the PHI nodes.
                 freeLazyTemp();
                 freeFreshInputTemp();  // per §28.3 + §28.9, v0.338 — the eager-terminal twin (see freeFreshInputTemp)
@@ -10194,6 +10226,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Constant::getNullValue(elemTy), loadedV,
                     "fon.ptr");
             }
+            keepEntryKey(resultV);
             freeLazyTemp();
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return resultV;
@@ -10318,6 +10351,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     llvm::Constant::getNullValue(elemTy), loadedV,
                     "son.ptr");
             }
+            keepEntryKey(resultV);
             freeLazyTemp();
             freeFreshInputTempForEscapingSlot();  // §28.11: a slot's reference escapes — see the lambda
             return resultV;

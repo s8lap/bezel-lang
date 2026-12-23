@@ -15495,6 +15495,11 @@ private:
     // own (§28.9)?
     bool isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const;
 
+    // Does a snapshot of a sequence of `elem` hold a reference to the key of
+    // each element? Asked by every drain of a lazy pipeline, whose own dispose
+    // gives back the keys that a `Dictionary<string, V>` source rebuilt.
+    bool snapshotOwnsEntryKeys(const sema::TypeRef* elem) const;
+
     // fix #6566 (§28.11 *The element slot policy*, §28.9, v0.357): a local
     // bound from an array indexer-get of an element that EMBEDS strings — a
     // record with string components, a `DictionaryEntry<string, V>` — holds

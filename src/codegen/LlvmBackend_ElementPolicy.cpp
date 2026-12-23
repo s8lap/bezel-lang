@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/TypeInstantiator.hpp"
 
 // #602 / §28.11 v0.134 — element-policy unification, batch 1.
 // fix #619 / §28.11 v0.135 — widen class/interface row to include Interface.
@@ -1891,6 +1892,12 @@ bool Emitter::isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const {
     const sema::TypeRef* kt = rt->genericArgs[0];
     return kt->kind == sema::TypeRef::Kind::Primitive &&
            kt->primitive == sema::PrimitiveType::String && !kt->nullable;
+}
+
+bool Emitter::snapshotOwnsEntryKeys(const sema::TypeRef* elem) const {
+    return elem && !elem->nullable &&
+           isDictEntryStringKeyTypeRef(
+               types_->substitute(elem, genericSubstSemaTy_));
 }
 
 bool Emitter::isDrainedEntryTypeRef(const sema::TypeRef* rt) const {

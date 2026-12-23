@@ -5622,20 +5622,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
         //     record) — the snapshot's field 0 is then whatever the selector
         //     wrote, not a dictionary Key, and §28.11's value row gives it no Key
         //     obligation, so stamping it would over-release.
-        bool entryWithStringKey = false;
-        if (elemRef && elemRef->kind == sema::TypeRef::Kind::Named &&
-            builtinTypeName(elemRef) == "DictionaryEntry" &&
-            elemRef->genericArgs.size() >= 2 && elemRef->genericArgs[0]) {
-            // fix #9050 (F2): the RESOLVED key (§14.1), the one
-            // `lowerToLazyEnumerator`'s Dictionary arm now classifies; the
-            // two must agree or the lazy source releases Keys this copy
-            // never retained (a use-after-free at `K = string`).
-            const sema::TypeRef* keyTy =
-                resolveTypeParamRef(elemRef->genericArgs[0]);
-            entryWithStringKey =
-                keyTy->kind == sema::TypeRef::Kind::Primitive &&
-                keyTy->primitive == sema::PrimitiveType::String;
-        }
+        const bool entryWithStringKey = snapshotOwnsEntryKeys(elemRef);
         auto* toArr = runtime_.declare(entryWithStringKey
                                            ? "bz_lazy_to_array_str_dict_keys"
                                            : "bz_lazy_to_array",
