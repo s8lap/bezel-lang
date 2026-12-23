@@ -27,6 +27,7 @@
 // pointers — so it survives across compilations and process boundaries.
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1901,6 +1902,12 @@ struct ModuleMetadata {
         return !(*this == other);
     }
 };
+
+// Call `visit` for every Named type the interface refers to, in declaration
+// order: member and parameter types, base types, bounds, extension targets, and
+// the types nested in each of them.
+void forEachNamedType(const ModuleMetadata& md,
+                      const std::function<void(const MetaType&)>& visit);
 
 // --- Semantic hash (issue #328 staleness detection) -------------------------
 

@@ -1,6 +1,8 @@
 #include "module/ModuleLoader.hpp"
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <array>
 #include <cmath>     // fix #4843: std::isfinite (float/double carrier parse)
 #include <cstdint>
@@ -8326,6 +8328,35 @@ bool loadDependencies(const std::vector<std::string>& artifactPaths,
         st.path = path;
         st.md = std::move(*md);
         states.push_back(std::move(st));
+    }
+
+    // fix #11122 (§2.8.3 rule 1): "A missing member of the closure is a build
+    // error naming the missing module and the artifact(s) that reference it."
+    // The root compilation supplies its own module.
+    std::set<std::string> presented{std::string(rootModuleName)};
+    for (const DepState& st : states) presented.insert(st.md.moduleName);
+    std::map<std::string, std::vector<std::string>> missing;  // module → paths
+    for (const DepState& st : states)
+        forEachNamedType(st.md, [&](const MetaType& t) {
+            if (t.origin != NamedOrigin::Declared ||
+                presented.count(t.declaringModule) != 0)
+                return;
+            std::vector<std::string>& by = missing[t.declaringModule];
+            if (by.empty() || by.back() != st.path) by.push_back(st.path);
+        });
+    if (!missing.empty()) {
+        const auto& [module, by] = *missing.begin();
+        if (diag) {
+            std::string paths;
+            for (const std::string& p : by)
+                paths += (paths.empty() ? "'" : ", '") + p + "'";
+            *diag = "no artifact of module '" + module +
+                    "' was presented; the interface of " + paths +
+                    " refers to it, and a build presents the artifacts of "
+                    "every module its dependencies refer to (§2.8.3 rule 1)";
+        }
+        if (failedPath) *failedPath = by.front();
+        return false;
     }
 
     // Pass 1 across ALL dependencies: register every exported type's shell, so

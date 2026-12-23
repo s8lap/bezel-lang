@@ -682,6 +682,61 @@ std::uint64_t semanticHash(const ModuleMetadata& md) {
     return h;
 }
 
+// --- Type references --------------------------------------------------------
+
+namespace {
+
+struct NamedTypeWalk {
+    const std::function<void(const MetaType&)>& visit;
+
+    void type(const MetaType& t) const {
+        if (t.kind == TypeKind::Named) visit(t);
+        for (const MetaType& a : t.genericArgs) type(a);
+        for (const MetaType& c : t.children) type(c);
+    }
+    void generics(const std::vector<MetaGenericParam>& params) const {
+        for (const MetaGenericParam& g : params)
+            for (const MetaType& c : g.constraintTypes) type(c);
+    }
+    void params(const std::vector<MetaParam>& ps) const {
+        for (const MetaParam& p : ps) type(p.type);
+    }
+    void member(const MetaMember& m) const {
+        type(m.type);
+        generics(m.genericParams);
+        params(m.params);
+        if (m.nestedType) decl(*m.nestedType);
+    }
+    void decl(const MetaTypeDecl& d) const {
+        generics(d.genericParams);
+        for (const MetaType& b : d.baseTypes) type(b);
+        for (const MetaType& i : d.builtinInterfaceBases) type(i);
+        for (const MetaMember& m : d.members) member(m);
+        for (const MetaChoiceCase& c : d.choiceCases)
+            for (const MetaChoicePayloadField& f : c.payload) type(f.type);
+        for (const MetaTypeDecl::MetaPolyCase& p : d.serializedPolyCases)
+            type(p.type);
+    }
+};
+
+}  // namespace
+
+void forEachNamedType(const ModuleMetadata& md,
+                      const std::function<void(const MetaType&)>& visit) {
+    const NamedTypeWalk walk{visit};
+    for (const MetaTypeDecl& d : md.types) walk.decl(d);
+    for (const MetaFunction& f : md.functions) {
+        walk.generics(f.genericParams);
+        walk.params(f.params);
+        walk.type(f.returnType);
+    }
+    for (const MetaConstant& c : md.constants) walk.type(c.type);
+    for (const MetaExtension& e : md.extensions) {
+        walk.type(e.target);
+        for (const MetaMember& m : e.members) walk.member(m);
+    }
+}
+
 // --- Equality ---------------------------------------------------------------
 
 bool MetaContractRecord::operator==(const MetaContractRecord& o) const {
