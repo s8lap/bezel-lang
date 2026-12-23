@@ -99,7 +99,7 @@ spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
 spec	12.1	Members are non-virtual by default	11	1	76	5	0	23	0	48	covered
 spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
-spec	12.3	base.Member	0	0	1	0	0	0	0	1	covered
+spec	12.3	base.Member	0	0	2	0	0	0	0	2	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
 spec	12.5	Abstract classes and members	2	1	29	7	0	12	0	10	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
@@ -116,7 +116,7 @@ spec	13.5	No combined visibilities	0	0	2	1	0	1	0	0	covered
 spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
-spec	14.1	Generic declarations	5	6	94	1	0	19	0	74	covered
+spec	14.1	Generic declarations	5	6	105	1	0	19	0	85	covered
 spec	14.2	Constraints	7	15	522	44	0	234	0	244	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
@@ -198,7 +198,7 @@ spec	22.8	Field initializers	10	2	31	6	0	17	0	8	covered
 spec	22.9	Owned fields and exception safety	0	1	7	0	0	0	0	7	covered
 spec	22.10	Primary constructors	3	2	29	8	0	8	0	13	covered
 spec	22.11	Object initializer blocks (retired)	1	1	4	0	0	1	0	3	covered
-spec	22.12	Static members	12	7	41	8	5	11	6	11	covered
+spec	22.12	Static members	12	7	44	8	5	11	6	14	covered
 spec	22.13	Static initialization order	10	2	19	3	0	6	1	9	covered
 spec	22.14	No params, no ref returns	0	0	1	0	0	0	0	1	covered
 spec	22.15	Pure members	0	4	60	3	0	46	0	11	covered
@@ -253,7 +253,7 @@ spec	28.3.11	Unbound owned temporaries	9	0	86	0	0	6	0	80	covered
 spec	28.3.12	Diagnostics	3	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.13	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.4	The destructor	1	1	9	0	0	2	0	7	covered
-spec	28.5	Owned fields	9	1	28	8	0	10	0	10	covered
+spec	28.5	Owned fields	9	1	29	8	0	10	0	11	covered
 spec	28.6	Leak prevention	3	5	130	17	0	83	0	30	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
