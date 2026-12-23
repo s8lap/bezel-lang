@@ -3277,11 +3277,9 @@ bool Emitter::bareTypeParamResultIsCopiedString(
         const sema::MethodSymbol* ms, const sema::TypeRef* resultTy) const {
     if (!ms || ms->isOperator) return false;
     const bool imported = ctx_.isImported(ms);
-    // `owned T` is the ordinary ownership-transferring return (§28.8), not a
-    // bare-type-parameter return (§28.3 clause 1).
-    if (imported ? ctx_.importedReturnOwned(ms)
-                 : sema::methodReturnsOwned(*ms, ctx_))
-        return false;
+    // fix #11005: a declared `owned T` is not told apart here. This answers yes
+    // at `string` alone, and there the substitution erases the marker: "the
+    // substituted signature is the unmarked one" (§28.1 clause 3).
     const sema::TypeRef* declared =
         imported ? ctx_.importedReturnType(ms)
                  : sema::methodReturnResolvedType(*ms, ctx_);

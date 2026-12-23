@@ -19441,7 +19441,8 @@ private:
 
     // fix #10459 (§28.3 *Bare-type-parameter returns* clauses 1-3, §28.9,
     // v0.361): the METHOD face of the read-face rule. True when `ms`
-    // DECLARES a bare type parameter as its result (not `owned`; whose
+    // DECLARES a bare type parameter as its result (`T` or `owned T`: at
+    // `string` the substitution erases the marker, §28.1 clause 3; whose
     // parameter it is — the method's own, the enclosing type's, an extension
     // block's — is deliberately not asked) and `resultTy` is a `string`
     // under the active substitution. `resultTy` is the result's type as THIS
@@ -19450,7 +19451,7 @@ private:
     // call's expression type on the caller side (under the caller's). When
     // it answers yes the CALLEE mints the clause-1 copy at every exit and the
     // CALLER transfers that one reference (clause 3: "the result is not a
-    // borrow"). Definition in LlvmBackend_Setup.cpp.
+    // borrow").
     bool bareTypeParamResultIsCopiedString(const sema::MethodSymbol* ms,
                                            const sema::TypeRef* resultTy) const;
 
