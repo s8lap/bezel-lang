@@ -2057,6 +2057,36 @@ inline bool isValueBuiltinByName(std::string_view n) {
     return false;
 }
 
+// fix #11328 (§14.4 / stdlib §4.2, v0.376): the STDLIB VALUE TYPES the
+// compiler knows intrinsically that `isValueBuiltinByName` does NOT name —
+// the stdlib RECORDS the compiler resolves either to a declaration-less
+// Named ref (no user TypeDecl) or to a compiler-minted symbol:
+//
+//   * `DictionaryEntry<K, V>` (stdlib §4.8) — `public record
+//     DictionaryEntry<K, V>(Key: K, Value: V);`
+//   * `ExceptionInfo` (spec §31.4) — `public record ExceptionInfo(
+//     TypeName: string, Message: string, StackTrace: string);`
+//   * `JsonOptions` (stdlib §2.15) — `public record JsonOptions(…)`
+//   * `Ptr<T>` (stdlib §10.5) — a "compiler-intrinsic value record"
+//
+// §14.4's "Class-only restriction on owning generics" restricts an owning
+// collection's element type to class and interface types ("Value types are
+// rejected at the instantiation site"), and `Resolver::owningElementBadDesc`
+// asks exactly that question of the element type.
+//
+// This is a DELTA to `isValueBuiltinByName`, NOT a copy of it: the names
+// that predicate already carries are read through it. The two sets are
+// deliberately SEPARATE because `isValueBuiltinByName` answers a DIFFERENT
+// question — "a value-shaped builtin that carries no borrow" — which
+// `DictionaryEntry<K, V>` does NOT answer for a string-valued key (the
+// record's `Key: K` component is a `string`, a runtime-managed reference,
+// §37.8), so the record must NOT enter that set.
+// per §14.4, stdlib §4.2/§4.8/§2.15/§10.5, spec §31.4, v0.376, #11328
+inline bool isStdlibValueRecordBuiltinName(std::string_view n) {
+    return n == "DictionaryEntry" || n == "ExceptionInfo" ||
+           n == "JsonOptions" || n == "Ptr";
+}
+
 // fix #8591 (spec §14.2 bounds table; stdlib §2.5 `TimeSpan`, §2.6 `Guid`;
 // v0.357): is `t` a STDLIB VALUE BUILTIN — one of the compiler-intrinsic
 // value types the standard library declares as a `public record`?
@@ -2106,6 +2136,69 @@ inline bool isStdlibValueBuiltinType(const TypeRef* t) {
     if (!t->astNode && !t->importedName.empty())
         return isValueBuiltinByName(t->importedName);
     return false;
+}
+
+// fix #11328 (§14.4 / stdlib §4.2, v0.376): is this TypeRef a BUILT-IN VALUE
+// TYPE — a stdlib record or other value-shaped builtin the compiler knows
+// intrinsically, and therefore a type with no disposal obligation that
+// §14.4's "Class-only restriction on owning generics" refuses as an owning
+// collection's element type?
+//
+// The set is `isValueBuiltinByName`'s (the scalar/struct value builtins and
+// the span views) PLUS the stdlib RECORDS that predicate does not name
+// (`isStdlibValueRecordBuiltinName` above): `DictionaryEntry<K, V>`,
+// `ExceptionInfo`, `JsonOptions` and `Ptr<T>`.
+//
+// The shapes the answer must read:
+//
+//   (a) a Named carrying a compiler-minted symbol (`builtinClassSym`) — the
+//       flag `isValueBuiltin` is set for the scalar value builtins; `Ptr<T>`
+//       (stdlib §10.5) is a value RECORD whose symbol carries
+//       `kind == Class` and NO flag, so the name decides there;
+//   (b) a DECLARATION-LESS Named — the NAME decides, read as the alias head
+//       (§27.8: an alias is transparent), else the LAST name part (a
+//       qualified spelling `System.Collections.Generic.DictionaryEntry`
+//       names the same built-in as `DictionaryEntry`), else the imported
+//       name.
+//
+// TWO exclusions the house rules demand:
+//
+//   * a USER type of the same name is NOT the built-in — §2.2 gives the bare
+//     name to the user's declaration, and `isUserDeclaredTypeSym`
+//     (sema/Symbol.hpp, the #5272 discriminator) is the reader;
+//   * a TYPE PARAMETER of the same name is NOT the built-in either — §27.8
+//     (v0.355) and #8213: `class Box<Guid>` binds `Guid` to the type's own
+//     parameter, and `TypeRef::typeParam` records the resolver's own answer
+//     ("Param" / "NotParam" / "Unknown"). The NAME cannot tell the two apart
+//     (`class Box<Guid>` makes the names equal), so the resolver's answer
+//     decides — reading the name alone is what made `OwningArray<Guid>`
+//     inside `class Box<Guid>` a FALSE REJECTION.
+// per §14.4, stdlib §4.2, §27.8, v0.376, #11328
+inline bool isBuiltinValueTypeRef(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named) return false;
+    if (t->declaration) {
+        // A USER declaration wins the bare name (§2.2): its own kind decides,
+        // and this predicate does not decide it.
+        if (isUserDeclaredTypeSym(t->declaration)) return false;
+        if (t->declaration->isValueBuiltin) return true;
+        return isStdlibValueRecordBuiltinName(t->declaration->name);
+    }
+    // §27.8 (v0.355) / #8213: a spelling the resolver bound to a TYPE
+    // PARAMETER is that parameter, whatever its NAME says.
+    if (t->isResolvedTypeParam()) return false;
+    std::string_view n;
+    if (!t->aliasResolvedHead.empty()) {
+        n = t->aliasResolvedHead;  // an alias is transparent (§27.8)
+    } else if (t->astNode && t->astNode->name &&
+               !t->astNode->name->parts.empty()) {
+        n = t->astNode->name->parts.back();  // the LAST part is the head
+    } else if (!t->importedName.empty()) {
+        n = t->importedName;
+    } else {
+        n = t->headName();
+    }
+    if (n.empty()) return false;
+    return isValueBuiltinByName(n) || isStdlibValueRecordBuiltinName(n);
 }
 
 // fix #10719 (§5.1 / §27.6, v0.361): the head NAME of a stdlib VALUE

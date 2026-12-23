@@ -6256,6 +6256,22 @@ std::string Resolver::owningElementBadDesc(const TypeRef* el) {
             // through `checkHashContainerKeys`, not this predicate.
             if (ts->kind == ast::TypeDeclKind::Choice)
                 return "a choice (value type; §35.4 classifies owning variants as move-only)";
+            // fix #11328 (§14.4 / stdlib §4.2, v0.376): the compiler-minted
+            // symbol of a stdlib VALUE RECORD carries `kind == Class` and NO
+            // `isValueBuiltin` flag, so the two checks above (and the
+            // `isValueBuiltin` one) miss it — and `OwningArray<Ptr<byte>>`
+            // was admitted with no diagnostic.  §14.4 refuses a VALUE TYPE
+            // as an owning collection's element type, and a record is one
+            // (§3.2).  A USER type of the same name is NOT the built-in
+            // (§2.2 gives the bare name to the user's declaration;
+            // `isUserDeclaredTypeSym` is the house discriminator, #5272), so
+            // it is excluded here.
+            //
+            // `Ptr<T>` (stdlib §10.5) is the record in question: a
+            // "compiler-intrinsic VALUE RECORD".
+            if (isStdlibValueRecordBuiltinName(ts->name) &&
+                !isUserDeclaredTypeSym(ts))
+                return "a value-type builtin";
             // Class or Interface → admitted; empty description.
             return {};
         }
@@ -6271,6 +6287,37 @@ std::string Resolver::owningElementBadDesc(const TypeRef* el) {
         // concrete type is known at a declaration site. That admission is
         // PROVISIONAL — checkOwningElementInstantiations() re-runs this same
         // predicate on the type each instantiation actually binds (#2713).
+        //
+        // fix #11328 (§27.8 v0.355 / #8213, v0.376): a TYPE PARAMETER is not
+        // the BUILT-IN of the same name, and the NAME cannot tell the two
+        // apart — `class Box<Guid>` binds `Guid` to the type's own
+        // parameter, and the resolver records that on the TypeRef
+        // (`TypeRef::typeParam`, the tri-state "Param" / "NotParam" /
+        // "Unknown" answer).  Reading the NAME alone is what made
+        // `OwningArray<Guid>` inside `class Box<Guid>` a FALSE REJECTION
+        // ("a value-type builtin" — naming a built-in the program never
+        // mentions), and it would do the same for `DictionaryEntry` and
+        // `Ptr` once the fix below adds them.  The resolver's own answer
+        // decides: a parameter is admitted here (PROVISIONALLY — the
+        // instantiation pass below re-checks the binding, §3.6 rule 2).
+        if (el->isResolvedTypeParam()) return {};
+        //
+        // fix #11328 (§14.4 / stdlib §4.2, v0.376): the BUILT-IN VALUE
+        // TYPES the compiler knows intrinsically — the stdlib RECORDS
+        // `isValueBuiltinByName` does not name — among them:
+        //   * `DictionaryEntry<K, V>` (stdlib §4.8)
+        //   * `JsonOptions` (stdlib §2.15)
+        //   * `Ptr<T>` (stdlib §10.5)
+        //   * `ExceptionInfo` (the spec's own record, §31.4)
+        // §14.4 restricts an owning collection's element type to class and
+        // interface types ("Value types are rejected at the instantiation
+        // site"), and a record is a value type (§3.2) with no disposal
+        // obligation, so `OwningArray<DictionaryEntry<int, int>>` was
+        // admitted with no diagnostic.  The predicate reads the head the way
+        // §27.8 requires: the alias head, else the LAST name part (a
+        // qualified spelling `System.Collections.Generic.DictionaryEntry`
+        // names the same built-in), else the imported name.
+        if (isBuiltinValueTypeRef(el)) return "a value-type builtin";
         if (el->astNode && el->astNode->name &&
             el->astNode->name->parts.size() == 1) {
             std::string_view nm = el->headName();
@@ -6295,7 +6342,6 @@ std::string Resolver::owningElementBadDesc(const TypeRef* el) {
             if (nm == "Type")
                 return "the runtime `Type` token (a runtime-managed "
                        "reference type, §28.9)";
-            if (isValueBuiltinByName(nm)) return "a value-type builtin";
         }
         return {};
     }
@@ -6311,13 +6357,29 @@ std::string Resolver::owningElementBadDesc(const TypeRef* el) {
 // two copies of this predicate is exactly the skew #1463 was about. Excluding
 // primitives and builtins by name is what keeps `Array<T>`, `Object`, and the
 // value builtins out of the "chained" arm.
+//
+// fix #11328 (§27.8 v0.355 / #8213, v0.376): the NAME test cannot tell a
+// TYPE PARAMETER from a BUILT-IN — `class Box<Guid>` binds `Guid` to the
+// type's own parameter, and the names are then equal. The resolver records
+// its own answer on the TypeRef (`TypeRef::typeParam`, the tri-state
+// "Param" / "NotParam" / "Unknown"), and that answer is what decides here:
+// a spelling the resolver bound to a type parameter IS a parameter binding,
+// whatever its name says. Without this arm the name test excluded such a
+// binding from the "chained" arm, so a CHAINED generic whose parameter
+// carries a built-in's name (`class Inner<Guid>` holding `OwningArray<Guid>`,
+// instantiated through `class Outer<Guid>`) broke its chain — the
+// obligation was never re-keyed to the outer parameter and the inner
+// instantiation was never checked.
 bool Resolver::isBareGenericParamBinding(const TypeRef* bound,
                                          const ast::Type* boundAst) {
-    return bound && boundAst && !bound->declaration &&
-           bound->kind == TypeRef::Kind::Named &&
-           boundAst->kind == ast::TypeKind::Named && boundAst->name &&
-           boundAst->name->parts.size() == 1 &&
-           primitiveFromName(boundAst->name->parts.front()) ==
+    if (!bound || !boundAst || bound->declaration ||
+        bound->kind != TypeRef::Kind::Named ||
+        boundAst->kind != ast::TypeKind::Named || !boundAst->name ||
+        boundAst->name->parts.size() != 1)
+        return false;
+    // The resolver's own answer first (§27.8 v0.355 / #8213).
+    if (bound->isResolvedTypeParam()) return true;
+    return primitiveFromName(boundAst->name->parts.front()) ==
                PrimitiveType::None &&
            builtinTypeArity(boundAst->name->parts.front()) == kNotBuiltin;
 }
