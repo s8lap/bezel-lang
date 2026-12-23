@@ -62,7 +62,7 @@ One check gets weaker. `check_src_citations.py` compares a cited clause number w
 
 **Step 1, the move.** One revision. The text goes to its new place unchanged, apart from headings, visible section numbers and a few phrases such as "below" and "this chapter". A script proves it: with numbers and headings set aside, the paragraphs before and after are the same set, and the few exceptions are listed in the commit. The cost is mechanical, and nothing about the language has to be judged again.
 
-**Step 2, the rewrite.** One chapter per revision, in this order: §38 (the sample), §37, §36, §39, §40, §41. Appendix F is left as it is. Each chapter gets a reviewer who did not write it, with one question: does every sentence of the old text still have its rule in the new one, and does the new text add none? A sentence that turns out to be unclear or wrong is not repaired in the rewrite; it becomes an issue.
+**Step 2, the rewrite.** One chapter per revision, in this order: §38 (the sample), §37, §36, §39, §40, §41. Appendix F is left as it is. Each chapter gets two readings by reviewers who did not write it, the second after the first one's findings are repaired. Both ask one question: does every sentence of the old text still have its rule in the new one, and does the new text add none? A sentence of the old text that turns out to be wrong is corrected first, in a separate revision.
 
 A rewrite also has a cost in the corpus, since a case quotes the sentence it tests. MEASURED: 2,274 of the 2,831 cases quote §28 word for word. For the sample's sections there are 207. Each chapter's revision updates its own quotes.
 
@@ -72,13 +72,24 @@ A rewrite also has a cost in the corpus, since a case quotes the sentence it tes
 
 | | Today | Sample |
 |---|---|---|
-| Words, without the two rules that go to §39 | 4,439 | 3,673 |
-| Longest paragraph | 363 | 98 |
-| Paragraphs over 100 words | 13 | 0 |
+| Words, without the two rules that go to §39 | 4,439 | 3,926 |
+| Longest paragraph | 363 | 111 |
+| Paragraphs over 100 words | 13 | 1 |
 
 - The words saved are mostly repetition. How a replacing `move` works was explained in §28.8 and again in §28.8.1, with nearly the same program. Two such programs are dropped. References to the revision that introduced a rule are dropped too, since the changelog has them.
 - Lists carry the conditions that long sentences held, so a single condition can be found and cited.
 - The benefit is largest where today's paragraphs are longest, in §39 and §40. Those are also the chapters where a rewording is most likely to change a rule by accident, which is why they come late.
+
+What the review of the sample found. A reviewer compared the first draft with the old text sentence by sentence and found 13 differences. Five changed a rule: one limited where a `move` of a field may stand, one made an error of a program that is correct, and three lost a condition. All are repaired. So a careful rewrite of 4,439 words, by someone who knows the rules, still changed five of them. That is the main risk of step 2.
+
+The comparison also found four sentences of today's text that are wrong or too broad:
+
+1. §28.8.1 says of a `move` that takes a borrowed value that "the `move` itself is not frozen, and a later transfer by the taker is". By §28.3.9 a `move` that stands directly in another transfer's position is frozen, and a later transfer into a local or an owned field is not.
+2. §28.3.7 says that an unmarked read of a named owned binding in a local binding is a borrow. K3.13 says so of class-typed bindings only; a move-only value moves.
+3. §28.8.1 lists the bare field name, `move _resource`, among the forms of a named binding, and rejects those at marker-free positions. Read literally, that rejects the section's own example `return move _log;`. By A.7 it is a field `move`.
+4. §28.3.7 says that every position of the consume table transfers ownership. An explicit disposal (K3.9) ends it.
+
+The sample has them right. In the spec they are corrected before the move, in a revision of their own, so that the move and the rewrite stay free of rule changes.
 
 ## 6. Alternatives
 
