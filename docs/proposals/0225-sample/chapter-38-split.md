@@ -105,11 +105,11 @@ var h := lambda() => do last := cached; end;       // OK: a borrow; `last` carri
 
 The remedy is to return the value from the closure under an `owned` return type and store it in the declaring body.
 
-- Where the callback's type returns nothing, store it in an `owned` field of a captured object instead: a second run then disposes the first value on overwrite ([§28.7](../../Bezel_Language_Spec.md#sec-reassigning-owned-fields)).
+Where the callback's type returns nothing, store it in an `owned` field of a captured object instead: a second run then disposes the first value on overwrite ([§28.7](../../Bezel_Language_Spec.md#sec-reassigning-owned-fields)).
 
 Every other assignment to a captured local is unaffected ([§27.5](../../Bezel_Language_Spec.md#sec-closures)): at a local its declaring body never makes owned, a closure may store a value, a runtime-managed value, `null` or a borrow, whose sources the captured local then carries (*Borrow lifetime rules* below, provenance clause 1).
 
-- A callback that must genuinely consume a value takes an `owned` parameter and is invoked with the value transferred from outside ([§28.9](../../Bezel_Language_Spec.md#sec-runtime-managed-types)).
+A callback that must genuinely consume a value takes an `owned` parameter and is invoked with the value transferred from outside ([§28.9](../../Bezel_Language_Spec.md#sec-runtime-managed-types)).
 
 ### 38.3 Ownership transfer
 
