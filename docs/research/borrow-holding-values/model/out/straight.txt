@@ -1,0 +1,50 @@
+programs with a value or a holder: 983940  (3 variables, up to 6 statements)
+accepted programs that store a value, against the same program with the stored value kept in a local: {'same runs': 22764, 'has no local twin': 21456}
+
+the rule: accepted 410172, rejected 573768, can race 900, can fault 8322, stuck 0
+    FAULT by huse             object ended by slot-overwrite      384   e.g. new a / vfld b a / fst a / newh c b / huse c
+    FAULT by task over a holder object ended by explicit             24   e.g. new a / vnew b a / newh c b / fire c / disp a / tick
+    FAULT by task over a holder object ended by overwrite            12   e.g. new a / vnew b a / newh c b / fire c / asg a / tick
+    FAULT by task over a holder object ended by slot-overwrite       18   e.g. new a / vfld b a / fst a / newh c b / fire c / tick
+    FAULT by task over an object object ended by explicit            936   e.g. new a / fire a / vnew b a / disp a / tick
+    FAULT by task over an object object ended by overwrite          2088   e.g. new a / fire a / asg a / vnew b a / tick
+    FAULT by vuse             object ended by explicit            150   e.g. new a / vfld b a / fmove c a / disp c / vuse b
+    FAULT by vuse             object ended by slot-overwrite     4710   e.g. new a / vfld b a / fst a / vuse b
+    RACE  by task over a holder object ended by sent                 12   e.g. new a / vnew b a / newh c b / fire c / send a / tick
+    RACE  by task over an object object ended by sent                888   e.g. new a / fire a / vnew b a / send a / tick
+
+without v_self_excluded: accepted 417768, rejected 566172, can race 900, can fault 8382, stuck 0
+    FAULT by huse             object ended by slot-overwrite      408   (rule: 384)
+    FAULT by vuse             object ended by slot-overwrite     4746   (rule: 4710)
+
+without v_erasure_barred: accepted 524244, rejected 459696, can race 1296, can fault 10950, stuck 0
+    FAULT by huse             object ended by slot-overwrite      432   (rule: 384)
+    FAULT by task over a value object ended by explicit            402   NEW CLASS: new a / vnew b a / fire b / disp a / tick
+    FAULT by task over a value object ended by overwrite           528   NEW CLASS: new a / vnew b a / fire b / asg a / tick
+    FAULT by task over a value object ended by slot-overwrite      588   NEW CLASS: new a / vfld b a / fst a / fire b / tick
+    FAULT by task over an object object ended by explicit            960   (rule: 936)
+    FAULT by task over an object object ended by overwrite          2148   (rule: 2088)
+    FAULT by vuse             object ended by explicit            174   (rule: 150)
+    FAULT by vuse             object ended by slot-overwrite     5664   (rule: 4710)
+    RACE  by task over a value object ended by sent                360   NEW CLASS: new a / vnew b a / fire b / send a / tick
+    RACE  by task over a value object ended by taken-sent           12   NEW CLASS: new a / vfld b a / fire b / fmove c a / send c / tick
+    RACE  by task over an object object ended by sent                912   (rule: 888)
+
+without v_mint_carries: accepted 415020, rejected 568920, can race 1224, can fault 9126, stuck 0
+    FAULT by huse             object ended by explicit            336   NEW CLASS: new a / vnew b a / newh c b / disp a / huse c
+    FAULT by huse             object ended by overwrite           408   NEW CLASS: new a / vnew b a / newh c b / asg a / huse c
+    FAULT by huse             object ended by slot-overwrite      420   (rule: 384)
+    FAULT by task over a holder object ended by explicit             36   (rule: 24)
+    FAULT by task over a holder object ended by overwrite            24   (rule: 12)
+    RACE  by huse             object ended by sent                312   NEW CLASS: new a / vnew b a / newh c b / send a / huse c
+    RACE  by task over a holder object ended by sent                 24   (rule: 12)
+
+without v_store_carries: accepted 410172, rejected 573768, can race 900, can fault 8322, stuck 0
+
+without v_read_back: accepted 410172, rejected 573768, can race 900, can fault 8322, stuck 0
+
+without v_read_binding: accepted 410172, rejected 573768, can race 900, can fault 8322, stuck 0
+
+without v_paths: accepted 410172, rejected 573768, can race 1032, can fault 8316, stuck 0
+    FAULT by vuse             object ended by explicit            144   (rule: 150)
+    RACE  by vuse             object ended by taken-sent          132   NEW CLASS: new a / vfld b a / fmove c a / send c / vuse b

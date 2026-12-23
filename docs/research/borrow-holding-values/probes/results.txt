@@ -1,0 +1,100 @@
+== c1_field_collection: A priority queue keeps records over nodes it does not own.
+   rejected
+== c2_field_collection_parts: c1 as two parallel arrays, the form the present rules leave.
+   compiles; trust lines 1
+   exit 0: 10|item disposed|
+   c2_field_collection_parts.bzl:14:12: warning: trust admission recorded (§28.11 borrowing-collection store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long
+== c3_local_collection_task: A local Array of records, admitted today, is passed to an async method; its source is disposed while the task runs.
+   compiles; trust lines 0
+   exit 70: item disposed|Unhandled exception: System.DisposedAccessException|
+== c4_local_sift: A move of an element between slots of one local Array of records.
+   compiles; trust lines 0
+   exit 0: 2|item disposed|
+== f1_record_field: A class keeps a record that borrows an Item, set in its constructor.
+   rejected
+== f2_record_field_parts: f1 with the record written out as its parts: a plain class field and an int.
+   compiles; trust lines 1
+   exit 0: 8|item disposed|
+   f2_record_field_parts.bzl:13:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the hol
+== f3_span_field: A class keeps a span over an array, set in its constructor.
+   rejected
+== f4_parts_source_sent: f2, then the Item goes to another domain while the holder is still used. 0212 stage 3 rejects the transfer.
+   compiles; trust lines 1
+   exit 70: item disposed|Unhandled exception: System.DisposedAccessException|
+   f4_parts_source_sent.bzl:13:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the hold
+   f4_parts_source_sent.bzl:17:19: warning: owned parameter `i` is implicitly disposed at the end of the method (§28.3 must-use / auto-drop); `move` / `return` / `.Dispose()` it, or adopt it with `using var i2 := move i;` (the `move` marker is required — an un
+== f5_local_source_sent: The same with the record in a local: K5.1 rejects the transfer today.
+   rejected
+   f5_local_source_sent.bzl:11:19: warning: owned parameter `i` is implicitly disposed at the end of the method (§28.3 must-use / auto-drop); `move` / `return` / `.Dispose()` it, or adopt it with `using var i2 := move i;` (the `move` marker is required — an un
+== f6_inline_array_field: A class keeps borrows in an inline array field; a slot is filled from a plain parameter.
+   compiles; trust lines 0
+   exit 0: 7|
+== f7_token_field: A class keeps a CancellationToken it was given.
+   compiles; trust lines 0
+   exit 0: True|
+== f8_token_linked: f7 by the source-field remedy: the class owns a source linked to the token it was given.
+   compiles; trust lines 0
+   exit 0: True|
+== g1_keep_item: Generic storage at a class type: admitted today on trust.
+   compiles; trust lines 0
+   exit 0: 7|item disposed|
+== g2_keep_pair: The same body at a record that borrows: rejected where it is named.
+   compiles; trust lines 0
+   exit 0: 2|item disposed|
+== g3_same_t: An argument at a bare T, at a record that borrows: admitted today, no store.
+   compiles; trust lines 0
+   exit 0: 7|item disposed|
+== o1_object_abandoned: A synchronous callee hands its plain Object parameter to a task it abandons; the caller then sends the Item away.
+   compiles; trust lines 0
+   exit 0: item disposed|
+   o1_object_abandoned.bzl:11:19: warning: owned parameter `i` is implicitly disposed at the end of the method (§28.3 must-use / auto-drop); `move` / `return` / `.Dispose()` it, or adopt it with `using var i2 := move i;` (the `move` marker is required — an unm
+== o2_object_record: o1 at a record: the conversion to Object is rejected today.
+   rejected
+   o2_object_record.bzl:17:5: warning: owned value in `i` is implicitly disposed at the end of its scope (§28.3 must-use / auto-drop); declare it `using var` to make the scope-bound disposal explicit, or `move` / `return` / `.Dispose()` / `_ := …` to discharge
+== o3_record_abandoned: o1 at the record type itself: the async parameter is rejected.
+   rejected
+   o3_record_abandoned.bzl:16:5: warning: owned value in `i` is implicitly disposed at the end of its scope (§28.3 must-use / auto-drop); declare it `using var` to make the scope-bound disposal explicit, or `move` / `return` / `.Dispose()` / `_ := …` to discha
+== r1_read_out_return: A record read out of a local Array and returned; its source is the caller's parameter. Admitted today.
+   rejected
+== s1_self_span: A class keeps a span over a buffer it owns.
+   rejected
+== s2_self_class: The class-typed form of s1, a borrow of an owned field, admitted today; another member then replaces the field.
+   compiles; trust lines 0
+   exit 70: 7|item disposed|item disposed|Unhandled exception: System.DisposedAccessException|
+== s3_local_over_slot: A local record over the value of an owned field; a member then replaces the field (K5.6 for a local).
+   compiles; trust lines 0
+   exit 70: 7|item disposed|item disposed|Unhandled exception: System.DisposedAccessException|
+== s4_local_span_over_slot: s3 with a span: a local span over an owned buffer that a member then replaces.
+   compiles; trust lines 0
+   exit 0: 0|0|
+== s5_child_parts: An owned child that keeps the parts of a record over another owned field: admitted today; the field is then replaced.
+   compiles; trust lines 1
+   exit 70: 8|item disposed|item disposed|Unhandled exception: System.DisposedAccessException|
+   s5_child_parts.bzl:13:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the holder use
+== s6_child_parts_sent: s5, but the field value is taken out and sent to another domain: no flag stands behind this one.
+   compiles; trust lines 1
+   exit 0: 8item disposed||
+   s6_child_parts_sent.bzl:13:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the holde
+== t1_bag_temporary: A record over a temporary, consumed in the same full expression.
+   compiles; trust lines 0
+   exit 0: 3|
+== t2_class_temporary: t1 with a class in place of the record.
+   compiles; trust lines 0
+   exit 0: 3|
+== t3_factory_temporary: t1 through a generic factory call: the record is made in the callee over the same temporary.
+   compiles; trust lines 0
+   exit 0: 2|
+== t4_kept_through_record: A record over a temporary is passed to a constructor that keeps its part.
+   compiles; trust lines 1
+   exit 0: 7|
+   t4_kept_through_record.bzl:11:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the ho
+== t5_kept_directly: t4 with the temporary passed directly.
+   compiles; trust lines 1
+   exit 0: 7|item disposed|
+   t5_kept_directly.bzl:11:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the holder u
+== x1_taken_sent_borrow: A local borrow of an object's field value; another member takes the value out, and it is sent away. No value type and no store is involved.
+   compiles; trust lines 0
+   exit 70: item disposed|Unhandled exception: System.DisposedAccessException|
+== x2_taken_sent_record: x1 with the borrow in a local record, read while the other domain runs; what it prints varies.
+   compiles; trust lines 0
+   exit 0: 7item disposed||

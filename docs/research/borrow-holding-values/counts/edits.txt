@@ -1,0 +1,124 @@
+  -41   +27  9.7 generic paragraph: its class example
+   OLD a `class Keep<T>` whose `Put(a: T)` stores `a` into a `_last: T` field is admitted at the declaration and, under [§28.3]'s field-store bullet, at `Keep<Item>`, and is rejected wherever `Keep<Pair>` is named, by the instance-field bullet, the diagnostic naming the store. 
+   NEW a `class Keep<T>` whose `Put(scoped a: T)` stores `a` into a `_last: T` field is admitted at the declaration and bounded alike at `Keep<Item>` and `Keep<Pair>` (§28.15). 
+
+ -150   +46  9.7 temporary bullet
+   OLD - A borrow-bearing record may not be constructed from a temporary bound to one of its borrow-carrying fields. A construction argument that is a temporary — a collection or array literal, or a fresh call result that is not bound to a named location — has a lifetime that ends at the construction expression, so the record would immediately outlive that borrow's source (a dangling borrow). For example, `new Bag([10, 20, 30])` where `record Bag(Items: Array<int>)` borrows the array literal is rejected; bind the source to a named local (`var xs: Array<int> := [10, 20, 30]; var b := new Bag(xs);` — the annotation is required, a collection literal having no standalone type, [§15.4]) whose scope outlives `b`, and pass that. The same no-temporary-source rejection applies to a fresh producer passed to a class- or interface-typed `scoped` parameter ([§28.14] — `new StreamReader(scoped new FileStream(...))` is rejected; bind the stream first). 
+   NEW - A temporary lasts to the end of its full expression (K8.4), and so may a record that borrows it. `Sum(new Bag([10, 20, 30]))` is admitted; `var b := new Bag([10, 20, 30]);`, where `record Bag(Items: Array<int>)`, is rejected: bind the array to a local first. 
+
+ -312   +82  9.7 instance-field bullet
+   OLD - A borrow-bearing record value may not be stored in an instance field of a class. A class instance's lifetime is not bounded by any borrow source's scope, and a direct class-typed borrow field is admitted there only under [§28.3]'s field-store rule, whose residual is a recorded trust admission with [K4.1]'s flag as its backstop. A value type that holds borrows is stored past its bound at no position: every position whose lifetime its carried borrows' sources do not provably bound — this bullet, the static-field bullet below, the collection bullet's escaping and wider-scoped collections, [§30.1]'s frame rules, [§30.5]'s `Task<T>` row, stdlib [§6.5]'s `AsyncEventSource<T>` payload — is rejected for it statically, one rule for every record-carried borrow, a span's and a `CancellationToken`'s alike (the stdlib-certified token's one recorded exception is at the `async` positions, [§30.8]); where a recorded trust clause covers a value that holds borrows after a statically admitted step — a frame carrying it ([K6]), a method-local collection holding it (the collection bullet below), a span over a slot's current value ([K5.6]) — the clause's backstop reaches a span read as it reaches any member access, a span reading through its backing object's accessors ([§28.2]). Stores of the null-source form are admitted — the static-field bullet below defines the form, and a store whose record carries any non-null reference-typed field is rejected here as it is there. The remedy is to store the source — an `owned` field of the underlying class (e.g. an `owned CancellationTokenSource` rather than a `CancellationToken`) or a direct class-typed borrow field — and re-derive the record view at the use site. In a generic body (the paragraph above this list) `Keep<Pair>` is rejected wherever it is named, at its `_last := a` store, and a bare `T` stored into an `Object`- or interface-typed field is the same store through [§8.6]'s box at such a substitution. 
+   NEW - Stored in an instance field of a class or in a collection, the value gives its sources to the instance or collection that holds it, which §28.15 then bounds as it bounds one that holds a class-typed borrow. Three kinds of position stay closed to it: a static field and a position declared `Object` or an interface, below, and the positions of a task or an async event (§30.1, §30.5, stdlib §6.5; a `CancellationToken` excepted, §30.8), whose lifetime no source bounds. 
+
+  -64   +33  9.7 erasing bullet: its ground
+   OLD the declared type announces no borrow, so no rule reading the position — the field-store bullet's residual, [§28.11]'s store rule, a callee's own checks over its parameter — sees a borrow to bound, and a callee that stores an `Object` or interface parameter stores it under the field-store residual, a trust admission into which the instance-field bullet above admits no value that holds borrows. 
+   NEW the declared type announces no borrow, and a callee may hand a plain parameter to a task that it leaves running, which a parameter declared at the value's own type cannot reach (§30.1). 
+
+  -53   +23  9.7 static bullet: spans
+   OLD so neither this exception nor the instance-field bullet's identical admission is reachable for it. The buffer- and array-backed spans are that case — `Span<T>`, `ReadOnlySpan<T>`, `ArraySpan<T>`, `ReadOnlyArraySpan<T>` each declare a non-nullable `Buffer`/`Source` (stdlib [§4.14], [§4.15]) — so no span is storable in a static field or in a class instance field at all. 
+   NEW so this exception is not reachable for it. The spans are that case, each declaring a non-nullable `Buffer` or `Source` (stdlib §4.14, §4.15). 
+
+   -4    +1  9.7 return bullet: a pointer
+   OLD (the no-temporary-source bullet above) 
+   NEW (K8.4) 
+
+ -105    +0  9.7 capture bullet
+   OLD - A borrow-bearing record may not be captured by a closure that escapes its source's scope: the capture contributes the sources of the borrows the record carries to the closure's source set, every value the captured binding is assigned, in the enclosing body or in a lambda body, counted ([§28.3]'s closure bullet, provenance clause 1), so the closure is held to that bullet's sink rule by a non-empty set — no field, collection, `return` or set-erasing position, whichever sources the record carries, a parameter's included — and the results of invoking it, and every deferred-activation frame or storage-bounded holder it rides, are bounded by them. 
+   NEW  
+
+ -363    +0  9.7 collection bullet
+   OLD - A borrow-bearing record value may be copied into a collection only when every carried borrow's source provably outlives the collection's own binding scope: a store into a collection that is a field, is reachable from one, is held by a parameter that is not `owned` or reached through one, escapes the method, or whose binding's scope strictly encloses a carried source's scope is rejected at the store site ([§28.11]'s copy slots carry this obligation). The check is the same structural scope comparison as [§28.3]'s borrow rules; the store admits no trust residual for a record-carried borrow (the instance-field bullet's posture). A kill of a carried source while the collection retains the value — a move, transfer, reassignment or disposal of the source, which no traced holder sees, a collection's slots being outside [K5.5]'s holders ([K5.6]) — is [§28.11]'s collection-held clause, with its domain obligation and [K4.1]'s backstop, as for a class-typed borrow: a read through a carried span meets the flag ([§28.2]). A collection of `CancellationToken`s whose source is declared before the collection remains expressible. In a generic body (the paragraph above this list) a `class Bag<T>` whose `Put(t: T)` copies `t` into a field-held `Array<T>` is admitted at the declaration and at `Bag<Item>` ([§28.11]'s store rule, under its residual) and rejected wherever `Bag<Pair>` is named. The standard library's value-copy members are stores under this bullet, read at the call over the declared signature ([§3.6] rule 2: the member's body contributes no requirement). Which members copy, whence each copied value's sources are read and where the destination lies are [§28.11]'s *Value-copy members*, read here at an instantiation at which `T` holds borrows. So `var ys := xs.ToArray();` over a local `Array<Pair>` is admitted exactly as `ys.Add(xs[0])` is, and so is `for var p in xs.Sorted(cmp) do … end`; `_keep := xs.ToArray();`, `return xs.ToArray();`, `var ys := xs.ToArray(); return ys;` and `_all.AddRange(xs)` are rejected at the call, whatever the sources of `xs`'s elements, as a store into a field-held or escaping collection is, with no residual. A copy whose elements carry no borrow — a value type that holds none, a null-source value, a `string` — is a copy and nothing more ([#5693]). 
+   NEW  
+
+  -13   +16  9.7 example: Holder.Keep
+   OLD public method Keep(i: Item) => _pair := new Pair(i);      // error (instance-field bullet) 
+   NEW public method Keep(scoped i: Item) => _pair := new Pair(i);   // admitted: a later store (§28.15) 
+
+  -53    +8  9.7 closing paragraph
+   OLD these rules are automatic and require no annotation. (Asynchronous state-machine frames are the non-automatic case: borrow-bearing records are forbidden as `async` parameters and results, constrained as locals across `await` — [§30.1] — and not declarable as a `Task<T>` result type at all ([§30.5]'s holds-borrows row), with `CancellationToken` as the single stdlib-certified exception, [§30.8].) 
+   NEW these rules are automatic and require no annotation. 
+
+  -13    +2  K8.4: a construction is no escape
+   OLD a borrow-bearing record's field or a holds-borrows choice's payload ([§9.7], [§35.4]), a `scoped` 
+   NEW a `scoped` 
+
+  -41   +16  8.6 boxing: the ground
+   OLD and a callee receiving one cannot tell a box that carries borrows from a class reference, whose store into a field [§28.3]'s field-store bullet admits under a residual-trust clause into which no value that holds borrows is admitted ([§9.7]'s instance-field bullet). 
+   NEW and a callee may hand a plain parameter to a task that it leaves running (§9.7). 
+
+  -21   +11  15.1.2: positions of an element
+   OLD a `[2]Pair` value is stored in a class instance field, in a static field, or in a longer-lived collection only where 
+   NEW a `[2]Pair` value is stored in a static field only where 
+
+  -60   +12  15.3 field placement: the ban
+   OLD The borrow-free condition has exactly one non-vacuous case: an owning choice that holds borrows ([§35.4]'s holds-borrows property) may not be a class field, since a class instance's lifetime is not bounded by any borrow source's scope ([§9.7]'s instance-field bullet, which the property applies to it); an owning inline array never holds borrows (its slots are `owned`, [§15.1.1]) and is unaffected. 
+   NEW An owning choice that holds borrows (§35.4) makes its class borrow-bearing (§28.15). 
+
+  -25   +18  35.4 holds-borrows: the list
+   OLD may not be stored in a class instance field or (outside the null-source form) a static field; is constrained in returns, closures, and collection copies; 
+   NEW may not be stored in a static field outside the null-source form; is constrained in returns and closures; 
+
+  -46    +1  35.4 owning choices: the ban
+   OLD — an owning choice that holds borrows may not be a class field ([§15.3], the holds-borrows property above: it is the only move-only kind that can hold borrows, an owning inline array's slots being `owned`, and the store would let the borrows outlive their sources) — 
+   NEW — 
+
+             28.3 property stores: a pointer to respell, no change in length
+  -22    +1  28.11 value-copy: the bullet
+   OLD — at a class or interface element type under this rule, at a value type that holds borrows under [§9.7]'s collection bullet. 
+   NEW . 
+
+  -15    +1  28.11 GetOrAdd: the copy rule
+   OLD ; at a borrow-bearing value type the copy rule of [§9.7] reads the same sources. 
+   NEW . 
+
+  -32   +15  28.14 scoped at an interface: the test
+   OLD and is admitted exactly where [§9.7]'s instance-field bullet admits storing the value in an instance field of a class: a value that is not borrow-bearing, or one in that bullet's null-source form 
+   NEW and is admitted where the value is not borrow-bearing or is in the null-source form 
+
+   -8    +2  30.1 across suspension: the posture
+   OLD ([§9.7]'s instance-field bullet states the posture; a value 
+   NEW (a value 
+
+  -22    +4  30.5 row: the ground
+   OLD , and a value type that holds borrows is stored past its bound at no position ([§9.7]'s instance-field bullet), so a non-`async` 
+   NEW , so a non-`async` 
+
+  -19   +34  28.15 clause 1: a borrow field
+   OLD is a class or interface type that is not runtime-managed ([§28.9]). `Object` and every interface type are such types; 
+   NEW is a class or interface type that is not runtime-managed (§28.9), or a value type that holds borrows (§3.6), a span and a `CancellationToken` among them. `Object` and every interface type are such types; 
+
+  -34   +27  28.15 clause 3: a store member
+   OLD a method, constructor or indexer with a class- or interface-typed `scoped` parameter ([§28.14]), or a settable instance property or indexer, not `set(owned)`, whose type is a class or interface type that is not runtime-managed. 
+   NEW a method, constructor or indexer with a `scoped` parameter (§28.14) of one of clause 1's types, or a settable instance property or indexer, not `set(owned)`, of one. 
+
+  -11   +13  28.15 later store: the types
+   OLD an argument at a class- or interface-typed `scoped` parameter, which adds 
+   NEW an argument at a `scoped` parameter that is not a callback, which adds 
+
+  -25   +43  28.15 callee side: the types
+   OLD A borrow sourced at a plain class- or interface-typed parameter — the parameter, a borrow reached through it, or an instance that carries it — 
+   NEW A borrow sourced at a plain parameter of a class or interface type — the parameter, a borrow reached through it, or an instance that carries it — and a borrow that a plain parameter of a value type that holds borrows carries, 
+
+  -10   +81  28.15 self-source (new sentence)
+   OLD an owner's child may hold a borrow of its owner. 
+   NEW an owner's child may hold a borrow of its owner. A value that holds a borrow of what an `owned` field or slot of an object holds is not stored in a field or collection of that object: `_view := _buf.AsSpan();` over an owned `_buf` is a compile error, and so is `d.SetView(scoped d.Span())`. Derive the value where it is used. An element or field that is read back and stored again in the same object is not such a value. 
+
+  -12   +19  28.15 generic store: the substitutions
+   OLD read at each instantiation that substitutes a class or interface type ( 
+   NEW read at each instantiation that substitutes a class or interface type or a value type that holds borrows ( 
+
+   -9   +20  28.14 scoped construction: the types
+   OLD a class- or interface-typed parameter may be declared `scoped` 
+   NEW a parameter of a class or interface type, or of a value type that holds borrows, may be declared `scoped` 
+
+  -10   +17  stdlib 1: borrowing collections
+   OLD is a class or interface type that is not runtime-managed; 
+   NEW is a class or interface type that is not runtime-managed, or a value type that holds borrows; 
+
+             stdlib 4.16 ToArray: the bullet: a pointer to respell, no change in length
+  -19    +1  stdlib 6.5: the posture
+   OLD , and a value type that holds borrows is stored past its bound at no position ([§9.7]'s instance-field bullet; 
+   NEW  ( 
+
+-1612  +574  total; net -1038
+of which the additions to 28.15, 28.14 and stdlib 1: +124

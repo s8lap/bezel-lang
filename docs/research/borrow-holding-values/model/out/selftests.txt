@@ -1,0 +1,68 @@
+selftest: 42 passed, 0 failed
+selftest0212: 61 passed, 0 failed
+--- a class keeps a record made outside it: used while the source lives
+    new a / vnew v a / newh h v / huse h
+    0223: accept  runs: ['ok']  OK
+--- mint: the source is sent to another domain while the holder is used
+    new a / vnew v a / newh h v / send a / huse h
+    0223: reject:K5.1-frozen-transfer  runs: None  OK
+    without v_mint_carries: accept  runs: ['RACE']  OK
+--- mint: the source is disposed, then the holder is used
+    new a / vnew v a / newh h v / disp a / huse h
+    0223: reject:0205-holder-use-after-dominating-kill  runs: None  OK
+    without v_mint_carries: accept  runs: ['FAULT']  OK
+--- later store: a source of a narrower scope
+    new a / vnew v a / newh h v / { /   new b /   vnew w b /   hput h w / } / huse h
+    0223: reject:A-K2.3-holder-outlives-source  runs: None  OK
+    without v_store_carries: accept  runs: ['FAULT']  OK
+--- read back: the value outlives its holder, whose set still bounds it
+    new a / vnew v a / newh h v / hget w h / send a / vuse w
+    0223: reject:K5.1-frozen-transfer  runs: None  OK
+    without v_read_back: accept  runs: ['RACE']  OK
+--- read back: a value over the holder itself, kept past the scope of the holder
+    new a / vnew v a / { /   newh h v /   hthis h /   hget w h /   asgb v w / } / vuse v
+    0223: reject:K2.3-borrow-outlives-source  runs: None  OK
+    without v_read_binding: accept  runs: ['FAULT']  OK
+--- one of two sources disposed: not certain, so a run-time fault (K4.2), as for a class in 0212
+    new a / vnew v a / newh h v / hthis h / hget w h / disp h / vuse w
+    0223: accept  runs: ['FAULT']  OK
+--- self source, in a member: the field is replaced
+    new a / vnew v a / newh h v / hself h / hrenew h / huse h
+    0223: reject:0223-self-source  runs: None  OK
+    without v_self_excluded: accept  runs: ['FAULT']  OK
+--- self source, in a member: the field value is taken out and sent
+    new a / vnew v a / newh h v / hself h / htake c h / send c / huse h
+    0223: reject:0223-self-source  runs: None  OK
+    without v_self_excluded: accept  runs: ['RACE']  OK
+--- self source, from the caller
+    new a / vnew v a / newh h v / hview w h / hput h w / hrenew h / huse h
+    0223: reject:0223-self-source  runs: None  OK
+    without v_self_excluded: accept  runs: ['FAULT']  OK
+--- a value over `this` is always live when the object is
+    new a / vnew v a / newh h v / hthis h / hrenew h / huse h
+    0223: accept  runs: ['ok']  OK
+--- erasure: a plain Object parameter ends in a task nobody awaits
+    new a / vnew v a / fire v / send a / tick
+    0223: reject:0223-erasing-position  runs: None  OK
+    without v_erasure_barred: accept  runs: ['RACE']  OK
+--- the same with the object itself: recorded trust, in the spec today
+    new a / fire a / send a / tick
+    0223: accept  runs: ['RACE']  OK
+--- field paths: a value over a field of an outside object; the field value is moved out and sent
+    new a / vfld v a / newh h v / fmove c a / send c / huse h
+    0223: reject:K5.1-frozen-transfer  runs: None  OK
+    without v_paths: accept  runs: ['RACE']  OK
+--- a slot kill of an outside object: K5.6, as for a local value
+    new a / vfld v a / newh h v / fst a / huse h
+    0223: accept  runs: ['FAULT']  OK
+--- the same with the value in a local
+    new a / vfld v a / fst a / vuse v
+    0223: accept  runs: ['FAULT']  OK
+--- taken out by a member, then sent, while a local value borrows it: a gap today (probe x1), no store involved
+    new a / vnew v a / newh h v / hview w h / htake c h / send c / vuse w
+    0223: accept  runs: ['RACE']  OK
+--- the same gap through a stored value
+    new a / vnew v a / newh h v / hview w h / newh g w / htake c h / send c / huse g
+    0223: accept  runs: ['RACE']  OK
+
+selftest0223: 28 passed, 0 failed
