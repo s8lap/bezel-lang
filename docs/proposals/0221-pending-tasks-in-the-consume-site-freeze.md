@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — draft, 2026-12-23, revised after one critique (§9) |
+| **Status** | accepted — 2026-12-23, with the decisions in §8; not yet in the spec |
 | **Tracking issue** | none yet |
 | **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K6.4), §28.3.8 (*Reach*), §28.3.9 (*Frame locals*, *Field paths*), §28.3.12 (clause 5), §28.14 (one sentence), §30.1 (*Borrowed parameters, `this`, and captures are held until settlement*), §30.14 (its example of a pending frame). rationale §12.10 and the sentence that pending frames are invisible to a body-local rule. code-generation reference (the freeze entry and one rejected shape). Guide 04 (§1's abandonment paragraph). No grammar change and no standard-library change. |
 | **Written against** | spec v0.370, `origin/main` at `3c4589d43` |
@@ -176,8 +176,12 @@ Corpus: one case for each row of §3 and for each bullet of §2's item 4. No exi
 
 ## 8. Decisions
 
-1. Reopen the declined row for transfers, its bar unmet, on §5's grounds. Recommended.
-2. Reject at every transfer K5.1 freezes, or only where the value visibly leaves the domain (alternative 1). Recommended: every transfer, so that a task is treated as the other holders of a borrow are, the two exceptions of §2's item 3 aside.
+Accepted on 2026-12-23, with these decisions:
+
+1. The declined row on tracing a task local is reopened for transfers, its bar unmet, on §5's grounds. For disposal and overwrite it stands.
+2. The rejection applies at every transfer K5.1 freezes, not only where the value visibly leaves the domain. The costs in §3 are accepted.
+
+The fixes made after the critic's second read (§9) are reviewed with the spec wording, before graduation.
 
 ## 9. Critique record
 

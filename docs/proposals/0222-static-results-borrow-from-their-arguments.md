@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — draft, 2026-12-23, revised after one critique (§9) |
+| **Status** | accepted — 2026-12-23, with the decisions in §8; not yet in the spec |
 | **Tracking issue** | [#3054](https://github.com/s8lap/bezel-lang/issues/3054) (proposal 0088's, whose stage 2 this would replace) |
 | **Target documents** | spec §28.3.1 (K1.5), §28.3.4 (the *Any call* row), §28.3.5 (rows 1, 4, 7 and 8, *Bare-type-parameter returns*' callee side and its note on `Pick`, *The sources an argument contributes* items 3 and 5), §28.3.6 (*Factory methods and sourceless returns*, its notes and its example), §28.3.8 (the field-store bullet, clause 2; items 2 to 4 of the return bullet), §9.7 (the return bullet, its generic paragraph and its example), §11.8, §15.4 (fresh literals at a static return), §27.1.1 and §27.6 (derived-interface slots), §28.6 (two sentences), Appendix C.3. rationale §5.7. code-generation reference (the announcement table, rule 1 below it, the rows on static returns). Guide 01 (one bullet). Tour (one sentence). `DECLINED.md` (§5). No grammar change and no standard-library change. |
 | **Written against** | spec v0.370, `origin/main` at `3c4589d43` |
@@ -186,8 +186,12 @@ C++ test files with rows to change, found by reading, so there may be more: `sta
 
 ## 8. Decisions
 
-1. No marker (this proposal), a `sourced` marker with the full source set, or no change. Recommended: no marker. It removes a special case instead of adding a keyword, and a forgotten `owned` is still an error in every body.
-2. Include values that hold borrows, spans among them, or only class and interface results. Recommended: include them. The price is §4's `LoadFile`; without them `Longer` and `Wrap` stay unwritable as concrete static methods.
+Accepted on 2026-12-23, with these decisions:
+
+1. No marker. A static method without `owned` lends. This reverses proposal 0088's decline of an unmarked form, and it replaces that proposal's stage 2 when it graduates.
+2. Values that hold borrows are included, spans, records and choices among them. The price is §4's `LoadFile`.
+
+The fixes made after the critic's second read (§9) are reviewed with the spec wording, before graduation.
 
 ## 9. Critique record
 
