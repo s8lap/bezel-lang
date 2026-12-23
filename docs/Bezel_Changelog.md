@@ -17085,14 +17085,18 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 - **The consume table** (spec §28.3.4, §28.3.7). A read in one of its positions consumes the local. The text said that it transfers ownership, which an explicit disposal (K3.9) does not.
 - **Slots of an owning inline array** (spec §28.7) are never moved-from (K9.2). The text spoke of accounting for such slots, and now names what §15.3 defines: slots whose object was already disposed.
 
-**An `out owned` slot is frozen against reassignment (2026-12-23).** After `r := new Item(); var b := r;` in a method with `out owned r: Item`, a second `r := new Item();` disposes the value that `b` borrows. §28.7 lists the slot among the locations whose old value an assignment disposes, but K5 named only locals and `owned` parameters as frozen. The slot is the callee's own for the call (§22.3), so its borrows are visible in the body as a local's are, and the reason of K5.2 applies: the assignment does not show that it disposes something. It is frozen (spec K5, §28.3.9, §28.7). The alternative, to leave it to checked disposal as for a field, was declined: a field may have aliases that the body does not see, and this slot has none.
+**An `out owned` slot is frozen against reassignment (2026-12-23).** After `r := new Item(); var b := r;` in a method with `out owned r: Item`, a second `r := new Item();` disposes the value that `b` borrows. §28.7 lists the slot among the locations whose old value an assignment disposes, but K5 named only locals and `owned` parameters as frozen. The slot is the callee's own for the call (§22.3), so its borrows are visible in the body as a local's are, and the reason of K5.2 applies: the assignment does not show that it disposes something. It is frozen (spec K5, §28.3.9, §28.7), and so is the slot of a plain `out` parameter of move-only type, where `owned` is redundant (§28.1). The other rules for owned bindings name the slot too: a closure may not assign to it (§28.3.7), it may not be a `ref` or `out` argument (§22.3), and it takes an owned value only (§28.3.3). The alternative, to leave it to checked disposal as for a field, was declined: a field may have aliases that the body does not see, and this slot has none.
 
 - **Kernel.** K5's opening names the slot. No axiom is added. Body locality: local.
 
-**Documents touched.** Spec as listed. Code-generation reference §4.4 and the pins (v0.373). The guides' and the Tour's pins are unchanged.
+**Documents touched.** Spec as listed, and Appendix C.3. Rationale §5.26 (A13). Code-generation reference (three sentences) and the pins (v0.373). `DECLINED.md` (one row). The guides' and the Tour's pins are unchanged.
 
-**Migration.** None. The compiler already rejects the reassignment, with the diagnostic it gives for a local.
+**Migration.**
 
-  Rule corpus: new, classified on the prerelease compiler: `s28_7_0910`, `s28_7_0911`. Requoted: `s28_3_9904`, `s28_3_9905`, `s28_3_9908`. The manifest and the coverage matrix are regenerated.
+  Newly rejected: reassigning the callee's slot of an `out owned` parameter while a local borrow of its value is live. Reassign after the last use of the borrow, or build the value in a local and store it once. The compiler already rejects this for a class-typed slot in a method or a constructor, with the diagnostic it gives for a local.
+
+  Spec-ahead-of-impl: a slot in a lambda's body, and a slot of a move-only type. The compiler accepts both today.
+
+  Rule corpus: new, `s28_7_0910`–`0914`. Requoted: `s28_3_9904`, `s28_3_9905`, `s28_3_9908`. The manifest and the coverage matrix are regenerated.
 
   Doc-example corpus: not regenerated (#1380).
