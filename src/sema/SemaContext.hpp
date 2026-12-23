@@ -2087,6 +2087,88 @@ inline bool isStdlibValueRecordBuiltinName(std::string_view n) {
            n == "JsonOptions" || n == "Ptr";
 }
 
+// fix #11193 (§12.4, stdlib §1 *Extensibility*, v0.370): the standard
+// library's OPEN compiler-known base classes — the classes stdlib §1's
+// Extensibility row opens to user subclasses: `Encoding` (stdlib §3.2),
+// `Stream` (§7.1), `TextReader` and `TextWriter` (§7.4).  §12.4 (v0.370):
+// "A compiler-known class — a class of the standard library, or `Exception`
+// and the built-in exception types (§31.4) — is a valid base class only where
+// the text that declares it states that user code may derive from it: stdlib
+// §1 (Extensibility) lists the library classes so opened, and §31.4 opens the
+// exception family."  `Object` is NOT a compiler-known class in this sense
+// (§12.4) and is not listed here.
+//
+// The ONE list for the opened set: `Resolver::isClosedCompilerKnownClass`
+// (src/sema/TypeResolution_Names.cpp) asks the same question from the other
+// side — whether a name is a compiler-known class CLOSED to inheritance — and
+// reads this predicate rather than a second copy of the four names.
+inline bool isBuiltinOpenBaseClassName(std::string_view n) {
+    return n == "Encoding" || n == "Stream" || n == "TextReader" ||
+           n == "TextWriter";
+}
+
+// fix #11193 (§5.1 "Reference conversions", §12.4, §31.4, v0.370): is `n` the
+// name of a COMPILER-KNOWN BUILT-IN CLASS HEAD — a heap-class of the standard
+// library, or `Exception` and the built-in exception types (§31.4)?
+//
+// THE POPULATION comes from the compiler's own registry:
+//   * the heap-pointer built-in table (`common::isHeapPointerReferenceBuiltin`)
+//     MINUS the built-in interface heads (`common::isBuiltinInterfaceHead`) —
+//     an interface is not a class (§3.1);
+//   * the built-in exception family (`common::isBuiltinExceptionName`, §31.4).
+//
+// This is the population the BUILT-IN → BUILT-IN arms of `checkAssignable`
+// read (#6684's unrelated-pair refusal, #4733's built-in → user-class gate):
+// for those pairs the compiler must know the built-in class HIERARCHY to tell
+// an upcast from an unrelated pair, and it knows it only for the exception
+// family (`common::builtinExceptionParentOf`). The standard library's OPEN
+// abstract base classes (`Stream`, `TextReader`, `TextWriter`, `Encoding`)
+// are therefore NOT in this population — stdlib §7.2's `FileStream: Stream`
+// is an upcast the compiler has no table for — and they are reached through
+// `isCompilerKnownClassName` below, which is the population a USER class is
+// measured against (the user class's own ancestor chain answers that side).
+//
+// The standard library's VALUE built-ins (`isValueBuiltinByName` above:
+// `DateTime`, `Guid`, `CancellationToken`, the span views, …) are RECORDS —
+// value types (§3.1), not classes — and are NOT excluded here: two of them
+// (`CancellationToken`, `__Buffer`) sit in the heap table, and the arms that
+// read this predicate OWN their wording for them (see the carve-out in
+// `checkAssignable`'s #10024 arm).  A caller that needs the CLASS-only
+// population asks the TYPE-level discriminator instead —
+// `isStdlibValueBuiltinType` — which is the house test for "this TypeRef is
+// a stdlib value builtin".
+inline bool isBuiltinClassHeadName(std::string_view n) {
+    if (n.empty()) return false;
+    if (common::isBuiltinInterfaceHead(n)) return false;
+    if (common::isBuiltinExceptionName(n)) return true;
+    return common::isHeapPointerReferenceBuiltin(n);
+}
+
+// fix #11193 (§5.1 "Reference conversions", §12.4, §31.4, v0.370): is `n` the
+// name of a COMPILER-KNOWN CLASS — a class of the standard library, or
+// `Exception` and the built-in exception types (§31.4)?
+//
+// §12.4 (v0.370): "A compiler-known class — a class of the standard library,
+// or `Exception` and the built-in exception types (§31.4) — is a valid base
+// class only where the text that declares it states that user code may derive
+// from it: stdlib §1 (Extensibility) lists the library classes so opened, and
+// §31.4 opens the exception family."
+//
+// This is `isBuiltinClassHeadName` PLUS the standard library's OPEN abstract
+// base classes (`isBuiltinOpenBaseClassName` above: `Encoding`, `Stream`,
+// `TextReader`, `TextWriter`) — classes the heap-pointer table does not
+// carry, because a value of those types is a USER subclass's instance
+// (§12.4).  `Object` is NOT a compiler-known class in this sense (§12.4) and
+// is not listed.
+//
+// A USER class reaches a compiler-known class only where that class is on the
+// user class's own ancestor chain (§5.1's "class to base class, transitively"),
+// and the chain is read from the USER class's declaration — so the built-in
+// side needs the NAME only, and this population is the right one for it.
+inline bool isCompilerKnownClassName(std::string_view n) {
+    return isBuiltinClassHeadName(n) || isBuiltinOpenBaseClassName(n);
+}
+
 // fix #8591 (spec §14.2 bounds table; stdlib §2.5 `TimeSpan`, §2.6 `Guid`;
 // v0.357): is `t` a STDLIB VALUE BUILTIN — one of the compiler-intrinsic
 // value types the standard library declares as a `public record`?

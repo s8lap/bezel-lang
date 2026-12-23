@@ -9,7 +9,7 @@
 #include "common/BuiltinRegistry.hpp"  // isBuiltinExceptionName — §31.4 (#2950)
 #include "common/OwnershipFacts.hpp"   // isMoveOnlyValueType — §14.4 / §15.3 (#3794)
 #include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName — the ONE alias-transparent
-                                                // simple-name read (§27.8 / §2.2) — fix #6118
+                                                // simple-name read (§27.8 / §2.2) — fix #11193
 #include "sema/ConstFold.hpp"
 #include "sema/ExprTypecheck_impl.hpp"  // isValidRangeElementType / rangeElementTypeName — fix #3247 / §16.3
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
@@ -38,15 +38,15 @@ namespace {
 // class rows of the builtin class table, which lists every reserved built-in
 // class with its module path.
 bool isClosedCompilerKnownClass(std::string_view n) {
-    static constexpr std::string_view kOpenedOrNotReached[] = {
-        "Encoding", "Stream", "TextReader", "TextWriter", "Object",
-    };
+    // `Object` is every class's implicit base (§8.1) and is not a
+    // compiler-known class in this sense; the four OPENED library classes
+    // (Encoding, Stream, TextReader, TextWriter) are the shared
+    // `isBuiltinOpenBaseClassName` list (stdlib §1 *Extensibility*).
+    if (n == "Object" || isBuiltinOpenBaseClassName(n)) return false;
     static constexpr std::string_view kValueShaped[] = {
         "DateTime", "TimeSpan", "DateOnly", "TimeOnly", "Guid", "Range",
         "IntPtr", "UIntPtr", "ExceptionInfo", "JsonOptions",
     };
-    for (std::string_view s : kOpenedOrNotReached)
-        if (s == n) return false;
     for (std::string_view s : kValueShaped)
         if (s == n) return false;
     if (common::isBuiltinExceptionName(n) || common::isBuiltinInterfaceHead(n))
@@ -1826,11 +1826,25 @@ void Resolver::resolveTypeDecl(const ast::TypeDecl& td, Scope* parent) {
         // with no user TypeSymbol (`declaration == nullptr`), so the rule keys
         // on the simple name against the registry's closed set; a user class
         // of the same name resolves to a declaration and is not reached here.
+        //
+        // fix #11193 (§12.4 / §27.8, v0.376): the name compared is the base's
+        // RESOLVED head, not the spelling the source wrote. A base class
+        // named through a type alias — `type SBAlias := StringBuilder; class
+        // Bad : SBAlias` — names the SAME closed class as `class Bad :
+        // StringBuilder`, and §27.8 makes the alias "a pure synonym — it does
+        // not create a new type": the alias must not be an escape hatch from
+        // §12.4. MEASURED on the base (r30-c1 @ 026880a83): the declaration
+        // was ACCEPTED (the spelling `SBAlias` is in no closed set), so a
+        // class that inherits a closed built-in slipped in — and the §5.1
+        // conversion arm, once it resolves the alias too, would then have
+        // read that class as a `StringBuilder`. The head is read through
+        // `namedTypeSimpleName` — the ONE alias-transparent simple-name read
+        // (sema/BuiltinInterfaceAncestors.hpp) — and not through a second
+        // reader written here.
         if (td.kind == ast::TypeDeclKind::Class && ref &&
-            ref->kind == TypeRef::Kind::Named && !ref->declaration &&
-            bt->name && !bt->name->parts.empty()) {
-            std::string_view bn = bt->name->parts.back();
-            if (isClosedCompilerKnownClass(bn)) {
+            ref->kind == TypeRef::Kind::Named && !ref->declaration) {
+            const std::string_view bn = namedTypeSimpleName(ref);
+            if (!bn.empty() && isClosedCompilerKnownClass(bn)) {
                 ctx_.diagnostics().report(
                     Severity::Error, bt->span.begin,
                     std::string("cannot inherit from compiler-known class `") +

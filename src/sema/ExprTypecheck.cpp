@@ -12204,12 +12204,12 @@ void ExprTC::checkAssignable(
     // spelling that works — which is what §14.2's closed constructor surface
     // and §32.7 already require of every other built-in with no implicit row.
     {
-        auto isBuiltinClassHead = [](std::string_view n) {
-            return !n.empty() &&
-                   (common::isHeapPointerReferenceBuiltin(n) ||
-                    common::isBuiltinExceptionName(n)) &&
-                   !common::isBuiltinInterfaceHead(n);
-        };
+        // fix #11193 (§5.1 "Reference conversions", §12.4, v0.370): the
+        // built-in CLASS population is ONE shared predicate —
+        // `isBuiltinClassHeadName` (src/sema/SemaContext.hpp): the
+        // heap-pointer built-in table minus the interface heads, the built-in
+        // exception family, and the standard library's OPEN abstract base
+        // classes (`Encoding`, `Stream`, `TextReader`, `TextWriter`).
         // The four SPAN heads are #6312's (`spanHead` in that arm, further
         // down this chain), and `isValueBuiltinByName` names all four.
         auto isSpanHead = [](std::string_view n) {
@@ -12218,7 +12218,7 @@ void ExprTC::checkAssignable(
         };
         bool fromConcretePrim = from->kind == TypeRef::Kind::Primitive &&
                                 from->primitive != PrimitiveType::Object;
-        // `!isBuiltinClassHead && !isSpanHead` are OWNERSHIP carve-outs, not
+        // `!isBuiltinClassHeadName && !isSpanHead` are OWNERSHIP carve-outs, not
         // kind carve-outs: two heads `isValueBuiltinByName` names are already
         // rejected, with their OWN diagnostic, by an arm FURTHER DOWN this
         // chain — and this arm sits EARLIER, so without the carve-outs it
@@ -12246,7 +12246,7 @@ void ExprTC::checkAssignable(
         bool toIsValueBuiltinNamed =
             to->kind == TypeRef::Kind::Named && !to->declaration &&
             isValueBuiltinByName(to->headName()) &&
-            !isBuiltinClassHead(to->headName()) &&
+            !isBuiltinClassHeadName(to->headName()) &&
             !isSpanHead(to->headName());
         // stdlib §4.18: `DictionaryEntry<K, V>` / `DrainedEntry<K, V>` are
         // synthetic record TypeRefs (no astNode, importedName-keyed — see
@@ -12512,19 +12512,15 @@ void ExprTC::checkAssignable(
               common::isBuiltinInterfaceHead(from->headName())));
         // The TARGET: a class. A user class carries a TypeSymbol of kind
         // `Class`; a built-in class carries none and is named by the
-        // heap-pointer-reference / built-in-exception tables — the same
-        // "built-in class" notion the #6684 arm below uses, so the two arms
-        // read one set of names.
+        // compiler's own registry — the shared `isBuiltinClassHeadName`
+        // predicate (fix #11193), the same notion the #6684 arm below uses.
         bool toIsClass = false;
         if (to->kind == TypeRef::Kind::Named) {
             if (to->declaration) {
                 toIsClass = to->declaration->kind == ast::TypeDeclKind::Class;
             } else {
                 std::string_view toH = to->headName();
-                toIsClass = !toH.empty() &&
-                            (common::isHeapPointerReferenceBuiltin(toH) ||
-                             common::isBuiltinExceptionName(toH)) &&
-                            !common::isBuiltinInterfaceHead(toH);
+                toIsClass = isBuiltinClassHeadName(toH);
             }
         }
         if (fromIsInterface && toIsClass) {
@@ -13937,12 +13933,20 @@ void ExprTC::checkAssignable(
     // (`IOException` → `Exception`, `Array<T>` → `IEnumerable<T>`) is handled
     // by the variance arm above and is left alone here.
     {
-        auto isBuiltinClassHead = [](std::string_view n) {
-            return !n.empty() &&
-                   (common::isHeapPointerReferenceBuiltin(n) ||
-                    common::isBuiltinExceptionName(n)) &&
-                   !common::isBuiltinInterfaceHead(n);
-        };
+        // fix #11193 (§5.1 "Reference conversions", §12.4, v0.370): the
+        // built-in CLASS population is now ONE shared predicate —
+        // `isBuiltinClassHeadName` (src/sema/SemaContext.hpp) — so this gate
+        // and the #8408 arm above read the same set (the heap-pointer built-in
+        // table minus the interface heads, plus the built-in exception
+        // family). The #11193 arm below measures a USER class against the
+        // wider `isCompilerKnownClassName` population, which adds the
+        // standard library's OPEN abstract base classes (`Encoding`, `Stream`,
+        // `TextReader`, `TextWriter`): a built-in → built-in pair needs the
+        // built-in class HIERARCHY (stdlib §7.2's `FileStream: Stream` is an
+        // upcast), and the compiler knows that hierarchy only for the
+        // exception family — so the built-in → built-in arms keep the
+        // narrower set, and the user-class side answers the open classes from
+        // the USER class's own ancestor chain.
         std::string_view fromName = namedRefSimpleName(from);
         std::string_view toName = namedRefSimpleName(to);
         bool fromIsTypeVar =
@@ -13956,7 +13960,7 @@ void ExprTC::checkAssignable(
         bool fromBuiltinClass =
             from->kind == TypeRef::Kind::Named && !from->declaration &&
             from->genericArgs.empty() && !fromIsTypeVar &&
-            isBuiltinClassHead(fromName);
+            isBuiltinClassHeadName(fromName);
         // fix #6347 (§5.1 "Reference conversions", v0.338): the SAME
         // predicate WITHOUT the `from->genericArgs.empty()` restriction —
         // i.e. it also answers true for a GENERIC built-in class such as
@@ -13976,7 +13980,7 @@ void ExprTC::checkAssignable(
         // for an UNRELATED reason (§4.2/#1327 takes its owning shape first),
         // not by this arm — every one of these names is in the same
         // `kHeapPointerReferenceBuiltins` row and none is a built-in
-        // interface head, so `isBuiltinClassHead` cannot separate them.
+        // interface head, so `isBuiltinClassHeadName` cannot separate them.
         // §5.1's list of implicit reference conversions is CLOSED ("The
         // following conversions are implicit") — identity, class-to-base,
         // anything-to-`Object`, type-to-an-interface-it-conforms-to,
@@ -13989,11 +13993,11 @@ void ExprTC::checkAssignable(
         // already rules out every legitimate built-in target.
         bool fromBuiltinClassAnyArgs =
             from->kind == TypeRef::Kind::Named && !from->declaration &&
-            !fromIsTypeVar && isBuiltinClassHead(fromName);
+            !fromIsTypeVar && isBuiltinClassHeadName(fromName);
         bool toBuiltinClass =
             to->kind == TypeRef::Kind::Named && !to->declaration &&
             to->genericArgs.empty() && !toIsTypeVar &&
-            isBuiltinClassHead(toName);
+            isBuiltinClassHeadName(toName);
         // fix #10131 (§5.1, §14.2, v0.361): a USER INTERFACE target is the
         // same pair. A built-in conforms to no user interface (§14.2 rules
         // 1-4 read the candidate's own stdlib declaration), so type-to-an-
@@ -14083,6 +14087,127 @@ void ExprTC::checkAssignable(
                 "to a base class, an interface it implements, or `Object`");
             return;
         }
+        // fix #11193 (§5.1 "Reference conversions", §12.4, §31.4, v0.370): a
+        // USER-DECLARED CLASS at a COMPILER-KNOWN BUILT-IN CLASS.
+        //
+        // THE RULE. §5.1's implicit reference conversions are a CLOSED list
+        // (v0.370): "identity: every type converts to itself"; "class to base
+        // class, transitively, up to `Object`"; "any type to `Object`"; "a
+        // type to an interface it implements or conforms to"; "interface to
+        // extended interface, directly or transitively"; "a type parameter to
+        // an interface or class its constraints guarantee conformance to";
+        // and §12.9's variance-induced conversions. The only row that carries
+        // a CLASS to a CLASS is "class to base class, transitively" — so a
+        // user class reaches a compiler-known built-in class ONLY when that
+        // class is on the user class's ancestor chain. §12.4 closes the
+        // compiler-known classes to inheritance unless their text opens them
+        // (stdlib §1 *Extensibility*: `Encoding`, `Stream`, `TextReader`,
+        // `TextWriter`, and the §31.4 exception family), so the chain is
+        // short and the row is easy to state.
+        //
+        // WHAT WAS BROKEN. The #6118 arm above covers the built-in EXCEPTION
+        // family only, and every other arm is keyed on the SOURCE being a
+        // built-in (`fromBuiltinClass`), on the TARGET being a USER class
+        // (`toUserClass`), or on a generic built-in INTERFACE target — so a
+        // user class at a built-in CLASS target matched none of them and
+        // reached the catch-all accept. MEASURED on the base (r30-c1 @
+        // fd31a78b0): the issue's repro (`var s: StringBuilder := f;` over a
+        // user class `f`) compiled with no diagnostic and then SEGFAULTED
+        // (exit 139) — the value read as a `StringBuilder` is not one. The
+        // same shape was accepted for EVERY built-in class of the standard
+        // library: `Mutex`, `CancellationTokenSource`, `Random`, `FileStream`,
+        // `Stopwatch`, `Task`, `Channel<T>`, `Dictionary<K,V>`, `Shared<T>`,
+        // `Stream`, `TextReader`, `TextWriter`, `Encoding`, … — at a local, at
+        // an argument, at a return, at a field, at a collection-literal
+        // element, at a nullable target and at a generic type argument.
+        //
+        // WHAT STAYS ADMITTED, each for its own §5.1 row:
+        //   * a user class at its OWN base class (`Bar: Foo` at a `Foo`
+        //     target) — "class to base class"; the ancestor chain is read
+        //     below;
+        //   * a user class DERIVED from a built-in class that its text opens
+        //     (`MyEx: IOException` at an `Exception` target, `MyStream:
+        //     Stream` at a `Stream` target) — "class to base class", through
+        //     the same chain;
+        //   * a user class at `Object` — "any type to `Object`" (the root is
+        //     a primitive, so it never reaches this arm);
+        //   * a user class at a built-in INTERFACE it implements — "a type to
+        //     an interface it implements" (the interface arms own that, and
+        //     this arm's target set is the CLASS population);
+        //   * a user class at a USER class — the declaration-keyed arms own
+        //     that (identity, base class, interface conformance).
+        {
+            const bool fromIsUserClass =
+                from->kind == TypeRef::Kind::Named && from->declaration &&
+                isUserDeclaredTypeSym(from->declaration) &&
+                from->declaration->kind == ast::TypeDeclKind::Class &&
+                !fromIsTypeVar;
+            // The TARGET: a compiler-known built-in CLASS. A built-in class
+            // carries no TypeSymbol (`to->declaration == nullptr`), and its
+            // name is read through the shared `isCompilerKnownClassName`
+            // predicate (fix #11193) — the compiler's own registry (the
+            // heap-pointer built-in table minus the interface heads, the
+            // built-in exception family, and the standard library's OPEN
+            // abstract base classes). A stdlib VALUE builtin (a record:
+            // `DateTime`, `Guid`, `CancellationToken`, the span views) is a
+            // value type (§3.1), not a class, and keeps the rejection its own
+            // arm already gives it.
+            const bool toIsBuiltinClass =
+                to->kind == TypeRef::Kind::Named && !to->declaration &&
+                !toIsTypeVar && !isStdlibValueBuiltinType(to) &&
+                isCompilerKnownClassName(to->headName());
+            if (fromIsUserClass && toIsBuiltinClass) {
+                // The built-in class must be on the user class's ANCESTOR
+                // chain (§5.1's "class to base class, transitively").
+                // `namedAncestorChain` walks the declared bases — including the
+                // built-in ones, which carry no TypeSymbol and so live in the
+                // AST base list (#3139) — and the built-in exception
+                // hierarchy; its FIRST entry is the type ITSELF, and that
+                // entry must be skipped: a user class may be NAMED after a
+                // built-in class (`class StringBuilder` in a user's own
+                // module is a DISTINCT type, §2.2), and its own name must
+                // not make the conversion legal.
+                //
+                // fix #11193 (§5.1 / §27.8 / §2.2, v0.376): the ancestor is
+                // compared by its RESOLVED head, not by the SPELLING the
+                // source wrote. A base class named through a type alias —
+                // `type SAlias := Stream; class MyStream : SAlias` — IS the
+                // aliased built-in: §27.8 "a type alias is a pure synonym — it
+                // does not create a new type", and §2.2 "identity, equality,
+                // and method dispatch all see through the alias". The chain
+                // entry's name is the spelling (`SAlias`), so the spelling
+                // comparison never matched the built-in and the conversion
+                // was REFUSED although §5.1's "class to base class,
+                // transitively" admits it — a valid program refused, and the
+                // compiler's own runtime type test (`s is Stream`) and its own
+                // member lookup (`s.Read(..)`, `s.CanRead`) said the class IS
+                // a `Stream` on that same compiler.
+                //
+                // The head is read through `namedTypeSimpleName` — the ONE
+                // alias-transparent simple-name read (sema/
+                // BuiltinInterfaceAncestors.hpp) — and not through a second
+                // reader written here.
+                bool reaches = false;
+                const std::vector<std::pair<std::string_view, TypeRef*>>
+                    chain = namedAncestorChain(from);
+                for (std::size_t i = 1; i < chain.size(); ++i) {
+                    if (namedTypeSimpleName(chain[i].second) == to->headName()) {
+                        reaches = true;
+                        break;
+                    }
+                }
+                if (!reaches) {
+                    const std::string f(from->declaration->name),
+                                      t(to->headName());
+                    reportNotConvertible(
+                        "the built-in type `" + t + "` is not a base of `" +
+                        f + "` — §5.1 converts a class only to a base class, "
+                        "an interface it implements, or `Object`, and `" + f +
+                        "` is not a base of `" + t + "`");
+                    return;
+                }
+            }
+        }
         // fix #6684 (§5.1 "Reference conversions", v0.339; #6073 item 4):
         // built-in CLASS → a DIFFERENT built-in class. The exception pair is
         // judged just above and a user-class target by the arms below, but a
@@ -14150,7 +14275,7 @@ void ExprTC::checkAssignable(
         // its stdlib declaration, which names no user interface, so the user
         // interface is never one it extends (a user interface EXTENDING the
         // built-in one is the reverse direction, a downcast). The arms above
-        // are keyed on a built-in CLASS head (`isBuiltinClassHead` excludes
+        // are keyed on a built-in CLASS head (`isBuiltinClassHeadName` excludes
         // every interface head), so this source reached the catch-all accept
         // and a user-interface call dispatched on an object implementing
         // none of its members (#10131's crash shape). The type arguments do
