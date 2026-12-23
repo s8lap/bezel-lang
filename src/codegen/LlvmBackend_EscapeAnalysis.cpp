@@ -8071,8 +8071,10 @@ struct StringEscapeWalker {
         // that faults gives back. Read as the walk's default for a built-in
         // callee (no parameter list to map: an ESCAPE), the local's scope-end
         // release never armed and its +1 was stranded beside the channel's.
-        // The element as written, the lowering's own test (a type parameter
-        // element keeps the pre-fix transfer there, so it stays an ESCAPE here).
+        // fix #11097 (§14.1): an element written `T` is `string` too. This walk
+        // tracks a string, and the string it asks about is the argument (below),
+        // so a `T` that the argument converts to is bound to `string` in the
+        // instantiation the question is about.
         bool channelSendBorrowsArg = false;
         if (stringReleaseMode && !inLambda) {
             if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee)) {
@@ -8088,8 +8090,9 @@ struct StringEscapeWalker {
                             (rt->headName() == "ChannelSender" ||
                              rt->headName() == "Channel") &&
                             et &&
-                            et->kind == sema::TypeRef::Kind::Primitive &&
-                            et->primitive == sema::PrimitiveType::String;
+                            (et->isResolvedTypeParam() ||
+                             (et->kind == sema::TypeRef::Kind::Primitive &&
+                              et->primitive == sema::PrimitiveType::String));
                     }
                 }
             }

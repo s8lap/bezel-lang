@@ -9751,6 +9751,15 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
             return llvm::ConstantPointerNull::get(ptrTy());
         return vit->second;
     };
+    // fix #11097 (§14.1, §30.15): the item type of the channel or sender type
+    // `chTy` in the body being lowered. In a generic body a `Channel<T>` is
+    // the instantiation's channel, whose other end may be used where `T` is
+    // written out, so its items are encoded, owned and decoded as the concrete
+    // type says. Every question below about the item asks this type.
+    auto itemTypeOf = [&](const sema::TypeRef* chTy) -> const sema::TypeRef* {
+        if (!chTy || chTy->genericArgs.empty()) return nullptr;
+        return types_->substitute(chTy->genericArgs[0], genericSubstSemaTy_);
+    };
     // fix #10850 (§30.15, stdlib §6.9, v0.363): the runtime send entry
     // points' `borrowedStr` flag, decided by the element type AND the shape
     // of the argument, in ONE place for the three send sites below. stdlib
@@ -9771,13 +9780,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
     // reference.
     auto sendBorrowedStrArg = [&](const sema::TypeRef* chTy,
                                   const ast::Expr* arg) -> llvm::Value* {
-        const sema::TypeRef* el =
-            chTy && !chTy->genericArgs.empty() ? chTy->genericArgs[0] : nullptr;
-        // The element as WRITTEN: a bare type parameter bound to `string` is
-        // left on the pre-fix transfer, because the escape walk's generic
-        // formal summary (`isCalleeParamNonEscaping`) is read without the
-        // binding and would keep the caller's argument escaped — a reference
-        // taken here would then strand the caller's own.
+        const sema::TypeRef* el = itemTypeOf(chTy);
         const bool borrowed = el && arg &&
                               el->kind == sema::TypeRef::Kind::Primitive &&
                               el->primitive == sema::PrimitiveType::String &&
@@ -9826,9 +9829,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // `sema::isAggregateChannelElement(T)` rather than on the
                 // lowered LLVM type.
                 llvm::Value* itemArg = encodeChannelItemWord(
-                    item, recvTy->genericArgs.empty() ? nullptr
-                                                     : recvTy->genericArgs[0],
-                    call.args[0].value.get(), "send");
+                    item, itemTypeOf(recvTy), call.args[0].value.get(), "send");
                 auto* fn = runtime_.declare("bz_channel_send",
                                             llvm::Type::getVoidTy(llvm_),
                                             {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i32()});
@@ -9868,9 +9869,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 std::vector<AccessorRefArg> outArgs;
                 // fix #5289 (§17.13 / §22.6): an `out _` discard gets a scratch
                 // `T?` slot, then disposes a received owned class value.
-                const sema::TypeRef* chElem =
-                    !recvTy->genericArgs.empty() ? recvTy->genericArgs[0]
-                                                  : nullptr;
+                const sema::TypeRef* chElem = itemTypeOf(recvTy);
                 llvm::Value* outSlot = resolveBuiltinOutArg(
                     call.args[0], tryOutNullableSlotTy(chElem), outEty,
                     outArgs);
@@ -10090,12 +10089,10 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 }
                 // The owning flag is 1 for class-T channels, 0 for value-T
                 // and string-T channels. Detect via the element type of the
-                // receiver's genericArgs[0]: a Named-with-declaration type is a
+                // receiver's item type: a Named-with-declaration type is a
                 // class.
                 int32_t is_owning = 0;
-                if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
-                    !recvTy->genericArgs.empty() && recvTy->genericArgs[0]) {
-                    auto* elemTy = recvTy->genericArgs[0];
+                if (const sema::TypeRef* elemTy = itemTypeOf(recvTy)) {
                     if (elemTy->kind == sema::TypeRef::Kind::Named &&
                         elemTy->declaration &&
                         elemTy->declaration->kind ==
@@ -10141,9 +10138,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // does: materialize element-by-element into a stack alloca.
                 if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                         call.args[0].value.get())) {
-                    const sema::TypeRef* elemTy =
-                        !recvTy->genericArgs.empty() ? recvTy->genericArgs[0]
-                                                     : nullptr;
+                    const sema::TypeRef* elemTy = itemTypeOf(recvTy);
                     if (elemTy && elemTy->kind == sema::TypeRef::Kind::InlineArray) {
                         llvm::Type* arrLlvmTy = lowerTypeRef(elemTy);
                         if (auto* aty = llvm::dyn_cast<llvm::ArrayType>(arrLlvmTy)) {
@@ -10198,9 +10193,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // is threaded in so the codec gates on
                 // `sema::isAggregateChannelElement(T)`.
                 llvm::Value* itemArg = encodeChannelItemWord(
-                    item, recvTy->genericArgs.empty() ? nullptr
-                                                     : recvTy->genericArgs[0],
-                    call.args[0].value.get(), "send");
+                    item, itemTypeOf(recvTy), call.args[0].value.get(), "send");
                 auto* fn = runtime_.declare("bz_channel_sender_send",
                                             llvm::Type::getVoidTy(llvm_),
                                             {ptrTy(), ptrTy(), ptrTy(), ptrTy(), i32()});
@@ -10226,9 +10219,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // the Send arm above — lowerExpr returns null for CollectionLiteralExpr.
                 if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                         call.args[0].value.get())) {
-                    const sema::TypeRef* elemTy =
-                        !recvTy->genericArgs.empty() ? recvTy->genericArgs[0]
-                                                     : nullptr;
+                    const sema::TypeRef* elemTy = itemTypeOf(recvTy);
                     if (elemTy && elemTy->kind == sema::TypeRef::Kind::InlineArray) {
                         llvm::Type* arrLlvmTy = lowerTypeRef(elemTy);
                         if (auto* aty = llvm::dyn_cast<llvm::ArrayType>(arrLlvmTy)) {
@@ -10281,9 +10272,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                 // identical word to the identical runtime entry point, so it
                 // gets the identical element TypeRef T.
                 llvm::Value* itemArg = encodeChannelItemWord(
-                    item, recvTy->genericArgs.empty() ? nullptr
-                                                     : recvTy->genericArgs[0],
-                    call.args[0].value.get(), "sendasync");
+                    item, itemTypeOf(recvTy), call.args[0].value.get(), "sendasync");
                 auto* fn = runtime_.declare("bz_channel_sender_send_async", ptrTy(),
                                             {ptrTy(), ptrTy(), ptrTy(), i32()});
                 return builder_.CreateCall(
