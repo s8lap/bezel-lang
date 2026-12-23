@@ -10779,9 +10779,17 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     // materializeHeapCollectionLiteral) now successfully lowers `[new Object()]`
     // without triggering the #1386 ICE. Placed BEFORE the Named guard because
     // Object is Primitive, not Named.
-    if (rt && rt->kind == sema::TypeRef::Kind::Primitive &&
-        rt->primitive == sema::PrimitiveType::Object &&
-        !rt->nullable) {
+    //
+    // fix #11036 (§14.2 / §17.7, v0.370): the construction is a LAMBDA, so
+    // the generic body's substitution can reach it too. The substitution is
+    // resolved BELOW this check (the bare type parameter is not the Object),
+    // so `new T()` at the `Object` substitution never saw this arm: the
+    // construction fell through every branch, `lowerNew` returned nullptr and
+    // the value degraded to a null POINTER — §14.2's "for a class
+    // substitution produces an owned reference via the class's parameterless
+    // constructor" makes `Object` (a class with an implicit public
+    // parameterless constructor, §22.7) a fresh instance, not a null.
+    auto constructObject = [&]() -> llvm::Value* {
         llvm::Value* obj = builder_.CreateCall(
             callocFn(),
             {builder_.getInt64(1), builder_.getInt64(8)},
@@ -10803,7 +10811,11 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             builder_.CreateStore(vtable, vtableSlotPtr);
         }
         return obj;
-    }
+    };
+    if (rt && rt->kind == sema::TypeRef::Kind::Primitive &&
+        rt->primitive == sema::PrimitiveType::Object &&
+        !rt->nullable)
+        return constructObject();
     if (!rt || rt->kind != sema::TypeRef::Kind::Named) return nullptr;
     // §22.4 / §28.3 (#1833 (b), #1467 sibling): snapshot the
     // discardOwnedOutSlots_ stack at the entry of `lowerNew` so the
@@ -10896,54 +10908,172 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         rt->astNode->name->parts.size() == 1 &&
         !genericSubstSemaTy_.empty()) {
         auto sit = substSemaFind(rt);
-        if (sit != genericSubstSemaTy_.end() && sit->second &&
-            sit->second->kind == sema::TypeRef::Kind::Named) {
-            rt = const_cast<sema::TypeRef*>(sit->second);
-            // #2017 / §14.2 (v0.197): a builtin-collection substitution
-            // (`T = Array<int>`) satisfies `where T: new()` — it is a `public
-            // class` with a public parameterless constructor (stdlib §4.4), and
-            // §14.2 lists `Array<T>` among the class types — but it carries NO
-            // user TypeSymbol (rt->declaration == null). The stdlib-collection /
-            // builtin construction dispatch in the `!rt->declaration` block below
-            // keys off `tnode`'s name; while `tnode` still named the bare
-            // parameter `T`, `colName` was "T", every branch fell through, and
-            // lowerNew returned nullptr — the local slot was never initialized,
-            // so a later use dereferenced garbage (SIGSEGV). Redirect `tnode` to
-            // the resolved substitution's node so `new T()` dispatches to the
-            // real backing (bz_array_alloc, bz_dict_alloc, …). A class/record
-            // substitution (declaration != null) skips the whole
-            // `!rt->declaration` block, so `tnode` is unused there and left
-            // untouched — that path is byte-identical to before.
-            if (!rt->declaration && rt->astNode &&
-                rt->astNode->name && !rt->astNode->name->parts.empty())
-                tnode = rt->astNode;
+        if (sit != genericSubstSemaTy_.end() && sit->second) {
+            const sema::TypeRef* bound = sit->second;
+            // fix #11036 (§14.2 / §17.7 / §17.11, v0.370): a VALUE-type
+            // substitution makes the generic body's `new T()` equivalent to
+            // `default(T)` — §14.2, verbatim: "A value-type substitution
+            // satisfies the constraint exactly when it is defaultable
+            // (§17.11), and `new T()` for it is equivalent to `default(T)`:
+            // for records the zero-valued record; for enums the zero value";
+            // §17.7 restates it — "§14.2's generic-body equivalence
+            // (`new T()` ≡ `default(T)` for a value substitution under
+            // `where T: new()`)".
+            //
+            // WITHOUT this the construction fell through EVERY branch and
+            // `lowerNew` returned nullptr, so the return degraded to the
+            // zero/null fallback: a PRIMITIVE substitution degraded silently
+            // but reported #2491's "internal: return-value expression failed
+            // to lower to a value (degraded to a zero/null return value)", and
+            // an ENUM substitution — whose return type is the enum's i32 —
+            // degraded to a POINTER null and failed IR verification outright
+            // ("Function return type does not match operand type of return
+            // inst!"). MEASURED on the base (r30-c1 at b23f33eb4): the issue
+            // #11036 repro (`Make<int>()`) printed `0` with BOTH the #2477
+            // template note and the #2491 degrade note, and `Make<Level>()`
+            // (an enum with a zero-valued constant, §17.11's enum row) did
+            // not compile at all.
+            //
+            // A RECORD is a value type too, and §9.2 decides its case:
+            // "`default(R)` runs no initializer, and neither does `new T()`
+            // in a generic body at a value-type substitution, which is
+            // `default(T)` (§14.2): a record whose initializers matter there
+            // is built by a factory the caller passes." So the generic body's
+            // `new T()` at a record is `default(R)` — the zero-valued record,
+            // with NO initializer and NO constructor run. §14.2 says the same
+            // ("for records the zero-valued record"), and §17.11 gives the
+            // per-kind value ("the record value with each field at its zero
+            // value").
+            //
+            // A NULLABLE value type is `null` there — §14.2: "A nullable
+            // value type (`int?`, `Priority?`, the nullable form of any
+            // record, enum or choice) is such a substitution and is always
+            // defaultable, so it satisfies the constraint, and `new T()` there
+            // is `null`." The nullable form of a record lowers to the tagged
+            // carrier `{i8 hasValue; R value}` (§7.1), whose zero value IS
+            // the null — the same value `default(R?)` produces, so the two
+            // spellings agree by construction.
+            //
+            // A value type's representation is a VALUE, never a pointer:
+            // `string` and `Object` are the two reference PRIMITIVES (§4.6 /
+            // §8.1) and every class and collection builtin is a pointer. The
+            // bound that is still a type PARAMETER (a nested generic
+            // specialised inside an outer generic's unspecialized template
+            // body, #2743) is not a value type — it has no concrete
+            // representation to take the default of.
+            llvm::Type* boundTy = lowerTypeRef(bound);
+            const bool boundIsValueType =
+                boundTy && !boundTy->isPointerTy() && !boundTy->isVoidTy() &&
+                bound->kind != sema::TypeRef::Kind::Error &&
+                bound->kind != sema::TypeRef::Kind::Function &&
+                !isBareTypeParamRef(bound);
+            if (boundIsValueType) {
+                // §17.11: the DEFAULT value of a type is its zero value —
+                // exactly what the `default` operator lowers to (the
+                // DefaultExpr arm in LlvmBackend_Exprs.cpp: `lowerType` +
+                // `llvm::Constant::getNullValue`). The unit type is excluded
+                // above (`lowerType` answers `void` for it and
+                // `getNullValue(void)` executes an `llvm_unreachable` that
+                // this release libLLVM compiles to `ud2` — #4665).
+                //
+                // §14.2 admits a value-type substitution at `new()` exactly
+                // when it is DEFAULTABLE, and §17.11 defines `default(T)`
+                // only for the defaultable types — so the default value
+                // exists exactly for the substitutions the constraint
+                // admits. `sema::typeHasNoDefault` is the house authority
+                // for that question (the `default` operator's own
+                // well-formedness check forwards to it), and it answers it
+                // for the CONCRETE substitution in hand.
+                //
+                // WHERE THE SUBSTITUTION IS NOT DEFAULTABLE, §14.2 says the
+                // INSTANTIATION must be REFUSED (§17.11's closing rule: "A
+                // substitution that is not defaultable … is rejected at the
+                // instantiation site"), and that refusal belongs to the
+                // semantic layer — the method call site's `new` item DEFERS
+                // on a record (ExprTypecheck_Calls.cpp's
+                // `checkGenericMethodConstraints`, the record arm's
+                // `continue`), so such a substitution still reaches here.
+                // For that shape the language has NO answer (the program is
+                // ill-formed), so this path keeps the record's
+                // CONSTRUCTION — the behaviour the base has — instead of
+                // fabricating a zero value that would put a null into a
+                // non-nullable reference slot. MEASURED (the base
+                // r30-c1 @ 19c4f6d68 vs. the default path): `record RB
+                // public S: string := "x";` at `Make<RB>()` prints `1`
+                // through the construction path and SEGFAULTS through the
+                // default path (`r.S.Length` reads a null string). The
+                // refusal gap is reported to the coordinator.
+                if (!sema::typeHasNoDefault(bound, ctx_))
+                    return llvm::Constant::getNullValue(boundTy);
+            }
+            // fix #11036 (§14.2 / §17.7, v0.370): the `Object`
+            // substitution is a CLASS substitution, so `new T()` there is
+            // `new Object()` — a fresh instance, not the null the fall-through
+            // produced. `Object` is a Primitive (§8.1) with no user
+            // declaration, so the construction is the arm above.
+            if (bound->kind == sema::TypeRef::Kind::Primitive &&
+                bound->primitive == sema::PrimitiveType::Object &&
+                !bound->nullable)
+                return constructObject();
+            if (bound->kind == sema::TypeRef::Kind::Named) {
+                rt = const_cast<sema::TypeRef*>(bound);
+                // #2017 / §14.2 (v0.197): a builtin-collection substitution
+                // (`T = Array<int>`) satisfies `where T: new()` — it is a `public
+                // class` with a public parameterless constructor (stdlib §4.4), and
+                // §14.2 lists `Array<T>` among the class types — but it carries NO
+                // user TypeSymbol (rt->declaration == null). The stdlib-collection /
+                // builtin construction dispatch in the `!rt->declaration` block below
+                // keys off `tnode`'s name; while `tnode` still named the bare
+                // parameter `T`, `colName` was "T", every branch fell through, and
+                // lowerNew returned nullptr — the local slot was never initialized,
+                // so a later use dereferenced garbage (SIGSEGV). Redirect `tnode` to
+                // the resolved substitution's node so `new T()` dispatches to the
+                // real backing (bz_array_alloc, bz_dict_alloc, …). A class/record
+                // substitution (declaration != null) skips the whole
+                // `!rt->declaration` block, so `tnode` is unused there and left
+                // untouched — that path is byte-identical to before.
+                if (!rt->declaration && rt->astNode &&
+                    rt->astNode->name && !rt->astNode->name->parts.empty())
+                    tnode = rt->astNode;
+            }
         }
     }
-    // fix #2477: `new T()` in the dead abstract template body — the
-    // genericSubstSemaTy_ lookup just above is empty there (no monomorphization
-    // binding) so the bare type-param TypeRef falls through every construction
-    // branch below and lowerNew returns nullptr. The pre-existing #2434 generic
-    // warning (lowerLocalDecl's zero-init fallback) still fires as a backstop;
-    // this is the SPECIFIC, named complement that flags the abstract-template
-    // shape by name so the silence→zero-init case is observable in source. The
-    // abstract body is dead code (real calls route through the monomorphized
-    // clone, per #2477's analysis), so this is purely a diagnostics-clarity
-    // fix — no operational change. Gated on !hasErrors() to match the #2434
-    // message-quality guard.
-    if (!rt->declaration && rt->astNode && rt->astNode->name &&
-        rt->astNode->name->parts.size() == 1 &&
-        genericSubstSemaTy_.empty() &&
-        templateGenericParamNames_.count(rt->astNode->name->parts.back()) &&
-        !ctx_.diagnostics().hasErrors()) {
-        ctx_.diagnostics().report(
-            Severity::Warning, ne.span.begin,
-            "internal: codegen cannot construct 'new " +
-            std::string(rt->astNode->name->parts.back()) +
-            "()' in the dead abstract template body: no monomorphization "
-            "binding exists for this type parameter (spec #14.1 / #14.2 "
-            "permits the form but the abstract body is never invoked — "
-            "real calls route through the monomorphized clone — #2477)");
-    }
+    // fix #11036 (§14.2 / §14.1, v0.370): the #2477 note that used to stand
+    // here — "internal: codegen cannot construct 'new T()' in the dead
+    // abstract template body: no monomorphization binding exists for this
+    // type parameter" — is GONE, and its removal is the point of this fix.
+    //
+    // WHY IT WAS A FALSE ALARM. The note could only fire where the generic
+    // body's `new T()` is legal at all: §14.2 requires the `new()` constraint
+    // for the form ("`new T()` requires the type parameter `T` to be
+    // constrained `where T: new()`" — the sema diagnostic measured on the
+    // base), so a program that reaches this branch is a program sema
+    // ACCEPTED — and §14.2 admits the form precisely so that a generic
+    // factory can mint a fresh value per instantiation. The body the note
+    // fired in is the UNSPECIALIZED TEMPLATE (§14.1): it has no monomorph-
+    // ization binding by construction, so an abstract type parameter has no
+    // construction to dispatch to — and that is not a defect of the program
+    // but the definition of a template. The value the template's copy yields
+    // is the abstract zero its dead body needs, and the LIVE code is the
+    // per-instantiation clone (or, across a module boundary, the importer's
+    // own per-instantiation monomorphization — MEASURED: an imported
+    // generic's `new T()` prints the constructed field value, 42, in the
+    // importing module).
+    //
+    // So the note told a user who wrote a VALID program that the compiler
+    // "cannot construct" something it is not supposed to construct there, and
+    // it paired with #2491's degrade note on the same `return` — two
+    // `internal:` lines a user cannot act on. MEASURED on the base (r30-c1 at
+    // b23f33eb4): the issue #11036 repro printed `0` and exited 0 with BOTH
+    // notes; the class-substitution twin (`where T: class, new()`) printed
+    // the #2477 note alone.
+    //
+    // WHAT REPLACES IT. Nothing: the template's `new T()` still has no
+    // construction (the fall-through below is unchanged), and the value it
+    // degrades to is unchanged. The #2434/#2491 machinery that reports a
+    // lowering failure is untouched, so a REAL failure — a live, called body
+    // whose value does not lower — still reports (see the live-specialization
+    // row in tests/codegen/generic_new_T_value_substitution_11036_test.cpp).
     // §22.4 (#968): pre-create the `out var x` slot(s) for `new T(out var x)` so
     // the arg lowering below passes the slot's address and a later read sees the
     // value the constructor wrote (the call-site analogue of ensureOutVarSlots).

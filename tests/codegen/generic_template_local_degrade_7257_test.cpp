@@ -196,9 +196,10 @@ const char* kTemplateProgram =
 //
 // The #2477 DISPATCH note that used to accompany this program (on the
 // `Object` receiver) is gone with that receiver — §8.1's closed surface IS
-// this fix. The #2477 diagnostic itself is still reachable and still pinned,
-// by the dead abstract template body's `new T()`:
-// tests/lit/generic_new_T_dead_template_body_warns_2477.bzl.
+// this fix. The #2477 diagnostic itself is no longer reachable either: fix
+// #11036 removed it, because the dead abstract template body's `new T()` is a
+// LEGAL §14.2 form and the abstract body is not an instantiation (§14.1) —
+// see tests/lit/generic_new_T_dead_template_body_silent_11036.bzl.
 const char* kNonTemplateProgram =
     "module M7257n; "
     "public class Box<T> "
@@ -285,9 +286,11 @@ BEZEL_TEST(codegen_generic_template_local_degrade_7257,
     // dispatch note ("codegen cannot dispatch member 'Anything' on receiver of
     // type 'Object'") and the #2434 backstop that follows from it — but that
     // pairing was only reproducible through the `Object` receiver, whose
-    // surface §8.1 closes (fix #7973). The #2477 diagnostic itself is still
-    // reachable and still pinned, by the dead abstract template body's
-    // `new T()`: tests/lit/generic_new_T_dead_template_body_warns_2477.bzl.
+    // surface §8.1 closes (fix #7973). The #2477 diagnostic itself is no
+    // longer reachable: fix #11036 removed it, because the dead abstract
+    // template body's `new T()` is a LEGAL §14.2 form and the abstract body
+    // is not an instantiation (§14.1) — see
+    // tests/lit/generic_new_T_dead_template_body_silent_11036.bzl.
     // The diagnostic is a Warning, so the program still compiles — #2434 made
     // it a Warning precisely so the legal programs keep building.
     BEZEL_EXPECT_EQ(countInternal(c), 1);

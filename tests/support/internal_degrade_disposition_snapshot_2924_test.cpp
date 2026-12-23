@@ -148,8 +148,8 @@ const Entry kWarningDegrades[] = {
      "(v0.307) is what newly reaches it as a Warning: a `where T: I`-"
      "constrained method's DEAD unspecialized generic template body (#490), "
      "where an interpolated part's receiver is the erased, non-pointer T and "
-     "hits emitMethodCall's #484 non-pointer-receiver guard. Mirrors the "
-     "#2477 entry below: the degraded placeholder is IR generated only "
+     "hits emitMethodCall's #484 non-pointer-receiver guard. The degraded "
+     "placeholder is IR generated only "
      "inside the dead template function, which #490 never invokes — real "
      "calls dispatch through the monomorphized per-call-site clone, where "
      "the receiver is a genuine pointer and the interpolation lowers "
@@ -160,12 +160,6 @@ const Entry kWarningDegrades[] = {
      "`degradedBoolOperand` returns `builder_.getInt1(false)`. The substituted "
      "value is an i1 by construction and can never be a pointer; the harm is "
      "bounded to a short-circuit operand reading as `false`"},
-
-    {"src/codegen/LlvmBackend_Exprs2.cpp", "#2477",
-     Disposition::WrongValue,
-     "`new T()` in the DEAD abstract generic template body, which is never "
-     "invoked — real calls route through the monomorphized clone — so no value "
-     "it degrades is ever read at runtime"},
 
     {"src/codegen/LlvmBackend_Exprs2.cpp", "#2658",
      Disposition::UnsafePointer,
@@ -179,11 +173,11 @@ const Entry kWarningDegrades[] = {
      "(\"case-arm expression body failed to lower to a value\"), but #5032 "
      "(v0.307) is what newly reaches it as a Warning: a `case v of var q: "
      "SqN => ... end` arm over a generic T-typed scrutinee, inside the same "
-     "DEAD unspecialized template body as the #2477 entry above — the "
+     "DEAD unspecialized template body as the entry above — the "
      "arm's pattern never statically matches there, but its body is still "
      "lowered to keep the template's IR complete, and `q.Area()` hits the "
      "identical #484 non-pointer-receiver guard. Same disposition and "
-     "reasoning as #2477: the dead template function is never invoked "
+     "reasoning: the dead template function is never invoked "
      "(#490) — the SPECIALIZED clone has a real pointer receiver and lowers "
      "the arm normally — so the substituted zero/null result is never read "
      "at runtime"},
@@ -427,15 +421,22 @@ const Entry kWarningDegrades[] = {
 //
 // #5032 (v0.307) adds two more entries — an interpolation-part degrade in
 // LlvmBackend_Exprs.cpp and a case-arm degrade in LlvmBackend_Exprs2.cpp —
-// for the SAME population as the #2477 entry above: a `where T: I`-
+// for the SAME population as the two entries above: a `where T: I`-
 // constrained method's DEAD unspecialized generic-template body (#490),
 // where a T-typed receiver is erased to a non-pointer placeholder and hits
 // emitMethodCall's #484 non-pointer-receiver guard. Both are WrongValue, not
-// UnsafePointer, by the identical #2477 reasoning: the degraded value is IR
+// UnsafePointer, by the identical dead-template reasoning: the degraded value is IR
 // generated only inside the dead template function, which #490 never
 // invokes — only the SPECIALIZED per-call-site clone runs, where the
 // receiver is a genuine pointer and the expression lowers normally — so
 // neither substituted zero/null is ever read at runtime. The count stays 9.
+//
+// #11036 (v0.370) REMOVED the `{"src/codegen/LlvmBackend_Exprs2.cpp",
+// "#2477", …}` entry that used to stand here: the dead abstract template
+// body's `new T()` is a LEGAL §14.2 form, and the abstract body is not an
+// instantiation (§14.1), so the compiler no longer says anything about it.
+// The site's disposition was WrongValue and the count of UnsafePointer
+// dispositions is unchanged at 9.
 constexpr std::size_t kUnsafePointerCount = 9;
 
 struct Site {

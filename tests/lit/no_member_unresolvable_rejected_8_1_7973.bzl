@@ -17,9 +17,10 @@
 // "`spec #3` does not name a section of the current spec, and `#605` is closed
 // and concerns an unrelated codegen issue"), not a spec rule.
 //
-// The #2477 DIAGNOSTIC is not retired by this: its sibling arm — the dead
-// abstract template body's `new T()` — is still reachable and still pinned, by
-// `tests/lit/generic_new_T_dead_template_body_warns_2477.bzl`.
+// The #2477 DIAGNOSTIC is retired by fix #11036: its sibling arm — the dead
+// abstract template body's `new T()` — was removed, because that shape is a
+// LEGAL §14.2 form and the abstract body is not an instantiation (§14.1).
+// See `tests/lit/generic_new_T_dead_template_body_silent_11036.bzl`.
 //
 // RUN: %not %bezelc -c %s 2>&1 | FileCheck %s
 // RUN: %not %bezelc -c -o %t.o %s 2>&1 | FileCheck %s
