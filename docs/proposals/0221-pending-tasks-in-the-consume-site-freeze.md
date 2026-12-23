@@ -44,25 +44,26 @@ The object is owned by another domain when the task reads it. A run that raises 
 
 ## 2. The rule ▲
 
-1. Start. A call, a function-value invocation included, starts a task where its result, or the recipient of an `out owned` argument, has a freshly minted `Task`-family type or a type formed over one (`owned OwningArray<Task>`). The task holds the sources of the call's frame (K6): its receiver, what its plain arguments contribute, and what the captures of its plain function-typed arguments contribute, transitively, a `CancellationToken` excepted. It also holds the sources that a frame carries where that frame is the receiver or an `owned` argument (`Drain(Each(a))`). An `async` lambda's captures count, the function value being the receiver.
-2. Captured variables. A task whose frame captures a variable holds every value the variable is given until the task settles, not only the one it had at the start.
-3. Effect. Until a task has certainly settled, no value it holds may be transferred: at rows K3.1–K3.4, K3.7 and K3.12 of the consume table a task counts as a live borrow does. There are two exceptions: a `move` into a local, and a store into an owned field. The object stays where it is there, and the task's source follows it to its new place, as *Field paths* already does for a borrow read through a field. An overwrite (K5.2), a disposal, a discard and a `throw` are not affected, nor is how long a borrow may live (K2.3).
+1. Start. A call, a function-value invocation included, starts a task where its result, or the recipient of an `out owned` argument, is a freshly minted `Task`-family value, or an owned collection of them that the call hands over (`owned OwningArray<Task>`). The task holds the sources of the call's frame (K6): its receiver, what its plain arguments contribute, and what the captures of its plain function-typed arguments contribute, transitively, a `CancellationToken` excepted. It also holds the sources that a frame carries where that frame is the receiver or an argument (`Drain(Each(a))`). An `async` lambda's captures count, the function value being the receiver.
+2. Captured variables. A task whose frame captures a variable, directly or through a function value it holds, holds every value the variable is given until the task settles, not only the one it had at the start.
+3. Effect. Until a task has certainly settled, no value it holds may be transferred: at rows K3.1–K3.4, K3.7 and K3.12 of the consume table a task counts as a live borrow does. There are two exceptions: a `move` into a local, and a store into an owned field that no other domain can reach. *Field paths* makes the same two for a borrow read through a field, and its limits apply: a field of an object in static storage or under a lock's guard is not excepted. The object stays where it is there, and the task's source follows it to its new place. An overwrite (K5.2), a disposal, a discard and a `throw` are not affected, nor is how long a borrow may live (K2.3).
 4. Settled. A task has certainly settled after:
-   - an `await` of the task, or of a local whose one source is the task's local, that completes or raises. For an `OwningTask<T>` that was lent to a call before, only one that completes: a second `await` raises at once;
+   - an `await` of the task, or of a local whose one source is the task's local, that completes or raises. For an `OwningTask<T>` that was lent to a call, captured by a closure, or stored as a borrow before, only one that completes, since a second `await` raises;
    - `t.Wait()` or a read of `t.Result` that completes. Inside a domain both can raise while the task still runs (§30.3);
    - either of these on an aggregate made by `Task.WhenAll`, which settles every task given to it;
+   - an `await` of a `TaskScope`'s `Join()` that completes, for the tasks of item 8;
    - an `await for` over `Task.WhenEach` that ends without `break`, `return` or an exception.
-5. Given to an aggregate. A task is given to an aggregate through a local collection: by being named in the literal that initializes it, or by `Add`. The collection counts only while the body does nothing else with it than `Add` to it, `move` it to another local, and pass it to the aggregate. After any other use, `Clear`, an assignment to a slot and a call that borrows it included, its tasks stay pending to the end of the body.
+5. Given to an aggregate. A task is given to `Task.WhenAll` or `Task.WhenEach` through a local collection: by being an element of the literal that initializes it, by `Add`, or by being in the collection when a call handed it over. The collection counts only while the body does nothing else with it than `Add` to it, read its `Count`, `move` it to another local, and pass it to `WhenAll`, `WhenEach` or `WhenAny`. After any other use, `Clear`, an assignment to a slot and a call that borrows it included, its tasks stay pending to the end of the body.
 6. Otherwise pending. The mark belongs to the task, not to its local. It follows a `move` of the task to another local and into a local collection. When the local is assigned again, goes out of scope or is disposed, or the task is moved to a callee, to a field, or to `Task.FireAndForget`, the task runs on, and it stays pending to the end of the body. `Task.WhenAny` settles nothing. Neither does a loop that awaits a collection's elements, nor a test of `IsCompleted`.
 7. Joins. A task is pending at a join if it is pending on any path that reaches it. A `catch` or `finally` part is reached from each point of the protected body that can raise, with item 4 applied first: a task whose own `await` raised is settled there. Loops take K7's fixpoint.
-8. Scopes. A callback given to a `TaskScope` counts as a task started over its captures, which settles when the scope ends. §28.14 already freezes a captured local. This item adds the value a captured borrow refers to: `var b := h.F!; scope.Spawn(lambda() => Show(b));` and then a transfer of `move h.F`.
+8. Scopes. A callback given to a `TaskScope` counts as a task started over its captures, which settles at a completed `Join()` or when the scope ends. §28.14 already freezes a captured local. This item adds the value a captured borrow refers to: `var b := h.F!; scope.Spawn(lambda() => Show(b));` and then a transfer of `move h.F`. Other `scoped` callbacks have the same gap without any task (`t41`): it is not part of this proposal and needs an issue of its own.
 9. Report. A pending task counts as a live local borrow in clause 5 of the trust-admission report as well. Where only the caller or unseen code decides whether the transferred value is one the task holds, the transfer is reported.
 
 An unbound `await ShowAsync(a);` is never pending afterwards, so the ordinary form of asynchronous code is untouched.
 
 What stays with the programmer, under K4.3's frame clause:
 
-- A callee may start a task over a plain parameter, abandon it and return. Its caller sees only the call. A lambda that does this in the same body is the same case: `var f := lambda() => Task.FireAndForget(Show(a)); f();`.
+- A callee may start a task over a plain parameter and return while it runs, having abandoned it or stored it in its receiver or in another argument (`t39`). Its caller sees only the call. A lambda that does this in the same body is the same case: `var f := lambda() => Task.FireAndForget(Show(a)); f();`.
 - An object may keep a task in a field and be returned. The caller sees an ordinary object.
 - A value moved into an owned field while a task over it is pending may be transferred later by another method.
 
@@ -85,6 +86,7 @@ What stays with the programmer, under K4.3's frame clause:
 | the same with `pending.Clear();` before the `await` | accepted, races | rejected |
 | `var f := async lambda() => …a…; using var t := f(); a := new Conn("b");`, then the transfer of the new `a` | accepted, races | rejected |
 | a non-`async` helper: `try t.Wait(); catch … end try;`, then the transfer | accepted, races inside a domain | rejected |
+| `var ts := StartAll(a); await Task.WhenAll(move ts);`, then the transfer | accepted | accepted |
 | `using var t := Drain(Each(a));`, then the transfer | accepted, races | rejected |
 | tasks over `a` and `d`, `await` only the first, then transfer `a` | accepted | accepted |
 | tasks over `a` and `d`; the first `await` raises; the handler transfers `d` | accepted, races | rejected |
@@ -134,9 +136,9 @@ MEASURED:
 
 "Needless" is relative to the model's sink, which sends every transferred value to another domain. A transfer within the domain, §3's last row, is not in the model at all.
 
-The model covers items 2, 3 and 7 of §2 and most of items 1, 4, 5 and 6. It does not have: a frame in an `owned` argument, a task in a field, a task passed to a callee, `out owned` recipients, slots of a collection of tasks, `Result`, `WhenEach`, `OwningTask`, `TaskScope`, `yield return`, or two domains whose steps interleave. Those parts are reasoned, not measured. The first version of this rule failed in exactly the places its model did not reach (§9).
+The model covers item 2 of §2 and most of items 1 and 3 to 7. It does not have: a frame in an argument, a `finally` part, a static or guarded holder, the consume table's rows K3.7 and K3.12, a task in a field, a task passed to a callee, `out owned` recipients, slots of a collection of tasks, `Result`, `WhenEach`, `OwningTask`, `TaskScope`, `yield return`, or two domains whose steps interleave. Those parts are reasoned, not measured. The first version of this rule failed in exactly the places its model did not reach (§9).
 
-MEASURED, the tree at `3c4589d43`. A script read every `.bzl` file, documentation block and C++ test string that names a task, 3,646 of them. They hold 1,088 starts that are not awaited in place. It looked for a later `move x` or `return x;` of a name used in such a start and found six, all false when read: two return an `int`, and four move the collection that the tasks were added to into `WhenAll`. So the count finds no program in the tree that the rule would reject. The script follows no aliases and no control flow. The tree is mostly tests, so this says nothing about how common the shape is in real programs, right or wrong.
+MEASURED, the tree at `3c4589d43`. A script read every `.bzl` file, documentation block and C++ test string that contains `Task` or `async`, 3,646 of them. They hold 1,088 starts that are not awaited in place. It looked for a later `move x` or `return x;` of a name used in such a start and found six, all false when read: two return an `int`, and four move the collection that the tasks were added to into `WhenAll`. So the count finds no program in the tree that the rule would reject. The script follows no aliases and no control flow. The tree is mostly tests, so this says nothing about how common the shape is in real programs, right or wrong.
 
 ## 5. The declined row, and alternatives
 
@@ -196,3 +198,5 @@ One independent critique, 2026-12-23. Verdict: sound with fixes. Its programs we
 | Correct programs rejected and not disclosed; `WhenEach` got no credit | §3; §2 item 4 |
 | The missing report line was used as an argument against the declined row | dropped; §1 says it is a compiler gap |
 | The count called awaited starts unawaited, and stopped too early | script replaced, figures corrected in §4 |
+
+The same critic read the revised text once more. The remaining holes and gaps it found are closed in §2: an owned field that another domain can reach (item 3), an `OwningTask` awaited by a closure first (item 4), collections that a call hands over (items 1 and 5), and `Join()` (item 8). A task that a callee stores in an argument is now listed as staying with the programmer.

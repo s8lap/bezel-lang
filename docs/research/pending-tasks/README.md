@@ -25,7 +25,10 @@ run 8 times each. All of them compile, and none draws a trust-admission line.
 | `t36_returned_array` | the same | rejected |
 | `t37_lambda_abandons` | the same | accepted: stays with the programmer |
 | `t38_start_then_return` | correct | rejected: a cost of the rule |
+| `t39_stored_in_argument` | the task prints the other domain's 99 | accepted: stays with the programmer |
+| `t40_returned_array_awaited` | correct | accepted |
+| `t41_scoped_handler` | an event handler, not a task, prints 99 | not covered |
 
-`t30` to `t38` come from the critique of the first draft.
+`t30` to `t41` come from the critique.
 
 `count_transfers.py` is the tree count of proposal 0221 §4.
