@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | under-review — draft |
+| **Status** | accepted — 2026-12-23, with the decisions in §7; not yet in the spec |
 | **Tracking issue** | [#11184](https://github.com/s8lap/bezel-lang/issues/11184), [#11189](https://github.com/s8lap/bezel-lang/issues/11189) |
 | **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K5.7), §28.3.8 (the domain clause and *Reach*), §28.3.9 (*Pending tasks*; *Scope* clause 1), §28.3.12 (clauses 1 and 5), §28.14 (*The caller's captures are storage-bounded*, the registration-lifetime residual, *Quiescence*, the no-quiescence bullet), §28.15 (*The freeze*), §30.14, Appendix C.3. stdlib §2.21 (one remedy) and §6.1 (one phrase). rationale §5.26 (A11) and §12.10. code-generation reference (one entry). Guide 01 §10 (one remedy). `DECLINED.md` (two rows annotated). The rule corpus's `s28_14_0032` quotes a sentence that changes. No grammar change and no library member. |
 | **Written against** | spec v0.371 |
@@ -78,7 +78,7 @@ A transfer inside a callee has no line at any place the body shows. *Scope* clau
 
 > ▲ §28.3.9 *Scope* clause 1: a callee, a lambda included, that takes a value out of a field and itself transfers it to another domain, while a local borrow of its caller's is live, or a pending task or stored value of its caller's (*Pending tasks*) holds that value
 
-`DECLINED.md` has three rows on this posture. The one on narrowing the admission stands. The one on a K4.3 clause for a scoped construction ([#5680](https://github.com/s8lap/bezel-lang/issues/5680)) and the one on a clause for a span ([#5706](https://github.com/s8lap/bezel-lang/issues/5706)) stand for an overwrite and a disposal, and are reopened for a transfer: no flag is set there, and the static bound is on the source's life, not on where the value goes. Both are annotated when this lands.
+`DECLINED.md` has three rows on this posture. The one on narrowing the admission stands. The one on a K4.3 clause for a scoped construction ([#5680](https://github.com/s8lap/bezel-lang/issues/5680)) and the one on a clause for a span ([#5706](https://github.com/s8lap/bezel-lang/issues/5706)) stand for an overwrite and a disposal, and are reopened for a transfer: no flag is set there, and the static bound is on the source's life, not on where the value goes. Both are annotated.
 
 ### Smaller corrections
 
@@ -152,9 +152,13 @@ Implementation: the task rule's fact with another start and another end. It shou
 
 ## 7. Decisions
 
-1. Accept the wider clause 8? Recommended: yes.
-2. Refuse a `using var` that disposes nothing as the bound of a capturing callback or a borrow (#11189)? Recommended: yes; it can crash today.
-3. Leave the two bullets of §2 with the programmer, with the report line where another method makes the transfer? Recommended: yes.
+Accepted on 2026-12-23, with these decisions:
+
+1. *Pending tasks* clause 8 is widened to every value given to a `scoped` parameter.
+2. A `using var` that disposes nothing is refused as the bound of a capturing callback or a borrow (#11189).
+3. The two bullets of §2 stay with the programmer, with the report line where another method makes the transfer.
+
+The corrections made after the critic's second read (§8) are reviewed with the spec wording, before graduation.
 
 ## 8. Critique record
 

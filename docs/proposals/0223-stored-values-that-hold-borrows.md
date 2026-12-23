@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | under-review — deferred to the stage-3 gate of proposal 0212 |
-| **Tracking issue** | none yet |
+| **Tracking issue** | [#8411](https://github.com/s8lap/bezel-lang/issues/8411), proposal 0212's |
 | **Target documents** | listed in §6 |
 | **Written against** | spec v0.371 |
 | **Depends on** | stage 3 of proposal [0212](0212-borrow-bearing-classes.md), the revision that makes §28.15 an error. This proposal takes effect in that revision or a later one, never before |
@@ -195,9 +195,12 @@ Implementation. HYPOTHESIS: small once stage 3 exists, since the compiler alread
 
 ## 8. Decisions
 
-1. Defer to the stage-3 gate of proposal 0212, and decide there on its final text and its report's counts? Recommended: yes.
-2. Hand the five points of §2 to stage 3 now? Recommended: yes. The first two are its own, whatever becomes of this proposal.
-3. At the gate, keep the `Object`, interface and task bans? Recommended: yes.
+Decided on 2026-12-23:
+
+1. Deferred to the stage-3 gate of proposal 0212, to be decided there on its final text and its report's counts.
+2. The five points of §2 are handed to stage 3 now ([#8411](https://github.com/s8lap/bezel-lang/issues/8411)). The first two are its own, whatever becomes of this proposal.
+
+One question is left for the gate: whether to keep the `Object`, interface and task bans. The recommendation is to keep them.
 
 ## 9. Critique record
 
