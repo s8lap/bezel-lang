@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.2
 //! title: a lambda body's invocation of a closure over a discarded variable is rejected
-//! rule: its invocation after the kill is a use of the variable under the first sentence
+//! rule: its invocation after the kill is a use of the variable under this rule's first sentence
 //! cites: 28.2, 27.5, 17.13
 //! expect: reject
 //! diagnostic: dispose

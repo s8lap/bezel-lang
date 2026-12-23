@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.374 — December 2026**
+**Companion to the Bezel Language Specification, v0.375 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17152,5 +17152,25 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Citations: cite the new number in new text and code. An old number is still found through §28.
 
   Rule corpus: existing case ids and sections keep the old numbers, and `coverage.py` counts them at the new ones. No expectation changes. Requoted: `s28_2_3605`, and 14 cases that quote *Captured owned bindings* (`s28_3_7_5304`, `5308`, `5309`, `7611`, `7612`; `s28_3_8205`–`8209`, `8215`–`8218`). New, for rules that had no case: `s39_4_0001`–`0003`; the compiler accepts `0003` today (#5698). The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.375 changelog (v0.374 → v0.375)
+
+**The long paragraphs of the ownership chapters are split (2026-12-23).** This is step 2 of [proposal 0225](proposals/0225-regrouping-section-28.md). No rule changes. In §36 to §41 and Appendix F.1, 127 paragraphs and list items of 150 words or more are divided between sentences, and every sentence is kept as it was, in the same order.
+
+- **Headings.** Twelve headings without a number are added in the longest stretches: three in §36.3, one in §37.8 and eight in §39.1. No section number and no link target changes.
+- **Wording.** Four phrases named a paragraph, a sentence or a list that the split divides, and now name the rule or the section: one each in §39.2 (*Frame locals*) and §39.3 (*Use after a dominating explicit disposal*), and two in §39.1.
+- **What is left.** The longest paragraph had 919 words and now has 229. 27 paragraphs still have 150 words or more, because they consist of one to three long sentences. Such sentences are reworded when a later revision touches them (step 3 of the proposal).
+
+**Documents touched.** Spec §36 to §41 and Appendix F.1. The pins of the standard library, the rationale and the code-generation reference (v0.375).
+
+**Migration.**
+
+  Programs: none.
+
+  Citations: none. Clause numbers are unchanged.
+
+  Rule corpus: no expectation changes. Requoted: `s28_2_4804` and `s28_2_8413`. `coverage.py` now counts the text below a heading without a number as part of its section. It stopped reading there, so the counts of 51 sections rise (§9.8 from 1 to 41), and none of them turns out to be uncovered.
 
   Doc-example corpus: not regenerated (#1380).

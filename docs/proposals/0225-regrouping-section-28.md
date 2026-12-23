@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-23, with the three decisions of §7 as recommended; step 0 (the corrections) is spec v0.373 and step 1 (the move) is spec v0.374; the split is outstanding |
+| **Status** | accepted — 2026-12-23, with the three decisions of §7 as recommended; step 0 (the corrections) is spec v0.373 step 1 (the move) is spec v0.374, and step 2 (the split) is spec v0.375; step 3 follows as later revisions touch the sentences |
 | **Tracking issue** | none yet |
 | **Target documents** | spec §28 (all of it), new §36–§41 and Appendix F, the table of contents, and the visible section numbers in links to §28 across the spec, stdlib, rationale, code-generation reference and guides. The changelog is not edited. |
 | **Written against** | spec v0.372 |

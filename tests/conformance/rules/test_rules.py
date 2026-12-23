@@ -1971,6 +1971,39 @@ class TestCoverageStates(unittest.TestCase):
             "covered")
 
 
+class TestSectionExtent(unittest.TestCase):
+    """An unnumbered heading inside a section is part of it. The matrix stopped
+    reading there until v0.375, and missed 40 of the 41 rule sentences of spec
+    §9.8."""
+
+    DOC = ("## 5. Chapter\n\n### 5.1 First\n\nA first use of this is a compile error.\n\n"
+           "#### No number\n\nA second use of this is a compile error.\n\n"
+           "### 5.2 Second\n\nA third use of this is a compile error.\n\n"
+           "## Appendix\n\nA fourth use of this is a compile error.\n\n"
+           "### 28.7 Old\n\nNow [§5.1](#a); the rest is in [§5.2](#b).\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "doc.md")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(self.DOC)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_density_counts_below_an_unnumbered_heading(self):
+        density = {s["section"]: s["density"]
+                   for s in coverage.parse_sections(self.path, "spec")}
+        self.assertEqual(density, {"5": 0, "5.1": 2, "5.2": 1, "28.7": 0})
+
+    def test_the_checklist_reads_the_same_text(self):
+        (sec,) = coverage.parse_sentences(self.path, "5.1")
+        self.assertEqual(len(sec["rules"]), 2)
+
+    def test_a_moved_section_names_every_place(self):
+        self.assertEqual(coverage.current_sections(self.path, "28.7"), ["5.1", "5.2"])
+
+
 class TestAppendixCAttribution(unittest.TestCase):
     """A citation to the stdlib must not be filed under the spec. Appendix C
     writes them two ways and only the linked one was being scrubbed, so three

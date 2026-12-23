@@ -64,11 +64,14 @@ def parse_sections(path, doc_tag):
     for line in lines:
         m = HEADING_RE.match(line)
         if m and m.group(2):
-            current = {"doc": doc_tag, "section": m.group(2),
+            current = {"doc": doc_tag, "section": m.group(2), "level": len(m.group(1)),
                        "title": m.group(3).strip().replace("`", ""), "body": []}
             sections.append(current)
-        elif m and not m.group(2):
-            current = None  # an unnumbered heading (Appendix, Contents) ends the run
+        elif m:
+            # An unnumbered heading below the section's own is part of the
+            # section; one at its level or above (Appendix, Contents) ends it.
+            if current is not None and len(m.group(1)) <= current["level"]:
+                current = None
         elif current is not None:
             current["body"].append(line)
     for s in sections:
@@ -84,7 +87,7 @@ def parse_sections(path, doc_tag):
         m = MOVED_RE.match(prose[0]) if len(prose) == 1 else None
         s["moved-to"] = m.group(1) if m else None
         s["moved-all"] = MOVED_ALL_RE.findall(prose[0]) if m else []
-        del s["body"]
+        del s["body"], s["level"]
     return sections
 
 
@@ -150,7 +153,7 @@ def parse_sentences(path, prefix):
         if m and m.group(2):
             num = m.group(2)
             if num == prefix or num.startswith(prefix + "."):
-                current = {"section": num,
+                current = {"section": num, "level": len(m.group(1)),
                            "title": m.group(3).strip().replace("`", ""),
                            "body": []}
                 out.append(current)
@@ -158,7 +161,8 @@ def parse_sentences(path, prefix):
                 current = None
             continue
         if m:
-            current = None
+            if current is not None and len(m.group(1)) <= current["level"]:
+                current = None
             continue
         if current is not None:
             current["body"].append(line)
@@ -170,7 +174,7 @@ def parse_sentences(path, prefix):
         sentences = re.split(r'(?<=[.:;])\s+(?=[A-Z`*(\u00a7])', text)
         sec["rules"] = [s.strip() for s in sentences
                         if DENSITY_RE.search(s) and len(s.strip()) > 30]
-        del sec["body"]
+        del sec["body"], sec["level"]
     return [s for s in out if s["rules"]]
 
 
