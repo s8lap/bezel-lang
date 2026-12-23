@@ -14337,56 +14337,11 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // struct, promote it to the {i8,T} tagged struct (wrapNullableValue for a
         // non-null scalar, nullableValueNull for a null pointer) before boxing.
         auto encodeValue = [&](llvm::Value* v) -> llvm::Value* {
-            // issue #544: promote a bare scalar/null to the {i8,T} nullable struct
-            // before the struct-boxing branch below, so the box always holds the
-            // full tagged struct regardless of whether the arg was already typed
-            // as T? or arrived as a plain T scalar / null literal.
-            if (valNullableVal && !v->getType()->isStructTy()) {
-                if (v->getType()->isPointerTy() &&
-                    llvm::isa<llvm::ConstantPointerNull>(v)) {
-                    // fix #10586 (§14.1 / §7.2, v0.361): the carrier reads the
-                    // DECLARED V resolved through the active monomorphization.
-                    v = nullableValueNull(carrierValTy);  // null literal → {i8=0, T=0}
-                } else if (!v->getType()->isPointerTy()) {
-                    v = wrapNullableValue(carrierValTy, v); // scalar T → {i8=1, T=v}
-                }
-                // pointer (non-null class pointer stored as T?) falls through to
-                // the pointer case below — class/string pointers are not boxed.
-            }
-            // fix #570 / §4.8 / §7 / §9: nullable RECORD value (Item?) — when
-            // the caller passes the inner record struct directly (e.g. `new Item(42)`
-            // implicitly coerced to Item?), the value is an Item struct (not yet
-            // the tagged {i8,Item} struct).  The #544 promotion above skips it
-            // (isStructTy() is true so `!isStructTy()` is false).  Wrap it into
-            // the {i8=1, Item} tagged struct before boxing so decode always sees
-            // the full tagged struct.  Detect by comparing against the outer tagged
-            // struct type: if they differ the inner record must be wrapped.
-            if (valNullableVal && v->getType()->isStructTy() &&
-                v->getType() != nullableValueStructTy(carrierValTy))
-                v = wrapNullableValue(carrierValTy, v);  // inner record → {i8=1, record}
-            // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
-            // DECLARED value type V before it is encoded into the value slot —
-            // §5.1's implicit numeric conversion, the VALUE slot's twin of
-            // the KEY slot's `coerceDictKeyToKeyType` (fix #6541).
-            //
-            // Without it the value kept its SOURCE width and encoding and the
-            // read back decoded it as V: `d.Add("a", 1)` at a
-            // `Dictionary<string, double>` stored the 4-byte `int` 1 and read
-            // back 5e-324 (the `int` BITS decoded as a `double`), and
-            // `d.Add("a", -1)` at a `Dictionary<string, long>` stored the
-            // ZERO-EXTENDED `int` and read back 4294967295 (the sign lost).
-            // MEASURED on the base (r30-c1).
-            //
-            // The conversion runs BEFORE the boxing decision below, so a
-            // widening that produces a STRUCT (§5.1's `int` → `decimal`) is
-            // boxed as the decimal it now is — on the base the `int` was
-            // stored as the scalar slot and the read back loaded a 16-byte
-            // decimal out of it (a SEGV).
-            //
-            // `valueExpr` is the value argument expression (the one
-            // `boxValueNeedsStringRetain` above consults), so the SOURCE's
-            // signedness decides the widening direction (§5.1 / issue #410).
-            v = coerceDictValueToValueType(v, valTy, valueExpr);
+            // The value is converted to V (§5.1), read at the instantiation
+            // (`dictValueCarrierTy`, #10586), before the boxing decision
+            // below: the conversion may produce a struct (`int` → `decimal`,
+            // `T` → `T?`).
+            v = convertToDeclaredType(v, carrierValTy, valueExpr);
             // fix #685 / §4.4: any struct-typed value (record, nullable-record, and
             // primitive structs such as decimal { i32×4 }) must be heap-boxed —
             // they are too wide for the scalar inttoptr void* slot and ZExt is

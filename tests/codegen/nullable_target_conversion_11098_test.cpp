@@ -155,6 +155,32 @@ BEZEL_TEST(nullable_target_11086, inline_array_literal_sent_to_a_channel_spec_15
         "7 -8 True 9\na1 True\n");
 }
 
+// §5.1: "`S` converts to `T?` via `S → T → T?`" at the value argument of `Add`
+// and `TryAdd`. A literal was stored unconverted and a variable was an internal
+// error.
+BEZEL_TEST(nullable_target_11098, dictionary_add_and_try_add_spec_5_1) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static method Main(): int "
+        "var b: byte := 200; var i: int? := -2000000000; "
+        "var d := new Dictionary<int, double?>(); "
+        "d.Add(1, 42); d.Add(2, i); d.TryAdd(3, b); d.TryAdd(4, null); "
+        "Console.WriteLine($\"{d[1]!} {d[2]!} {d[3]!} {d[4] is null}\"); "
+        "var s := new SortedDictionary<int, long?>(); "
+        "s.Add(1, b); s.Add(2, i); "
+        "Console.WriteLine($\"{s[1]!} {s[2]!}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "42 -2e+09 200 True\n200 -2000000000\n");
+}
+
 // §5.1 at a record component: the lifted `int?` argument of `new`, and the
 // replacement of `with`, which did not convert at all.
 BEZEL_TEST(nullable_target_conversion, record_component_of_a_constructor_and_of_with_spec_9_5) {

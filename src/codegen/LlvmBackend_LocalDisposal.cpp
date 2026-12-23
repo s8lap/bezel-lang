@@ -12690,7 +12690,7 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
     // nullable-VALUE-typed entry (`v` a bare scalar or a `ptr null`) to its
     // tagged `{i8,T}` struct via the SAME shared lift
     // `lowerCollectionIndexerSet`'s `encodeValue` uses
-    // (`liftDictValueToNullableStruct`, LlvmBackend_Assign.cpp) BEFORE the
+    // (`convertToDeclaredType`, LlvmBackend_Layout.cpp) BEFORE the
     // struct-boxing decision below, so a dict LITERAL entry against a
     // `V?` value type is never boxed/stored as a raw, untagged value —
     // previously this lambda had no such promotion at all: a literal `null`
@@ -12737,24 +12737,9 @@ llvm::Value* Emitter::materializeHeapDictLiteralImpl(
             if (nullableTypeParamConcrete(valTy, concreteValTy))
                 carrierValTy = &concreteValTy;
         }
-        v = liftDictValueToNullableStruct(v, carrierValTy, elemExpr);
-        // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
-        // DECLARED value type V before it is encoded into the value slot —
-        // §5.1's implicit numeric conversion, the VALUE slot's twin of the
-        // KEY slot's `coerceDictKeyToKeyType` (fix #6541).
-        //
-        // Without it the value kept its SOURCE width and encoding and the
-        // read back decoded it as V: a `Dictionary<string, double> :=
-        // ["a": 1]` stored the 4-byte `int` 1 and read back 5e-324 (the
-        // `int` BITS decoded as a `double`), and a `Dictionary<string,
-        // long> := ["a": -1]` stored the ZERO-EXTENDED `int` and read back
-        // 4294967295 (the sign lost). MEASURED on the base (r30-c1).
-        //
-        // The conversion runs BEFORE the boxing decision below, so a widening
-        // that produces a STRUCT (§5.1's `int` → `decimal`) is boxed as the
-        // decimal it now is — on the base the `int` was stored as the scalar
-        // slot and the read back loaded a 16-byte decimal out of it (a SEGV).
-        v = coerceDictValueToValueType(v, valTy, elemExpr);
+        // Converted to V (§5.1) before the boxing decision below: the
+        // conversion may produce a struct (`int` → `decimal`, `T` → `T?`).
+        v = convertToDeclaredType(v, carrierValTy, elemExpr);
         // fix #685: any struct-typed value (record, nullable, or primitive struct
         // e.g. decimal) must be heap-boxed — too wide for the scalar inttoptr slot.
         if (v->getType()->isStructTy()) {

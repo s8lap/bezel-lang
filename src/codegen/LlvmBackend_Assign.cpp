@@ -2199,78 +2199,6 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
 }
 
 
-// fix #5084 (stdlib §4.8 / §5.1 "Nullable conversions", v0.307): shared
-// promotion half of the dictionary-VALUE encode — see the declaration in
-// LlvmBackend_impl.hpp for the full rationale. Lifts `v` to the nullable-
-// value tagged `{i8,T}` struct when `valTy` is a nullable value type and `v`
-// is not already that exact struct; returns `v` unchanged otherwise. This is
-// verbatim the promotion block `lowerCollectionIndexerSet`'s `encodeValue`
-// used to run inline (issue #544 / #5078), factored out so
-// `materializeHeapDictLiteral`'s `encodeVal` (LlvmBackend_Setup.cpp) can call
-// the SAME logic for a dictionary LITERAL's `["k": v]` entries instead of
-// passing `v` straight through — the gap that let a literal `null` reach the
-// runtime as a bare `ptr null` (Bug A) and let a literal non-null scalar
-// (`["k": 99]` against `Dictionary<K, long?>`) reach the runtime as a raw,
-// untagged inttoptr'd value that later crashed a read-back AND the disposing
-// overwrite's `free()` of it (Bug B — MEASURED: both bugs share this one
-// root cause; #5084's own "Bug B" repro's `d["k"] := null;` overwrite
-// SIGABRTs freeing the bogus untagged `99` stored by the literal, not
-// anything wrong with `bz_dict_set_str_disposing` itself).
-llvm::Value* Emitter::liftDictValueToNullableStruct(
-        llvm::Value* v, const sema::TypeRef* valTy,
-        const ast::Expr* valueExpr) {
-    if (!valTy || !isNullableValueTy(valTy)) return v;
-    if (!v->getType()->isStructTy()) {
-        if (v->getType()->isPointerTy() &&
-            llvm::isa<llvm::ConstantPointerNull>(v)) {
-            return nullableValueNull(valTy);   // null literal → {i8=0, T=0}
-        }
-        // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a pointer at a carrier
-        // whose payload is a pointer (`CancellationToken?`) is a present
-        // token; see `liftBarePointerToNullableValue`.
-        if (v->getType()->isPointerTy()) {
-            llvm::StructType* st = nullableValueStructTy(valTy);
-            if (st && st->getNumElements() == 2 &&
-                st->getElementType(1) == v->getType())
-                return liftBarePointerToNullableValue(valTy, v);
-        }
-        if (!v->getType()->isPointerTy()) {
-            // fix #5005 (§5.1 `S → T → T?`, v0.307): widen a narrower numeric
-            // `v` to the nullable's payload width BEFORE `wrapNullableValue`,
-            // which otherwise hands an undersized value to its
-            // `reinterpretToType` alloca round-trip.
-            llvm::StructType* nst = nullableValueStructTy(valTy);
-            llvm::Type* payloadTy = nst ? nst->getElementType(1) : nullptr;
-            if (payloadTy &&
-                (v->getType()->isIntegerTy() ||
-                 v->getType()->isFloatingPointTy()) &&
-                v->getType() != payloadTy)
-                v = coerceNumericToType(
-                    v, payloadTy, valueExpr && isUnsignedTargetExpr(*valueExpr));
-            return wrapNullableValue(valTy, v);  // scalar T → {i8=1, T=v}
-        }
-        return v;
-    }
-    // fix #570 / §4.8 / §7 / §9: nullable RECORD value (Item?) — the caller
-    // passed the inner record struct directly (e.g. `d["k"] := new Item(42)`
-    // implicitly coerced to Item?): wrap into {i8=1, Item} before boxing so
-    // decode always finds the full tagged struct. Detect by comparing against
-    // the outer tagged struct.
-    if (v->getType() != nullableValueStructTy(valTy)) {
-        // fix #5078 (§5.1 "Nullable conversions", v0.307): `v` may instead
-        // ALREADY be the tagged `{i8, S}` struct of a DIFFERENT nullable-
-        // VALUE type — try the shared unwrap/convert/rewrap lift first (a
-        // no-op unless `v` is itself the tagged shape) and fall back to the
-        // inner-record wrap only when it declines.
-        llvm::StructType* wantSt = nullableValueStructTy(valTy);
-        llvm::Value* lifted = liftNullableValueToSlot(
-            v, wantSt, valueExpr && isUnsignedTargetExpr(*valueExpr));
-        return (lifted->getType() == wantSt)
-                   ? lifted
-                   : wrapNullableValue(valTy, v);  // inner record → {i8=1, record}
-    }
-    return v;
-}
 
 
 // issue #388 / stdlib §4.4-§4.9: lower a HEAP-collection indexer setter
@@ -2963,36 +2891,13 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // holds the full tagged struct and the decode path (lowerCollectionIndexerGet
     // / TryGetValue) can safely load {i8,T} from the box.
     // fix #5084 (stdlib §4.8 / §5.1, v0.307): this promotion now lives in the
-    // shared `liftDictValueToNullableStruct` (declared in LlvmBackend_impl.hpp,
-    // defined just above this function) so `materializeHeapDictLiteral`'s own
-    // value encode (LlvmBackend_Setup.cpp) can reuse it verbatim instead of
-    // re-deriving it — see that function's header comment for the bug this
-    // sharing fixes.
+    // shared `convertToDeclaredType`, which `materializeHeapDictLiteral`'s own
+    // value encode uses too.
     auto encodeValue = [&](llvm::Value* v) -> llvm::Value* {
-        // fix #10586 (§14.1 / §7.2, v0.361): the lift reads the CARRIER type —
-        // the DECLARED V resolved through the active monomorphization — so the
-        // value is lifted into the INSTANTIATION's `{i8 hasValue; T}` carrier
-        // (and the carrier's own payload is the instantiation's type) instead
-        // of being stored raw. See `dictValueCarrierTy`'s own comment.
-        v = liftDictValueToNullableStruct(v, carrierValTy, valueExpr);
-        // fix #10556 (§5.1, v0.361): the value must be CONVERTED to the
-        // DECLARED value type V before it is encoded into the value slot —
-        // §5.1's implicit numeric conversion, the VALUE slot's twin of the
-        // KEY slot's `coerceDictKeyToKeyType` (fix #6541).
-        //
-        // Without it the value kept its SOURCE width and encoding and the
-        // read back decoded it as V: `d["a"] := 1` at a
-        // `Dictionary<string, double>` stored the 4-byte `int` 1 and read
-        // back 5e-324 (the `int` BITS decoded as a `double`), and
-        // `d["a"] := -1` at a `Dictionary<string, long>` stored the
-        // ZERO-EXTENDED `int` and read back 4294967295 (the sign lost).
-        // MEASURED on the base (r30-c1).
-        //
-        // The conversion runs BEFORE the boxing decision below, so a widening
-        // that produces a STRUCT (§5.1's `int` → `decimal`) is boxed as the
-        // decimal it now is — on the base the `int` was stored as the scalar
-        // slot and the read back loaded a 16-byte decimal out of it (a SEGV).
-        v = coerceDictValueToValueType(v, valTy, valueExpr);
+        // The value is converted to V (§5.1), read at the instantiation
+        // (`dictValueCarrierTy`, #10586), before the boxing decision below:
+        // the conversion may produce a struct (`int` → `decimal`, `T` → `T?`).
+        v = convertToDeclaredType(v, carrierValTy, valueExpr);
         // fix #3780 (§4.8 / §28.9, v0.286): route the boxing decision through
         // the #3770/#3768 shared predicate instead of this arm's own
         // `(valRec || valNullableVal) && isStructTy()` copy — see

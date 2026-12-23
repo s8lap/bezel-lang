@@ -23849,65 +23849,6 @@ llvm::Value* Emitter::coerceNumericToTargetType(llvm::Value* ev,
                                targetExpr && isUnsignedTargetExpr(*targetExpr));
 }
 
-// fix #10556 (§5.1, v0.361): the dictionary's VALUE slot's twin of
-// `coerceDictKeyToKeyType` above — §5.1's implicit numeric conversion to
-// the DECLARED value type V, applied before the value is encoded into the
-// slot.
-//
-// The KEY slot applies §5.1 (fix #6541); the VALUE slot applied NONE: the
-// value was stored with its SOURCE width and encoding and the read back
-// decoded it as V. MEASURED on the base (r30-c1):
-//
-//   Dictionary<string, double> := ["a": 1]   ->  5e-324      (must be 1)
-//   Dictionary<string, long>   := ["a": -1]  ->  4294967295  (must be -1)
-//
-// — the first because the `int` 1 was stored as the `int` BITS and
-// decoded as a `double`, the second because the `int` -1 was
-// ZERO-EXTENDED into the `long` slot (the sign was lost).
-//
-// `valTy` is the DECLARED value type V and `valueExpr` the value
-// expression, whose signedness picks the widening direction (§5.1 /
-// issue #410: int → long SIGN-extends, int → double SIGN-converts).
-//
-// Scope: a NUMERIC V only. A NULLABLE V is carried by the tagged
-// `{i8,T}` lift (`liftDictValueToNullableStruct`), which widens the
-// payload to the carrier's own width itself (§7.2 / §5.1), so the
-// conversion is the NON-nullable half only; a reference / record V is
-// left alone (declining is the same posture `coerceNumericToType`
-// takes).
-//
-// §5.1's CONSTANT NARROWING is the mirror and is already decided in
-// sema: a constant that does NOT fit V's range is a compile error at the
-// conversion site, and a constant that DOES fit is RE-TYPED to V
-// (`narrowIntConstantToTarget`), so `lowerExpr` lowers it at the
-// narrowed width — so no Trunc is emitted here, and a non-constant
-// narrowing is on §5.1's never-implicit list and is rejected before
-// codegen.
-llvm::Value* Emitter::coerceDictValueToValueType(llvm::Value* v,
-                                                  const sema::TypeRef* valTy,
-                                                  const ast::Expr* valueExpr) {
-    if (!v || !valTy) return v;
-    // fix #8298 (stdlib §6.1, spec §7.2, v0.363): a bare pointer at a
-    // `CancellationToken?` value slot is a token (the None token's null
-    // handle included), so it reaches the slot as the PRESENT carrier;
-    // the `null` literal was already lifted to the absent one.
-    if (valTy->nullable && v->getType()->isPointerTy() &&
-        isNullableValueTy(valTy)) {
-        llvm::StructType* st = nullableValueStructTy(valTy);
-        if (st && st->getNumElements() == 2 &&
-            st->getElementType(1) == v->getType())
-            return liftBarePointerToNullableValue(valTy, v);
-    }
-    if (valTy->nullable) return v;
-    // §14.1: inside a monomorphized generic body the dictionary's V is
-    // still the PLACEHOLDER type parameter (`T`), so it is resolved
-    // through the ACTIVE substitution before the target's LLVM type is
-    // read — the same resolution `genericBackingType` does for the key
-    // / element slot (fix #567).
-    return coerceNumericToTargetType(v, resolveTypeParamRef(valTy),
-                                     valueExpr);
-}
-
 void Emitter::emitIntToDecimal(llvm::Value* v, sema::PrimitiveType p,
                                llvm::Value* outSlot) {
     using P = sema::PrimitiveType;
