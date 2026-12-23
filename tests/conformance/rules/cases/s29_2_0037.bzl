@@ -21,7 +21,7 @@ public abstract class AbsG<T>: IEnumerator<string>
   protected _i: int := 0;
   public constructor(t: T) _t := t; end constructor;
   public abstract method MoveNext(): bool;
-  public abstract property Current: string;
+  public abstract readonly property Current: string;
 end AbsG;
 
 public class Mid: AbsG<string>

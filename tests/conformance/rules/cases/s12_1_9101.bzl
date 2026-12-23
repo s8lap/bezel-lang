@@ -43,7 +43,7 @@ public abstract class AbsEn: IEnumerator<int>
     _i := _i + 1;
     return _i <= 4;
   end MoveNext;
-  public abstract property Current: int;
+  public abstract readonly property Current: int;
   destructor
     Counts.freed := Counts.freed + 1;
   end destructor;
