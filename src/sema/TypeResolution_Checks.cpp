@@ -27334,7 +27334,9 @@ bool isBareInScopeParam(const TypeRef* ref, const ast::Type* refAst,
 //   * any Named type whose generic args recursively contain an in-scope
 //     parameter,
 //   * any Named type whose own declaration is a generic parameter (declaration
-//     == null but the name is in scope — handled as the bare arm, NOT here),
+//     == null and the resolver's record says the spelling bound to one —
+//     handled as the bare arm, NOT here; a declaration-less BUILT-IN is
+//     closed unless one of its type arguments nests a parameter),
 //   * any InlineArray whose element contains an in-scope parameter,
 //   * any Function whose parameter or return types contain an in-scope
 //     parameter.
@@ -27351,13 +27353,32 @@ bool typeContainsNoInScope(const TypeRef* ref,
             return true;  // int, string, double, … — all closed.
         case TypeRef::Kind::Named:
             if (ref->declaration == nullptr) {
-                // Bare parameter reference. The closed arm applies only when
-                // the parameter is NOT in scope (so it is unresolvable and
-                // would already be a separate error). For the §14.6 check,
-                // a bare in-scope parameter is admitted by the OTHER arm
-                // (isBareInScopeParam) — we are the closed-type arm and the
-                // param is "not closed" by definition.
-                return false;
+                // §14.6 "a closed type (a type containing no type parameter)".
+                // A DECLARATION-LESS Named ref is EITHER a bare type
+                // parameter or a BUILT-IN that has no declaration of its
+                // own (§2.3's always-available names, and the standard
+                // library's own types in a type position): `DateTime`,
+                // `Guid`, `Mutex`, `StringBuilder`, `Array<int>`. The
+                // resolver's tri-state record tells the two apart (#8213):
+                // it writes `Param` for a spelling that bound to a type
+                // parameter and `NotParam` for one that did not.
+                //
+                // A BARE TYPE PARAMETER is not closed (§14.6 admits it by
+                // the OTHER arm, `isBareInScopeParam`), and a ref the
+                // resolver never resolved keeps the conservative reading —
+                // it might name a parameter, and the rule must not admit
+                // a growing substitution on a guess.
+                if (ref->typeParam != TypeRef::TypeParamBinding::NotParam)
+                    return false;
+                // A BUILT-IN is closed unless one of its type arguments
+                // nests an in-scope parameter: `Array<int>` is closed,
+                // `Array<T>` grows (§14.6's "an argument containing an
+                // in-scope type parameter other than as the bare argument
+                // itself").
+                for (const TypeRef* arg : ref->genericArgs) {
+                    if (!typeContainsNoInScope(arg, inScope)) return false;
+                }
+                return true;
             }
             for (const TypeRef* arg : ref->genericArgs) {
                 if (!typeContainsNoInScope(arg, inScope)) return false;
