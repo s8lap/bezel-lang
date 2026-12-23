@@ -522,6 +522,13 @@ struct GenericReturnContext {
 // owned return + owned-param seeding. // per §28.1 v0.196
 bool isValueSubstitutionErased(const sema::TypeRef* rt);
 
+// Is a value of type `rt` an object reference to a DECLARED class or interface?
+// A built-in value type (`Range<T>`, `DateTime`) is not one, though the kind of
+// its compiler-made symbol reads `Class` (`TypeSymbol::isValueBuiltin`); read
+// the type here, not its kind (#11089). A declaration-less built-in class
+// (`Mutex`, `Array<T>`) answers false.
+bool isClassOrInterfaceResult(const sema::TypeRef* rt);
+
 // Is the `owned` / `out owned` marker of parameter `ps` ERASED, so that the
 // parameter carries no obligation? // per §28.1, #1817, #8118
 bool ownedParamMarkerErased(const sema::ParameterSymbol& ps,

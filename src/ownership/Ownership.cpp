@@ -6016,7 +6016,7 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
 // value-type element (record/enum/value-builtin) has none. Mirrors codegen's
 // isClassOrInterfaceRef (LlvmBackend_Setup.cpp) so the sema auto-drop gate and
 // the codegen reclaim gate agree on exactly the same result shape.
-static bool isClassOrInterfaceResult(const sema::TypeRef* rt) {
+bool isClassOrInterfaceResult(const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
         return false;
     // A value-builtin (DateTime/Guid/TimeSpan/CancellationToken) carries
@@ -21585,9 +21585,6 @@ bool isAsyncPatternAClassResultType(const sema::TypeRef* rt,
     // heap-use-after-free at the caller's next read of its `b`). The
     // non-trivial arm is the same verdict and stays as written.
     if (common::isNonTrivialDisposeClass(arg, ctx)) return true;
-    if (arg->kind == sema::TypeRef::Kind::Named && arg->declaration &&
-        arg->declaration->kind == ast::TypeDeclKind::Class)
-        return true;
     // narrow #5723 (§30.5 *No fourth kind*, v0.338): the rule reads
     // "`Task<T>` for class or interface T". An interface T has no destructor of
     // its own to classify, and the kinds are read off the operand's ownership
@@ -21597,9 +21594,10 @@ bool isAsyncPatternAClassResultType(const sema::TypeRef* rt,
     // item 5 says is no borrow and is not reached, and this identifier check
     // cannot tell a box from an object reference. The trivial-dispose CLASS and
     // Object gaps are #5704's scope.
-    if (arg->kind == sema::TypeRef::Kind::Named && arg->declaration &&
-        arg->declaration->kind == ast::TypeDeclKind::Interface)
-        return true;
+    //
+    // fix #11089: a built-in value type (`Range<T>`) is neither, though the
+    // kind of its compiler-made symbol reads `Class`.
+    if (isClassOrInterfaceResult(arg)) return true;
     // fix #4338 / #3638: builtin owning/borrowing collections (Array, Dictionary,
     // OwningArray, etc.) carry disposal obligations but have null declarations.
     // `isNonTrivialDisposeClass` returns false for them; close the gap with the

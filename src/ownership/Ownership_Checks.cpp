@@ -24844,10 +24844,7 @@ bool MethodOwnership::indexerSetterTakesOwned(const ast::Expr& target) {
                 const sema::TypeRef* elemT = tt->genericArgs[elemIdx];
                 if (elemT->kind == sema::TypeRef::Kind::Named &&
                     elemT->declaration)
-                    return elemT->declaration->kind ==
-                               ast::TypeDeclKind::Class ||
-                           elemT->declaration->kind ==
-                               ast::TypeDeclKind::Interface;
+                    return isClassOrInterfaceResult(elemT);
                 // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, §3.6 rule 2,
                 // v0.359): the element type is a bare TYPE PARAMETER of this
                 // body — the shape a type parameter shares with a built-in
@@ -25085,17 +25082,10 @@ bool MethodOwnership::builtinOwnedSinkArg(const ast::Expr* callee,
         (ma->member == "Send" || ma->member == "SendAsync") && argPos == 0) {
         // Inspect the first generic argument (T) of ChannelSender<T>.
         // If T is a class or interface type, the sink applies; otherwise skip.
-        if (!tt->genericArgs.empty() && tt->genericArgs[0]) {
-            const sema::TypeRef* elemT = tt->genericArgs[0];
-            if (elemT->kind == sema::TypeRef::Kind::Named &&
-                elemT->declaration &&
-                (elemT->declaration->kind == ast::TypeDeclKind::Class ||
-                 elemT->declaration->kind == ast::TypeDeclKind::Interface))
-                return true;  // class/interface T → owned-sink applies
-        }
         // Value-typed T (or unresolved/generic T): ownership modifiers drop
         // out per §6.9 — not an owned sink.
-        return false;
+        return !tt->genericArgs.empty() &&
+               isClassOrInterfaceResult(tt->genericArgs[0]);
     }
     const bool isOwning =
         cn == "OwningArray" || cn == "OwningDictionary" ||
@@ -25164,16 +25154,9 @@ bool MethodOwnership::builtinOutOwnedArg(const ast::Expr* callee,
     // Channel<T>.TryReceive(out owned item: T?) — arg 0, but only when T is a
     // class/interface: for value-typed T and string the ownership modifiers
     // drop out (stdlib §6.9), so there is no owned-out transfer to model.
-    if (cn == "Channel" && m == "TryReceive" && argPos == 0) {
-        if (!tt->genericArgs.empty() && tt->genericArgs[0]) {
-            const sema::TypeRef* elemT = tt->genericArgs[0];
-            return elemT->kind == sema::TypeRef::Kind::Named &&
-                   elemT->declaration &&
-                   (elemT->declaration->kind == ast::TypeDeclKind::Class ||
-                    elemT->declaration->kind == ast::TypeDeclKind::Interface);
-        }
-        return false;
-    }
+    if (cn == "Channel" && m == "TryReceive" && argPos == 0)
+        return !tt->genericArgs.empty() &&
+               isClassOrInterfaceResult(tt->genericArgs[0]);
     return false;
 }
 
@@ -30393,10 +30376,7 @@ static bool taskResultArgIsClass(const sema::TypeRef* arg) {
     // reference with a class result's disposal story, so it takes the same
     // owning-location / confinement obligations as a class result. A built-in
     // value type's symbol has kind `Class` too; its await copies (#10002).
-    if (arg->declaration)
-        return !arg->declaration->isValueBuiltin &&
-               (arg->declaration->kind == ast::TypeDeclKind::Class ||
-                arg->declaration->kind == ast::TypeDeclKind::Interface);
+    if (arg->declaration) return isClassOrInterfaceResult(arg);
     // §30.5 / stdlib §3.1 (#1122): a built-in OWNING collection result
     // (`OwningArray<T>` etc. — the result type of `Task.WhenAllOwned`) is a
     // heap/reference type that carries a disposal obligation, so an
