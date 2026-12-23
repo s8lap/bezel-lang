@@ -1,9 +1,10 @@
-//! case: l4_15_9990
+//! case: l4_14_9990
 //! doc: stdlib
-//! section: 4.15
+//! section: 4.14
 //! title: an imported read-only span cannot be written through its indexer
-//! rule: public property [i: int]: T
-//! cites: 4.14, 4.15
+//! rule: The declaration's surface mirrors `Span<T>`'s but exposes only the
+//!   read-side operations.
+//! cites: 4.14
 //! expect: reject
 //! diagnostic: cannot assign through a read-only span indexer
 //! notes: Harvested by R49 harvest4 from rv-10917. Trace: ReadOnlySpan declares a get-only indexer, and Get returns one across the module boundary.

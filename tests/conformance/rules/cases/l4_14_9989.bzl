@@ -1,9 +1,9 @@
-//! case: l4_15_9989
+//! case: l4_14_9989
 //! doc: stdlib
-//! section: 4.15
+//! section: 4.14
 //! title: Count is not a member of a span
-//! rule: public record ReadOnlySpan<T>(Buffer: OwningBuffer<T>, Start: int, Length: int)
-//! cites: 4.15
+//! rule: public record Span<T>(Buffer: OwningBuffer<T>, Start: int, Length: int)
+//! cites: 4.14
 //! expect: reject
 //! diagnostic: no member `Count`
 //! issue: 11125

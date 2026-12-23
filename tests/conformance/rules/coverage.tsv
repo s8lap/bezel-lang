@@ -254,7 +254,7 @@ spec	28.3.12	Diagnostics	3	0	0	0	0	0	0	0	UNCOVERED
 spec	28.3.13	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
 spec	28.4	The destructor	1	1	9	0	0	2	0	7	covered
 spec	28.5	Owned fields	9	1	29	8	0	10	0	11	covered
-spec	28.6	Leak prevention	3	5	130	17	0	83	0	30	covered
+spec	28.6	Leak prevention	3	5	129	17	0	82	0	30	covered
 spec	28.7	Reassigning owned fields and locals — drop-on-overwrite	4	4	58	0	0	12	0	46	covered
 spec	28.8	Ownership transfer	1	1	25	1	1	12	0	11	covered
 spec	28.8.1	The move expression	2	2	65	7	0	30	0	28	covered
@@ -385,8 +385,8 @@ stdlib	4.10	Set<T> and OwningSet<T>	1	0	13	0	0	2	0	11	covered
 stdlib	4.11	Stack<T>, OwningStack<T>, Queue<T>, and OwningQueue<T>	2	0	19	0	0	3	0	16	covered
 stdlib	4.12	Borrowing enumeration interfaces	1	0	9	0	0	0	0	9	covered
 stdlib	4.13	Owning enumeration interfaces	1	0	6	0	0	0	1	5	covered
-stdlib	4.14	OwningBuffer<T>, Span<T>, ReadOnlySpan<T>	3	0	31	1	0	14	0	16	covered
-stdlib	4.15	ArraySpan<T>, ReadOnlyArraySpan<T>	0	0	10	0	0	6	0	4	covered
+stdlib	4.14	OwningBuffer<T>, Span<T>, ReadOnlySpan<T>	3	0	33	1	0	16	0	16	covered
+stdlib	4.15	ArraySpan<T>, ReadOnlyArraySpan<T>	0	0	8	0	0	4	0	4	covered
 stdlib	4.16	IReadOnlySpan<TElement> (retired)	0	0	3	0	0	1	0	2	covered
 stdlib	4.17	SortedDictionary<K, V>	4	0	19	0	0	0	0	19	covered
 stdlib	4.18	SortedSet<T>	1	0	15	0	0	0	0	15	covered
