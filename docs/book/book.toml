@@ -13,12 +13,17 @@ create-missing = false
 [output.html]
 git-repository-url = "https://github.com/s8lap/bezel-lang"
 edit-url-template = ""
-additional-js = ["theme/bezel-highlight.js"]
+additional-js = ["theme/bezel-highlight.js", "theme/bezel-anchors.js"]
 no-section-label = true
 
 [output.html.fold]
 enable = true
 level = 0
+
+# Addresses of an earlier split.
+[output.html.redirect]
+"/changelog/16-v0150v0159.html" = "18-v0150v0159.html"
+"/changelog/17-v0160v0169.html" = "19-v0160v0169.html"
 
 [output.html.search]
 enable = true
@@ -26,7 +31,9 @@ heading-split-level = 2
 limit-results = 40
 
 # The rationale and the changelog stay readable but are left out of the search
-# index, which would otherwise exceed 20 MB.
+# index, which would otherwise exceed 20 MB. The changelog's overview page, which
+# says what each revision changed, stays in.
 [output.html.search.chapter]
 "rationale" = { enable = false }
 "changelog" = { enable = false }
+"changelog/index.md" = { enable = true }
