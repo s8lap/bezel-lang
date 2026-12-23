@@ -230,7 +230,7 @@ spec	27.1.1	Function-type assignability	3	1	51	4	0	33	0	14	covered
 spec	27.2	Nullable function types	0	0	6	0	0	3	0	3	covered
 spec	27.3	Lambda expressions	7	1	109	3	0	38	0	68	covered
 spec	27.4	Parameter type inference	1	0	6	0	0	3	0	3	covered
-spec	27.5	Closures	5	3	497	2	0	10	0	485	covered
+spec	27.5	Closures	5	3	499	2	0	10	0	487	covered
 spec	27.6	Method references	15	6	182	4	0	55	0	123	covered
 spec	27.7	Calling function values	1	0	6	0	0	0	0	6	covered
 spec	27.7.1	Equality of function values	3	1	53	0	0	0	0	53	covered
@@ -264,7 +264,7 @@ spec	28.11	Collection element ownership	0	4	148	10	3	45	9	81	covered
 spec	28.12	Asynchronous disposal	1	7	81	0	1	5	2	73	covered
 spec	28.13	Shared ownership: Shared<T> and Weak<T>	2	1	11	0	0	3	0	8	covered
 spec	28.14	Scoped callback parameters: storage-bounded capture	26	11	220	2	1	112	1	104	covered
-spec	28.15	Borrow-bearing classes	17	0	16	0	8	0	8	0	covered
+spec	28.15	Borrow-bearing classes	17	0	17	0	8	0	8	1	covered
 spec	29	Iteration	0	0	0	0	0	0	0	0	n/a
 spec	29.1	The protocol	1	1	12	0	0	1	1	10	covered
 spec	29.2	Desugaring of for	2	3	106	0	0	10	1	95	covered
@@ -272,7 +272,7 @@ spec	29.3	Iterator methods	2	1	35	1	0	2	0	32	covered
 spec	29.4	Lazy evaluation	2	1	4	1	0	1	0	2	covered
 spec	29.5	return not allowed in iterator methods	0	0	3	1	0	2	0	0	covered
 spec	29.6	Restrictions inside try/catch/finally	0	0	4	1	0	3	0	0	covered
-spec	29.7	Disposal of partially-consumed iterators	1	0	40	0	0	0	0	40	covered
+spec	29.7	Disposal of partially-consumed iterators	1	0	41	0	0	0	0	41	covered
 spec	29.8	Iterators with owned parameters	3	2	20	0	1	6	2	11	covered
 spec	29.9	yield not allowed in lambdas	0	0	1	0	0	1	0	0	covered
 spec	29.10	Empty iterators	0	0	2	1	0	0	0	1	covered
