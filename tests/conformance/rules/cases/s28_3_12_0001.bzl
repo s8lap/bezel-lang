@@ -3,11 +3,11 @@
 //! section: 28.3.12
 //! title: under the report mode, a handler stored by `this` over a borrow of a field reports
 //! rule: the storage-held clause (a value given to a `scoped` parameter whose bounding object is `this`,
-//!   where it holds a source other than `this` itself)
+//!   where it holds a source, read as a path (Field paths), other than `this` itself)
 //! cites: 28.3.12, 28.3.9
 //! expect: warn
 //! flags: --report-trust-admissions
-//! diagnostic: trust
+//! diagnostic: storage-held
 //! issue: 11184
 module Conf;
 

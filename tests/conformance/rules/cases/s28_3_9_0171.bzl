@@ -3,7 +3,7 @@
 //! section: 28.3.9
 //! title: a handler that reads the field when it runs does not hold its value
 //! rule: Some transfers under a running task or a stored callback are admitted: the body does not show that
-//!   the task holds the value
+//!   the task, or the stored callback or borrow, holds the value
 //! cites: 28.3.9, 28.14
 //! expect: accept
 //! issue: 11184

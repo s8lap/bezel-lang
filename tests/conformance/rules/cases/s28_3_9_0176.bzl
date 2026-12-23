@@ -46,6 +46,7 @@ public class Program
     for var i in 0..<2 do
       if i = 1 then
         Fns.Serve((move h.F)!);
+        break;
       end if;
       ev.Add(lambda(x) => Console.WriteLine(b.Name));
     end for;

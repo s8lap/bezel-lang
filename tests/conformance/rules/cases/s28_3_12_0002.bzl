@@ -1,12 +1,12 @@
 //! case: s28_3_12_0002
 //! doc: spec
 //! section: 28.3.12
-//! title: under the report mode, a handler that captures only `this` reports nothing
-//! rule: the storage-held clause (a value given to a `scoped` parameter whose bounding object is `this`,
-//!   where it holds a source other than `this` itself)
-//! cites: 28.3.12, 28.3.9
-//! expect: quiet
+//! title: under the report mode, a handler over `this` on an owned event reports the registration
+//! rule: A `scoped` argument draws a line under the registration-lifetime residual above
+//! cites: 28.3.12, 28.14
+//! expect: warn
 //! flags: --report-trust-admissions
+//! diagnostic: registration-lifetime
 //! issue: 11184
 module Conf;
 

@@ -17052,7 +17052,7 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 **A value may not be transferred while a stored callback holds it (2026-12-23).** [Proposal 0224](proposals/0224-stored-callbacks-in-the-consume-site-freeze.md). ([#11184](https://github.com/s8lap/bezel-lang/issues/11184).) Until now `var b := h.F!; using var sub := ev.Subscribe(lambda(x) => Show(b)); using var s := Domain.Spawn(Serve, (move h.F)!);` compiled, and the two domains could use the object at the same time.
 
 - **Stored callbacks and borrows** (spec §28.3.9 *Pending tasks* clause 8; K5.1, K5.5, K5.7; §28.3.8; §28.15 *The freeze*; §30.14; Appendix C). The clause covered callbacks given to a `TaskScope`. It now covers every value given to a `scoped` parameter: an event handler, a token registration, a method reference, and a borrow that an object keeps. The value is held until the scope of the bounding `using var` ends, and to the end of the body where `this` is the bound. An overwrite, a disposal and a `move` into a local stay admitted.
-- **What is not rejected:** a transfer made by another method or by a lambda, a callback or a task that still runs when the scope ends, and a storing object moved out of its bounding object. K4.3 gains a storage-held clause for them, and the trust-admission report a line for a `scoped` argument that `this` bounds and that holds something other than `this` (§28.3.12 clause 1). *Scope* clause 1's first residual names lambdas, pending tasks and stored values.
+- **What is not rejected:** a transfer made by a lambda or by another method, one that runs during an `await` of the storing body included, a callback or a task that still runs when the scope ends, and a storing object moved out of its bounding object. K4.3 gains a storage-held clause for them, and the trust-admission report a line for a `scoped` argument that `this` bounds and that holds something other than `this` (§28.3.12 clause 1). *Scope* clause 1's first residual names lambdas, pending tasks and stored values.
 - **The report's frame-held line** is printed for a stored callback that returns a task whether or not the callback is `async` (§28.3.12 clause 1, §28.14 *Quiescence*).
 
 **A `using var` that disposes nothing is no bound (2026-12-23).** ([#11189](https://github.com/s8lap/bezel-lang/issues/11189).) `using var ev := pub.Ev; ev.Add(lambda(x) => Show(q));` was admitted, although `pub.Ev` keeps the handler after the scope of `ev`, and `q`, ends. A `using var` over a borrow, a copyable value such as a token, or a runtime-managed value now bounds neither a capturing callback nor a borrow (spec §28.14).
@@ -17063,14 +17063,14 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
 **Migration.**
 
-  Newly rejected, transfers: a transfer of a field's value while a callback or an object stored in the same body holds a borrow of it, a `return` of it and a transfer after an explicit `sub.Dispose()` included. End the subscription in a `do … end` block first. Where `this` is the bound, make the transfer first, or let the handler read the field when it runs.
+  Newly rejected, transfers: a transfer of a field's value while a callback or an object stored in the same body holds a borrow of it, a `return` of it, a transfer after an explicit `sub.Dispose()` and a transfer that stays in the domain (adding the value to an owning collection) included. End the subscription in a `do … end` block first. Where `this` is the bound, make the transfer first, or let the handler read the field when it runs. For a value that goes into a holder of the same domain, store it first and subscribe over a borrow read from the holder.
 
-  Newly rejected, bounds: a capturing handler added through a `using var` over a borrow or a token. Write `using var sub := pub.Ev.Subscribe(…)`, or `pub.Ev.Add(…)`.
+  Newly rejected, bounds: a capturing handler added through a `using var` over a borrow or a token. Write `using var sub := pub.Ev.Subscribe(…)`. `pub.Ev.Add(…)` works only where `Ev` is an `owned` field and `pub` is a `using var` declared after everything the handler captures.
 
   Behaviour: none. The checks change no generated code.
 
   Spec-ahead-of-impl: #11182 (pending tasks, stored callbacks included), #11189 (the bound).
 
-  Rule corpus: no case stated an old rule; seven quoted a sentence that changed (`s28_3_9_0116`, `0118`–`0120`, `0158`, `0159`, `s28_14_0032`). New, unclassified: `s28_3_9_0164`–`0179`, `s28_3_12_0001`–`0003` and `s28_14_0372`–`0377`. The manifest and the coverage matrix are regenerated.
+  Rule corpus: no case stated an old rule; seven quoted a sentence that changed (`s28_3_9_0116`, `0118`–`0120`, `0158`, `0159`, `s28_14_0032`). New, unclassified: `s28_3_9_0164`–`0181`, `s28_3_12_0001`–`0003` and `s28_14_0372`–`0377`. The manifest and the coverage matrix are regenerated.
 
   Doc-example corpus: not regenerated (#1380).

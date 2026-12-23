@@ -158,7 +158,7 @@ Accepted on 2026-12-23, with these decisions:
 2. A `using var` that disposes nothing is refused as the bound of a capturing callback or a borrow (#11189).
 3. The two bullets of §2 stay with the programmer, with the report line where another method makes the transfer.
 
-The corrections made after the critic's second read (§8) are reviewed with the spec wording, before graduation.
+The corrections made after the critic's second read (§8) were reviewed with the spec wording. That review added two points to the text of v0.372: another method may make the transfer while the storing body is suspended at an `await`, which stays with the programmer; and a callback bounded inside a `try` block is settled in its `catch` and `finally` parts.
 
 ## 8. Critique record
 
