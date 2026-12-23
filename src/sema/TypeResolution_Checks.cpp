@@ -21292,7 +21292,10 @@ bool Resolver::isFfiPointeeTypeRef(
     std::string_view h = rt->headName();
     if (h == "IntPtr" || h == "UIntPtr") return true;
     if (h == "Ptr") return false;  // the §32.12 v1 decline
-    return isCCompatibleRecordSym(rt->declaration, onChain);
+    // §32.13 clause 1: "evaluated per-instantiation for generic records" —
+    // the reference carries the instantiation's type arguments, so they are
+    // read here (the record's fields are substituted with them).
+    return isCCompatibleRecordRef(rt, onChain);
 }
 
 // per §32.13 clause 1: a field's type is "an FFI-compatible scalar …, an
@@ -21305,26 +21308,76 @@ bool Resolver::isCCompatibleFieldTypeRef(
     if (rt->kind == TypeRef::Kind::InlineArray)
         return !rt->arrayOwned && isFfiScalarTypeRef(rt->arrayElement, onChain);
     if (rt->kind == TypeRef::Kind::Named)
-        return isCCompatibleRecordSym(rt->declaration, onChain);
+        return isCCompatibleRecordRef(rt, onChain);
     return false;
 }
 
-bool Resolver::isCCompatibleRecordSym(const TypeSymbol* ts,
-                                     std::unordered_set<const TypeSymbol*>& onChain) {
+// §32.13 clause 1 (v0.370) — the C-compatible property of the record a
+// RESOLVED reference names, with that reference's own type arguments.
+//
+// §32.13 clause 1: "Per §3.6's common rules the property is computed never
+// declared, evaluated per-instantiation for generic records, part of the
+// public contract, and named in diagnostics."
+bool Resolver::isCCompatibleRecordRef(const TypeRef* rt,
+                                      std::unordered_set<const TypeSymbol*>& onChain) {
+    if (!rt || rt->nullable) return false;
+    if (rt->kind != TypeRef::Kind::Named) return false;
+    const TypeSymbol* ts = rt->declaration;
+    if (!ts) return false;
+    // The type arguments belong to THIS record only when the arity matches;
+    // otherwise they are not an instantiation of it and the property stays
+    // unevaluated (the conservative direction).
+    const std::vector<TypeRef*>* args = nullptr;
+    if (!ts->genericParams.empty() &&
+        rt->genericArgs.size() == ts->genericParams.size())
+        args = &rt->genericArgs;
+    return isCCompatibleRecordSymArgs(ts, args, onChain);
+}
+
+// §32.13 clause 1 (v0.370) — the core of the C-compatible property.
+//
+// THE CYCLE RULE IS COINDUCTIVE. §32.13 clause 1 says a record is
+// C-compatible "iff every field's type is an FFI-compatible scalar …, an
+// inline array `[N]T` of such a scalar …, or another C-compatible record
+// (nesting; recursion is impossible — records are value types)". The
+// parenthetical speaks of NESTING BY VALUE: a record cannot contain itself
+// by value, because a value has a size. A POINTER is not a value — it has a
+// fixed layout whatever it points to — so `record Node(V: int, Next:
+// Ptr<Node>)`, and a pair of records that point at each other, are ordinary
+// C-compatible records, and a C linked list is written exactly that way.
+//
+// So a type that is BEING DECIDED counts as compatible while its own members
+// are looked at: the walk re-entering a record already on the current path
+// answers "compatible" rather than "not compatible". The walk still
+// TERMINATES (the path set is what stops it), and a record whose cycle
+// carries a real disqualifier — `record A(X: Ptr<B>)`, `record B(Y: string)`
+// — is still not C-compatible, because the disqualifier is reached on the
+// way in.
+//
+// `args` are the type arguments of the instantiation (§32.13 clause 1's
+// "evaluated per-instantiation for generic records"), or null when the
+// record is not instantiated — a generic record with no arguments is NOT
+// classified (the conservative direction: the property is unevaluated, not
+// false).
+bool Resolver::isCCompatibleRecordSymArgs(
+    const TypeSymbol* ts, const std::vector<TypeRef*>* args,
+    std::unordered_set<const TypeSymbol*>& onChain) {
     // per §32.13 clause 1 (v0.306), no depth qualifier on the nesting rule.
-    // A cycle can occur through a `Ptr` head or a class head (neither is
-    // C-compatible, so neither passes through this function), but the walk
-    // must still terminate on a malformed graph.  The cycle guard replaces the
-    // depth cap: it fires ONLY on a symbol already on the current enclosing
-    // path (a cycle), never on a well-formed program, since a record cannot
-    // contain itself by value.
-    if (!ts || !onChain.insert(ts).second) return false;
+    // The cycle guard replaces the depth cap: it fires ONLY on a symbol
+    // already on the current enclosing path (a cycle), never on a well-formed
+    // program, since a record cannot contain itself by value.
+    if (!ts) return false;
     if (ts->kind != ast::TypeDeclKind::Record) return false;
+    // A type that is BEING DECIDED counts as compatible while its own members
+    // are looked at (the coinductive reading of the nesting rule — see the
+    // comment above).
+    if (!onChain.insert(ts).second) return true;
     // §3.6's common rules make the property "evaluated per-instantiation for
-    // generic records". That evaluation is not wired here, so a generic record
-    // is conservatively NOT classified — the direction that rejects a boundary
-    // declaration rather than mis-admitting one.
-    if (!ts->genericParams.empty()) {
+    // generic records". A generic record WITH its arguments is evaluated
+    // below (its fields are substituted with them); a generic record with no
+    // arguments is conservatively NOT classified — the direction that rejects
+    // a boundary declaration rather than mis-admitting one.
+    if (!ts->genericParams.empty() && !args) {
         onChain.erase(ts);
         return false;
     }
@@ -21340,8 +21393,14 @@ bool Resolver::isCCompatibleRecordSym(const TypeSymbol* ts,
         // `storageComponentType` is the #3152 both-sources accessor: the
         // §9.1 positional `Param`, the body `FieldDecl`, or — for an imported
         // record with neither — `ctx.importedMemberType`.
-        if (!isCCompatibleFieldTypeRef(sema::storageComponentType(m, ctx_),
-                                       onChain)) {
+        //
+        // The field's DECLARED type is substituted with the instantiation's
+        // arguments first (§32.13 clause 1: "evaluated per-instantiation for
+        // generic records") — `record Pair<T>(A: T, B: T)` at `Pair<int>` has
+        // two `int` fields, and the property is read on THOSE.
+        const TypeRef* fieldType = sema::storageComponentType(m, ctx_);
+        if (args) fieldType = typeAtInstantiation(fieldType, ts, *args, ctx_);
+        if (!isCCompatibleFieldTypeRef(fieldType, onChain)) {
             onChain.erase(ts);
             return false;
         }
@@ -21355,7 +21414,8 @@ bool Resolver::isCCompatibleRecordSym(const TypeSymbol* ts,
 bool Resolver::isCCompatibleRecord(const ast::Type& t, Scope* scope) {
     if (t.nullable) return false;
     std::unordered_set<const TypeSymbol*> onChain;
-    return isCCompatibleRecordSym(namedTypeSymbolInScope(t, scope), onChain);
+    const TypeSymbol* ts = namedTypeSymbolInScope(t, scope);
+    return isCCompatibleRecordSymArgs(ts, instantiationArgsOf(t, ts), onChain);
 }
 
 bool Resolver::isFfiPointeeType(const ast::Type& t, Scope* scope) {
@@ -21370,14 +21430,41 @@ bool Resolver::isFfiPointeeType(const ast::Type& t, Scope* scope) {
     if (n == "IntPtr" || n == "UIntPtr") return true;
     if (n == "Ptr") return false;  // the §32.12 v1 decline
     std::unordered_set<const TypeSymbol*> onChain;
-    return isCCompatibleRecordSym(namedTypeSymbolInScope(t, scope), onChain);
+    const TypeSymbol* ts = namedTypeSymbolInScope(t, scope);
+    return isCCompatibleRecordSymArgs(ts, instantiationArgsOf(t, ts), onChain);
+}
+
+// §32.13 clause 1 (v0.370) — the type ARGUMENTS of the instantiation `t`
+// names, when the resolved reference carries them for THIS symbol.
+//
+// §32.13 clause 1: "evaluated per-instantiation for generic records". The
+// arguments are read from the RESOLVED reference (the one `resolveType`
+// published for this AST node), and only when that reference names the same
+// symbol the scope lookup found — an alias mention resolves to the ALIASED
+// type, whose arguments are not an instantiation of the alias symbol.
+//
+// Null when there is no instantiation to read: a non-generic record, an
+// unresolved reference, a reference that names another symbol, or an arity
+// that does not match (the property is then unevaluated, not false).
+const std::vector<TypeRef*>* Resolver::instantiationArgsOf(
+    const ast::Type& t, const TypeSymbol* ts) const {
+    if (!ts || ts->genericParams.empty()) return nullptr;
+    const TypeRef* rt = ctx_.resolvedType(t);
+    if (!rt || rt->declaration != ts) return nullptr;
+    if (rt->genericArgs.size() != ts->genericParams.size()) return nullptr;
+    return &rt->genericArgs;
 }
 
 bool Resolver::isSingleFieldHandleRecord(const ast::Type& t, Scope* scope) {
     const TypeSymbol* ts = namedTypeSymbolInScope(t, scope);
     if (t.nullable) return false;
+    // §32.13 clause 4 reads the C-compatible property, which is evaluated
+    // per instantiation for a generic record (§32.13 clause 1) — so the
+    // arguments are read here too, and the ONE field's type is substituted
+    // with them.
+    const std::vector<TypeRef*>* args = instantiationArgsOf(t, ts);
     std::unordered_set<const TypeSymbol*> onChain;
-    if (!isCCompatibleRecordSym(ts, onChain)) return false;
+    if (!isCCompatibleRecordSymArgs(ts, args, onChain)) return false;
     const TypeRef* only = nullptr;
     int count = 0;
     for (const Symbol* m : ts->members) {
@@ -21389,6 +21476,7 @@ bool Resolver::isSingleFieldHandleRecord(const ast::Type& t, Scope* scope) {
         if (isStatic) continue;
         ++count;
         only = sema::storageComponentType(m, ctx_);
+        if (args) only = typeAtInstantiation(only, ts, *args, ctx_);
     }
     if (count != 1 || !only || only->nullable) return false;
     // per §32.13 clause 4: "of *integer or pointer* scalar type (integer
@@ -21415,6 +21503,299 @@ bool Resolver::isSingleFieldHandleRecord(const ast::Type& t, Scope* scope) {
             return true;
         default:
             return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §32.12 clause 1 — the `Ptr<T>` POINTEe GATE at every instantiation site.
+// ---------------------------------------------------------------------------
+
+// The §32.12 pointee-gate refusal — ONE wording for the two sites that emit
+// it: the general gate (`reportPtrPointeeRefusal`, which names the `Ptr<T>`
+// spelling itself) and the FFI boundary (`checkExternType`, which names the
+// extern method and the offending parameter). Both answer the same spec
+// sentence (§32.12 clause 1), so they speak the same words: the set is named
+// ("a diagnostic naming the set", stdlib §10.5) and the nested case names
+// its own remedy (§32.12's v1 decline).
+//
+// `subject` is the caller's clause UP TO the shared tail — "`Ptr<Widget>` is
+// not admitted: its " at the general gate, "extern method parameter `p` has
+// type `Ptr<Widget>`, whose " at the boundary — and `nested` says whether the
+// pointee is itself a `Ptr<U>`.
+static std::string ptrPointeeGateRefusal(const std::string& subject,
+                                         bool nested) {
+    return subject +
+           "pointee is not in the FFI-pointee set — the integer types, "
+           "`float`, `double`, `bool`, `IntPtr`, `UIntPtr`, and C-compatible "
+           "records (\xC2\xA7""32.13)" +
+           (nested ? std::string(". `Ptr<Ptr<U>>` is not admitted: use "
+                                 "`Ptr<IntPtr>` plus an explicit "
+                                 "`Ptr<U>.FromIntPtr` re-typing, one visible "
+                                 "step per indirection")
+                    : std::string()) +
+           " (\xC2\xA7""32.12)";
+}
+
+// §32.12 clause 1 (v0.370) — record a `Ptr<T>` spelling.
+//
+// The site is RECORDED, not decided: the pointee set is a DERIVED property
+// (§3.6) of the pointee's own fields (§32.13 clause 1), and a record
+// declared LATER in the file has no resolved field types while an earlier
+// declaration is being resolved. Deciding at the spelling would therefore
+// read an empty field list and answer "not compatible" — an answer that
+// depends on the ORDER of the declarations, which no text gives a meaning.
+//
+// `pointee` is the RESOLVED type argument of the `Ptr<T>` spelling.
+void Resolver::recordPtrPointeeSite(const ast::Type& spelling,
+                                     const TypeRef* pointee) {
+    if (!pointee) return;
+    PtrPointeeSite s;
+    s.spelling = &spelling;
+    s.pointee = pointee;
+    s.enclosingType = currentOuterType_;
+    s.inExtern = inExternSignature_;
+    // Is the pointee still OPEN? §3.6 rule 2: "the property is evaluated at
+    // each instantiation, after substituting the type arguments" — so a
+    // pointee that still names a type parameter is undecided HERE, and the
+    // deferred pass decides it at each instantiation.
+    s.openParam = openTypeParamNameOf(pointee);
+    // The same misattribution guard the other recorders use (#2742): a
+    // generic METHOD may declare a parameter of the same name, and that name
+    // inside the method denotes the METHOD's binding, whose instantiations
+    // are not tracked — so such a site is left undecided rather than
+    // validated against the enclosing type's parameter.
+    s.boundByMethod = !s.openParam.empty() &&
+                      nameBoundByCurrentMethod(s.openParam);
+    ptrPointeeSites_.push_back(s);
+}
+
+// The name of the FIRST bare type parameter the reference still names, or ""
+// when it names none.
+//
+// The walk covers the whole reference, not only its head: a pointee like
+// `Pair<T>` is open too — the parameter is buried in the type argument — and
+// §3.6 rule 2's "after substituting the type arguments" applies to the whole
+// pointee.
+//
+// "Is this a bare type parameter?" is read from the ONE shared predicate
+// (`isBareGenericParamBinding`, #2742), so a VALUE BUILTIN that also carries
+// no declaration (`DateTime`, `TimeSpan`, `Guid`, `DateOnly`, `TimeOnly`,
+// `Random` — stdlib §2.5 / §2.6 / §2.7 / §6.1) is judged a CONCRETE
+// pointee and not mistaken for an open one.
+std::string_view Resolver::openTypeParamNameOf(const TypeRef* rt) {
+    if (!rt) return {};
+    switch (rt->kind) {
+        case TypeRef::Kind::Named: {
+            if (isBareGenericParamBinding(rt, rt->astNode))
+                return rt->headName();
+            for (const TypeRef* a : rt->genericArgs) {
+                std::string_view n = openTypeParamNameOf(a);
+                if (!n.empty()) return n;
+            }
+            return {};
+        }
+        case TypeRef::Kind::InlineArray:
+            return openTypeParamNameOf(rt->arrayElement);
+        case TypeRef::Kind::Function: {
+            for (const auto& fp : rt->funcParams) {
+                std::string_view n = openTypeParamNameOf(fp.type);
+                if (!n.empty()) return n;
+            }
+            return openTypeParamNameOf(rt->funcReturn);
+        }
+        default:
+            return {};
+    }
+}
+
+// §32.12 clause 1 (v0.370) — is this pointee in the FFI-pointee set?
+//
+// The SET is not written here: `isFfiPointeeTypeRef` — the predicate the
+// FFI boundary reads (`isFfiCompatibleType` → `isFfiPointeeType`) — is the
+// one that answers it, so the boundary and this gate cannot drift.
+bool Resolver::ptrPointeeAdmitted(const TypeRef* pointee) {
+    std::unordered_set<const TypeSymbol*> onChain;
+    return isFfiPointeeTypeRef(pointee, onChain);
+}
+
+// The refusal at a `Ptr<T>` spelling (§32.12 clause 1; stdlib §10.5: "any
+// other instantiation is rejected at the instantiation site with a
+// diagnostic naming the set").
+void Resolver::reportPtrPointeeRefusal(const TypeRef* pointee,
+                                       SourceLocation loc,
+                                       const std::string& tail) {
+    // The nested case names its own remedy (§32.12's v1 decline): `Ptr<U>` is
+    // an FFI-compatible scalar (§32.5) but is NOT a member of the pointee
+    // set, "which is exactly what makes `Ptr<Ptr<U>>` inadmissible".
+    const bool nested = pointee && pointee->kind == TypeRef::Kind::Named &&
+                        pointee->headName() == "Ptr" &&
+                        pointee->genericArgs.size() == 1;
+    ctx_.diagnostics().report(
+        Severity::Error, loc,
+        ptrPointeeGateRefusal("`Ptr<" + spellTypeRefWithArgs(pointee) +
+                                   ">` is not admitted: its ",
+                               nested) + tail);
+}
+
+// §32.12 clause 1 (v0.370) — THE ONE PLACE THAT DECIDES.
+//
+// Every `Ptr<T>` spelling is decided here, after every member type is
+// resolved (the pass runs in `Resolver::run`, next to the other deferred
+// gates), so the answer depends on the TYPE and not on the order of the
+// declarations.
+//
+// The two halves:
+//
+//   1. the CONCRETE sites — a pointee that is not a bare type parameter is
+//      decided here and now;
+//   2. the OPEN sites — a pointee that is still a bare type parameter of the
+//      enclosing generic is UNDECIDED (§3.6 rule 2: "the property is
+//      evaluated at each instantiation, after substituting the type
+//      arguments"), and `checkPtrPointeeInstantiations` below decides it at
+//      each instantiation that makes the binding concrete.
+void Resolver::checkPtrPointeeSites() {
+    for (const PtrPointeeSite& s : ptrPointeeSites_) {
+        // The FFI boundary has its OWN refusal for this spelling
+        // (`checkExternType`, which names the extern method and the
+        // offending parameter) and it is decided THERE — where the record's
+        // fields are resolved, because `Resolver::run` resolves the extern
+        // blocks AFTER every other top-level declaration. One site, one
+        // diagnostic.
+        if (s.inExtern) continue;
+        const TypeRef* p = s.pointee;
+        if (!p || p->kind == TypeRef::Kind::Error) continue;
+        // §3.6 rule 2: the pointee is still OPEN — it names a type parameter
+        // of the enclosing generic (bare, or buried in a type argument).
+        // The second half decides it.
+        if (!s.openParam.empty()) continue;
+        if (ptrPointeeAdmitted(p)) continue;
+        reportPtrPointeeRefusal(p, s.spelling->span.begin, "");
+    }
+    checkPtrPointeeInstantiations();
+}
+
+// §3.6 rule 2 — the deferred half of the gate above: the SAME predicate
+// re-run on the SUBSTITUTED pointee at each instantiation of the enclosing
+// generic type.
+//
+// §3.6 rule 2: "For a generic type or member, the property is evaluated at
+// each instantiation, after substituting the type arguments." §32.12 clause 1
+// calls the pointee gate "per-instantiation, §3.6-style diagnostics", so the
+// binding that decides it is the one the enclosing generic's instantiation
+// supplies.
+//
+// THE CHAIN. The binding can arrive through another generic's parameter:
+// `class Outer<T>` holding a `Box<T>` whose field is `Ptr<T>` binds Box's
+// `T` to Outer's `T`, so `Outer<Widget>` binds the pointee to `Widget`. The
+// obligation is therefore RE-KEYED to the type that binds the parameter it
+// landed on and the walk continues — the same chained-binding worklist
+// `checkOwningElementInstantiations` uses for the §14.4 owning-element gate.
+//
+// The shape is `checkOwningElementInstantiations` above, with the
+// substitution helper the frozen-array gate uses (`typeAtInstantiation`).
+void Resolver::checkPtrPointeeInstantiations() {
+    if (ptrPointeeSites_.empty() || instantiations_.empty()) return;
+    // One diagnostic per instantiation SITE: §3.6 rule 2 puts it at the
+    // instantiation that made the binding concrete.
+    std::set<const void*> reported;
+    for (const PtrPointeeSite& s : ptrPointeeSites_) {
+        if (s.inExtern) continue;
+        const TypeRef* p = s.pointee;
+        if (!p || p->kind == TypeRef::Kind::Error) continue;
+        // Only an OPEN site is decided here.
+        if (s.openParam.empty()) continue;
+        // The binding is the enclosing METHOD's — its instantiations are not
+        // tracked, so the site stays undecided (a residual, recorded as
+        // issue material rather than guessed at; and never a false refusal).
+        if (s.boundByMethod) continue;
+        // The open binding must be a type parameter of the ENCLOSING type.
+        // (A generic alias's own parameter, or a parameter of an enclosing
+        // type that this one does not bind, lands here too — nothing to
+        // re-check.)
+        if (!s.enclosingType) continue;
+        // The worklist item: the pointee is (as of now) bound to the
+        // parameter `paramName` of `type`.
+        struct Pending {
+            TypeSymbol* type = nullptr;
+            std::string_view paramName;
+            const TypeRef* pointee = nullptr;  // the pointee as written
+        };
+        std::vector<Pending> work;
+        work.push_back({s.enclosingType, s.openParam, p});
+        // (type, param) visited set: a recursive generic (`class A<T>` with
+        // an `A<T>` field) or a diamond of instantiation sites must not
+        // re-enqueue.
+        std::set<std::pair<TypeSymbol*, std::string_view>> seen;
+        while (!work.empty()) {
+            Pending pend = work.back();
+            work.pop_back();
+            if (!pend.type || !pend.pointee) continue;
+            if (!seen.insert({pend.type, pend.paramName}).second) continue;
+            // The index of the parameter within the type's own list.
+            std::size_t idx = pend.type->genericParams.size();
+            for (std::size_t i = 0; i < pend.type->genericParams.size(); ++i) {
+                if (pend.type->genericParams[i] &&
+                    pend.type->genericParams[i]->name == pend.paramName) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx >= pend.type->genericParams.size()) continue;
+            for (const GenericInstantiation& inst : instantiations_) {
+                if (inst.type != pend.type) continue;
+                if (idx >= inst.argRefs.size()) continue;
+                const TypeRef* arg = inst.argRefs[idx];
+                if (!arg || arg->kind == TypeRef::Kind::Error) continue;
+                // The SUBSTITUTED pointee: the site's `Ptr<T>` with this
+                // instantiation's arguments in place of the parameter.
+                const TypeRef* substituted =
+                    typeAtInstantiation(pend.pointee, pend.type, inst.argRefs,
+                                        ctx_);
+                if (!substituted) continue;
+                if (substituted->kind == TypeRef::Kind::Error) continue;
+                // Still OPEN: the binding is itself another generic's
+                // parameter — the CHAIN. The type that binds it is the one
+                // whose body this instantiation was spelled in.
+                const std::string_view nextName =
+                    openTypeParamNameOf(substituted);
+                if (!nextName.empty()) {
+                    if (!inst.enclosingType) continue;
+                    // The same misattribution guard as the recorder: a
+                    // generic METHOD may bind the name, and its bindings
+                    // are not tracked — `class Outer<T>` with
+                    // `method M<T>()` holding an `Inner<T>` must NOT be
+                    // validated against Outer's `T`.
+                    bool boundByMethod = false;
+                    if (inst.methodGenericParams) {
+                        for (const ast::GenericParam& gp :
+                             *inst.methodGenericParams) {
+                            if (gp.name == nextName) {
+                                boundByMethod = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (boundByMethod) continue;
+                    work.push_back(
+                        {inst.enclosingType, nextName, substituted});
+                    continue;
+                }
+                if (ptrPointeeAdmitted(substituted)) continue;
+                if (!reported.insert(inst.siteKey).second) continue;
+                // The SAME refusal the gate emits at a concrete spelling
+                // (§32.12 clause 1), plus the §3.6 rule 2 clause that says
+                // WHICH instantiation made the binding concrete.
+                reportPtrPointeeRefusal(
+                    substituted, inst.loc,
+                    "; at this instantiation, `" +
+                        std::string(pend.type->name) +
+                        "`'s type parameter `" + std::string(pend.paramName) +
+                        "` is bound to " + spellTypeRefWithArgs(substituted) +
+                        ", which is not a member of that set (\xC2\xA7""3.6 "
+                        "rule 2 — the property is evaluated at each "
+                        "instantiation)");
+            }
+        }
     }
 }
 
@@ -21610,18 +21991,10 @@ bool Resolver::checkExternType(const ast::Type& t, bool returnPosition,
                       arg.name->parts.front() == "Ptr";
         ctx_.diagnostics().report(
             Severity::Error, t.span.begin,
-            "extern method " + declSpelling + " has type `" +
-                spellExternType(t) +
-                "`, whose pointee is not in the FFI-pointee set — the integer "
-                "types, `float`, `double`, `bool`, `IntPtr`, `UIntPtr`, and "
-                "C-compatible records (\xC2\xA7""32.13)" +
-                (nested ? std::string(
-                              ". `Ptr<Ptr<U>>` is not admitted: use "
-                              "`Ptr<IntPtr>` plus an explicit "
-                              "`Ptr<U>.FromIntPtr` re-typing, one visible step "
-                              "per indirection")
-                        : std::string()) +
-                " (\xC2\xA7""32.12)");
+            ptrPointeeGateRefusal("extern method " + declSpelling +
+                                       " has type `" + spellExternType(t) +
+                                       "`, whose ",
+                                   nested));
         return false;
     }
     // per §32.13: a record that reached here is either not C-compatible at

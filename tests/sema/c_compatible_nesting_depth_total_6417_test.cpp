@@ -142,11 +142,15 @@ std::string byOut(int n) {
 }
 
 // Two records referring to each other THROUGH a `Ptr` head.  §32.13 clause 1
-// disqualifies `Ptr<T>` as a *field* type for the C-struct layout, but the
+// reads the field's type as "an FFI-compatible scalar …, `Ptr<T>`", and the
 // walk reaches the pointee first (via the FFI-scalar / FFI-pointee arms), so
-// `R0 → Ptr<R1> → R1 → Ptr<R0>` re-enters `isCCompatibleRecordSym` on a symbol
-// already on the path.  That is the only input the new cycle guard exists for,
-// and it must terminate rather than recurse.
+// `R0 → Ptr<R1> → R1 → Ptr<R0>` re-enters `isCCompatibleRecordSymArgs` on a
+// symbol already on the path.  That is the only input the cycle guard exists
+// for, and it must terminate rather than recurse.  Since fix #11069 the
+// re-entry answers "compatible" (a type that is BEING DECIDED counts as
+// compatible while its own members are looked at — a pointer has a fixed
+// layout whatever it points to), so the pair is C-compatible and the program
+// is admitted by address.
 std::string cyclicThroughPtr() {
     return std::string(
                "module M; public record R0(F: Ptr<R1>); "
@@ -338,18 +342,43 @@ BEZEL_TEST(c_compatible_nesting_depth_total_6417,
 
 // ===========================================================================
 // THE CYCLE GUARD — the instrument that replaced the cap must actually
-// terminate.  The verdict is the same pre-fix and post-fix (both say "not
-// C-compatible", for different reasons), so this row pins TERMINATION, not
-// classification: it asserts the specific diagnostic, which a hang, a stack
-// overflow or a crash could not produce.
+// terminate.  The verdict CHANGED with fix #11069 (spec §32.12 clause 1 /
+// §32.13 clause 1, v0.370): a record whose only cycle runs through a POINTER
+// is C-compatible, so the program is now ADMITTED and RUNS.  What the row
+// still pins is TERMINATION — the walk must reach the cycle and stop, not
+// recurse forever — so the crash/hang assertions stay, and the verdict
+// assertions now say "admitted".
+//
+// THE READING. §32.13 clause 1 says a record is C-compatible "iff every
+// field's type is an FFI-compatible scalar (integer types, `float`, `double`,
+// `bool`, `IntPtr`, `UIntPtr`, `Ptr<T>`) … or another C-compatible record
+// (nesting; recursion is impossible — records are value types)".  The
+// parenthetical speaks of NESTING BY VALUE: a value has a size, so a record
+// cannot contain itself by value.  A POINTER is not a value — it has a fixed
+// layout whatever it points to — so `R0 → Ptr<R1> → R1 → Ptr<R0>` is a pair of
+// ordinary C-compatible records, and a C linked list is written exactly that
+// way.  A type that is BEING DECIDED therefore counts as compatible while its
+// own members are looked at, and the walk still terminates (the path set is
+// what stops it).
+//
+// The row's old verdict ("not C-compatible") was the conservative reading of
+// that parenthetical; it is the behaviour fix #11069 changed, and the
+// predecessor row's name said so.
 // ===========================================================================
 
 BEZEL_TEST(c_compatible_nesting_depth_total_6417,
-           cyclic_ptr_chain_terminates_with_not_c_compatible) {
+           cyclic_ptr_chain_terminates_and_is_admitted_by_address) {
     auto r = runAot(cyclicThroughPtr());
-    BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, kNotCCompatible));
+    // The program compiles, links and runs: `out r: R0` is admitted by
+    // address (§32.13 clause 3), because R0 is a C-compatible record.
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    // The OLD verdict must be ABSENT: the walk reached the cycle, judged it
+    // and stopped — it did not give up on the record.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, kNotCCompatible));
+    // And the walk must have TERMINATED rather than recursed: no crash, no
+    // hang, no timeout.
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "compiler CRASHED"));
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "terminated by signal"));
     BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "did not finish within"));

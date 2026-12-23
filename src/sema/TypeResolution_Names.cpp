@@ -1462,6 +1462,18 @@ void Resolver::resolveTopDecl(const ast::TopDecl& decl, Scope* parent) {
         currentExtensionConstraints_ = savedExtConstraints;
     } else if (auto* xb =
                    dynamic_cast<const ast::ExternBlock*>(&decl)) {
+        // §32.12 clause 1 (v0.370): the FFI boundary owns its own refusal
+        // for a `Ptr<T>` whose pointee is out of the FFI-pointee set
+        // (`checkExternType`, which reads the same predicate and names the
+        // extern method and the offending parameter), so the general gate
+        // stands down inside an extern signature and one site never carries
+        // two diagnostics.
+        //
+        // The boundary's own decision is order-INDEPENDENT: `Resolver::run`
+        // resolves the extern blocks AFTER every other top-level declaration,
+        // so the record's fields are resolved when the boundary asks.
+        const bool savedInExternSignature = inExternSignature_;
+        inExternSignature_ = true;
         for (const auto& d : xb->methods) {
             for (const auto& p : d.params) {
                 if (p.type) {
@@ -1484,6 +1496,7 @@ void Resolver::resolveTopDecl(const ast::TopDecl& decl, Scope* parent) {
                                 "return type", parent);
             }
         }
+        inExternSignature_ = savedInExternSignature;
     }
 }
 
@@ -6706,6 +6719,17 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                 // Range<T> binding immediately above.
                 if (first == "Ptr") {
                     ref.declaration = ctx_.builtinClassSym("Ptr");
+                    // §32.12 clause 1 (v0.370): the pointee gate, at EVERY
+                    // `Ptr<T>` instantiation site — not only at the FFI
+                    // boundary. The site is RECORDED here and DECIDED in the
+                    // one deferred pass (`checkPtrPointeeSites`), which runs
+                    // after every member type is resolved: the pointee set
+                    // is a DERIVED property of the pointee's own fields
+                    // (§32.13 clause 1), so deciding here would read a later
+                    // record's fields before they exist and the answer would
+                    // depend on the order of the declarations.
+                    if (!ref.genericArgs.empty())
+                        recordPtrPointeeSite(t, ref.genericArgs[0]);
                 }
                 // per §2.5 / #1357: DateOnly and TimeOnly are value-type builtins
                 // (stored as i32). Like DateTime/TimeSpan/Guid they keep
@@ -7932,6 +7956,29 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     // alias declaration. If the use site wrote `Pred?`, honour it.
                     ref.astNode = savedAstNode;
                     ref.nullable = savedNullable || underlying->nullable;
+                    // §32.12 clause 1 (v0.370): the alias's USE SITE is an
+                    // instantiation site of the aliased type — §27.8: "each
+                    // instantiation of the alias is interchangeable with the
+                    // corresponding instantiation of the aliased type". A
+                    // `Ptr<T>` reached through an alias is therefore a
+                    // `Ptr<T>` spelling, and the §32.12 pointee gate applies
+                    // to it exactly as it applies to the direct spelling.
+                    //
+                    // The site is RECORDED here and DECIDED in the one
+                    // deferred pass (`checkPtrPointeeSites`), like every
+                    // other `Ptr<T>` site — one place decides.
+                    //
+                    // The ALIAS's own declaration site was recorded when the
+                    // alias BODY was resolved (through `resolveNamed`'s `Ptr`
+                    // arm), and there the pointee still names the alias's
+                    // own parameter — §3.6 rule 2 leaves that undecided, and
+                    // the USE SITE below is where the binding becomes
+                    // concrete.
+                    const TypeSymbol* ptrBuiltin = ctx_.builtinClassSym("Ptr");
+                    if (ptrBuiltin && ref.kind == TypeRef::Kind::Named &&
+                        ref.declaration == ptrBuiltin &&
+                        ref.genericArgs.size() == 1)
+                        recordPtrPointeeSite(t, ref.genericArgs[0]);
                     // #1462 / §27.8: restoring astNode to the use site hides the
                     // underlying type's syntactic name-head from every check that
                     // identifies a builtin collection/wrapper by head. Carry the
@@ -8121,6 +8168,13 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     // §10.5 / stdlib §5: `Ptr<T>` is a compiler-intrinsic
                     // record; the sibling of the `Range` arm in Slice S24.
                     ref.declaration = ctx_.builtinClassSym("Ptr");
+                    // §32.12 clause 1 (v0.370): the same RECORDING the
+                    // no-shadowing path above makes — the two paths reach
+                    // the same builtin identity, so they must reach the same
+                    // verdict. The decision is the one deferred pass
+                    // (`checkPtrPointeeSites`), not this one.
+                    if (!ref.genericArgs.empty())
+                        recordPtrPointeeSite(t, ref.genericArgs[0]);
                 } else if (SemaContext::isSynthesizedBuiltinInterfaceName(
                                headName)) {
                     ref.declaration = ctx_.builtinInterfaceSym(headName);

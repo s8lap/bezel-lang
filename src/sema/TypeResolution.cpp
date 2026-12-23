@@ -819,6 +819,16 @@ void Resolver::run(const ast::SourceFile& src) {
     // each instantiation of the enclosing generic binds (runs after all member
     // types are resolved, so every instantiation has been recorded).
     checkOwningElementInstantiations();
+    // §32.12 clause 1 / §3.6 rule 2 (v0.370): the `Ptr<T>` pointee gate at
+    // EVERY `Ptr<T>` instantiation site. The sites are recorded while the
+    // types are resolved and DECIDED here, after every member type is
+    // resolved: the pointee set is a DERIVED property of the pointee's own
+    // fields (§32.13 clause 1), so a decision taken at the spelling would
+    // depend on the ORDER of the declarations (a record declared after its
+    // use would be read with no fields and answered "not compatible").
+    // The open (generic) sites are decided by the same pass, at each
+    // instantiation that makes the binding concrete (§3.6 rule 2).
+    checkPtrPointeeSites();
     // stdlib §4.19 / §3.6 rule 2 (#9238): a `FrozenArray<T>` whose element
     // slot is a bare generic parameter is re-checked against the type each
     // instantiation of the enclosing generic binds (runs after all member

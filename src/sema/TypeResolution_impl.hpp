@@ -1915,14 +1915,111 @@ private:
     // is built from. Split this way so there is ONE classification, reached
     // either from an `ast::Type` written in an extern signature or from a
     // field's resolved type — not two spellings that can drift.
-    bool isCCompatibleRecordSym(const TypeSymbol* ts,
-                               std::unordered_set<const TypeSymbol*>& onChain);
+    //
+    // §32.13 clause 1 (v0.370): the property is "evaluated per-instantiation
+    // for generic records", so the core takes the instantiation's type
+    // arguments (`isCCompatibleRecordSymArgs`); a generic record with NO
+    // arguments is not classified (the property is unevaluated, not false).
     bool isCCompatibleFieldTypeRef(
         const TypeRef* rt, std::unordered_set<const TypeSymbol*>& onChain);
     bool isFfiScalarTypeRef(const TypeRef* rt,
                             std::unordered_set<const TypeSymbol*>& onChain);
     bool isFfiPointeeTypeRef(const TypeRef* rt,
                              std::unordered_set<const TypeSymbol*>& onChain);
+
+    // §32.13 clause 1 (v0.370) — the same property, read from a RESOLVED
+    // type reference, so that a GENERIC record is evaluated PER
+    // INSTANTIATION ("Per §3.6's common rules the property is computed never
+    // declared, evaluated per-instantiation for generic records") and so that
+    // the cycle rule is the coinductive one ("a type that is being decided
+    // counts as compatible while its own members are looked at").
+    //
+    // `args` are the type arguments of the instantiation, or null when the
+    // record is not instantiated (a non-generic record, or a generic one whose
+    // arguments are not known — an uninstantiated generic record is NOT
+    // classified, the conservative direction).
+    bool isCCompatibleRecordSymArgs(
+        const TypeSymbol* ts, const std::vector<TypeRef*>* args,
+        std::unordered_set<const TypeSymbol*>& onChain);
+    // The TypeRef-side entry: the record a resolved reference names, with that
+    // reference's own type arguments.
+    bool isCCompatibleRecordRef(const TypeRef* rt,
+                                std::unordered_set<const TypeSymbol*>& onChain);
+    // The type ARGUMENTS of the instantiation the AST node `t` names, when
+    // the resolved reference carries them for the symbol `ts` (§32.13 clause
+    // 1: "evaluated per-instantiation for generic records"). Null when there
+    // is no instantiation to read.
+    const std::vector<TypeRef*>* instantiationArgsOf(const ast::Type& t,
+                                                      const TypeSymbol* ts) const;
+
+    // ---- §32.12 clause 1: the `Ptr<T>` pointee gate at EVERY site -------
+    //
+    // §32.12 clause 1 (v0.370): "The pointee gate (per-instantiation,
+    // §3.6-style diagnostics): `T` is drawn from the FFI-pointee set —
+    // integer types, `float`, `double`, `bool`, `IntPtr`, `UIntPtr`, and
+    // C-compatible records (§32.13). `Ptr<Ptr<U>>` is not admitted". stdlib
+    // §10.5 spells the consequence: "any other instantiation is rejected at
+    // the instantiation site with a diagnostic naming the set".
+    //
+    // The gate is the TYPE's rule, so it applies wherever a `Ptr<T>` is
+    // WRITTEN — a parameter, a field, a local, a return type, a type
+    // argument — not only inside an `extern` signature (where the FFI
+    // boundary has its own refusal, `checkExternType`).
+    //
+    // ONE PLACE DECIDES. The sites are RECORDED while the type is resolved
+    // (`recordPtrPointeeSite`, called from `resolveNamed`'s two `Ptr` arms)
+    // and DECIDED in one deferred pass (`checkPtrPointeeSites`) that runs
+    // after every member type is resolved — the order the rule needs, since
+    // the pointee set is a DERIVED property of the pointee's own fields
+    // (§32.13 clause 1). Deciding at the spelling instead would read a later
+    // record's fields before they exist, and the answer would depend on the
+    // order of the declarations.
+    //
+    // The SET is not written twice: `isFfiPointeeTypeRef` — the predicate the
+    // FFI boundary reads — is the one that answers it.
+    // One recorded `Ptr<T>` spelling.
+    struct PtrPointeeSite {
+        const ast::Type* spelling = nullptr;   // the `Ptr<T>` type node
+        const TypeRef* pointee = nullptr;      // the resolved `T`
+        TypeSymbol* enclosingType = nullptr;   // the generic body it sits in
+        bool inExtern = false;                 // the FFI boundary owns it
+        // The bare type parameter the pointee still names ("" when the
+        // pointee is concrete). §3.6 rule 2: the property is "evaluated at
+        // each instantiation, after substituting the type arguments", so a
+        // pointee that still names a parameter is UNDECIDED here.
+        std::string_view openParam;
+        // TRUE when the enclosing METHOD binds that name — the binding is
+        // the METHOD's, and a method's instantiations are not tracked, so
+        // the site stays undecided (never a false refusal).
+        bool boundByMethod = false;
+    };
+    std::vector<PtrPointeeSite> ptrPointeeSites_;
+
+    void checkPtrPointeeSites();
+    void checkPtrPointeeInstantiations();
+    bool ptrPointeeAdmitted(const TypeRef* pointee);
+    void reportPtrPointeeRefusal(const TypeRef* pointee, SourceLocation loc,
+                                 const std::string& tail);
+    // Record a `Ptr<T>` spelling. Called from `resolveNamed`'s two `Ptr`
+    // arms — the no-shadowing path and the shadowing-redirect path, which
+    // reach the same builtin identity and must therefore reach the same
+    // verdict — and from the generic-alias arm, whose use site is an
+    // instantiation of the aliased type (§27.8).
+    void recordPtrPointeeSite(const ast::Type& spelling,
+                              const TypeRef* pointee);
+    // The name of the FIRST bare type parameter the reference still names —
+// `T`, `Array<T>`, `Pair<T>` — or "" when it names none. §3.6 rule 2: such
+    // a pointee is UNDECIDED at the declaration site ("the property is
+    // evaluated at each instantiation, after substituting the type
+    // arguments"), so the site is decided at the instantiation instead.
+    std::string_view openTypeParamNameOf(const TypeRef* rt);
+
+    // TRUE while an `extern` method signature is being resolved. The FFI
+    // boundary has its OWN refusal for a `Ptr<T>` whose pointee is out of the
+    // set (`checkExternType`, which reads the same predicate) and it names the
+    // extern method and the offending parameter, so the general gate stands
+    // down there and one site never carries two diagnostics.
+    bool inExternSignature_ = false;
 
     // ---- §14.2: nested-generic constraint propagation -------------------
     //
