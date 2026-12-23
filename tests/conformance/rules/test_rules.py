@@ -1511,6 +1511,35 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual(v, "fail")
         self.assertIn("crashed", detail)
 
+    def test_a_reject_the_compiler_broke_on_is_not_a_passing_reject(self):
+        # #11159: "IR verification failed" is the COMPILER's own failure — the
+        # type checker admitted the program and the backend broke on it
+        # afterwards. The rule the case states was never enforced, so the
+        # case must not be counted as a passing reject.
+        log = ("bezelc: codegen error: IR verification failed (malformed IR "
+               "emitted; see report above)\n")
+        v, detail = runner.evaluate(self.row("reject"), 1, log, None, "")
+        self.assertEqual(v, "fail")
+        self.assertIn("internally", detail)
+        self.assertIn("IR verification failed", detail)
+
+    def test_an_internal_diagnostic_is_not_a_passing_reject(self):
+        # #11159: `internal:` is the project's marker for a lowering arm that
+        # could not do its job and continued anyway — the same population
+        # scripts/check_internal_residual.py measures. A reject case that
+        # ends with one was not refused by the rule it states.
+        log = ("case.bzl:20:23: warning: internal: lowerExpr returned null "
+               "for compound indexer\n")
+        v, detail = runner.evaluate(self.row("reject"), 1, log, None, "")
+        self.assertEqual(v, "fail")
+        self.assertIn("internally", detail)
+        # The marker is a DIAGNOSTIC, not a word: prose that happens to carry
+        # it does not turn the refusal into the compiler's own failure.
+        prose = ("case.bzl:20:23: error: the internal: state is not allowed "
+                 "here\n")
+        v2, _ = runner.evaluate(self.row("reject"), 1, prose, None, "")
+        self.assertEqual(v2, "pass")
+
     def test_compile_timeout_fails_both_ways(self):
         self.assertEqual(runner.evaluate(self.row("reject"), 124, "", None, "")[0],
                          "fail")

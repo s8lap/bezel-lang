@@ -43,6 +43,25 @@ BASELINE_COLUMNS = ("case-id", "verdict", "note")
 
 WARNING_RE = __import__("re").compile(r'\bwarn(?:ing)?\b', __import__("re").I)
 
+# A COMPILER-INTERNAL failure is not the spec's refusal (#11159). Two shapes,
+# and both of them mean the TYPE CHECKER ADMITTED the program and the compiler
+# broke afterwards:
+#   - "IR verification failed" — the LLVM verifier rejected the module the
+#     backend emitted, so the driver aborted with a codegen error
+#     (src/codegen/LlvmBackend.cpp's emitObjectFile);
+#   - a diagnostic whose message starts with "internal:" — the project's
+#     marker for a lowering arm that could not do its job and continued
+#     anyway (scripts/check_internal_residual.py measures that population).
+# A reject case that ends this way was NOT refused by the rule it states, so
+# counting it as a passing reject would certify a gap in the implementation as
+# a conformance.
+IR_VERIFICATION_RE = re.compile(r"IR verification failed")
+# The diagnostic's canonical shape is "<path>:<line>:<col>: [warning: ]<text>"
+# (src/driver/Driver.cpp's renderDiagnostic) — the same shape
+# scripts/check_internal_residual.py's RE_INTERNAL matches.
+INTERNAL_DIAG_RE = re.compile(
+    r"(?m)^[^\s][^:]*:\d+:\d+:\s*(?:(?:error|warning|note):\s*)?internal:")
+
 OK = "OK"
 REGRESSION = "REGRESSION"
 KNOWN = "KNOWN"
@@ -98,6 +117,24 @@ def render_baseline(rows, header_note=""):
     return "\n".join(out) + "\n"
 
 
+def internal_failure(compile_log, strip_dir=None):
+    """The compiler's OWN failure, if the compile log carries one. Pure.
+
+    Returns the offending log line, or "" when the log carries no
+    compiler-internal failure. `strip_dir` (optional) is the directory the
+    case's source file was compiled from: the line opens with that path, and
+    the path carries no information the report lacks (the case id is the
+    row's first column) — the same reason _snippet takes it."""
+    text = compile_log or ""
+    if strip_dir:
+        text = text.replace(str(strip_dir).rstrip(os.sep) + os.sep, "")
+    for pattern in (IR_VERIFICATION_RE, INTERNAL_DIAG_RE):
+        m = pattern.search(text)
+        if m:
+            return text[m.start():].split("\n", 1)[0].strip()
+    return ""
+
+
 def evaluate(row, compile_rc, compile_log, run_rc, run_out, cases_dir=None):
     """Did the compiler produce the verdict the case states? Pure.
     Returns (verdict, detail) where verdict is 'pass' or 'fail'.
@@ -116,6 +153,12 @@ def evaluate(row, compile_rc, compile_log, run_rc, run_out, cases_dir=None):
     expect = row["expect"]
     if expect == "reject":
         if compile_rc != 0:
+            # #11159: a refusal that came from the compiler breaking is not
+            # the rule's refusal, so the case is NOT a passing reject.
+            internal = internal_failure(compile_log, strip_dir=cases_dir)
+            if internal:
+                return "fail", ("the compiler failed internally, not the "
+                                "spec's refusal: " + internal[:200])
             return "pass", ""
         return "fail", "compiled, but the spec rejects this: " + \
             conformance._snippet(compile_log, 90, 200, strip_dir=cases_dir)
