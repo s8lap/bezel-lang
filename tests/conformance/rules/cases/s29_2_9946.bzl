@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 29.2
 //! title: yield return of a collection literal takes the element type of the iterator
-//! rule: the declared return type is the announcement
+//! rule: The yield transfers ownership through the enumerator to the consumer
+//!   on each `MoveNext()`
 //! cites: 15.4
 //! expect: run
 //! output: 1

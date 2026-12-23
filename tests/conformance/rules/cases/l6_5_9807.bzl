@@ -26,7 +26,7 @@ public class Program
     using var a := new Tw(); var e: IEvent<int> := a;
     for var i in 1..50 do
       var p := "z" + i.ToString();
-      try using var s := e.Subscribe(lambda(x) => Console.WriteLine(p)); catch ex: InvalidOperationException => do if i = 50 then Console.WriteLine(ex.Message); end if; end; end;
+      try using var s := e.Subscribe(lambda(x) => Console.WriteLine(p)); catch var ex: InvalidOperationException => do if i = 50 then Console.WriteLine(ex.Message); end if; end; end;
     end for;
     Console.WriteLine("end");
     return 0;

@@ -19,7 +19,7 @@ public class Program
   static method E(owned i: I?) Console.WriteLine("e"); end E;
   public static method Main(): int
     using var i := new I();
-    var a := new Array<I>();
+    var a := new Array<I?>();
     a.Add(i);
     E(move a[0]);
     Console.WriteLine("end");

@@ -3,7 +3,7 @@
 //! section: 9
 //! title: a record implementing IEnumerable<int> converts to the interface and is enumerated
 //! rule: A record may implement any number of interfaces
-//! cites: 8.6, 29.2
+//! cites: 8.6, 29.2, 9.6
 //! expect: run
 //! stdout: 3
 //! issue: 11230

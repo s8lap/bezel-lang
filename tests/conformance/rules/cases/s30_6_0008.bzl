@@ -18,7 +18,7 @@ public class R<T>
 end R;
 public class Program
   public static async method Main(): Task<int>
-    using var d := new R<Num>(async lambda(x: Num): Task<Num> => x);
+    using var d := new R<Num>(async lambda(x: Num) => x);
     var ff := d.F;
     var a := await ff(new Num(5000000000L, 3));
     Console.WriteLine($"{a.A} {a.B}");

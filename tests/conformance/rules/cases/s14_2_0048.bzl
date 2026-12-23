@@ -2,9 +2,11 @@
 //! doc: spec
 //! section: 14.2
 //! title: generic enumerator subclasses read at two element types through an IEnumerator bound
-//! rule: Where a constraint's satisfaction turns on a type parameter in scope, it is
-//!   decided at the instantiation site
-//! cites: 14.1, 12.1
+//! rule: a type parameter to an interface or class its constraints guarantee
+//!   conformance to ([§14.2](#sec-constraints) — a type-bound constraint
+//!   `where T: IFoo`/`where T: SomeClass`, directly or through a `where T: U`
+//!   chain): inside the generic body a `T`-typed value converts to the bound
+//! cites: 14.1, 12.1, 5.1
 //! expect: run
 //! output: h1
 //!   h1

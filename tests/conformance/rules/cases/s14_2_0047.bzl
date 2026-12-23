@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 14.2
 //! title: a chained constraint where T: B and B: IEnumerator<string> keeps the enumerator members
-//! rule: Where a constraint's satisfaction turns on a type parameter in scope, it is
-//!   decided at the instantiation site
+//! rule: Inside the body, a `T`-typed value is usable in any `U`-typed
+//!   position, and `T` conforms to every interface that `U`'s own constraints
+//!   guarantee; an unconstrained `U` contributes only `Object`'s surface.
 //! cites: 14.1
 //! expect: run
 //! stdout: v1

@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 27.5
 //! title: closures formed in a loop over one captured string local release it once
-//! rule: Modifications to a captured variable inside the lambda are visible outside,
-//!   and vice versa.
+//! rule: For `for` loop variables, each iteration produces a fresh binding. A
+//!   lambda captured inside the body sees that iteration's value.
 //! cites: 36.4
 //! expect: run
 //! stdout: 3270

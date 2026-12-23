@@ -3,7 +3,7 @@
 //! section: 36.4
 //! title: the result of a function value called with an owned local is a borrow that freezes the local
 //! rule: The result is never owned.
-//! cites: 39.2, 38.3
+//! cites: 39.2, 38.3, 36.5
 //! expect: reject
 //! diagnostic: borrow
 //! issue: 11283

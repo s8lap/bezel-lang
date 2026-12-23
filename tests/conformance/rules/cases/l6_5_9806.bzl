@@ -2,10 +2,8 @@
 //! doc: stdlib
 //! section: 6.5
 //! title: a user class may implement IEvent of unit and be subscribed through it
-//! rule: its `Subscribe` implements a method whose return is `owned`, so spec
-//!   [§40.1](Bezel_Language_Spec.md#sec-scoped-callback-parameters) (*The
-//!   callee's bound*) lets it keep the handler only by returning a forward on a
-//!   source it owns
+//! rule: `Subscribe` — on the interface, so available everywhere — registers a
+//!   handler and returns an owned `Subscription`
 //! cites: 11.2, 40.1
 //! expect: run
 //! output: V

@@ -21,9 +21,9 @@ public class Program
     for var i in 0..1 do
       try
         H.T(i = 0);
-      catch e: LibB.Ex =>
+      catch var e: LibB.Ex =>
         Console.WriteLine($"B{e.Message}{e.C}");
-      catch e: LibA.Ex =>
+      catch var e: LibA.Ex =>
         Console.WriteLine($"A{e.Message}{e.C}");
       end try;
     end for;

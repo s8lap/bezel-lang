@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 29.2
 //! title: yield return [1, 2] in an owning iterator of Array<int> is admitted
-//! rule: the declared return type is the announcement
+//! rule: The yield transfers ownership through the enumerator to the consumer
+//!   on each `MoveNext()`
 //! cites: 15.4
 //! expect: run
 //! stdout: 2
