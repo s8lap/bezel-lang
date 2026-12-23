@@ -16204,6 +16204,9 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
         return;
     }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+        // fix #11054 (§28.8.1, §23.5, v0.368): "No other operand is admitted",
+        // at any position, so the walk that reaches every one asks.
+        if (un->op == "move") rejectMoveOfPropertyRead(*un);
         sub(un->operand);
         return;
     }
