@@ -79,6 +79,7 @@ WAIT_PID = SCRIPTS / "wait_pid.sh"
 
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
+from git_sandbox import clean_git_env  # noqa: E402
 from marker_isolation import marker_env  # noqa: E402
 
 # A git environment that works on a machine with no user identity configured and
@@ -91,15 +92,14 @@ from marker_isolation import marker_env  # noqa: E402
 # which races TemporaryDirectory's cleanup ("Directory not empty:
 # .../work/.git/objects"). Whether it starts depends on the object set, so it
 # flaked only in checkouts whose scripts/ held .pyc files (2026-09-30).
-GIT_ENV = dict(
-    os.environ,
-    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
-    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
-    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
-    GIT_CONFIG_COUNT="2",
-    GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
-    GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0",
-)
+GIT_ENV = clean_git_env({
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+    "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
+})
 
 SENTINEL_PID = b"999999\n"
 SENTINEL_DONE = b"SENTINEL-UNTOUCHED\n"

@@ -83,13 +83,19 @@ REPO = HERE.parents[2]                               # repo root
 GATE_AND_PUSH = SCRIPTS / "gate_and_push.sh"
 GATE_WAIT = SCRIPTS / "gate_wait.sh"
 
+sys.path.insert(0, str(SCRIPTS))
+from git_sandbox import clean_git_env  # noqa: E402
+
 # Same git env as the sibling tests (no operator config, no leaked identity).
-GIT_ENV = dict(
-    os.environ,
-    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
-    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
-    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
-)
+# Built with `clean_git_env` (issue #11336): the ambient environment carries
+# no `GIT_*` variable, so an exported `GIT_DIR` cannot make these commands
+# act on the CALLER's repository -- which for the `git config` calls below
+# would write the identity into the caller's own configuration.
+GIT_ENV = clean_git_env({
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+})
 
 
 def _git(cwd, *args, env=None, timeout=30):

@@ -72,6 +72,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+from git_sandbox import clean_git_env  # noqa: E402
 from gate import verdict as gv   # noqa: E402
 
 # #3463: the two tests below drive the REAL gate_and_push.sh in its real gating
@@ -95,15 +96,14 @@ GATE_AND_PUSH = SCRIPTS / "gate_and_push.sh"
 # which races TemporaryDirectory's cleanup ("Directory not empty:
 # .../work/.git/objects"). Whether it starts depends on the object set, so it
 # flaked only in checkouts whose scripts/ held .pyc files (2026-09-30).
-GIT_ENV = dict(
-    os.environ,
-    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
-    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
-    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
-    GIT_CONFIG_COUNT="2",
-    GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false",
-    GIT_CONFIG_KEY_1="gc.auto", GIT_CONFIG_VALUE_1="0",
-)
+GIT_ENV = clean_git_env({
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+    "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0",
+})
 
 
 def _git(cwd, *args):

@@ -36,6 +36,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -43,6 +44,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 SCRIPTS = HERE.parent.parent                       # scripts/
 CHECK = SCRIPTS / "check_run_state_copies.py"
 CYCLE_SH = SCRIPTS / "gate_full_cycle.sh"
+
+sys.path.insert(0, str(SCRIPTS))
+from git_sandbox import clean_git_env  # noqa: E402
 
 # The four copies the check's manifest names (CLAUDE.md dropped 2026-12-16), with the anchor each region is
 # found by.  Kept in step with COPIES in the check itself; the check FAILS
@@ -96,8 +100,18 @@ def _copy_text(path, claimed_sha):
 
 
 def _git(repo, *args):
+    # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+    # exported, `git -C <repo>` would act on THAT repository instead of the
+    # throwaway one this test builds -- and the `git config` calls would write
+    # the identity into the CALLER's configuration.  The identity is named
+    # EXPLICITLY here, so the test does not depend on the operator's global
+    # configuration for it.
     out = subprocess.run(["git", "-C", repo] + list(args),
-                         capture_output=True, text=True, timeout=120)
+                         capture_output=True, text=True, timeout=120,
+                         env=clean_git_env({
+                             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                             "GIT_COMMITTER_NAME": "t",
+                             "GIT_COMMITTER_EMAIL": "t@t"}))
     if out.returncode != 0:
         raise AssertionError("git %s failed in %s: %s"
                              % (" ".join(args), repo, out.stderr.strip()))

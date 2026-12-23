@@ -209,6 +209,12 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    from git_sandbox import clean_git_env, identity_args
+except ImportError:  # loaded by path: the script's own directory is not on sys.path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from git_sandbox import clean_git_env, identity_args
+
 # The roots F4 scans.  See THE FOUR ROOTS in the docstring: the union of the
 # roots the sweep's 26 checks walk or read a fixed path under, plus `scripts`
 # for the gate's own unittest discovery.  Deliberately NOT a kind list and
@@ -282,8 +288,15 @@ def git(repo, *args):
             why = 'the working directory %s does not exist' % repo
         return GIT_UNRUNNABLE, why
     try:
+        # NO `GIT_*` variable in the environment (issue #11336): with
+        # `GIT_DIR` exported, every command below acts on THAT repository
+        # instead of the one `repo` names -- so the certification would
+        # measure the caller's tree, and the `git config user.*` calls the
+        # self-test used to make wrote the identity into the caller's
+        # configuration.
         p = subprocess.run(('git',) + args, cwd=repo, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, text=True, errors='replace')
+                           stderr=subprocess.STDOUT, text=True, errors='replace',
+                           env=clean_git_env())
     except OSError as exc:
         # MEASURED (issue #10366): the OSError names the path that FAILED -
         # the WORKING DIRECTORY when the child could not enter it, and the
@@ -496,12 +509,16 @@ PROBE_TXT = 'void f() { runJit(src); }\n'
 
 
 def _seed_repo(td):
+    # The identity travels WITH THE COMMAND (`-c`) and the environment
+    # carries no `GIT_*` variable (issue #11336): a `git config user.*` here
+    # writes into whatever repository the ambient environment names, and the
+    # self-test's commits land in it too.
+    ident = identity_args('probe', 'probe@test')
+
     def run(*args):
         return subprocess.run(args, cwd=td, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL)
+                              stderr=subprocess.DEVNULL, env=clean_git_env())
     run('git', 'init', '-q')
-    run('git', 'config', 'user.email', 'probe@test')
-    run('git', 'config', 'user.name', 'probe')
     for d in ('src', 'tests', 'docs'):
         os.makedirs(os.path.join(td, d), exist_ok=True)
     with open(os.path.join(td, 'src', 'a.cpp'), 'w') as f:
@@ -515,10 +532,11 @@ def _seed_repo(td):
     # SCAN_ROOTS does not make the detector fire.
     with open(os.path.join(td, '.gitignore'), 'w') as f:
         f.write('tests/ignored/\nsrc/ignored/\nbuild/\n')
-    run('git', 'add', '-A')
-    run('git', 'commit', '-q', '-m', 'base')
+    run('git', *ident, 'add', '-A')
+    run('git', *ident, 'commit', '-q', '-m', 'base')
     return subprocess.run(('git', 'rev-parse', 'HEAD'), cwd=td,
-                          stdout=subprocess.PIPE, text=True).stdout.strip()
+                          stdout=subprocess.PIPE, text=True,
+                          env=clean_git_env()).stdout.strip()
 
 
 def _write(path, text):
@@ -581,18 +599,21 @@ def self_test():
         # 2. The wrong tree FAILS (the index is not the base's tree).
         _write(os.path.join(td, 'src', 'b.cpp'), PROBE_SRC)
         subprocess.run(('git', 'add', 'src/b.cpp'), cwd=td,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=clean_git_env())
         expect('index != base tree', False, td, base,
                'F1 index == base tree')
         subprocess.run(('git', 'reset', '-q', '--hard', base), cwd=td,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=clean_git_env())
 
         # 3. A stray UNSTAGED EDIT to a tracked file FAILS.
         with open(os.path.join(td, 'src', 'a.cpp'), 'a') as f:
             f.write('// edited in place\n')
         expect('unstaged edit', False, td, base, 'F2 worktree == index')
         subprocess.run(('git', 'checkout', '-q', '--', 'src/a.cpp'), cwd=td,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=clean_git_env())
 
         # 4. An UNTRACKED file FAILS.
         _write(os.path.join(td, 'tests', 'u_test.cpp'), PROBE_TEST)
@@ -656,12 +677,12 @@ def self_test():
             f.write('// edited in place\n')
         subprocess.run(('git', 'update-index', '--assume-unchanged', 'src/a.cpp'),
                        cwd=td, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+                       stderr=subprocess.DEVNULL, env=clean_git_env())
         expect('an assume-unchanged index entry', False, td, base,
                want_unmeasured='F2 worktree == index')
         subprocess.run(('git', 'update-index', '--no-assume-unchanged',
                         'src/a.cpp'), cwd=td, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+                       stderr=subprocess.DEVNULL, env=clean_git_env())
 
         # 12. The sibling flag, `skip-worktree`, suppresses the same
         #     comparison and is caught the same way.
@@ -669,14 +690,15 @@ def self_test():
             f.write('// edited in place\n')
         subprocess.run(('git', 'update-index', '--skip-worktree', 'src/a.cpp'),
                        cwd=td, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+                       stderr=subprocess.DEVNULL, env=clean_git_env())
         expect('a skip-worktree index entry', False, td, base,
                want_unmeasured='F2 worktree == index')
         subprocess.run(('git', 'update-index', '--no-skip-worktree', 'src/a.cpp'),
                        cwd=td, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
+                       stderr=subprocess.DEVNULL, env=clean_git_env())
         subprocess.run(('git', 'checkout', '-q', '--', 'src/a.cpp'), cwd=td,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=clean_git_env())
 
         # 13. The certified path must be the worktree's TOP LEVEL.  Every
         #     listing and every pathspec is resolved against the current

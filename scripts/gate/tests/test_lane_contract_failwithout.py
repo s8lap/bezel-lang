@@ -80,6 +80,9 @@ ROOT = HERE.parent.parent.parent
 CHECKER = ROOT / 'scripts' / 'check_lane_contract_failwithout.py'
 DOC = ROOT / 'docs' / 'ops' / 'lane-contract.md'
 
+sys.path.insert(0, str(ROOT / 'scripts'))
+from git_sandbox import clean_git_env  # noqa: E402
+
 
 def load_checker():
     """Load the checker BY PATH, so no `__pycache__` entry can shadow it."""
@@ -421,9 +424,12 @@ class LaneContractFailWithoutTest(unittest.TestCase):
             self._run_git(other, 'add', '-A')
             self._run_git(other, 'commit', '-q', '-m', 'two')
             other_before = self._head_of(other)
+            # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+            # exported, this `reset --hard` would move the CALLER's
+            # repository, not the throwaway one.
             subprocess.run(['git', '-C', str(other), 'reset', '--hard',
                             'HEAD~1'], capture_output=True, text=True,
-                           timeout=120)
+                           timeout=120, env=clean_git_env())
             self.assertNotEqual(self._head_of(other), other_before,
                                 'the taught command must be shown to be able '
                                 'to move a repository, or the row above '
@@ -697,8 +703,17 @@ class LaneContractFailWithoutTest(unittest.TestCase):
                     self.checker._RELOCATION_CACHE.clear()
 
     def _run_git(self, repo, *args):
+        # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+        # exported, `git -C <repo>` would act on THAT repository instead of
+        # the throwaway one -- and the `git config user.*` calls below would
+        # write the identity into the CALLER's configuration.
         proc = subprocess.run(['git', '-C', str(repo)] + list(args),
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, timeout=120,
+                              env=clean_git_env({
+                                  'GIT_AUTHOR_NAME': 'v',
+                                  'GIT_AUTHOR_EMAIL': 'v@example.invalid',
+                                  'GIT_COMMITTER_NAME': 'v',
+                                  'GIT_COMMITTER_EMAIL': 'v@example.invalid'}))
         self.assertEqual(proc.returncode, 0,
                          'git %r failed: %s' % (args, proc.stderr))
         return proc

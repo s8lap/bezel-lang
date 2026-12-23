@@ -31,6 +31,7 @@ the identity probe, over a throwaway git repository.
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -39,6 +40,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 RC_SH = ROOT / "scripts" / "results_cache.sh"
 AGENT_CHECK = ROOT / "scripts" / "agent_check.sh"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from git_sandbox import clean_git_env  # noqa: E402
 
 GATE_ENTRY_POINTS = [
     "scripts/gate.sh",
@@ -134,8 +138,16 @@ class ResultsCacheKeyRules(unittest.TestCase):
         self.d = Path(self._td.name)
         self.repo = self.d / "repo"
         self.repo.mkdir()
-        genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
-                    GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        # The environment every git call of this test uses: NO `GIT_*`
+        # variable is inherited (issue #11336), and the identity is named
+        # explicitly so the test does not depend on the operator's global
+        # configuration for it.
+        self.genv = clean_git_env({
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+        })
+        genv = self.genv
         (self.repo / "f.txt").write_text("x\n")
         for cmd in (["git", "init", "-q"], ["git", "add", "f.txt"], ["git", "commit", "-q", "-m", "init"]):
             subprocess.run(cmd, cwd=self.repo, env=genv, check=True, capture_output=True)
@@ -189,7 +201,10 @@ class ResultsCacheKeyRules(unittest.TestCase):
         rc, lines, err = self._keys()
         self.assertEqual((rc, lines), (1, []), err)
         self.assertIn("uncommitted/untracked", err)
-        subprocess.run(["git", "checkout", "-q", "--", "f.txt"], cwd=self.repo, check=True)
+        # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+        # exported, this checkout would restore the CALLER's index.
+        subprocess.run(["git", "checkout", "-q", "--", "f.txt"], cwd=self.repo,
+                       check=True, env=self.genv)
         (self.repo / "new_probe.bzl").write_text("x\n")
         rc, lines, err = self._keys()
         self.assertEqual((rc, lines), (1, []), err)
@@ -262,7 +277,8 @@ class ResultsCacheKeyRules(unittest.TestCase):
                 self.assertIn("DROPPED 1 new pass(es)", r.stderr)
                 self.assertFalse(promoted, name)
                 # Restore for the next case.
-                subprocess.run(["git", "checkout", "-q", "--", "f.txt"], cwd=self.repo, check=True)
+                subprocess.run(["git", "checkout", "-q", "--", "f.txt"],
+                               cwd=self.repo, check=True, env=self.genv)
                 (self.repo / "new_probe.bzl").unlink(missing_ok=True)
                 (self.d / "rt.a").write_text("rt.a")
         # Control on the restored tree: promoted again.

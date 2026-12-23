@@ -59,6 +59,9 @@ import unittest
 
 from orch_tools_support import SCRIPTS
 
+sys.path.insert(0, str(SCRIPTS))
+from git_sandbox import clean_git_env  # noqa: E402
+
 CHECKER = 'check_src_citations.py'
 MODULE = 'ratchet_identity.py'
 
@@ -123,13 +126,18 @@ class TwoTreeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ratchet-ident-in-') as td:
             outer = pathlib.Path(td) / 'outer'
             outer.mkdir()
+            # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+            # exported, `git -C <outer> add -A` stages into the CALLER's index
+            # and `git -C <outer> commit` commits into the CALLER's history.
             subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=str(outer),
-                           check=True)
+                           check=True, env=clean_git_env())
             (outer / 'README').write_text('x\n')
-            subprocess.run(['git', '-C', str(outer), 'add', '-A'], check=True)
+            subprocess.run(['git', '-C', str(outer), 'add', '-A'], check=True,
+                           env=clean_git_env())
             subprocess.run(['git', '-C', str(outer),
                             '-c', 'user.email=a@b.invalid', '-c', 'user.name=t',
-                            'commit', '-q', '-m', 'init'], check=True)
+                            'commit', '-q', '-m', 'init'], check=True,
+                           env=clean_git_env())
             self._assert_names_itself(_make_tree(outer, 'A'),
                                       _make_tree(outer, 'B'))
 
@@ -166,13 +174,18 @@ class ModuleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ratchet-ident-mod-') as td:
             outer = pathlib.Path(td) / 'outer'
             outer.mkdir()
+            # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+            # exported, `git -C <outer> add -A` stages into the CALLER's index
+            # and `git -C <outer> commit` commits into the CALLER's history.
             subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=str(outer),
-                           check=True)
+                           check=True, env=clean_git_env())
             (outer / 'README').write_text('x\n')
-            subprocess.run(['git', '-C', str(outer), 'add', '-A'], check=True)
+            subprocess.run(['git', '-C', str(outer), 'add', '-A'], check=True,
+                           env=clean_git_env())
             subprocess.run(['git', '-C', str(outer),
                             '-c', 'user.email=a@b.invalid', '-c', 'user.name=t',
-                            'commit', '-q', '-m', 'init'], check=True)
+                            'commit', '-q', '-m', 'init'], check=True,
+                           env=clean_git_env())
             sub = outer / 'sub'
             sub.mkdir()
             suffix = self.mod.suffix(str(sub), str(SCRIPTS / MODULE))

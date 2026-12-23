@@ -81,6 +81,12 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    from git_sandbox import clean_git_env
+except ImportError:  # loaded by path: the script's own directory is not on sys.path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from git_sandbox import clean_git_env
+
 # #10334: every verdict line names the TREE and the CHECKER that produced it.
 # Fail-soft on purpose: three committed gate tests copy a checker into a
 # synthetic tree without its neighbours and assert an exact exit code, so a
@@ -199,9 +205,14 @@ def artifact_probes(suffixes):
 
 def ignored(repo, path):
     """True if `path` is ignored. git check-ignore does not need the file to exist."""
+    # NO `GIT_*` variable in the environment (issue #11336): with `GIT_DIR`
+    # exported, `git check-ignore` answers about THAT repository, not about
+    # the one `repo` names -- so the self-test would measure the caller's
+    # ignore rules instead of the ones it reconstructed.
     r = subprocess.run(
         ["git", "check-ignore", "-q", "--", path],
         cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=clean_git_env(),
     )
     return r.returncode == 0
 
@@ -224,8 +235,12 @@ def violations(repo, suffixes=None):
 
 
 def _seed_repo(td, rules):
+    # NO `GIT_*` variable in the environment (issue #11336): with `GIT_DIR`
+    # exported, `git init` acts on THAT repository, so the self-test's own
+    # repository is never made.
     subprocess.run(["git", "init", "-q", td], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   env=clean_git_env())
     with open(os.path.join(td, ".gitignore"), "w", encoding="utf-8") as f:
         f.write("".join(r + "\n" for r in rules))
     return td

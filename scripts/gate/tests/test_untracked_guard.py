@@ -18,12 +18,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(HERE, "..", ".."))
 GUARD = os.path.join(SCRIPTS, "untracked_guard.sh")
 sys.path.insert(0, HERE)
+sys.path.insert(0, SCRIPTS)
+from git_sandbox import clean_git_env  # noqa: E402
 from marker_isolation import isolated_markers  # noqa: E402
 
 
 def _git(repo, *args):
+    # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+    # exported, `git -C <repo>` would act on THAT repository instead of the
+    # throwaway one this test builds -- so the guard would measure the
+    # CALLER's index instead of the one it is supposed to police.
     subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t",
-                    *args], check=True, capture_output=True)
+                    *args], check=True, capture_output=True,
+                   env=clean_git_env())
 
 
 class UntrackedGuardTest(unittest.TestCase):

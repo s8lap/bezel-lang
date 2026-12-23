@@ -40,9 +40,20 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    from git_sandbox import clean_git_env, identity_args
+except ImportError:  # loaded by path: the script's own directory is not on sys.path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from git_sandbox import clean_git_env, identity_args
+
 
 def git(args, cwd=None):
-    return subprocess.run(["git"] + args, capture_output=True, text=True, cwd=cwd)
+    # The environment carries NO `GIT_*` variable (issue #11336): with
+    # `GIT_DIR` exported, git acts on THAT repository instead of the one
+    # `cwd` names, and the repository this script is asked about is not the
+    # one it would measure.
+    return subprocess.run(["git"] + args, capture_output=True, text=True, cwd=cwd,
+                          env=clean_git_env())
 
 
 def files_of(commits, cwd=None):
@@ -131,21 +142,25 @@ def self_test():
                 raise AssertionError("git %s failed" % (args,))
             return r.stdout
 
+        # The author is given PER COMMAND, with `-c`, and never written into a
+        # configuration file: a `git config user.name` in a throwaway
+        # repository writes into whatever repository the ambient environment
+        # names (issue #11336), and the self-test's commits land there too.
+        ident = identity_args("t", "t@example.com")
+
         g("init", "-q")
-        g("config", "user.email", "t@example.com")
-        g("config", "user.name", "t")
         os.makedirs(os.path.join(d, "src"))
         with open(os.path.join(d, "src", "a.txt"), "w") as f:
             f.write("one\n")
-        g("add", "-A")
-        g("commit", "-q", "-m", "first")
+        g(*ident, "add", "-A")
+        g(*ident, "commit", "-q", "-m", "first")
         tip = g("rev-parse", "HEAD").strip()
 
         # A commit that touches a file the tip does NOT have.
         with open(os.path.join(d, "src", "b.txt"), "w") as f:
             f.write("two\n")
-        g("add", "-A")
-        g("commit", "-q", "-m", "second")
+        g(*ident, "add", "-A")
+        g(*ident, "commit", "-q", "-m", "second")
         other = g("rev-parse", "HEAD").strip()
 
         ok = True
@@ -172,8 +187,8 @@ def self_test():
         #    the missing line is NAMED (never a bare count).
         with open(os.path.join(d, "src", "a.txt"), "w") as f:
             f.write("one\ntwo\n")
-        g("add", "-A")
-        g("commit", "-q", "-m", "third")
+        g(*ident, "add", "-A")
+        g(*ident, "commit", "-q", "-m", "third")
         third = g("rev-parse", "HEAD").strip()
         rc = check(tip, [third], cwd=d)
         if rc != 1:

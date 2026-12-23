@@ -83,6 +83,12 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    from git_sandbox import clean_git_env, identity_args
+except ImportError:  # loaded by path: the script's own directory is not on sys.path
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from git_sandbox import clean_git_env, identity_args
+
 sys.dont_write_bytecode = True
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -190,16 +196,23 @@ _ROW = 'tests/new_row.cpp'
 
 
 def _git(repo, *args):
-    return subprocess.run(['git', '-C', str(repo)] + list(args),
-                          capture_output=True, text=True, timeout=120)
+    # NO `GIT_*` variable in the environment (issue #11336): with `GIT_DIR`
+    # exported, every command below acts on THAT repository instead of the
+    # synthetic one this script measures -- and the `git config user.*` calls
+    # this script used to make wrote the identity into the CALLER's
+    # configuration.  The identity now travels WITH THE COMMAND (`-c`), so no
+    # configuration file is written anywhere at all.
+    return subprocess.run(['git', '-C', str(repo)]
+                           + identity_args('checker', 'checker@example.invalid')
+                           + list(args),
+                           capture_output=True, text=True, timeout=120,
+                           env=clean_git_env())
 
 
 def build_repo(repo):
     """Create the synthetic repository; -> the context the checks read."""
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, 'init', '-q')
-    _git(repo, 'config', 'user.email', 'checker@example.invalid')
-    _git(repo, 'config', 'user.name', 'checker')
     (repo / 'src').mkdir()
     (repo / 'tests').mkdir()
     (repo / _A).write_text('a0\n')

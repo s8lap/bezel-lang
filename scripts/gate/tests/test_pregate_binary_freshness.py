@@ -15,6 +15,7 @@ GATE = os.path.dirname(HERE)
 SCRIPTS = os.path.dirname(GATE)
 ROOT = os.path.dirname(SCRIPTS)
 sys.path.insert(0, SCRIPTS)
+from git_sandbox import clean_git_env  # noqa: E402
 from gate import binary_freshness as bf  # noqa: E402
 
 T0 = 1_700_000_000  # all times below are offsets from this, set with os.utime
@@ -56,8 +57,13 @@ class FreshnessTest(unittest.TestCase):
 
     def _fake_repo(self, d, support_t):
         """A git repo whose sources are at T0, bezelc at T0+10, support at support_t."""
-        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
-                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        # NO `GIT_*` variable is INHERITED (issue #11336): with `GIT_DIR`
+        # exported, `git -C <d>` would act on THAT repository instead of the
+        # throwaway one this fixture builds.
+        env = clean_git_env({
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+        })
         self.git = lambda *a: subprocess.run(["git", "-C", d, *a], env=env, check=True,
                                              capture_output=True)
         self.git("init", "-q")
