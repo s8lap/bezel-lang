@@ -83,6 +83,8 @@ static void domain_enqueue(bz_domain_t* dom,
 // #1524) without requiring bz_channel_t's complete type at this point.
 struct bz_channel_t;
 static void channel_core_release(bz_channel_t* ch);
+static bool receive_task_deregister(bz_task_t* task);
+static void receive_task_give_back_unread_item(bz_task_t* task);
 
 // ---------------------------------------------------------------------------
 // bz_domain_t — serial execution unit (§30.13 / #618)
@@ -1430,15 +1432,47 @@ static void bz_task_disown_fnval_result(bz_task_t* task) {
         task->result_disposer = nullptr;
 }
 
-static void* bz_task_await_sync_impl(void* tp, bool observesResult) {
+// What a blocking call does with the settled task's result.
+enum class ResultRead {
+    None,       // `Wait()`: waits for the task and reads nothing
+    Collecting, // WhenAll<T>: a copy for the aggregate's reader, if it gets one
+    Sharing,    // hands the result over; the task's own release stays armed
+    Observing   // hands the result over, and the reader may keep it
+};
+
+// Records that somebody received this task's result (result_observed), and with
+// it the results that an aggregate's result was made of. Caller holds
+// task->mtx.
+// LOCK ORDER: an aggregate's mutex, then its input's. An aggregate is created
+// after its inputs, so the order has no cycle.
+static void bz_task_mark_read(bz_task_t* task) {
+    if (task->result_observed) return;
+    task->result_observed = true;
+    for (bz_task_t* input : task->item_inputs) {
+        std::lock_guard<std::mutex> lk(input->mtx);
+        bz_task_mark_read(input);
+    }
+}
+
+// The result as `read` gets it. Caller holds task->mtx; the task is done.
+static void* bz_task_hand_over_result(bz_task_t* task, ResultRead read) {
+    if (task->is_error || !task->result) return nullptr;
+    if (read == ResultRead::Sharing || read == ResultRead::Observing)
+        bz_task_mark_read(task);
+    return task->result;
+}
+
+static void* bz_task_await_sync_impl(void* tp, ResultRead read) {
     auto* task = (bz_task_t*)tp;
+    const bool readerMayKeep =
+        read == ResultRead::Observing || read == ResultRead::Collecting;
     std::unique_lock<std::mutex> lk(task->mtx);
-    if (observesResult) bz_task_disown_fnval_result(task);
+    if (readerMayKeep) bz_task_disown_fnval_result(task);
     // Fast path: already done — return immediately (no blocking, no domain risk).
     // This path is taken by WhenAll/WhenAny internals and by the result-reads
     // inside continuations (g_current_domain != null, task already complete).
     if (task->done) {
-        return task->is_error ? nullptr : task->result;
+        return bz_task_hand_over_result(task, read);
     }
     // §30.3 (v0.162 / #1362): blocking on an INCOMPLETE task inside a domain
     // continuation is a deterministic deadlock — the domain is frozen, so the
@@ -1466,8 +1500,8 @@ static void* bz_task_await_sync_impl(void* tp, bool observesResult) {
     task->cv.wait(lk, [task]{ return task->done; });
     // The disposer is attached before the task completes, so a blocking read
     // that started earlier disowns again now that the result exists.
-    if (observesResult) bz_task_disown_fnval_result(task);
-    void* r = task->is_error ? nullptr : task->result;
+    if (readerMayKeep) bz_task_disown_fnval_result(task);
+    void* r = bz_task_hand_over_result(task, read);
     if (yielded) {
         lk.unlock();
         bz_startup_claim_resume();
@@ -1476,11 +1510,15 @@ static void* bz_task_await_sync_impl(void* tp, bool observesResult) {
 }
 
 void* bz_task_await_sync(void* tp) {
-    return bz_task_await_sync_impl(tp, /*observesResult=*/true);
+    return bz_task_await_sync_impl(tp, ResultRead::Observing);
 }
 
 void* bz_task_await_sync_unobserved(void* tp) {
-    return bz_task_await_sync_impl(tp, /*observesResult=*/false);
+    return bz_task_await_sync_impl(tp, ResultRead::Sharing);
+}
+
+void bz_task_wait(void* tp) {
+    bz_task_await_sync_impl(tp, ResultRead::None);
 }
 
 // #9543 lane D (§28.9 / §30.5, v0.361): the SHARING half of a read whose
@@ -1594,11 +1632,32 @@ void bz_task_retain(void* tp) {
     task->refcount.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// Keep the memory of a task without keeping the task (bz_task_t::struct_refs).
+static void task_pin(bz_task_t* task) {
+    task->struct_refs.fetch_add(1, std::memory_order_relaxed);
+}
+static void task_unpin(bz_task_t* task) {
+    if (task->struct_refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        delete task;
+}
+// bz_task_retain for a pinned task: false when its teardown has begun.
+static bool task_try_retain(bz_task_t* task) {
+    int32_t refs = task->refcount.load(std::memory_order_acquire);
+    while (refs > 0)
+        if (task->refcount.compare_exchange_weak(refs, refs + 1,
+                                                 std::memory_order_acq_rel))
+            return true;
+    return false;
+}
+
 // fix #3460 (§28.3 / §30.1): decrement the task's reference count; when it
 // reaches zero, run the destroy body (the former bz_task_free dispose chain).
 // The destroy body is split into a static helper so it can be invoked exactly
 // once, by the call whose decrement drops the count to zero.
 static void bz_task_destroy(bz_task_t* task) {
+    // §30.15 / #1604: a Receive task's item that nobody read is not a result to
+    // dispose. It leaves the task first, so nothing below finds it.
+    receive_task_give_back_unread_item(task);
     // §30.5 / #1503: dispose an UNCONSUMED owned class-typed result before
     // reclaiming the result buffer. Guards mirror bz_task_dispose_owned_result:
     //   • result_disposer == null → no ownership obligation on the result
@@ -1697,8 +1756,14 @@ static void bz_task_destroy(bz_task_t* task) {
         void* obj = *(void**)task->result;
         if (obj) task->result_disposer(obj);
     }
-    free(task->result);
-    free(task->error_msg);
+    {   // A WhenAll<T> may still look at a pinned task.
+        std::lock_guard<std::mutex> lk(task->mtx);
+        free(task->result);
+        free(task->error_msg);
+        task->result = nullptr;
+        task->error_msg = nullptr;
+        task->error_obj = nullptr;
+    }
     // §30.5 / #1332 (v0.162): dispose the chained Pattern A source task (if any)
     // transitively — the source owns the result that the outer task borrowed.
     void* chainedSrc = task->chained_source;
@@ -1706,12 +1771,13 @@ static void bz_task_destroy(bz_task_t* task) {
     // §30.15 (v0.179, #1524): release the core ref bz_channel_receive acquired
     // for this task's whole lifetime (mirrors fix #634's Channel/ChannelSender
     // handle refcounting). Keeps the channel core alive for as long as ANY
-    // receive task from it could still dereference it — including a deferred
-    // bz_channel_receive_abandon give-back continuation (scheduled via
-    // bz_task_then) that has not yet run at the point the channel's own
-    // `using var` disposes it. Null for every task not from bz_channel_receive.
+    // receive task from it could still dereference it — including one whose
+    // disposal waits for it to settle (bz_task_then) at the point the channel's
+    // own `using var` disposes it. Null for every task not from
+    // bz_channel_receive.
     void* recvChannel = task->recv_channel;
-    delete task;
+    std::vector<bz_task_t*> itemInputs = std::move(task->item_inputs);
+    task_unpin(task);
     if (dom) domain_release(dom);  // per fix #632: release task's domain ref
     if (recvChannel) channel_core_release((bz_channel_t*)recvChannel);
     // fix #3460 (§28.3 / §30.1): the chained Pattern A source task is held
@@ -1721,6 +1787,10 @@ static void bz_task_destroy(bz_task_t* task) {
     // codegen-side retain we have not yet introduced for chained sources —
     // remains consistent with every other release path.
     if (chainedSrc) bz_task_release(chainedSrc);
+    // The last input first: an item goes back to the head of its channel, so
+    // items that go back together keep their order.
+    for (auto it = itemInputs.rbegin(); it != itemInputs.rend(); ++it)
+        bz_task_release(*it);
 }
 
 void bz_task_release(void* tp) {
@@ -1984,6 +2054,23 @@ struct BzWhenAllResultsSlot {
     int64_t idx;
 };
 
+// §30.15 / #1604: an aggregate about to complete with a result keeps the inputs
+// whose channel items that result has copies of (bz_task_t::item_inputs). One
+// that faults keeps none: nobody will read the copies, so the items stay with
+// their Receive tasks. The inputs have settled and are pinned; one that its
+// owner has disposed meanwhile has given its item back already.
+static void aggregate_keep_item_inputs(bz_task_t* aggregate,
+                                       const std::vector<void*>& inputs) {
+    for (void* tp : inputs) {
+        auto* input = static_cast<bz_task_t*>(tp);
+        if (!task_try_retain(input)) continue;
+        if (input->recv_channel || !input->item_inputs.empty())
+            aggregate->item_inputs.push_back(input);
+        else
+            bz_task_release(input);
+    }
+}
+
 // #2278 / §30.5: NOTE — no `result_disposer` is attached to this aggregate, and
 // attaching one is NOT the fix for the aggregate-`Array<T>` leak recorded there.
 // The implementation's current owner of a Pattern A intrinsic-collection result
@@ -2026,6 +2113,7 @@ void* bz_task_when_all_results(void* task_arr, int64_t elem_size) {
         void* t = nullptr;
         bz_array_get(arr, i, &t, sizeof(void*));
         ctx->tasks.push_back(t);
+        task_pin((bz_task_t*)t);
     }
     for (int64_t i = 0; i < n; ++i) {
         // Per-slot: allocate a BzWhenAllResultsSlot to carry (ctx, idx) into
@@ -2042,7 +2130,8 @@ void* bz_task_when_all_results(void* task_arr, int64_t elem_size) {
                     // Copy this task's result bytes into results[i]. A
                     // faulted task has no result to capture; its outcome is
                     // decided by the input-order scan below instead.
-                    void* resPtr = bz_task_await_sync(completedTask);
+                    void* resPtr = bz_task_await_sync_impl(
+                        completedTask, ResultRead::Collecting);
                     if (resPtr && c->elem_size > 0) {
                         void* buf = malloc((size_t)c->elem_size);
                         memcpy(buf, resPtr, (size_t)c->elem_size);
@@ -2076,6 +2165,7 @@ void* bz_task_when_all_results(void* task_arr, int64_t elem_size) {
                         }
                     }
                     if (!faulted) {
+                        aggregate_keep_item_inputs(c->aggregate, c->tasks);
                         // Build Array<T> from collected result bufs.
                         void* resultArr = bz_array_alloc(c->elem_size, c->n);
                         for (int64_t j = 0; j < c->n; ++j) {
@@ -2094,6 +2184,7 @@ void* bz_task_when_all_results(void* task_arr, int64_t elem_size) {
                         // Complete the aggregate with the Array<T> pointer.
                         bz_task_complete(c->aggregate, &resultArr, sizeof(void*));
                     }
+                    for (void* t : c->tasks) task_unpin((bz_task_t*)t);
                 }
                 if (c->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     delete c;
@@ -2419,6 +2510,7 @@ void* bz_task_when_any(void* task_arr) {
 void  bz_task_fire_and_forget(void* tp) {
     if (!tp) return;
     auto* task = (bz_task_t*)tp;
+    if (receive_task_deregister(task)) { bz_task_free(tp); return; }  // §30.15
     // Check if already done under the lock (same as bz_task_is_done).
     bool already_done;
     { std::lock_guard<std::mutex> lk(task->mtx); already_done = task->done; }
@@ -2543,6 +2635,7 @@ static void bz_task_faf_report_disposed_access(bz_task_t* task,
 void  bz_task_fire_and_forget_checked(void* tp, void* disposedAccessVtable) {
     if (!tp) return;
     auto* task = (bz_task_t*)tp;
+    if (receive_task_deregister(task)) { bz_task_free(tp); return; }  // §30.15
     bool already_done;
     { std::lock_guard<std::mutex> lk(task->mtx); already_done = task->done; }
     if (already_done) {
@@ -3363,7 +3456,9 @@ struct bz_channel_t {
     // v0.174 (#809): parked SendAsyncs awaiting capacity on a full bounded
     // channel, oldest-first (FIFO — completes in send order as slots free).
     std::deque<bz_pending_sender_t>   pending_senders;
-    void (*dispose_elem)(void*); // null for value/string; non-null for class
+    // Disposes an item that will never be received: a class item, a string's
+    // reference, the cell of an aggregate item. Null when an item owns nothing.
+    void (*dispose_elem)(void*);
     // v0.174 (#809): 0 = unbounded (the nullary ctor); >= 1 = bounded buffer
     // limit. `SendAsync` awaits capacity on a bounded channel; the sync `Send`
     // raises ChannelFullException when a bounded buffer is full.
@@ -3783,15 +3878,19 @@ void* bz_channel_receive(void* chp, void* cce_vtable) {
       task->domain = d; domain_ref(d); }  // per fix #632: task holds a ref on its domain
     // §30.15 (v0.179, #1524): stamp the owning channel so an abandoned (never
     // consumed) Receive() task can deregister from / give an item back to it —
-    // see bz_channel_receive_abandon. Acquire a core ref for the task's whole
+    // see receive_task_deregister. Acquire a core ref for the task's whole
     // lifetime (fix #634's refcounting protocol, extended here): without it, a
-    // channel disposed by its own `using var` while this task's abandonment is
-    // still deferred (bz_task_then routes even an already-settled outcome
-    // through the domain queue, never inline — see bz_channel_receive_abandon)
-    // could free the core out from under that later give-back. Released in
+    // channel disposed by its own `using var` while this task is still settling
+    // could free the core out from under the later give-back. Released in
     // bz_task_free, symmetrically, whenever this task is finally reclaimed.
     task->recv_channel = ch;
     channel_core_ref(ch);
+    // §30.3 / §28.9 (v0.361): the result slot of a `Task<string>` holds a
+    // reference of its own and gives it back at the task's teardown; every
+    // reader takes another. A received string brings the channel's reference
+    // with it, and that one is the slot's (as in bz_task_str_result_prepare).
+    if (ch->dispose_elem == bz_string_release)
+        task->result_disposer = bz_string_release;
 
     void* item = nullptr;
     bool  have_item = false;
@@ -3892,85 +3991,51 @@ static void channel_giveback_item(bz_channel_t* ch, void* item) {
         ch->dispose_elem(item);
 }
 
-// bz_channel_receive_abandon: §30.15 v0.179 (#1524) -- the scope-end drop of
-// a Channel<T>.Receive() task whose result was never consumed (awaited or
-// `.Result`-read). Spec: "Abandoning a pending receive deregisters, never
-// consumes... no message is consumed or lost... An item being handed to the
-// waiter at the instant of disposal is returned to the channel's head." This
-// REPLACES the general §30.5 "Disposing an unconsumed OwningTask<T>"
-// dispose-continuation semantics (which would eventually DISPOSE a produced
-// item, or silently drop one not yet produced) for this one task shape.
+// How a `Channel<T>.Receive()` task ends without its item having been received
+// (§30.15 v0.179, #1524, #1604). Spec: "Disposing a `Receive` task before an
+// item has been dequeued into it deregisters the waiter; no message is consumed
+// or lost"; an item it already has "is returned to the channel's head", and
+// "this is the one place §30.5's dispose-continuation semantics do not apply to
+// a pending result". The rule is the task's own, whoever disposes it: a local's
+// scope end, an explicit Dispose, a field, a collection, Task.FireAndForget.
 //
-// Two cases, both resolved race-safely against a concurrent Send/close:
-//
-//   (a) The task is still parked in ch->pending: remove it from the FIFO
-//       under ch->mtx and free it directly -- no item was ever dequeued into
-//       it, so there is nothing to give back or dispose.
-//
-//   (b) The task is NOT found in ch->pending. Either it already settled (an
-//       item was delivered to it earlier, or the channel closed and faulted
-//       it), or a concurrent bz_channel_send/close just popped it from
-//       `pending` under ch->mtx and is about to call bz_task_complete*
-//       outside that lock (the narrow window bz_channel_send documents
-//       between the pop and the completion call). bz_task_then resolves this
-//       race exactly the way bz_task_fire_and_forget's already-done check
-//       does: it inspects task->done under the task's OWN mutex and either
-//       runs the continuation immediately (already settled) or registers it
-//       to run the moment the racing completion call finishes -- so the
-//       outcome is always "handled after settlement," never a lost update.
-//       A successful outcome gives the item back (channel_giveback_item)
-//       instead of disposing it; a faulted outcome (ChannelClosedException)
-//       has no item to give back and is freed like any other task (its
-//       error_obj, if the fault is still in flight when genuinely abandoned
-//       this way, is the same documented #1021 unobserved-fault residual as
-//       every other abandoned task -- not a regression introduced here).
-//
-// Either case frees the task struct exactly once via bz_task_free, which is
-// itself a no-op on the ITEM here regardless of task->result's contents:
-// result_disposer is never set for a channel-receive task (see
-// LlvmBackend_Setup.cpp's using-var registration), so bz_task_free's
-// disposer branch never fires for one. Case (b)'s continuation therefore
-// leaves task->result untouched after reading it -- bz_task_free's own
-// free(task->result) still reclaims that (8-byte, pointer-sized) buffer
-// normally; only the ITEM IT POINTED TO was redirected via
-// channel_giveback_item, not the buffer itself.
-extern "C"
-void bz_channel_receive_abandon(void* tp) {
-    if (!tp) return;
-    auto* task = (bz_task_t*)tp;
+//   (a) receive_task_deregister: the disposal finds the task still parked in
+//       ch->pending, takes it out under ch->mtx, and the caller frees it. No
+//       item was ever dequeued into it.
+//   (b) Otherwise it has settled, or a Send / a close has popped it from
+//       `pending` and is about to complete it outside ch->mtx. The disposal
+//       then goes on as for any task: it frees this one once it has settled
+//       (bz_task_then decides that race under the task's own mutex). The
+//       teardown gives the item back unless somebody read it
+//       (receive_task_give_back_unread_item). A faulted task has no item.
+static bool receive_task_deregister(bz_task_t* task) {
     auto* ch = (bz_channel_t*)task->recv_channel;
-    if (!ch) { bz_task_free(tp); return; }  // defensive: should not happen
-
-    bool removed = false;
-    {   std::lock_guard<std::mutex> lk(ch->mtx);
-        for (auto pit = ch->pending.begin(); pit != ch->pending.end(); ++pit) {
-            if (pit->task == task) { ch->pending.erase(pit); removed = true; break; }
-        }
+    if (!ch) return false;
+    std::lock_guard<std::mutex> lk(ch->mtx);
+    for (auto pit = ch->pending.begin(); pit != ch->pending.end(); ++pit) {
+        if (pit->task == task) { ch->pending.erase(pit); return true; }
     }
-    if (removed) {
-        // Case (a): deregistered before anything was ever dequeued into it.
-        bz_task_free(tp);
-        return;
-    }
-
-    // Case (b): settled already, or settling concurrently -- resolve via the
-    // task's own completion machinery (race-safe, see doc comment above).
-    bz_task_then(tp, [](void* completedTask, void* /*state*/) {
-        auto* t = (bz_task_t*)completedTask;
-        if (!t->is_error && t->result && t->result_size >= (int64_t)sizeof(void*)) {
-            void* item = *(void**)t->result;
-            channel_giveback_item((bz_channel_t*)t->recv_channel, item);
-            // Deliberately NOT nulling t->result: result_disposer is always
-            // null for a channel-receive task (see the doc comment above), so
-            // bz_task_free's disposer branch never touches the item below --
-            // leaving t->result as-is just lets bz_task_free's own
-            // free(task->result) reclaim the (pointer-sized) result BUFFER
-            // normally, exactly like any other task. Nulling it here would
-            // leak that buffer (an earlier version of this function did).
-        }
-        bz_task_free(t);
-    }, nullptr);
+    return false;
 }
+
+// Called by the task's teardown only: nobody else can reach the task, so no
+// lock is needed. A class item that an await took has left the task already.
+static void receive_task_give_back_unread_item(bz_task_t* task) {
+    if (!task->recv_channel || task->is_error || !task->result ||
+        task->result_observed)
+        return;
+    void* item = nullptr;
+    memcpy(&item, task->result, sizeof(void*));
+    free(task->result);
+    task->result = nullptr;
+    task->result_size = 0;
+    channel_giveback_item((bz_channel_t*)task->recv_channel, item);
+}
+
+// The scope end of a local that `ch.Receive()` initializes. It needs nothing
+// beyond the disposal of any task.
+extern "C"
+void bz_channel_receive_abandon(void* tp) { bz_task_fire_and_forget(tp); }
 
 // bz_channel_try_receive: non-blocking receive. If an item is available,
 // stores it in *out_item and returns 1. Otherwise returns 0.

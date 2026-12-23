@@ -11436,7 +11436,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // The `OwningTask<T>` receiver is EXCLUDED: §30.5 Pattern B
                     // — the read TAKES the result (the slot's reference
                     // transfers to the reader, and the second read raises).
-                    const sema::TypeRef* resElem = tt->genericArgs[0];
+                    // §14.4: `T` is read at the instantiation, as at the `await`.
+                    const sema::TypeRef* resElem =
+                        resolveTypeParamRef(tt->genericArgs[0]);
                     const bool stringResultShare =
                         !isOwningTaskReceiver && resElem &&
                         resElem->kind == sema::TypeRef::Kind::Primitive &&

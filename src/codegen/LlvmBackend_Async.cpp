@@ -5991,7 +5991,9 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
     // MEASURED, fix-forward of #10771: `return await <Task<string>>;` leaked
     // one string per call — 70 B / 4 allocations over two calls).
     {
-        const sema::TypeRef* awaitedTy = ctx_.exprType(un);
+        // §14.4: a `Task<T>` awaited in a generic body is a `Task<string>` at
+        // `T = string`, and its teardown releases the string all the same.
+        const sema::TypeRef* awaitedTy = resolveTypeParamRef(ctx_.exprType(un));
         pendingStringAwaitShare_ =
             !resultBoxedTy && awaitedTy &&
             awaitedTy->kind == sema::TypeRef::Kind::Primitive &&
@@ -6329,22 +6331,26 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         builder_.SetInsertPoint(okBB);
     }
 
-    // Read the result. bz_task_await_sync returns a pointer to the result buffer
-    // (already-complete → returns immediately). For `await Task` (no value) the
-    // result is unit; return a null placeholder.
-    // #9543 lane D: a sharing read does not disown here; it takes the
-    // reader's own reference right after the load (below).
-    const bool sharingRead = shareSlot && resultTy && !resultBoxedTy;
-    auto* awaitFn = sharingRead
-                        ? runtime_.declare("bz_task_await_sync_unobserved", ptrTy(),
-                                           {ptrTy()})
-                        : runtime_.declare("bz_task_await_sync", ptrTy(), {ptrTy()});
     llvm::Value* result = nullptr;
     if (!resultTy) {
-        // Drain to ensure completion ordering even with no value.
-        builder_.CreateCall(awaitFn, {awaitedTask});
+        // An `await` at type `Task` yields no value (§30.3), so it reads none:
+        // the task behind it may be a `Receive()` whose item nobody has
+        // received then (§30.15, #1604). The wait keeps the completion
+        // ordering; the result is unit, a null placeholder.
+        builder_.CreateCall(
+            runtime_.declare("bz_task_wait", llvm::Type::getVoidTy(llvm_),
+                             {ptrTy()}),
+            {awaitedTask});
         result = llvm::ConstantPointerNull::get(ptrTy());
     } else {
+        // Read the result. bz_task_await_sync returns a pointer to the result
+        // buffer (already-complete → returns immediately).
+        // #9543 lane D: a sharing read does not disown here; it takes the
+        // reader's own reference right after the load (below).
+        const bool sharingRead = shareSlot && !resultBoxedTy;
+        auto* awaitFn = runtime_.declare(
+            sharingRead ? "bz_task_await_sync_unobserved" : "bz_task_await_sync",
+            ptrTy(), {ptrTy()});
         llvm::CallInst* resPtr =
             builder_.CreateCall(awaitFn, {awaitedTask}, "await.result.ptr");
         if (resultBoxedTy) {

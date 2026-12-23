@@ -1193,6 +1193,12 @@ void* bz_task_await_sync(void* task);
 // keep the value past the task; this entry leaves that disposer armed.
 void* bz_task_await_sync_unobserved(void* task);
 
+// §30.3: `Wait()`, and the end of an `await` at type `Task`, which yields no
+// value. Block the calling thread until the task completes and read no result: a
+// `Channel<T>.Receive()` task that was only waited for still holds an item nobody
+// received (§30.15, #1604).
+void bz_task_wait(void* task);
+
 // fix #8743: the result disposer of a `Task<Object>` whose body returned its
 // own reference to a function value; releases it at the task's teardown
 // unless a read disowned it first. Not a function value: left alone.

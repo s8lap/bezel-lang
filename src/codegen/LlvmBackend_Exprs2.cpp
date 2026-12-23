@@ -12976,14 +12976,22 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // with null disposer) means elementDisposerArg returns null, so the
                 // channel's dispose_elem is null and bz_channel_dispose drains the
                 // deque WITHOUT releasing each string — every undelivered string
-                // leaks. Override with the string-element release thunk: the channel
+                // leaks. Override with the string release: the channel
                 // takes ownership of the string on Send (bz_string_retain is emitted
                 // in the Send lowering) and releases it here for undelivered items
                 // and in TryReceive for received items.
+                //
+                // fix #1604 (§30.3, v0.361): a `string` channel passes the
+                // runtime's own bz_string_release, by which bz_channel_receive
+                // knows that its task is a `Task<string>`. A `string?` channel
+                // passes the thunk: a `Task<string?>` read takes no reference of
+                // its own yet, so that task must not release its result.
                 if (llvm::isa<llvm::ConstantPointerNull>(dispArg) &&
                     chElemTy && chElemTy->kind == sema::TypeRef::Kind::Primitive &&
                     chElemTy->primitive == sema::PrimitiveType::String)
-                    dispArg = llvm::cast<llvm::Value>(stringElementReleaseThunk());
+                    dispArg = chElemTy->nullable
+                                  ? stringElementReleaseThunk()
+                                  : refs_->stringReleaseFn();
                 // v0.174 (#809) / §6.9: bounded ctor `new Channel<T>(capacity)`.
                 // capacity >= 1, else ArgumentException (a catchable guard, per
                 // §6.9). The nullary ctor passes capacity 0 (= unbounded).

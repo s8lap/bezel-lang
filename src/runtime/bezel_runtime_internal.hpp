@@ -723,6 +723,11 @@ struct bz_task_t {
     // never suspends (synchronous body) simply retains + immediately releases
     // inside `emitAsyncComplete`, leaving the caller's count undisturbed.
     std::atomic<int32_t> refcount{1};
+    // The struct's memory alone (task_pin / task_unpin): one for the task until
+    // its teardown has run, one per WhenAll<T> that has yet to look at this
+    // input. An owner may dispose an input while the aggregate still waits for
+    // another one; the teardown then runs at once, and the flags stay readable.
+    std::atomic<int32_t> struct_refs{1};
     bool done = false;
     bool is_error = false;
     // §30.5 (v0.162 / #1352): OwningTask single-consumer affine tracking. Set to
@@ -733,6 +738,22 @@ struct bz_task_t {
     // and raises InvalidOperationException if it is already set. Plain Task<T> (not
     // OwningTask<T>) never sets this flag — it can be awaited multiple times.
     bool is_spent = false;
+    // §30.15 / #1604: true once a reader has been handed this task's result, by
+    // an `await` or a `.Result` of this task or of a WhenAll<T> aggregate that
+    // holds a copy of it. Never cleared, and never enforced on a reader (unlike
+    // is_spent): a plain Task<T> stays awaitable. It tells the teardown of a
+    // `Channel<T>.Receive()` task whether the item was received. "Items remain
+    // exactly-once": only an item nobody read goes back to the channel.
+    // INVARIANT: set only by bz_task_mark_read. `Wait()` and an `await` at type
+    // `Task` read no result (bz_task_wait), and the copy a WhenAll<T> takes is
+    // not a read either.
+    bool result_observed = false;
+    // §30.15 / #1604: the inputs of a WhenAll<T> aggregate that settled with a
+    // result, as far as they hold a channel item: Receive tasks, and aggregates
+    // over such tasks. Each is retained, so an item goes back only when it can
+    // no longer be read here either. Written before the aggregate completes and
+    // constant from then on. Empty for every other task.
+    std::vector<bz_task_t*> item_inputs;
     // §30.10 / #1529: true for a WhenAll/WhenAll<T> AGGREGATE task whose fault
     // was propagated from an input task's OWNED exception — a BORROWED
     // reference, per spec §30.10 "an aggregate task owns no fault of its own".
@@ -804,10 +825,9 @@ struct bz_task_t {
     // g_main_domain for current single-domain programs).
     bz_domain_t* domain = nullptr;
     // §30.15 (v0.179, #1524): set (to a bz_channel_t*) only for the task
-    // returned by bz_channel_receive — read exclusively by
-    // bz_channel_receive_abandon (the scope-end drop of an unconsumed
-    // Receive() task) to find the channel a still-parked or racily-completing
-    // waiter must deregister from / give an item back to. Opaque void* to
+    // returned by bz_channel_receive: the channel its disposal deregisters a
+    // still-parked waiter from (receive_task_deregister), and its teardown
+    // gives an unread item back to. Opaque void* to
     // avoid a forward-declaration cycle (bz_channel_t is defined further down
     // in bezel_runtime_concurrency.cpp, after this struct). Null for every
     // other task.

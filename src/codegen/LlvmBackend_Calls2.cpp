@@ -17033,15 +17033,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // so this call would otherwise fall through and be silently dropped,
         // leaving statements after `await Task.Delay(N)` un-run). Wait() blocks
         // the calling thread until the task completes (its continuation, run on
-        // a pool worker, sets the post-await state); bz_task_await_sync is the
-        // same blocking primitive the async-Main wrapper uses (§30.13). The
-        // result buffer pointer is discarded — Wait() returns unit. A faulted
+        // a pool worker, sets the post-await state); bz_task_wait blocks as the
+        // async-Main wrapper's bz_task_await_sync does (§30.13) and reads no
+        // result — Wait() returns unit. A faulted
         // task is NOT re-raised here (spec §30.3 attributes re-raise to reading
         // `Result`, not `Wait()`); the fault surfaces when the result is read.
         //
         // §30.3 (v0.162 / #1362): Wait() inside async code is a sema error (the
         // sema check fires before codegen). For non-async helpers called from a
-        // continuation, the runtime bz_task_await_sync domain guard catches it.
+        // continuation, the runtime's domain guard (bz_task_wait) catches it.
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                 call.callee.get())) {
             if (ma->member == "Wait" && ma->target && call.args.empty()) {
@@ -17052,7 +17052,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // §30.3 (v0.162 / #1362): catchable guard AT the call
                         // site — blocking on an INCOMPLETE task inside a domain
                         // continuation raises InvalidOperationException (the
-                        // runtime abort in bz_task_await_sync stays as a last-
+                        // runtime abort in bz_task_wait stays as a last-
                         // resort backstop for paths that bypass this lowering).
                         auto* isDoneFn = runtime_.declare("bz_task_is_done",
                                                           builder_.getInt1Ty(), {ptrTy()});
@@ -17068,9 +17068,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         llvm::Value* wouldDeadlock = builder_.CreateAnd(
                             builder_.CreateNot(done), inDomain, "wait.deadlock");
                         emitGuardThrow(wouldDeadlock, "InvalidOperationException");
-                        auto* awaitFn = runtime_.declare("bz_task_await_sync", ptrTy(),
-                                                         {ptrTy()});
-                        builder_.CreateCall(awaitFn, {task}, "task.wait");
+                        auto* waitFn = runtime_.declare(
+                            "bz_task_wait", llvm::Type::getVoidTy(llvm_),
+                            {ptrTy()});
+                        builder_.CreateCall(waitFn, {task});
                         // §28.3 / §30.5 (#1905): "Such a temporary is disposed
                         // at the end of the full expression in which it is
                         // produced." A Task-family CALL mints an owned frame;
