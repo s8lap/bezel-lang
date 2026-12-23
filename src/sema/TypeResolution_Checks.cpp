@@ -24394,17 +24394,29 @@ static bool typeHasHandWrittenMethod(const TypeSymbol* t, std::string_view name)
     return false;
 }
 
-// §9.8: does the TypeDecl's base-type list mention the given interface name?
-// ISerializable/IDeserializable are auto-imported built-ins with no TypeSymbol;
-// we match by the last name part, identical to the IDisposable check above.
-static bool declaredConformance(const ast::TypeDecl& td,
-                                std::string_view ifaceName) {
-    for (const auto& bt : td.baseTypes) {
-        if (!bt || !bt->name || bt->name->parts.empty()) continue;
-        if (bt->name->parts.back() == ifaceName) return true;
-    }
-    return false;
-}
+// §9.8 (fix #9607): the conformance a type DECLARES is read from the SYMBOL,
+// not from the base list's TEXT. `sema::declaresBuiltinInterface` answers
+// "does this type list the BUILT-IN interface of that name?" — the built-in
+// `ISerializable` / `IDeserializable` have no TypeSymbol, so they ride the
+// type's `nonSymbolBaseRefs`; a USER interface of the same name has a
+// TypeSymbol and rides `baseTypes`, and `declaresBuiltinInterface` reads the
+// `isSynthesizedBuiltinInterface` FLAG there, not the name.
+//
+// §2.2 (v0.360): "a declaration in the current module shadows any same-named
+// import for bare-name purposes" — so a user's `interface IDeserializable`
+// WINS the bare name `IDeserializable` (§2.3's row for the auto-imported
+// `System` says the same: every always-available name "may be shadowed by
+// local declarations under the normal name-resolution rules"). A base-list
+// entry `IDeserializable` therefore names the USER's interface, and §9.8's
+// synthesis — which is keyed on the BUILT-IN capability interface — must not
+// fire for it. The old text comparison read the two as one name.
+//
+// The old helper compared `bt->name->parts.back()` with the interface name,
+// so a user interface was indistinguishable from the built-in. The symbol
+// predicate is the ONE the rest of §9.8 already reads (the record and choice
+// eligibility arms above) and the ONE codegen reads
+// (`LlvmBackend_Serialization.cpp`'s `declaresConformance` is a thin wrapper
+// over `sema::declaresBuiltinInterface`).
 
 // §9.8 / `serialized cyclic`: check whether an expression tree contains a call
 // to an instance method on `this` (i.e. `this.SomeMethod(args)` pattern).
@@ -24568,8 +24580,8 @@ void Resolver::checkSerializationEligibility() {
         // clause with only polyCases — set by the `polymorphic` member clause,
         // which carries no shape — still needs its shape derived below.
         if (!serializedClassShape(t).empty()) continue;
-        bool wantsIS = declaredConformance(*td, "ISerializable");
-        bool wantsID = declaredConformance(*td, "IDeserializable");
+        bool wantsIS = declaresBuiltinInterface(t, "ISerializable");
+        bool wantsID = declaresBuiltinInterface(t, "IDeserializable");
         if (!wantsIS && !wantsID) continue;
         bool hwS = typeHasHandWrittenMethod(t, "Serialize");
         bool hwD = typeHasHandWrittenMethod(t, "Deserialize");
@@ -24674,8 +24686,8 @@ void Resolver::checkSerializationEligibility() {
         auto* td = dynamic_cast<const ast::TypeDecl*>(t->decl);
         if (!td) continue;
 
-        bool wantsIS  = declaredConformance(*td, "ISerializable");
-        bool wantsID  = declaredConformance(*td, "IDeserializable");
+        bool wantsIS  = declaresBuiltinInterface(t, "ISerializable");
+        bool wantsID  = declaresBuiltinInterface(t, "IDeserializable");
         if (!wantsIS && !wantsID) continue;
 
         // Enums are always serialization-eligible (§9.8).
@@ -25320,8 +25332,8 @@ void Resolver::checkClassSerializationEligibilityLate() {
         auto* td = dynamic_cast<const ast::TypeDecl*>(t->decl);
         if (!td) continue;
 
-        bool wantsIS = declaredConformance(*td, "ISerializable");
-        bool wantsID = declaredConformance(*td, "IDeserializable");
+        bool wantsIS = declaresBuiltinInterface(t, "ISerializable");
+        bool wantsID = declaresBuiltinInterface(t, "IDeserializable");
         if (!wantsIS && !wantsID) continue;
 
             // fix #3140 (family F2 of #3152): the shape and the registry now
