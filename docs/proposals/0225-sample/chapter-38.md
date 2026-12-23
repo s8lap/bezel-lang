@@ -1,10 +1,10 @@
 # Sample for proposal 0225: chapter 38, Moving and replacing
 
-*Not normative. This is what one chapter of [proposal 0225](../0225-regrouping-section-28.md) would look like after both steps: §28.3.7, §28.7, §28.8 and §28.8.1 of spec v0.372, brought together and rewritten in short paragraphs. No rule is meant to change, apart from three sentences where today's text is wrong; the proposal lists them in §5. Two rules of §28.7, Use after a dominating field write and Use after a certain end, are about using a borrow and go to chapter 39. References to §28 and K are today's, so that the links work.*
+*Not normative. This is what one chapter of [proposal 0225](../0225-regrouping-section-28.md) would look like after both steps: §28.3.7, §28.7, §28.8 and §28.8.1 of spec v0.372, brought together and rewritten in short paragraphs. No rule is meant to change, apart from the sentences where today's text is wrong, which the proposal lists in §5. Two rules of §28.7, Use after a dominating field write and Use after a certain end, are about using a borrow and go to chapter 39. References to §28 and K are today's, so that the links work.*
 
 ## 38. Moving and replacing
 
-An owned value has one holder at a time. This chapter says how the value passes from one holder to the next, and what happens to a value that a new one displaces. The [consume table](../../Bezel_Language_Spec.md#sec-consume-table) (§28.3.1) lists every position that takes ownership; the rules here use it.
+An owned value has one holder at a time. This chapter says how the value passes from one holder to the next, and what happens to a value that a new one displaces. The [consume table](../../Bezel_Language_Spec.md#sec-consume-table) (§28.3.1) lists every position that consumes an owned value; the rules here use it.
 
 ### 38.1 Where `move` is written
 
@@ -13,9 +13,9 @@ Reading an owned local `x` in one of the consume table's positions consumes `x`.
 - At a transfer, `x` is moved-from. It may not be read until it is reassigned, and it has no disposal obligation.
 - At an explicit disposal (row K3.9), `x` is explicitly disposed.
 
-Reading `x` in a borrowing position leaves it unchanged. An unmarked read of a named owned class- or interface-typed binding in a local binding or assignment is a borrow: `var b := a;` never consumes `a` ([K3.13](../../Bezel_Language_Spec.md#sec-kernel-k3)).
+Reading `x` in a borrowing position leaves it unchanged. An unmarked read of a named owned class- or interface-typed binding in a local binding or assignment is a borrow: `var b := a;` never consumes `a` ([K3.13](../../Bezel_Language_Spec.md#sec-kernel-k3)). Under `using var` the unmarked read is an error ([§28.10](../../Bezel_Language_Spec.md#sec-using-var)).
 
-For a class- or interface-typed binding the transfer is marked with `move`, unless the target or a keyword such as `throw` already announces it ([K3.13](../../Bezel_Language_Spec.md#sec-kernel-k3)). Move-only values move without a marker ([§15.3](../../Bezel_Language_Spec.md#sec-move-only-value-types)). The table's Spelling column decides every position. The common ones are:
+For a class- or interface-typed binding the transfer is marked with `move`, unless the target or a keyword such as `throw` already announces it ([K3.13](../../Bezel_Language_Spec.md#sec-kernel-k3)). Move-only values move without a marker, except as the scrutinee of an owning match, `case move c of …` ([§15.3](../../Bezel_Language_Spec.md#sec-move-only-value-types)). The table's Spelling column decides every position. The common ones are:
 
 | Where the value goes | Spelling |
 |---|---|
@@ -30,7 +30,7 @@ Three spellings are errors:
 
 1. `move` on a borrow or on a fresh producer.
 2. A marked reassignment of a local or plain parameter that is in the borrowed state (the state-match rule, [§28.3.3](../../Bezel_Language_Spec.md#sec-ownership-state-of-locals)).
-3. `move x` on a binding at a marker-free position: `return move x;` under an `owned` return, `throw move x`, `_ := move x;`, a store to an `owned` field or a `set(owned)` property written `sink._f := move x;`, a Pattern B `await move t` ([§30.5](../../Bezel_Language_Spec.md#sec-result-lifetime-and-task-disposal)), and an owning iterator's `yield return move x;`. Each site has one spelling, and the diagnostic names it.
+3. `move x` on a binding at a marker-free position: `return move x;` under an `owned` return, `throw move x`, `_ := move x;`, a store to an `owned` field, an owning-collection slot, or a `set(owned)` property or indexer, such as `sink._f := move x;`, a Pattern B `await move t` ([§30.5](../../Bezel_Language_Spec.md#sec-result-lifetime-and-task-disposal)), and an owning iterator's `yield return move x;`. Each site has one spelling, and the diagnostic names it.
 
 Example. The marker is written where nothing else announces the transfer, and nowhere else:
 
@@ -71,7 +71,7 @@ A local takes the owned state from a marked transfer exactly as it would from a 
 
 - a fresh declaration: `var y := move x;`, `using var y := move x;`
 - a local not yet initialized: `var y: Res; … y := move x;`
-- a local declared with `null` that has had no other value since: `var best: Res? := null; … best := move cur;`
+- a nullable local that has been `null` since its declaration, with or without a written initializer: `var best: Res? := null; … best := move cur;`
 - an unclassified local: `var o: Object := 7; … o := move c;`
 
 The last three follow from the adoption clause of [§28.3.3](../../Bezel_Language_Spec.md#sec-ownership-state-of-locals).
@@ -185,7 +185,7 @@ The rule covers every owned location:
 - an `owned` field, an `owned` parameter and a plain-`var` owned local
 - an `out owned` slot in the callee ([§22.4](../../Bezel_Language_Spec.md#sec-inline-out-declarations))
 - a slot of an owning collection ([§28.11](../../Bezel_Language_Spec.md#sec-collection-element-ownership)) or an owning inline array ([§15.1.1](../../Bezel_Language_Spec.md#sec-owning-inline-arrays))
-- a local or instance field of a move-only value type, when the whole value is reassigned ([§15.3](../../Bezel_Language_Spec.md#sec-move-only-value-types), *Whole-value reassignment*). An owning choice is disposed as a single value ([§35.4](../../Bezel_Language_Spec.md#sec-choice-classification)). An owning inline array is disposed per live slot, in reverse slot order. §15.3 defines the per-slot details, including slots whose value was already moved out and the self-assignment of a local, which does nothing.
+- a local or instance field of a move-only value type, when the whole value is reassigned ([§15.3](../../Bezel_Language_Spec.md#sec-move-only-value-types), *Whole-value reassignment*). An owning choice is disposed as a single value ([§35.4](../../Bezel_Language_Spec.md#sec-choice-classification)). An owning inline array is disposed per live slot, in reverse slot order. §15.3 defines the per-slot details, including slots whose object was already disposed, and a right-hand side that itself moves the local, such as the self-assignment `arr := arr;`, which does nothing.
 
 It does not cover:
 
@@ -197,11 +197,11 @@ An explicit `field.Dispose();` before the assignment is still legal and changes 
 
 **Overwrite while borrowed.** What happens depends on the location:
 
-| Location | While a borrow of its value is live |
+| Location | While a local borrow of its value is live |
 |---|---|
 | a plain-`var` owned local, an `owned` parameter, or a local of a move-only value type | the assignment is a compile error, by the freeze ([K5.2](../../Bezel_Language_Spec.md#sec-kernel-k5), [§28.3.9](../../Bezel_Language_Spec.md#sec-consume-site-freeze)) |
 | a local or `owned` parameter already disposed, discarded or moved from on every path that reaches the assignment | the assignment is allowed and disposes nothing. A borrow that survived still names the old value, and a use of it that an explicit disposal dominates is [§28.2](../../Bezel_Language_Spec.md#sec-checked-disposal)'s error. |
-| an `owned` field, a field of a move-only value type, or a slot of an owning collection or owning inline array | the assignment is allowed ([K5.6](../../Bezel_Language_Spec.md#sec-kernel-k5)). A later use of the borrow raises `DisposedAccessException` in checked disposal mode and is undefined unchecked, except where chapter 39 rejects it. |
+| an `owned` field, a field of a move-only value type, or a slot of an owning collection or owning inline array | the assignment is allowed ([K5.6](../../Bezel_Language_Spec.md#sec-kernel-k5)). A later use of the borrow raises `DisposedAccessException` in checked disposal mode and is undefined unchecked, except where chapter 39 rejects it. A borrow of a move-only field itself addresses the field's storage and reads the new value ([§9.4](../../Bezel_Language_Spec.md#sec-value-receivers-are-borrows)); a borrow of an object that the old value owned faults as above. |
 
 Where the binding still owns its value on some path to the assignment, the first row applies ([K5.2](../../Bezel_Language_Spec.md#sec-kernel-k5)).
 
@@ -286,7 +286,7 @@ end Wrong;                        //        or declare it `Stream?`
 - The `move` may stand anywhere in a body: before or after a call, across an `await`, inside a `try`.
 - A nullable field that a bare take leaves `null` is an ordinary null field. The holder's cascade disposes nothing through it, and a later read gives `null`.
 
-**A borrow of the value taken.** A borrow taken before the exchange follows the value to the taker. A `move` into a local or an owned field is not frozen. A `move` that stands directly in another transfer's position is, while the borrow lives, and so is a later transfer by the taker, except into a local or an owned field ([§28.3.9](../../Bezel_Language_Spec.md#sec-field-paths) *Field paths*). For a value taken from a collection slot, and where the body does not show the take, the posture of a slot overwrite applies ([K5.6](../../Bezel_Language_Spec.md#sec-kernel-k5), the domain clause [K4.3](../../Bezel_Language_Spec.md#sec-kernel-k4), and [K4.1](../../Bezel_Language_Spec.md#sec-kernel-k4)'s backstop in checked mode).
+**A borrow of the value taken.** A borrow taken before the exchange follows the value to the taker. A `move` into a local or an owned field is not frozen. A `move` that stands directly at another frozen position of the consume table, such as an `owned` argument or a `return`, is frozen while the borrow lives. So is a later consume by the taker at such a position, except a `move` into a local or a store into an owned field. [§28.3.9](../../Bezel_Language_Spec.md#sec-field-paths) *Field paths* gives the rule, and the locals and fields that the exception leaves out. For a value taken from a collection slot, and where the body does not show the take, the posture of a slot overwrite applies ([K5.6](../../Bezel_Language_Spec.md#sec-kernel-k5), the domain clause [K4.3](../../Bezel_Language_Spec.md#sec-kernel-k4), and [K4.1](../../Bezel_Language_Spec.md#sec-kernel-k4)'s backstop in checked mode).
 
 **As an argument.** `move x.f with e` may be an `owned` argument. The exchange completes while the arguments are evaluated, so the field holds its replacement on the call's normal edge and on its exception edge:
 
