@@ -9,6 +9,8 @@
 //! issue: 11182
 module Conf;
 
+import System.Threading;
+
 public sealed class Box
   public owned F: Conn? := new Conn("f");
 end Box;

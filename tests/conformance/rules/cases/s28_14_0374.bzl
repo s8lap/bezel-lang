@@ -9,6 +9,8 @@
 //! issue: 11189
 module Conf;
 
+import System.Threading;
+
 public sealed class Conn(name: string)
   public property Name: string => name;
   public method On(x: int) => Console.WriteLine($"{name} {x}");
