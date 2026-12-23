@@ -17108,6 +17108,7 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 - **What stays in §28.** The introduction, the table that says where each question is answered, and every old heading with one line that says where its text is now. Citations of the old numbers in the compiler, its tests and earlier documents therefore still resolve.
 - **What was divided.** Three rules on using a borrow whose value has ended, from §28.2 and §28.7, are together in §39.3. The rules on deferred activation, from §28.3.11, are in §39.4. The table of contents of §28.3 (*Map of this section*) is gone, since its parts are no longer in one place.
 - **What keeps its name.** Link targets, the numbered clauses, the named paragraphs, K1 to K9 and A1 to A15.
+- **Citations of a divided section.** A link to §28.3 as a whole, or to a rule that left §28.2, §28.7 or §28.3.11, now names the section that holds the rule. In the rationale, a plain "§28.3" without a link keeps the old number.
 - **What changed in the moved text.** Section numbers, and phrases such as "below" and "this chapter" where the thing they point at is now in another section. Each new chapter opens with one sentence on its subject.
 
 | Until v0.373 | Now |
