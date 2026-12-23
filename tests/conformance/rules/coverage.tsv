@@ -393,7 +393,7 @@ stdlib	4.18	SortedSet<T>	1	0	15	0	0	0	0	15	covered
 stdlib	4.19	FrozenArray<T>	3	0	47	1	0	18	0	28	covered
 stdlib	4.20	Counter<K>	0	0	11	1	0	1	0	9	covered
 stdlib	4.21	OwningSlotMap<T> and SlotHandle	3	0	11	0	1	2	0	8	covered
-stdlib	5	System.Collections.Linq (auto-imported)	15	0	265	0	0	30	0	235	covered
+stdlib	5	System.Collections.Linq (auto-imported)	15	0	263	0	0	28	0	235	covered
 stdlib	5.1	No-selector aggregation overloads	0	0	69	0	0	16	0	53	covered
 stdlib	6	System.Threading	0	0	0	0	0	0	0	0	n/a
 stdlib	6.1	CancellationToken and CancellationTokenSource	10	0	13	0	0	0	0	13	covered
