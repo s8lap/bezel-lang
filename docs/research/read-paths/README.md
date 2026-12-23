@@ -26,3 +26,6 @@ its auto-drop warning for `W` in all of them and no trust-admission line at any 
 | `v10_overwrite` (control) | no: use after a dominating field write | | unchanged |
 
 Exit 0 is luck of timing, not safety: the read races with the other domain's disposal.
+
+`count/` holds the scripts of the tree count in proposal 0220 §4: `make_scan.py` adds the counting pass to a scratch
+worktree of the compiler, and `extract_programs.py` and `join_programs.py` write out the programs the C++ tests hold.

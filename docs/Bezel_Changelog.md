@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.369 — December 2026**
+**Companion to the Bezel Language Specification, v0.370 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -16984,3 +16984,26 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: no case stated the old rule. New, unclassified: `s28_3_9_0101`–`0127` and `s28_14_9988`–`9989`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380). Spec §28.3.9, stdlib §6.5 and Guide 04 §8 each gain a block.
+
+### v0.370 changelog (v0.369 → v0.370)
+
+**A use of a borrow whose value is certainly disposed is a compile error (2026-12-22).** [Proposal 0220](proposals/0220-field-paths-in-the-source-set.md), stage B, which completes the proposal. ([#7434](https://github.com/s8lap/bezel-lang/issues/7434).) Until now `var b := a.F; var d := b; a.F := new Q(); d.M();` and `var c := move a.F with new Q(); c.Dispose(); b.M();` compiled, and raised `DisposedAccessException` in checked mode.
+
+- **Use after a certain end** (spec §28.7, a new rule after *Use after a dominating field write*; pointers from §28.2 and §28.3.9 clause 7; Appendix C). A use is rejected where every source the borrow has is a field path whose value was disposed on every path to the use. New beside the older rule: a borrow in another holder, a path of several fields, a window whose calls cannot reach the value, a taker that is disposed or discarded, and a taker whose scope ends. The older rule is unchanged. §28.3.9 clause 7 and §28.3.12 clause 5 are made exact where the new rule relies on them: a reassigned root, a thrown value, what counts as a pair, and storage in a field of an unexposed local.
+- **What stays at run time:** an end on only some paths, a value that unseen code could have taken out, a value below a disposed owner, a borrow of something inside the value, and a collection or inline-array slot.
+- **The count.** A prototype of the check ran over the tree: the corpora, the lit tests, the research probes and the programs in the C++ tests. 16,227 of them compile, and 16 hold a use that one of the two stages rejects, all of them probes and cases written for the shape. Of the others, the 55 that hold both a borrow of an owned field and an operation that could end or move the value were also read by hand, and neither stage rejects one. Only 104 programs hold a local borrow of an owned field at all, so the count shows no cost in the tree and says little about other code.
+- **Kernel.** A derivation from K7.4 with K2.1's field-path source, not a new rule. The end itself stays unfrozen (K5.3, K5.6). Body locality: local.
+
+**Documents touched.** Spec as listed. Rationale §5.1, §5.31. Code-generation reference: the diagnostic table, §7.2 and the pins (v0.370). Guide 01 §5. The guides' pins are unchanged.
+
+**Migration.**
+
+  Newly rejected: a use of a borrow read from an owned field after the value was overwritten, or its taker disposed, discarded or out of scope, on every path. Use the borrow earlier, or keep the value in a binding that lives as long as the borrow. Such a use raised `DisposedAccessException` in checked mode, with three exceptions. The borrow may have been `null`. The use may not have reached the object: a copy of the borrow or its holder, a null test, another component of a record that holds it, or a closure that does not read it on that path. And unseen code may have taken the value out where the rule does not look: the right-hand side of the overwrite, or an object that a constructor given no reference published itself.
+
+  Behaviour: none. The check changes no generated code.
+
+  Spec-ahead-of-impl: #7434 (this rule joins the freeze and the report).
+
+  Rule corpus: no case stated the old rule. New, unclassified: `s28_7_0014`–`0032` and `s28_3_9_0128`. The manifest had missed v0.369's cases and is regenerated with them. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380). Spec §28.7 gains a block.

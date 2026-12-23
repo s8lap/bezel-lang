@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: a value put back into the field freezes nothing
-//! rule: Two rows are excepted, a `move` into a local (K3.4) and a store into an owned field (K3.1): the value stays in the body's view, and the borrow follows it
+//! rule: Two positions are excepted, a `move` into a local (K3.4) and a store into an owned field (K3.1)
 //! cites: 28.3.9, 28.3.1
 //! expect: run
 //! stdout: 1

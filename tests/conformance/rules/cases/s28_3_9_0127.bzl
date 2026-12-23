@@ -1,7 +1,7 @@
 //! case: s28_3_9_0127
 //! doc: spec
 //! section: 28.3.9
-//! title: report mode: a transfer of an element taken out of a slot reports beside a borrow of that slot
+//! title: under the report mode, moving an element out of a slot reports beside a borrow of that slot
 //! rule: A slot of a collection or an inline array counts here as a field of the value that holds it, but as no borrow's own field
 //! cites: 28.3.12, 28.3.9
 //! expect: warn

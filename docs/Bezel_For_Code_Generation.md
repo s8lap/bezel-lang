@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.369. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.370. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.369 and `Bezel_Standard_Library.md` v0.369 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.370 and `Bezel_Standard_Library.md` v0.370 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -686,6 +686,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 | The consume-site freeze (K5; reused by §35.5) | "Cannot consume `x` here: the borrow held by `b` (declared at line N) is still live." |
 | A use after a dominating explicit disposal (§28.2) — through the variable, or through a holder of a borrow of its value | "Use of `b` after the explicit disposal of `a` at line N, which precedes this use on every path; `b` borrows the value `a` held there. Dispose after the last use." |
 | A use after a dominating field write (§28.7) — a local borrow of an owned field's value, or the field itself after its explicit disposal, in one straight run of code | "Use of `b` after the write to `_w` at line N, which precedes this use on every path with nothing between the borrow and the write that could have moved the value out; `b` borrows the value `_w` held at line M. Use `b` first, or take the value out with `move _w with …`." |
+| A use after a certain end (§28.7) — a borrow of an owned field's value, in any holder, after the value was overwritten, or its taker disposed or out of scope | "Use of `d` after the value it borrows was disposed: `d` borrows the value read from `a.f` at line M, and the disposal of `c` at line N ended it on every path to this use. Use `d` before line N, or keep the value in a binding that lives as long as `d`." |
 | An unmarked `using var` over a named owned binding, or over an `if`/`case`/`??` arm-meet of such bindings alone (§28.10; over a `using var` source only the view is offered, and for `using var _ := x;` the view is replaced by deleting the declaration) | "`using var c := conn;` does not say whether it adopts or views the owned binding `conn`: write `using var c := move conn;` to adopt it, or `var c := conn;` / `const c := conn;` to view it." — for the arm form, "`using var best := (if c then a else b)` does not say what happens to `a` and `b`: mark the arms, `(if c then move a else move b)`, to adopt whichever is selected, or write `var best := …;` / `const best := …;` to view it" (over `a ?? b`, the rewrite `(if a <> null then move a else move b)`). |
 | `using var x := await FetchAsync(url);` (§30.5) | "`await` on a `Task<Config>` produces a borrow of the task's result, which §30.5's may-not-flow list bars from a `using var` binding. No pin is needed — write `var x := await …;` and the compiler pins the task (the result is valid to the end of this block), or use the explicit two-line form to name the task." |
 | `x := await FetchAsync(url);` into an existing local (§30.5) | "the scoped await-bind applies to a fresh `var`/`const` declaration only: the hidden task is pinned to this block, but `x` is not this declaration's binding. Bind the task first: `using var task := …; x := await task;` (§30.5)." |
@@ -698,7 +699,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.369 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.370 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -2113,7 +2114,7 @@ public class Holder
 end Holder;
 ```
 
-> §28.7: a local borrow of an owned field's value (`var b := _w;`, `var b := h.W;` with `h` a local or parameter) used after a reassignment or explicit disposal of that field that follows the borrow with no call (a constructor's included), accessor, user operator, function-value invocation, `await`, `yield return`, disposal of another value, other write to the path or `move` of any field in between, and precedes the use on every path, is a compile error; so is a read of the field after its own explicit disposal in that window. The write is not frozen. Use the borrow first, or take the value out with the replacing `move`. A write on some paths only, a window with a call in it, a borrow held through an alias, closure, span or record, and an owning-collection slot (`var w := xs[0]; xs.RemoveAt(0); w.Ping();`, §7.5) stay run-time faults.
+> §28.7: a local borrow of an owned field's value (`var b := _w;`, `var b := h.W;` with `h` a local or parameter) used after a reassignment or explicit disposal of that field that follows the borrow with no call (a constructor's included), accessor, user operator, function-value invocation, `await`, `yield return`, disposal of another value, other write to the path or `move` of any field in between, and precedes the use on every path, is a compile error; so is a read of the field after its own explicit disposal in that window. The write is not frozen. Use the borrow first, or take the value out with the replacing `move`. A write on some paths only, a window with a call that could reach the value, a span or anything else inside the value, and an owning-collection slot (`var w := xs[0]; xs.RemoveAt(0); w.Ping();`, §7.5) stay run-time faults. An alias, a closure or a record that holds the borrow is the same compile error as the borrow itself, and so is a borrow whose value was moved to a local that has since been disposed or gone out of scope (Use after a certain end).
 >
 > §28.3.9 *Field paths*: a borrow follows the field's value when the value moves. After `var b := a.F; var c := move a.F with new Q();`, `b` borrows from `c`. `Domain.Spawn(W, move c)`, and any `owned` argument `M(move c)`, is a compile error while `b` is used later; so is the same for a borrow of something inside the moved value (`a.F.First()`). Moving `c` to another local or storing it in an owned field is fine. Use `b` before the transfer, or read `a.F` again after the `move`.
 
