@@ -20354,6 +20354,14 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 "cannot call a value of type `" + typeNameForDiag(prt) +
                 "` — only function-typed values are callable (§27.7)");
         }
+    } else if (auto* cps = dynamic_cast<PropertySymbol*>(calleeSym);
+               cps && !cps->isIndexer) {
+        // fix #11220 (§27.1, §23.1): a call through a function-typed PROPERTY
+        // has the function's return type, as through a field below. A property
+        // of another type is refused by its own check (§26.5 rule 1, #7543).
+        TypeRef* pt = ce.callee ? ctx_.exprType(*ce.callee) : nullptr;
+        if (pt && pt->kind == TypeRef::Kind::Function && pt->funcReturn)
+            ctx_.setExprType(&ce, pt->funcReturn);
     } else if (dynamic_cast<FieldSymbol*>(calleeSym)) {
         // #1138 / §27.7: a call through a function-typed FIELD (`h._fn()` where
         // `_fn: () -> Pt`). The local/parameter branches above miss a FieldSymbol
