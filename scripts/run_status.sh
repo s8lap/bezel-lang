@@ -490,8 +490,10 @@ probe_lanes() {
   # The marker is looked for with a HERE-STRING, never with a pipe: `grep -q`
   # exits at the FIRST match and closes the read end, so the producer still
   # has bytes to write, dies of SIGPIPE, and `set -o pipefail` then hands the
-  # PIPELINE's status (141) to the caller -- which reads "no lane worktrees
-  # active" for a table that has lanes.
+  # PIPELINE's status (141) to the caller.  A 141 is a FALSE CONDITION and not
+  # a match: the `if` takes the ELSE branch, which counts the table's rows
+  # from line 2 -- and both branches count the same number, so the 141 costs
+  # nothing here.
   #
   # WHAT A MISS COSTS HERE: NOTHING -- and the earlier claim that a miss
   # UNDER-COUNTED a full pool was WRONG.  The marker MEANS "there are NO
