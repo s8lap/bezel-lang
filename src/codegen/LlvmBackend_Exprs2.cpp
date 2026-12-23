@@ -8777,39 +8777,9 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
         // store the tagged {i8,T} struct, not the raw scalar/payload — otherwise
         // the bare value overwrites the hasValue byte and leaves the value half
         // stale (wrong value, or coincidentally non-null). Wrap the replacement
-        // value exactly as the positional-constructor path does.
-        // fix #1130 / §9.7: the value-half T may itself be a STRUCT — a nullable
-        // RECORD field (`Inner?`) whose override is a non-null record value
-        // `new Inner(5)` of type `%record.Inner`. The old guard `!isStructTy()`
-        // excluded exactly that case, so the non-null→nullable widening was
-        // skipped: the bare `%record.Inner` was stored over the `{i8,%record.Inner}`
-        // slot, clobbering the tag and leaving the payload half = the source
-        // record's bytes (rc=3 in the repro; zeroed payload when source was null).
-        // Wrap whenever `v` is not already the tagged struct, matching the value
-        // half by exact type or layout-identity (the specialized-vs-unspecialized
-        // record-struct mismatch a monomorphized body induces, #460). (Narrow
-        // nullable fields like `byte?`, where the lowered value width differs from
-        // the element width, are a separate gap tracked in the R40 follow-up.)
-        if (const sema::TypeRef* fty = recordMemberTypeResolved(m)) {
-            if (isNullableValueTy(fty)) {
-                auto* expectedSt = nullableValueStructTy(fty);
-                llvm::Type* slotTy = expectedSt->getElementType(1);
-                if (v->getType() == expectedSt) {
-                    // Already the tagged {i8,T} struct (override value already
-                    // typed T?, variant A) — store as-is.
-                } else if (v->getType()->isPointerTy() &&
-                           llvm::isa<llvm::ConstantPointerNull>(v)) {
-                    v = nullableValueNull(fty);
-                } else if (v->getType() == slotTy) {
-                    v = wrapNullableValue(fty, v);
-                } else if (auto* vSt =
-                               llvm::dyn_cast<llvm::StructType>(v->getType())) {
-                    if (auto* sSt = llvm::dyn_cast<llvm::StructType>(slotTy))
-                        if (vSt->isLayoutIdentical(sSt))
-                            v = wrapNullableValue(fty, v);
-                }
-            }
-        }
+        // value exactly as the positional-constructor path does (§5.1), a
+        // nullable record component included (#1130).
+        v = convertToDeclaredType(v, recordMemberTypeResolved(m), a.value.get());
         builder_.CreateStore(v, slot);
     }
     // Return the modified copy by value.
@@ -9709,12 +9679,9 @@ void Emitter::storePrimaryCtorPositionalArgs(
                   // its primary, and for the class twin `new C(5, 3)` over
                   // `class C(x: int?, y: long)`).
                   //
-                  // fix #5037 (§5.1 / §9.1, v0.307): the payload width/kind
-                  // conversion is `wrapNullablePositionalPayload`'s job now —
-                  // see its declaration comment for why the previous bare
-                  // `CreateSExtOrTrunc` here sign-extended an unsigned
-                  // narrower source and had no int→float arm.
-                  v = wrapNullablePositionalPayload(
+                  // The conversion to the slot is `convertToDeclaredType`'s
+                  // (§5.1).
+                  v = convertToDeclaredType(
                       v, recordMemberTypeResolved(fs), argExpr);
                   v = coerceNumericToType(
                       v, fieldTy,
@@ -11206,7 +11173,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             // (`new DrainedEntry<int?, R>(1, new R(1))` -- "`new
             // DrainedEntry(...)` produced no value").
             //
-            // `wrapNullablePositionalPayload` IS that wrap -- the ONE
+            // `convertToDeclaredType` IS that wrap -- the ONE
             // definition the record positional constructors already use
             // (#5037) -- and it also carries §5.1's numeric widening to the
             // carrier's PAYLOAD width, so a `double?` slot takes an `int`
@@ -11221,7 +11188,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                        llvm::Type* slotTy) -> llvm::Value* {
                 if (!v || !slotTy) return v;
                 if (compTy && isNullableValueTy(compTy))
-                    return wrapNullablePositionalPayload(v, compTy, &argExpr);
+                    return convertToDeclaredType(v, compTy, &argExpr);
                 if (v->getType() == slotTy) return v;
                 if (slotTy->isIntegerTy() && v->getType()->isIntegerTy())
                     return ctorIntTo(v, argExpr, slotTy);
@@ -12498,27 +12465,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         //     the carrier's `hasValue` tag byte held the
                         //     VALUE's low byte and the payload was never
                         //     written (`new Array<int?>(3, 5)` read back 0).
-                        // Lift the fill into the carrier FIRST — the same rule
-                        // the sibling element stores apply (the `.Add` arm's
-                        // `ensureNullableElementValue`, #455 / #4579), with
-                        // `coerceToNullableSlot` for the §5.1 widening between
-                        // the fill's own type and the carrier's payload.
-                        if (!rt->genericArgs.empty() && rt->genericArgs[0] &&
-                            isNullableValueTy(rt->genericArgs[0])) {
-                            fillVal = coerceToNullableSlot(
-                                elemLlvmTy, fillVal,
-                                isUnsignedTargetExpr(
-                                    *ne.args[fillArgIdx].value));
-                            // the AGGREGATE payload (a nullable RECORD / a
-                            // choice), whose LLVM struct the carrier's payload
-                            // slot may name differently (a monomorphized
-                            // body's specialized struct): the sibling `.Add`
-                            // store's helper reinterprets it into the
-                            // carrier. A no-op for every other shape.
-                            if (fillVal->getType() != elemLlvmTy)
-                                fillVal = ensureNullableElementValue(
-                                    rt->genericArgs[0], fillVal);
-                        }
+                        // `coerceArrayElementToElementType` above has lifted it.
                         // Spill fill value into an alloca so bz_array_set
                         // can read it via a pointer (matching OwningBuffer init
                         // loop pattern at §4.14 / #778).
@@ -18682,15 +18629,9 @@ llvm::Value* Emitter::buildRecordValue(
                 // fires and the value is stored as the tagged `{i8 hasValue; int
                 // value}` struct; the unresolved `T?` was mis-judged, leaving the
                 // field wrong.)
-                // fix #5037 (§5.1 / §9.1, v0.307): the payload width/kind
-                // conversion (widen, narrow, or int→float, per the NARROW
-                // nullable value field comment #743 used to carry here) is
-                // `wrapNullablePositionalPayload`'s job now — see its
-                // declaration comment for why the previous bare
-                // `CreateSExtOrTrunc` sign-extended an unsigned narrower
-                // source and had no int→float arm.
-                v = wrapNullablePositionalPayload(v, fty,
-                                                  fieldArg[i]->value.get());
+                // The conversion to the slot is `convertToDeclaredType`'s
+                // (§5.1).
+                v = convertToDeclaredType(v, fty, fieldArg[i]->value.get());
                 auto idxIt = fieldIndex_.find(posFields[i]);
                 if (idxIt == fieldIndex_.end()) return nullptr;
                 // §5/§6/§9.1: widen/narrow a numeric positional argument to the
@@ -23965,102 +23906,6 @@ llvm::Value* Emitter::coerceDictValueToValueType(llvm::Value* v,
     // / element slot (fix #567).
     return coerceNumericToTargetType(v, resolveTypeParamRef(valTy),
                                      valueExpr);
-}
-
-// fix #10570 (§5.1, v0.361): §5.1's numeric widening to a NULLABLE-VALUE
-// slot's PAYLOAD width — the inner `T` of the tagged `{i8 hasValue; T}`
-// carrier (§17.5) the slot occupies.
-//
-// The carrier is a STRUCT, so §5.1's widening applies to the PAYLOAD: an
-// `int` source at an `Array<long?>` element must reach the carrier's `i64`
-// payload (a SIGN extension), not sit in its low 4 bytes. MEASURED on the
-// base (r30-c1, 170155535): `Array<long?>.Add(1)` read back
-// 140698833649665 (must be 1) — the payload's high 4 bytes were whatever
-// the stack held.
-//
-// `nvTy` is the NULLABLE VALUE type (the carrier's own type) and `srcExpr`
-// the source expression, whose SIGNEDNESS decides the direction (§5.1 /
-// issue #410: int → long SIGN-extends, int → double SIGN-converts).
-//
-// Returns `v` unchanged for a value already at the payload width, for a
-// source that is not a scalar (a tagged carrier of ANOTHER nullable type —
-// the caller's own lift, `liftNullableValueToSlot`, owns that shape), and
-// for a carrier this helper cannot resolve.
-llvm::Value* Emitter::coerceNumericToNullablePayload(llvm::Value* v,
-                                                      const sema::TypeRef* nvTy,
-                                                      const ast::Expr* srcExpr) {
-    if (!v || !nvTy) return v;
-    llvm::StructType* st = nullableValueStructTy(nvTy);
-    if (!st || v->getType() == st) return v;
-    if (!(v->getType()->isIntegerTy() || v->getType()->isFloatingPointTy()))
-        return v;
-    llvm::Type* payload = st->getElementType(1);
-    if (!payload || v->getType() == payload) return v;
-    return coerceNumericToType(v, payload,
-                               srcExpr && isUnsignedTargetExpr(*srcExpr));
-}
-
-// fix #10570 (§5.1, v0.361): the ONE conversion an ARRAY-BACKED
-// collection's ELEMENT undergoes before it is stored into the element
-// slot — §5.1's implicit numeric conversion to the collection's DECLARED
-// element type.
-//
-// `elemRef` is the element type (the collection's `genericArgs[0]` — the
-// RESOLVED one for a monomorphized body) and `elemExpr` the element
-// expression, whose SIGNEDNESS decides the int→int and int→FP widening
-// direction (§5.1 / issue #410).
-//
-// ONE implementation, so the element slot cannot drift from the sibling
-// slots: it is `coerceNumericToTargetType` — the SAME helper the
-// collection-literal element path (fix #10535) and the dictionary's VALUE
-// slot (fix #10556) apply. Before this helper the array-backed element
-// slot applied only the INTEGER half of §5.1 (fix #5201's
-// `isIntegerTy()` guard), so `Array<double>.Add(1)` stored the 4-byte
-// `int` 1 in the 8-byte slot the `double` occupies and the read back
-// decoded those 8 bytes as a `double` — MEASURED on the base (r30-c1):
-// -3.381803357954176e-233. `Queue<double>.Enqueue(1)` and
-// `Stack<double>.Push(1)` read back the same garbage, and `float` → `double`
-// was equally unconverted.
-//
-// §5.1's CONSTANT NARROWING is the mirror and stays decided in sema: a
-// constant that does NOT fit the element type's range is a compile error at
-// the conversion site, and a constant that DOES fit is RE-TYPED to the
-// element type (`narrowIntConstantToTarget`), so `lowerExpr` lowers it at
-// the narrowed width — so no Trunc is emitted here, and a non-constant
-// narrowing is on §5.1's never-implicit list and is rejected before
-// codegen.
-//
-// A pair §5.1's table does not relate is returned UNCHANGED — a reference /
-// record / string element is never reinterpreted, and an already-matching
-// pair is a no-op.
-llvm::Value* Emitter::coerceArrayElementToElementType(llvm::Value* v,
-                                                       const sema::TypeRef* elemRef,
-                                                       const ast::Expr* elemExpr) {
-    if (!v || !elemRef) return v;
-    // A NULLABLE-VALUE element occupies the tagged `{i8 hasValue; T}`
-    // carrier (§17.5), so §5.1's widening applies to the CARRIER'S
-    // PAYLOAD — the same rule the indexer setter applies (fix #5005's
-    // `S → T → T?` widening). The carrier itself is lifted by the call
-    // site (`ensureNullableElem` / the indexer setter's own block), so
-    // this returns the widened PAYLOAD value.
-    //
-    // The element's nullable-VALUE type comes from the ONE resolver
-    // (`nullableElemValueType`, fix #10497), the same one the carrier lift
-    // (`ensureNullableElementValue`) and the indexer-set lift use, so the
-    // payload rule and the carrier rule resolve a `T?` element the SAME
-    // way and cannot disagree.
-    sema::TypeRef nvBuf;
-    const sema::TypeRef* nvTy = nullableElemValueType(elemRef, nvBuf);
-    if (nvTy)
-        return coerceNumericToNullablePayload(v, nvTy, elemExpr);
-    // §14.1: inside a monomorphized generic body the collection's element
-    // type is still the PLACEHOLDER type parameter (`T`), so it is
-    // resolved through the ACTIVE substitution before the target's LLVM
-    // type is read — the same resolution the dictionary's VALUE slot does
-    // (fix #10556) and `genericBackingType` does for the element slot
-    // (fix #567).
-    return coerceNumericToTargetType(v, resolveTypeParamRef(elemRef),
-                                     elemExpr);
 }
 
 void Emitter::emitIntToDecimal(llvm::Value* v, sema::PrimitiveType p,

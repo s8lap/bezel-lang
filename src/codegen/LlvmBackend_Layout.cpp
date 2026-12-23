@@ -4211,47 +4211,45 @@ llvm::Value* Emitter::coerceReturnToNullableValue(llvm::Value* v,
     return v;  // shapes incompatible — leave to emitReturn's own coercion.
 }
 
-// fix #5037 (§5.1 / §9.1, v0.307): wrap a bare payload value into a NULLABLE
-// VALUE positional-argument slot (`X: T?`, bound from a `new` call's
-// positional or named argument — class or record, and reached directly or
-// through a primary-ctor `this(...)` chain, #4722a). This is the ONE
-// definition of that wrap, shared by `buildRecordValue`'s positional path and
-// `storePrimaryCtorPositionalArgs`'s (#4722a) copy, which used to each
-// hand-roll it as a bare `CreateSExtOrTrunc(v, valTy)` gated on
-// "both operands are integers". That hand-rolled version was wrong two ways:
-//   * `CreateSExtOrTrunc` always SIGN-extends when widening, so an UNSIGNED
-//     narrower source (`ulong? x` from a `uint 4000000000` argument) read
-//     back sign-extended (`18446744073414584320`) instead of zero-extended
-//     (§5.1: uint→ulong is a zero-extending widening).
-//   * it had no int→float arm at all, so `double? x` from an `int 5` argument
-//     left `v` as a bare i32 and the eventual `coerceNumericToType` call (a
-//     no-op between two already-mismatched types) let a `store i32` land on
-//     the `{i8 hasValue; double}` slot, corrupting both halves — read back as
-//     `0`.
-// Routing through `coerceInitializerToSlot` (§5.1 widen/narrow, int→float via
-// `coerceNumericToType`) then `coerceReturnToNullableValue` (the wrap into the
-// tagged struct) is the same two-step sequence the field-initializer path
-// (LlvmBackend_Setup.cpp, instance field/property initializers) already uses
-// for the identical shape — one conversion body instead of a third copy.
+// §5.1, the one conversion of a value to the type declared for its destination
+// (an element, a dictionary value, a channel item, a record component). The
+// source is known by its expression, so an unsigned source zero-extends, and a
+// value that already is an `S?` converts its payload and keeps its `null`.
 //
-// A no-op when `fty` is not a nullable value type, or `v` already has the
-// tagged struct's LLVM type (a `T?`-typed argument passed straight through).
-// `srcExpr` may be null — an omitted positional parameter filled from its
-// `:= Expr` default has no call-site expression — and signedness then
-// defaults to signed, matching `storePrimaryCtorPositionalArgs`'s existing
-// `argExpr ? isUnsignedTargetExpr(*argExpr) : false` posture at its later
-// `coerceNumericToType` call.
-llvm::Value* Emitter::wrapNullablePositionalPayload(llvm::Value* v,
-                                                    const sema::TypeRef* fty,
-                                                    const ast::Expr* srcExpr) {
-    if (!v || !isNullableValueTy(fty)) return v;
-    llvm::StructType* expectedSt = nullableValueStructTy(fty);
-    if (v->getType() == expectedSt) return v;
-    if (v->getType()->isPointerTy() && llvm::isa<llvm::ConstantPointerNull>(v))
-        return nullableValueNull(fty);
-    bool srcUnsigned = srcExpr && isUnsignedTargetExpr(*srcExpr);
-    v = coerceInitializerToSlot(v, expectedSt, srcUnsigned);
-    return coerceReturnToNullableValue(v, fty, srcUnsigned);
+// `targetRef` may be a type parameter or its nullable form: it is read at the
+// active instantiation (§14.1). A pair that §5.1 does not relate is returned
+// unchanged for a target that is not a nullable value type.
+llvm::Value* Emitter::convertToDeclaredType(llvm::Value* v,
+                                            const sema::TypeRef* targetRef,
+                                            const ast::Expr* srcExpr) {
+    if (!v || !targetRef) return v;
+    sema::TypeRef nvBuf;
+    const sema::TypeRef* nv = nullableElemValueType(targetRef, nvBuf);
+    if (!nv) {
+        // A nullable reference type has the representation of its values.
+        if (targetRef->nullable) return v;
+        // A local that a null test narrowed (§7.4) still reads as the tagged
+        // struct; its sema type says that a value is present.
+        const sema::TypeRef* srcTy =
+            srcExpr ? ctx_.exprType(*srcExpr) : nullptr;
+        if (srcTy && srcTy->kind == sema::TypeRef::Kind::Primitive &&
+            !srcTy->nullable)
+            v = unwrapNarrowedNullable(v, lowerPrimitive(srcTy->primitive));
+        return coerceNumericToTargetType(v, resolveTypeParamRef(targetRef),
+                                         srcExpr);
+    }
+    llvm::StructType* slotTy = nullableValueStructTy(nv);
+    if (v->getType() == slotTy) return v;
+    // The `null` literal, or the handle of a present `CancellationToken`.
+    if (v->getType()->isPointerTy())
+        return liftBarePointerToNullableValue(nv, v);
+    const bool srcUnsigned = srcExpr && isUnsignedTargetExpr(*srcExpr);
+    // `S? → T?`
+    llvm::Value* lifted = liftNullableValueToSlot(v, slotTy, srcUnsigned);
+    if (lifted->getType() == slotTy) return lifted;
+    // `S → T → T?`, constant narrowing included.
+    return wrapNullableValue(nv,
+                             coerceInitializerToSlot(v, slotTy, srcUnsigned));
 }
 
 

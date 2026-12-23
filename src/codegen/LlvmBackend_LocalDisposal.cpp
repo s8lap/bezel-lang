@@ -11128,9 +11128,9 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
         //
         // fix #10535 (§5.1 / §15.4, v0.361): the §5.1 numeric widening to the
         // target element type is now inside
-        // `coerceCollectionLiteralElementToTarget` — the ONE helper the Set
+        // `convertToDeclaredType` — the ONE helper the Set
         // literal path calls too, so the two literal paths cannot drift.
-        ev = coerceCollectionLiteralElementToTarget(ev, elemRef, elemPtr.get());
+        ev = convertToDeclaredType(ev, elemRef, elemPtr.get());
         // #429 / §4.6 / §28.9: an Array<string> built from a literal co-owns a +1
         // per element, exactly as the `.Add(...)` path does (transfer a +1
         // producer, retain anything else) — so a literal-built array disposed at
@@ -12421,77 +12421,6 @@ llvm::Value* Emitter::materializeArrayBackedSetLiteral(
 }
 
 
-// fix #10535 (§5.1 / §15.4, v0.361): the ONE conversion a COLLECTION-LITERAL
-// ELEMENT undergoes before it is stored — §5.1's implicit numeric conversion
-// to the TARGET element type (§15.4: the element is converted to the target
-// element type before it is stored).
-//
-// The rule has TWO halves, and both are decided here so the literal paths
-// cannot drift:
-//
-//   1. The NULLABLE-VALUE carrier (the Array path's #10095 rule — §5.1 /
-//      §14.1 / §3.6 rule 2). The element type of a MONOMORPHISED body's
-//      collection is the DECLARATION's placeholder (`T?`), so
-//      `isNullableValueTy(T?)` is FALSE and the element must be resolved
-//      through the ACTIVE binding FIRST (#568's `nullableTypeParamConcrete`,
-//      which KEEPS the `?`) and lifted to the tagged `{hasValue, T}` carrier
-//      the runtime stores.
-//
-//   2. The NUMERIC widening (§5.1). A numeric element is widened to the
-//      target element type — `Array<long> := [1, 2]` (i32 literals → i64
-//      slots), `Set<double> := [1, 2]` (i32 → double) — honoring the element
-//      expression's signedness (int→int and int→FP; §5.1 / issue #410).
-//
-// `elemRef` is the TARGET element type and `elemExpr` the element
-// expression. A pair no §5.1 conversion covers is returned UNCHANGED —
-// declining is the same posture `coerceNumericToType` already takes, so a
-// reference / record / string element is never reinterpreted.
-llvm::Value* Emitter::coerceCollectionLiteralElementToTarget(
-        llvm::Value* ev, const sema::TypeRef* elemRef,
-        const ast::Expr* elemExpr) {
-    if (!ev || !elemRef) return ev;
-    // --- half 1: the nullable-value carrier (#10095) ----------------------
-    // fix #10497 (§7.2 / §14.1 / §3.6, v0.361): the carrier's element type is
-    // resolved through the ONE resolver (`nullableElemValueType`), so this
-    // literal path and the indexer-set path (LlvmBackend_Assign.cpp) decide
-    // "is this element a nullable VALUE type, and with which payload" the
-    // SAME way — the #10095 rule, stated once.
-    sema::TypeRef concreteCarrier;
-    const sema::TypeRef* elemForCarrier =
-        nullableElemValueType(elemRef, concreteCarrier);
-    if (elemForCarrier) {
-        llvm::StructType* expected = nullableValueStructTy(elemForCarrier);
-        if (expected && ev->getType() != expected) {
-            // fix #10570 (§5.1, v0.361): §5.1's widening applies to the
-            // CARRIER'S PAYLOAD — the inner `T` of the tagged
-            // `{i8 hasValue; T}` carrier — the same rule the array-backed
-            // ELEMENT SLOT applies (`coerceNumericToNullablePayload`, the
-            // ONE helper both call). Without it an `int` source sat in the
-            // low 4 bytes of the carrier's `i64` payload and the read back
-            // decoded the payload's high bytes as the value (MEASURED on the
-            // base, r30-c1: `Array<long?> := [1]` read back
-            // 140393890971649, must be 1).
-            ev = coerceNumericToNullablePayload(ev, elemForCarrier, elemExpr);
-            ev = ev->getType()->isPointerTy()
-                     ? liftBarePointerToNullableValue(  // fix #8298: a token handle is present
-                           elemForCarrier, ev)
-                     : wrapNullableValue(elemForCarrier, ev);
-        }
-        return ev;
-    }
-    // --- half 2: the numeric widening (§5.1) -----------------------------
-    //
-    // fix #10556 (§5.1, v0.361): the numeric widening is now the ONE shared
-    // helper `coerceNumericToTargetType`, which the dictionary's VALUE slot
-    // calls too — so the collection-literal element path and the value-slot
-    // path cannot drift (the value slot applied NO conversion at all, so a
-    // `Dictionary<string, double> := ["a": 1]` stored the 4-byte `int` and
-    // read back 5e-324).
-    ev = coerceNumericToTargetType(ev, elemRef, elemExpr);
-    return ev;
-}
-
-
 // #559 / stdlib §4.10: materialize a Set<T>/OwningSet<T> sequence literal
 // `[e1, e2, …]` into a freshly-allocated Set<T>.
 //
@@ -12601,7 +12530,7 @@ llvm::Value* Emitter::materializeHeapSetLiteral(
         // the type parameter of a monomorphized body, §14.1) — the SAME type
         // the hash / equality trampolines above were built from, so the
         // stored slot's width and the trampoline's read width agree.
-        ev = coerceCollectionLiteralElementToTarget(ev, elemTy, elemPtr.get());
+        ev = convertToDeclaredType(ev, elemTy, elemPtr.get());
         // #429 / §28.9: retain the string element before inserting — the set
         // takes an INDEPENDENT +1.  A +1 producer is transferred (no retain);
         // a borrow / literal / identifier is retained.

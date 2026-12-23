@@ -2179,7 +2179,7 @@ llvm::Value* Emitter::lowerCollectionElementAtTargetType(
     const bool elemIsFloat =
         tp == P::Float || tp == P::Double || tp == P::Decimal;
     // The PAYLOAD type of the target (a nullable target's `{hasValue, T}`
-    // carrier is the caller's to wrap — `coerceCollectionLiteralElementToTarget`).
+    // carrier is the caller's to wrap — `convertToDeclaredType`).
     llvm::Type* tgtLl = lowerPrimitive(tp);
     // §4.2: an integer literal's own type, from its suffix.
     auto intSuffixType = [](std::string_view text, bool& suffixed) {

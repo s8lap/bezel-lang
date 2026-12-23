@@ -2586,108 +2586,12 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
         // `Array<double>[0] := 1` read back -3.381803357954176e-233, must be
         // 1).
         //
-        // The conversion runs BEFORE the nullable-carrier lift below, which
-        // owns the §17.5 tagged `{i8 hasValue; T}` payload rule for a NULLABLE
-        // element (that rule widens the PAYLOAD, not the carrier) — so this
-        // call is a no-op for a nullable element and the two rules cannot
-        // disagree.
+        // A nullable value element leaves it as the tagged struct (#455).
         {
             const sema::TypeRef* elemTyRef =
                 (recvTy && !recvTy->genericArgs.empty())
                 ? recvTy->genericArgs[0] : nullptr;
             val = coerceArrayElementToElementType(val, elemTyRef, valueExpr);
-        }
-        // fix #455 / §4.5: when the element type is a nullable value type
-        // (int?, bool?, enum?, record?) the lowered val may be the inner
-        // primitive rather than the full tagged {i8 hasValue; T} struct.
-        // Lift it to the tagged struct before allocating the slot so the
-        // alloca matches the esz that collectionElemSize computed.
-        // A null pointer val (from an untyped `null` literal) maps to the
-        // tagged null struct; an inner scalar maps to {hasValue=1, val}.
-        {
-            const sema::TypeRef* elemTyRef =
-                (recvTy && !recvTy->genericArgs.empty())
-                ? recvTy->genericArgs[0] : nullptr;
-            // fix #10497 / §7.2 / §14.1 / §3.6 (v0.361): the element's
-            // nullable-VALUE type is resolved through the active
-            // monomorphization (nullableElemValueType — the ONE resolver, the
-            // same one `ensureNullableElementValue` uses), so a `T?` element
-            // at a VALUE-type instantiation is the CONCRETE carrier
-            // (`{i8 hasValue, int}`) and not the bare `T`. Without it the
-            // slot below was allocated from the BARE value's type while the
-            // runtime copied the CARRIER's size — the issue's `3` for a stored
-            // `42`, and an ASan stack-buffer-overflow in the same memcpy.
-            sema::TypeRef elemTyBuf;
-            const sema::TypeRef* elemValueTy =
-                nullableElemValueType(elemTyRef, elemTyBuf);
-            if (elemValueTy) {
-                llvm::StructType* expected = nullableValueStructTy(elemValueTy);
-                if (expected && val->getType() != expected) {
-                    if (val->getType()->isPointerTy())
-                        val = liftBarePointerToNullableValue(  // fix #8298: a token handle is present
-                            elemValueTy, val);
-                    else {
-                        // fix #5078 (§5.1 "Nullable conversions", v0.307):
-                        // `val` may ALREADY be the tagged `{i8, S}` struct of
-                        // a DIFFERENT nullable-value type — a nullable-VALUE
-                        // RHS (`arr[0] := ki;` with `ki: int?`,
-                        // `arr: Array<double?>`) lowers to `{i8, i32}` before
-                        // it ever reaches here. The #5017 lift for this exact
-                        // shape lives in lowerStmt's shared `elemTy`-based
-                        // preamble (LlvmBackend_Stmts.cpp), but this
-                        // indexer-setter arm is a SEPARATE `IndexExpr` branch
-                        // that `return`s before reaching it, so a tagged-
-                        // struct `val` reached the scalar-only #5005 widen
-                        // below unconverted (not `isIntegerTy()` /
-                        // `isFloatingPointTy()`) and then `wrapNullableValue`
-                        // — whose `reinterpretToType` round-trip does not
-                        // reshape a MISMATCHED struct — handed its
-                        // `insertvalue` a `{i8, i32}` where a `double` payload
-                        // was expected. MEASURED: "Invalid InsertValueInst
-                        // operands!" / IR verification failed on
-                        // `arr[0] := ki;` (`Array<double?>`, `ki: int?`), and
-                        // identically for `??=`, a null source, and an
-                        // unsigned (`uint?`) source. `liftNullableValueToSlot`
-                        // is a no-op (returns `val` unchanged) unless `val` is
-                        // ITSELF that tagged shape, so trying it first is safe
-                        // before the bare-scalar #5005 path below, which still
-                        // handles the non-tagged (`int`/`double`) RHS case.
-                        llvm::Value* lifted = liftNullableValueToSlot(
-                            val, expected,
-                            valueExpr && isUnsignedTargetExpr(*valueExpr));
-                        if (lifted->getType() == expected) {
-                            val = lifted;
-                        } else {
-                        // fix #5005 (§5.1 `S → T → T?`, v0.307): a NARROWER
-                        // numeric `val` (e.g. an `int` at an `Array<long?>`
-                        // element, `a[i] := k;`) reached `wrapNullableValue`
-                        // at its source width — `wrapNullableValue`'s
-                        // `reinterpretToType` round-trips through an alloca
-                        // sized to the DESTINATION (payload) type, so an
-                        // undersized `i32` store there left the high bytes
-                        // uninitialized and the subsequent `insertvalue`
-                        // rejected the width mismatch outright: MEASURED
-                        // "Invalid InsertValueInst operands!" / IR
-                        // verification failure on `Array<long?>[i] := k;`
-                        // with `k: int`. Widen against the payload width
-                        // FIRST — the same `coerceNumericToType` widen the
-                        // declaration-initializer path (fix #839) and the
-                        // local/field reassignment path (fix #5005, above in
-                        // LlvmBackend_Stmts.cpp) both perform — so
-                        // `wrapNullableValue` always receives a value already
-                        // at the payload's width.
-                        llvm::Type* payloadTy = expected->getElementType(1);
-                        if ((val->getType()->isIntegerTy() ||
-                             val->getType()->isFloatingPointTy()) &&
-                            val->getType() != payloadTy)
-                            val = coerceNumericToType(
-                                val, payloadTy,
-                                valueExpr && isUnsignedTargetExpr(*valueExpr));
-                        val = wrapNullableValue(elemValueTy, val);  // scalar → {1, val}
-                        }
-                    }
-                }
-            }
         }
         // fix #8037 (spec §8.6, v0.355): the stored value reaches the element
         // slot in the ELEMENT type's representation. When that type is

@@ -6793,18 +6793,21 @@ private:
                                              const sema::TypeRef* valTy,
                                              const ast::Expr* valueExpr);
 
-    // Widen a number to the payload type of the nullable-value slot it is
-    // stored in (§5.1, §17.5). Any other shape is returned unchanged.
-    llvm::Value* coerceNumericToNullablePayload(llvm::Value* v,
-                                                 const sema::TypeRef* nvTy,
-                                                 const ast::Expr* srcExpr);
+    // The implicit conversion (§5.1) of the value `v` of `srcExpr` to the type
+    // `targetRef` declared for its destination: a numeric widening, and for a
+    // nullable value type `T?` also `S → T → T?`, `S? → T?` and `null`. A
+    // value that needs no conversion is returned unchanged. `srcExpr` gives
+    // the signedness of the source.
+    llvm::Value* convertToDeclaredType(llvm::Value* v,
+                                       const sema::TypeRef* targetRef,
+                                       const ast::Expr* srcExpr);
 
-    // Convert an element to the collection's declared element type (§5.1)
-    // before it is stored. `elemExpr` gives the signedness; a pair that
-    // already matches is unchanged.
+    // `convertToDeclaredType` at the element type of a collection.
     llvm::Value* coerceArrayElementToElementType(llvm::Value* v,
-                                                  const sema::TypeRef* elemRef,
-                                                  const ast::Expr* elemExpr);
+                                                 const sema::TypeRef* elemRef,
+                                                 const ast::Expr* elemExpr) {
+        return convertToDeclaredType(v, elemRef, elemExpr);
+    }
 
     // fix #10023 (spec §17.5, stdlib §4.8, v0.361): §4.8's ENTRY-SHAPED
     // `Dictionary<K, V>` members — the `ICollection<DictionaryEntry<K, V>>`
@@ -22820,31 +22823,6 @@ private:
     llvm::Value* materializeArrayBackedSetLiteral(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* setTy);
 
-    // fix #10535 (§5.1 / §15.4, v0.361): the ONE conversion a
-    // COLLECTION-LITERAL ELEMENT undergoes before it is stored — §5.1's
-    // implicit numeric conversion to the TARGET element type (§15.4: the
-    // element is converted to the target element type before it is stored).
-    //
-    // `elemRef` is the target element type (the collection's declared element
-    // type — the RESOLVED one for a monomorphized body) and `elemExpr` the
-    // element expression, whose signedness decides the int→int and int→FP
-    // widening direction (§5.1 / issue #410).
-    //
-    // ONE implementation, so the literal paths cannot drift: the
-    // Array/Stack/Queue literal path calls it, the Set/OwningSet literal path
-    // calls it, and the §5.1 rule is read in one place. Before this helper
-    // the Set path read NO conversion at all, so a `Set<long> := [1, 2]`
-    // stored the 4-byte `int` element in the 8-byte key slot and the §8.3
-    // hash trampoline read 8 bytes out of it — MEASURED: an AddressSanitizer
-    // stack-buffer-overflow in `bz$valkey$hash` (#10535).
-    //
-    // The nullable-VALUE carrier half is the Array path's #10095 rule
-    // (§5.1 / §14.1 / §3.6 rule 2), kept here so the two halves stay one
-    // funnel.
-    llvm::Value* coerceCollectionLiteralElementToTarget(
-        llvm::Value* ev, const sema::TypeRef* elemRef,
-        const ast::Expr* elemExpr);
-
     // per §4.6/§4.7: the resolved LinkedList<T>/OwningLinkedList<T> TypeRef of
     // a local, or null if the local is not a linked list.
     const sema::TypeRef* linkedListTypeOfLocal(const ast::LocalDecl* ld);
@@ -24726,21 +24704,6 @@ private:
     llvm::Value* coerceExprValueToSlot(llvm::Value* v, llvm::Type* slotTy,
                                        const ast::Expr* e, bool srcUnsigned);
 
-    // fix #5037 (§5.1 / §9.1, v0.307): wrap a bare payload value into a
-    // NULLABLE VALUE positional-argument slot (`X: T?` bound from a `new`
-    // call's positional/named argument, class or record, direct or through a
-    // primary-ctor `this(...)` chain, #4722a). Routes the payload through
-    // `coerceInitializerToSlot` + `coerceReturnToNullableValue` — the same
-    // §5.1 widen/narrow/int→float rules the field-initializer path uses —
-    // rather than a hand-rolled `CreateSExtOrTrunc`, which sign-extends an
-    // unsigned narrower source and has no int→float arm. A no-op when `fty`
-    // is not a nullable value type or `v` already has the tagged struct's
-    // LLVM type. `srcExpr` may be null (an omitted positional parameter
-    // filled from its default); signedness then defaults to signed. Defined
-    // in LlvmBackend_Layout.cpp beside its two building blocks.
-    llvm::Value* wrapNullablePositionalPayload(llvm::Value* v,
-                                               const sema::TypeRef* fty,
-                                               const ast::Expr* srcExpr);
     // §6.4: decimal arithmetic for compound-assign / increment (sweep #6).
     llvm::Value* emitDecimalArith(const std::string& op, llvm::Value* lhs,
                                   llvm::Value* rhs);

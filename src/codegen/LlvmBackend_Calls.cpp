@@ -11780,7 +11780,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // tagged `{i8 hasValue, T value}` carrier for a nullable VALUE
             // element) — the same conversion the generic array Add path
             // applies, so the two paths store (and compare) the same bytes.
-            item = ensureNullableElem(item);
+            item = coerceArrayElementToElementType(item, arrElemRef,
+                                                   call.args[0].value.get());
             llvm::Function* dupDisposer = nullptr;
             llvm::Function* appendRetain = nullptr;
             setStringSlotThunks(call.args[0].value.get(), &dupDisposer,
@@ -12382,7 +12383,8 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // tagged `{i8 hasValue, T value}` carrier for a nullable VALUE
             // element) — the same conversion the generic array Add path
             // applies, so the two paths store (and compare) the same bytes.
-            item = ensureNullableElem(item);
+            item = coerceArrayElementToElementType(item, arrElemRef,
+                                                   call.args[0].value.get());
             // fix #9277: the element's own lowered type — a class / interface /
             // string element is a POINTER, a nullable VALUE element is the
             // §17.5 carrier — is the type the slot holds and the type the scan

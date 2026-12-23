@@ -1,0 +1,177 @@
+// §5.1 "Nullable conversions" (v0.369) at every store whose target type is
+// declared elsewhere: "`S?` implicitly converts to `T?` whenever `S` implicitly
+// converts to `T`" and "`S` converts to `T?` via `S → T → T?`".
+//
+// All of them go through `Emitter::convertToDeclaredType`, which reads the
+// source by its expression and the target by its declared type. Before it, each
+// store had its own part of the rule, on the LLVM types only: an unsigned source
+// was sign-extended, and an `S?` was wrapped a second time or stored as it was.
+
+#include "support/aot_support.hpp"
+#include "test_harness.hpp"
+
+#include <string>
+
+using bezel::test::runAot;
+
+namespace {
+
+void expectPrints(const std::string& src, const std::string& expected) {
+    auto r = runAot(src);
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, expected);
+}
+
+}  // namespace
+
+// §5.1: "`S?` implicitly converts to `T?` whenever `S` implicitly converts to
+// `T`", at every store into an array-backed element. The `int?` pair was
+// wrapped a second time (an internal error).
+BEZEL_TEST(nullable_target_11093, lifted_element_of_an_array_backed_collection_spec_5_1) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static method Main(): int "
+        "var i: int? := -2000000000; var n: int? := null; var u: uint? := 4000000000u; "
+        "var a: Array<long?> := [i, n, u]; "
+        "a.Add(i); a.Add(n); a.Insert(0, u); "
+        "Console.WriteLine($\"{a[0]!} {a[1]!} {a[2] is null} {a[3]!} {a[4]!} {a[5] is null}\"); "
+        "var q := new Queue<double?>(); q.Enqueue(u); "
+        "var s := new Stack<decimal?>(); s.Push(i); "
+        "var f := new Array<long?>(2, i); "
+        "Console.WriteLine($\"{q.Dequeue()!} {s.Pop()!} {f[1]!}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "4000000000 -2000000000 True 4000000000 -2000000000 True\n4e+09 -2000000000 -2000000000\n");
+}
+
+// §5.1 at the element of a `Set` and of a `LinkedList`: neither store converted
+// (an internal error for a variable).
+BEZEL_TEST(nullable_target_11093, number_added_to_a_set_or_a_linked_list_spec_5_1) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static method Main(): int "
+        "var b: byte := 200; var i: int? := -2000000000; "
+        "var s := new Set<int?>(); s.Add(b); "
+        "var t := new Set<long?>(); Console.WriteLine($\"{t.TryAdd(i)} {t.TryAdd(i)}\"); "
+        "var l := new LinkedList<long?>(); l.AddLast(i); l.AddFirst(b); "
+        "Console.WriteLine($\"{s.ToArray()[0]!} {t.ToArray()[0]!} {l.First!} {l.Last!}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "True False\n200 -2000000000 200 -2000000000\n");
+}
+
+// §5.1 at `Fill` and at the index write of an `ArraySpan<T?>`: the bare payload
+// was stored over the tagged slot (read back as `null` or `0`).
+BEZEL_TEST(nullable_target_11093, element_written_through_a_span_spec_5_1) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        " "
+        "public class P "
+        "public static method Main(): int "
+        "var i: int? := -2000000000; var u: uint := 4000000000u; "
+        "var a: Array<long?> := [null, null, null]; "
+        "var s := a.AsSpan(); s.Fill(i); s[1] := u; s[2] := null; "
+        "Console.WriteLine($\"{a[0] ?? 1L} {a[1] ?? 1L} {a[2] is null}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "-2000000000 4000000000 True\n");
+}
+
+// §5.1 / §15.4: an `int?` element of a `[2]long?` literal, as a local, a
+// returned value, an argument, a record component and a field initializer.
+// #10621's comment has the local form (garbage).
+BEZEL_TEST(nullable_target_10621, lifted_element_of_an_inline_array_literal_spec_15_4) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        "public record R(A: [2]long?); "
+        "public class K(p: int?) "
+        "public A: [2]long? := [p, null]; "
+        "end K; "
+        "public class H "
+        "public static method Ret(p: int?): [2]long? "
+        "return [p, null]; "
+        "end Ret; "
+        "public static method Arg(p: [2]long?): long? => p[0]; "
+        "end H; "
+        "public class P "
+        "public static method Main(): int "
+        "var v: int? := -2000000000; "
+        "var a: [2]long? := [v, null]; var k := new K(v); var r := new R([v, null]); "
+        "Console.WriteLine($\"{a[0] ?? 1L} {H.Ret(v)[0] ?? 1L} {H.Arg([v, null]) ?? 1L} {r.A[0] ?? 1L} {k.A[0] ?? 1L} {a[1] is null}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "-2000000000 -2000000000 -2000000000 -2000000000 -2000000000 True\n");
+}
+
+// §15.4 / §5.1: the elements of a literal sent to a `Channel<[2]T?>` are
+// converted to `T?`. They were stored bare and arrived as zeros.
+BEZEL_TEST(nullable_target_11086, inline_array_literal_sent_to_a_channel_spec_15_4) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        "public record S(V: string); "
+        "public class P "
+        "public static async method Main(): Task<int> "
+        "using var ch := new Channel<[2]int?>(); using var tx := ch.NewSender(); "
+        "tx.Send([7, -8]); await tx.SendAsync([null, 9]); "
+        "var v := await ch.Receive(); var w := await ch.Receive(); "
+        "Console.WriteLine($\"{v[0] ?? 1} {v[1] ?? 1} {w[0] is null} {w[1] ?? 1}\"); "
+        "using var cs := new Channel<[2]S?>(); using var ts := cs.NewSender(); "
+        "ts.Send([new S(\"a\" + 1.ToString()), null]); "
+        "var x := await cs.Receive(); "
+        "Console.WriteLine($\"{x[0]!.V} {x[1] is null}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "7 -8 True 9\na1 True\n");
+}
+
+// §5.1 at a record component: the lifted `int?` argument of `new`, and the
+// replacement of `with`, which did not convert at all.
+BEZEL_TEST(nullable_target_conversion, record_component_of_a_constructor_and_of_with_spec_9_5) {
+    expectPrints(
+        "module M; "
+        "import System; "
+        "import System.Collections.Generic; "
+        "import System.Threading; "
+        "import System.Threading.Tasks; "
+        "public record R(A: long?, B: long); "
+        "public class P "
+        "public static method Main(): int "
+        "var i: int? := -2000000000; var u: uint := 4000000000u; "
+        "var a := new R(i, 1L); var b := a with(A := u, B := u); var c := b with(A := i); var d := b with(A := null); "
+        "Console.WriteLine($\"{a.A ?? 1L} {b.A ?? 1L} {b.B} {c.A ?? 1L} {d.A is null}\"); "
+        "return 0; "
+        "end Main; "
+        "end P; ",
+        "-2000000000 4000000000 4000000000 -2000000000 True\n");
+}
