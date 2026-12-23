@@ -53,12 +53,12 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx);
 //
 //   - the item-word codec `encodeChannelItemWord` / `decodeChannelItemWord`
 //     (LlvmBackend_Calls3.cpp) — `Send`, `SendAsync`, `TryReceive`;
-//   - `channelAggregateItemTy` (LlvmBackend_Async.cpp) — the
-//     `await ch.Receive()` result and the `await for … in ch.ReceiveAll()`
-//     loop variable;
-//   - the `new Channel<T>()` element disposer (LlvmBackend_Exprs2.cpp) — an
-//     item still buffered at disposal is a CELL, so the disposer releases the
-//     strings the cell holds and frees the cell.
+//   - `drainedAggregateItemTy` (LlvmBackend_Async.cpp) — the
+//     `await for … in ch.ReceiveAll()` loop variable;
+//   - the `new Channel<T>()` element disposer and cell size
+//     (LlvmBackend_Exprs2.cpp) — an item still buffered at disposal is a CELL,
+//     so the disposer releases the strings the cell holds and frees the cell;
+//     the size lets the runtime complete a `Receive()` task with the item.
 //
 // The members (a sendable record, a choice — §35.12 v0.313 for the latter —
 // an inline array `[N]T` §15.1, the `decimal` primitive §4.4, and the

@@ -2482,7 +2482,11 @@ int8_t bz_shared_is_disposed(void* handle);
 // v0.174 (#809): `capacity` is 0 for an unbounded channel (the nullary ctor)
 // or >= 1 for a bounded one; codegen guards capacity >= 1 (ArgumentException)
 // before the call.
-void* bz_channel_new(void (*dispose_elem)(void*), int64_t capacity);
+// fix #10923: `cell_bytes` is 0 when an item is its queue word, or the size of
+// the malloc'd cell the word points at (an aggregate value item, copied there
+// by the send).
+void* bz_channel_new(void (*dispose_elem)(void*), int64_t capacity,
+                     int64_t cell_bytes);
 
 // Mint a new ChannelSender<T> handle. Increments the channel's sender count.
 // Caller owns the returned sender (must release via bz_channel_sender_release).
@@ -2521,7 +2525,9 @@ void* bz_channel_sender_send_async(void* tx, void* item, void* cce_vtable,
 
 // Receive one item asynchronously. Returns a bz_task_t* (already-done if
 // an item is buffered; pending if empty+open; faulted with ChannelClosedException
-// if empty+closed). cce_vtable is the ChannelClosedException vtable global.
+// if empty+closed). Its result holds the item itself, as that of every other
+// Task<T> does, never the address of an item cell (fix #10923).
+// cce_vtable is the ChannelClosedException vtable global.
 void* bz_channel_receive(void* ch, void* cce_vtable);
 
 // Non-blocking receive: stores item in *out_item and returns 1 if available;

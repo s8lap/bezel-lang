@@ -3463,6 +3463,9 @@ struct bz_channel_t {
     // limit. `SendAsync` awaits capacity on a bounded channel; the sync `Send`
     // raises ChannelFullException when a bounded buffer is full.
     int64_t  capacity;
+    // fix #10923: the size of the malloc'd cell an item word points at, or 0
+    // when the item is the word itself (see channel_complete_receive).
+    int64_t  cell_bytes;
     int64_t  sender_count;
     bool     closed;
     // disposed flag: set atomically by bz_channel_dispose so concurrent Dispose
@@ -3558,7 +3561,8 @@ static void channel_core_release(bz_channel_t* ch) {
 }
 
 extern "C"
-void* bz_channel_new(void (*dispose_elem)(void*), int64_t capacity) {
+void* bz_channel_new(void (*dispose_elem)(void*), int64_t capacity,
+                     int64_t cell_bytes) {
     bz_main_domain_get();  // per fix #632: lazy-init with permanent ref
     auto* ch = new bz_channel_t();
     ch->dispose_elem   = dispose_elem;
@@ -3566,6 +3570,7 @@ void* bz_channel_new(void (*dispose_elem)(void*), int64_t capacity) {
     // (ArgumentException) before the call, so any value < 1 reaching here that is
     // not 0 would be a codegen bug; we still treat <= 0 as unbounded defensively.
     ch->capacity       = capacity > 0 ? capacity : 0;
+    ch->cell_bytes     = cell_bytes;
     ch->sender_count   = 0;
     ch->closed         = false;
     ch->disposed       = false;
@@ -3611,6 +3616,23 @@ void* bz_channel_new_sender(void* chp) {
     tx->vtable = (void*)bz_channel_sender_vtable;
     tx->ch = ch;
     return tx;
+}
+
+// fix #10923 (§30.3, §30.15): how a `Receive()` task gets its item; the one
+// place that completes such a task with a value. A `Task<T>`'s result buffer
+// holds the bytes of a T, whoever completes the task, and every reader (an
+// `await`, `.Result`, WhenAll) relies on it knowing only T. The queue word of
+// an aggregate item is the address of its cell, so the item is copied out of
+// the cell and the cell is freed. The references the cell held are the
+// result's from then on (the rule at `Emitter::encodeChannelItemWord`).
+static void channel_complete_receive(const bz_channel_t* ch, bz_task_t* task,
+                                     void* item) {
+    if (ch->cell_bytes == 0) {
+        bz_task_complete(task, &item, sizeof(void*));
+        return;
+    }
+    bz_task_complete(task, item, ch->cell_bytes);
+    free(item);
 }
 
 // bz_channel_send: append item to channel; if a pending receiver exists,
@@ -3707,10 +3729,9 @@ static void channel_send_core(bz_channel_t* ch, void* item, void* cce_vtable,
         }
     }
     if (recv.task) {
-        // Complete the pending-receiver task with the item (ptr-sized result).
+        // Complete the pending-receiver task with the item.
         // Route through the receiver's domain so the continuation is serialized.
-        // bz_task_complete stores result_size bytes; for a void* item we store 8.
-        bz_task_complete(recv.task, &item, sizeof(void*));
+        channel_complete_receive(ch, recv.task, item);
     }
     // §30.15 / stdlib §6.9 v0.186 (#1724): deliver the new item to the drain
     // waiter. The enumerator set ch->recv_all_waiter_item_slot before parking
@@ -3816,8 +3837,8 @@ static void* channel_send_async_core(bz_channel_t* ch, void* item,
     // task completion dispatches continuations through the domain and may
     // re-enter the channel, so ch->mtx must not be held.
     if (recv.task) {
-        // Deliver the item to the waiting receiver (ptr-sized result).
-        bz_task_complete(recv.task, &item, sizeof(void*));
+        // Deliver the item to the waiting receiver.
+        channel_complete_receive(ch, recv.task, item);
     }
     // fix #9054: hand the item to the drain waiter (1-byte status 1, "got an
     // item"), exactly as channel_send_core does.
@@ -3930,7 +3951,7 @@ void* bz_channel_receive(void* chp, void* cce_vtable) {
 
     if (have_item) {
         // Fast path: already-done (item available).
-        bz_task_complete(task, &item, sizeof(void*));
+        channel_complete_receive(ch, task, item);
     } else if (is_closed_empty) {
         // Fault: ChannelClosedException.
         void* excObj = nullptr;
@@ -3986,7 +4007,7 @@ static void channel_giveback_item(bz_channel_t* ch, void* item) {
         }
     }
     if (recv.task)
-        bz_task_complete(recv.task, &item, sizeof(void*));
+        channel_complete_receive(ch, recv.task, item);
     else if (disposeInstead && item && ch->dispose_elem)
         ch->dispose_elem(item);
 }
@@ -4024,12 +4045,15 @@ static void receive_task_give_back_unread_item(bz_task_t* task) {
     if (!task->recv_channel || task->is_error || !task->result ||
         task->result_observed)
         return;
-    void* item = nullptr;
-    memcpy(&item, task->result, sizeof(void*));
-    free(task->result);
+    auto* ch = (bz_channel_t*)task->recv_channel;
+    void* item = task->result;  // the buffer has the size and content of a cell
+    if (ch->cell_bytes == 0) {
+        memcpy(&item, task->result, sizeof(void*));
+        free(task->result);
+    }
     task->result = nullptr;
     task->result_size = 0;
-    channel_giveback_item((bz_channel_t*)task->recv_channel, item);
+    channel_giveback_item(ch, item);
 }
 
 // The scope end of a local that `ch.Receive()` initializes. It needs nothing

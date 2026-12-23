@@ -5708,34 +5708,20 @@ void Emitter::emitAsyncIterComplete(bool hasValue) {
 }
 
 
-// #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the element TypeRef T of an
-// `await`-able `Channel<T>.Receive()` whose element T is an AGGREGATE value
-// type — or nullptr when the awaited expression is not that shape, or T is
-// not aggregate. One helper, returning the TypeRef rather than a bool, so the
-// caller hands the SAME T to `decodeChannelItemWord` that the encoder boxed
-// it for (#5305-ff2: a bool-only interface let the two halves be asked about
-// the type separately).
+// #5305 / §30.14 / §30.15: the element type T of an `await for` source
+// `ch.ReceiveAll()` whose T is an AGGREGATE value type, or nullptr. The drain's
+// enumerator yields the channel's queue word (stdlib §6.9), which for such an
+// element is the address of the cell the send filled (see
+// encodeChannelItemWord), so the loop variable is unboxed from it with the same
+// T. Every other async enumerable yields the element itself.
 //
-// Non-null exactly when the awaited result must be unboxed from the cell the
-// Send encoded (see encodeChannelItemWord): the runtime completes the Receive
-// task with the ONE ptr-sized item word, and for an aggregate that word is a
-// cell pointer rather than the value's bytes. The shape test mirrors
-// `isChannelReceiveInitializer` (LlvmBackend_Setup.cpp) — the same
-// `MemberAccessExpr(Receive)` on a builtin `Channel` receiver, asked of the
-// awaited EXPRESSION rather than of a LocalDecl's initializer. Every other
-// `Task<T>` producer stores the value itself, so the by-value read stays right
-// for all of them.
-//
-// `member` is `Receive` for that task, `ReceiveAll` for the `await for` drain
-// (stdlib §6.9, "await for var item in inbox.ReceiveAll() do … end;"), whose
-// enumerator yields the same item word. §30.15 gives both one transfer rule,
-// so both unbox the cell.
-const sema::TypeRef* Emitter::channelAggregateItemTy(const ast::Expr* e,
-                                                     std::string_view member) {
-    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+// A `Receive()` task needs no such question: the runtime completes it with the
+// item, as every other producer of a `Task<T>` does (fix #10923).
+const sema::TypeRef* Emitter::drainedAggregateItemTy(const ast::Expr* source) {
+    auto* call = dynamic_cast<const ast::CallExpr*>(source);
     if (!call || !call->callee || !call->args.empty()) return nullptr;
     auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
-    if (!ma || !ma->target || ma->member != member) return nullptr;
+    if (!ma || !ma->target || ma->member != "ReceiveAll") return nullptr;
     auto* recvTy = ctx_.exprType(*ma->target);
     if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
         builtinTypeName(recvTy) != "Channel" || recvTy->genericArgs.empty())
@@ -5947,24 +5933,10 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
                 if (ue == &un) deferToScopeOnly = true;
             });
     }
-    // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: an AGGREGATE channel
-    // element arrives through `await ch.Receive()` as the cell POINTER the Send
-    // encoded, not as the value's own bytes — `Task<T>`'s result buffer holds
-    // the one ptr-sized word `bz_channel_send` wrote (see
-    // encodeChannelItemWord). Without this the by-value `await.result` load
-    // read the CELL ADDRESS as the record's bytes: valid IR, silently wrong
-    // value. Only the channel-Receive shape can carry that word (every other
-    // Task<T> producer stores the value itself), so the test is on the awaited
-    // operand, exactly like isChannelReceiveInitializer above matches the
-    // LocalDecl form. #5305-ff2: the element TypeRef T travels with the flag,
-    // so the decode below asks `sema::isAggregateChannelElement` about the very
-    // same T the encoder boxed for.
-    const sema::TypeRef* resultBoxedTy =
-        channelAggregateItemTy(un.operand.get(), "Receive");
     // fix #8743: an `Object` result may be a function value the task holds a
     // reference to; record its read (see objectAwaitResultReads_).
     pendingObjectAwaitRead_ =
-        !resultBoxedTy && isPlainObjectRef(ctx_.exprType(un));
+        isPlainObjectRef(ctx_.exprType(un));
     // #9543 lane D: a SHARING read (see sharedObjectAwaitReadSlot). Whether
     // the task is freed right after the read (an anonymous producer), at the
     // K8 boundary or at a local's scope end makes no difference: the reader's
@@ -5995,7 +5967,7 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
         // `T = string`, and its teardown releases the string all the same.
         const sema::TypeRef* awaitedTy = resolveTypeParamRef(ctx_.exprType(un));
         pendingStringAwaitShare_ =
-            !resultBoxedTy && awaitedTy &&
+            awaitedTy &&
             awaitedTy->kind == sema::TypeRef::Kind::Primitive &&
             awaitedTy->primitive == sema::PrimitiveType::String &&
             !awaitedTy->nullable &&
@@ -6003,8 +5975,8 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
     }
     return emitAwaitSuspend(task, resultTy, freeTaskAfter, takeResultAfter,
                             markSpentAfter, deferTaskFree, freeOnFault,
-                            /*onFault=*/{}, deferToScopeOnly, drainChainOnTake,
-                            resultBoxedTy);
+                            /*onFault=*/{}, deferToScopeOnly,
+                            drainChainOnTake);
 }
 
 
@@ -6025,7 +5997,6 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
                                        const std::function<void()>& onFault,
                                        bool deferToScopeOnly,
                                        bool drainChainOnTake,
-                                       const sema::TypeRef* resultBoxedTy,
                                        const std::function<void(llvm::Value*)>&
                                            faultTail) {
     // fix #8743: read and reset before anything else can lower an await.
@@ -6347,59 +6318,44 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
         // buffer (already-complete → returns immediately).
         // #9543 lane D: a sharing read does not disown here; it takes the
         // reader's own reference right after the load (below).
-        const bool sharingRead = shareSlot && !resultBoxedTy;
+        const bool sharingRead = shareSlot != nullptr;
         auto* awaitFn = runtime_.declare(
             sharingRead ? "bz_task_await_sync_unobserved" : "bz_task_await_sync",
             ptrTy(), {ptrTy()});
         llvm::CallInst* resPtr =
             builder_.CreateCall(awaitFn, {awaitedTask}, "await.result.ptr");
-        if (resultBoxedTy) {
-            // #5305 / §30.15 / #5305-ff2: the awaited result is the channel
-            // item WORD — a pointer to the cell holding a COPY of an aggregate
-            // element. Load the value out of the cell and release the cell
-            // here, where the receiver takes ownership (§30.15: the `Receive`
-            // result is owned by the receiving domain). The scalar path below
-            // is unchanged. `resultBoxedTy` is the element TypeRef T, so the
-            // decode gates on `sema::isAggregateChannelElement(T)` — the same
-            // predicate on the same T the encoder used.
-            llvm::Value* cell =
-                builder_.CreateLoad(ptrTy(), resPtr, "await.boxed.ptr");
-            result = decodeChannelItemWord(cell, resultBoxedTy, resultTy,
-                                           "await.boxed");
+        if (stringShare) {
+            // §30.3 / §28.9 (v0.361): the awaited `string` is a
+            // RUNTIME-MANAGED reference whose task-side reference the
+            // task's teardown gives back — so the AWAITER takes a
+            // reference of its OWN here, BEFORE the task can be freed
+            // below (`freeTaskAfter`). Without it the teardown released
+            // the string while the awaiter's own retain (the bind) had
+            // not happened yet (MEASURED, issue #10771: a
+            // heap-use-after-free in the awaiting resume).
+            auto* shareFn = runtime_.declare("bz_task_share_str_result", ptrTy(),
+                                             {ptrTy()});
+            result = builder_.CreateCall(shareFn, {awaitedTask},
+                                         "await.result.share");
         } else {
-            if (stringShare) {
-                // §30.3 / §28.9 (v0.361): the awaited `string` is a
-                // RUNTIME-MANAGED reference whose task-side reference the
-                // task's teardown gives back — so the AWAITER takes a
-                // reference of its OWN here, BEFORE the task can be freed
-                // below (`freeTaskAfter`). Without it the teardown released
-                // the string while the awaiter's own retain (the bind) had
-                // not happened yet (MEASURED, issue #10771: a
-                // heap-use-after-free in the awaiting resume).
-                auto* shareFn = runtime_.declare("bz_task_share_str_result", ptrTy(),
-                                                 {ptrTy()});
-                result = builder_.CreateCall(shareFn, {awaitedTask},
-                                             "await.result.share");
-            } else {
-                result = builder_.CreateLoad(resultTy, resPtr, "await.result");
-            }
-            // fix #8743 (§28.9 / §30.5, v0.359): see objectAwaitResultReads_.
-            if (recordObjectRead && !sharingRead && resultTy->isPointerTy())
-                objectAwaitResultReads_.emplace_back(
-                    llvm::WeakTrackingVH(resPtr),
-                    llvm::WeakTrackingVH(result));
-            // #9543 lane D (§28.9 / §30.5, v0.361): the reader's own
-            // reference, taken before anything below can free the task
-            // (`freeTaskAfter`). The runtime retains iff the task itself
-            // holds a reference to a function-value result, and disowns the
-            // read otherwise (bz_task_share_fnval_result).
-            if (sharingRead) {
-                auto* shareFn = runtime_.declare("bz_task_share_fnval_result", ptrTy(),
-                                                 {ptrTy()});
-                llvm::Value* own = builder_.CreateCall(
-                    shareFn, {awaitedTask}, "await.result.own");
-                builder_.CreateStore(own, shareSlot);
-            }
+            result = builder_.CreateLoad(resultTy, resPtr, "await.result");
+        }
+        // fix #8743 (§28.9 / §30.5, v0.359): see objectAwaitResultReads_.
+        if (recordObjectRead && !sharingRead && resultTy->isPointerTy())
+            objectAwaitResultReads_.emplace_back(
+                llvm::WeakTrackingVH(resPtr),
+                llvm::WeakTrackingVH(result));
+        // #9543 lane D (§28.9 / §30.5, v0.361): the reader's own
+        // reference, taken before anything below can free the task
+        // (`freeTaskAfter`). The runtime retains iff the task itself
+        // holds a reference to a function-value result, and disowns the
+        // read otherwise (bz_task_share_fnval_result).
+        if (sharingRead) {
+            auto* shareFn = runtime_.declare("bz_task_share_fnval_result", ptrTy(),
+                                             {ptrTy()});
+            llvm::Value* own = builder_.CreateCall(
+                shareFn, {awaitedTask}, "await.result.own");
+            builder_.CreateStore(own, shareSlot);
         }
         // The result is loaded BY VALUE into the await site before the task is
         // freed below, so the value (and the task's freed result buffer) do not
@@ -7381,7 +7337,7 @@ void Emitter::emitAsyncDisposeAwaitAndFree(llvm::Value* obj,
                      /*deferTaskFree=*/false, /*freeOnFault=*/false,
                      /*onFault=*/emitPhysicalReclamation,
                      /*deferToScopeOnly=*/false, /*drainChainOnTake=*/false,
-                     /*resultBoxedTy=*/nullptr, faultTail);
+                     faultTail);
 
     emitPhysicalReclamation();
 }
@@ -7482,7 +7438,7 @@ void Emitter::emitRunTimeAsyncDisposeAwaitAndFree(
                      /*deferTaskFree=*/false, /*freeOnFault=*/false,
                      /*onFault=*/emitPhysicalReclamation,
                      /*deferToScopeOnly=*/false, /*drainChainOnTake=*/false,
-                     /*resultBoxedTy=*/nullptr, faultTail);
+                     faultTail);
     emitPhysicalReclamation();
     builder_.CreateBr(joinBB);
 

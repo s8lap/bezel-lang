@@ -3,6 +3,7 @@
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
+#include "codegen/LlvmBackend_ChannelItem.hpp"  // channelCellBytes
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
@@ -9538,9 +9539,11 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
 // The aggregate word is a POINTER to a fresh heap cell holding a copy of the
 // value — §30.14's value-type bullet verbatim:
 // "A sendable value crosses as a copy".
-// The three Send sites encode through `encodeChannelItemWord` and the
-// decode sites (TryReceive, the `await ch.Receive()` result, and the
-// `ReceiveAll()` drain) decode through `decodeChannelItemWord`.
+// The three Send sites encode through `encodeChannelItemWord`; TryReceive and
+// the `ReceiveAll()` drain decode through `decodeChannelItemWord`. The word
+// never leaves the channel in a task: the runtime completes a `Receive()` task
+// with the item's own bytes (fix #10923, `channel_complete_receive`), so its
+// result is read as that of any other `Task<T>`.
 //
 // THE CELL'S REFERENCES (fix #10880; §28.9 *Held while referenced*, §30.15,
 // v0.368). This is the one statement of the rule; every site named here
@@ -9576,16 +9579,18 @@ llvm::Value* Emitter::tryLowerArraySpanCall(const ast::CallExpr& call) {
 //       releases by the walk and frees the cell.
 //     * `TryReceive(out _)`: nothing receives the item, so the site calls
 //       `channelCellFreer` itself.
-//     * a delivered item (`TryReceive(out v)`, `await ch.Receive()`, the
-//       `ReceiveAll()` drain): `decodeChannelItemWord` frees the cell only.
-//       The references MOVE to the received value ("`Receive` produces it
-//       owned", §30.15). No receiver releases them yet, so a received item
-//       leaks its strings until every slot owns its references (#9543). It
-//       is never released twice and never read after a release.
-//     * a `Receive` abandoned or cancelled before an item reaches it holds
-//       no cell. One that was handed a cell gives the cell back to the
-//       channel whole (`bz_channel_receive_abandon`), references included.
-//       (The bound task of #10923 is not covered.)
+//     * a delivered item (`TryReceive(out v)`, a `Receive()` task, the
+//       `ReceiveAll()` drain): `decodeChannelItemWord`, or the runtime when
+//       it completes the task, frees the cell only. The references MOVE to
+//       the received value ("`Receive` produces it owned", §30.15), which is
+//       in the task's result until somebody reads it. No reader releases
+//       them yet, so a received item leaks its strings until every slot owns
+//       its references (#9543). It is never released twice and never read
+//       after a release.
+//     * a `Receive` task dropped before an item reaches it holds nothing.
+//       One that holds an item nobody read gives it back to the channel
+//       whole (`bz_channel_receive_abandon`), or, where its disposal does
+//       not give back, disposes it with the channel's `dispose_elem`.
 llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
                                             const sema::TypeRef* elemTy,
                                             const ast::Expr* itemExpr,
@@ -9611,13 +9616,10 @@ llvm::Value* Emitter::encodeChannelItemWord(llvm::Value* item,
     // property of the value actually being sent.
     if (sema::isAggregateChannelElement(elemTy)) {
         auto* allocFn = runtime_.declare("calloc", ptrTy(), {i64(), i64()});
-        // The DataLayout's ALLOC size, not `Type::getPrimitiveSizeInBits()`:
-        // for a STRUCT that intrinsic reports the size of the FIRST ELEMENT
-        // alone (8 bits for `{i32, i32}`), which under-allocated every cell to
-        // one byte and made the store below a heap-buffer-overflow.
-        uint64_t cellBytes = module_->getDataLayout().getTypeAllocSize(ity);
         llvm::Value* cell = builder_.CreateCall(
-            allocFn, {builder_.getInt64(1), builder_.getInt64(cellBytes)},
+            allocFn,
+            {builder_.getInt64(1), builder_.getInt64(channelCellBytes(
+                                       module_->getDataLayout(), ity))},
             prefix + ".cell");
         builder_.CreateStore(item, cell);
         // fix #10880: the cell takes its references (the rule above).

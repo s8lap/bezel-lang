@@ -16310,17 +16310,6 @@ private:
                                   const std::function<void()>& onFault = {},
                                   bool deferToScopeOnly = false,
                                   bool drainChainOnTake = false,
-                                  // #5305 / §30.14 (v0.313) / §30.15 /
-                                  // #5305-ff2: non-null exactly when the awaited
-                                  // result is a channel item WORD holding a
-                                  // cell pointer to an AGGREGATE element's copy
-                                  // — the element TypeRef T itself, so the decode
-                                  // below asks `sema::isAggregateChannelElement`
-                                  // about the very same T the encoder boxed for
-                                  // (rather than loading `resultTy` bytes out of
-                                  // the result buffer). See
-                                  // decodeChannelItemWord.
-                                  const sema::TypeRef* resultBoxedTy = nullptr,
                                   // fix #7629 + #7630 (v0.350): when set, the
                                   // `await.fault` block ends with this (it takes
                                   // the re-raised exception object and must
@@ -16331,18 +16320,15 @@ private:
                                   const std::function<void(llvm::Value*)>&
                                       faultTail = {});
 
-    // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the element TypeRef T of a
-    // call `ch.<member>(…)` on a `Channel<T>` whose element T is an AGGREGATE
-    // value type, or nullptr; `member` is `Receive` or `ReceiveAll`. Defined
-    // in LlvmBackend_Async.cpp beside lowerAwait.
-    const sema::TypeRef* channelAggregateItemTy(const ast::Expr* e,
-                                                std::string_view member);
+    // The element type T of an `await for` source `ch.ReceiveAll()` whose T is an
+    // AGGREGATE value type (the loop variable is unboxed from its item cell), or
+    // nullptr. Defined in LlvmBackend_Async.cpp beside lowerAwait.
+    const sema::TypeRef* drainedAggregateItemTy(const ast::Expr* source);
 
     // #5305 / §30.14 (v0.313) / §30.15 / #5305-ff2: the channel ITEM-WORD codec
     // — one encode and one decode shared by all three Send sites, the
-    // TryReceive decode, the `await ch.Receive()` result decode and the
-    // `ReceiveAll()` drain, so no two can drift. `elemTy` is the channel's
-    // ELEMENT type T; BOTH halves gate the aggregate case on
+    // TryReceive decode and the `ReceiveAll()` drain, so no two can drift.
+    // `elemTy` is the channel's ELEMENT type T; BOTH halves gate the aggregate case on
     // `sema::isAggregateChannelElement(elemTy)`, never on the lowered LLVM
     // type, so the encode and decode decisions are made from one predicate
     // over one TypeRef. See the definition comments in LlvmBackend_Calls3.cpp.

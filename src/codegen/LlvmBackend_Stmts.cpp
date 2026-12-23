@@ -17661,7 +17661,7 @@ bool Emitter::lowerAwaitFor(const ast::ForStmt& fs) {
     // gates on `sema::isAggregateChannelElement(T)` — the same predicate on
     // the same T the encoder boxed for.
     if (const sema::TypeRef* drainElemTy =
-            channelAggregateItemTy(fs.iterable.get(), "ReceiveAll")) {
+            drainedAggregateItemTy(fs.iterable.get())) {
         auto* cellTy = llvm::FunctionType::get(ptrTy(), {ptrTy()}, false);
         llvm::Value* cell =
             builder_.CreateCall(cellTy, curFnPtr, {enumObj2}, "afor.boxed.ptr");

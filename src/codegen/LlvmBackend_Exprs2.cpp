@@ -1,6 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
+#include "codegen/LlvmBackend_ChannelItem.hpp"  // channelCellBytes
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IdentityCall.hpp"  // fix #10764: the ONE identity-call rule (the escape walk + the `with` store)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
@@ -12966,11 +12967,19 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // disposer for this element type: `channelCellFreer`, which
                 // gives up the string references the cell holds and frees the
                 // cell (fix #10880; the rule is at `encodeChannelItemWord`).
-                // A received item's cell is freed by the decoder, and its
-                // references move to the receiver, so the two obligations
+                // A received item's cell is freed when it is delivered, and
+                // its references move to the receiver, so the two obligations
                 // never overlap.
-                if (sema::isAggregateChannelElement(chElemTy))
+                //
+                // fix #10923 (§30.3, §30.15): the runtime also learns the
+                // cell's size, so that it completes a `Receive()` task with
+                // the item itself. 0: the item is the queue word.
+                llvm::Value* cellBytes = builder_.getInt64(0);
+                if (sema::isAggregateChannelElement(chElemTy)) {
                     dispArg = channelCellFreer(chElemTy);
+                    cellBytes = builder_.getInt64(channelCellBytes(
+                        module_->getDataLayout(), lowerTypeRef(chElemTy)));
+                }
                 // fix #5304 / stdlib §6.9 / §28.11 / §28.9: a string element's
                 // RuntimeManaged policy (owningFamily=true falls through to Value
                 // with null disposer) means elementDisposerArg returns null, so the
@@ -13010,8 +13019,9 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     }
                 }
                 auto* allocFn = runtime_.declare("bz_channel_new", ptrTy(),
-                                                 {ptrTy(), i64()});
-                return builder_.CreateCall(allocFn, {dispArg, capArg}, "ch.new");
+                                                 {ptrTy(), i64(), i64()});
+                return builder_.CreateCall(allocFn, {dispArg, capArg, cellBytes},
+                                           "ch.new");
             }
             // §6.2 / issue #647: new Mutex() — allocate via bz_mutex_new.
             // Mutex is a non-recursive POSIX mutex with refcounted core.
