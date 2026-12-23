@@ -16,9 +16,11 @@
 #include "sema/Sendability.hpp"
 
 #include <functional>
-#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "ast/Node.hpp"
 #include "common/OwnershipFacts.hpp"  // §35.12 (#2045): classifyChoiceType
@@ -177,68 +179,6 @@ bool isBorrowedReferenceComponent(const TypeRef* rt) {
     return rt->declaration->kind == ast::TypeDeclKind::Class ||
            rt->declaration->kind == ast::TypeDeclKind::Interface;
 }
-
-// §30.14's value-type rule at ONE component — a record's field or an inline
-// array's element. Its two conditions "are independent and neither implies the
-// other": the component is no borrow of an object the origin domain owns, and
-// its own type is sendable. Every kind of component is judged; a kind this
-// file does not know is not sendable (#10879).
-bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
-                            ClassesUnderTest& underTest) {
-    return !isBorrowedReferenceComponent(rt) &&
-           isSendableType(rt, ctx, underTest);
-}
-
-// How deep the walk is in records and choices held by value in each other. A
-// record or choice that contains itself by value has no size and is refused at
-// its declaration (§9, §35.1), but a sendability question can come first, and
-// for `choice C Some(b: Box<C>)` or a generic one that grows its argument
-// (`G<Box<T>>` inside `G<T>`) it has no end. Past the cap the answer is "not
-// sendable". The declaration alone cannot key the guard:
-// `Box<Box<Klass>>` meets `Box` twice and must be walked twice.
-class ValueNesting {
-public:
-    ValueNesting() { ++depth_; }
-    ~ValueNesting() { --depth_; }
-    ValueNesting(const ValueNesting&) = delete;
-    ValueNesting& operator=(const ValueNesting&) = delete;
-    bool tooDeep() const { return depth_ > kMaxDepth; }
-
-private:
-    static constexpr int kMaxDepth = 64;
-    static thread_local int depth_;
-};
-thread_local int ValueNesting::depth_ = 0;
-
-// One class entered into `underTest` for the time its rules are checked, or
-// the `answer` that needs no check: "sendable" for a class type that is already
-// under test, and "not sendable" past a cap on one class at ever new type
-// arguments (`P<T>` owning a `P<Box<T>>`), which §14.6 refuses.
-class ClassUnderTest {
-public:
-    ClassUnderTest(const TypeRef* rt, ClassesUnderTest& underTest)
-        : underTest_(underTest) {
-        int instantiations = 0;
-        for (const TypeRef* t : underTest) {
-            if (t->declaration != rt->declaration) continue;
-            // Every type here is written at one instantiation, so two
-            // built-in arguments are told apart by name.
-            if (Resolver::typeRefEqualSameScope(t, rt)) answer = true;
-            ++instantiations;
-        }
-        if (!answer && instantiations > kMaxInstantiations) answer = false;
-        underTest_.push_back(rt);
-    }
-    ~ClassUnderTest() { underTest_.pop_back(); }
-    ClassUnderTest(const ClassUnderTest&) = delete;
-    ClassUnderTest& operator=(const ClassUnderTest&) = delete;
-
-    std::optional<bool> answer;
-
-private:
-    static constexpr int kMaxInstantiations = 64;
-    ClassesUnderTest& underTest_;
-};
 
 // fix #10115 (stdlib §4.19 / spec §30.14, v0.361): does the TypeRef name the
 // BUILT-IN `FrozenArray<T>` — and not a USER-declared `class FrozenArray<T>`
@@ -435,10 +375,218 @@ bool forEachInheritedStorageMember(
     return true;
 }
 
-}  // namespace
+// ── The types under test ──────────────────────────────────────────────────
 
-bool isSendableType(const TypeRef* rt, SemaContext& ctx,
-                    ClassesUnderTest& underTest) {
+// Does `t`, written in `decl`, mention a type parameter of `decl`?
+bool mentionsTypeParameter(const TypeRef* t, const TypeSymbol* decl) {
+    if (!t) return false;
+    if (t->kind == TypeRef::Kind::Named && !t->declaration &&
+        t->genericArgs.empty()) {
+        if (t->isResolvedTypeParam()) return true;
+        for (const Symbol* gp : decl->genericParams)
+            if (gp && gp->name == t->headName()) return true;
+        return false;
+    }
+    for (const TypeRef* arg : t->genericArgs)
+        if (mentionsTypeParameter(arg, decl)) return true;
+    for (const auto& p : t->funcParams)
+        if (mentionsTypeParameter(p.type, decl)) return true;
+    return mentionsTypeParameter(t->arrayElement, decl) ||
+           mentionsTypeParameter(t->funcReturn, decl);
+}
+
+// The declared types that `t` names, at any depth.
+void collectDeclaredMentions(const TypeRef* t,
+                             std::vector<const TypeRef*>& out) {
+    if (!t) return;
+    if (t->kind == TypeRef::Kind::Named && t->declaration) out.push_back(t);
+    for (const TypeRef* arg : t->genericArgs) collectDeclaredMentions(arg, out);
+    collectDeclaredMentions(t->arrayElement, out);
+}
+
+// The declared types that the components of `decl` (its storage, its case
+// payloads, its bases) name, as they are written.
+std::vector<const TypeRef*> componentMentions(const TypeSymbol* decl,
+                                              SemaContext& ctx) {
+    std::vector<const TypeRef*> out;
+    forEachStorageMember(decl, nullptr, ctx, [&](const StorageMember& sm) {
+        collectDeclaredMentions(sm.type, out);
+        return true;
+    });
+    for (const ChoiceCaseSymbol* ccs : choiceCasesOf(decl)) {
+        if (!ccs || !ccs->caseDecl) continue;
+        for (const auto& pf : ccs->caseDecl->payload)
+            collectDeclaredMentions(
+                common::substitutedChoicePayloadType(pf, decl, nullptr, ctx),
+                out);
+    }
+    for (const TypeRef* base : decl->baseTypeRefs)
+        collectDeclaredMentions(base, out);
+    return out;
+}
+
+// §14.6 *Bounded instantiation closure*, read over the components of `root`:
+// on a cycle back to `root`, does every mention pass each type argument as a
+// bare type parameter or a closed type? Where it does, the cycle reaches
+// finitely many instantiations. Where it does not (`P<T>` owning a
+// `P<Box<T>>`), §14.6 refuses the declaration.
+bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx) {
+    struct Edge {
+        const TypeSymbol* from;
+        const TypeRef* to;
+    };
+    std::unordered_map<const TypeSymbol*, std::vector<Edge>> edgesInto;
+    std::unordered_set<const TypeSymbol*> seen{root};
+    std::vector<const TypeSymbol*> work{root};
+    while (!work.empty()) {
+        const TypeSymbol* decl = work.back();
+        work.pop_back();
+        for (const TypeRef* to : componentMentions(decl, ctx)) {
+            edgesInto[to->declaration].push_back({decl, to});
+            if (seen.insert(to->declaration).second)
+                work.push_back(to->declaration);
+        }
+    }
+    // Backwards from `root`: every edge met lies on a cycle through it.
+    std::unordered_set<const TypeSymbol*> onCycle{root};
+    work.push_back(root);
+    while (!work.empty()) {
+        const TypeSymbol* decl = work.back();
+        work.pop_back();
+        for (const Edge& e : edgesInto[decl]) {
+            for (const TypeRef* arg : e.to->genericArgs) {
+                const bool bareParameter =
+                    arg && !arg->nullable && !arg->declaration &&
+                    arg->genericArgs.empty() &&
+                    arg->kind == TypeRef::Kind::Named;
+                if (!bareParameter && mentionsTypeParameter(arg, e.from))
+                    return false;
+            }
+            if (onCycle.insert(e.from).second) work.push_back(e.from);
+        }
+    }
+    return true;
+}
+
+// §30.14: "the property is evaluated coinductively (assume the types under
+// test sendable, then check the rules)". The declared types that one question
+// has met, each at its type arguments: `P<Klass>` met while `P<int>` is under
+// test is another type, with rules of its own to check (#10928).
+//
+// A type stays here until the question is answered, so its rules are checked
+// once however many paths lead to it (#11091). That is sound because the
+// question is one conjunction: every type entered is a component the root
+// needs, and a rule that fails for any of them answers "not sendable" for the
+// whole question, on whichever path it was met. When all have passed, the set
+// justifies itself, which is what coinduction asks. An assumption is never an
+// answer: nothing here outlives the question.
+//
+// Coinduction is for classes, which refer to each other. A record or a choice
+// that is met again inside its own components contains itself by value; §9.7
+// and §35.1 refuse it, and it is not sendable.
+//
+// The set is finite for every program that §14.6 admits, whatever its size, so
+// the walk ends. A program that §14.6 refuses can be asked about before it is
+// refused. Its unbounded cycle must bring some declaration here at ever new
+// arguments, and that declaration is then asked for its bound. The number only
+// says when to ask; it decides nothing.
+class TypesUnderTest {
+public:
+    explicit TypesUnderTest(SemaContext& ctx) : ctx_(ctx) {}
+
+    enum class Step {
+        Assume,         // sendable, by assumption
+        CheckRulesNow,  // a value type met first: `checked` ends this step
+        Refuse,         // it contains itself by value, or §14.6 refuses it
+    };
+    Step meet(const TypeRef* rt) {
+        Instantiations& known = byDeclaration_[rt->declaration];
+        const std::size_t key = hashOfArguments(rt);
+        const auto [first, last] = known.equal_range(key);
+        for (auto it = first; it != last; ++it)
+            if (sameInstantiation(it->second, rt))
+                return beingChecked_.count(it->second) ? Step::Refuse
+                                                       : Step::Assume;
+        known.emplace(key, rt);
+        if (known.size() == kAskForTheBound &&
+            !instantiationsAreBounded(rt->declaration, ctx_))
+            return Step::Refuse;
+        if (rt->declaration->kind == ast::TypeDeclKind::Class) {
+            unchecked_.push_back(rt);
+            return Step::Assume;
+        }
+        beingChecked_.insert(rt);
+        return Step::CheckRulesNow;
+    }
+    void checked(const TypeRef* rt) { beingChecked_.erase(rt); }
+
+    // The next class whose rules are still to be checked, or null.
+    const TypeRef* takeUnchecked() {
+        if (unchecked_.empty()) return nullptr;
+        const TypeRef* rt = unchecked_.back();
+        unchecked_.pop_back();
+        return rt;
+    }
+
+private:
+    static constexpr std::size_t kAskForTheBound = 64;
+
+    using Instantiations = std::unordered_multimap<std::size_t, const TypeRef*>;
+
+    // Narrows the search; `sameInstantiation` decides.
+    static std::size_t hashOfArguments(const TypeRef* rt) {
+        std::size_t h = 0;
+        for (const TypeRef* arg : rt->genericArgs) {
+            h *= 31;
+            if (!arg) continue;
+            if (arg->kind == TypeRef::Kind::Primitive)
+                h += static_cast<std::size_t>(arg->primitive);
+            else if (arg->declaration)
+                h += std::hash<const TypeSymbol*>{}(arg->declaration);
+            else
+                h += std::hash<std::string_view>{}(arg->headName());
+        }
+        return h;
+    }
+
+    // Both are written at one instantiation, so two built-in arguments are
+    // told apart by name. An argument that did not resolve equals only itself.
+    static bool sameInstantiation(const TypeRef* a, const TypeRef* b) {
+        if (a->genericArgs.size() != b->genericArgs.size()) return false;
+        for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+            if (a->genericArgs[i] != b->genericArgs[i] &&
+                !Resolver::typeRefEqualSameScope(a->genericArgs[i],
+                                                 b->genericArgs[i]))
+                return false;
+        return true;
+    }
+
+    SemaContext& ctx_;
+    std::unordered_map<const TypeSymbol*, Instantiations> byDeclaration_;
+    std::vector<const TypeRef*> unchecked_;
+    std::unordered_set<const TypeRef*> beingChecked_;  // value types only
+};
+
+bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
+                       TypesUnderTest& underTest);
+bool componentsMeetSendableRules(const TypeRef* rt, SemaContext& ctx,
+                                 TypesUnderTest& underTest);
+
+// §30.14's value-type rule at ONE component — a record's field or an inline
+// array's element. Its two conditions "are independent and neither implies the
+// other": the component is no borrow of an object the origin domain owns, and
+// its own type is sendable. Every kind of component is judged; a kind this
+// file does not know is not sendable (#10879).
+bool valueComponentSendable(const TypeRef* rt, SemaContext& ctx,
+                            TypesUnderTest& underTest) {
+    return !isBorrowedReferenceComponent(rt) &&
+           sendableUnderTest(rt, ctx, underTest);
+}
+
+// Is `rt` sendable, given that the types under test are? A declared record,
+// choice or class joins them; every other type is answered here.
+bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
+                       TypesUnderTest& underTest) {
     if (!rt) return false;
     if (rt->kind == TypeRef::Kind::Error) return false;
 
@@ -576,7 +724,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // answer (the `FrozenArray` arm above) is read here — and the
                 // payload's element condition with it.
                 if (isBuiltinFrozenArray(T))
-                    return isSendableType(T, ctx, underTest);
+                    return sendableUnderTest(T, ctx, underTest);
                 // T must be in the compiler-known internally-synchronized set.
                 std::string_view tname = builtinTypeName(T);
                 if (tname == "Mutex")           return true;
@@ -596,7 +744,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // Sendable iff element type is sendable.
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
-                return isSendableType(rt->genericArgs[0], ctx, underTest);
+                return sendableUnderTest(rt->genericArgs[0], ctx, underTest);
             }
             if (bname == "OwningDictionary") {
                 // Both K and V must be sendable.
@@ -613,8 +761,9 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                     (K->declaration->kind == ast::TypeDeclKind::Class ||
                      K->declaration->kind == ast::TypeDeclKind::Interface))
                     return false;
-                return isSendableType(rt->genericArgs[0], ctx, underTest) &&
-                       isSendableType(rt->genericArgs[1], ctx, underTest);
+                return sendableUnderTest(rt->genericArgs[0], ctx,
+                                         underTest) &&
+                       sendableUnderTest(rt->genericArgs[1], ctx, underTest);
             }
 
             // stdlib §4.20 (#8472): "`Counter<K>` is sendable iff `K`'s
@@ -639,7 +788,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // A value-category key (record, enum, choice, ...): a
                 // sendable-value key is sendable.
                 if (K->kind == TypeRef::Kind::Named && K->declaration)
-                    return isSendableType(K, ctx, underTest);
+                    return sendableUnderTest(K, ctx, underTest);
                 return false;
             }
 
@@ -665,7 +814,8 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
                 // Class element: NOT sendable (array carries borrow slots).
                 if (isUserClass(elem)) return false;
                 // Record element: sendable iff not borrow-bearing.
-                if (isUserRecord(elem)) return isSendableType(elem, ctx, underTest);
+                if (isUserRecord(elem))
+                    return sendableUnderTest(elem, ctx, underTest);
                 return false;
             }
 
@@ -738,7 +888,7 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
             if (bname == "OwningBuffer") {
                 if (rt->genericArgs.empty() || !rt->genericArgs[0])
                     return false;
-                return isSendableType(rt->genericArgs[0], ctx, underTest);
+                return sendableUnderTest(rt->genericArgs[0], ctx, underTest);
             }
 
             // Other builtin types with no user TypeDecl: conservatively
@@ -763,243 +913,261 @@ bool isSendableType(const TypeRef* rt, SemaContext& ctx,
         // Enum: value type → sendable.
         if (decl->kind == ast::TypeDeclKind::Enum) return true;
 
-        // §35.12 (v0.200, #2045): a choice is sendable iff it is VALUE-LIKE
-        // AND every payload field's type is sendable; a sendable choice
-        // crosses as a copy. Borrow-bearing choices are never sendable
-        // (they carry origin-domain borrows); owning choices are not
-        // directly sendable (the §30.14 move-only exclusion, unchanged).
-        // The §35.4 classification already supplies the per-field
-        // transitivity (a value-like choice has no class/interface-typed
-        // payload and no move-only payload), so a value-like verdict
-        // leaves only the per-field sendable recursion over the (value-
-        // typed) payloads.
-        if (decl->kind == ast::TypeDeclKind::Choice) {
-            const ValueNesting nesting;
-            if (nesting.tooDeep()) return false;
-            auto verdict = common::classifyChoiceType(rt, ctx);
-            if (!verdict) return false;  // defensive — unresolved
-            if (*verdict != common::ChoiceClassification::ValueLike)
-                return false;  // borrow-bearing or owning → not sendable
-            // §35.12 / §2.8.2 clause 1 (#3144, family F9): this walk WAS
-            //
-            //     const auto* td = dynamic_cast<const ast::TypeDecl*>(decl->decl);
-            //     if (!td) return false;   // fail-safe: unbacked verdict
-            //
-            // — a deliberate fail-safe added earlier in this run, because an
-            // imported choice's case list did not cross the wire at all and the
-            // per-payload recursion below therefore could not run. It is now a
-            // REAL CHECK: `choiceCasesOf` reads the cases off the symbol, which
-            // both a local and an imported choice carry, so an imported
-            // value-like choice is examined payload by payload exactly as a
-            // local one is. The conservative default is gone because the fact it
-            // was standing in for is now available — which is the only good
-            // reason to remove one.
-            //
-            // The fail-safe direction is still covered, one layer up: a choice
-            // whose cases this compilation cannot see (a STALE pre-#3144
-            // dependency artifact) makes `classifyChoiceType` answer `nullopt`
-            // — §35.1 requires at least one case, so zero cases means "unknown",
-            // not "value-like with nothing in it" — and the `!verdict` guard
-            // above already returns NOT sendable for that. So this walk never
-            // runs on an empty case list.
-            const auto cases = choiceCasesOf(decl);
-
-            // §35.11 / §35.12 (v0.226, #2211): each payload is weighed at the
-            // choice's own instantiation (`Opt<int>` -> `int`), at any nesting
-            // depth.
-            for (const ChoiceCaseSymbol* ccs : cases) {
-                // fix #3144 (review nit N3): a case we cannot inspect must NOT
-                // be skipped. `continue` here reads "this case contributes no
-                // non-sendable payload" — a substantive claim about a case we
-                // did not look at, and the negative-list shape the audit names
-                // as one of its three failure modes. Unreachable today (both
-                // ChoiceCaseSymbol constructors set caseDecl), but the fail-safe
-                // one layer up at :369 was just REPLACED by a real check, so
-                // this is now the last line of defence. // per §35.12
-                if (!ccs->caseDecl) return false;
-                for (const auto& pf : ccs->caseDecl->payload) {
-                    if (!pf.type) continue;
-                    if (!isSendableType(common::substitutedChoicePayloadType(
-                                            pf, decl, rt, ctx),
-                                        ctx, underTest))
-                        return false;
-                }
-            }
-            return true;
-        }
-
         // Interface: NOT sendable ("no interface-typed fields" rule
         // means interface types themselves cannot be verified).
         if (decl->kind == ast::TypeDeclKind::Interface) return false;
 
-        // Record: §30.14, "a record is sendable iff it is not borrow-bearing
-        // and every field's type is sendable".
-        if (decl->kind == ast::TypeDeclKind::Record) {
-            // §2.8.2 clause 1 / §30.14 (#1824, #3152): §9.1 positional fields,
-            // body fields, and auto-properties (in a record, `public Name: T;`
-            // is an auto-property — semantically a field, so §30.14 checks it)
-            // all come from the one storage walk, for a locally declared and an
-            // IMPORTED record alike. An imported record has no ast::TypeDecl, so
-            // an AST field walk would see no fields and vacuously call it
-            // sendable — a borrow-bearing imported record would then satisfy the
-            // §30.15 Channel<T> element rule and cross a domain boundary: a data
-            // race (the sibling of the #1732 class-branch hole). A record cannot
-            // carry `owned` fields (§9.7), so the walk's isOwned bit is ignored
-            // here — `valueComponentSendable` rejects any class-typed field
-            // regardless.
-            const ValueNesting nesting;
-            if (nesting.tooDeep()) return false;
-            return forEachStorageMember(
-                decl, rt, ctx, [&](const StorageMember& sm) {
-                    return valueComponentSendable(sm.type, ctx, underTest);
-                });
-        }
-
-        // Class: sendable iff "transfer-closed" per §30.14.
-        if (decl->kind == ast::TypeDeclKind::Class) {
-            const ClassUnderTest entered(rt, underTest);
-            if (entered.answer) return *entered.answer;
-
-            // §30.14 rule 1 (v0.242, #3052), verbatim: "The class is `sealed`
-            // (§12.4); or it is `closed` and every class in its module-closed
-            // hierarchy is itself transfer-closed (then the whole closed
-            // hierarchy is sendable)." Through v0.241 the second arm was
-            // spelled `sealed abstract`; both spellings are accepted here so a
-            // program still carrying the retired pair keeps its verdict.
-            bool isSealed = false;
-            bool isAbstract = false;
-            for (auto mod : decl->modifiers) {
-                if (mod == "sealed") isSealed = true;
-                if (mod == "abstract") isAbstract = true;
-            }
-            const bool isClosed = typeIsClosed(decl);
-            if (!isSealed && !isClosed) return false;
-
-            if (isClosed || isAbstract) {
-                // `closed`: sendable iff every concrete subclass in the
-                // module is also sendable (coinductive over the closed hierarchy).
-                // Collect subclasses: scan all TypeSymbols in the module whose
-                // base-type chain includes this class.
-                // Implementation: walk all symbols in context and find those that
-                // have `decl` in their baseTypes chain.
-                bool allSendable = true;
-                for (const auto& sym : ctx.symbols()) {
-                    auto* sub = dynamic_cast<TypeSymbol*>(sym.get());
-                    if (!sub || sub == decl) continue;
-                    if (sub->kind != ast::TypeDeclKind::Class) continue;
-                    // Check if sub is a direct or indirect subclass of decl.
-                    bool isSubclass = false;
-                    // Simple: check baseTypes directly (direct subclasses only
-                    // for the `closed`-root case, since in Bezel a `closed`
-                    // hierarchy is always closed and shallow per §12.5).
-                    for (TypeSymbol* base : sub->baseTypes) {
-                        if (base == decl) { isSubclass = true; break; }
-                    }
-                    if (!isSubclass) continue;
-                    // This is a direct subclass: check sendability.
-                    auto* subTy = ctx.makeTypeRef();
-                    subTy->kind = TypeRef::Kind::Named;
-                    subTy->declaration = sub;
-                    if (!isSendableType(subTy, ctx, underTest)) {
-                        allSendable = false;
-                        break;
-                    }
-                }
-                return allSendable;
-            }
-
-            // Sealed (non-abstract) class: apply Rule 2 + Rule 3.
-            {
-                // Helper: check one TypeRef + owned modifier pair.
-                // Rule 2: class-typed fields must be `owned` AND the class sendable.
-                // Rule 3: no function, Object, or interface-typed fields.
-                auto checkField = [&](const TypeRef* ft, bool isOwned) -> bool {
-                    if (!ft) return true;
-                    if (ft->kind == TypeRef::Kind::Function) return false;
-                    if (ft->kind == TypeRef::Kind::Primitive &&
-                        ft->primitive == PrimitiveType::Object) return false;
-                    // Rule 2's "a sendable value type" at a stdlib record,
-                    // whose symbol's kind reads `Class` (#8591).
-                    if (isStdlibValueType(ft))
-                        return isSendableType(ft, ctx, underTest);
-                    if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
-                        ft->declaration->kind == ast::TypeDeclKind::Interface)
-                        return false;
-                    if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
-                        ft->declaration->kind == ast::TypeDeclKind::Class) {
-                        // Class field: must be owned AND the class must be sendable.
-                        if (!isOwned) return false;
-                        return isSendableType(ft, ctx, underTest);
-                    }
-                    // fix #10115 (stdlib §4.19 / §30.14 rule 3, v0.361): a
-                    // NON-`owned` `FrozenArray<T>`-typed field is a
-                    // back-reference — a borrow of an object the origin
-                    // domain owns — so the class is not transfer-closed
-                    // ("no non-`owned` class-typed fields other than
-                    // `Type`-typed ones"). A BUILT-IN class carries no
-                    // `TypeSymbol` in a type position, so the class test
-                    // above — which reads the `TypeSymbol` — cannot see it:
-                    // the NAME decides. (The general form of this test is
-                    // #10040's fix.) An `owned` `FrozenArray<T>` field is an
-                    // ownership TRANSFER of a sendable class type and is
-                    // admitted by rule 2 — the arm above answers for it.
-                    if (!isOwned && isBuiltinFrozenArray(ft))
-                        return false;
-                    return isSendableType(ft, ctx, underTest);
-                };
-
-                auto memberSendable = [&](const StorageMember& sm) -> bool {
-                    return checkField(sm.type, sm.isOwned);
-                };
-
-                // fix #5637 / s30_14_0007 (§30.14 / §12.4, v0.330): a class that
-                // derives from a builtin exception (§1) is not sendable: the builtin
-                // exception's inherited state is not stated as transfer-compatible,
-                // so the class FAILS the rule (verbatim: "and fails it otherwise").
-                // Walk the whole base chain; if any base is a builtin exception,
-                // the class is non-sendable.
-                {
-                    unsigned guard = 0;
-                    for (const TypeSymbol* p = decl; p && guard < 256u;
-                         ++guard) {
-                        if (!p->builtinExceptionBase.empty()) {
-                            return false;
-                        }
-                        // Advance to the next CLASS base.
-                        const TypeSymbol* next = nullptr;
-                        for (const TypeSymbol* b : p->baseTypes) {
-                            if (b && b->kind == ast::TypeDeclKind::Class) {
-                                next = b;
-                                break;
-                            }
-                        }
-                        p = next;
-                    }
-                }
-
-                // §2.8.2 clause 1 / §30.14 (#1732, #3152): own fields and
-                // auto-properties (in a class an auto-property is a
-                // PropertyDecl with bodyKind=Auto; §9.2 makes it storage, so
-                // §30.14 rule 2 covers it), from the ONE storage walk. An
-                // IMPORTED class has no ast::TypeDecl, so an AST walk sees no
-                // fields and would vacuously default it to sendable — that
-                // silently lets a non-sendable imported class (one with a
-                // non-owned class-typed / interface-typed field) cross a domain
-                // boundary: a data race.
-                if (!forEachStorageMember(decl, rt, ctx, memberSendable)) {
-                    return false;
-                }
-                // §30.14 rule 2's "including inherited fields": the same walk
-                // over the whole ancestor chain, imported or local.
-                if (!forEachInheritedStorageMember(decl, rt, ctx,
-                                                   memberSendable)) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        // Record, choice or class.
+        const TypesUnderTest::Step step = underTest.meet(rt);
+        if (step != TypesUnderTest::Step::CheckRulesNow)
+            return step == TypesUnderTest::Step::Assume;
+        const bool meetsRules =
+            componentsMeetSendableRules(rt, ctx, underTest);
+        underTest.checked(rt);
+        return meetsRules;
     }
     return false; // unknown kind
+}
+
+// §30.14's rules for one type under test, a declared record, choice or class.
+bool componentsMeetSendableRules(const TypeRef* rt, SemaContext& ctx,
+                                 TypesUnderTest& underTest) {
+    TypeSymbol* decl = rt->declaration;
+    // §35.12 (v0.200, #2045): a choice is sendable iff it is VALUE-LIKE
+    // AND every payload field's type is sendable; a sendable choice
+    // crosses as a copy. Borrow-bearing choices are never sendable
+    // (they carry origin-domain borrows); owning choices are not
+    // directly sendable (the §30.14 move-only exclusion, unchanged).
+    // The §35.4 classification already supplies the per-field
+    // transitivity (a value-like choice has no class/interface-typed
+    // payload and no move-only payload), so a value-like verdict
+    // leaves only the per-field sendable recursion over the (value-
+    // typed) payloads.
+    if (decl->kind == ast::TypeDeclKind::Choice) {
+        auto verdict = common::classifyChoiceType(rt, ctx);
+        if (!verdict) return false;  // defensive — unresolved
+        if (*verdict != common::ChoiceClassification::ValueLike)
+            return false;  // borrow-bearing or owning → not sendable
+        // §35.12 / §2.8.2 clause 1 (#3144, family F9): this walk WAS
+        //
+        //     const auto* td = dynamic_cast<const ast::TypeDecl*>(decl->decl);
+        //     if (!td) return false;   // fail-safe: unbacked verdict
+        //
+        // — a deliberate fail-safe added earlier in this run, because an
+        // imported choice's case list did not cross the wire at all and the
+        // per-payload recursion below therefore could not run. It is now a
+        // REAL CHECK: `choiceCasesOf` reads the cases off the symbol, which
+        // both a local and an imported choice carry, so an imported
+        // value-like choice is examined payload by payload exactly as a
+        // local one is. The conservative default is gone because the fact it
+        // was standing in for is now available — which is the only good
+        // reason to remove one.
+        //
+        // The fail-safe direction is still covered, one layer up: a choice
+        // whose cases this compilation cannot see (a STALE pre-#3144
+        // dependency artifact) makes `classifyChoiceType` answer `nullopt`
+        // — §35.1 requires at least one case, so zero cases means "unknown",
+        // not "value-like with nothing in it" — and the `!verdict` guard
+        // above already returns NOT sendable for that. So this walk never
+        // runs on an empty case list.
+        const auto cases = choiceCasesOf(decl);
+
+        // §35.11 / §35.12 (v0.226, #2211): each payload is weighed at the
+        // choice's own instantiation (`Opt<int>` -> `int`), at any nesting
+        // depth.
+        for (const ChoiceCaseSymbol* ccs : cases) {
+            // fix #3144 (review nit N3): a case we cannot inspect must NOT
+            // be skipped. `continue` here reads "this case contributes no
+            // non-sendable payload" — a substantive claim about a case we
+            // did not look at, and the negative-list shape the audit names
+            // as one of its three failure modes. Unreachable today (both
+            // ChoiceCaseSymbol constructors set caseDecl), but the fail-safe
+            // one layer up at :369 was just REPLACED by a real check, so
+            // this is now the last line of defence. // per §35.12
+            if (!ccs->caseDecl) return false;
+            for (const auto& pf : ccs->caseDecl->payload) {
+                if (!pf.type) continue;
+                if (!sendableUnderTest(common::substitutedChoicePayloadType(
+                                           pf, decl, rt, ctx),
+                                       ctx, underTest))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    // Record: §30.14, "a record is sendable iff it is not borrow-bearing
+    // and every field's type is sendable".
+    if (decl->kind == ast::TypeDeclKind::Record) {
+        // §2.8.2 clause 1 / §30.14 (#1824, #3152): §9.1 positional fields,
+        // body fields, and auto-properties (in a record, `public Name: T;`
+        // is an auto-property — semantically a field, so §30.14 checks it)
+        // all come from the one storage walk, for a locally declared and an
+        // IMPORTED record alike. An imported record has no ast::TypeDecl, so
+        // an AST field walk would see no fields and vacuously call it
+        // sendable — a borrow-bearing imported record would then satisfy the
+        // §30.15 Channel<T> element rule and cross a domain boundary: a data
+        // race (the sibling of the #1732 class-branch hole). A record cannot
+        // carry `owned` fields (§9.7), so the walk's isOwned bit is ignored
+        // here — `valueComponentSendable` rejects any class-typed field
+        // regardless.
+        return forEachStorageMember(
+            decl, rt, ctx, [&](const StorageMember& sm) {
+                return valueComponentSendable(sm.type, ctx, underTest);
+            });
+    }
+
+    // Class: sendable iff "transfer-closed" per §30.14.
+    if (decl->kind == ast::TypeDeclKind::Class) {
+        // §30.14 rule 1 (v0.242, #3052), verbatim: "The class is `sealed`
+        // (§12.4); or it is `closed` and every class in its module-closed
+        // hierarchy is itself transfer-closed (then the whole closed
+        // hierarchy is sendable)." Through v0.241 the second arm was
+        // spelled `sealed abstract`; both spellings are accepted here so a
+        // program still carrying the retired pair keeps its verdict.
+        bool isSealed = false;
+        bool isAbstract = false;
+        for (auto mod : decl->modifiers) {
+            if (mod == "sealed") isSealed = true;
+            if (mod == "abstract") isAbstract = true;
+        }
+        const bool isClosed = typeIsClosed(decl);
+        if (!isSealed && !isClosed) return false;
+
+        if (isClosed || isAbstract) {
+            // `closed`: sendable iff every concrete subclass in the
+            // module is also sendable (coinductive over the closed hierarchy).
+            // Collect subclasses: scan all TypeSymbols in the module whose
+            // base-type chain includes this class.
+            // Implementation: walk all symbols in context and find those that
+            // have `decl` in their baseTypes chain.
+            bool allSendable = true;
+            for (const auto& sym : ctx.symbols()) {
+                auto* sub = dynamic_cast<TypeSymbol*>(sym.get());
+                if (!sub || sub == decl) continue;
+                if (sub->kind != ast::TypeDeclKind::Class) continue;
+                // Check if sub is a direct or indirect subclass of decl.
+                bool isSubclass = false;
+                // Simple: check baseTypes directly (direct subclasses only
+                // for the `closed`-root case, since in Bezel a `closed`
+                // hierarchy is always closed and shallow per §12.5).
+                for (TypeSymbol* base : sub->baseTypes) {
+                    if (base == decl) { isSubclass = true; break; }
+                }
+                if (!isSubclass) continue;
+                // This is a direct subclass: check sendability.
+                auto* subTy = ctx.makeTypeRef();
+                subTy->kind = TypeRef::Kind::Named;
+                subTy->declaration = sub;
+                if (!sendableUnderTest(subTy, ctx, underTest)) {
+                    allSendable = false;
+                    break;
+                }
+            }
+            return allSendable;
+        }
+
+        // Sealed (non-abstract) class: apply Rule 2 + Rule 3.
+        {
+            // Helper: check one TypeRef + owned modifier pair.
+            // Rule 2: class-typed fields must be `owned` AND the class sendable.
+            // Rule 3: no function, Object, or interface-typed fields.
+            auto checkField = [&](const TypeRef* ft, bool isOwned) -> bool {
+                if (!ft) return true;
+                if (ft->kind == TypeRef::Kind::Function) return false;
+                if (ft->kind == TypeRef::Kind::Primitive &&
+                    ft->primitive == PrimitiveType::Object) return false;
+                // Rule 2's "a sendable value type" at a stdlib record,
+                // whose symbol's kind reads `Class` (#8591).
+                if (isStdlibValueType(ft))
+                    return sendableUnderTest(ft, ctx, underTest);
+                if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
+                    ft->declaration->kind == ast::TypeDeclKind::Interface)
+                    return false;
+                if (ft->kind == TypeRef::Kind::Named && ft->declaration &&
+                    ft->declaration->kind == ast::TypeDeclKind::Class) {
+                    // Class field: must be owned AND the class must be sendable.
+                    if (!isOwned) return false;
+                    return sendableUnderTest(ft, ctx, underTest);
+                }
+                // fix #10115 (stdlib §4.19 / §30.14 rule 3, v0.361): a
+                // NON-`owned` `FrozenArray<T>`-typed field is a
+                // back-reference — a borrow of an object the origin
+                // domain owns — so the class is not transfer-closed
+                // ("no non-`owned` class-typed fields other than
+                // `Type`-typed ones"). A BUILT-IN class carries no
+                // `TypeSymbol` in a type position, so the class test
+                // above — which reads the `TypeSymbol` — cannot see it:
+                // the NAME decides. (The general form of this test is
+                // #10040's fix.) An `owned` `FrozenArray<T>` field is an
+                // ownership TRANSFER of a sendable class type and is
+                // admitted by rule 2 — the arm above answers for it.
+                if (!isOwned && isBuiltinFrozenArray(ft))
+                    return false;
+                return sendableUnderTest(ft, ctx, underTest);
+            };
+
+            auto memberSendable = [&](const StorageMember& sm) -> bool {
+                return checkField(sm.type, sm.isOwned);
+            };
+
+            // fix #5637 / s30_14_0007 (§30.14 / §12.4, v0.330): a class that
+            // derives from a builtin exception (§1) is not sendable: the builtin
+            // exception's inherited state is not stated as transfer-compatible,
+            // so the class FAILS the rule (verbatim: "and fails it otherwise").
+            // Walk the whole base chain; if any base is a builtin exception,
+            // the class is non-sendable.
+            {
+                unsigned guard = 0;
+                for (const TypeSymbol* p = decl; p && guard < 256u;
+                     ++guard) {
+                    if (!p->builtinExceptionBase.empty()) {
+                        return false;
+                    }
+                    // Advance to the next CLASS base.
+                    const TypeSymbol* next = nullptr;
+                    for (const TypeSymbol* b : p->baseTypes) {
+                        if (b && b->kind == ast::TypeDeclKind::Class) {
+                            next = b;
+                            break;
+                        }
+                    }
+                    p = next;
+                }
+            }
+
+            // §2.8.2 clause 1 / §30.14 (#1732, #3152): own fields and
+            // auto-properties (in a class an auto-property is a
+            // PropertyDecl with bodyKind=Auto; §9.2 makes it storage, so
+            // §30.14 rule 2 covers it), from the ONE storage walk. An
+            // IMPORTED class has no ast::TypeDecl, so an AST walk sees no
+            // fields and would vacuously default it to sendable — that
+            // silently lets a non-sendable imported class (one with a
+            // non-owned class-typed / interface-typed field) cross a domain
+            // boundary: a data race.
+            if (!forEachStorageMember(decl, rt, ctx, memberSendable)) {
+                return false;
+            }
+            // §30.14 rule 2's "including inherited fields": the same walk
+            // over the whole ancestor chain, imported or local.
+            if (!forEachInheritedStorageMember(decl, rt, ctx,
+                                               memberSendable)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false; // unknown kind
+}
+
+}  // namespace
+
+bool isSendableType(const TypeRef* rt, SemaContext& ctx) {
+    TypesUnderTest underTest(ctx);
+    if (!sendableUnderTest(rt, ctx, underTest)) return false;
+    while (const TypeRef* next = underTest.takeUnchecked())
+        if (!componentsMeetSendableRules(next, ctx, underTest)) return false;
+    return true;
 }
 
 // ── §14.2 (v0.201 sharpened §3.6 rule 4, #2059) component-path walker ──────
