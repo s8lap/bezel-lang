@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 12.1
 //! title: a plain `set` does not override `set(owned)`
-//! rule: Each accessor has the visibility of the one it overrides (§13.6), and `set(owned)`
-//!   overrides `set(owned)` only (§23.3).
+//! rule: the form of the setter matches: a plain `set` and a `set(owned)` do not override each
+//!   other
 //! cites: 12.1, 23.3
 //! expect: reject
 //! diagnostic: owned
@@ -32,7 +32,7 @@ end Ignoring;
 
 public class Program
   public static method Main()
-    using var s := new Ignoring();
+    using var s: Slot := new Ignoring();
     s.Held := new Item();
   end Main;
 end Program;

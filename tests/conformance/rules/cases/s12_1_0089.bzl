@@ -2,8 +2,7 @@
 //! doc: spec
 //! section: 12.1
 //! title: an override may not widen the visibility of a protected setter
-//! rule: Each accessor has the visibility of the one it overrides (§13.6), and `set(owned)`
-//!   overrides `set(owned)` only (§23.3).
+//! rule: Each accessor has the visibility of the one it overrides (§13.6)
 //! cites: 12.1, 13.6
 //! expect: reject
 //! diagnostic: visib

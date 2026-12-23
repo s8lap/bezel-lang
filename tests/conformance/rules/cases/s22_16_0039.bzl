@@ -24,8 +24,9 @@ public class Program
   public static async method Main(): Task
     using var s := new Store();
     Console.WriteLine(await s.Load(3));
+    var zero := 0;
     try
-      using var t := s.Load(0);
+      using var t := s.Load(zero);
       Console.WriteLine("no violation at the call");
     catch
       ContractViolationException => Console.WriteLine("violation")

@@ -10,7 +10,7 @@
 module Conf;
 
 public class Table
-  private _values: Array<int> := [1, 2, 3];
+  private owned _values: Array<int> := [1, 2, 3];
   private _name: string := "t";
 
   public virtual property [i: int]: int
