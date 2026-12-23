@@ -30,6 +30,9 @@ mode = os.environ.get("STUB_MODE", "green")
 if mode == "red":
     print("check_stub: ROSE")
     sys.exit(1)
+if mode.startswith("exit"):
+    print("check_stub: did not measure")
+    sys.exit(int(mode[4:]))
 if mode == "hang":
     time.sleep(120)
 if mode == "slow":
@@ -201,6 +204,20 @@ class RatchetSweepReuse(unittest.TestCase):
         self.env['BEZEL_ANYTHING'] = '1'
         self.assert_green(self.sweep(), 2, False)
 
+    def test_another_compiler_behind_the_same_clang_runs(self):
+        """ccache is the clang++ in PATH: its file says nothing about clang."""
+        tools = self.repo.parent / 'tools'
+        tools.mkdir()
+        says = self.repo.parent / 'says'
+        (tools / 'clang++').write_text('#!/bin/sh\ncat "%s"\n' % says)
+        (tools / 'clang++').chmod(0o755)
+        self.env['PATH'] = '%s:%s' % (tools, self.env['PATH'])
+        says.write_text('clang version 23\nInstalledDir: /one\n')
+        self.sweep()
+        self.assert_green(self.sweep(), 1, True)
+        says.write_text('clang version 23\nInstalledDir: /two\n')
+        self.assert_green(self.sweep(), 2, False)
+
     def test_a_damaged_or_old_entry_runs(self):
         self.sweep()
         entry = self.stored()[0]
@@ -229,6 +246,29 @@ class RatchetSweepReuse(unittest.TestCase):
         self.assertEqual(self.sweep('--fresh', mode='red').returncode, 1)
         self.assertEqual(self.stored(), [])
         self.assertEqual(self.sweep(mode='red').returncode, 1)
+
+    def test_a_red_that_cannot_be_written_leaves_no_pass(self):
+        # As when the store fails while the sweep runs: the call of `red` is lost.
+        script = self.repo / 'scripts' / 'ratchet_sweep.sh'
+        text = script.read_text()
+        self.assertEqual(text.count('"$STORE" red '), 1)
+        script.write_text(text.replace('"$STORE" red ', '/nonexistent red '))
+        self.commit('a store that loses the RED')
+        self.sweep()
+        self.assertEqual(len(self.stored()), 1)
+        result = self.sweep('--fresh', mode='red')
+        self.assertEqual((result.returncode, self.runs()), (1, 2), result.stderr)
+        self.assertEqual(self.stored(), [])
+
+    def test_a_checker_that_did_not_measure_does_not_bar_the_state(self):
+        for i, code in enumerate(('124', '137', '2')):
+            with self.subTest(code=code):
+                self.write_bezelc('state %s' % code)
+                result = self.sweep(mode='exit' + code)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('1 of 1 RED', result.stdout)
+                self.assert_green(self.sweep(), 3 * i + 2 - i, False)
+                self.assert_green(self.sweep(), 3 * i + 2 - i, True)
 
     def test_a_tree_edited_and_restored_during_the_sweep_is_not_stored(self):
         result = self.sweep(mode='touch-and-restore')
@@ -272,6 +312,12 @@ class RatchetSweepReuse(unittest.TestCase):
         calls = [l for l in (SCRIPTS / 'pregate.sh').read_text().splitlines()
                  if 'ratchet_sweep.sh' in l and not l.lstrip().startswith('#')]
         self.assertEqual(calls, ['run_bg ratchets scripts/ratchet_sweep.sh --fresh'])
+
+    def test_the_runbook_sweeps_fresh_before_a_gate(self):
+        text = (SCRIPTS.parent / 'docs/ops/coordinator-runbook.md').read_text()
+        for words in ('Run **`scripts/ratchet_sweep.sh%s`**',
+                      're-run `scripts/ratchet_sweep.sh%s` before the gate'):
+            self.assertTrue(words % ' --fresh' in text and words % '' not in text, words)
 
 
 if __name__ == '__main__':

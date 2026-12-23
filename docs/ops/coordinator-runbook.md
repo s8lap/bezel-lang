@@ -1716,7 +1716,7 @@ follow-up (deliver it with `scripts/lane_dispatch.sh --resume <session-id>`).
    list from the gate; do not hardcode it.** A hardcoded six-item list drifted out of
    date and silently omitted `check_toolchain_skip_surface`, which the gate treats as
    a `CYCLE FAILURE` — a ~50 min cycle would have burned on a known-fail:
-   Run **`scripts/ratchet_sweep.sh`**, which derives the list from the gate and
+   Run **`scripts/ratchet_sweep.sh --fresh`**, which derives the list from the gate and
    fails closed if it derives none. Equivalent by hand (never a hardcoded list):
    ```sh
    for s in $(grep -oE 'scripts/check_[a-z_]+\.py' scripts/gate_full_cycle.sh | sort -u); do
@@ -1772,7 +1772,7 @@ follow-up (deliver it with `scripts/lane_dispatch.sh --resume <session-id>`).
    from one bucket to another — `check_src_citations.py` alone greps every `§`
    in `src/` and fails the cycle on one that resolves nowhere. "Comment-only"
    means token-identical, not byte-identical. After **any** `src/` edit, comment
-   or not, re-run `scripts/ratchet_sweep.sh` before the gate.
+   or not, re-run `scripts/ratchet_sweep.sh --fresh` before the gate.
    ⚠ **Re-run the sweep after EVERY pick, on the staging tip** — not once at
    the end, and not on the lane's own tree. A pick is not safe until the sweep
    is green on the tip it landed on; a sweep run in the lane's worktree is the

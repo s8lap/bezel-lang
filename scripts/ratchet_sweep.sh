@@ -32,7 +32,8 @@
 # REUSE. A sweep that was all PASS on a clean tree is stored, and a later sweep
 # of the SAME state prints that table and marks its summary line "reused".
 # scripts/ratchet_sweep_store.py holds the key and the rules; whenever it is in
-# doubt the sweep runs. A RED is never stored. Two sweeps of one state do not run
+# doubt the sweep runs. A RED is never stored, and a finding bars its state from
+# the store; a checker that did not measure (timeout, refusal) does not. Two sweeps of one state do not run
 # side by side: the second waits for the first. scripts/pregate.sh passes
 # --fresh, and so must anything else that decides whether a gate may start.
 set -uo pipefail
@@ -105,9 +106,12 @@ if [ -n "$REUSED" ]; then
   CHECKS_TO_RUN=()
 else
   CHECKS_TO_RUN=("${CHECKS[@]}")
+  # Before the run: a RED that cannot be written later must not leave a PASS.
+  [ -z "$KEY" ] || python3 "$STORE" drop "$KEY" 9>&-
 fi
 
 red=0
+findings=0
 for s in "${CHECKS_TO_RUN[@]}"; do
   name="$(basename "$s" .py)"
   rc=0
@@ -116,6 +120,9 @@ for s in "${CHECKS_TO_RUN[@]}"; do
     printf '%-42s FAIL\n' "$name"
     printf '%s\n' "$out" | tail -6 | sed 's/^/      | /'
     red=$((red + 1))
+    # 124 and 137: the time limit or a kill. 2: this repository's "refused to
+    # measure". RED all the same, but no finding about this state.
+    case "$rc" in 124|137|2) ;; *) findings=$((findings + 1)) ;; esac
     continue
   fi
   # #10365: a verdict line that names NO tree cannot be traced to one, and a
@@ -139,6 +146,7 @@ for s in "${CHECKS_TO_RUN[@]}"; do
     printf '      | %s printed NO ratchet identity: its verdict names no tree,\n' "$name"
     printf '      | so it cannot be traced to one (#10365). Give it the identity.\n'
     red=$((red + 1))
+    findings=$((findings + 1))
     continue
   fi
   [ "$QUIET" -eq 1 ] || printf '%-42s PASS\n' "$name"
@@ -175,7 +183,7 @@ if [ "$red" -eq 0 ]; then
   fi
   echo "ratchet_sweep: ${#CHECKS[@]}/${#CHECKS[@]} PASS$RATCHET_IDENT${REUSED:+ reused: $REUSED}"
 else
-  [ -z "$KEY" ] || python3 "$STORE" red "$KEY" 9>&-
+  [ -z "$KEY" ] || [ "$findings" -eq 0 ] || python3 "$STORE" red "$KEY" 9>&-
   echo "ratchet_sweep: $red of ${#CHECKS[@]} RED — do NOT launch a gate$RATCHET_IDENT"
 fi
 exit $(( red == 0 ? 0 : 1 ))

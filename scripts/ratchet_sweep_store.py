@@ -22,7 +22,9 @@ WHAT THE KEY COVERS, and which checker makes it necessary:
     (check_dangling_capture);
   * the ignore rules outside the tree (check_lit_sources_not_ignored);
   * the installed system packages (the rpm database's stamp), and the
-    identity of the tools the checkers start: clang++, python3, git, bash;
+    identity of the tools the checkers start: clang++, python3, git, bash.
+    `clang++` may be ccache, which looks the compiler up in the rest of PATH, so
+    what `clang++ --version` answers (version and directory) is keyed too;
   * the environment variables that can change a checker or a tool.
 
 WHAT SWITCHES IT OFF:
@@ -36,9 +38,13 @@ WHAT SWITCHES IT OFF:
   * a system without the rpm database (nothing else names the headers and
     libraries clang reads).
 
-A RED: the sweep calls `red`, which drops the stored result and marks the key.
-A marked key is never served and never stored again, so a checker that fails
-once in two runs keeps being run.
+A sweep that is going to run drops the stored result first, so a RED that cannot
+be written (a full or read-only disk) leaves no PASS behind.
+
+A finding: the sweep calls `red`, which marks the key.  A marked key is never
+served and never stored again, so a checker that fails once in two runs keeps
+being run.  A checker that did not measure (a timeout, a refusal) is no finding:
+the sweep is RED, and nothing is stored or marked.
 
 Commands (REPO is an absolute path; every one recomputes the key itself, so a
 tree that moved between two calls is noticed):
@@ -50,7 +56,8 @@ tree that moved between two calls is noticed):
                                  exit 2: the state is no longer KEY's
   put REPO KEY START_NS SECONDS CHECK...
                                  store a green sweep that began at START_NS
-  red KEY                        a checker was RED under KEY
+  drop KEY                       forget the stored result, before a sweep runs
+  red KEY                        a checker had a finding under KEY
 """
 
 import hashlib
@@ -115,6 +122,16 @@ def stamp(path):
     st = os.stat(path)
     return '%s size=%d mtime=%d ino=%d' % (
         os.path.realpath(path), st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+def compiler_version():
+    """What the clang++ in PATH says it is, through ccache too."""
+    if not shutil.which('clang++'):
+        return 'absent'
+    r = subprocess.run(['clang++', '--version'], capture_output=True)
+    if r.returncode:
+        raise NoReuse('clang++ --version failed')
+    return repr(r.stdout)
 
 
 def require_clean(repo):
@@ -187,6 +204,7 @@ def components(repo):
     for tool in TOOLS:
         path = shutil.which(tool)
         out.append('tool.%s=%s' % (tool, stamp(path) if path else 'absent'))
+    out.append('clang++ --version=' + compiler_version())
     out.append('python=' + sys.version.replace('\n', ' '))
     out += ['env.%s=%s' % (k, v) for k, v in sorted(os.environ.items())
             if ENV_RE.match(k)]
@@ -299,19 +317,24 @@ def cmd_put(repo, key, start_ns, seconds, *checks):
     return 0
 
 
-def cmd_red(key):
-    # The stored result goes first: a full disk may refuse the mark.
+def cmd_drop(key):
     try:
         os.unlink(entry_path(key))
     except FileNotFoundError:
         pass
+    return 0
+
+
+def cmd_red(key):
+    # The stored result goes first: a full disk may refuse the mark.
+    cmd_drop(key)
     with open(red_path(key), 'w', encoding='utf-8'):
         pass
     return 0
 
 
 COMMANDS = {'key': (cmd_key, 1), 'get': (cmd_get, 2), 'put': (cmd_put, 4),
-            'red': (cmd_red, 1)}
+            'drop': (cmd_drop, 1), 'red': (cmd_red, 1)}
 
 
 def main(argv):
@@ -320,7 +343,7 @@ def main(argv):
         return 2
     name, args = argv[0], argv[1:]
     if name in ('get', 'put') and not KEY_RE.match(args[1]) \
-            or name == 'red' and not KEY_RE.match(args[0]):
+            or name in ('drop', 'red') and not KEY_RE.match(args[0]):
         print('ratchet_sweep_store: not a key', file=sys.stderr)
         return 2
     try:
