@@ -121,7 +121,7 @@ spec	14.2	Constraints	7	15	522	44	0	234	0	244	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	178	0	0	72	0	106	covered
-spec	14.6	Recursive instantiation	4	1	5	1	0	3	0	1	covered
+spec	14.6	Recursive instantiation	4	1	7	1	0	5	0	1	covered
 spec	15	Arrays	0	0	0	0	0	0	0	0	n/a
 spec	15.1	Inline arrays	12	4	30	0	0	20	0	10	covered
 spec	15.1.1	Owning inline arrays	3	1	8	0	0	2	0	6	covered
@@ -293,7 +293,7 @@ spec	30.10	Standard library task helpers	11	0	25	1	0	7	0	17	covered
 spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	1	0	26	0	0	14	0	12	covered
 spec	30.12	Thread synchronization	1	1	14	3	0	6	0	5	covered
 spec	30.13	Runtime model	0	0	7	0	0	0	0	7	covered
-spec	30.14	Multiple domains and sendable types	0	1	58	10	0	17	0	31	covered
+spec	30.14	Multiple domains and sendable types	0	1	64	10	0	20	0	34	covered
 spec	30.15	Channels	5	0	25	0	0	1	0	24	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
 spec	31.1	Throwing	2	1	58	1	0	33	0	24	covered
@@ -330,7 +330,7 @@ spec	33.5	Resolution	1	1	4	0	0	2	0	2	covered
 spec	33.6	Example	0	0	0	0	0	0	0	0	n/a
 spec	34	Comments and Documentation	2	0	8	7	0	0	0	1	covered
 spec	35	Choices	0	1	2	1	0	1	0	0	covered
-spec	35.1	Declaration	5	1	15	2	0	12	0	1	covered
+spec	35.1	Declaration	5	1	16	2	0	13	0	1	covered
 spec	35.2	Members	4	1	12	3	0	6	0	3	covered
 spec	35.3	Construction and payload ownership	2	0	50	3	0	24	0	23	covered
 spec	35.4	The classification	8	5	30	2	1	7	0	20	covered
@@ -341,7 +341,7 @@ spec	35.8	Boxing and interfaces	3	1	23	1	0	16	0	6	covered
 spec	35.9	Nullable C?	0	0	2	0	0	0	0	2	covered
 spec	35.10	default, with, and the small surface	2	1	6	0	0	4	0	2	covered
 spec	35.11	Generics	0	0	4	0	0	2	0	2	covered
-spec	35.12	Sendability	0	1	9	0	0	8	0	1	covered
+spec	35.12	Sendability	0	1	20	0	0	15	0	5	covered
 spec	35.13	FFI and serialization	0	0	1	0	0	1	0	0	covered
 stdlib	1	Conventions	19	0	13	0	0	3	0	10	covered
 stdlib	2	System (auto-imported)	0	0	0	0	0	0	0	0	n/a
