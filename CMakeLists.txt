@@ -585,6 +585,10 @@ if(BEZEL_CORE_PCH AND NOT BEZEL_STATIC_RELEASE)
     check_cxx_compiler_flag("-Xclang -fno-pch-timestamp" BEZEL_HAS_FNO_PCH_TIMESTAMP)
     if(BEZEL_HAS_FNO_PCH_TIMESTAMP)
         bezel_core_pch(codegen codegen/LlvmBackend_impl.hpp "codegen/LlvmBackend[^/]*\\.cpp$")
+        # The excluded sources do not include SemaContext.hpp.
+        bezel_core_pch(sema sema/SemaContext.hpp
+            "src/(sema|ownership|module)/|common/(DisposalKind|OwnershipFacts)|driver/Driver|codegen/(ExprQueries|TypeInstantiator|WitnessResolver)"
+            "(ConstFold|IfaceBound|TypeChecker|OwnershipChecker|ModuleMetadata)\\.cpp$")
     endif()
 endif()
 

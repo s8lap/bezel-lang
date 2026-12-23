@@ -80,8 +80,9 @@ function(bezel_pch_per_tree owner)
 endfunction()
 
 # Precompiles <header> (its path below src/) for those sources of bezel_core
-# that match <source regex>. Give it a header that all of these sources include:
-# they are then recompiled exactly when they would be without the PCH.
+# that match <source regex> and not the optional <exclude regex>. Choose sources
+# that all include the header: they are then recompiled exactly when they would
+# be without the PCH.
 #
 # The sources stay sources of bezel_core, so their object paths, which the
 # gate's staleness check reads, do not change. Their compile commands name the
@@ -107,6 +108,9 @@ function(bezel_core_pch name header source_regex)
 
     get_target_property(sources bezel_core SOURCES)
     list(FILTER sources INCLUDE REGEX "${source_regex}")
+    if(ARGC GREATER 3)
+        list(FILTER sources EXCLUDE REGEX "${ARGV3}")
+    endif()
     set(pch ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${owner}.dir/cmake_pch.hxx)
     set_property(SOURCE ${sources} APPEND PROPERTY OBJECT_DEPENDS ${pch}.pch)
     set_property(SOURCE ${sources} APPEND_STRING PROPERTY COMPILE_FLAGS

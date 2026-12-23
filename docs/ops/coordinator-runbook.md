@@ -30,9 +30,10 @@ The configure auto-detects accelerators (CMakeLists.txt): **ccache**, the
 **mold** linker (falls back to lld), **`-gsplit-dwarf`** (debug info out of the
 link), the **shared `libLLVM`** (linked as one `.so`, not static components —
 keeps binaries small and links near-instant; the in-process JIT is unaffected),
-a **PCH** of the heavy LLVM/std headers for the test target, and one of
-`LlvmBackend_impl.hpp` for the code generator (`BEZEL_CORE_PCH`, off in the static
-release; it saves about 30 % of a rebuild after a change of that header). Build with
+a **PCH** of the heavy LLVM/std headers for the test target, one of
+`LlvmBackend_impl.hpp` for the code generator and one of `SemaContext.hpp` for sema and
+ownership (`BEZEL_CORE_PCH`, off in the static release; the first saves about 30 % of a
+rebuild after a change of its header). Build with
 plenty of parallelism — the machine is many-core and each TU peaks well under
 the build cage's memory budget: pass `-j16` (or use `cmake --build --preset
 default`, which sets jobs); the bundled scripts default to `-j16`. A clean build
@@ -1294,10 +1295,10 @@ not free, whatever its claim row says.
    clean-but-unmerged trees and never reaps them; the cases above are done by hand, or by
    the reaper's newer modes once they land.
    **PCH files.** Each tree holds one PCH per precompiled header of `bezel_core` (89 MB for
-   the code generator's), never a second version: a rebuild overwrites it, and it goes with
-   `build/`. To take back only them from idle trees (procs = 0), delete
+   the code generator's, 35 MB for sema's), never a second version: a rebuild overwrites
+   it, and it goes with `build/`. To take back only them from idle trees (procs = 0), delete
    `<wt>/build/CMakeFiles/bezel_*_pch.dir/cmake_pch.hxx.pch`. The next build there compiles
-   the PCH again (about 8 CPU seconds) and takes its users from ccache.
+   them again (about 8 and 4 CPU seconds) and takes their users from ccache.
 4. **Orphan build trees and scratch.** Run `scripts/gc_scratch.sh --builds --root`
    (`--apply`), which removes `/mnt/fast/lane-builds/*` with no worktree once it has been idle
    24 h, and quarantines old root scratch. A fresher orphan tree is removed by hand.
