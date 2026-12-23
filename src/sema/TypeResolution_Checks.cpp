@@ -9138,14 +9138,54 @@ bool Resolver::overrideFillsSlot(MethodSymbol* over, MethodSymbol* slot) {
     return true;
 }
 
-// True when `t` lists a built-in class or interface whose members the resolver
-// cannot enumerate. A built-in exception class is not one: its surface is
-// listed (§31, `builtinExceptionSurfaceMemberOf`), and checked by name.
-static bool hasUnlistedBuiltinBase(const TypeSymbol* t) {
-    for (const TypeRef* b : nonSymbolBaseRefsOf(t))
-        if (!common::isBuiltinExceptionName(baseLeafName(b))) return true;
-    return false;
-}
+// fix #10931 (§12.1, v0.376): the member NAMES a BUILT-IN base declares.
+//
+// The §12.1 refusal ("an `override` matches exactly one virtual member")
+// needs the NEGATIVE "no base declares a member of that name". A BUILT-IN
+// base carries no `TypeSymbol`, so its member list is not readable off the
+// symbol graph — but the STANDARD LIBRARY'S OWN DECLARATIONS are, and the
+// house already keeps them:
+//
+//   * a built-in INTERFACE head — `kBuiltinIfaceMembers`
+//     (sema/BuiltinIfaceMembers.hpp), the standard library's own list of the
+//     members each built-in interface declares, closed over the standard
+//     library's own extension edges (`collectBuiltinIfaceMembers`);
+//   * a built-in CLASS — `builtinAbstractSurface` below, the standard
+//     library's own listing of the members the classes stdlib §1's
+//     Extensibility row opens to inheritance declare.
+//
+// So the negative IS establishable for both families, and the blanket
+// exemption this replaces is not needed: a name a built-in base declares is
+// admitted BY NAME, and every other name is refused. That is the whole
+// difference between "the base's member list is unknown" and "the base
+// declares no member of that name" — the exemption read the first as the
+// second, and so admitted every name under a built-in base.
+//
+// The two exceptions are the two CAPABILITY heads the table leaves out on
+// purpose (`ISerializable` / `IDeserializable` — stdlib §2.14: the table's
+// own note says the OBLIGATION is theirs, answered by §9.8's synthesis, and
+// their DECLARED names are not in the table) and a head the table does not
+// carry at all (`IEqualityComparer`, stdlib §4.8). Both are read where the
+// collector reads them.
+//
+// A THIRD case leaves the negative unestablishable: a base the symbol graph
+// cannot NAME — a PRIMITIVE ALIAS (`string`, §3.4) resolves to no symbol at
+// all. The house's own contract for that list (Symbol.hpp's
+// `nonSymbolBaseRefsOf`) is that a non-`Named` entry makes the closure
+// INCOMPLETE, and that is how the collector reads it too.
+//
+// A built-in EXCEPTION class is not one of the two families above: its
+// surface is listed (§31.4, `builtinExceptionSurfaceMemberOf`) and checked by
+// name on its own path, and the only VIRTUAL member the §31.4 hierarchy adds
+// is `ToString` — an `override` of `Object.ToString` — which the
+// `isObjectInheritedMemberName` arm already admits.
+//
+// The RETURN VALUE is the "the negative is establishable" answer: FALSE when
+// a built-in base's member list is not known (a built-in class this table
+// does not cover), and then the caller keeps the previous behaviour rather
+// than refusing a name the base may well declare.
+static bool collectBuiltinBaseMemberNames(
+    const TypeSymbol* t, std::unordered_set<std::string_view>& out);
 
 // fix #10838 (§11.2, v0.363): the member NAMES an ancestor INTERFACE
 // declares. §11.2's matching rule is satisfied by a `public` member of the
@@ -9298,18 +9338,28 @@ void Resolver::checkHidingAndOverride() {
         //    declare (§11.2's matching rule: a `public` member of the
         //    implementing class satisfies an interface member, and the
         //    `override` spelling of that member is admitted);
-        //  * `hasUnseenBaseMembers` — a base whose member list the resolver
-        //    cannot read: a built-in class or interface with no TypeSymbol
-        //    (`Stream`, `TextReader`, `IEnumerable<T>`, …). The NEGATIVE
-        //    ("the base declares no member of that name") cannot be
-        //    established for those, and the check below does not fire there.
+        //  * `builtinBaseMemberNames` — the names a BUILT-IN base declares
+        //    (fix #10931: a built-in class or interface with no TypeSymbol —
+        //    `Stream`, `TextReader`, `IEnumerable<T>`, …). The standard
+        //    library's own member list for each of them is readable, so the
+        //    NEGATIVE ("the base declares no member of that name") IS
+        //    establishable for them, and the check below fires on every name
+        //    the built-in base does not declare.
         //    fix #10848: an IMPORTED class is not one of them (the artifact
         //    carries every member an `override` can target, the hidden virtual
         //    slots included, §2.8.2), and neither is a built-in exception
         //    class (`builtinExceptionSurfaceMemberOf` lists its surface).
         std::unordered_set<std::string_view> interfaceMemberNames;
         std::unordered_set<TypeSymbol*> visitedInterfaces;
-        bool hasUnseenBaseMembers = hasUnlistedBuiltinBase(t);
+        // fix #10931 (§12.1, v0.376): the names the BUILT-IN bases declare —
+        // the standard library's own member lists, read through
+        // `collectBuiltinBaseMemberNames`. The boolean beside it is the
+        // "the negative is NOT establishable" answer: TRUE only for a built-in
+        // base whose member list this compiler does not know, where the
+        // previous behaviour (no refusal) is kept.
+        std::unordered_set<std::string_view> builtinBaseMemberNames;
+        bool hasUnseenBaseMembers =
+            !collectBuiltinBaseMemberNames(t, builtinBaseMemberNames);
         bool hasImportedAncestor = false;
         // §12.2 (v0.181, #1562): operator declarations are covered by the
         // no-hiding rule PER OPERATOR TOKEN — a derived class may not declare an
@@ -9366,7 +9416,8 @@ void Resolver::checkHidingAndOverride() {
         while (i < frontier.size()) {
             TypeSymbol* cur = frontier[i++];
             if (!seen.insert(cur).second) continue;
-            if (hasUnlistedBuiltinBase(cur)) hasUnseenBaseMembers = true;
+            if (!collectBuiltinBaseMemberNames(cur, builtinBaseMemberNames))
+                hasUnseenBaseMembers = true;
             if (ctx_.isImported(cur)) hasImportedAncestor = true;
             // fix #10838 (§11.2, v0.363): an ancestor class's own INTERFACES
             // declare members too, and the derived class inherits the
@@ -9597,8 +9648,9 @@ void Resolver::checkHidingAndOverride() {
             //    `GetHashCode`, `ToString`, `GetType`, `ReferenceEquals`);
             //  * the BUILT-IN exception base declares it (§31.4 — that
             //    surface has its own §31.4 diagnostic below);
-            //  * a built-in class or interface with no member list the resolver
-            //    can read may declare it (`hasUnseenBaseMembers`).
+            //  * a BUILT-IN class or interface declares it
+            //    (`builtinBaseMemberNames` — the standard library's own
+            //    member list for each built-in base, read by fix #10931).
             // In every other case the base classes declare no member of that
             // name, and the declaration is refused.
             //
@@ -9608,17 +9660,19 @@ void Resolver::checkHidingAndOverride() {
                 overrideRuleApplies &&
                 !nestedBases && !hasUnseenBaseMembers &&
                 !interfaceMemberNames.count(ms->name) &&
+                !builtinBaseMemberNames.count(ms->name) &&
                 !isObjectInheritedMemberName(ms->name) &&
                 (builtinExcBase.empty() ||
                  builtinExceptionSurfaceMemberOf(builtinExcBase, ms->name) ==
                      BuiltinExcMember::None)) {
                 ctx_.diagnostics().report(
                     Severity::Error, ms->declLoc,
-                    std::string("`override ") + std::string(ms->name) +
+                    std::string("`override ") + diagnosticMemberName(ms) +
                     "` matches no virtual member: no base class declares a "
                     + std::string(hasImportedAncestor ? "visible " : "") +
-                    "member named `" + std::string(ms->name) +
-                    "`, and `override` requires one (\xC2\xA7""12.1)");
+                    "member named `" + diagnosticMemberName(ms) +
+                    "`, and `override` requires one (in class `" +
+                    std::string(t->name) + "`, \xC2\xA7""12.1)");
                 continue;
             }
             if (it == baseMembers.end() && !nestedBases) {
@@ -10108,6 +10162,39 @@ struct BuiltinAbstractSurface {
     // a head's closure can reach the same member name through more than one
     // edge.
     std::vector<std::pair<std::string_view, std::string_view>> pureProperties;
+    // fix #10931 (§12.1, v0.376): the OVERRIDE POINTS a built-in class
+    // declares that §12.5's obligation does NOT carry — the members an
+    // `override` in a user subclass may target, beyond the ABSTRACT ones the
+    // table above lists. §12.5's obligation is about the abstract members
+    // only; §12.1's own question ("an `override` matches exactly one virtual
+    // member") is about the VIRTUAL ones, and a built-in class carries no
+    // symbol graph — so this list is the standard library's OWN account of
+    // them.
+    //
+    // Three grounds carry entries here:
+    //  * stdlib §7.1: "`ReadAsync`/`WriteAsync` are `virtual` with a base
+    //    default that delegates to the synchronous `Read`/`Write`" — the two
+    //    members of `Stream` that are virtual without being obligations.
+    //  * stdlib §7.4: "`TextReader` has no concrete subclass in this
+    //    library: its one instance is `Console.In` (§2.1), and its members,
+    //    `ReadToEnd` among them, are the base contract the concrete readers
+    //    of accepted proposal 0006 (#1433) implement" — so `ReadToEnd` is an
+    //    override point of `TextReader`.
+    //  * proposal 0006 item 4 (accepted): the concrete `StreamWriter`'s sync
+    //    contract is "Write(string)/Write(char)/WriteLine()/
+    //    WriteLine(string) ... Flush — inherited/overridden", so `WriteLine`
+    //    is an override point of `TextWriter`.
+    //
+    // The standard library's own text is the only exclusion, and it names
+    // one: §7.1's "The span overloads `Read(Span<byte>)`/
+    // `Write(ReadOnlySpan<byte>)` and the `ReadAll`/`ReadAllAsync`
+    // conveniences are fixed base implementations over the windowed/async
+    // forms — not override points". `ReadAll` / `ReadAllAsync` carry names
+    // of their own, so they are absent here by the document's own account;
+    // the two span overloads share the NAME of the windowed forms, and a
+    // NAME set cannot tell the two apart (the same limitation the interface
+    // path has — see the table's own note above).
+    std::vector<std::string_view> overridePoints;
 };
 
 static bool builtinAbstractSurface(std::string_view cls,
@@ -10117,6 +10204,15 @@ static bool builtinAbstractSurface(std::string_view cls,
         // int, -1 at EOF) and `public abstract method ReadLine(): string?;`
         // (null at EOF).
         out.methods = {{"Read", 0}, {"ReadLine", 0}};
+        // fix #10931 (§12.1, v0.376): stdlib §7.4's own sentence — "its
+        // members, `ReadToEnd` among them, are the base contract the concrete
+        // readers of accepted proposal 0006 (#1433) implement" — makes
+        // `ReadToEnd` an override point of `TextReader` (proposal 0006 item 4
+        // lists it among the members the concrete `StreamReader`
+        // "inherited/overridden"). It is NOT an obligation: §12.5's check is
+        // about the abstract members only, and the concrete `StreamReader`
+        // of the proposal overrides it.
+        out.overridePoints = {"ReadToEnd"};
         return true;
     }
     if (cls == "TextWriter") {
@@ -10124,6 +10220,12 @@ static bool builtinAbstractSurface(std::string_view cls,
         // `public abstract method Write(value: char);` and
         // `public abstract method Flush();`.
         out.methods = {{"Write", 1}, {"Write", 1}, {"Flush", 0}};
+        // fix #10931 (§12.1, v0.376): proposal 0006 item 4's concrete
+        // `StreamWriter` lists "`WriteLine()`/`WriteLine(string)` ... Flush —
+        // inherited/overridden" among the sync contract it takes from
+        // `TextWriter`, so `WriteLine` is an override point of `TextWriter`.
+        // Not an obligation (§12.5 is about the abstract members only).
+        out.overridePoints = {"WriteLine"};
         return true;
     }
     if (cls == "Stream") {
@@ -10134,6 +10236,15 @@ static bool builtinAbstractSurface(std::string_view cls,
         out.methods = {{"Read", 3}, {"Write", 3}, {"Flush", 0}, {"Seek", 2}};
         out.properties = {"CanRead", "CanWrite", "CanSeek", "Length",
                           "Position"};
+        // fix #10931 (§12.1, v0.376): stdlib §7.1's own *Override points*
+        // paragraph — "`ReadAsync`/`WriteAsync` are `virtual` with a base
+        // default that delegates to the synchronous `Read`/`Write`" — the two
+        // members of `Stream` that are override points without being §12.5
+        // obligations. The same paragraph calls the span overloads and the
+        // `ReadAll` / `ReadAllAsync` conveniences "fixed base
+        // implementations ... not override points", so those names are absent
+        // here by the document's own account.
+        out.overridePoints = {"ReadAsync", "WriteAsync"};
         return true;
     }
     if (cls == "Encoding") {
@@ -10146,6 +10257,117 @@ static bool builtinAbstractSurface(std::string_view cls,
         return true;
     }
     return false;
+}
+
+// fix #10931 (§12.1, v0.376): the member NAMES a BUILT-IN base declares.
+//
+// (the contract is at the forward declaration above)
+//
+// A BUILT-IN INTERFACE head contributes the standard library's own member
+// list for that head, closed over the standard library's own extension edges
+// — the same table and the same closure the §14.2 BOUND walk reads (fix
+// #10533's `collectBuiltinIfaceMembers`). Every member the head declares is
+// an OVERRIDE POINT: §11.2's matching rule is satisfied by a `public` member
+// of the implementing class, and the `override` spelling of that member is
+// admitted (the compiler accepts it and the member satisfies the interface),
+// so a name the head declares is NOT a name the base types lack.
+//
+// The `.this` name is in the table for an INDEXER (§23.4: "An indexer is a
+// property whose name is replaced by `[parameters]`"), and the symbol's own
+// name for an indexer is the house-wide ".this"
+// (src/sema/SymbolCollection.cpp) — so an indexer override is admitted by
+// the same name the user-interface path admits it by.
+//
+// A BUILT-IN CLASS contributes the standard library's own listing of the
+// members an `override` in a user subclass may target — the abstract ones
+// (`builtinAbstractSurface`'s own table) and the override points that carry
+// no §12.5 obligation (its `overridePoints`).
+static bool collectBuiltinBaseMemberNames(
+    const TypeSymbol* t, std::unordered_set<std::string_view>& out) {
+    bool complete = true;
+    for (const TypeRef* b : nonSymbolBaseRefsOf(t)) {
+        if (!b) {
+            complete = false;
+            continue;
+        }
+        if (b->kind != TypeRef::Kind::Named) {
+            // A base the symbol graph cannot NAME: a PRIMITIVE ALIAS (`string`
+            // — §3.4) resolves to no symbol at all, so it lands in neither
+            // `baseTypes` nor the non-symbol list as a `Named` entry. The
+            // house's own contract for this list (Symbol.hpp's
+            // `nonSymbolBaseRefsOf`) is that "both callers already treat a
+            // non-`Named` entry as 'closure incomplete'" — so the member list
+            // of that base is UNKNOWN here, the negative cannot be
+            // established, and the caller keeps the previous behaviour.
+            complete = false;
+            continue;
+        }
+        if (b->declaration) continue;
+        const std::string_view head = namedTypeSimpleName(b);
+        if (head.empty()) {
+            complete = false;
+            continue;
+        }
+        // A built-in EXCEPTION class contributes nothing here: its §31.4
+        // surface is checked by name on its own path
+        // (`builtinExceptionSurfaceMemberOf`), and the only VIRTUAL member the
+        // hierarchy adds is `ToString` — an `override` of `Object.ToString` —
+        // which `isObjectInheritedMemberName` admits.
+        if (common::isBuiltinExceptionName(head)) continue;
+        if (common::isBuiltinInterfaceHead(head)) {
+            std::vector<CollectedBuiltinIfaceMember> members;
+            collectBuiltinIfaceMembers(head, b->genericArgs, members);
+            if (members.empty()) {
+                // The head's member list is NOT in the house's own table
+                // (`kBuiltinIfaceMembers`) — and the table's own note says why
+                // two heads are absent from it: "THE TWO CAPABILITY HEADS ARE
+                // NOT HERE. `ISerializable` and `IDeserializable` are answered
+                // by their OWN arm of the shared predicate (fix #10531), where
+                // the standard library SYNTHESIZES the member for a type that
+                // DECLARES the conformance (spec §9.8) — so no member is
+                // required of the conforming type there." The OBLIGATION is
+                // theirs; the NAMES they DECLARE are not, and §12.1's
+                // question is about the names.
+                //
+                // stdlib §2.14: `public interface ISerializable` declares
+                // `method Serialize(s: ISerializer);` — the one member, and
+                // so an `override Serialize` matches it (§11.2 admits the
+                // `override` spelling of an interface member).
+                if (head == "ISerializable") {
+                    out.insert("Serialize");
+                    continue;
+                }
+                // stdlib §2.14: `public interface IDeserializable` declares NO
+                // member — "The reconstruction entry point is a static
+                // factory; see the note below on why this is recognized by
+                // name rather than declared as an interface method in this
+                // version" (§2.15). So the negative holds: no name is declared,
+                // and an `override` of any name matches no virtual member.
+                if (head == "IDeserializable") continue;
+                // A head the table does not carry at all (`IEqualityComparer`,
+                // stdlib §4.8; the retired `IReadOnlySpan`, stdlib §4.16): its
+                // member list is UNKNOWN here, so the negative cannot be
+                // established, and the caller keeps the previous behaviour
+                // (no refusal under this base).
+                complete = false;
+                continue;
+            }
+            for (const CollectedBuiltinIfaceMember& m : members)
+                if (m.member) out.insert(m.member->member);
+            continue;
+        }
+        BuiltinAbstractSurface surf;
+        if (!builtinAbstractSurface(head, surf)) {
+            // A built-in class this table does not cover: the negative cannot
+            // be established, so the caller keeps the previous behaviour.
+            complete = false;
+            continue;
+        }
+        for (const auto& m : surf.methods) out.insert(m.first);
+        for (std::string_view p : surf.properties) out.insert(p);
+        for (std::string_view v : surf.overridePoints) out.insert(v);
+    }
+    return complete;
 }
 
 // fix #10541 (§12.5 / §14.2 rule 1 / §26.5 rule 1 / stdlib §4.12 / §4.13 /
