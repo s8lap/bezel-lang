@@ -16,6 +16,7 @@
 #include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
 #include "sema/TypeBoundConformance.hpp"  // builtinIfaceMethodWitness
+#include "sema/WithFamily.hpp"  // fix #11172: builtinRecordComponent — §9.5 the built-in records' DECLARED components
 #include "sema/ConstFold.hpp"  // fix #7271: §17.14 constant folding for the radix argument (§5.1)
 #include "llvm/Demangle/Demangle.h"  // #9543 P0.4: the census names an arm by its node class
 #include "common/AwaitScan.hpp"  // narrow #10762: forEachSyncSubExpr — the full expression's ref/out-named locals
@@ -7620,6 +7621,207 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     builder_.CreateZExt(hasVal, nullablePrimHasValTy()), {0u});
                 res = builder_.CreateInsertValue(res, fieldVal, {1u});
                 return res;
+            }
+        }
+        // fix #11172 (§7.5 / §7.2 / §9.5 / §31.4, v0.370): the `?.` MEMBER
+        // read over a BUILT-IN RECORD's DECLARED COMPONENT — the §31.4
+        // `ExceptionInfo`'s `TypeName` / `Message` / `StackTrace`, and every
+        // other built-in record the compiler models without a user TypeDecl.
+        //
+        // THE DEFECT (issue #11172). A built-in RECORD carries no user TypeDecl
+        // (§9.5's table: the compiler models the built-in types without one), so
+        // the `?.` member read had no arm for it: the USER-record arm is gated
+        // on the receiver's DECLARATION (a built-in record has none), the
+        // DictionaryEntry arm is that ONE record's own, and the general arm at
+        // the end of the block expects a POINTER receiver (a nullable VALUE is
+        // the tagged `{i8 hasValue; T}` carrier, §7.2). So the access lowered
+        // to NOTHING: the enclosing statement emitted nothing at all (the
+        // #3079 backstop: "the argument of this `Console.WriteLine` failed to
+        // lower to a value, so the whole statement emits nothing — not even
+        // the line terminator"), a local degraded to a zero-initialised slot
+        // and read `null` (#2434), and an interpolation hole rendered "null"
+        // (#1386) — where §7.5 requires the component. MEASURED on the base
+        // (r30-c1 b23f33eb4): `Console.WriteLine(a?.Message ?? "none")` over a
+        // PRESENT `ExceptionInfo?` printed nothing (exit 0), `var m :=
+        // a?.Message;` read `null` where the component is "M", and
+        // `$"{a?.TypeName}/{a?.Message}/{a?.StackTrace}"` printed
+        // "null/null/null".
+        //
+        // THE RULE. §7.5 (v0.370): "`x?.M` returns null if `x` is null;
+        // otherwise it performs the access. The result type is always
+        // nullable", and §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M`
+        // does." So the member is read through the `.` spelling's OWN
+        // lowering — over a synthetic `.` node whose target is a pinned
+        // placeholder carrying the carrier's PAYLOAD (the #6681 / #6024
+        // pattern the `?.` arms use), typed as the receiver's NON-nullable
+        // type, the value the access meets on the path where it runs — and the
+        // result is the §7.5 nullable of the member's DECLARED type.
+        //
+        // The receiver is the tagged `{i8 hasValue; T}` carrier (§7.2 — a
+        // nullable VALUE type; §17.4 — `ExceptionInfo?` is one; #2763's
+        // `isNullableValueStructBuiltinTy` puts the built-in value-struct
+        // records in the value-STRUCT family), so the null test is the
+        // carrier's TAG and the member is read off the carrier's PAYLOAD.
+        //
+        // The member set is the compiler's OWN table of a built-in record's
+        // DECLARED components (`sema::builtinRecordComponent` — §9.5's table,
+        // the same one the §9.5 `with` copy reads), so the arm admits exactly
+        // the components the `.` spelling declares, and a record the compiler
+        // models with a user TypeDecl (a USER record) keeps the ordinary
+        // record arm.
+        //
+        // The span records (stdlib §3.3 / §4.14 / §4.15) are NOT in that table,
+        // and they never reach the arm: sema's own `resolveNullCondMember` does
+        // not TYPE a span's `?.` node (the node's type is null), so the read
+        // is a SEMANTIC gap, not a codegen one (filed separately).
+        //
+        // WHY THE ARM IS INLINE HERE (and not a method of its own): it is the
+        // family of the DictionaryEntry and JsonOptions arms above — the same
+        // lowering, over a pinned placeholder, over the `.` twin — and it
+        // needs the state of the function body being lowered (the builder,
+        // the context, the pinned-value map), which is `Emitter`'s own.
+        {
+            const sema::TypeRef* ncBRecRcvTy = ctx_.exprType(*nm->target);
+            const sema::TypeRef* ncBRecResTy = ctx_.exprType(e);
+            // The receiver is a BUILT-IN RECORD — a record the spec / stdlib
+            // declares and the compiler models WITHOUT a user TypeDecl (§9.5's
+            // table). A USER record carries a declaration and is the record
+            // arm's.
+            // The member is one of that record's DECLARED COMPONENTS (§9.5's
+            // table — the compiler's own authority on what a built-in record
+            // declares). A member the table does not declare is not this arm's
+            // (a METHOD member is the §27.6 method REFERENCE's; a computed
+            // member is the property arm's).
+            if (ncBRecRcvTy && ncBRecResTy &&
+                sema::isBuiltinRecordTypeRef(ncBRecRcvTy) &&
+                sema::builtinRecordComponent(
+                    sema::builtinRecordName(ncBRecRcvTy), nm->member)) {
+                // From here the shape is THIS arm's: the receiver is lowered
+                // ONCE, and the block must NOT go on to the next arm (which
+                // would lower the receiver a second time — §7.5 evaluates the
+                // receiver once).
+                //
+                // The §7.5 result's representation, decided BEFORE any block is
+                // opened so an unrecognised shape returns with the CFG
+                // untouched (the #3079 backstop then reports it loudly).
+                //   * a REFERENCE-typed component (`string`) — a nullable
+                //     reference is a plain pointer whose null IS the null value
+                //     (§8.3), so the result is that pointer;
+                //   * a VALUE-typed component (`int`) — the tagged
+                //     `{i8 hasValue; T}` carrier (§7.2).
+                const bool ncBRecResIsValue = isNullableValueTy(ncBRecResTy);
+                llvm::Type* ncBRecResLlvm =
+                    ncBRecResIsValue
+                        ? static_cast<llvm::Type*>(
+                              nullableValueStructTy(ncBRecResTy))
+                        : static_cast<llvm::Type*>(ptrTy());
+                llvm::Constant* ncBRecResNull =
+                    ncBRecResIsValue
+                        ? static_cast<llvm::Constant*>(
+                              nullableValueNull(ncBRecResTy))
+                        : static_cast<llvm::Constant*>(
+                              llvm::ConstantPointerNull::get(ptrTy()));
+                // The member's DECLARED type — the §7.5 result with its
+                // nullability stripped (§7.5 rule 2: `x?.M` resolves `M` as
+                // `x.M` does). Every DECLARED component of a built-in record is
+                // non-nullable (§9.8's Range `Start` / `End` are the
+                // exception, and that record has its own arm).
+                sema::TypeRef* ncBRecTwinTy = ctx_.makeTypeRef(*ncBRecResTy);
+                ncBRecTwinTy->nullable = false;
+
+                llvm::Value* ncBRecRcv = lowerExpr(*nm->target);
+                if (!ncBRecRcv) return nullptr;
+                // The receiver is either the §7.2 carrier or — a
+                // §7.4-NARROWED read the compiler already unwrapped, or a
+                // non-nullable receiver — the bare record, which CANNOT be null
+                // (§7.5: the result is null only when the receiver is).
+                llvm::StructType* ncBRecCarrierTy =
+                    ncBRecRcvTy->nullable ? nullableValueStructTy(ncBRecRcvTy)
+                                          : nullptr;
+                const bool ncBRecIsCarrier =
+                    ncBRecCarrierTy && ncBRecRcv->getType() == ncBRecCarrierTy;
+                sema::TypeRef ncBRecBareTy = *ncBRecRcvTy;
+                ncBRecBareTy.nullable = false;
+                llvm::Type* ncBRecBareLlvm = lowerTypeRef(&ncBRecBareTy);
+                const bool ncBRecIsBare =
+                    !ncBRecIsCarrier && ncBRecBareLlvm &&
+                    ncBRecRcv->getType() == ncBRecBareLlvm;
+                if (!ncBRecIsCarrier && !ncBRecIsBare) return nullptr;
+
+                llvm::Value* ncBRecPayload = ncBRecRcv;
+                llvm::BasicBlock* ncBRecEntryBB = nullptr;
+                llvm::BasicBlock* ncBRecEndBB = nullptr;
+                if (ncBRecIsCarrier) {
+                    ncBRecEntryBB = builder_.GetInsertBlock();
+                    auto* ncBRecAccessBB = llvm::BasicBlock::Create(
+                        llvm_, "ncbr.access", currentFn_);
+                    ncBRecEndBB =
+                        llvm::BasicBlock::Create(llvm_, "ncbr.end", currentFn_);
+                    ncBRecPayload = nullablePrimValue(ncBRecRcv);
+                    builder_.CreateCondBr(nullablePrimHasValue(ncBRecRcv),
+                                          ncBRecAccessBB, ncBRecEndBB);
+                    builder_.SetInsertPoint(ncBRecAccessBB);
+                }
+                // The component is read through the `.` twin over a placeholder
+                // carrying the carrier's PAYLOAD, typed as the receiver's
+                // NON-nullable type.
+                sema::TypeRef* ncBRecInnerRcvTy =
+                    ctx_.makeTypeRef(*ncBRecRcvTy);
+                ncBRecInnerRcvTy->nullable = false;
+                auto ncBRecPh = std::make_unique<ast::IdentifierExpr>();
+                ncBRecPh->name = "<nullcond-receiver>";  // unspellable (#6681)
+                ncBRecPh->span = nm->target->span;
+                ctx_.setExprType(ncBRecPh.get(), ncBRecInnerRcvTy);
+                pinExprValue(ncBRecPh.get(), ncBRecPayload);
+                auto ncBRecDotted = std::make_unique<ast::MemberAccessExpr>();
+                ncBRecDotted->span = e.span;
+                ncBRecDotted->member = nm->member;
+                ncBRecDotted->target = std::move(ncBRecPh);
+                const ast::Expr* ncBRecPhKey = ncBRecDotted->target.get();
+                ctx_.setExprType(ncBRecDotted.get(), ncBRecTwinTy);
+                llvm::Value* ncBRecInner = lowerExpr(*ncBRecDotted);
+                exprValueOverride_.erase(ncBRecPhKey);
+                nullCondCountSynth_.push_back(std::move(ncBRecDotted));
+                // The §7.5 lift: the component's DECLARED type lifted to
+                // nullable. A value-typed component wraps into the tagged
+                // `{i8 hasValue; T}` carrier; a reference-typed one keeps the
+                // null-pointer-as-null representation.
+                llvm::Value* ncBRecLifted = ncBRecInner;
+                if (ncBRecInner) {
+                    if (ncBRecResIsValue) {
+                        if (ncBRecInner->getType() != ncBRecResLlvm) {
+                            auto* ncBRecResSt =
+                                llvm::cast<llvm::StructType>(ncBRecResLlvm);
+                            if (ncBRecInner->getType() !=
+                                ncBRecResSt->getElementType(1))
+                                ncBRecInner = nullptr;
+                            else
+                                ncBRecLifted =
+                                    wrapNullableValue(ncBRecResTy, ncBRecInner);
+                        }
+                    } else if (!ncBRecInner->getType()->isPointerTy()) {
+                        ncBRecInner = nullptr;
+                    }
+                }
+                if (!ncBRecInner) {
+                    // Unrecognised shape: close the CFG validly and keep the
+                    // old "lowered to nothing" result (the #3079 backstop
+                    // reports it).
+                    if (ncBRecIsCarrier) {
+                        builder_.CreateBr(ncBRecEndBB);
+                        builder_.SetInsertPoint(ncBRecEndBB);
+                    }
+                    return nullptr;
+                }
+                if (!ncBRecIsCarrier) return ncBRecLifted;
+                auto* ncBRecAccessEnd = builder_.GetInsertBlock();
+                builder_.CreateBr(ncBRecEndBB);
+                builder_.SetInsertPoint(ncBRecEndBB);
+                auto* ncBRecPhi =
+                    builder_.CreatePHI(ncBRecResLlvm, 2, "ncbr.res");
+                ncBRecPhi->addIncoming(ncBRecResNull, ncBRecEntryBB);
+                ncBRecPhi->addIncoming(ncBRecLifted, ncBRecAccessEnd);
+                return ncBRecPhi;
             }
         }
         // fix #2990 (§31.4 / §12.1 / §7.5, v0.240): `q?.M` on a nullable
@@ -15888,6 +16090,7 @@ llvm::Value* Emitter::lowerNullCondRangeMember(const ast::Expr& e) {
     phi->addIncoming(lifted, accessEnd);
     return phi;
 }
+
 
 
 // #481 / §12.1 / §12.5 / §13 / §23: dynamic dispatch of a virtual/interface
