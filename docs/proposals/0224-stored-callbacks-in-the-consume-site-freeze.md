@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | under-review — draft |
 | **Tracking issue** | [#11184](https://github.com/s8lap/bezel-lang/issues/11184), [#11189](https://github.com/s8lap/bezel-lang/issues/11189) |
-| **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K5.7), §28.3.8 (the domain clause and *Reach*), §28.3.9 (*Pending tasks*; *Scope* clause 1), §28.3.12 (clauses 1 and 5), §28.14 (*The caller's captures are storage-bounded*, the registration-lifetime residual, *Quiescence*, the no-quiescence bullet), §28.15 (*The freeze*), §30.14, Appendix C.3. stdlib §2.21 (one remedy). rationale §5.26 (A11) and §12.10. code-generation reference (one entry). Guide 01 §10 (one remedy). No grammar change and no library member. |
+| **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K5.7), §28.3.8 (the domain clause and *Reach*), §28.3.9 (*Pending tasks*; *Scope* clause 1), §28.3.12 (clauses 1 and 5), §28.14 (*The caller's captures are storage-bounded*, the registration-lifetime residual, *Quiescence*, the no-quiescence bullet), §28.15 (*The freeze*), §30.14, Appendix C.3. stdlib §2.21 (one remedy) and §6.1 (one phrase). rationale §5.26 (A11) and §12.10. code-generation reference (one entry). Guide 01 §10 (one remedy). `DECLINED.md` (two rows annotated). The rule corpus's `s28_14_0032` quotes a sentence that changes. No grammar change and no library member. |
 | **Written against** | spec v0.371 |
 | **Change class** | Design change (spec-change process §2): it rejects programs that compile today. |
 
@@ -21,7 +21,7 @@ using var s := Domain.Spawn(Serve, (move h.F)!);   // accepted: another domain n
 ev.Raise(1);                                       // a data race inside the handler
 ```
 
-v0.371 closed this gap for tasks, and for callbacks given to a `TaskScope`. This proposal widens the `TaskScope` clause to everything given to a `scoped` parameter. It also closes a second hole that the work on it found: a callback bounded by a `using var` that owns nothing.
+v0.371 closed this gap for tasks, and for callbacks given to a `TaskScope`. This proposal widens the `TaskScope` clause to everything given to a `scoped` parameter. It also closes a second hole that the work on it found: a callback bounded by a `using var` whose scope end disposes nothing.
 
 ## 1. The problem
 
@@ -37,8 +37,9 @@ MEASURED on the r48 prerelease in checked mode:
 | `new Reader(scoped b)`, then the transfer, then a read (`i_reader`) | compiles; the read races or faults, depending on the run |
 | the handler over a local `q`, then `move q` (`b_direct`) | rejected, as §28.14 requires |
 | `using var ev := pub.Ev; ev.Add(… q …);` in a block, and `pub.Ev.Raise(1)` after it (`m_pin_crash`) | compiles and crashes, with no transfer at all |
+| the same with `using var tok := src.Token; keep.Add(tok.Register(… q …));` (`w_token`) | the same |
 
-The last row is the second hole. §28.14 says that the bounding local "is disposed at that scope end". A `using var` initialized from a borrow disposes nothing (§28.10).
+The last two rows are the second hole. §28.14 says that the bounding local "is disposed at that scope end". A `using var` over a borrow or over a token disposes nothing (§28.10).
 
 ## 2. The rule ▲
 
@@ -48,28 +49,36 @@ The last row is the second hole. §28.14 says that the bounding local "is dispos
 
 §28.14, *The caller's captures are storage-bounded*, after the first admitted resolution:
 
-> ▲ A `using var` initialized from a borrow ([§28.10](#sec-using-var-initialized-from-a-borrow)) is not such a local, since its scope end disposes nothing: only a capture-free callback is admitted there.
+> ▲ A `using var` or `await using var` whose scope end disposes nothing is not such a local: one initialized from a borrow ([§28.10](#sec-using-var-initialized-from-a-borrow)), or one that holds a value of a copyable value type or a runtime-managed value. Neither a capture-bearing callback nor a borrow is admitted under it.
 
 The other clauses of *Pending tasks* apply as they are. A captured variable that is assigned again is covered by clause 2, and joins, handlers and loops by clause 7. Clause 3 says what is rejected. A transfer is. An overwrite, a disposal and a discard are not, because the disposed flag catches those. A `move` into another local or into an owned field is allowed too, and the borrow follows the value.
 
 Two bullets join the list of transfers that stay with the programmer:
 
 > ▲ - A stored callback or borrow outlasts its settlement as this section counts it. An invocation of the callback, or a task that a member of the storing object started, is still running when the scope ends ([§28.14](#sec-scoped-callback-parameters) *Quiescence*); or the storing object was moved out of its bounding object ([§28.14](#sec-scoped-callback-parameters), the registration-lifetime residual). A `TaskScope` drains its callbacks and has no such case.
-> ▲ - Another body makes the transfer: a lambda's, a stored callback's own included, or another method's, where the callback is bounded by `this`.
+> ▲ - Another body makes the transfer: a lambda's, a stored callback's own included, or another method's, whether the storing body calls it or, where the bounding object is `this`, it runs later.
 
 ### What the trust clauses say
 
 K4.3 records which holders are left on trust against a transfer. A stored callback is not among them, and §28.14 says in several places that checked mode is the backstop, which is true of a disposal and false of a transfer.
 
-> ▲ K4.3, in the list of recorded clauses: … and a value held through a `scoped` parameter, where another body makes the transfer or the storage outlasts its settlement ([§28.3.9](#sec-pending-tasks) *Pending tasks*).
+> ▲ K4.3, in the list of recorded clauses: … and a value held through a `scoped` parameter, where the bounding object is `this` and another method makes the transfer, or where the storage outlasts its settlement ([§28.3.9](#sec-pending-tasks) *Pending tasks*).
 
-> ▲ §28.14, the no-quiescence bullet, for the sentence on a slot's current value: … and a later overwrite or disposal of that slot (`_s := new Stream();`, `owner.Reset()`) is [K5.6](#sec-kernel-k5)'s posture under this admission exactly as under a plain field-held borrow. […] A `move` that takes the value out of the slot sets no flag. A transfer of that value is rejected in the same body ([§28.3.9](#sec-pending-tasks) clause 8) and is under [K4.3](#sec-kernel-k4)'s storage-held clause elsewhere.
+> ▲ §28.14, the no-quiescence bullet, for the sentence on a slot's current value: … and a later overwrite or disposal of that slot (`_s := new Stream();`, `owner.Reset()`) is [K5.6](#sec-kernel-k5)'s posture under this admission exactly as under a plain field-held borrow. A `move` that takes the value out of the slot sets no flag. A transfer of that value is rejected in the same body ([§28.3.9](#sec-pending-tasks) clause 8), and is under [K4.3](#sec-kernel-k4) elsewhere.
 
-> ▲ §28.3.12 clause 1, in the list: the storage-held clause (a value given to a `scoped` parameter whose bounding object is `this`, where it is or captures a borrow of an owned field's current value).
+> ▲ The same bullet, after "with no recorded trust clause": for the source's life; a transfer by another method is the storage-held clause's.
 
-The report prints that line where the value is stored, since the transfer is in another method. Three cases print no line of their own. A storing object that is moved out already has the registration-lifetime line. An `async` callback that is still running has the frame-held line. A lambda that makes the transfer is a callee that "takes a value out of a field and itself transfers it", the first of the residuals that *Scope* clause 1 already states without a line; "(a lambda included)" is added there.
+> ▲ The same bullet, its end, for the sentences on the report: The report prints no line for an overwrite or a disposal of the slot. A `scoped` argument draws a line under the registration-lifetime residual above, and under the storage-held clause ([§28.3.12](#sec-diagnostics), clause 1).
 
-Two rows of `DECLINED.md` come from [#5680](https://github.com/s8lap/bezel-lang/issues/5680). They stand for an overwrite, which is what they are about. For a transfer the reason they give, that the flag is the backstop, does not hold.
+> ▲ §28.3.12 clause 1, in the list: the storage-held clause (a value given to a `scoped` parameter whose bounding object is `this`, where it holds a source other than `this` itself).
+
+The report prints that line where the value is stored, since the transfer is in another method. A handler that captures only `this` draws none. Two cases already have a line: a storing object that is moved out has the registration-lifetime line, and a callback whose invocation may still run has the frame-held line, which clause 1 states for an `async` callback and now states for every callback that returns a `Task`-family value.
+
+A transfer inside a callee has no line at any place the body shows. *Scope* clause 1 lists that as its first residual, for a live local borrow only, and it is widened:
+
+> ▲ §28.3.9 *Scope* clause 1: a callee, a lambda included, that takes a value out of a field and itself transfers it to another domain, while a local borrow of its caller's is live, or a pending task or stored value of its caller's (*Pending tasks*) holds that value
+
+`DECLINED.md` has three rows on this posture. The one on narrowing the admission stands. The one on a K4.3 clause for a scoped construction ([#5680](https://github.com/s8lap/bezel-lang/issues/5680)) and the one on a clause for a span ([#5706](https://github.com/s8lap/bezel-lang/issues/5706)) stand for an overwrite and a disposal, and are reopened for a transfer: no flag is set there, and the static bound is on the source's life, not on where the value goes. Both are annotated when this lands.
 
 ### Smaller corrections
 
@@ -79,10 +88,12 @@ Two rows of `DECLINED.md` come from [#5680](https://github.com/s8lap/bezel-lang/
 | K5.7, its parenthesis | a borrow of a slot's current value keeps clause 6's posture against an overwrite or a disposal; against a transfer it is clause 1's |
 | §28.3.8, "the freeze sees only local borrows of the consumed binding" | and what *Pending tasks* counts |
 | §28.3.8 *Reach*, "a fully static bound" | on the source's life; a transfer by another body is excepted |
-| §28.3.12 clause 5; *Scope* clause 1 | "a pending task's" gains "or a stored value's" |
+| §28.3.12 clause 5 | "a pending task's" gains "or a stored value's" |
+| *Scope* clause 1, "while a live local borrow" | or a pending task or stored value |
 | §28.14, the registration-lifetime residual; rationale §5.26 (A11) | the backstop is there for a disposal, not for a transfer |
 | §28.15 *The freeze* | for a value given to a `scoped` parameter, *Pending tasks* clause 8 says how long the freeze lasts, not the holder's last use |
 | §30.14, the aliases left to the programmer; Appendix C.3 | name the stored callback |
+| stdlib §6.1, "a token is not `IDisposable`, so never a `using var` local" | a token has nothing to dispose, so a `using var` over one is no bound |
 | stdlib §2.21 and Guide 01 §10, the remedy "keep the resource in a field, where the freeze does not reach" | the lambda reads the field when it runs (`lambda() => _conn.Rollback()`); a local copy of the field is held like any borrow |
 
 ## 3. Traced examples
@@ -101,7 +112,8 @@ Each verdict under "Then" is READ.
 | `var b := _f!; _ev += … b …; Send((move _f)!);` | accepted, races | rejected |
 | a constructor stores `… b …` with `var b := _f!;`, and a method sends `move _f` (`s_ctor_sub`) | accepted, races | accepted; the report names the store |
 | `using var r := new Reader(scoped b); Send((move h.F)!);` | accepted | rejected |
-| `using var ev := pub.Ev; ev.Add(… q …);` | accepted, can crash | rejected |
+| `var b := o.F!; using var sub := ev.Subscribe(… b …); o.SendIt();`, where `SendIt` sends `move F` (`x_callee`) | accepted, races | accepted; the programmer's |
+| `using var ev := pub.Ev; ev.Add(… q …);`, and the same with `using var tok := src.Token;` | accepted, can crash | rejected |
 | `using var sub := pub.Ev.Subscribe(… q …);` | accepted | accepted, bounded by `sub` |
 
 Correct programs that stop compiling:
@@ -136,12 +148,12 @@ Implementation: the task rule's fact with another start and another end. It shou
 
 ## 6. Evidence
 
-`docs/research/stored-callbacks/`: 22 probes, what the r48 prerelease does with each, and the counting script.
+`docs/research/stored-callbacks/`: 26 probes, what the r48 prerelease does with each, and the counting script.
 
 ## 7. Decisions
 
 1. Accept the wider clause 8? Recommended: yes.
-2. Refuse a `using var` over a borrow as the bound of a capturing callback (#11189)? Recommended: yes; it can crash today.
+2. Refuse a `using var` that disposes nothing as the bound of a capturing callback or a borrow (#11189)? Recommended: yes; it can crash today.
 3. Leave the two bullets of §2 with the programmer, with the report line where another method makes the transfer? Recommended: yes.
 
 ## 8. Critique record
@@ -159,3 +171,5 @@ One independent critique, 2026-12-23. Verdict: sound with fixes.
 | The count looked only at sends that leave the domain | script replaced, every hit read (§4) |
 | Correct programs rejected and not listed; no repair for `this` | §3 |
 | Two table rows and two README rows claimed more than the probes show | corrected |
+
+The same critic read the revised text: sound, with five corrections, all applied. A `using var` over a token is as empty a bound as one over a borrow. A callee called by the storing body can make the transfer under a local bound too. K4.3 and the report line did not match. The no-quiescence bullet kept two sentences that the new clause contradicts. `DECLINED.md` was answered in part only.

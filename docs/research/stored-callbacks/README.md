@@ -26,8 +26,12 @@ Compiler: prerelease `r48-25714df8`, `--checked-disposal`. It implements none of
 | `t_dispose_sub` | the subscription is disposed before the transfer | compiles; correct |
 | `u_async_cb` | `await ev.RaiseAsync(x)`, the end of the subscription, then the transfer | compiles; correct |
 | `v_return` | `return (move h.F)!` under the subscription | compiles; correct |
+| `w_token` | the callback is bounded by `using var tok := src.Token;` | compiles; crashes (#11189) |
+| `x_callee` | a method called under the subscription sends the value | compiles; `handler 99` |
+| `y_chain_pin` | `using var p := o.P; p.Ev.Add(…)`, the bound a pin at the head of a chain | compiles; crashes (#11189) |
+| `z_getter` | the borrow is read through a getter, the callback is bounded by `this` | compiles; `handler 99` or `DisposedAccessException`, depending on the run |
 
-`d_holder` and `f_replace` print nothing from the handler: `Raise` drops an exception that a handler throws (#11188). Probes `l_pin` to `v_return` were written by the critic.
+`d_holder` and `f_replace` print nothing from the handler: `Raise` drops an exception that a handler throws (#11188). Probes `l_pin` to `z_getter` were written by the critic.
 
 Rerun: `bezelc --checked-disposal -o out probes/<name>.bzl && ./out`.
 
