@@ -7134,51 +7134,36 @@ void Emitter::setupBoxDescriptors() {
     // --- Value-builtins: descriptor + box vtable (#1945) ------------------
     // §8.6 / §2.5–§2.6: DateTime/TimeSpan/DateOnly/TimeOnly/Guid are scalar/struct
     // value types (i64 / i32 / {i64,i64}) that box into Object exactly like a
-    // record. Without a box descriptor a boxed value-builtin carried no walkable
-    // type tag, so `case o of DateTime` / `o is DateTime` never matched (and the
-    // §19.3 type-parameter form was a documented never-match, #1852); and because
-    // isBoxableValueType missed them, boxValue was a no-op, leaving the raw scalar
-    // in an Object slot → a malformed-IR call in some shapes. Give each a box
-    // vtable (keyed into primBoxDesc_/primBoxVtable_ by name — the keys never
-    // collide with the primitive spellings). CRITICALLY, the box's type tag
-    // (vtable[0]) must be the value-builtin's EXISTING class descriptor (`td$<nm>`
-    // — every value-builtin has a compiler class TypeSymbol in descArray_ from
-    // declareVtables) so it compares equal in emitIsA to the descriptor that
-    // descriptorForPatternName / boxDescriptorFor resolve by NAME for the type-test
-    // target; a freshly-minted descriptor would be a distinct global and never
-    // match. A `[self, null]` descriptor is minted only as a fallback if the
-    // builtin somehow lacks a class descriptor. The vtable interface slot points at
-    // a shared empty (null-terminated) itmap so a stray itable lookup finds nothing
-    // rather than dereferencing a null itmap (§26.5 crash the primitive block warns
-    // about).
+    // record. Each gets a descriptor and a box vtable, keyed into primBoxDesc_ /
+    // primBoxVtable_ by name (the keys never collide with the primitive
+    // spellings).
+    //
+    // fix #11112 (§2.8.3 rule 4 / §12.7): the descriptor is the ONE
+    // `ptd$<nm>` of the program, LinkOnceODR like the primitives' above. The
+    // sema class symbol of the built-in (builtinClassSym) is made to answer with
+    // it, so a type test that resolves by declaration or by name reads the
+    // same global as the box. Its module-local `td$<nm>` used to be the box's
+    // tag: every module had its own, and the linker kept one of the box vtables
+    // that named them, so `is Guid` was False for a value boxed in another
+    // module.
+    //
+    // The vtable interface slot points at a shared empty (null-terminated) itmap
+    // so a stray itable lookup finds nothing rather than dereferencing a null
+    // itmap (§26.5 crash the primitive block warns about).
     static const char* const kValueBuiltins[] = {
         "DateTime", "TimeSpan", "DateOnly", "TimeOnly", "Guid"};
     // One shared empty itmap `[null]` for every value-builtin box vtable.
     llvm::GlobalVariable* vbEmptyItmap = nullptr;
     for (const char* nm : kValueBuiltins) {
         if (primBoxDesc_.count(nm)) continue;
-        // Reuse the value-builtin's class descriptor (td$<nm>) so box and type-test
-        // agree; fall back to a minted [self, null] descriptor only if absent.
-        llvm::GlobalVariable* desc = nullptr;
-        for (const auto& sym : ctx_.symbols()) {
-            auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
-            if (ts && ts->name == nm &&
-                (ts->kind == ast::TypeDeclKind::Class ||
-                 ts->kind == ast::TypeDeclKind::Interface)) {
-                auto dit = descArray_.find(ts);
-                if (dit != descArray_.end()) { desc = dit->second; break; }
-            }
-        }
-        if (!desc) {
-            auto* descTy = llvm::ArrayType::get(ptrTy(), 2);
-            auto* minted = new llvm::GlobalVariable(
-                *module_, descTy, /*isConstant=*/true,
-                llvm::GlobalValue::InternalLinkage, nullptr,
-                std::string("ptd$") + nm);
-            minted->setInitializer(llvm::ConstantArray::get(
-                descTy, {minted, llvm::ConstantPointerNull::get(ptrTy())}));
-            desc = minted;
-        }
+        auto* descTy = llvm::ArrayType::get(ptrTy(), 2);
+        auto* desc = new llvm::GlobalVariable(
+            *module_, descTy, /*isConstant=*/true,
+            llvm::GlobalValue::LinkOnceODRLinkage, nullptr,
+            std::string("ptd$") + nm);
+        desc->setInitializer(llvm::ConstantArray::get(
+            descTy, {desc, llvm::ConstantPointerNull::get(ptrTy())}));
+        descArray_[ctx_.builtinClassSym(nm)] = desc;
         primBoxDesc_[nm] = desc;
         if (!vbEmptyItmap) {
             auto* itmapTy = llvm::ArrayType::get(ptrTy(), 1);
@@ -7207,9 +7192,8 @@ void Emitter::setupBoxDescriptors() {
         vtElems[kGetHashCodeSlot] = boxDefaultHashCodeThunk();
         auto* vtTy = llvm::ArrayType::get(ptrTy(), kVirtualMethodsBase);
         // #2301 (§8.6 / §2.8.3 rule 4): LinkOnceODR — the value-builtin
-        // box vtable is the twin of the primitive one. All six slots are now
-        // LinkOnceODR (the descriptor `td$<nm>` for value-builtins is
-        // ExternalLinkage on a per-class TypeSymbol so already shared; the
+        // box vtable is the twin of the primitive one. All six slots are
+        // LinkOnceODR (the descriptor is the `ptd$<nm>` above; the
         // itmap is the LinkOnceODR `itmap$box$valuebuiltin` above; Dispose is
         // the LinkOnceODR `builtinDisposeFn_`; ToString is the
         // LinkOnceODR `valueBuiltinBoxToStringThunk(nm)`; Equals / HashCode are
