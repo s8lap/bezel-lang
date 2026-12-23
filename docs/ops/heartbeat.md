@@ -457,17 +457,21 @@ HEARTBEAT for the R47 Bezel run (staging r30-c1; ends 2026-12-19 14:00 NZDT). ST
 
 ---
 
-## R49 (2026-12-22 → 2026-12-25) — the Emitter-split and fix instance (16 Claude lanes)
+## R49 (2026-12-22 → 2026-12-27) — the Emitter-split and fix instance (6 Claude lanes, MiniMax fills the pool)
 
 **This instance continues staging ref `r30-c1` from `origin/main` `6e73e00d1`. The owner's directive of
 2026-12-22 ~16:00 NZDT sets these; everything else is the standing rule.**
 
-1. **The run ends 2026-12-25 00:00 NZDT.**
+1. **The run ends 2026-12-27 00:00 NZDT** (the owner extended it by 48 hours on 2026-12-24; it was
+   2026-12-25 00:00). Producer stop 2026-12-26 17:00.
 2. **The `Emitter` split comes first**, before the agent pool starts.
-3. **The pool is 16 Claude lanes** (producers and reviewers together). No new MiniMax lane, except to
-   finish existing MiniMax work that needs an easy fix-forward.
+3. **The pool is 6 Claude lanes** (owner, 2026-12-24; it was 16): running lanes finish, none is
+   killed, and a Claude lane is started or resumed only when fewer than 6 are live. Standalone
+   MiniMax M3.1 lanes fill the rest of the pool (22 in total) with easy fixes. **This run's
+   override of "OpenCode lanes are producers only"** (owner, 2026-12-23): MiniMax may review simple
+   MiniMax fixes; a fix that touches memory, ownership or codegen keeps its Claude review.
 4. **Work:** #9543 (`campaign:uniform-plus-one`), then issues of other campaigns.
-5. **Every fix gets a thorough Claude review, and every discovered issue is filed.**
+5. **Every fix gets a thorough non-author review, and every discovered issue is filed.**
 
 The gate cadence is the standing one: **ONE gate near the end**; the heartbeat never launches it.
 
@@ -476,10 +480,10 @@ The gate cadence is the standing one: **ONE gate near the end**; the heartbeat n
 - **Staging:** branch `r30-c1` in `/mnt/fast/worktrees/r28-staging`.
 - **Claims:** `/var/tmp/bezel-scratch/r49-coord/claims.tsv`. **Log:** `STATE.md` there.
 - **Heartbeat:** CronCreate, `13,43 * * * *`, recurring, not durable (session-only). **The run ends
-  2026-12-25 00:00 NZDT.**
+  2026-12-27 00:00 NZDT.**
 
 ### The prompt, verbatim (R49)
 
 ```
-R49 heartbeat (ends 2026-12-25 00:00 NZDT). Read the tail of /var/tmp/bezel-scratch/r49-coord/STATE.md and claims.tsv, check date, agents, jobserver, memory, /mnt/fast disk. PHASE 1: Emitter split only; do not start the pool until its first steps are on staging. PHASE 2: keep 16 Claude lanes (producers + reviewers, reviewers first), no new MiniMax; queued briefs first, then #9543, then other campaigns. Pick only on a final VERDICT from a finished non-author reviewer, using handback_check.sh and pick_stage.sh; file the issue material of every report; queue accepted probes for harvest. A dead lane is resumed, not redispatched. Do not launch a gate or push from this tick. Producer stop 2026-12-24 17:00; one gate about 21:30. Append one line to STATE.md.
+R49 heartbeat (ends 2026-12-27 00:00 NZDT, extended 48 h by the owner on 2026-12-24). First check that cat /proc/self/cgroup names bezel-lane.slice (the capped shell); if not, start /var/tmp/bezel-scratch/r49-coord/bezelc_memguard.sh with the session scope name as its argument. Read the tail of /var/tmp/bezel-scratch/r49-coord/STATE.md and claims.tsv, check date, agents, MiniMax lanes, jobserver, memory, /mnt/fast disk, and the last line of logs/keep-warm.log. POOL (owner, 2026-12-24): 6 Claude lanes for the rest of the run. Let running ones finish, never kill one; start or resume a Claude lane only when fewer than 6 are live (reviewers first, then rework of refused fixes), then hold it at 6. Fill the rest of the pool (22 in total) with standalone MiniMax M3.1 lanes (scripts/lane_dispatch.sh --standalone, model minimax/MiniMax-M3.1-Flash), producers of easy fixes and reviewers of simple ones, while the machine has room. Every MiniMax fix gets a non-author review: the simple ones may be reviewed by another MiniMax lane (owner, 2026-12-23), everything that touches memory, ownership or codegen by Claude; read a MiniMax report yourself before a pick. MiniMax lanes end silently: check their client PIDs, logs, handback and review files at every tick. Queued briefs first, then #9543, then other campaigns. Pick only on a final VERDICT from a finished non-author reviewer, using handback_check.sh and pick_stage.sh; file the issue material of every report; queue accepted probes for harvest. A dead lane is resumed, not redispatched. Do not launch a gate or push from this tick. Producer stop 2026-12-26 17:00; one gate about 21:30 on 2026-12-26. Append one line to STATE.md.
 ```
