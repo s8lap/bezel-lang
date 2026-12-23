@@ -12,6 +12,8 @@
 //!   lambda.
 module Conf;
 
+import System.Threading;
+
 public class Program
   public static method Main(): int
     using var cts := new CancellationTokenSource();

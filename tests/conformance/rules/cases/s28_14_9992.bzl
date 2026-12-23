@@ -8,6 +8,7 @@
 //! diagnostic: scoped
 //! issue: 11006
 module Conf;
+import System.Threading;
 import System;
 import System.Threading.Tasks;
 public class K

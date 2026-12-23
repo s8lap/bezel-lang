@@ -9,6 +9,8 @@
 //! issue: 10911
 module Conf;
 
+import System.Threading;
+
 public class C
   public static method G<T>(x: T): T
     using var cts := new CancellationTokenSource();
