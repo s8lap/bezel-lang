@@ -37,6 +37,7 @@
 // state-mint namespace), #3536, #3639, #1488.
 
 #include "driver/Driver.hpp"
+#include "support/scratch_dir.hpp"
 #include "test_harness.hpp"
 
 #include <atomic>
@@ -135,6 +136,14 @@ SymbolSet3639 compileAndCaptureIr3639(const std::string& src) {
          std::to_string(seq));
     fs::remove_all(dir);
     fs::create_directories(dir);
+    // The dir's NAME carries this process's pid, so the reaper would recognise
+    // it as one of the harness's work dirs (#11071) -- and it took NO lock,
+    // so the lock could not prove that its owner was gone: a process that
+    // hangs inside this compile used to lose its dir.  The maker takes the
+    // lock, like every other maker (holdWorkDir), so the ownership rule of
+    // #11025 protects it: the reaper removes only a dir it can lock
+    // exclusively.
+    bezel::test::aot_detail::holdWorkDir(dir);
     const std::string srcPath = (dir / "prog.bzl").string();
     const std::string objPath = (dir / "prog.o").string();
     const std::string llPath = (dir / "prog.ll").string();
@@ -162,6 +171,7 @@ SymbolSet3639 compileAndCaptureIr3639(const std::string& src) {
         r.irText = slurpFile3639(llPath);
     }
     fs::remove_all(dir);
+    bezel::test::aot_detail::releaseWorkDir(dir);
     return r;
 }
 

@@ -33,7 +33,11 @@
 //            makeWorkDir(): a binary that never drives runAot would
 //            otherwise get the RAII half and no sweep at all. It never removes
 //            a dir a live process holds (holdWorkDir), whatever the dir's age,
-//            which is what makes it safe beside other test processes.
+//            which is what makes it safe beside other test processes; and
+//            since #11071 it never removes a dir whose NAME carries the pid
+//            of a live process either, so a maker that takes no lock is
+//            protected by the same rule (the name is what says who the owner
+//            is; see reapStaleWorkDirs() below).
 // BEZEL_AOT_KEEP disables both, for debugging.
 
 #pragma once
@@ -60,10 +64,10 @@ inline bool keepArtifacts() { return std::getenv("BEZEL_AOT_KEEP") != nullptr; }
 
 // Minimum age (seconds) before a work dir that NO LIVE PROCESS HOLDS is
 // removed (qr1 N1). Default 1800s (30 min). The age is not what protects a
-// running process's dir (holdWorkDir does, however long the process runs, #11025);
-// it keeps a dead process's artifacts around long enough to be inspected, and it
-// is the only rule for a dir whose maker does not take the lock (a binary built
-// before #11025). BEZEL_AOT_REAP_AGE_SEC overrides; 0 disables the reaper.
+// running process's dir (holdWorkDir does, however long the process runs,
+// #11025; and since #11071 the pid in the dir's NAME does too, for a maker
+// that takes no lock); it keeps a dead process's artifacts around long enough
+// to be inspected. BEZEL_AOT_REAP_AGE_SEC overrides; 0 disables the reaper.
 inline int reapAgeSec() {
     static const int v = [] {
         const char* e = std::getenv("BEZEL_AOT_REAP_AGE_SEC");
@@ -123,12 +127,13 @@ inline const std::string& scratchBase() {
     return *v;
 }
 
-// OWNERSHIP OF A WORK DIR (#11025). The process that makes a "wt-" or "aot" dir
-// holds a shared flock on the directory itself, and the reaper removes only a
-// dir it can lock exclusively. The kernel drops the lock when the last process
-// holding it dies, however it dies, so there is no pid to record or to see
-// reused. A forked child shares its parent's lock; the descriptor is
-// close-on-exec, so a program the harness execs does not.
+// OWNERSHIP OF A WORK DIR (#11025). The process that makes one of the
+// harness's work dirs ("<tag>_<pid>_<counter>" or "aotXXXXXX") holds a shared
+// flock on the directory itself, and the reaper removes only a dir it can lock
+// exclusively. The kernel drops the lock when the last process holding it
+// dies, however it dies, so there is no pid to record or to see reused. A
+// forked child shares its parent's lock; the descriptor is close-on-exec, so a
+// program the harness execs does not.
 void holdWorkDir(const fs::path& dir);
 void releaseWorkDir(const fs::path& dir);
 
@@ -136,6 +141,28 @@ void releaseWorkDir(const fs::path& dir);
 // WorkDir and wtScratchDir clean up on every normal path; what is left is from
 // a process that was killed (the shard timeout, the OOM cage). A dir goes only
 // if no live process holds it AND it is older than reapAgeSec().
+//
+// WHICH DIRS (#11071). The reaper considers the dirs THIS harness makes under
+// the base - the mkdtemp workdirs ("aotXXXXXX") and the per-process test dirs
+// wtScratchDir() makes ("<tag>_<pid>_<counter>") - recognised by that SHAPE.
+// It used to recognise them by the PREFIX list ("aot", "wt-"), and
+// wtScratchDir() names a dir after the tag it is given, so every dir whose tag
+// did not start with "wt-" was skipped: most of them (measured: 3,685 of the
+// 3,860 dirs under the base, 2026-12-23).
+//
+// A MAKER THAT TAKES NO LOCK. The ownership rule of #11025 could not be
+// applied to such a dir (the exclusive flock succeeds, so the lock proves
+// nothing about the owner), and age alone is not a proof that the owner is
+// gone: a process that hangs, or is stopped by a debugger, for longer than
+// the age limit used to lose its dir. The NAME carries the pid, so the owner
+// can be ASKED: a dir whose pid is a live process stays, whatever its age and
+// whether or not its maker took the lock. A reused pid only DELAYS that
+// dir's removal (the next sweep finds the new owner gone), which is the safe
+// direction.
+//
+// So the rule a dir must satisfy to be removed is: its name is one of ours,
+// its pid (when its name carries one) is NOT a live process, its mtime is
+// older than reapAgeSec(), and it can be locked exclusively.
 void reapStaleWorkDirs();
 
 }  // namespace aot_detail
