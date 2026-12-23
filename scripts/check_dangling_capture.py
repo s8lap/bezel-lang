@@ -80,9 +80,10 @@ SCOPE — src/ ONLY, AND WHY IT IS NOT WEAKER FOR IT
     The PCHs of `src/` (cmake/BezelPch.cmake) are different: each precompiles
     one header that its users include themselves, so without the PCH arguments
     the same source compiles standalone with -fsyntax-only. sanitize() takes
-    them out. It must: the PCH exists only after a build, and clang does not
-    repeat a warning for a line that it reads from a PCH, so a capture in
-    LlvmBackend_impl.hpp would go unreported.
+    them out. It must: the PCH exists only after a build, and a warning in a
+    header that it contains appears only where the PCH itself is compiled,
+    which is not a TU under `src/`. A capture in LlvmBackend_impl.hpp would
+    go unreported.
 
     The tests/ scope is NOT uncovered by accident — it is covered by the
     sibling text ratchet, which is build-free and scans `src/` AND `tests/`

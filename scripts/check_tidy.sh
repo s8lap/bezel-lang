@@ -14,7 +14,7 @@
 #    clang-tidy's driver detection wants the compiler itself first, so the
 #    launcher token is stripped.
 #  - A source of bezel_core names its PCH (cmake/BezelPch.cmake). The PCH exists
-#    only after a build and hides the findings in the header that it contains;
+#    only after a build, and a file that uses it shows no finding in its header;
 #    the source includes that header itself, so the arguments are taken out.
 #  - Defensively drop any entry whose `file` ends `.o` or whose command
 #    contains `&&` — a stray archive-compound entry `ninja -t compdb` produced

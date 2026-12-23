@@ -335,6 +335,9 @@ bezel_test_apply_common_compile_settings(bezel_tests_pch)
 # pch_defines,time_macros` (~/.config/ccache/ccache.conf) to cache PCH
 # builds — see the build-accelerators note in CLAUDE.md. (In
 # BEZEL_CCACHE_RELOCATABLE mode the launcher passes them itself, #5073.)
+# These are all system headers, so CMake's own first line of a PCH is right here
+# (cmake/BezelPch.cmake empties it for the headers of this repository).
+set(CMAKE_PCH_PROLOGUE "${BEZEL_SYSTEM_PCH_PROLOGUE}")
 target_precompile_headers(bezel_tests_pch PRIVATE
     <cstddef> <cstdlib> <functional> <memory>
     <string> <string_view> <utility> <vector>

@@ -9,6 +9,15 @@
 # A PCH has an owner: an OBJECT library with one generated, never-edited source,
 # so that nothing else is compiled when the PCH is needed (#3172).
 
+# CMake starts a PCH with "#pragma clang system_header". Clang then shows no
+# warning for anything that the PCH includes, and accepts errors such as a
+# narrowing conversion. For headers of this repository that must not be.
+# CMake reads the variable per directory, at the end of the configure run, so
+# this holds for the including directory and those that it adds later.
+# tests/CMakeLists.txt takes the default back: its PCH has no header of ours.
+set(BEZEL_SYSTEM_PCH_PROLOGUE "${CMAKE_PCH_PROLOGUE}")
+set(CMAKE_PCH_PROLOGUE "")
+
 # Call it from the directory that defines <owner>, after its
 # target_precompile_headers(). It does nothing without BEZEL_CCACHE_RELOCATABLE.
 function(bezel_pch_per_tree owner)
@@ -87,14 +96,22 @@ endfunction()
 # The sources stay sources of bezel_core, so their object paths, which the
 # gate's staleness check reads, do not change. Their compile commands name the
 # PCH; a tool that runs a command of build/compile_commands.json by itself must
-# take the PCH arguments out (scripts/check_dangling_capture.py), because the
-# PCH exists only after a build and hides the warnings of what it contains.
+# take the PCH arguments out (scripts/check_dangling_capture.py): the PCH exists
+# only after a build, and a warning in a header that it contains appears only
+# where the PCH is compiled, not in its users.
 function(bezel_core_pch name header source_regex)
+    if(CMAKE_PCH_PROLOGUE)
+        message(FATAL_ERROR "bezel_core_pch(${name}): CMAKE_PCH_PROLOGUE is set in this directory, so clang would hide the warnings and some errors of ${header}")
+    endif()
     set(owner bezel_${name}_pch)
     set(owner_source ${CMAKE_CURRENT_BINARY_DIR}/${owner}_owner.cpp)
     file(WRITE ${owner_source} "// PCH owner (cmake/BezelPch.cmake)\n")
     add_library(${owner} OBJECT ${owner_source})
-    # What bezel_core compiles with: clang refuses a PCH made with other options.
+    # What bezel_core compiles with. Clang refuses a PCH made with other language
+    # or target options, but it says nothing about a define that only the users
+    # have: the header would be compiled without it.
+    target_compile_definitions(${owner} PRIVATE
+        $<TARGET_PROPERTY:bezel_core,COMPILE_DEFINITIONS>)
     target_include_directories(${owner} PRIVATE src)
     target_include_directories(${owner} SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     target_compile_options(${owner} PRIVATE
