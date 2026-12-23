@@ -639,6 +639,11 @@ std::uint64_t semanticHash(const ModuleMetadata& md) {
     for (const MetaTypeDecl& ty : md.types) {
         hashTypeDecl(h, ty);
     }
+    hashU64(h, md.carriedTypes.size());
+    for (const MetaCarriedType& c : md.carriedTypes) {
+        hashStr(h, c.enclosingTypePath);
+        hashTypeDecl(h, c.declaration);
+    }
     hashU64(h, md.functions.size());
     for (const MetaFunction& fn : md.functions) {
         hashStr(h, fn.name);
@@ -721,10 +726,16 @@ struct NamedTypeWalk {
 
 }  // namespace
 
+void forEachNamedType(const MetaTypeDecl& decl,
+                      const std::function<void(const MetaType&)>& visit) {
+    NamedTypeWalk{visit}.decl(decl);
+}
+
 void forEachNamedType(const ModuleMetadata& md,
                       const std::function<void(const MetaType&)>& visit) {
     const NamedTypeWalk walk{visit};
     for (const MetaTypeDecl& d : md.types) walk.decl(d);
+    for (const MetaCarriedType& c : md.carriedTypes) walk.decl(c.declaration);
     for (const MetaFunction& f : md.functions) {
         walk.generics(f.genericParams);
         walk.params(f.params);
@@ -1015,9 +1026,15 @@ bool MetaExtension::operator==(const MetaExtension& o) const {
            genericConstraints == o.genericConstraints;
 }
 
+bool MetaCarriedType::operator==(const MetaCarriedType& o) const {
+    return enclosingTypePath == o.enclosingTypePath &&
+           declaration == o.declaration;
+}
+
 bool ModuleMetadata::operator==(const ModuleMetadata& o) const {
     return moduleName == o.moduleName && exports == o.exports &&
-           types == o.types && functions == o.functions &&
+           types == o.types && carriedTypes == o.carriedTypes &&
+           functions == o.functions &&
            constants == o.constants && extensions == o.extensions &&  // §26/#735
            isExecutable == o.isExecutable &&
            contractRecordsCarried == o.contractRecordsCarried;  // §2.8.6 (#2054)
@@ -1698,14 +1715,17 @@ std::vector<std::uint8_t> serializeImpl(const ModuleMetadata& md,
                 md.types.size(), md.functions.size(), md.constants.size(),
                 md.isExecutable ? 1u : 0u,
                 md.contractRecordsCarried ? 1u : 0u};
-            // §26 (#735, additive): the extension count rides as a 6th scalar,
-            // emitted ONLY when there is at least one exported extension, so a
-            // module without extensions produces byte-identical metadata to
-            // before the field existed (an absent 6th scalar reads as 0).
-            if (!md.extensions.empty()) counts.push_back(md.extensions.size());
+            // The 6th scalar counts the §26 extensions (#735), the 7th the
+            // §2.8.2 carried types (#11111).
+            counts.push_back(md.extensions.size());
+            counts.push_back(md.carriedTypes.size());
             w.EmitRecord(REC_SCALARS, counts);
         }
         for (const MetaTypeDecl& ty : md.types) emitTypeDecl(w, ty);
+        for (const MetaCarriedType& c : md.carriedTypes) {
+            emitString(w, c.enclosingTypePath);
+            emitTypeDecl(w, c.declaration);
+        }
         for (const MetaFunction& fn : md.functions) emitFunction(w, fn);
         for (const MetaConstant& c : md.constants) emitConstant(w, c);
         for (const MetaExtension& ext : md.extensions) emitExtension(w, ext);
@@ -2789,7 +2809,7 @@ std::optional<ModuleMetadata> deserialize(
     }
     // Top-level counts.
     llvm::SmallVector<std::uint64_t, 4> counts;
-    if (!expectScalars(r, counts) || counts.size() < 3) return std::nullopt;
+    if (!expectScalars(r, counts) || counts.size() < 7) return std::nullopt;
     // §2.8.4 rule 4 (issue #1733, schema v6): the optional 4th scalar is the
     // artifact-kind flag. Absent (a v<=5 blob) → false = library-kind, so an
     // existing library artifact still loads as a library (back-compat).
@@ -2802,6 +2822,11 @@ std::optional<ModuleMetadata> deserialize(
     for (std::uint64_t i = 0; i < counts[0]; ++i) {
         if (!readTypeDecl(r, md.types[i])) return std::nullopt;
     }
+    md.carriedTypes.resize(counts[6]);
+    for (MetaCarriedType& c : md.carriedTypes)
+        if (!expectString(r, c.enclosingTypePath) ||
+            !readTypeDecl(r, c.declaration))
+            return std::nullopt;
     md.functions.resize(counts[1]);
     for (std::uint64_t i = 0; i < counts[1]; ++i) {
         if (!readFunction(r, md.functions[i])) return std::nullopt;

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -3811,6 +3812,56 @@ static bool convertExtension(const sema::ExtensionSymbol& ext,
     return !out.members.empty();
 }
 
+namespace {
+
+// fix #11111 (§2.8.2, v0.369): the interface "must be sufficient for a consumer,
+// given only the artifact". The layout of an exported type needs the types of its
+// private fields, and those may be types that are not exported. Carry each such
+// type that the interface refers to, and what it refers to in turn.
+void appendCarriedTypes(ModuleMetadata& md, sema::SemaContext& ctx) {
+    std::unordered_map<std::string, const sema::TypeSymbol*> unexported;
+    const auto collect = [&](const auto& self, const sema::TypeSymbol& t,
+                             bool exported) -> void {
+        if (!exported) unexported.emplace(t.arityEnclosingPath(), &t);
+        const bool inInterface = t.kind == ast::TypeDeclKind::Interface;
+        for (const sema::Symbol* m : t.members)
+            if (auto* nested = dynamic_cast<const sema::NestedTypeSymbol*>(m))
+                if (nested->type)
+                    self(self, *nested->type,
+                         exported &&
+                             isExportedMember(nested->visibility, inInterface));
+    };
+    for (const sema::Symbol* child : ctx.module()->children)
+        if (auto* t = dynamic_cast<const sema::TypeSymbol*>(child))
+            collect(collect, *t, isExportedType(*t));
+
+    std::vector<const sema::TypeSymbol*> reached;
+    const std::function<void(const MetaType&)> reach = [&](const MetaType& t) {
+        if (t.origin != NamedOrigin::Declared ||
+            t.declaringModule != md.moduleName)
+            return;
+        auto it = unexported.find(sema::TypeSymbol::arityKeyFor(
+            t.namedName, t.genericArgs.size()));
+        if (it == unexported.end()) return;
+        reached.push_back(it->second);
+        unexported.erase(it);
+    };
+    forEachNamedType(md, reach);
+    for (std::size_t i = 0; i < reached.size(); ++i) {
+        MetaCarriedType c;
+        c.enclosingTypePath = reached[i]->enclosingTypePath;
+        c.declaration = convertTypeDecl(*reached[i], ctx, /*source=*/{});
+        // A nested type is carried by itself when something refers to it.
+        std::erase_if(c.declaration.members, [](const MetaMember& m) {
+            return m.kind == MetaMemberKind::NestedType;
+        });
+        forEachNamedType(c.declaration, reach);
+        md.carriedTypes.push_back(std::move(c));
+    }
+}
+
+}  // namespace
+
 ModuleMetadata buildModuleMetadata(sema::SemaContext& ctx,
                                     std::string_view source,
                                     std::string_view sourceFile) {
@@ -3952,6 +4003,7 @@ ModuleMetadata buildModuleMetadata(sema::SemaContext& ctx,
     // aliases and extern blocks are likewise out of this increment's scope
     // (their cross-module-import semantics are Increment 3+). Extension blocks
     // ARE exported (§26 / #735) — see the loop above and MetaExtension.
+    appendCarriedTypes(md, ctx);
     return md;
 }
 

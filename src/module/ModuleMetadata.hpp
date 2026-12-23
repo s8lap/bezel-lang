@@ -1870,12 +1870,25 @@ struct MetaConstant {
     bool operator==(const MetaConstant&) const;
 };
 
+// §2.8.2 (v0.369): a type that is not exported but that the interface refers to,
+// such as the type of a private field, which the consumer needs for the object's
+// layout. It is described like an exported type, without its bodies and nested
+// types. "Internal declarations so carried do not become visible to the
+// consumer's source."
+struct MetaCarriedType {
+    std::string enclosingTypePath; // §11.6 TypeSymbol::enclosingTypePath
+    MetaTypeDecl declaration;
+
+    bool operator==(const MetaCarriedType&) const;
+};
+
 // The complete public interface of a module (§2.1 module name + §2.4 exported
 // surface). This is the root serialized object.
 struct ModuleMetadata {
     std::string moduleName;               // §2.1 the `module X;` name
     std::vector<std::string> exports;     // exported top-level names (§2.4)
     std::vector<MetaTypeDecl> types;
+    std::vector<MetaCarriedType> carriedTypes; // §2.8.2, not visible to source
     std::vector<MetaFunction> functions;
     std::vector<MetaConstant> constants;
     // §26 / §2.5 (#735): exported extension blocks. Rides as a 6th top-level
@@ -1907,6 +1920,8 @@ struct ModuleMetadata {
 // order: member and parameter types, base types, bounds, extension targets, and
 // the types nested in each of them.
 void forEachNamedType(const ModuleMetadata& md,
+                      const std::function<void(const MetaType&)>& visit);
+void forEachNamedType(const MetaTypeDecl& decl,
                       const std::function<void(const MetaType&)>& visit);
 
 // --- Semantic hash (issue #328 staleness detection) -------------------------

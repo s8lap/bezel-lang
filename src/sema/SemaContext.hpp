@@ -12,7 +12,9 @@
 // tables" — we pick side tables.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -1107,6 +1109,25 @@ public:
         return out;
     }
 
+    // §2.8.2: withhold every imported symbol made from position `first` on from
+    // `importedSymbols()`. A non-exported type that an interface carries is known
+    // through the references to it, never by its name.
+    std::size_t importedSymbolCount() const { return importedSymbols_.size(); }
+    void withholdImportedSymbolsFrom(std::size_t first) {
+        const auto from =
+            importedSymbols_.begin() + static_cast<std::ptrdiff_t>(first);
+        std::move(from, importedSymbols_.end(),
+                  std::back_inserter(withheldSymbols_));
+        importedSymbols_.erase(from, importedSymbols_.end());
+    }
+
+    std::vector<Symbol*> withheldImportedSymbols() const {
+        std::vector<Symbol*> out;
+        out.reserve(withheldSymbols_.size());
+        for (const auto& s : withheldSymbols_) out.push_back(s.get());
+        return out;
+    }
+
     // True once at least one dependency module has been loaded — lets the local
     // (non-import) path stay byte-for-byte unchanged when there are no imports.
     bool hasImports() const { return !importedByModule_.empty(); }
@@ -1755,6 +1776,7 @@ private:
     // kept separate from `symbols_`/`typeRefs_` (see the import block above),
     // plus the module-name → exported-type registry and the imported-symbol set.
     std::vector<std::unique_ptr<Symbol>> importedSymbols_;
+    std::vector<std::unique_ptr<Symbol>> withheldSymbols_;
     std::vector<std::unique_ptr<TypeRef>> importedTypeRefs_;
     // fix #2516 (§9.2/§9.3/§2.8.3 rule 4): synthetic ast::Param instances
     // attached to imported positional FieldSymbols so `fs->posParam != nullptr`

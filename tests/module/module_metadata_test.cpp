@@ -306,6 +306,14 @@ ModuleMetadata buildFixture() {
     maxAccounts.valueText = "1024";
     md.constants.push_back(maxAccounts);
 
+    // --- §2.8.2 a type that is carried but not exported. ---
+    MetaCarriedType carried;
+    carried.enclosingTypePath = "Account";
+    carried.declaration.name = "Entry";
+    carried.declaration.kind = MetaTypeDeclKind::Record;
+    carried.declaration.visibility = MetaVisibility::Private;
+    md.carriedTypes.push_back(std::move(carried));
+
     return md;
 }
 

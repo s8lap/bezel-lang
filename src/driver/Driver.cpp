@@ -564,19 +564,6 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
 //     prelude (§2.3), so it has no prelude enum to bind to and the §8.4
 //     rejection of a comparison against the user's own enum stands.
 //
-// THE LIMIT THIS SEAM CANNOT CROSS (measured; reported, not fixed here).
-// The artifact interface carries a type by its QUALIFIED NAME only
-// (`ModuleMetadataBuilder::convertType` writes `declaration->qualifiedTypeName()`),
-// so a dependency that declares its OWN non-exported type of a prelude's name
-// and exposes it in a public signature is indistinguishable on the wire from
-// the dependency's own prelude copy — the name is the same string. This
-// binding then re-types that reference as the stdlib enum, where the
-// pre-fix compiler left it opaque (and the §8.4 comparison rejected).
-// Closing that needs the exporter's interface to SAY that the name is the
-// stdlib type (`src/module/ModuleMetadataBuilder.cpp`'s `convertType` plus
-// `src/module/ModuleLoader.cpp`'s `Loader::convert`), which is outside this
-// lane's grant; the shape is measured as row r15 in the handback.
-//
 // The prelude CHOICE (`Result<T, E>`, stdlib §2.20) IS bound here, and for
 // the SAME reason the ENUMS are (#10514, §2.20 / §9 / §19, v0.361).
 //
@@ -606,12 +593,8 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
 // that fixes a different number of type arguments is not this choice (and an
 // ill-formed one is the exporting module's to report — Appendix C.1).
 //
-// THE LIMIT THIS SEAM CANNOT CROSS is the one above, unchanged: the artifact
-// interface carries a type by its QUALIFIED NAME only, so a dependency that
-// declares its OWN non-exported type named `Result` is indistinguishable on
-// the wire from the dependency's own prelude copy. This binding then re-types
-// that reference as the stdlib choice, where the pre-fix compiler left it
-// opaque.
+// A dependency's own type of a prelude name is never taken for the prelude type,
+// exported or not: the loader binds the reference to that type (#11110, #11111).
 void bindImportedPreludeTypes(sema::SemaContext& ctx) {
     sema::ModuleSymbol* mod = ctx.module();
     if (!mod) return;
@@ -619,6 +602,8 @@ void bindImportedPreludeTypes(sema::SemaContext& ctx) {
     // that exports only extension blocks never populates `importedByModule_`,
     // yet its extension members' signatures carry types too.
     std::vector<sema::Symbol*> imported = ctx.importedSymbols();
+    // A type that the interface carries unexported (§2.8.2) is laid out here too.
+    for (sema::Symbol* s : ctx.withheldImportedSymbols()) imported.push_back(s);
     if (imported.empty()) return;
     // The prelude types THIS module carries. `isSynthesizedPrelude` is the
     // marker (the same one `ExprTypecheck_Calls.cpp`'s DateTime property and

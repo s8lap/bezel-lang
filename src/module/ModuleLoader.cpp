@@ -1,13 +1,13 @@
 #include "module/ModuleLoader.hpp"
 
 #include <algorithm>
-#include <map>
-#include <set>
 #include <array>
 #include <cmath>     // fix #4843: std::isfinite (float/double carrier parse)
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -7157,16 +7157,16 @@ static void registerNestedTypeShells(
 // sibling or a type from ANOTHER dependency) resolves by name in pass 2
 // regardless of the order in which dependencies are loaded. `localTypes` records
 // this module's own name→shell map (read by Loader::declaredType);
-// `created` is parallel to md.types for pass 2. Registration is done HERE (it
-// used to happen at the end of pass 2, per type) so that a Named reference from a
-// dependency loaded *before* this one still binds to this type's shell — the
-// order-dependent silent-degradation fixed by #1487.
+// `created` is parallel to md.types, then md.carriedTypes, for pass 2.
+// Registration is done HERE (it used to happen at the end of pass 2, per type) so
+// that a Named reference from a dependency loaded *before* this one still binds to
+// this type's shell — the order-dependent silent-degradation fixed by #1487.
 static void loadMetadataPass1(
     const ModuleMetadata& md, sema::SemaContext& ctx,
     std::unordered_map<std::string, sema::TypeSymbol*>& localTypes,
     std::vector<sema::TypeSymbol*>& created) {
-    created.reserve(md.types.size());
-    for (const MetaTypeDecl& td : md.types) {
+    created.reserve(md.types.size() + md.carriedTypes.size());
+    const auto makeShell = [&](const MetaTypeDecl& td) {
         auto* t = ctx.makeImportedSymbol<sema::TypeSymbol>();
         t->name = ctx.internString(td.name);
         t->kind = fromMetaTypeDeclKind(td.kind);
@@ -7225,6 +7225,10 @@ static void loadMetadataPass1(
         // part of a type's identity, and the import path's tables are keyed
         // by that identity — so the arity has to be on the symbol HERE.
         t->genericArity = td.genericParams.size();
+        return t;
+    };
+    for (const MetaTypeDecl& td : md.types) {
+        sema::TypeSymbol* t = makeShell(td);
         // fix #10463: the shell table is keyed by the type's IDENTITY KEY —
         // the qualified type name WITH the generic arity ("Box" vs "Box.1")
         // — so a module that exports two arity twins keeps BOTH of them
@@ -7243,6 +7247,17 @@ static void loadMetadataPass1(
         // at convert-time, points to the populated symbol by codegen time.
         registerNestedTypeShells(td, ctx, *t, localTypes);
     }
+    // fix #11111 (§2.8.2, v0.369): a type that the module does not export. "Internal
+    // declarations so carried do not become visible to the consumer's source": it
+    // is in this module's own table only, and no name lookup reaches it.
+    const std::size_t firstCarried = ctx.importedSymbolCount();
+    for (const MetaCarriedType& c : md.carriedTypes) {
+        sema::TypeSymbol* t = makeShell(c.declaration);
+        t->enclosingTypePath = c.enclosingTypePath;
+        localTypes[t->arityEnclosingPath()] = t;
+        created.push_back(t);
+    }
+    ctx.withholdImportedSymbolsFrom(firstCarried);
 }
 
 // §2.5 / #1487 — Pass 2 (+ pass 3 + side-table publish): fill generic params,
@@ -7261,9 +7276,7 @@ static void loadMetadataPass2(
     // the order in which the methods are declared does not decide the verdict.
     std::vector<DefaultChainEdge> chainEdges;
 
-    for (std::size_t i = 0; i < md.types.size(); ++i) {
-        const MetaTypeDecl& td = md.types[i];
-        sema::TypeSymbol* t = created[i];
+    const auto fill = [&](const MetaTypeDecl& td, sema::TypeSymbol* t) {
         t->genericParams =
             loader.convertGenericParams(td.genericParams, t->memberScope);
         // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
@@ -7320,7 +7333,13 @@ static void loadMetadataPass2(
         // dependency's type, so every shell must already be registered.
         loader.convertChoiceCases(td, *t);
         // (registration moved to pass 1 for order-independent by-name binding.)
-    }
+    };
+    for (std::size_t i = 0; i < md.types.size(); ++i)
+        fill(md.types[i], created[i]);
+    const std::size_t firstCarried = ctx.importedSymbolCount();
+    for (std::size_t i = 0; i < md.carriedTypes.size(); ++i)
+        fill(md.carriedTypes[i].declaration, created[md.types.size() + i]);
+    ctx.withholdImportedSymbolsFrom(firstCarried);
 
     // fix #3540 (§11.6 / §2.8.3 rule 3, v0.285): every type of this module is
     // now registered in `localTypes` — the top-level ones by pass 1, the §11.6
@@ -8363,6 +8382,34 @@ bool loadDependencies(const std::vector<std::string>& artifactPaths,
     // the global by-name lookup in pass 2 sees the whole import set at once.
     for (DepState& st : states)
         loadMetadataPass1(st.md, ctx, st.localTypes, st.created);
+    // fix #11111 (§2.8.2, v0.369): an artifact compiled against another version of
+    // a module may refer to a type that the module no longer has. The consumer
+    // "rejects it with a diagnostic naming the artifact and recommending its
+    // recompilation, and never resolves […] against the interface as if the fact
+    // were absent".
+    std::map<std::string_view, const DepState*> byModule;
+    for (const DepState& st : states) byModule.emplace(st.md.moduleName, &st);
+    for (const DepState& st : states) {
+        const MetaType* absent = nullptr;
+        forEachNamedType(st.md, [&](const MetaType& t) {
+            if (absent || t.origin != NamedOrigin::Declared) return;
+            const auto it = byModule.find(t.declaringModule);
+            if (it != byModule.end() &&
+                it->second->localTypes.count(sema::TypeSymbol::arityKeyFor(
+                    t.namedName, t.genericArgs.size())) == 0)
+                absent = &t;
+        });
+        if (!absent) continue;
+        if (diag)
+            *diag = "the interface of '" + st.path + "' refers to type `" +
+                    absent->namedName + "` of module '" +
+                    absent->declaringModule +
+                    "', which the presented artifact of that module does not "
+                    "describe; recompile '" + st.path + "' against it (§2.8.2)";
+        if (failedPath) *failedPath = st.path;
+        return false;
+    }
+
     // Pass 2 across ALL dependencies: fill members/bases, now that every shell is
     // registered — a Named ref binds by name whatever the load order.
     for (DepState& st : states)
