@@ -11,11 +11,24 @@ Compiler: prerelease `r48-25714df8`, `--checked-disposal`. It implements none of
 | `e_block` | subscription ended by `do … end` before the transfer | compiles; correct |
 | `f_replace` | `h.F` is overwritten under the subscription | compiles; the old value is disposed and flagged |
 | `g_this` | `_ev +=` over a borrow of `_f`; the same method sends `move _f` | compiles; `handler 99` |
-| `h_user` | `a_field` with a user class that stores the callback | compiles; `handler 99` |
-| `i_reader` | a class that keeps a `scoped` borrow | compiles; `DisposedAccessException` after the other domain disposed the value |
+| `h_user` | `a_field` with a user class that stores the callback | compiles; `handler 99` or `DisposedAccessException`, depending on the run |
+| `i_reader` | a class that keeps a `scoped` borrow | compiles; either, as `h_user` |
 | `j_reader_direct` | the same over a local `q`; `move q` is sent | rejected (§28.14) |
 | `k_register` | `CancellationToken.Register` | compiles; `handler 99` |
+| `l_pin` | the callback is bounded by `using var ev := pub.Ev;` in a block | compiles; `handler 99` |
+| `m_pin_crash` | the same, with the captured local in the block and no transfer | compiles; crashes in both modes (#11189) |
+| `n_self_transfer` | the handler itself sends `move h.F` and is invoked again | compiles; `handler 7`, then `handler 99` |
+| `o_other_handler` | a second handler makes the transfer | compiles; the first handler prints 99 after the transfer |
+| `p_moved_out` | the event source is moved out of its bounding object | compiles; `handler 99` |
+| `q_task_lambda` | a lambda that returns a task, on an `AsyncEventSource` | compiles; `show 99` |
+| `r_methodref` | the handler is a method reference on `h.F!` | compiles; `on 99` |
+| `s_ctor_sub` | the constructor subscribes, another method sends | compiles; `handler 99` |
+| `t_dispose_sub` | the subscription is disposed before the transfer | compiles; correct |
+| `u_async_cb` | `await ev.RaiseAsync(x)`, the end of the subscription, then the transfer | compiles; correct |
+| `v_return` | `return (move h.F)!` under the subscription | compiles; correct |
+
+`d_holder` and `f_replace` print nothing from the handler: `Raise` drops an exception that a handler throws (#11188). Probes `l_pin` to `v_return` were written by the critic.
 
 Rerun: `bezelc --checked-disposal -o out probes/<name>.bzl && ./out`.
 
-`python3 count.py`, from the repository root, lists programs in which a stored callback or `scoped` borrow is followed by a transfer in the same body. It reads syntax only. Result on `main` at 71bfb2059: 21,691 programs, 266 with a stored callback or borrow, 3 with a later transfer (`guide4_0014`, `s28_3_9_0158`, `s28_3_9_0159`).
+`python3 count.py`, from the repository root, lists method bodies in which a stored callback or `scoped` borrow is followed by a `move` or by a `return` of a name. It reads syntax only. Result on `main` at 71bfb2059: 21,691 programs, 244 bodies that store one, 4 with a later `move` out of a field, 4 with a later `move` of a local, and 14 with a later `return` of a name.
