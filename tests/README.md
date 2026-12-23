@@ -21,7 +21,7 @@ phase's spec-derived tests go:
 - `lexer/` — §1, §18, §34, Appendix B
 - `parser/` — Appendix A, §17, §19–§21
 - `sema/` — §3–§14
-- `ownership/` — §28, Appendix C
+- `ownership/` — §28 (since v0.374 §36–§41 and Appendix F), Appendix C
 
 Every `*.cpp` under these directories joins the suite automatically
 (`file(GLOB … CONFIGURE_DEPENDS)` in `tests/CMakeLists.txt`); to **exclude** a

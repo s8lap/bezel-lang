@@ -1,0 +1,28 @@
+# statics features=locals,asgm,fields,params,calls,kept,statics,tasks vars=6 len=12 random=300000 race
+    10283  first argument only: accepted
+      613  first argument only: may fault
+             e.g. new e / { /   newx f /   staf a e f /   start t f / }
+    57499  first argument only: rejected
+      573  first argument only: reported transfer, may race
+             e.g. new d / new c / sta e c d / ret b e / send d / use b
+     1922  first argument only: reported transfer, never races
+             e.g. par d / new e / peek b / sta f d e / send e / use b
+        8  no argument: SILENT RACE
+             e.g. par d / fbrw e d / par c / sta a c d / use d / fmove f a / send f / use e
+    10489  no argument: accepted
+      669  no argument: may fault
+             e.g. new e / { /   newx f /   staf a e f /   start t f / }
+    57293  no argument: rejected
+      728  no argument: reported transfer, may race
+             e.g. new d / new c / sta e c d / ret b e / send d / use b
+     1924  no argument: reported transfer, never races
+             e.g. par d / new e / peek b / sta f d e / send e / use b
+    67782  programs
+    10201  rule: accepted
+      597  rule: may fault
+             e.g. new e / { /   newx f /   staf a e f /   start t f / }
+    57581  rule: rejected
+      505  rule: reported transfer, may race
+             e.g. new d / par a / staf e a d / peek f / send d / use f
+     1922  rule: reported transfer, never races
+             e.g. par d / new e / peek b / sta f d e / send e / use b

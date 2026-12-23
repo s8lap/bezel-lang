@@ -10,13 +10,13 @@
 module Conf;
 
 public class Program
-  public static method F(g: Guid): Object
+  public static method F(g: Guid, other: Object?): Object
     return g;
   end F;
 
   public static method Main()
     var n: Guid? := Guid.Empty;
-    var f := F(n);
+    var f := F(n, null);
     Console.WriteLine(f.Equals(Guid.Empty));
   end Main;
 end Program;

@@ -191,7 +191,7 @@ The paired records that support the queue:
 For a ruling or a design-change graduation (the full path):
 
 - [ ] Classify the change (§2). Design change → it must already be an accepted proposal (§6).
-- [ ] If the change touches §28/§30.5: state its kernel classification — derivation (name the K's), axiom extension (name the axiom), or new axiom (add the register row with its recorded reason) (v0.198).
+- [ ] If the change touches §36–§41, Appendix F or §30.5: state its kernel classification — derivation (name the K's), axiom extension (name the axiom), or new axiom (add the register row with its recorded reason) (v0.198).
 - [ ] If the change adds or alters a compile-time rule: state its body-locality classification (proposal 0105 §1) — local (no cross-body information), fact-discharged (names the per-body facts it consumes), carve-out (generic instantiation, confined to its two clauses), or invariant amendment (explicit, with the recorded reason) (v0.262).
 - [ ] If the change records a new decline, deferral, non-goal, or retirement — or graduates or declines a proposal: add or update its row in `DECLINED.md`'s decline index in the same commit, with its verdict class, its authoritative record (file + section), and its reopening bar or `—(none stated)`. This binds a decline recorded outside a graduation train too — a per-section decision record, a rationale amendment, a gate-round ruling — since that is how most declines actually arrive (v0.262-era, 2026-08-20).
 - [ ] Author the ruling with exact `old→new` edits; cite every `§` against the current heading.

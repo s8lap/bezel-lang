@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.370 — December 2026**
+**Companion to the Bezel Language Specification, v0.375 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17007,3 +17007,170 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: no case stated the old rule. New, unclassified: `s28_7_0014`–`0032` and `s28_3_9_0128`. The manifest had missed v0.369's cases and is regenerated with them. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380). Spec §28.7 gains a block.
+
+### v0.371 changelog (v0.370 → v0.371)
+
+**A static method without `owned` lends from its arguments (2026-12-23).** [Proposal 0222](proposals/0222-static-results-borrow-from-their-arguments.md), which replaces stage 2 of [proposal 0088](proposals/0088-concrete-static-selectors.md). ([#3054](https://github.com/s8lap/bezel-lang/issues/3054).) Until now `static method Longer(a: Item, b: Item): Item` was rejected at its declaration, although the same body compiled as a generic method and as a lambda.
+
+- **The rule** (spec §28.3.6, rewritten; the announcement table's rows 4, 7 and 8; K1.5; the *Any call* row; Appendix C.3). A static method or operator with an unmarked class or interface result lends it. The result borrows from what each plain argument contributes. The declaration is rejected only where no plain parameter can contribute, and a body that returns a new object, or a borrow of a local or of an `owned` parameter, is rejected at the return.
+- **Values that hold borrows** (spec §9.7, §28.3.8). A static method may return a span, or a record or choice that holds a borrow, over its plain parameters, and the result carries the same sources. `Trim(s: Span<int>): Span<int>` is admitted. Static storage may be returned the same way.
+- **Interface members** (spec §11.8, §28.3.6 clause 4). A method that implements a static interface member is read by the member's row.
+- **Function values** (spec §27.1.1, §27.6). A value or a reference whose result is lent is not usable where the target's return is mint-announcing.
+- **Move-only arguments** (spec §28.3.5). One contributes the borrows it carries whether or not the parameter is spelled `owned`.
+
+**A value may not be transferred while a task started over it may still be running (2026-12-23).** [Proposal 0221](proposals/0221-pending-tasks-in-the-consume-site-freeze.md). ([#11182](https://github.com/s8lap/bezel-lang/issues/11182).) Until now `using var t := Show(a); using var s := Domain.Spawn(Serve, move a);` compiled, and the two domains could use `a` at the same time.
+
+- **Pending tasks** (spec §28.3.9, a new rule; K4.3, K5.1, K5.5, K6.4; §28.3.8 *Reach*; §28.3.12 clause 5; §28.14; §30.1; §30.14; Appendix C). A task that the body starts counts as a live local borrow at a transfer until it has certainly settled: by an `await`, a completed `Wait()` or read of `Result`, either of these on a `Task.WhenAll` over it, a `Task.WhenEach` loop that runs to its end, or a completed `Join()` of its `TaskScope`. A `move` into a local and a store into an unfrozen owned field stay admitted, and so do a disposal and an overwrite.
+- **What is not rejected:** a transfer where the body does not show that the task holds the value, which the trust-admission report names, and a task that the body does not see, such as one that a callee starts and abandons. The rule lists them. They stay under the frame-held clause (K4.3).
+
+**An arm of an expression-form `case` takes no type from the position of the `case` (2026-12-23).** ([#11171](https://github.com/s8lap/bezel-lang/issues/11171).) Spec §19.2 now says so, as §20 does for an `if` expression: a collection literal, the `new()` shorthand and a bare case construction are errors as an arm.
+
+- **Kernel.** Both rules are derivations: 0222 from K2.4, 0221 from K2.2, K5.1 and K6.4. No axiom is added. Body locality: local.
+
+**Documents touched.** Spec as listed. Rationale §5.7, §5.31, §12.10. Code-generation reference §4.3, §4.6, §7.2, the rejected shapes and the pins (v0.371). Guide 01 §4, Guide 04 §2, the Tour. The guides' and the Tour's pins are unchanged.
+
+**Migration.**
+
+  Newly accepted: static methods and operators that return a borrow of a plain parameter, or a value that holds one. A method made generic only to be accepted may drop the type parameter. The generic form still counts fewer arguments.
+
+  Newly rejected, static results: a function value or method reference with a lent result at a slot whose return is `IEnumerable<T>`, a `Task` or another mint-announcing type. Return the interface from the lambda through a fresh frame, or type the slot at the concrete collection. Also a use of a result beyond a move-only argument whose borrows it may carry, and a witness that returns a parameter its interface member does not count. And the result of a static method that returns a record or a choice that may hold a borrow is bounded by the arguments: `return Parse(s);` is rejected where `s` is a local and `Parse(s: Src): Loaded` returns such a type. Take the argument as `owned`, or return a type that holds no borrow.
+
+  Newly rejected, tasks: a transfer of a value that a task started in the same body borrows, before the task has settled. Await the task first, give it the value (`owned`), or store the value first and start the task from its new holder. A transfer that stays in the domain is rejected too.
+
+  Newly rejected, `case`: an arm that needs a type from outside. Name the type in the arm, or use the statement form.
+
+  Behaviour: none. The checks change no generated code.
+
+  Spec-ahead-of-impl: #11182 (pending tasks), #3054 (static results), #11171 (the `case` arm).
+
+  Rule corpus: `s28_3_0001`, `s28_3_6_9715`, `s9_7_0019` and `s9_7_0021` stated the old return rule and are changed. Twenty cases declared a static method that no revision admitted, or one that hid the rule under test, and are repaired. `s28_5_9201` stored a borrow-carrying record in a field's collection, which §9.7 rejects ([#11180](https://github.com/s8lap/bezel-lang/issues/11180)); it stores the null-source form now. New, unclassified: `s28_3_9_0129`–`0163`, `s28_3_6_0001`–`0016`, `s19_2_0371`–`0374`, `s9_7_0371`, `s27_1_1_0371` and `s27_6_0371`. The manifest and the coverage matrix are regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.372 changelog (v0.371 → v0.372)
+
+**A value may not be transferred while a stored callback holds it (2026-12-23).** [Proposal 0224](proposals/0224-stored-callbacks-in-the-consume-site-freeze.md). ([#11184](https://github.com/s8lap/bezel-lang/issues/11184).) Until now `var b := h.F!; using var sub := ev.Subscribe(lambda(x) => Show(b)); using var s := Domain.Spawn(Serve, (move h.F)!);` compiled, and the two domains could use the object at the same time.
+
+- **Stored callbacks and borrows** (spec §28.3.9 *Pending tasks* clause 8; K5.1, K5.5, K5.7; §28.3.8; §28.15 *The freeze*; §30.14; Appendix C). The clause covered callbacks given to a `TaskScope`. It now covers every value given to a `scoped` parameter: an event handler, a token registration, a method reference, and a borrow that an object keeps. The value is held until the scope of the bounding `using var` ends, and to the end of the body where `this` is the bound. An overwrite, a disposal and a `move` into a local stay admitted.
+- **What is not rejected:** a transfer made by a lambda or by another method, one that runs during an `await` of the storing body included, a callback or a task that still runs when the scope ends, and a storing object moved out of its bounding object. K4.3 gains a storage-held clause for them, and the trust-admission report a line for a `scoped` argument that `this` bounds and that holds something other than `this` (§28.3.12 clause 1). *Scope* clause 1's first residual names lambdas, pending tasks and stored values.
+- **The report's frame-held line** is printed for a stored callback that returns a task whether or not the callback is `async` (§28.3.12 clause 1, §28.14 *Quiescence*).
+
+**A `using var` that disposes nothing is no bound (2026-12-23).** ([#11189](https://github.com/s8lap/bezel-lang/issues/11189).) `using var ev := pub.Ev; ev.Add(lambda(x) => Show(q));` was admitted, although `pub.Ev` keeps the handler after the scope of `ev`, and `q`, ends. A `using var` over a borrow, a copyable value such as a token, or a runtime-managed value now bounds neither a capturing callback nor a borrow (spec §28.14).
+
+- **Kernel.** The first rule is a derivation from K5.1. The second narrows A11's forms. No axiom is added. Body locality: local.
+
+**Documents touched.** Spec as listed. Standard library §2.21 and §6.1. Rationale §5.26 and §5.31. Code-generation reference §4.2, §4.4, §4.6, §7.6 and the pins (v0.372). Guide 01 §10, Guide 04 §8. The guides' and the Tour's pins are unchanged.
+
+**Migration.**
+
+  Newly rejected, transfers: a transfer of a field's value while a callback or an object stored in the same body holds a borrow of it, a `return` of it, a transfer after an explicit `sub.Dispose()` and a transfer that stays in the domain (adding the value to an owning collection) included. End the subscription in a `do … end` block first. Where `this` is the bound, make the transfer first, or let the handler read the field when it runs. For a value that goes into a holder of the same domain, store it first and subscribe over a borrow read from the holder.
+
+  Newly rejected, bounds: a capturing handler added through a `using var` over a borrow or a token. Write `using var sub := pub.Ev.Subscribe(…)`. `pub.Ev.Add(…)` works only where `Ev` is an `owned` field and `pub` is a `using var` declared after everything the handler captures.
+
+  Behaviour: none. The checks change no generated code.
+
+  Spec-ahead-of-impl: #11182 (pending tasks, stored callbacks included), #11189 (the bound).
+
+  Rule corpus: no case stated an old rule; seven quoted a sentence that changed (`s28_3_9_0116`, `0118`–`0120`, `0158`, `0159`, `s28_14_0032`). New, unclassified: `s28_3_9_0164`–`0181`, `s28_3_12_0001`–`0003` and `s28_14_0372`–`0377`. The manifest and the coverage matrix are regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.373 changelog (v0.372 → v0.373)
+
+**Five corrections before §28 is regrouped (2026-12-23).** [Proposal 0225](proposals/0225-regrouping-section-28.md) moves §28 into new chapters without changing its text. The work on its samples found five sentences that were wrong or too broad beside the rule they cite. They are corrected first. No rule changes.
+
+- **A borrow of a value that `move` takes** (spec §28.8.1). The text said that the `move` itself is never frozen and that every later transfer by the taker is. By §28.3.9 *Field paths*, a `move` that stands directly at another frozen position, such as an `owned` argument, is frozen, and a later `move` into a local or store into an owned field is not.
+- **An unmarked read** (spec §28.3.7) is a borrow for a class- or interface-typed binding. A move-only value moves (K3.12, §15.3), and under `using var` the unmarked read is an error (§28.10).
+- **The bare field name** (spec §28.8.1). `move _resource` is a field `move`, as Appendix A.7 says. The text listed it among the forms of a named binding, which may not stand at a marker-free position, and so excluded `return move _resource with …`.
+- **The consume table** (spec §28.3.4, §28.3.7). A read in one of its positions consumes the local. The text said that it transfers ownership, which an explicit disposal (K3.9) does not.
+- **Slots of an owning inline array** (spec §28.7) are never moved-from (K9.2). The text spoke of accounting for such slots, and now names what §15.3 defines: slots whose object was already disposed.
+
+**An `out owned` slot is frozen against reassignment (2026-12-23).** After `r := new Item(); var b := r;` in a method with `out owned r: Item`, a second `r := new Item();` disposes the value that `b` borrows. §28.7 lists the slot among the locations whose old value an assignment disposes, but K5 named only locals and `owned` parameters as frozen. The slot is the callee's own for the call (§22.3), so its borrows are visible in the body as a local's are, and the reason of K5.2 applies: the assignment does not show that it disposes something. It is frozen (spec K5, §28.3.9, §28.7), and so is the slot of a plain `out` parameter of move-only type, where `owned` is redundant (§28.1). The other rules for owned bindings name the slot too: a closure may not assign to it (§28.3.7), it may not be a `ref` or `out` argument (§22.3), and it takes an owned value only (§28.3.3). The alternative, to leave it to checked disposal as for a field, was declined: a field may have aliases that the body does not see, and this slot has none.
+
+- **Kernel.** K5's opening names the slot. No axiom is added. Body locality: local.
+
+**Documents touched.** Spec as listed, and Appendix C.3. Rationale §5.26 (A13). Code-generation reference (three sentences) and the pins (v0.373). `DECLINED.md` (one row). The guides' and the Tour's pins are unchanged.
+
+**Migration.**
+
+  Newly rejected: reassigning the callee's slot of an `out owned` parameter while a local borrow of its value is live. Reassign after the last use of the borrow, or build the value in a local and store it once. The compiler already rejects this for a class-typed slot in a method or a constructor, with the diagnostic it gives for a local.
+
+  Spec-ahead-of-impl: a slot in a lambda's body, and a slot of a move-only type. The compiler accepts both today.
+
+  Rule corpus: new, `s28_7_0910`–`0914`. Requoted: `s28_3_9904`, `s28_3_9905`, `s28_3_9908`. The manifest and the coverage matrix are regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.374 changelog (v0.373 → v0.374)
+
+**§28 is regrouped into six chapters and an appendix (2026-12-23).** This is step 1 of [proposal 0225](proposals/0225-regrouping-section-28.md). The rules on ownership were one chapter of 74,000 words, in the order in which they were added. They now stand by subject: §36 Owned and borrowed values, §37 Disposal, §38 Moving and replacing, §39 Borrowing, §40 Storing borrows, §41 Owning collections and shared ownership, and Appendix F The ownership kernel. The text is moved, not rewritten, and no rule changes. Splitting the long paragraphs is a later step.
+
+- **What stays in §28.** The introduction, the table that says where each question is answered, and every old heading with one line that says where its text is now. Citations of the old numbers in the compiler, its tests and earlier documents therefore still resolve.
+- **What was divided.** Three rules on using a borrow whose value has ended, from §28.2 and §28.7, are together in §39.3. The rules on deferred activation, from §28.3.11, are in §39.4. The table of contents of §28.3 (*Map of this section*) is gone, since its parts are no longer in one place.
+- **What keeps its name.** Link targets, the numbered clauses, the named paragraphs, K1 to K9 and A1 to A15.
+- **Citations of a divided section.** A link to §28.3 as a whole, or to a rule that left §28.2, §28.7 or §28.3.11, now names the section that holds the rule. In the rationale, a plain "§28.3" without a link keeps the old number.
+- **What changed in the moved text.** Section numbers, and phrases such as "below" and "this chapter" where the thing they point at is now in another section. Each new chapter opens with one sentence on its subject.
+
+| Until v0.373 | Now |
+|---|---|
+| 28.1 | §36.2 |
+| 28.2 | §37.1; *Use after a dominating explicit disposal* is in §39.3 |
+| 28.3 | §36.1; the parts of §28.3 follow |
+| 28.3.1 | Appendix F.1 |
+| 28.3.2 | Appendix F.2 |
+| 28.3.3 | §36.3 |
+| 28.3.4 | §36.4 |
+| 28.3.5 | §36.5 |
+| 28.3.6 | §36.6 |
+| 28.3.7 | §38.1 |
+| 28.3.8 | §39.1 |
+| 28.3.9 | §39.2 |
+| 28.3.10 | §37.5 |
+| 28.3.11 | §37.6; deferred activation is in §39.4 |
+| 28.3.12 | §39.5 |
+| 28.3.13 | §37.7 |
+| 28.4 | §37.2 |
+| 28.5 | §36.7 |
+| 28.6 | §37.3 |
+| 28.7 | §38.3; *Use after a dominating field write* and *Use after a certain end* are in §39.3 |
+| 28.8 | §38.2 |
+| 28.8.1 | §38.4 |
+| 28.9 | §37.8 |
+| 28.10 | §37.4 |
+| 28.11 | §41.1 |
+| 28.12 | §37.9 |
+| 28.13 | §41.2 |
+| 28.14 | §40.1 |
+| 28.15 | §40.2 |
+
+**Documents touched.** Spec §28, §36–§41, Appendix F and the table of contents. Section numbers in links and text in the rest of the spec, the standard library, the rationale, the code-generation reference and Guides 1 to 5 and 7. The pins of the standard library, the rationale and the code-generation reference (v0.374).
+
+**Migration.**
+
+  Programs: none.
+
+  Citations: cite the new number in new text and code. An old number is still found through §28.
+
+  Rule corpus: existing case ids and sections keep the old numbers, and `coverage.py` counts them at the new ones. No expectation changes. Requoted: `s28_2_3605`, and 14 cases that quote *Captured owned bindings* (`s28_3_7_5304`, `5308`, `5309`, `7611`, `7612`; `s28_3_8205`–`8209`, `8215`–`8218`). New, for rules that had no case: `s39_4_0001`–`0003`; the compiler accepts `0003` today (#5698). The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.375 changelog (v0.374 → v0.375)
+
+**The long paragraphs of the ownership chapters are split (2026-12-23).** This is step 2 of [proposal 0225](proposals/0225-regrouping-section-28.md). No rule changes. In §36 to §41 and Appendix F.1, 127 paragraphs and list items of 150 words or more are divided between sentences, and every sentence is kept as it was, in the same order.
+
+- **Headings.** Twelve headings without a number are added in the longest stretches: three in §36.3, one in §37.8 and eight in §39.1. No section number and no link target changes.
+- **Wording.** Four phrases named a paragraph, a sentence or a list that the split divides, and now name the rule or the section: one each in §39.2 (*Frame locals*) and §39.3 (*Use after a dominating explicit disposal*), and two in §39.1.
+- **What is left.** The longest paragraph had 919 words and now has 229. 27 paragraphs still have 150 words or more, because they consist of one to three long sentences. Such sentences are reworded when a later revision touches them (step 3 of the proposal).
+
+**Documents touched.** Spec §36 to §41 and Appendix F.1. The pins of the standard library, the rationale and the code-generation reference (v0.375).
+
+**Migration.**
+
+  Programs: none.
+
+  Citations: none. Clause numbers are unchanged.
+
+  Rule corpus: no expectation changes. Requoted: `s28_2_4804` and `s28_2_8413`. `coverage.py` now counts the text below a heading without a number as part of its section. It stopped reading there, so the counts of 51 sections rise (§9.8 from 1 to 41), and none of them turns out to be uncovered.
+
+  Doc-example corpus: not regenerated (#1380).

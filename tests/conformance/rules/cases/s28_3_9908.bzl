@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: both arms of an if statement consuming the owned local into a literal call argument are accepted
-//! rule: the read transfers ownership out of `x` and `x` takes the
+//! rule: the read consumes `x`, and `x` takes the
 //! cites: 28.3, 28.3.4, 28.3.1
 //! expect: run
 //! stdout: 1

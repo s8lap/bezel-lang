@@ -2,7 +2,7 @@
 """Every K-citation in src/ and tests/ must name a row the ownership kernel defines (#5586).
 
 A §-citation names a SECTION; a K-citation names a ROW of the ownership
-kernel (spec §28.3.1, v0.361).  `scripts/check_src_citations.py` resolves the
+kernel (spec Appendix F.1, v0.374).  `scripts/check_src_citations.py` resolves the
 §-citations; before this file, NOTHING resolved the K-citations, so a row
 number could be orphaned silently and nobody would hear of it.
 
@@ -59,9 +59,11 @@ except ImportError:
 
 SPEC = 'docs/Bezel_Language_Spec.md'
 # The kernel subsection.  Two ways to find it: by its number, and by its
-# title.  Either suffices; the number is tried first because it is the
-# stable spelling.
-KERNEL_HEADING_NO = re.compile(r'^#{2,5}\s+28\.3\.1\b')
+# title.  Either suffices; the number is tried first, over the whole
+# document, because the title occurs three times since v0.374: at the
+# pointer that stands at the old number 28.3.1, at Appendix F, and at F.1,
+# which holds the rows.
+KERNEL_HEADING_NO = re.compile(r'^#{2,5}\s+F\.1\b')
 KERNEL_HEADING_TITLE = re.compile(r'^#{2,5}\s+\S.*ownership\s+kernel', re.I)
 # A kernel block opens with `**K1 -- Value classification.**`.
 KERNEL_BLOCK = re.compile(r'^\*\*K(\d+)\s*[—–-]')
@@ -96,9 +98,10 @@ def kernel_section(text):
     """
     lines = text.split('\n')
     start = None
-    for i, ln in enumerate(lines):
-        if KERNEL_HEADING_NO.match(ln) or KERNEL_HEADING_TITLE.match(ln):
-            start = i
+    for heading in (KERNEL_HEADING_NO, KERNEL_HEADING_TITLE):
+        start = next((i for i, ln in enumerate(lines) if heading.match(ln)),
+                     None)
+        if start is not None:
             break
     if start is None:
         return None
@@ -238,6 +241,9 @@ def selftest():
         io.open(os.path.join(d, SPEC), 'w', encoding='utf-8').write(
             "# S\n\n"
             "#### 28.3.1 The ownership kernel (K1-K9)\n\n"
+            "Now [Appendix F.1](#sec-ownership-kernel).\n\n"
+            "## Appendix F: The ownership kernel\n\n"
+            "### F.1 The ownership kernel (K1-K9)\n\n"
             "**K1 -- Value classification.** Every expression has one kind:\n\n"
             "1. **owned** -- the holder carries the obligation.\n"
             "2. **borrowed** -- no obligation.\n\n"
@@ -253,7 +259,7 @@ def selftest():
             "13. **Marker economy.** A consume is spelled by the marker.\n"
             "14. **Affinity.** An undischarged value is disposed at scope end.\n"
             "15. **Ownership.** The obligation moves with the value.\n\n"
-            "#### 28.3.2 The axiom register (A1-A15)\n\n"
+            "### F.2 The axiom register (A1-A15)\n\n"
             "1. **A1.** Nothing here is a kernel row.\n\n"
         )
         src = os.path.join(d, 'src/a.cpp')

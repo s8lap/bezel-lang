@@ -23,12 +23,12 @@ public class Holder
 end Holder;
 
 public class Program
-  static method Pick(i: int): Encoding?
+  static method Pick(i: int, none: Encoding?): Encoding?
     if i = 0 then return Encoding.UTF8; end;
     if i = 1 then return Encoding.UTF16; end;
     if i = 2 then return Encoding.UTF32; end;
     if i = 3 then return Encoding.ASCII; end;
-    return null;
+    return none;
   end Pick;
 
   static method Flag(present: bool): string
@@ -43,7 +43,7 @@ public class Program
 
   public static method Main(): int
     for var i in 0 ..< 5 do
-      var e: Encoding? := Pick(i);
+      var e: Encoding? := Pick(i, null);
       Console.WriteLine(i.ToString() + " " + Len(e).ToString() + " " + Flag(e <> null));
     end for;
     var h := new Holder();

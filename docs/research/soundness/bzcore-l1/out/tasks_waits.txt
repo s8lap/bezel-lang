@@ -1,0 +1,11 @@
+# tasks features=locals,tasks,waits,throw vars=2 len=5 try
+      686  last-use: SILENT RACE
+             e.g. new a / start t a / send a
+      168  last-use: newly rejected, may race
+             e.g. new a / start t a / send a / drop t
+    45848  programs
+      854  rule: newly rejected, may race
+             e.g. new a / start t a / send a
+    11124  today: accepted
+      854  today: may race
+             e.g. new a / start t a / send a

@@ -23,8 +23,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import corpus  # noqa: E402
 
-HEADING_RE = re.compile(r'^(#{2,4})\s+(?:(\d+(?:\.\d+)*)\.?\s+)?(.*)$')
-SECTION_REF_RE = re.compile(r'§(\d+(?:\.\d+)*)')
+HEADING_RE = re.compile(r'^(#{2,4})\s+(?:((?:F\.)?\d+(?:\.\d+)*)\.?\s+)?(.*)$')
+SECTION_REF_RE = re.compile(r'(?:§|Appendix (?=F\.))((?:F\.)?\d+(?:\.\d+)*)')
+
+# A section that has moved keeps its old heading, followed by one line that says
+# where it is now (`Now [§37.4](#...)`). Case ids and older citations keep the old
+# number; the matrix counts them at the first place the line names.
+MOVED_RE = re.compile(r'^Now \[(?:§|Appendix )([\dF.]+)\]\(#')
+MOVED_ALL_RE = re.compile(r'\[(?:§|Appendix )([\dF.]+)\]\(#')
 
 # The phrases the documents use to state a compiler-enforced consequence.
 DENSITY_RE = re.compile(
@@ -58,11 +64,14 @@ def parse_sections(path, doc_tag):
     for line in lines:
         m = HEADING_RE.match(line)
         if m and m.group(2):
-            current = {"doc": doc_tag, "section": m.group(2),
+            current = {"doc": doc_tag, "section": m.group(2), "level": len(m.group(1)),
                        "title": m.group(3).strip().replace("`", ""), "body": []}
             sections.append(current)
-        elif m and not m.group(2):
-            current = None  # an unnumbered heading (Appendix, Contents) ends the run
+        elif m:
+            # An unnumbered heading below the section's own is part of the
+            # section; one at its level or above (Appendix, Contents) ends it.
+            if current is not None and len(m.group(1)) <= current["level"]:
+                current = None
         elif current is not None:
             current["body"].append(line)
     for s in sections:
@@ -74,7 +83,11 @@ def parse_sections(path, doc_tag):
         # permanently uncovered high-value gap, and every wave re-investigates it
         # and finds nothing. Spec §1 and §5 are both containers.
         s["container"] = not any(_is_prose(line) for line in s["body"])
-        del s["body"]
+        prose = [line for line in s["body"] if _is_prose(line)]
+        m = MOVED_RE.match(prose[0]) if len(prose) == 1 else None
+        s["moved-to"] = m.group(1) if m else None
+        s["moved-all"] = MOVED_ALL_RE.findall(prose[0]) if m else []
+        del s["body"], s["level"]
     return sections
 
 
@@ -114,6 +127,17 @@ def parse_appendix_c(path):
     return rows
 
 
+def current_sections(path, number):
+    """The section numbers that hold what `number` names: the number itself, or,
+    where it or a subsection of it has moved, every place that text went to."""
+    under = [s for s in parse_sections(path, "")
+             if s["section"] == number or s["section"].startswith(number + ".")]
+    out = [] if under and under[0]["moved-to"] else [number]
+    for s in under:
+        out += [n for n in s["moved-all"] if n not in out]
+    return out
+
+
 def parse_sentences(path, prefix):
     """The rule-stating sentences of a section and its subsections, in order.
 
@@ -129,7 +153,7 @@ def parse_sentences(path, prefix):
         if m and m.group(2):
             num = m.group(2)
             if num == prefix or num.startswith(prefix + "."):
-                current = {"section": num,
+                current = {"section": num, "level": len(m.group(1)),
                            "title": m.group(3).strip().replace("`", ""),
                            "body": []}
                 out.append(current)
@@ -137,7 +161,8 @@ def parse_sentences(path, prefix):
                 current = None
             continue
         if m:
-            current = None
+            if current is not None and len(m.group(1)) <= current["level"]:
+                current = None
             continue
         if current is not None:
             current["body"].append(line)
@@ -149,7 +174,7 @@ def parse_sentences(path, prefix):
         sentences = re.split(r'(?<=[.:;])\s+(?=[A-Z`*(\u00a7])', text)
         sec["rules"] = [s.strip() for s in sentences
                         if DENSITY_RE.search(s) and len(s.strip()) > 30]
-        del sec["body"]
+        del sec["body"], sec["level"]
     return [s for s in out if s["rules"]]
 
 
@@ -168,6 +193,9 @@ def build(docs_dir, base_dir):
     stdlib = os.path.join(docs_dir, "Bezel_Standard_Library.md")
     sections = parse_sections(spec, "spec") + parse_sections(stdlib, "stdlib")
     invariants = parse_appendix_c(spec)
+    moved = {(s["doc"], s["section"]): s["moved-to"]
+             for s in sections if s["moved-to"]}
+    sections = [s for s in sections if not s["moved-to"]]
 
     c_per_section = {}
     for row in invariants:
@@ -183,6 +211,7 @@ def build(docs_dir, base_dir):
     cases_per_section = {}
     for case in rows:
         key = (case["doc"], case["section"])
+        key = (key[0], moved.get(key, key[1]))
         bucket = cases_per_section.setdefault(key, _empty_counts())
         bucket["cases"] += 1
         bucket[case["expect"]] += 1
@@ -306,7 +335,7 @@ def main(argv, base_dir=None):
                          "its subsections), numbered, as an authoring checklist")
     ap.add_argument("--invariants", default="",
                     help="print the Appendix C rows citing SPEC sections under "
-                         "this prefix (e.g. 28, or 28.3) and exit. Appendix C "
+                         "this prefix (e.g. 36, or 36.1) and exit. Appendix C "
                          "indexes the spec only: a stdlib lane wants "
                          "--rules lib:<n>")
     args = ap.parse_args(argv)
@@ -316,12 +345,17 @@ def main(argv, base_dir=None):
         doc = "Bezel_Standard_Library.md" if want.startswith("lib:") \
             else "Bezel_Language_Spec.md"
         want = want[4:] if want.startswith("lib:") else want
+        path = os.path.join(args.docs, doc)
+        places = current_sections(path, want)
+        if places != [want]:
+            print("\u00a7{} has moved: listing {}".format(want, ", ".join(places)))
         n = 0
-        for sec in parse_sentences(os.path.join(args.docs, doc), want):
-            print("\n\u00a7{}  {}".format(sec["section"], sec["title"]))
-            for sentence in sec["rules"]:
-                n += 1
-                print("  {:>3}. {}".format(n, sentence))
+        for place in places:
+            for sec in parse_sentences(path, place):
+                print("\n\u00a7{}  {}".format(sec["section"], sec["title"]))
+                for sentence in sec["rules"]:
+                    n += 1
+                    print("  {:>3}. {}".format(n, sentence))
         print("\n{} rule-stating sentences under \u00a7{}".format(n, want))
         return 0
 
@@ -337,10 +371,14 @@ def main(argv, base_dir=None):
                   "coverage.py --rules lib:{}"
                   .format(want.split(":", 1)[1]), file=sys.stderr)
             return 2
-        rows = parse_appendix_c(os.path.join(args.docs, "Bezel_Language_Spec.md"))
+        spec = os.path.join(args.docs, "Bezel_Language_Spec.md")
+        places = current_sections(spec, want)
+        if places != [want]:
+            print("\u00a7{} has moved: listing {}\n".format(want, ", ".join(places)))
+        rows = parse_appendix_c(spec)
         hits = [r for r in rows
                 if any(ref == want or ref.startswith(want + ".")
-                       for ref in r["refs"])]
+                       for ref in r["refs"] for want in places)]
         for row in hits:
             print("[{}] {}".format(row["group"], row["text"]))
             print()

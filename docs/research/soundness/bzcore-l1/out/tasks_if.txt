@@ -1,0 +1,13 @@
+# tasks features=locals,tasks vars=2 len=5 if
+     3058  last-use: SILENT RACE
+             e.g. new a / start t a / send a
+      764  last-use: newly rejected, may race
+             e.g. new a / start t a / send a / drop t
+   169296  programs
+     3822  rule: newly rejected, may race
+             e.g. new a / start t a / send a
+       32  rule: reported transfer, never races
+             e.g. new a / start t a / if { /   asg a / } else { /   wait t / } / send a
+    26956  today: accepted
+     3822  today: may race
+             e.g. new a / start t a / send a

@@ -10,7 +10,7 @@
 module Conf;
 type Fn := (int, int) -> int;
 public class C
-  public static method Mk(k: int): Object
+  public static method Mk(k: int, other: Object?): Object
     var g: (int, int) -> int := lambda(x: int, y: int) => x - y + k;
     var a: (int, int) -> int := g;
     return a;
@@ -18,7 +18,7 @@ public class C
   public static method Main(): int
     var total := 0;
     for var i in 0..<200 do
-      var o := Mk(i);
+      var o := Mk(i, null);
       var f := o as Fn;
       total := total + f!(1, 2) + f!(4, 1);
     end for;

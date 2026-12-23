@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a closure throwing fresh conditional arms is admitted after the captured owned local was
 //!   moved out
-//! rule: reads borrow (the producers rows above)
+//! rule: reads borrow (the producers rows, §36.4)
 //! cites: 28.3, 28.8.1
 //! expect: run
 //! stdout: caught

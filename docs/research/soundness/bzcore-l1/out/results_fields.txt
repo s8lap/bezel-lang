@@ -1,0 +1,18 @@
+# statics features=locals,fields,statics vars=3 len=5 
+     9258  first argument only: accepted
+       60  first argument only: may fault
+             e.g. new a / new b / sta c a b / asg b / fst c
+    84870  first argument only: rejected
+       18  first argument only: reported transfer, may race
+             e.g. new a / new b / sta c a b / send b / fst c
+     9384  no argument: accepted
+      132  no argument: may fault
+             e.g. new a / new b / sta c a b / asg a / fst c
+    84744  no argument: rejected
+       60  no argument: reported transfer, may race
+             e.g. new a / new b / sta c a b / send a / fst c
+    94128  programs
+     9240  rule: accepted
+       60  rule: may fault
+             e.g. new a / new b / sta c a b / disp a / fst c
+    84888  rule: rejected

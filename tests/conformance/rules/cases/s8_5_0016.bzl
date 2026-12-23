@@ -18,7 +18,6 @@ enum Color Red, Green; end Color;
 choice VC A(x: int), B; end VC;
 class P
  static method Mk(i: int): string => "mk" + i.ToString();
- static method MkObj(i: int): Object => i;
  public static method Main()
  var w: TextWriter := Console.Out;
  var a: [3]int? := [1, null, 3];

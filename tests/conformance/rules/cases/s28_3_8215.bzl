@@ -3,7 +3,7 @@
 //! section: 28.3
 //! title: a closure throwing fresh case arms is admitted when only the scrutinee reads a captured
 //!   owned local
-//! rule: reads borrow (the producers rows above)
+//! rule: reads borrow (the producers rows, §36.4)
 //! cites: 28.3, 31.1
 //! expect: run
 //! stdout: caught

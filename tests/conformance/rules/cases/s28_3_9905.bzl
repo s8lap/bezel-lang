@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a field read of the owned local in an earlier argument precedes the literal that consumes it
-//! rule: the read transfers ownership out of `x` and `x` takes the
+//! rule: the read consumes `x`, and `x` takes the
 //! cites: 28.3, 28.3.4, 22.5
 //! expect: run
 //! stdout: 2

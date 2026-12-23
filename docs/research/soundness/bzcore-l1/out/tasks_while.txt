@@ -1,0 +1,13 @@
+# tasks features=locals,tasks vars=2 len=5 while
+     6248  last-use: SILENT RACE
+             e.g. new a / start t a / send a
+      364  last-use: newly rejected, may race
+             e.g. new a / start t a / send a / drop t
+   631956  programs
+     6612  rule: newly rejected, may race
+             e.g. new a / start t a / send a
+       22  rule: reported transfer, never races
+             e.g. new a / new b / start t a / while { /   start u b /   wait u / } / send b
+    74920  today: accepted
+     6612  today: may race
+             e.g. new a / start t a / send a

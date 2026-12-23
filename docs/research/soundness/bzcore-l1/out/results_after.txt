@@ -1,0 +1,24 @@
+# statics features=locals,fields,asgm,statics vars=4 len=4 after=new a / new b / sta c a b
+   306611  first argument only: accepted
+    17200  first argument only: may fault
+             e.g. new a / new b / sta c a b / asg b / fst c
+  3430459  first argument only: rejected
+     5889  first argument only: reported transfer, may race
+             e.g. new a / new b / sta c a b / send b / fst c
+       55  first argument only: reported transfer, never races
+             e.g. new a / new b / sta c a b / fbrw d c / fst b / send b / use d
+   357831  no argument: accepted
+    54382  no argument: may fault
+             e.g. new a / new b / sta c a b / asg a / fst c
+  3379239  no argument: rejected
+    16210  no argument: reported transfer, may race
+             e.g. new a / new b / sta c a b / send a / fst c
+       50  no argument: reported transfer, never races
+             e.g. new a / new b / sta c a b / fbrw d c / fst a / send a / use d
+  3737070  programs
+   293375  rule: accepted
+    11884  rule: may fault
+             e.g. new a / new b / sta c a b / disp a / fst c
+  3443695  rule: rejected
+       38  rule: reported transfer, never races
+             e.g. new a / new b / sta c a b / asgb c a / sta d a b / send b / fst c

@@ -1,0 +1,369 @@
+# <page name of the revision><TAB><one line on what it changed>. Written for entries whose own titles do not
+# say it; a newer entry needs no row (scripts/build_book.py takes the dated titles of its paragraphs).
+v0-368	Implicit disposal ends narrowing of captured locals; cancelling a `TaskScope` is not a fault; other small decisions
+v0-367	`Task.WhenAll` gains owning overloads; the fresh-store rule covers many-element forms
+v0-366	Callee storage of `scoped` arguments is checked against every bounding object; domain join exceptions carry a snapshot
+v0-365	Closures may not store owned values in captured locals; invisible members cannot be overridden; literal overload ranking
+v0-364	Editorial: more emphasis removed; the rationale no longer records who asked for decisions
+v0-363	Editorial: emphasis reduced throughout the spec and its introduction trimmed
+v0-362	Boxed and other runtime-managed values stay alive while any location refers to them; four smaller clarifications
+v0-361	Twenty-five open questions decided: holders of borrows, `ref` locations, exceptions, async, and stdlib text and IO behavior
+v0-360	Editorial: unimplemented stdlib surfaces such as `string.IsEmpty` and `IFailure` are marked as such
+v0-359	Error handling told one way across all documents; `??` on non-nullables, unreadable files and cancelled domains decided
+v0-358	`IFailure` narrows to outside-world failures and states origin only; no built-in exception implements it
+v0-357	Borrow-bearing classes become a category in the trust-admission report; no verdicts change
+v0-356	New `IFailure` marker separates expected failures from bugs; `catch` can name an interface
+v0-355	`?.` chains continue through plain suffixes; `TimeSpan`, `DateTime`, `Math` and string-casing behavior pinned down
+v0-354	Editorial: the rationale's longest sections are split into subsections
+v0-353	Editorial: the rationale describes the current design instead of its revision history
+v0-352	Editorial: rationale describes the planned work to shrink recorded trust admissions
+v0-351	Editorial: less bolding; rationale states current design; the announcement table is restructured
+v0-350	The trust-admission report names transfers of slot-displaced values; its description brought up to date
+v0-349	Editorial: the example convention is stated and code examples are reformatted
+v0-348	Editorial: examples added for borrowing, async, spawning, name resolution and contracts
+v0-347	Editorial: short examples added to each clause of the ownership kernel
+v0-346	Use after explicit `Dispose()`, fresh values stored in borrowing collections and certain constant faults are compile errors
+v0-345	`Dispose()` exists only on disposable types; no method references to `Dispose`; range literals take the target type
+v0-344	Editorial: the resource management chapter gains a map and numbered parts
+v0-343	Editorial: the branch-equalization ownership example no longer relies on an unstated callee
+v0-342	Editorial: rationale's account of dotted module names corrected; name resolution gets its own section
+v0-341	Editorial: the rationale's opening rewritten
+v0-340	Value-kind closures copy `this`; `catch` cannot rely on facts from its `try`; enum constant and `Equals` overload rules
+v0-339	A type position names only a type; an enum declaring `Equals` has no `=`; name, generic and lambda questions decided
+v0-338	Editorial: the spec is shortened; `static invariant`, `owned`-only overloads and three other unused features are removed
+v0-337	Destructors move fields like other methods; a declared `Equals` is user equality on every value kind
+v0-336	`move loc with e` replaces a field or slot in one step; `IReadOnlySpan` is removed; records with `Equals` need `GetHashCode`
+v0-335	Awaiting a borrowed owning task spends it; function-value hashes match equality; static first use is defined
+v0-334	A class's `Equals(T)` fills the `Object` slot; restoration windows are straight-line; move-only type arguments cannot be copied
+v0-333	Converting a span to another interface or function type is restricted; a type with ambiguous `Equals` is not hashable
+v0-332	Span reads are flag-checked; no `AsyncEventSource<T>` over borrow-holding values; a class's `Equals(T)` needs a matching hash
+v0-331	Statics hold only always-live sources; no `Task<T>` over borrow-holding values; captured values contribute their borrows
+v0-330	Classes can implement `IEquatable` and `IFormattable` despite `Object` member hiding; `string.Equals` is declared at `string`
+v0-329	Values holding borrows cannot convert to `Object` or interfaces; `DisposeAsync()` through a borrow is rejected
+v0-328	A `TaskScope` is owned only by its `await using` binding; moving a move-only field leaves it disposed
+v0-327	Library classes are closed to inheritance; dispatched generic methods decided; `static readonly` is set only in static setup
+v0-326	All seven guides re-checked against the spec; lambdas and generic returns with borrow-carrying values decided
+v0-325	Borrows through generic results, `ref`/`out` and properties decided; the code-generation reference and stdlib §1 restructured
+v0-324	Sendability of unstated library class types decided; function-typed arguments contribute sources to generic calls
+v0-323	An unmarked `using var` over an owned variable is an error; the `\x` escape and setter-parameter rename are removed
+v0-322	Recursive closures admitted; inline-array elements defined; `new()` admits nullable value types; no move-only `ref` parameters
+v0-321	Method receivers are fixed at the call, move-only ones borrowed in place; closures over `ref`/`out` and `scoped Object` decided
+v0-320	Capturing closures cannot pass as `Object` or a bare type parameter; `ref` parameters never narrow
+v0-319	Generic requirements propagate through substitutions; choices over type parameters without `ToString` render the type name
+v0-318	Hashability and equality needs of generic members bind the constructed type; a choice with no `ToString` shows the type name
+v0-317	Generic equality is judged per substitution; borrow-carrying arguments contribute sources to function calls and generic returns
+v0-316	Locals may not shadow enclosing names; class serialization covers inherited fields; `where` does not filter overload candidates
+v0-315	Sibling enum constants in initializers are underlying values; a local's scope starts after its initializer
+v0-314	No implicit enum ordering; same-scope local redeclaration is rejected; generic arity, nested types and `Parse` grammar decided
+v0-313	`double.Parse` and `float.Parse` round as literals do and raise `OverflowException` out of range
+v0-312	`float` and `double` literals are out of range only when rounding is not finite; reference-for-value substitutions decided
+v0-311	A bare generic type name is not the current instantiation inside itself; `decimal(x)` uses the shortest round-trip value
+v0-310	Name collisions and shadowing count generic arity; `decimal` literal rounding; type patterns against value and generic types
+v0-309	Initializers narrow nullables; `char` is not arithmetic; no floating-point to `char` casts; `this(...)` chains must end
+v0-308	Clarifications: recursive aliases, non-defaultable inline arrays, structural view changes and the cause-chaining example
+v0-307	Scoped primary-constructor parameters of class type are admitted; more memory-management guidance from the compiler
+v0-306	Editorial: history and reasoning moved out of the standard library into the rationale and decline index
+v0-305	Editorial: inline revision markers and loaded wording reduced in the standard library
+v0-304	Editorial: inline revision markers and loaded wording removed from the spec
+v0-303	Generic references need exact arity; an inert `static invariant` warns; disposal-use diagnostics cover every use form
+v0-302	`where T: new()` excludes abstract classes; nullable `Task` discards are banned; ordered owners dispose in reverse storage order
+v0-301	Constant enum casts that overflow are compile errors; borrow-record returns, warnings and choice `ToString` decided
+v0-300	Failing constant conversions are compile errors; no member may be named `Dispose`; classes get an implicit public constructor
+v0-299	Non-auto-hashable errors are per member; definite assignment of locals follows defaultability; a second `Dispose()` warns
+v0-298	Closures are borrow-carrying values: a source-set rule replaces the fixed list of permitted captures
+v0-297	Record members cannot be `virtual` or `abstract`; serialized names must be unique for enum constants and choice cases
+v0-296	Overload ranking of method references and lambdas: parameter-count mismatches, `async` lambda wrappers, discarded results
+v0-295	A call through a function-typed value admits no named argument
+v0-294	User-defined sequence literals need an interface: `ICollectionLiteralTarget` or `IOwningCollectionLiteralTarget`
+v0-293	Enums gain `FromNameOrNull` and `NameOf`, mapping between names and values
+v0-292	Type-argument inference edge cases decided; `ISteppable<T>` is not enough for `Range<T>`; `DateTime` range faults overflow
+v0-291	Editorial: the statics rules become two verdict tables, with their grounds moved to the rationale
+v0-290	Stdlib regularized: overload pairs become single signatures with `:=` defaults; some members removed
+v0-289	`when` and `out owned var` are removed; `System.Collections.Generic` is auto-imported; `++`/`--` can no longer be overloaded
+v0-288	Narrowing reaches `+=` and `++`; "parameter-sourced" means plain parameters; `override` admitted on enum and choice members
+v0-287	Editorial and clarification batch: `where T: value` admits choices; yield-placement reasons stated; no rule changes
+v0-286	Operator operands and `Equals(T)` parameters of move-only types bind borrows, so `a = b` consumes neither side
+v0-285	Choices of every classification, owning ones included, may declare `Equals` and `GetHashCode`
+v0-284	Stdlib removals: `Console.Clear`, LINQ `OfType`, the `Math` transcendental functions; `Hypot`, `Cbrt` and `PI` leave the compiler
+v0-283	The unit type `()` gets its recorded purpose and a rule for when a no-value variant is a separate type
+v0-282	Dictionaries gain `TryAdd`; `SortedDictionary` gains throwing `Add`; sub-range parameters are `(start, length)`
+v0-281	Editorial: one definition per ownership rule, built around a consume table, with a glossary; no rule changes intended
+v0-280	Editorial: repeated rules consolidated and dense passages broken up; no behavior change
+v0-279	Editorial: corrected readonly auto-property assignment text and import claims for member access
+v0-278	Standard extensions over always-available types are auto-imported, so `Where` and friends need no `import`
+v0-277	Defines members that exist only for some type arguments; `ReadOnlySpan<T>.ToArray()` removed
+v0-276	Records overloading `=` on their own type are no longer auto-hashable; `OwningArray<T>.Sort()` restored
+v0-275	`Array<T>.Sort()`/`Sorted()` restored; `Type.IsChoice` added; `IntPtr`/`UIntPtr` `Zero` becomes a property
+v0-274	Stdlib and rationale examples fixed; temporal and `Guid` types aren't orderable; unreachable `Sort` extensions removed
+v0-273	The freeze on captured variables ends when the bounding local leaves scope; the bare `..` pattern is defined
+v0-272	Borrowing collection literals now receive `ReadOnlyArraySpan<T>` instead of the owning `ReadOnlySpan<T>`
+v0-271	Readonly fields may be assigned at most once per construction; other small clarifications
+v0-270	Readonly fields are assignable only on the instance under construction; uninitialized locals take ownership from first assignment
+v0-269	Editorial: broken spec examples corrected and the list of declined features completed
+v0-268	Records with contract-bearing constructors ban `with` and defaults; wider terminal-accessor warning; `Exception.ToString()`
+v0-267	Arithmetic, bitwise, shift and relational operators no longer lift over nullable value types
+v0-266	Tightens value-type sendability; defines `?.` and `??` evaluation; handles destructors throwing at exit
+v0-265	Fixes unsound advice on keeping yielded elements; nullable compound assignment works beyond `int`; other defect fixes
+v0-264	Adds `BitReader` and `BitWriter`, bit-level views over byte spans
+v0-263	`Range<T>.Contains` is `pure`; `CancellationTokenSource` counts as synchronized and a published one is signal-only
+v0-262	Polymorphic generic recursion is rejected; readonly statics of a type parameter's type are classified per instantiation
+v0-261	Editorial: caller-side ownership of return values gathered into one table; no behavior change
+v0-260	Contract keywords become reserved; owning inline array reassignment drops old slots; `M(item := move x)` is legal
+v0-259	Records superseded exceptions in `SupersededChain`; adds `ScopeGuard`; `OwningSet` `Take` renamed `Pop`
+v0-258	Calls returning iterables or enumerators give the caller an owned value; expose stored collections through properties
+v0-257	Restates kill, freeze and announcement rules; "borrow-carrying" renamed "holds-borrows"; no behavior change
+v0-256	A throwing constructor's own destructor doesn't run; a function-value leak is fenced; five smaller fixes
+v0-255	Value receivers are borrows and can't be stored through; all `Range` parts print; `new` and compound ops reclassified for moves
+v0-254	Narrowing a boxed value type allows reads but rejects writes through the narrowed name
+v0-253	`old(E)` over a move-only value is a compile error; project a copyable value instead
+v0-252	Choices that hold borrows obey borrow-lifetime rules even when owning; move-only payload gaps filled
+v0-251	Matching a choice defines move-only value payloads: borrowed by borrowing matches, moved by owning matches
+v0-250	Overloads may differ by `owned` on parameters; named-destructure patterns can transfer payloads with `move`
+v0-249	`var x := await E` keeps a temporary class-result task alive until the enclosing block ends
+v0-248	Editorial: fixed spec examples using reserved name `base` and a nonexistent `ReadCount()` method
+v0-247	Editorial: all six guides rechecked; stale ownership syntax and other defects fixed
+v0-246	`move x` is the only way to consume a named value; `owned` now appears only in declarations
+v0-245	Mutable-static rules derive from per-type stdlib facts; the generic sealed-leaf determination rule is removed
+v0-244	`_` is always a discard, never a name; record equality can skip members; pure code may `for` over arrays and strings
+v0-243	Only `Exception`-derived values can be thrown; adds warnings for two provably hazardous abandonment patterns
+v0-242	Invalid enum casts, shift counts and zero range steps now fault; `mod=`; `closed` replaces `sealed abstract`
+v0-241	Constant narrowing is by value across integer types; unused interface results are errors; many edge cases settled
+v0-240	Editorial: spec and Guide 1 state that disposal ceremony announces observable effects
+v0-239	Editorial: rationale explains why classes with destructors keep disposal ceremony
+v0-238	Trivial-dispose classes are tracked like other classes and freed by their owner; they only skip the disposal ceremony
+v0-237	Editorial: rationale introduction and overview rewritten
+v0-236	Guide 2 covers bare choice case names, `Result` combinators and `ParseOrNull`/`GetOrNull`
+v0-235	A loop variable borrow can be returned only if it provably derives from the receiver
+v0-234	Pure members reject move-only value parameters; whole-document `Json`/`Binary` reads reject trailing data
+v0-233	Bare `Ok(v)`/`Error(e)` work where the choice type is declared; `Result` gains `UnwrapOr`, `Map`, `MapError`, `AndThen`
+v0-232	Adds one-call `Json` and `Binary` serialization facades
+v0-231	Adds `ParseOrNull` and dictionary `GetOrNull`, plus further small standard library additions
+v0-230	Tasks of move-only values rejected; pure code may build choices; fixes for `ref`/`out`, generic statics, IO and formatting
+v0-229	Error-model rules: when a library uses exceptions, `null`, `Result`-style choices or termination; typed serialization errors
+v0-228	Adds span-source encoding, `decimal` `Sign`/`Floor`/`Ceiling`/`Truncate`, and radix `TryParse`
+v0-227	Editorial: defects left by text cleanup fixed; iterator examples and Guide 2 brought up to date
+v0-226	Editorial: version tags and issue references removed from spec text
+v0-225	Records and enums can be declared inside method bodies
+v0-224	Adds named destructuring patterns `T(Prop = Pattern)` for records, choice cases and class properties
+v0-223	Ownership and async fixes: owned-field borrows, awaiting task fields, `_ := await t` consumes, tasks through function values
+v0-222	`char` is parsable; `Channel<T>.Close()`; read-only reflection lists; `Weak<T>.TryUpgrade` changes shape
+v0-221	Duplicate imports are ignored; `case` statements must be total over `bool` and sealed hierarchies; mutable value statics warn
+v0-220	Editorial: documents that a comma in multi-argument generics ends a string interpolation hole's expression
+v0-219	Editorial: corrected advice on the cost of incrementing through an indexer
+v0-218	Editorial: advice framed for C# programmers restated as plain rules
+v0-217	Lambdas are written `lambda(params) => body` and may declare a return type; the old `(params) => body` form is removed
+v0-216	Adds the binding expression `(var x := E; body)`, usable in contract clauses and expression arms
+v0-215	Adds `Counter`, `IndexOf` with start index, `String.Repeat`/`PadCenter`, `DivRem`, `GetInt`/`GetBool`; more reads are `pure`
+v0-214	Readonly nullable fields narrow; trailing commas allowed in every comma list; adds `where T: hashable`
+v0-213	Element borrows from borrowing collections can no longer be disposed; `DisposeElements()` removed
+v0-212	Adds `Task.WhenEach` for consuming tasks in completion order, with an owning variant
+v0-211	Adds Guide 3 on choosing data kinds; rationale on choosing a concurrency shape; Guide 2 covers contracts
+v0-210	Value-like choices count as equality-bearing and serializable; `not (x is T)` no longer narrows; bare `null` branches typed
+v0-209	`owned x` can be an `if` branch or `case`/`when` arm result, consuming `x` only if that arm is selected
+v0-208	`(if c then a else b)`, parenthesized expression `case`/`when` and `with(...)` replace postfix `if` and end-closed forms
+v0-207	Contract clauses take parentheses: `requires(E)`, `ensures(E)`, `invariant(E);`
+v0-206	Editorial: the set of announced ownership kills is defined in one place
+v0-205	Editorial: rationale records why `using var` is not folded into `var` or `const`
+v0-204	Contracts and purity are recorded in module interfaces; interface changes are classified; determinism and producer guidance stated
+v0-203	Adds contracts: `requires`, `ensures`, `invariant` and `old(E)`, with `ContractViolationException`
+v0-202	Adds compiler-verified `pure` members and marks much of the math, string and parsing library `pure`
+v0-201	Static factories must declare `owned`; `const` locals accept runtime values; `where T: sendable`; labeled `break` and `continue`
+v0-200	Adds `choice` types (closed sums with payloads, exhaustive `case`) and the standard `Result` choice
+v0-199	Ownership, async and iterator sections rewritten around the kernel rules; no behavior change
+v0-198	The ownership model is restated as nine kernel rules and a register of fourteen axioms; no behavior change
+v0-197	Editorial: completed-task example fixed to await each factory result
+v0-196	Static methods can't return borrows of static fields; rules for generic sealed-hierarchy leaves, `owned T` and deferred captures
+v0-195	Standard library contracts stated for file text, `Split`, `Stream.Read`, async locks, LINQ and more; broken examples fixed
+v0-194	A method returning a bare type parameter yields a borrow of its receiver or arguments, or an owned value if it has no such source
+v0-193	Static methods can't re-expose a stored task; superseded task faults stay undisposed; further ownership and conformance fixes
+v0-192	The per-revision changelog moves out of the design rationale into its own document
+v0-191	Editorial: history narration removed, four hard passages restructured; cross-references and rationale facts corrected
+v0-190	Task-returning calls give the caller an owned task; out-of-range literals are compile errors; primitives satisfy more interfaces
+v0-189	Editorial: history narration removed from spec text; rationale overview and several explanations corrected
+v0-188	Module identity and artifact rules specified; object-initializer blocks and `ReadOnlyAsciiByteSpan` removed
+v0-187	`event` members removed in favour of `EventSource<T>` fields exposed as `IEvent<T>`; `SharedEventSource<T>` for statics
+v0-186	`Locked` and `RwLocked`; `Parallel.Map`/`Reduce`/`ForEach`; `FrozenArray`; FFI adds `Ptr<T>` and C-compatible records
+v0-185	Third `Try` shape with non-nullable `out`; `Stream` async methods can be overridden; stdlib prose and examples aligned
+v0-184	Disposal forms consolidated; generic type inference, compound assignment and constant expressions specified
+v0-183	Extension and lambda resolution rules; lambda record destructuring; enum, pattern and `out` nullability rules
+v0-182	Nullable narrowing tightened; `throw` takes an owned class value; cleanup runs in reverse order of establishment
+v0-181	Static-initialization cycles checked at compile time and run time; field initializers run once; entry point defined
+v0-180	Consuming a value while a local borrow is live is an error; local-to-local transfer needs `owned`; scoped construction
+v0-179	Borrows across `await` and `yield` restricted and caller obligations stated; async `Domain.Spawn` entries
+v0-178	Editorial: stale text, appendices, invalid examples and cross-references corrected
+v0-177	A plain function-typed parameter cannot be stored, returned or captured by an escaping closure; `scoped` allows storage
+v0-176	Static interface members, usable through generic constraints; numeric types conform to `INumber` and `IParsable`
+v0-175	`scoped` function parameters allow bounded storage of capturing callbacks; `TaskScope` adds structured concurrency
+v0-174	Bounded channels with `SendAsync`; `Send` on a full channel throws `ChannelFullException`
+v0-173	Linked cancellation token sources through `CreateLinked` and `CreateLinkedAll`
+v0-172	`IFormattable` and normative format specifiers; `{{` and `}}` write literal braces in interpolated strings
+v0-171	`Try` methods that extract values take nullable `out` parameters, such as `TryPop(out owned item: T?)`
+v0-170	`end` may repeat any construct's name or keyword, as in `end if`, and is checked when present
+v0-169	Passing a named owned binding to an `owned` parameter requires `owned` at the call site
+v0-168	`Owned*` collection and task types renamed `Owning*`; owning interfaces gain the `I` prefix
+v0-167	Pattern and `catch` alternatives are separated by `|` instead of commas
+v0-166	`case` requires `of` after the scrutinee, which can now be any expression
+v0-165	Owning collections hold only classes and interfaces; span-based `Stream` reads and writes; `ToArray` on inline arrays
+v0-164	Module system specified: circular imports, import aliases, ambiguous imported names, dotted-name resolution
+v0-163	Mutable non-synchronized statics are errors; uncaught exceptions exit with 70; FFI callbacks cannot capture
+v0-162	Blocking `Wait()`/`Result` inside a domain is an error; `Task.WhenAny` returns the winner's index; `Exception` members declared
+v0-161	Assigning over an owned field or local disposes the old value; owning enumerators use `TakeCurrent()`
+v0-160	`out owned var` arguments; `=>` assignment bodies for methods; extension and operator resolution; type aliases use `:=`
+v0-157	Editorial: all documents updated to the current collection names and ownership rules; mechanical defects fixed
+v0-159	Constants narrow if they fit; `int.MinValue` literals work; common-type rule for `if` and `case`; `Range` containment defined
+v0-158	Record equality restated as one recursive rule; parsing rules for `case` and generic `<` made normative; grammar repaired
+v0-156	Lazy LINQ queries can be enumerated only once; spans box into `IReadOnlySpan` within a call; `string.LastIndexOf(string)`
+v0-155	Default `DateTime.ToString()` is ISO 8601; collections have no `Set` method; owning collections have no `ToArray` or `Sorted`
+v0-154	Ownership of `a ?? b` defined; primitive type names such as `Int32`, `Single` and `String` cannot be redeclared
+v0-153	New errors for fresh owned values stored in non-owned fields or returned by getters, and records borrowing temporaries
+v0-152	Unconsumed `owned` parameters are disposed automatically at method end, with a warning
+v0-151	A borrowed owning collection can be returned as a borrow; calling `Dispose()` on that borrow is rejected
+v0-150	Owned locals still live at scope end are disposed automatically, with a warning, instead of being a compile error
+v0-149	Ownership holes closed: borrowed collections cannot be returned as owned; unnamed owned temporaries are disposed
+v0-148	Encoding singletons renamed to `UTF8`, `UTF16`, `UTF32` and `ASCII`
+v0-147	`CString.FromBytes` copies the bytes and appends the null terminator instead of wrapping the array
+v0-146	Editorial: three code examples that used invalid syntax corrected
+v0-145	Signed/unsigned same-width casts are checked; `BitConverter.Reinterpret` added; `Last` and `Single` take predicates
+v0-144	Condition-only `case` becomes `when`; `case` always takes a scrutinee
+v0-143	Bitwise and shift operators do not apply to `bool?` or `char?`
+v0-142	Fields may hold a borrow whose source outlives the object; a throw from a `catch ... when` guard replaces the current exception
+v0-141	`serialized tree`/`graph`/`cyclic` clauses removed; wire shape is inferred from field types, including `Shared` and `Weak`
+v0-140	`Shared<T>` is sendable when `T` is internally synchronized; atomics are sequentially consistent
+v0-139	JSON form of graph serialization identities specified as `$id` and `$ref`; `$` field names reserved
+v0-138	`Mutex` is sendable across domains; `Lock` is not
+v0-137	`Decimal.Parse` rejects surrounding whitespace; `await` in an async iterator's `finally` is a compile error
+v0-136	`SortedDictionary` and `SortedSet` added; UTF-16/32 and ASCII encodings specified; `catch ... when` guards cannot `await`
+v0-135	`TypeInitializationException.InnerException` documented; `for` over entries of a borrowing `Dictionary` is allowed
+v0-134	New `Shared<T>` and `Weak<T>` types for explicit shared ownership
+v0-133	Parallelism across domains: sendable types, `Domain.Spawn`, and channels that transfer ownership
+v0-132	Derived type properties and element slot rules defined in one place; Core and Full conformance levels added
+v0-131	Async code runs in serial execution domains; optional checked mode throws `DisposedAccessException` on use after dispose
+v0-130	`Array<T>` gains `Sorted` and `Reversed`; operators lift over `T?`; source extension is `.bzl`; generic-argument grammar
+v0-129	Stated: inheritance cycles and indistinguishable members are errors; `where T: value` excludes nullable types
+v0-128	Overloads: an exact match beats an implicit conversion; otherwise competing conversions are an ambiguity error
+v0-127	Grammar: a numeric literal can no longer end with `_`
+v0-126	A `case` statement arm or `catch` arm body can be a single bare statement
+v0-125	Stated rule: an optional end label must match the construct it closes
+v0-124	`serialized cyclic` adds generated serialization for cyclic graphs; participating constructors must be self-contained
+v0-123	Rationale only: cyclic class graphs can be deserialized soundly if their constructors are self-contained
+v0-122	`polymorphic` registry maps discriminator strings to derived classes in generated serialization
+v0-121	`serialized graph` adds generated serialization for class graphs with shared references but no cycles
+v0-120	Rationale only: analysis of whether class graphs with shared references or cycles can be deserialized soundly
+v0-119	`serialized tree` lets tree-shaped classes get generated serialization, with tree shape checked when deserializing
+v0-118	Ignoring unknown fields becomes a deserializer option (`IgnoreUnknownFields`); strict remains the default
+v0-117	`serialized` clause renames, skips or makes optional individual fields in generated serialization
+v0-116	The compiler generates serialization code for eligible records and enums that declare the interfaces
+v0-115	New `System.Serialization` module with JSON and binary serializers and deserializers
+v0-114	Serialization interfaces added: `ISerializer`, `IDeserializer`, `ISerializable`, `IDeserializable`
+v0-113	`Type` gets a full definition: kind predicates, `BaseType`, `Implements`, enum names and values; no member reflection
+v0-112	`OwningDictionary` gains `Drain()`, yielding entries that own their values
+v0-111	User types can accept `[...]` collection literals by declaring a `FromCollectionLiteral` static factory
+v0-110	Collection literals can target linked lists, stacks and queues; dictionary literals `[k: v]` fully specified
+v0-109	Spans gain `CopyTo`/`MoveTo`; `OwningBuffer` gains `AsSpan` and `AsReadOnlySpan`
+v0-108	New `IReadOnlySpan<T>` interface implemented by all six span types
+v0-107	New `ArraySpan<T>` and `ReadOnlyArraySpan<T>` views over `Array<T>`, with `AsSpan` and `AsReadOnlySpan`
+v0-106	New `ReadOnlyAsciiByteSpan`, a non-allocating byte view of an ASCII string, via `AsAsciiByteSpan` and `TryAsAsciiByteSpan`
+v0-105	Fix: `Span` and `ReadOnlySpan` indexers and `move span[i]` now bounds-check against the span's own length
+v0-104	New `ReadOnlyStringSpan`, a non-allocating view over part of a string, with `string.AsSpan()` and `for` iteration
+v0-103	Endian-aware read and write methods on byte spans; new `BitConverter` class for float bit patterns
+v0-102	`OwningBuffer`, `Span` and `ReadOnlySpan` accept value types as well as classes, with `Fill`/`CopyFrom` for value elements
+v0-101	Spans gain `IndexOf`, `Contains`, `SequenceEqual` and more, plus `for` iteration; `Span<T>` adds `Clear`, `MoveFrom`, `Reverse`
+v0-100	`Span<T>` becomes read-write through an owned indexer setter; `ReadOnlySpan<T>` stays read-only
+v0-99	New `OwningBuffer<T>`, `Span<T>` and `ReadOnlySpan<T>` for runtime-sized owned storage and views into it
+v0-98	`T[]` replaced by inline arrays `[N]T` and heap `Array<T>`; move-only value types; owning inline arrays `[N owned]T?`
+v0-97	`<owned T>` generics removed; separate `Owned*` collections, iteration interfaces and `OwnedTask<T>` replace them
+v0-96	Collections declared once; `owned` substitution rule; `where T is owned` and `where T is not owned` constraints added
+v0-95	`IntPtr`/`UIntPtr` equality operators restored; `Split(char[])` restored; zero-property records get auto `ToString`
+v0-94	Owned-element collection interfaces reshaped, adding `IReadOnlyCollection<T>`; `as` ownership clarified
+v0-93-2	Editorial: deferred-feature list and stale prose refreshed
+v0-93	Slicing owned-element collections is rejected; `T[]` is runtime-managed; block expressions are not added
+v0-92	Editorial: cross-reference links fixed; `yield return` added to the contexts that consume an owned `await`
+v0-91	Owned-element iteration rules extended to async iterators and `await for`
+v0-90	Clarifications on owned iteration: `Current`, loop exits, `Drain` and awaiting tasks
+v0-89	Awaited owned results may go to any owned use; `IEnumerable<owned T>` iterators transfer each item
+v0-88	Owned-element collections such as `Array<owned T>`, with drain methods; `Task.WhenAllOwned`
+v0-87	`move x.f` takes an owned field's value; the field must be reassigned before the method exits
+v0-86	Editorial: cross-references, constructor capture wording and a standard library example corrected
+v0-85	Editorial: char range, extension method and ownership transfer examples corrected
+v0-84	`bool` has no bitwise operators; method-body example and `Main` argument type clarified
+v0-83	FFI examples wrapped in static classes; `Task` helpers for class results and interface variance clarified
+v0-82	Editorial: anchor names derived from heading titles instead of section numbers
+v0-81	Editorial: every section gets an anchor and section references become links
+v0-80	Editorial: resource management subsections renumbered; standard library convention note
+v0-79	Grammar allows `owned` return types; default parameters are written with `:=`
+v0-78	`Range<char>` iteration stops at the surrogate gap; primary constructor and trivial-dispose rules clarified
+v0-77	`GetEnumerator` returns an `owned` enumerator; `TryAcquire` returns `owned T?`
+v0-76	Interface discards rejected; `Equals`/`GetHashCode` errors on records without auto-equality; `Subscription` moves
+v0-75	`Task.FromOwnedResult` returns `Task<owned T>`, now a real type
+v0-74	Grammar fixes: generic `is`/`as` types, `with` expressions and open-ended ranges now parse
+v0-73	Base constructor now runs before field initializers; interface member matching defined
+v0-72	Clarifications on boxing `()`, iterator yield ownership, enum casts and static initialization
+v0-71	Range precedence rebalanced so `x in 60..100` parses; `await` added to the grammar; missing keywords listed
+v0-70	Stale text and grammar errors corrected, including events on interfaces and `not` as non-overloadable
+v0-69	Range operator precedence lowered; `owned`, `ref` and `out` allowed in function types and lambdas
+v0-68	Interfaces are both a type kind and reference-typed; `where T: I` rule stated for any interface
+v0-67	`Task.FromOwnedResult` and `OwningTaskCompletionSource<T>` for class results; `IEvent<out T>` variance
+v0-66	Discard `_ :=` of a class is allowed only if disposing it does nothing; tasks use `Task.FireAndForget`
+v0-65	`Atomic<T>` split to add `AtomicInteger<T>`; `mod` on floats is a compile error
+v0-64	`CancellationTokenSource.WithCancelAfter` replaces the delay constructor; FFI callbacks cannot be lambdas
+v0-63	`catch` rewritten as comma-separated arms with multi-type catches; bare `throw` is an expression
+v0-62	Events on interfaces; generic type aliases; primary constructor parameters are in scope in the whole class
+v0-61	Primary constructors for classes; `sealed abstract`; enums implement interfaces; `Set`/`Dictionary` literals
+v0-60	Ownership of factory results and collection literals; `await for … with` token; thread-safe `Dispose`
+v0-59	Clarifications: `with` on classes, `is not` narrowing, modifier order and `T[]` versus `Array<T>`
+v0-58	`Task.FireAndForget` takes an `owned` task; clarifications on boxing, generic `typeof` and event scope
+v0-57	Destructors no longer take `public`; `static const` allowed; `Task.FireAndForget`; static classes defined
+v0-56	Primitive wrappers are records; event `+=`/`-=` operator declarations removed; borrow rules tightened
+v0-55	Method references work on all properties, giving the getter
+v0-54	Events declare a payload type and handlers take one argument; `Range<T>` and `string` become enumerable
+v0-53	`event.Raise` replaces `?.Invoke`; `List<T>` and LINQ `Map` removed; mixed bitwise expressions need parentheses
+v0-52	Spec reorganized as a numbered reference with a full grammar; one `Main` on a class; design rationale added
+v0-51	Generic `in`/`out` variance on interfaces; `=` and `<>` cannot be overloaded on classes
+v0-50	Compilation model; record patterns in `case`; slicing returns a new array; `Mutex.Acquire` returns a `Lock`
+v0-49	`Object` is the root of every type; `Dispose` moves off `Object`; default equality and `ToString` per kind
+v0-48	One `Main` entry point; strings are runtime-managed; `IntPtr` and `UIntPtr` become intrinsic value types
+v0-47	`readonly` rules; typed `for` variables; interpolation format specifiers; circular imports allowed
+v0-46	Editorial: enum examples close `case` with `end`; a lost section heading restored
+v0-45	`readonly` fields; sequence operations need `import Collections.Linq`; module-level `extern` methods
+v0-44	Multi-dimensional arrays; `Task` helpers without import; static members through keywords like `int.Parse`
+v0-43	`typeof(TypeName)` returns a runtime `Type`; "namespace" becomes "module" throughout
+v0-42	Records are implicitly sealed; type patterns take `when` guards; scientific notation; `nameof(T)`
+v0-41	Tiers of automatically available names; `where T: value`; `null` case pattern; no `throws` clause
+v0-40	New generic constraints; unconstrained `T` is treated as possibly null; `default(T)`; `await for`
+v0-39	Bitwise operators on integer types; inline `out var` and `out using var` declarations
+v0-38	`is` narrows the tested variable instead of binding a name; adds `is not` and `is null`
+v0-37	`case` without a scrutinee; `++`/`--` become postfix-only statements; no `mod=`; escape rules
+v0-36	`break`/`continue` act on the innermost loop, with no labels; nested types; class-level constants
+v0-35	Events: `event` declarations, `+=`/`-=`, `.Subscribe` returning a disposable `Subscription`, async handlers
+v0-34	Editorial: text and examples condensed; no rule changes
+v0-33	Remainder is written `mod`; `in` membership operator; `??=` and precedence table changes
+v0-32	Object initializer blocks `new T(args) with Name := value … end` on classes
+v0-31	Extension methods; primary constructors on classes; `new(args)`; field initializer rules
+v0-30	Loops unified into `while` and `for … in`; one `case` construct; `not` is the only boolean negation
+v0-26	`virtual`/`override`, `is`/`as`, indexers, visibility levels, range expressions and `foreach` over `IEnumerable`
+v0-25	Collections never own elements; `case` statement rewritten; `do … end` replaces `scope`; `until` ranges
+v0-24	Positional records may also have a body with methods, computed properties and operators
+v0-23	Enums; function types and lambdas; type aliases; the unit type `()`; parameters separated by `,`
+v0-22	Compiler-checked ownership with `destructor` and `owned`; nullable types `T?`; `double` replaces `real`
+v0-21	Manual heap ownership: every class derives from `Object : IDisposable` and must be disposed exactly once
+v0-20	Exception handling with `try`, `catch`, `finally` and `throw`, including `when` guards
+v0-19	No garbage collector: `IDisposable` and the Dispose pattern; `using var`; `scope` blocks
+v0-18	`ref`/`out` parameters; optional parameters and named arguments; overloading; constructor chaining; static members
+v0-17	Local and `const` declarations; field initializers; block scoping; definite assignment is enforced
+v0-16	Call arguments separated by `,`; numeric and character literals; string interpolation and verbatim strings; comments
+v0-15	Operator overloading on records and classes; precedence table; compound assignment and `++`/`--`
+v0-14	Generic classes, interfaces, records and methods with `where` constraints; `ref` parameters first appear
+v0-13	Fixed-size `T[]` and resizable `Array<T>`; collection literals `[1, 2, 3]`; typed local declarations
+v0-12	Case expressions that take the same patterns as the `case` statement
+v0-11	If-expressions written `a if cond else b`
+v0-10	`case` statement with constant, range, relational, type and `var` patterns, `when` guards and no fall-through
+standard-library-0-1-to-0-4-changelog	Standard library drafts: collections, `System.IO`, threading, networking with HTTP and sockets, and WebSockets
+v0-9	Method and constructor headers no longer end with `;`
+v0-8	`if`/`elif`, `while`, counting `for` with `step`, `foreach`, `break` and `continue`
+v0-7	Records: value types in positional and full forms; `new` creates objects and `var x :=` declares locals
+v0-6	Interfaces; inheritance and implementation list after the class name
+v0-5	Modules and imports; `this.` optional in classes; every statement ends with `;`; lowercase primitive types
+v0-4-2	Baseline: C#-style classes in Pascal-style syntax; manual memory management with the Dispose pattern
+v0-4	Adds `<>` and naming conventions; control structures close with a plain `end`; accessors may be `private get`
+v0-3	Class syntax restated as formal rules for `end`, `end ClassName` and `end constructor`; no language change
+v0-2	`var` is for locals only; one `method` keyword replaces `procedure` and `function`; properties added in five forms

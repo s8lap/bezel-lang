@@ -15,7 +15,7 @@ module Conf;
 //   (3.6 rule 2): no conversion of T to Exception exists (5.1), so `new Exception("w", t)` is rejected at the
 //   cause argument.
 public class Program
-  public static method W<T>(t: T): Exception
+  public static method W<T>(t: T): owned Exception
     return new Exception("w", t);
   end W;
   public static method Main(): int

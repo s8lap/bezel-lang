@@ -26,7 +26,7 @@ Thirteen documents in `docs/`. Their roles are distinct; consult the right one f
 - **`Bezel_Tour.md`**: a non-normative half-hour introduction for programmers who know another language; it carries its own validated-against pin.
 - **`Bezel_Guide_01` … `07`** (Memory and Ownership, Errors and Nullability, Modeling Data, Concurrency, Collections and Iteration, Contracts and Purity, Style): short example-first guides to idiomatic Bezel.
 
-Filenames are stable since v0.131 (earlier revisions carried the version in the filename; such citations refer to that archived revision in git history). When citing the spec, cite the section **and** the revision (e.g. "spec §28.2, v0.131").
+Filenames are stable since v0.131 (earlier revisions carried the version in the filename; such citations refer to that archived revision in git history). When citing the spec, cite the section **and** the revision (e.g. "spec §28.2, v0.131"). Since v0.374 the ownership rules are §36–§41 and Appendix F, and the subsections of §28 only say where each one went: cite the new number.
 
 ## The rules of engagement
 
@@ -63,7 +63,7 @@ When the spec does not answer a design question, either implement the simplest i
 
 - **Match the existing style** of the code you're modifying.
 - **Naming** follows the implementation language's conventions (camelCase where the surrounding C++ uses it). Do not impose Bezel's conventions on C++.
-- **Comments** cite the spec section non-obvious code derives from: `// per §17.4`, `// per §28.3 Pattern B`. Every `§`-citation in `src/` must resolve (`scripts/check_src_citations.py`, gate-enforced).
+- **Comments** cite the spec section non-obvious code derives from: `// per §17.4`, `// per §30.5 Pattern B`. Every `§`-citation in `src/` must resolve (`scripts/check_src_citations.py`, gate-enforced), and no file in `src/` may gain a citation of a section that moved: `--moved` prints the new numbers.
 - **Tests** name the spec section and example they derive from (`test_lexer_string_interpolation_spec_1_5_example_3`, not `test_lexer_misc_5`).
 - **Commit messages**: imperative mood, short subject, body explains *why*; reference issues and spec sections (see **Commits** below).
 

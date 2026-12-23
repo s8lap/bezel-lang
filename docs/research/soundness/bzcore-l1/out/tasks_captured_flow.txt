@@ -1,0 +1,13 @@
+# tasks features=locals,tasks,cells vars=2 len=4 if while
+     1356  last-use: SILENT RACE
+             e.g. new a / cap t a / send a
+       68  last-use: newly rejected, may race
+             e.g. new a / cap t a / send a / drop t
+    83752  programs
+     1424  rule: newly rejected, may race
+             e.g. new a / cap t a / send a
+        2  rule: reported transfer, never races
+             e.g. new a / start t a / if { /   asg a / } else { /   wait t / } / send a
+    17460  today: accepted
+     1424  today: may race
+             e.g. new a / cap t a / send a

@@ -2,10 +2,8 @@
 //! doc: spec
 //! section: 9.7
 //! title: an owned T factory whose fresh result carries no borrow is admitted at a borrow-bearing record
-//! rule: The rejection is per return expression, never at the declaration ... In
-//!   a generic body this bullet reaches the return of a member declared to
-//!   return `owned T` for a bare type parameter `T` ... it is checked at each
-//!   instantiation substituting for it a value type that holds borrows
+//! rule: A return carrying any other borrow is rejected at the return site, never at the declaration ... it
+//!   is checked at each instantiation at which that type is a value type that holds borrows
 //! cites: 9.7, 28.1, 14.2
 //! expect: accept
 module Conf;

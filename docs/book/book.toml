@@ -13,12 +13,52 @@ create-missing = false
 [output.html]
 git-repository-url = "https://github.com/s8lap/bezel-lang"
 edit-url-template = ""
-additional-js = ["theme/bezel-highlight.js"]
+additional-js = ["theme/bezel-highlight.js", "theme/bezel-anchors.js"]
 no-section-label = true
 
 [output.html.fold]
 enable = true
 level = 0
+
+# Addresses of an earlier split.
+[output.html.redirect]
+"/changelog/16-v0150v0159.html" = "18-v0150v0159.html"
+"/changelog/17-v0160v0169.html" = "19-v0160v0169.html"
+# Section 28 before v0.374, and the appendices, which now follow §41.
+"/spec/28-1-where-the-owned-modifier-can-appear.html" = "36-2-where-the-owned-modifier-can-appear.html"
+"/spec/28-10-using-var.html" = "37-4-using-var.html"
+"/spec/28-11-collection-element-ownership.html" = "42-41-owning-collections-and-shared-ownership.html"
+"/spec/28-12-asynchronous-disposal.html" = "37-9-asynchronous-disposal.html"
+"/spec/28-13-shared-ownership-shared-and-weak.html" = "42-41-owning-collections-and-shared-ownership.html"
+"/spec/28-14-scoped-callback-parameters-storage-bounded-capture.html" = "40-1-scoped-callback-parameters-storage-bounded-capture.html"
+"/spec/28-15-borrow-bearing-classes.html" = "40-2-borrow-bearing-classes.html"
+"/spec/28-2-the-idisposable-contract.html" = "37-1-the-idisposable-contract.html"
+"/spec/28-3-1-the-ownership-kernel-k1k9.html" = "f1-the-ownership-kernel-k1k9.html"
+"/spec/28-3-10-owned-local-discharge-requirement.html" = "37-5-owned-local-discharge-requirement.html"
+"/spec/28-3-11-unbound-owned-temporaries.html" = "37-6-unbound-owned-temporaries.html"
+"/spec/28-3-12-diagnostics.html" = "39-5-diagnostics.html"
+"/spec/28-3-13-choosing-a-disposal-form-recap.html" = "37-7-choosing-a-disposal-form-recap.html"
+"/spec/28-3-2-the-axiom-register-a1a15.html" = "f2-the-axiom-register-a1a15.html"
+"/spec/28-3-3-ownership-state-of-locals.html" = "36-3-ownership-state-of-locals.html"
+"/spec/28-3-4-producers.html" = "36-4-producers.html"
+"/spec/28-3-5-the-announcement-table.html" = "36-5-the-announcement-table.html"
+"/spec/28-3-6-factory-methods-and-sourceless-returns.html" = "36-6-factory-methods-and-sourceless-returns.html"
+"/spec/28-3-7-move-semantics-for-owned-locals.html" = "39-38-moving-and-replacing.html"
+"/spec/28-3-8-borrow-lifetime-rules.html" = "39-1-borrow-lifetime-rules.html"
+"/spec/28-3-9-the-consume-site-freeze.html" = "39-2-the-consume-site-freeze.html"
+"/spec/28-3-local-variables-ownership-and-borrows.html" = "36-1-local-variables-ownership-and-borrows.html"
+"/spec/28-4-the-destructor.html" = "37-2-the-destructor.html"
+"/spec/28-5-owned-fields.html" = "36-7-owned-fields.html"
+"/spec/28-6-leak-prevention.html" = "37-3-leak-prevention.html"
+"/spec/28-7-reassigning-owned-fields-and-locals--drop-on-overwrite.html" = "39-38-moving-and-replacing.html"
+"/spec/28-8-1-the-move-expression.html" = "39-38-moving-and-replacing.html"
+"/spec/28-8-ownership-transfer.html" = "39-38-moving-and-replacing.html"
+"/spec/28-9-runtime-managed-types.html" = "37-8-runtime-managed-types.html"
+"/spec/37-appendix-a-grammar.html" = "43-appendix-a-grammar.html"
+"/spec/38-appendix-b-reserved-words.html" = "44-appendix-b-reserved-words.html"
+"/spec/39-appendix-c-compiler-enforced-invariants.html" = "45-appendix-c-compiler-enforced-invariants.html"
+"/spec/40-appendix-d-conformance-levels.html" = "46-appendix-d-conformance-levels.html"
+"/spec/41-appendix-e-interface-delta-classification.html" = "47-appendix-e-interface-delta-classification.html"
 
 [output.html.search]
 enable = true
@@ -26,7 +66,9 @@ heading-split-level = 2
 limit-results = 40
 
 # The rationale and the changelog stay readable but are left out of the search
-# index, which would otherwise exceed 20 MB.
+# index, which would otherwise exceed 20 MB. The changelog's overview page, which
+# says what each revision changed, stays in.
 [output.html.search.chapter]
 "rationale" = { enable = false }
 "changelog" = { enable = false }
+"changelog/index.md" = { enable = true }

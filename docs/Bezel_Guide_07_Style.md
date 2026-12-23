@@ -1,8 +1,8 @@
 # Bezel Guide 7: Style
 
-*A short, example-first guide. Companion to the Bezel Language Specification — re-validated against v0.359.*
+*A short, example-first guide. Companion to the Bezel Language Specification — re-validated against v0.359, with section numbers as of v0.374.*
 
-Nothing in this guide is enforced. The compiler checks none of the naming conventions — spec §1.3 states them and says in the same breath that it does not enforce them — no formatter ships with the toolchain, and every layout rule below compiles identically when it is ignored. What the conventions buy is that a reader recognizes a declaration's shape before reading its words, and that a diff shows the change rather than the reflow. Where a rule of style touches a rule of the language — the closers of §1.6, `_` as the reserved discard (§17.13), the no-hiding rule (§12.2), the field order that §28.4's reverse-order disposal makes load-bearing (§4) — the language rule is cited and never bent. The worked reference is the tour in `docs/proposals/0002-http-server.md` §2; the sections below generalize from it, and a formatter, when one exists, should encode them.
+Nothing in this guide is enforced. The compiler checks none of the naming conventions — spec §1.3 states them and says in the same breath that it does not enforce them — no formatter ships with the toolchain, and every layout rule below compiles identically when it is ignored. What the conventions buy is that a reader recognizes a declaration's shape before reading its words, and that a diff shows the change rather than the reflow. Where a rule of style touches a rule of the language — the closers of §1.6, `_` as the reserved discard (§17.13), the no-hiding rule (§12.2), the field order that §37.2's reverse-order disposal makes load-bearing (§4) — the language rule is cited and never bent. The worked reference is the tour in `docs/proposals/0002-http-server.md` §2; the sections below generalize from it, and a formatter, when one exists, should encode them.
 
 **Contents:** §1 naming · §2 layout · §3 comments · §4 order within a type · §5 files and modules · §6 a worked example · §7 what this guide does not decide.
 
@@ -130,7 +130,7 @@ end;
 
 One comment column per block. Pick a column past the longest code line in the run and hold it for that block; a continuation of a trailing comment indents under its own text, as the stdlib's own listings do. When the next block's code is wider, that block picks its own column — the alignment is local, and a single file-wide column would drag every comment right.
 
-Cite the spec where the code derives from a rule — `// per §28.3` in code, `(§28.3)` inside a sentence. Give the revision when the citation is load-bearing outside the file (a PR, a test name, an issue).
+Cite the spec where the code derives from a rule — `// per §39.1` in code, `(§39.1)` inside a sentence. Give the revision when the citation is load-bearing outside the file (a PR, a test name, an issue).
 
 Banner comments only between top-level declarations. `// ── Wire shapes ──────────` separates the sections of a file; inside a body it is decoration, and a body long enough to need one wants a private method instead.
 
@@ -140,16 +140,16 @@ Banner comments only between top-level declarations. `// ── Wire shapes ─�
 
 Class-level constants and fields, constructors, the destructor if there is one, properties, public methods, private methods. A reader meets the state, then the ways it is built, then the surface, then the machinery.
 
-**One rule here is not taste.** §28.4's generated `Dispose()` disposes owned-bearing fields in reverse declaration order, so a field declared later is torn down while an earlier one is still intact. Read forward: a later field may borrow from an earlier one, never the reverse — and the field that owns the borrowers is declared last.
+**One rule here is not taste.** §37.2's generated `Dispose()` disposes owned-bearing fields in reverse declaration order, so a field declared later is torn down while an earlier one is still intact. Read forward: a later field may borrow from an earlier one, never the reverse — and the field that owns the borrowers is declared last.
 
 ```bezel
 public sealed class Ledger
   private owned _accounts: OwningDictionary<string, Account> := new();   // borrowed FROM
-  private owned _recent: Array<Account> := new();                        // holds borrows — LAST (§28.4)
+  private owned _recent: Array<Account> := new();                        // holds borrows — LAST (§37.2)
 end Ledger;
 ```
 
-The worked case is `0002-http-server.md` §4.1: the root service declares `_deps` — whose store the mounted children borrow — and then `_routes`, which owns those children. `_routes` is disposed first, the children die while `_deps` is intact, and §28.3's back-reference residual (the programmer's obligation that the source outlive the object) is discharged structurally, by declaration order, with no runtime backstop. Swap the two lines and the borrow outlives its source — a residual §28.3 places on the field order, reported at disposal if at all, never at either declaration. Where the ordering carries this weight, say so in a trailing comment — the reader cannot see it, which is §3's whole test.
+The worked case is `0002-http-server.md` §4.1: the root service declares `_deps` — whose store the mounted children borrow — and then `_routes`, which owns those children. `_routes` is disposed first, the children die while `_deps` is intact, and §39.1's back-reference residual (the programmer's obligation that the source outlive the object) is discharged structurally, by declaration order, with no runtime backstop. Swap the two lines and the borrow outlives its source — a residual §39.1 places on the field order, reported at disposal if at all, never at either declaration. Where the ordering carries this weight, say so in a trailing comment — the reader cannot see it, which is §3's whole test.
 
 ---
 
@@ -197,7 +197,7 @@ Here is a `Ledger` that breaks six numbered rules below — plus §3's, since it
 
 ```bezel
 public class ledger                                          // 1 — a type is PascalCase
-  private owned _recent: Array<Account> := new();            // 2 — the borrower is declared FIRST (§28.4)
+  private owned _recent: Array<Account> := new();            // 2 — the borrower is declared FIRST (§37.2)
   private owned _accounts: OwningDictionary<string, Account> := new();
   public const max_recent: int := 8;                         // 3 — a const is PascalCase
   public constructor(Owners: Array<string>)                  // 4 — a parameter is camelCase
@@ -219,7 +219,7 @@ The same class, written to this guide. Three differences change what the program
 public sealed class Ledger
   public const MaxRecent: int := 8;
   private owned _accounts: OwningDictionary<string, Account> := new();   // borrowed FROM
-  private owned _recent: Array<Account> := new();                        // holds borrows — LAST (§28.4)
+  private owned _recent: Array<Account> := new();                        // holds borrows — LAST (§37.2)
 
   public constructor(owners: Array<string>)
     for var owner in owners do
@@ -257,4 +257,4 @@ end Ledger;
 
 ## 7. What this guide does not decide
 
-A formatter: none exists, and until one does, the rules above are applied by hand and reviewed like any other part of a change; when one lands, this document is its specification and its output settles the cases this text leaves open. Display: the file contains two-space indents and no tabs, and how an editor renders them is not a project matter. And anything the specification decides — which closers are admitted (§1.6), modifier order (§11.5), where `_` may appear (§17.13), visibility (§13), the disposal order §4 leans on (§28.4) — is a rule, not a convention, and this guide only cites it. Where this guide and the spec appear to disagree, the spec wins and the disagreement is a defect worth reporting.
+A formatter: none exists, and until one does, the rules above are applied by hand and reviewed like any other part of a change; when one lands, this document is its specification and its output settles the cases this text leaves open. Display: the file contains two-space indents and no tabs, and how an editor renders them is not a project matter. And anything the specification decides — which closers are admitted (§1.6), modifier order (§11.5), where `_` may appear (§17.13), visibility (§13), the disposal order §4 leans on (§37.2) — is a rule, not a convention, and this guide only cites it. Where this guide and the spec appear to disagree, the spec wins and the disagreement is a defect worth reporting.

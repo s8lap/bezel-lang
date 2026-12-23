@@ -25,17 +25,18 @@ public class Program
     return k;
   end Boom;
 
-  public static method Pick(k: int): Object
+  public static method Pick(k: int, foo: Foo): Object
     if k mod 2 = 0 then
-      return new Foo(k);
+      return foo;
     end if;
     return k;
   end Pick;
 
   public static method Work(k: int): int
+    using var foo := new Foo(k);
     var o: Object? := 3;
     var f := lambda() => o is Foo;
-    o := Pick(k);
+    o := Pick(k, foo);
     var r := 1;
     if f() then
       r := 2;

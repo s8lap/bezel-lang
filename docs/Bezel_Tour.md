@@ -208,7 +208,7 @@ public class Registry
 end Registry;
 ```
 
-A method returning a plain class type lends something the receiver owns; one returning `owned T` hands over a new object. So a call site always knows what it got — and a static method that returns a class type must say `owned`, because there is no receiver to lend from.
+A method returning a plain class type lends something the receiver owns; one returning `owned T` hands over a new object. A static method has no receiver, so its plain class result is lent from its arguments, and it must say `owned` when it makes something new. So a call site always knows what it got.
 
 ### Objects that own objects
 
