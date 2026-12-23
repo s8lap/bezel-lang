@@ -99,8 +99,11 @@ case "$filter" in
     exit 1
     ;;
 esac
-red=0
-green=0
+# The rows this filter runs, COUNTED FIRST: scripts/agent_check.sh prints a
+# "-- <binary>: N matching test(s) --" marker before the binary's output, and
+# that marker is what tells a reader -- and scripts/fail_without.sh -- where
+# one binary's section of the log ENDS and the next one BEGINS.
+want=0
 while read -r name needs file; do
   [ -n "$name" ] || continue
   case "$name" in
@@ -108,6 +111,20 @@ while read -r name needs file; do
     *) continue ;;
   esac
   [ -f "$file" ] || continue
+  want=$((want + 1))
+done < rows.txt
+echo "-- bezel_tests_main: $want matching test(s) --"
+red=0
+green=0
+ran=""
+while read -r name needs file; do
+  [ -n "$name" ] || continue
+  case "$name" in
+    *"$filter"*) ;;
+    *) continue ;;
+  esac
+  [ -f "$file" ] || continue
+  ran="$ran $name"
   echo "[ RUN  ] $name"
   if [ "$needs" = "fix" ] && ! grep -q '^FIXED$' fix.txt 2>/dev/null; then
     echo "[ FAIL ] $name"
@@ -117,9 +134,58 @@ while read -r name needs file; do
     green=$((green + 1))
   fi
 done < rows.txt
+# A NESTED run's summary, as a test that runs the test binary again as a
+# CHILD leaves it in the SAME log (#11134): the child runs BEFORE the outer
+# binary prints its own summary, so the child's summary line comes FIRST.
+# With BEZEL_TEST_NESTED_SUMMARY set, the nested run is RED when the fix is
+# not in the worktree and GREEN when it is -- the shape of a row the fix
+# REPAIRS (the nested run fails the SAME row the outer run runs).
+if [ -n "${BEZEL_TEST_NESTED_SUMMARY:-}" ]; then
+  if grep -q '^FIXED$' fix.txt 2>/dev/null; then
+    echo "1 passed, 0 failed"
+  else
+    for r in $ran; do echo "[ FAIL ] $r"; done
+    echo "0 passed, 1 failed"
+  fi
+fi
 echo "$green passed, $red failed"
-if [ "$red" -gt 0 ]; then exit 1; fi
-exit 0
+# A SECOND binary's section, as scripts/agent_check.sh prints it: the marker,
+# then that binary's own rows, then that binary's own summary.  A filter can
+# match in SEVERAL binaries, and each one has its own section.
+#
+# BEZEL_TEST_SECOND_SECTION says what the second binary does:
+#   green  it always passes;
+#   red    it always fails, so the RUN fails on both legs;
+#   dies   it dies before its summary, so its section has NO summary line.
+if [ -n "${BEZEL_TEST_SECOND_SECTION:-}" ]; then
+  echo "-- bezel_tests_second: 1 matching test(s) --"
+  case "$BEZEL_TEST_SECOND_SECTION" in
+    green)
+      echo "[ RUN  ] Other.row"
+      echo "[  OK  ] Other.row"
+      echo "1 passed, 0 failed"
+      ;;
+    red)
+      echo "[ RUN  ] Other.row"
+      echo "[ FAIL ] Other.row"
+      echo "0 passed, 1 failed"
+      ;;
+    dies)
+      echo "[ RUN  ] Other.row"
+      echo "agent_check: bezel_tests_second printed NO summary line - the run died before its summary (crash/abort); not trustworthy."
+      ;;
+  esac
+fi
+# The run's exit status.  A failing row makes it 1, and so does a failing
+# second binary or a second binary that died: that is what
+# scripts/agent_check.sh does.  BEZEL_TEST_EXIT forces it, so a leg can end
+# non-zero although every row passed.
+rc=0
+if [ "$red" -gt 0 ]; then rc=1; fi
+if [ "${BEZEL_TEST_SECOND_SECTION:-}" = "red" ]; then rc=1; fi
+if [ "${BEZEL_TEST_SECOND_SECTION:-}" = "dies" ]; then rc=1; fi
+if [ -n "${BEZEL_TEST_EXIT:-}" ]; then rc="$BEZEL_TEST_EXIT"; fi
+exit "$rc"
 """
 
 # The rows this repo has.  "Suite.row" is the row the fix makes RED (it
@@ -210,7 +276,7 @@ LANDING_CHECK_MUTATION = re.compile(
 # PROOF FAILURE where the truth is "nothing was measured".
 ZERO_TEST_MUTATION = re.compile(
     r'if \[ "\$\(leg_zero_tests "\$BASE_LOG"\)" = "1" \]; then.*?\nfi\n'
-    r'if \[ "\$b_n" -eq 0 \]; then.*?\nfi\n',
+    r'.*?if \[ "\$b_miss" -gt 0 \]; then.*?\nfi\n',
     re.S)
 
 # M3: the base VALUE check.  The argument's PRESENCE is still checked (the
@@ -334,6 +400,38 @@ CREATED_LEAK_REPLACEMENT = (
     '  if [ "$IS_RANGE" = "1" ]; then\n'
     '    if [ "$f" = "ephemeral.txt" ]; then echo LEAKED > ephemeral.txt; fi\n'
     '    if ! git cat-file -e "$base_sha:$f" 2>/dev/null; then\n')
+
+# M14: the TIP LEG's EXIT STATUS.  The verdict is the exit status AND the
+# rows; a mutant that reads the rows alone certifies a proof whose tip run
+# exited 1 (#11134's follow-up).  The row that pins the exit status must be
+# RED under it.
+TIP_EXIT_MUTATION = re.compile(r' && \[ "\$tip_rc" -eq 0 \]; then')
+TIP_EXIT_REPLACEMENT = "; then"
+
+# M15: the BASE LEG's EXIT STATUS.  The mirror of M14: a RED leg is a run
+# that FAILED, so a base leg whose run exited 0 is not a red leg.
+BASE_EXIT_MUTATION = re.compile(r' && \[ "\$base_rc" -ne 0 \]')
+BASE_EXIT_REPLACEMENT = ""
+
+# M16: the SECTION SUM.  The counts are the sum over the binaries' sections,
+# each by its own LAST summary (so a NESTED run's summary is not counted).
+# A mutant that reads only the LAST summary of the whole log is the tool
+# #11134's follow-up had: a green binary that runs after the red one hides
+# the red one, and a binary that dies before its summary hides itself.
+SECTION_SUM_MUTATION = re.compile(re.escape(
+    '    /^-- .*matching test\\(s\\) --$/ { loose++ }\n'
+    '    /^-- [^:]+: [0-9]+ matching test\\(s\\) --$/ {\n'
+    '      strict++\n'
+    '      if (!marked) { marked = 1; sec = 1; for (k in last) delete last[k] }\n'
+    '      else sec++\n'
+    '      next\n'
+    '    }\n'))
+
+# M17: the MISSING-SECTION check.  A section with NO summary line leaves the
+# leg's counts incomplete, so the leg is UNMEASURED and never a proof.  The
+# mutation removes the check on BOTH legs.
+MISSING_SECTION_MUTATION = re.compile(
+    r'if \[ "\$[bt]_miss" -gt 0 \]; then.*?\nfi\n', re.S)
 
 
 # --- the refusal paths the issue lists (#10411) --------------------------------
@@ -711,6 +809,142 @@ class FailWithoutTest(unittest.TestCase):
         self.assert_proof_held(r)
         # The worktree is exactly as it was found.
         self.assertEqual(self.snapshot(), before)
+
+    # --- the counts come from the OUTER run's own summary line (#11134) ----
+    def test_the_counts_come_from_the_outer_summary_not_from_a_nested_one(self):
+        """A nested run's summary must not be added to the outer run's.
+
+        #11134 found this defect in scripts/agent_check.sh: a test that runs
+        the test binary again as a CHILD puts the child's summary into the
+        SAME log, and summing every summary line counts the child's rows a
+        second time.  scripts/fail_without.sh had the same summing, and the
+        numbers it reported were the tool's own evidence.
+
+        The fake runner here prints the nested run's summary BEFORE its own
+        (the outer binary prints its summary last), and the nested run fails
+        the SAME row, so the base leg's log carries two failing summaries.
+        The counts the tool reports must be the OUTER run's: one row ran, and
+        it failed.
+        """
+        fix = self.add_fix()
+        self.env["BEZEL_TEST_NESTED_SUMMARY"] = "1"
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assert_proof_held(r)
+        self.assertIn("the outer run's counts: 0 passed, 1 failed", o, o)
+        self.assertIn("RED (1 failed of 1 ran)", o, o)
+        self.assertNotIn("2 failed of 2 ran", o, o)
+        self.assertNotIn("2 passed, 2 failed", o, o)
+
+    def test_a_base_leg_whose_outer_run_is_green_is_not_red(self):
+        """A nested run's RED must not make a GREEN base leg read as RED.
+
+        The summing added the nested run's failures to the outer run's, so a
+        base leg whose OUTER run was green read as RED -- and the tool
+        CERTIFIED a fail-without proof that is not there.  The expected-row
+        check did not catch it: the nested run fails the SAME row the outer
+        run runs, so the row's name is in the log either way.
+
+        The tool must read the outer run's own summary: the outer run was
+        green, so the base leg is NOT red, and the proof must be refused.
+        """
+        # The row the filter names is GREEN either way ("none"); only the
+        # NESTED run of it is red without the fix.
+        self.repo.write("rows.txt", "Suite.row none new_test.txt\n")
+        self.repo.commit("rows for the nested-summary fixture\n\n" + WANT,
+                         ["rows.txt"])
+        self.base = self.repo.out("rev-parse", "HEAD")
+        fix = self.add_fix()
+        self.env["BEZEL_TEST_NESTED_SUMMARY"] = "1"
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assertNotEqual(r.returncode, 0,
+                            "the tool certified a proof the base leg does not "
+                            "show:\n%s" % o)
+        self.assertIn("the base leg was NOT RED", o, o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o, o)
+
+    # --- the EXIT STATUS and the counts of EVERY binary ------------------------
+    #
+    # A leg's verdict is its exit status AND its rows.  A filter can match in
+    # SEVERAL binaries, so a leg's log carries one summary per binary, and the
+    # counts are the sum over those sections.
+    def test_a_tip_leg_that_exited_non_zero_is_not_certified(self):
+        """A proof whose tip run FAILED is not a proof.
+
+        #11134's follow-up measured this hole: the tool read the ROWS and
+        printed the run's EXIT STATUS and then ignored it, so a tip leg whose
+        run ended with exit 1 was called GREEN and the tool CERTIFIED the
+        proof.  The tip leg here passes every row and the run still ends with
+        exit 1 -- the run failed for a reason the rows do not show.
+
+        The tool must refuse, and it must not call that leg green.
+        """
+        fix = self.add_fix()
+        self.env["BEZEL_TEST_EXIT"] = "1"
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assertNotEqual(r.returncode, 0,
+                            "the tool certified a proof whose tip run exited "
+                            "1:\n%s" % o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o, o)
+        self.assertNotRegex(o, r"tip leg:\s+GREEN")
+        self.assertIn("the tip leg exited 1", o, o)
+
+    def test_a_base_leg_that_exited_zero_is_not_a_red_leg(self):
+        """A base leg whose run SUCCEEDED is not a red leg.
+
+        The mirror of the tip leg's rule: a RED leg is a run that FAILED with
+        a failing row.  A run that ends 0 although a row failed contradicts
+        itself, and the tool must not certify on it.
+        """
+        fix = self.add_fix()
+        self.env["BEZEL_TEST_EXIT"] = "0"
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assertNotEqual(r.returncode, 0,
+                            "the tool certified a proof whose base leg exited "
+                            "0:\n%s" % o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o, o)
+        self.assertIn("the base leg was NOT RED", o, o)
+
+    def test_a_green_binary_after_the_red_one_does_not_refuse_the_proof(self):
+        """A filter that matches in SEVERAL binaries: the proof must hold.
+
+        The tool read the LAST summary of the leg's log, so a green binary
+        that runs after the red one HID the red one: the base leg read as
+        green and the tool REFUSED a proof that is there.
+
+        The shape: the row's binary is red without the fix and green with it,
+        and a second, green binary runs after it.  The counts are the sum over
+        the binaries' sections -- and a NESTED run's summary is not one of
+        them, so the numbers are the outer runs' ("1 failed of 2 ran"), not
+        the sum of every summary line in the log ("2 failed of 3 ran").
+        """
+        fix = self.add_fix()
+        self.env["BEZEL_TEST_SECOND_SECTION"] = "green"
+        self.env["BEZEL_TEST_NESTED_SUMMARY"] = "1"
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assert_proof_held(r)
+        self.assertIn("RED (1 failed of 2 ran)", o, o)
+        self.assertNotIn("2 failed of 3 ran", o, o)
+
+    def test_a_section_without_a_summary_leaves_the_leg_unmeasured(self):
+        """A binary that dies before its summary leaves the leg UNMEASURED.
+
+        The counts are the sum over the binaries' sections, so a section with
+        NO summary line means the leg's counts are not the whole log's
+        counts: the tool must not certify a proof from half a log.
+        """
+        fix = self.add_fix()
+        self.env["BEZEL_TEST_SECOND_SECTION"] = "dies"
+        r = self.tool(self.base, fix)
+        o = self.out(r)
+        self.assertEqual(r.returncode, 2, o)
+        self.assertIn("UNMEASURED", o, o)
+        self.assertIn("produced NO", o, o)
+        self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o, o)
 
     def test_the_revert_that_does_not_land_is_unmeasured(self):
         # The no-op: the revert lands on an EMPTY status and an unchanged
@@ -1516,6 +1750,48 @@ class FailWithoutTest(unittest.TestCase):
         self.assertNotIn("THE FAIL-WITHOUT PROOF HELD", o)
 
     # -- the mutation legs --------------------------------------------------
+
+    def test_the_tip_exit_row_is_red_when_the_exit_check_is_removed(self):
+        # M14: a tool that reads the rows and ignores the run's exit status.
+        fix = self.add_fix()
+        env = dict(self.env)
+        env["BEZEL_TEST_EXIT"] = "1"
+        mutant = self.mutant_repl(TIP_EXIT_MUTATION, TIP_EXIT_REPLACEMENT)
+        r = self.tool(self.base, fix, env=env, script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_the_base_exit_row_is_red_when_the_exit_check_is_removed(self):
+        # M15: the mirror of M14, on the base leg.
+        fix = self.add_fix()
+        env = dict(self.env)
+        env["BEZEL_TEST_EXIT"] = "0"
+        mutant = self.mutant_repl(BASE_EXIT_MUTATION, BASE_EXIT_REPLACEMENT)
+        r = self.tool(self.base, fix, env=env, script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_the_second_binary_row_is_red_when_the_section_sum_is_removed(self):
+        # M16: a tool that reads only the LAST summary of the whole log, so a
+        # green binary that runs after the red one hides the red one.
+        fix = self.add_fix()
+        env = dict(self.env)
+        env["BEZEL_TEST_SECOND_SECTION"] = "green"
+        env["BEZEL_TEST_NESTED_SUMMARY"] = "1"
+        mutant = self.mutant(SECTION_SUM_MUTATION)
+        r = self.tool(self.base, fix, env=env, script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assert_proof_held(r)
+
+    def test_the_missing_section_row_is_red_when_the_check_is_removed(self):
+        # M17: a tool that certifies from half a log.
+        fix = self.add_fix()
+        env = dict(self.env)
+        env["BEZEL_TEST_SECOND_SECTION"] = "dies"
+        mutant = self.mutant_repl(MISSING_SECTION_MUTATION, "", expect_n=2)
+        r = self.tool(self.base, fix, env=env, script=mutant)
+        with self.assertRaises(AssertionError):
+            self.assertEqual(r.returncode, 2, self.out(r))
 
     def test_the_no_op_row_is_red_when_the_landing_check_is_removed(self):
         fix = self.add_empty_fix()

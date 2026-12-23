@@ -216,15 +216,25 @@
 #   2  UNMEASURED: this script refused, or could not measure (dirty tree,
 #      bad arguments — including an expected row that is not QUALIFIED as
 #      `Suite.test_name` — the revert did not land, the revert errored, the
-#      filter matched zero tests, the run produced no summary, the restore
-#      failed).  An UNMEASURED leg is NOT a pass and NOT a failure: it is no
-#      evidence.
+#      filter matched zero tests, the run produced no summary, a SECTION of
+#      the run produced no summary, the restore failed).  An UNMEASURED leg is
+#      NOT a pass and NOT a failure: it is no evidence.
 #   3  MISCLAIMED: the invocation's CLAIM does not hold — the base is not the
 #      fix's parent, or the expected failing row did not fail on the base
 #      leg.  This is NEITHER 1 (a leg was measured and the proof is false)
 #      NOR 2 (nothing could be measured): the tool measured, and what it
 #      measured CONTRADICTS the claim.  It is a code of its own so that it
 #      cannot be read as any of the three above.
+#
+# A LEG'S VERDICT IS ITS EXIT STATUS AND ITS ROWS, NEVER ONE OF THEM ALONE.
+#   RED   = the run exited non-zero AND a row failed.
+#   GREEN = the run exited 0 AND no row failed AND a row passed.
+# A run that ends non-zero is not a green tip, whatever its rows say, and a
+# run that ends 0 with a failing row is not a red base leg: a leg that is
+# neither is a PROOF FAILURE (exit 1), and the transcript says which signal
+# disagreed.  #11134's follow-up found the hole this closes: the tool read
+# the counts and ignored the exit status, so it CERTIFIED a proof whose tip
+# run had exited 1.
 #
 # THE RUNNER.  The filter is run through `<repo>/scripts/agent_check.sh` — the
 # repo's ONE blessed build+test command — with `--no-results-cache`, because
@@ -235,6 +245,17 @@
 # own summary line ("N passed, M failed"), which is the same contract
 # agent_check.sh reports; a leg whose output carries NO summary line, or whose
 # filter matched zero tests, is UNMEASURED.
+#
+# ONE FILTER CAN MATCH IN SEVERAL BINARIES, so a leg's log carries SEVERAL
+# summaries -- one per binary, each at the end of that binary's own section
+# (agent_check.sh prints a "-- <binary>: N matching test(s) --" marker before
+# each one).  The counts are the SUM over those sections, and a NESTED run's
+# summary (a test that runs the test binary again as a CHILD) is not one of
+# them.  Reading only the LAST summary of the log read only the LAST
+# binary's rows: a green binary that runs after a red one hid the red one,
+# and the tool refused a good proof; a binary that fails on BOTH legs hid
+# the tip leg's own failure, and the tool certified a proof that is not
+# there.
 #
 # WHY IT RE-EXECS ITSELF FROM A COPY.  The base leg REWRITES THE WORKING
 # TREE, and this script LIVES IN the working tree: bash reads a script file
@@ -1153,12 +1174,94 @@ run_filter() {   # $1 = log path, $2 = leg label
   return $rc
 }
 
-# Read the harness's own summary line.  "N passed, M failed" is the contract
-# scripts/agent_check.sh reports and scripts/agent_check.sh's own merged
-# summary uses; a leg whose output carries NO such line ran nothing.
-leg_counts() {   # $1 = log path -> "<passed> <failed> <summaries>"
-  awk '/^[0-9]+ passed, [0-9]+ failed/ { p += $1; f += $3; n++ }
-       END { printf "%d %d %d\n", p, f, n }' "$1"
+# The SECTIONS of a leg's log, and the counts of each.
+#
+# "N passed, M failed" is the contract scripts/agent_check.sh reports and
+# scripts/agent_check.sh's own merged summary uses; a leg whose output carries
+# NO such line ran nothing.
+#
+# A SECTION is one test binary's run.  scripts/agent_check.sh runs the
+# binaries one after another and prints a marker before each one --
+# "-- <binary>: N matching test(s) --" (scripts/agent_check.sh:889) -- so the
+# marker is where one binary's section ENDS and the next one BEGINS.  A log
+# with NO marker is ONE run (a plain gtest, or a runner that prints no
+# marker), and it is read as ONE section.
+#
+# Each section's counts come from the LAST summary line of that section: the
+# OUTER run of a binary prints its summary after every test and after every
+# child it waited for, so a NESTED run's summary -- a test that runs the test
+# binary again as a CHILD (tests/support/scratch_dir_reap_test.cpp starts two
+# such children) -- comes FIRST and is not counted.  That is the defect
+# #11134 found in scripts/agent_check.sh, and this tool had it too.
+#
+# The counts are the SUM over the sections, because a filter can match in
+# SEVERAL binaries (agent_check.sh runs every binary that holds a matching
+# row).  Reading only the LAST summary of the whole log read only the LAST
+# binary's rows: a green binary that runs after a red one then hid the red
+# one, and a binary that fails on BOTH legs hid the tip leg's own failure.
+#
+# The counts are read by their FIELD NAME ("failed"), not by position,
+# because the line carries optional fields ("filtered", "selected", the shard
+# marker) between them.
+#
+# A section with NO summary line is UNMEASURED: its counts are unknown, so the
+# leg's counts are not the whole log's counts, and the tool must not certify a
+# proof from half a log.
+#
+# A marker the tool does NOT recognise is UNMEASURED too: the sectioning would
+# then be wrong, and a wrong sectioning reads the LAST summary of the whole
+# log -- the defect this commit repairs.  So the tool fails closed on a
+# runner whose marker format it does not know.
+leg_sections() {   # $1 = log path -> "<passed> <failed> <sections> <without_a_summary> <unknown_markers>"
+  awk '
+    /^-- .*matching test\(s\) --$/ { loose++ }
+    /^-- [^:]+: [0-9]+ matching test\(s\) --$/ {
+      strict++
+      if (!marked) { marked = 1; sec = 1; for (k in last) delete last[k] }
+      else sec++
+      next
+    }
+    /^[0-9]+ passed, [0-9]+ failed/ {
+      if (marked) last[sec] = $0; else last[1] = $0
+    }
+    END {
+      ns = (marked ? sec : 1)
+      P = 0; F = 0; miss = 0
+      for (s = 1; s <= ns; s++) {
+        if (!(s in last)) { miss++; continue }
+        p = 0; f = 0
+        nf = split(last[s], w, " ")
+        for (j = 1; j <= nf; j++) {
+          k = w[j]; sub(/,+$/, "", k)
+          v = (j > 1 ? w[j - 1] : 0); gsub(/,/, "", v)
+          if (k == "passed") p = v + 0
+          else if (k == "failed") f = v + 0
+        }
+        P += p; F += f
+      }
+      printf "%d %d %d %d %d\n", P, F, ns, miss, loose - strict }' "$1"
+}
+# The same numbers, in words, for the transcript.  The count of a leg's
+# sections is printed with it: a reader who sees "the outer runs' counts" must
+# be able to tell how many runs those counts are the sum of.  The numbers land
+# in the globals, so the caller reads the SAME counts the transcript prints.
+B_PASS=0; B_FAIL=0; B_N=0; B_MISS=0; B_UNKNOWN=0
+T_PASS=0; T_FAIL=0; T_N=0; T_MISS=0; T_UNKNOWN=0
+leg_read_counts() {   # $1 = leg label, $2 = exit status, $3 = log path
+  local label="$1" rc="$2" log="$3" p f n miss unknown
+  read -r p f n miss unknown <<EOF
+$(leg_sections "$log")
+EOF
+  if [ "$label" = "base" ]; then
+    B_PASS="$p"; B_FAIL="$f"; B_N="$n"; B_MISS="$miss"; B_UNKNOWN="$unknown"
+  else
+    T_PASS="$p"; T_FAIL="$f"; T_N="$n"; T_MISS="$miss"; T_UNKNOWN="$unknown"
+  fi
+  if [ "$n" -eq 1 ]; then
+    say "$label leg: exit status $rc; 1 section in the log; the outer run's counts: $p passed, $f failed"
+  else
+    say "$label leg: exit status $rc; $n sections in the log; the outer runs' counts: $p passed, $f failed (the sum over the sections)"
+  fi
 }
 leg_zero_tests() {   # $1 = log path -> 0/1
   if grep -aq "matched 0 tests" "$1"; then echo 1; else echo 0; fi
@@ -1194,19 +1297,30 @@ row_matches() {   # $1 = expected row, $2 = failing row name -> 0/1
 hdr "step 5 — BASE LEG: the fix is REVERTED, the row must be RED"
 base_rc=0
 run_filter "$BASE_LOG" "base" || base_rc=$?
-read -r b_pass b_fail b_n <<EOF
-$(leg_counts "$BASE_LOG")
-EOF
-say "base leg: exit status $base_rc; summary lines $b_n; $b_pass passed, $b_fail failed"
+leg_read_counts "base" "$base_rc" "$BASE_LOG"
+b_pass="$B_PASS"; b_fail="$B_FAIL"; b_n="$B_N"; b_miss="$B_MISS"; b_unknown="$B_UNKNOWN"
 if [ "$(leg_zero_tests "$BASE_LOG")" = "1" ]; then
   say "UNMEASURED: the filter matched ZERO tests on the base leg — the row does"
   say "  not exist there, so a RED here would be an artefact, not a verdict."
   restore_tree
   exit 2
 fi
-if [ "$b_n" -eq 0 ]; then
-  say "UNMEASURED: the base leg produced NO summary line (the build or the run"
-  say "  failed).  Nothing was measured."
+if [ "$b_unknown" -gt 0 ]; then
+  say "UNMEASURED: the base leg carries $b_unknown per-binary marker(s) of a shape"
+  say "  this tool does not know, so the log's sections cannot be read and the"
+  say "  counts would be the last summary of the whole log.  Nothing is measured."
+  restore_tree
+  exit 2
+fi
+if [ "$b_miss" -gt 0 ]; then
+  if [ "$b_miss" -eq "$b_n" ]; then
+    say "UNMEASURED: the base leg produced NO summary line (the build or the run"
+    say "  failed).  Nothing was measured."
+  else
+    say "UNMEASURED: $b_miss of the $b_n section(s) of the base leg produced NO"
+    say "  summary line (that binary died before its summary), so the leg's"
+    say "  counts are not the whole log's counts.  Nothing was measured."
+  fi
   restore_tree
   exit 2
 fi
@@ -1217,6 +1331,9 @@ if [ "$b_fail" -le 0 ]; then
   restore_tree
   exit 1
 fi
+# The base leg's EXIT STATUS is judged at the certification gate, with the
+# transcript, like the tip leg's: a RED leg is a run that FAILED with a
+# failing row, and a run that ended 0 contradicts its own rows.
 
 # --- the EXPECTED FAILING ROW must be the row that went RED --------------------
 # A filter broad enough to cover a row the fix REPAIRS makes the base leg red
@@ -1262,20 +1379,35 @@ say "  status: $(git status --short 2>&1 || true)"
 say "  tree:   $(git rev-parse HEAD^{tree})"
 tip_rc=0
 run_filter "$TIP_LOG" "tip" || tip_rc=$?
-read -r t_pass t_fail t_n <<EOF
-$(leg_counts "$TIP_LOG")
-EOF
-say "tip leg: exit status $tip_rc; summary lines $t_n; $t_pass passed, $t_fail failed"
+leg_read_counts "tip" "$tip_rc" "$TIP_LOG"
+t_pass="$T_PASS"; t_fail="$T_FAIL"; t_n="$T_N"; t_miss="$T_MISS"; t_unknown="$T_UNKNOWN"
 if [ "$(leg_zero_tests "$TIP_LOG")" = "1" ]; then
   say "UNMEASURED: the filter matched ZERO tests on the tip leg."
   restore_tree
   exit 2
 fi
-if [ "$t_n" -eq 0 ]; then
-  say "UNMEASURED: the tip leg produced NO summary line (the build or the run failed)."
+if [ "$t_unknown" -gt 0 ]; then
+  say "UNMEASURED: the tip leg carries $t_unknown per-binary marker(s) of a shape"
+  say "  this tool does not know, so the log's sections cannot be read and the"
+  say "  counts would be the last summary of the whole log.  Nothing is measured."
   restore_tree
   exit 2
 fi
+if [ "$t_miss" -gt 0 ]; then
+  if [ "$t_miss" -eq "$t_n" ]; then
+    say "UNMEASURED: the tip leg produced NO summary line (the build or the run failed)."
+  else
+    say "UNMEASURED: $t_miss of the $t_n section(s) of the tip leg produced NO"
+    say "  summary line (that binary died before its summary), so the leg's"
+    say "  counts are not the whole log's counts.  Nothing was measured."
+  fi
+  restore_tree
+  exit 2
+fi
+# The tip leg's EXIT STATUS is judged at the certification gate, with the
+# transcript: a leg that is not a green leg is a PROOF FAILURE (exit 1), and
+# the transcript says which signal disagreed.  Only MISSING evidence (no
+# summary, a section without a summary, zero tests) is UNMEASURED.
 
 # --- the worktree must be EXACTLY as we found it ------------------------------
 hdr "the worktree must be exactly as it was found"
@@ -1295,8 +1427,16 @@ hdr "step 7 — the transcript"
 say "tip tree:            $tip_tree"
 say "base-leg tree:       $tree_restored"
 say "base-leg status:     ${status_restored:-<EMPTY>}"
-say "base leg:            RED ($b_fail failed of $((b_pass + b_fail)) ran)"
-say "tip leg:             GREEN ($t_pass passed of $((t_pass + t_fail)) ran)"
+if [ "$base_rc" -ne 0 ] && [ "$b_fail" -gt 0 ]; then
+  say "base leg:            RED ($b_fail failed of $((b_pass + b_fail)) ran)"
+else
+  say "base leg:            NOT RED ($b_fail failed of $((b_pass + b_fail)) ran; the run exited $base_rc)"
+fi
+if [ "$tip_rc" -eq 0 ] && [ "$t_fail" -eq 0 ] && [ "$t_pass" -gt 0 ]; then
+  say "tip leg:             GREEN ($t_pass passed of $((t_pass + t_fail)) ran)"
+else
+  say "tip leg:             NOT GREEN ($t_pass passed of $((t_pass + t_fail)) ran; the run exited $tip_rc)"
+fi
 say "the row that went RED: $EXPECT_ROW"
 say "the base-leg failures:"
 if [ -n "$base_failed_rows" ]; then
@@ -1305,7 +1445,27 @@ else
   say "    (NONE)"
 fi
 
-if [ "$b_fail" -gt 0 ] && [ "$t_fail" -eq 0 ] && [ "$t_pass" -gt 0 ]; then
+# WHY the proof does not hold, when it does not.  The two legs' exit
+# statuses are part of the verdict: a leg is RED when the run FAILED and a
+# row failed, and GREEN when the run SUCCEEDED and no row failed.  A run that
+# ends non-zero is not a green tip, whatever its rows say -- that is the hole
+# #11134's follow-up found: the tool certified a proof whose tip run had
+# exited 1, because it read the counts and ignored the exit status.
+if [ "$base_rc" -eq 0 ]; then
+  say "the base leg was NOT RED: the run exited 0 although $b_fail row(s) failed."
+  say "  A RED leg is a run that FAILED, and the run contradicts its own rows."
+fi
+if [ "$tip_rc" -ne 0 ]; then
+  say "the tip leg exited $tip_rc: the tip leg is not a GREEN leg (a green leg is"
+  say "  a run that SUCCEEDED), whatever its rows say."
+fi
+if [ "$t_fail" -gt 0 ]; then
+  say "the tip leg has $t_fail failing row(s): the tip leg is RED, so the row is"
+  say "  not green with the fix."
+fi
+
+if [ "$b_fail" -gt 0 ] && [ "$base_rc" -ne 0 ] && [ "$t_fail" -eq 0 ] && \
+   [ "$t_pass" -gt 0 ] && [ "$tip_rc" -eq 0 ]; then
   # THE CERTIFICATION GATE.  Every OTHER outcome of this tool is already
   # fail-closed: exit 1 says the proof did NOT hold, exit 2 says nothing was
   # measured, and both of them refuse the lane's claim.  Only exit 0 hands
