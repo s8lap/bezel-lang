@@ -4,7 +4,7 @@
 |---|---|
 | **Status** | under-review — draft, 2026-12-23, revised after one critique (§9) |
 | **Tracking issue** | [#3054](https://github.com/s8lap/bezel-lang/issues/3054) (proposal 0088's, whose stage 2 this would replace) |
-| **Target documents** | spec §28.3.1 (K1.5), §28.3.4 (the *Any call* row), §28.3.5 (rows 1, 4, 7 and 8, *Bare-type-parameter returns*' callee side and its note on `Pick`), §28.3.6 (*Factory methods and sourceless returns*, its notes and its example), §28.3.8 (items 2 to 4 of the return bullet), §9.7 (the return bullet, its generic paragraph and its example), §11.8, §15.4 (fresh literals at a static return), §27.1.1 and §27.6 (derived-interface slots), §28.6 (two sentences), Appendix C.3. rationale §5.7. code-generation reference (the announcement table, rule 1 below it, the rows on static returns). Guide 01 (one bullet). Tour (one sentence). `DECLINED.md` (§5). No grammar change and no standard-library change. |
+| **Target documents** | spec §28.3.1 (K1.5), §28.3.4 (the *Any call* row), §28.3.5 (rows 1, 4, 7 and 8, *Bare-type-parameter returns*' callee side and its note on `Pick`, *The sources an argument contributes* items 3 and 5), §28.3.6 (*Factory methods and sourceless returns*, its notes and its example), §28.3.8 (the field-store bullet, clause 2; items 2 to 4 of the return bullet), §9.7 (the return bullet, its generic paragraph and its example), §11.8, §15.4 (fresh literals at a static return), §27.1.1 and §27.6 (derived-interface slots), §28.6 (two sentences), Appendix C.3. rationale §5.7. code-generation reference (the announcement table, rule 1 below it, the rows on static returns). Guide 01 (one bullet). Tour (one sentence). `DECLINED.md` (§5). No grammar change and no standard-library change. |
 | **Written against** | spec v0.370, `origin/main` at `3c4589d43` |
 | **Change class** | Design change (spec-change process §2): it accepts programs that are rejected today, rejects a few that are accepted (§4), and reopens four `DECLINED.md` rows, some with their bars unmet (§5). |
 
@@ -43,18 +43,18 @@ The rule is also easy to miss. MEASURED: 17 cases of the rule corpus declare suc
 
 1. At the call. The result of a static method or operator is a borrow, never owned, where its declared return type (nullability stripped) is a class or interface type that no other row of the announcement table claims. Its sources are those that each plain argument contributes (§28.3.5, *The sources an argument contributes*).
 2. Values that hold borrows. Where the result's type, after substitution, is a value type that holds borrows (§3.6), the value carries the same sources, at every declared return kind but a bare `T` in row 5: a concrete record, span or choice, an `owned T`, and a `T` constrained `where T: value`. Rows 1, 7 and 8 say this of a function value today.
-3. At the declaration. A static method or operator with a class or interface return type under item 1 is rejected where no plain parameter can contribute a source: `static method Make(): Res`, `static method Make(name: string): Res`. A parameter can contribute if its declared type is a class or interface type, a function type, a value type that holds borrows, or a type parameter that admits one of these.
+3. At the declaration. A static method or operator with a class or interface return type under item 1 is rejected where no plain parameter can contribute a source: `static method Make(): Res`, `static method Make(name: string): Res`. A parameter can contribute if its declared type is a class or interface type, a function type, a value type that holds borrows (a move-only one included), or a type parameter that admits one of these.
 4. In the body. Each return path supplies one of:
    - `null`, or a runtime-managed value at an `Object` or interface return type, such as a box or a string, which has no owner (K1.6);
    - a borrow whose source is a plain parameter that can contribute, or is reached through one;
    - static storage, as for a lambda: a bare read of a static field or property. What is reached through such a read is not static storage (§28.3.8).
 
    A new object, or a borrow of a local, an `owned` parameter or a temporary, is rejected at the return. A move-only parameter counts as `owned`, since the call moves it in; only the borrows it carries may be returned. For a value that holds borrows, each borrow it carries meets the same test. These are the terms a lambda meets today (*Concrete-slot function bodies*).
-5. Interface members. A static method that implements a static interface member is read, at the call and in its body, by the member's declared return and by the parameters that the member's row counts. A witness for `static method Pick(a: T, b: Key): T` may lend from `a` alone, although it is written with a class type.
-6. Function values. A function value or method reference whose result is a borrow does not convert to a function type whose return is mint-announcing. `var f: (IOrderedEnumerable<int>) -> IEnumerable<int> := P.Pass;` would turn a lent object into one the caller disposes. §27.1.1 now rests that conversion on there being no unmarked static method of this kind. The same gap appears to exist today for an instance method.
+5. Interface members. A static method that implements a static interface member is read, at the call and in its body, by the member's declared return and by the parameters that the member's row counts. A witness for `static method Pick(a: T, b: Key): T` may lend from `a` alone, although it is written with a class type. A method that implements several such members meets each member's row in its body, and a direct call counts the union of their sources.
+6. Function values. A function value whose result is a borrow is not usable at a function type whose return is mint-announcing, and a method or property reference whose result is a borrow is not formed against one. `var f: (IOrderedEnumerable<int>) -> IEnumerable<int> := P.Pass;` would turn a lent object into one the caller disposes. §27.1.1 now rests that conversion on there being no unmarked static method of this kind. The same gap exists today, by the spec's words, for instance methods, property references and function values; the compiler refuses the two forms that were tried (`r14`, `r16`).
 7. Unchanged: `owned` results at class and interface types, tasks and iterables, a bare type parameter `T` in row 5 (which counts only the parameters that mention `T`), function-typed results, static property getters, and every instance and extension member, whose results borrow from the receiver alone.
 
-`ref`, `out`, `owned` and `scoped` arguments are not plain and contribute nothing.
+`ref`, `out`, `owned` and `scoped` arguments are not plain and contribute nothing, with one exception: an argument of a move-only type contributes the borrows it carries, whether or not its parameter is spelled `owned`, since §15.3 makes the two spellings the same. A function value needs this exception today (`r17`).
 
 What a caller gets is read from the signature, without the body and without comparing types.
 
@@ -85,7 +85,7 @@ The rows for `Default` and `Find` show the price: the caller's bound is wider th
 - A key or a predicate counts. `Util.Find(xs, new Key(3))` borrows from the temporary key, so its result cannot be kept past the statement. An instance method that forwards its own argument, `method Get(k: Key): Res => Util.Find(_items, k);`, is rejected, because its result may borrow only from the receiver.
 - The generic form is more exact. `First<T>(xs: Array<T>, ok: (T) -> bool): T` does not count `ok`, and a key whose type does not mention `T` is not counted either. Where the type fits, the generic remains the better way to write such a helper, and rationale §5.7 should go on saying so.
 
-The last row stays rejected. An instance or extension call counts only its receiver, so that `repo.Find(new Key(3))` does not become a borrow of the key. Counting the arguments there would reject calls that compile today. No static method can lend today, so no static call is broken by it, but a new static helper has the defect that instance methods are spared.
+The last row stays rejected. An instance or extension call counts only its receiver, so that `repo.Find(new Key(3))` does not become a borrow of the key. Counting the arguments there would reject calls that compile today. No concrete static method can lend today, so the only static calls the rule breaks are those of §4's `Parse`. But a new static helper has the defect that instance methods are spared.
 
 ## 4. Measurement
 
@@ -132,7 +132,7 @@ static method LoadFile(n: int): Loaded
 end LoadFile;
 ```
 
-A static method cannot return the borrowing case today, so such a type is of little use there. Under the rule `Parse` may return `Bad(s)`, and the bound is what makes that safe. There is no local repair for a method that never returns it: the type has to say so, with an `owned` payload or a type of its own. `Result<T, E>` owns both its payloads and is not affected. MEASURED: a script looked for static methods that take an argument which can lend and that return a record or choice which may hold a borrow. Apart from this proposal's own probes it found six in the tree. Five return a borrow of an argument, one is generic over value types, and none has this shape.
+A static method cannot return the borrowing case today, so such a type is of little use there. Under the rule `Parse` may return `Bad(s)`, and the bound is what makes that safe. There is no local repair for a method that never returns it: the type has to say so, with an `owned` payload or a type of its own. `Result<T, E>` owns both its payloads and is not affected. MEASURED: a script looked for static methods that take an argument which can lend and that return a record or choice which may hold a borrow. Apart from this proposal's own probes it found 17 in the tree. Fourteen return a borrow of an argument, two return a borrow of a local and are rejected, one is generic over value types, and none has this shape. The script reads declarations only and knows a few library types, so it can miss some.
 
 ## 5. The declined rows, and alternatives
 
@@ -173,7 +173,7 @@ Text removed: §28.3.6's argument that a static return names no owner shrinks to
 
 Migration: nothing that compiles and conforms today stops compiling, except the callers of §4's `Parse`. HYPOTHESIS: the caller's side is the code that generic static calls use, given a wider set; the body's side is the check lambdas have. The compiler also has to stop accepting what it accepts wrongly today, such as a static method that returns a new object at an interface type (`l5_9685`).
 
-Item 6 is worth having whatever is decided here, if the gap for instance methods is confirmed.
+Item 6 and the exception for move-only arguments are worth having whatever is decided here, since function values and instance methods need them today.
 
 Diagnostics. At the declaration, where nothing can contribute: "static method `Make` returns `Res` without `owned`, and has no parameter the result could borrow from; declare `owned Res`". At a return: "`Clone` lends its result, because its return type does not say `owned`; this is a new object: declare `owned Res`".
 
@@ -208,5 +208,7 @@ One independent critique, 2026-12-23. Verdict: sound with fixes.
 | Faults were put down to explicit disposal alone; one column was left out | §4 corrected |
 | "One sentence for all callables" was too strong, and the price of counting keys and predicates was understated | §0 and §3 corrected |
 | `sourced` was compared only in its weaker form | §5 alternative 1 gives both |
+
+The same critic read the revised text once more and found no new objection to the design. It asked for the exception for move-only arguments, the sentence on a method that implements two members, the wider wording of item 6, and corrections to §3 and to the count in §4. All are made.
 
 The critic would choose no marker, with these repairs, and the marker with the full source set as second choice.

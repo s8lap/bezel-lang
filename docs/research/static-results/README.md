@@ -25,8 +25,9 @@ they compile.
 | `r14_retyped_reference` | no | rejected (item 6) |
 | `r15_owned_t_witness` | no | the witness accepted, the caller's assignment rejected |
 | `r16_retyped_lambda` | no | rejected (item 6) |
+| `r17_owned_choice_argument` | yes, then `DisposedAccessException`: a function value drops the borrow its `owned` choice carries | rejected (the exception for move-only arguments) |
 
-`r13` to `r16` come from the critique of the first draft. The compiler refuses `r14` and `r16` already; the
+`r13` to `r17` come from the critique. The compiler refuses `r14` and `r16` already; the
 spec does not say so.
 
 `count_borrow_holders.py` is the count of static methods in proposal 0222 §4.
