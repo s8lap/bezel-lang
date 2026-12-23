@@ -341,20 +341,54 @@ bool forEachStorageMember(
 // `class GrandBase { Shape: IShape? } <- class Mid <- sealed class Leaf` was
 // reported sendable, an accept-hole in a data-race rule (pinned by T12 of
 // tests/module/xmod_sendability_storage_walk_3152_test.cpp). Bezel classes are
-// single-inheritance so the chain is linear; the depth cap is a hang-guard
-// against a cyclic base chain (rejected elsewhere — a wrong verdict beats a
-// non-terminating compiler). Interfaces in `baseTypes` are skipped: an
-// interface declares no storage.
+// single-inheritance so the chain is linear. Interfaces in `baseTypes` are
+// skipped: an interface declares no storage.
 //
 // fix #3171: `inst` is the instantiation of `ts` under test. Each base is read
 // at the instantiation `ts` names it at, so a `class Leaf<T>: Base<T>` walks
 // `Base<int>` when the type under test is `Leaf<int>`.
+//
+// fix #11177 (§30.14 rule 2, v0.376): the walk's DEPTH CAP is gone. The cap
+// read `depth > 64` as "no objection", so a field inherited from more than 64
+// levels up was never weighed: a class holding a non-`owned` class-typed field
+// 66 levels up was reported sendable, and the borrow that field holds crossed
+// a domain boundary with it — a data race, in the one rule whose whole
+// purpose is to exclude them. The cap was a hang-guard against a cyclic base
+// chain, and a VISITED SET is the right guard for that: a chain that re-enters
+// a class it has already walked ends there, and every other chain ends at its
+// root. A cyclic base chain is refused at the declaration anyway
+// ("circular inheritance detected"), so the guard only has to END the walk.
+//
+// The walk is a worklist rather than a recursion, so a chain of any depth
+// costs heap and not stack, and the ORDER the members are weighed in is the
+// one the recursion had: a base's own storage before the storage of the
+// base's own bases (Bezel classes are single-inheritance, so the chain is
+// linear and the order of the member a diagnostic can name is unchanged).
 bool forEachInheritedStorageMember(
     const TypeSymbol* ts, const TypeRef* inst, SemaContext& ctx,
-    const std::function<bool(const StorageMember&)>& fn, int depth = 0) {
-    if (!ts || depth > 64) return true;
-    for (size_t i = 0; i < ts->baseTypes.size(); ++i) {
-        const TypeSymbol* base = ts->baseTypes[i];
+    const std::function<bool(const StorageMember&)>& fn) {
+    if (!ts) return true;
+    // One frame per class on the base chain: the class, the instantiation it
+    // is read at, and the index of the base to take next.
+    struct Frame {
+        const TypeSymbol* ts;
+        const TypeRef* inst;
+        std::size_t baseIndex;
+    };
+    std::vector<Frame> stack;
+    // The classes already walked — the guard that ends a cyclic chain.
+    std::unordered_set<const TypeSymbol*> visited;
+    stack.push_back({ts, inst, 0});
+    while (!stack.empty()) {
+        const TypeSymbol* cur = stack.back().ts;
+        const TypeRef* curInst = stack.back().inst;
+        const std::size_t i = stack.back().baseIndex;
+        if (i >= cur->baseTypes.size()) {
+            stack.pop_back();
+            continue;
+        }
+        ++stack.back().baseIndex;
+        const TypeSymbol* base = cur->baseTypes[i];
         if (!base || base->kind != ast::TypeDeclKind::Class) continue;
         // fix #5637 / s30_14_0007 (§30.14 / §12.4, v0.330): the inherited
         // state of a compiler-known class is not read as fields (§30.14 rule 2).
@@ -365,16 +399,18 @@ bool forEachInheritedStorageMember(
         // its inherited state transfer-compatible, any class with a builtin
         // exception base is non-sendable.
         if (!builtinExceptionBaseOf(base).empty()) continue;
+        // A base already walked: the chain re-enters it. Stop there — the walk
+        // has read that class's storage, and continuing would not terminate.
+        if (!visited.insert(base).second) continue;
         // `baseTypeRefs[i]` is parallel to `baseTypes[i]` (#3145 / Symbol.hpp)
         // and carries the instantiated arguments (e.g. `Container<int>`). An
         // imported base's `baseTypeRefs[i]` is populated by ModuleLoader.
         const TypeRef* baseRef =
-            i < ts->baseTypeRefs.size()
-                ? typeAtInstantiation(ts->baseTypeRefs[i], ts, inst, ctx)
+            i < cur->baseTypeRefs.size()
+                ? typeAtInstantiation(cur->baseTypeRefs[i], cur, curInst, ctx)
                 : nullptr;
         if (!forEachStorageMember(base, baseRef, ctx, fn)) return false;
-        if (!forEachInheritedStorageMember(base, baseRef, ctx, fn, depth + 1))
-            return false;
+        stack.push_back({base, baseRef, 0});
     }
     return true;
 }
