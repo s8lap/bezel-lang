@@ -4258,6 +4258,44 @@ bool builtinSurfaceDeclaresMember(std::string_view head,
     return false;
 }
 
+// fix #11125 (stdlib §4.14 / §4.15 / §5, v0.370): does the built-in head
+// `head` REACH `IEnumerable<T>` — the precondition of stdlib §5's
+// `extension IEnumerable<T>` operator block?
+//
+// stdlib §5 declares the operator block on `IEnumerable<T>`, so an operator
+// name (`Count`, `Any`, `Where`, `ToArray`, …) is a member of a receiver only
+// if that receiver reaches `IEnumerable<T>`. The stdlib's own declaration
+// blocks say which heads do:
+//
+//   * the span family (stdlib §3.3 / §4.14 / §4.15) declares NO
+//     `IEnumerable` conformance — §4.14's *Iteration* paragraph: "spans do
+//     not implement `IEnumerable<T?>` … so the standard enumerator path does
+//     not apply"; §4.15: the array-backed spans are "purely user-level
+//     Bezel" records with no conformance either;
+//   * `Range<T>` DOES (stdlib §9.8: `public record Range<T>: IEnumerable<T>`);
+//   * `IGrouping<TKey, T>` (stdlib §5) and `OwningSlotMap<T>` (stdlib §4.21)
+//     DO.
+//
+// The surface table's `inherits` column IS the stdlib's own declaration of a
+// head's conformance (fix #10592), so the answer is read from there and
+// nowhere else: a head with no row — or a row with no `IEnumerable` in its
+// inheritance — does not reach it.
+//
+// The value records (stdlib §2.5 / §2.6 / §2.7 / §6.1: `DateTime`,
+// `TimeSpan`, `DateOnly`, `TimeOnly`, `Guid`, `Random`, `CancellationToken`)
+// declare no conformance either, and their table carries no `inherits`
+// column, so they answer false here too.
+bool builtinHeadReachesEnumerable(std::string_view head) {
+    if (head.empty()) return false;
+    const BuiltinInstanceSurface* s = builtinInstanceSurfaceOf(head);
+    if (!s) return false;
+    for (std::string_view parent : s->inherits) {
+        if (parent == "IEnumerable") return true;
+        if (builtinHeadReachesEnumerable(parent)) return true;
+    }
+    return false;
+}
+
 // fix #10530 (§26.5 rule 2, §27.6, v0.361): is the built-in head `head` one
 // the compiler has a KNOWN surface for — so that a name outside that surface
 // is a name the receiver's type does not declare?
@@ -5192,10 +5230,30 @@ std::string ExprTC::builtinUnknownBuiltinMemberReason(const ast::Expr* target,
     if (anyExtensionAppliesToBuiltin(recvTy, head, mbr, &importedBlockApplies))
         return {};
     // stdlib §5's `extension IEnumerable<T>` block supplies the OPERATOR
-    // names; whether the receiver reaches `IEnumerable<T>` is a question the
-    // closed-surface tables do not answer, and a refusal must never claim an
-    // applicable block absent — so the refusal stands down for those names.
-    if (stdlibLinqLookup(mbr, -1) != nullptr) return {};
+    // names; a receiver reaches them only if it REACHES `IEnumerable<T>`
+    // (stdlib §5 declares the block on that interface). A refusal must never
+    // claim an applicable block absent — so the refusal stands down for those
+    // names WHEN THE RECEIVER REACHES `IEnumerable<T>`, and stands for them
+    // when it does not.
+    //
+    // fix #11125 (stdlib §4.14 / §4.15, v0.370): the stand-down used to be
+    // unconditional, so EVERY §5 operator name was admitted on EVERY
+    // built-in receiver — `sp.Count` on a `Span<T>` (stdlib §4.14 / §4.15)
+    // compiled, produced no value, and was dropped by the statement. The
+    // span family declares NO `IEnumerable` conformance (stdlib §4.14's
+    // Iteration paragraph: "spans do not implement `IEnumerable<T?>`"; §4.15:
+    // "purely user-level Bezel"), so §5's operators are not members of it.
+    //
+    // The reachability is the stdlib's own declaration, and the surface
+    // table's `inherits` column IS that declaration (fix #10592): `Range<T>`
+    // (stdlib §9.8), `IGrouping<TKey, T>` (stdlib §5) and `OwningSlotMap<T>`
+    // (stdlib §4.21) inherit `IEnumerable<T>` (stdlib §4.12); every other
+    // head — the span family, `ReadOnlyStringSpan` (stdlib §3.3), the value
+    // records (stdlib §2.5 / §2.6 / §2.7 / §6.1) and the rest — declares no
+    // such conformance, and a head with no row never reaches it.
+    if (stdlibLinqLookup(mbr, -1) != nullptr &&
+        builtinHeadReachesEnumerable(head))
+        return {};
     std::string_view section;
     if (const BuiltinInstanceSurface* s = builtinInstanceSurfaceOf(head))
         section = s->section;
