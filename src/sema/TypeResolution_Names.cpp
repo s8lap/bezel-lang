@@ -7844,7 +7844,15 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                     ::bezel::sema::argSatisfiesTypeBound(
                                         arg, bound, &ctx_,
                                         ::bezel::sema::typeBoundIsOpen(
-                                            bound));
+                                            bound),
+                                        // fix #10980 (§14.2 *Type-parameter
+                                        // bounds*, v0.376): the alias's OWN
+                                        // type parameter — the constraint's
+                                        // parameter — is the CANDIDATE at
+                                        // every depth of the bound
+                                        // (`where T: IA<Bo<T>>`), so the
+                                        // walk substitutes it there.
+                                        gp->name);
                                 // A "type" bound that is itself a type parameter:
                                 // resolve it through aliasSubst to get the concrete
                                 // bound before emitting the diagnostic.

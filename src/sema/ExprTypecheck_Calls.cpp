@@ -15388,7 +15388,8 @@ void ExprTC::checkGenericMethodConstraints(
                 // monomorphized body dispatches correctly.
                 if (!::bezel::sema::argSatisfiesTypeBound(
                         argRef, boundSubst, &ctx_,
-                        ::bezel::sema::typeBoundIsOpen(boundSubst)))
+                        ::bezel::sema::typeBoundIsOpen(boundSubst),
+                        gc.typeParam))
                     // fix #9052 (§14.2, v0.359) / fix #10454
                     // (§14.2 *Constraints*, v0.361): name the bound
                     // AS IT STANDS AT THIS SITE — the FULL spelling,

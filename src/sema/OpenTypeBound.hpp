@@ -33,6 +33,8 @@
 #ifndef BEZEL_SEMA_OPEN_TYPE_BOUND_HPP
 #define BEZEL_SEMA_OPEN_TYPE_BOUND_HPP
 
+#include <string_view>
+
 namespace bezel {
 namespace sema {
 
@@ -53,8 +55,16 @@ bool typeBoundIsOpen(const TypeRef* declaredBound);
 // conformance may only be established at the FIRST instantiation of the
 // bound's declaration in the candidate's conformance chain (see the header
 // comment).
+//
+// `selfParamName` names the CONSTRAINT'S OWN type parameter (the one the
+// `where` clause constrains). The walk substitutes the CANDIDATE for it at
+// every depth of the bound — §14.1/§14.2: the bound is read at the
+// instantiation site, under the arguments that instantiation supplies. An
+// empty name means the caller does not know it, and the walk then reads the
+// bound's bare-parameter marker alone (the pre-#10980 behaviour).
 bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
-                           SemaContext* ctx, bool boundIsOpen);
+                           SemaContext* ctx, bool boundIsOpen,
+                           std::string_view selfParamName = {});
 
 }  // namespace sema
 }  // namespace bezel

@@ -14341,7 +14341,7 @@ void Resolver::checkAbstractImplementations() {
 void Resolver::recheckDeferredTypeBounds() {
     for (const auto& d : deferredTypeBoundFailures_) {
         if (!::bezel::sema::argSatisfiesTypeBound(d.arg, d.bound, &ctx_,
-                                                   d.boundIsOpen)) {
+                                                   d.boundIsOpen, d.param)) {
             ctx_.diagnostics().report(
                 Severity::Error, d.loc,
                 std::string("type argument `") + d.argName +
@@ -17592,7 +17592,8 @@ static bool sameBoundInstantiationArg(const TypeRef* a, const TypeRef* b) {
 // second instantiation of one interface was dropped as if it were a cycle).
 static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
                                        const TypeRef* bound, SemaContext* ctx,
-                                       bool boundIsOpen) {
+                                       bool boundIsOpen,
+                                       std::string_view selfParamName = {}) {
     if (!arg || !bound) return false;
     if (arg->kind != TypeRef::Kind::Named || !arg->declaration) return false;
     if (bound->kind != TypeRef::Kind::Named || !bound->declaration) {
@@ -17714,6 +17715,15 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
     // ONE path) from a class that lists the same interface twice (two
     // SIBLINGS, each on its own path).
     std::vector<std::size_t> frontierParent{0};  // parallel: parent index
+    // fix #10996 (§14.2 *Interface conformance* rule 1, v0.376): was this
+    // entry's INSTANTIATION spelled with the node's own type parameters
+    // substituted (the #9208 substitution below)? A YES means the entry's
+    // type arguments are already CONCRETE, so the #5086 substitution — which
+    // substitutes the CANDIDATE's own parameters by NAME into them — is
+    // redundant, and (being name-keyed) actively wrong: it rewrites a
+    // parameter of a DIFFERENT declaration that happens to share the name
+    // (`RB<RB<T>>` against `RB`'s own `T`).
+    std::vector<bool> frontierSubstituted{false};  // parallel: #9208 applied
     // fix #10112 (§14.2 *Interface conformance* rule 1, v0.361): the cycle
     // guard keys on the (declaration, INSTANTIATION) PAIR, not on the
     // declaration alone.
@@ -17802,7 +17812,22 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
                     // substitution rather than dereference it — fall back to
                     // comparing the unsubstituted tArg, matching pre-fix
                     // behaviour rather than crashing.
-                    if (ctx && tArg && arg->genericArgs.size() == arg->declaration->genericParams.size()) {
+                    //
+                    // fix #10996 (§14.2 *Interface conformance* rule 1,
+                    // v0.376): the substitution is REDUNDANT where the
+                    // entry's instantiation was already spelled with the
+                    // node's own type parameters substituted (the #9208
+                    // substitution, recorded in `frontierSubstituted`) — and
+                    // being NAME-keyed it is actively WRONG there: it
+                    // rewrites a parameter of a DIFFERENT declaration that
+                    // happens to share the name. `RB<RB<T>>` (the caller
+                    // `F.Bad<T>`'s own `T` inside `RB`'s argument) against
+                    // `RB`'s own `T` became `RB<RB<RB<T>>>`, and the
+                    // comparison `RB<RB<T>>` vs `RB<RB<RB<T>>>>` failed —
+                    // the program was REFUSED although the candidate does
+                    // conform (issue #10996).
+                    if (ctx && tArg && !frontierSubstituted[node] &&
+                        arg->genericArgs.size() == arg->declaration->genericParams.size()) {
                         std::unordered_map<std::string_view, TypeRef*> innerSubst;
                         for (std::size_t ki = 0; ki < arg->declaration->genericParams.size(); ++ki) {
                             Symbol* gp = arg->declaration->genericParams[ki];
@@ -17882,6 +17907,45 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
                             allMatch = false;
                             break;
                         }
+                    }
+                } else if (!selfParamName.empty() &&
+                           mentionsParamName(bArg, selfParamName)) {
+                    // fix #10980 (§14.2 *Type-parameter bounds*, v0.376): the
+                    // constraint's OWN type parameter, NESTED inside the
+                    // bound's type argument (`where T: IA<Bo<T>>`), is the
+                    // CANDIDATE at every depth (§14.1: "An instantiation of
+                    // a generic declaration is the constructed type ...
+                    // obtained by substituting type arguments for its type
+                    // parameters"; §14.2: the bound is read at the
+                    // instantiation site, under the arguments that
+                    // instantiation supplies).
+                    //
+                    // The walk's own marker arm above reads the BARE
+                    // parameter only — `if (isBoundParamMarker(bArg)) bArg =
+                    // arg;` — so a nested occurrence was compared as the
+                    // still-open parameter (`Bo<T>` against `Bo<C>`) and the
+                    // program was REFUSED although the candidate conforms
+                    // (issue #10980).
+                    //
+                    // The substitution is by NAME (the constraint's own
+                    // parameter), ONE pass, at EVERY depth — so it is
+                    // simultaneous: a substitution `T := S, S := T` never
+                    // runs into itself. The candidate is NOT re-walked, so a
+                    // parameter of the CALLER's declaration that shares the
+                    // name of the constraint's parameter is untouched.
+                    const TypeRef* bArgAtSite = bArg;
+                    if (ctx) {
+                        std::unordered_map<std::string_view, TypeRef*> selfSubst;
+                        selfSubst.emplace(selfParamName,
+                                          const_cast<TypeRef*>(arg));
+                        SubstArgs sa = {*ctx, selfSubst};
+                        bArgAtSite = sema::substituteGenericArgs(
+                            const_cast<TypeRef*>(bArg), sa);
+                    }
+                    if (!sameBoundInstantiationArg(bArgAtSite,
+                                                   tRef->genericArgs[j])) {
+                        allMatch = false;
+                        break;
                     }
                 } else if (!sameBoundInstantiationArg(bArg,
                                                       tRef->genericArgs[j])) {
@@ -17979,6 +18043,11 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
             // incomplete pair leaves the declared spelling in place, which
             // is the conservative reading (the walk then cannot confirm the
             // conformance and the caller's defer/reject policy applies).
+            // fix #10996 (§14.2 *Interface conformance* rule 1, v0.376): was
+            // the base ref spelled with the node's own type parameters
+            // substituted (the #9208 substitution below)? A YES means the
+            // entry's type arguments are already CONCRETE.
+            bool substitutedHere = false;
             if (bRef && ctx && tRef &&
                 t->genericParams.size() == tRef->genericArgs.size() &&
                 !t->genericParams.empty()) {
@@ -17994,7 +18063,7 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
                     SubstArgs sa = {*ctx, ownSubst};
                     if (TypeRef* sub = sema::substituteGenericArgs(
                             const_cast<TypeRef*>(bRef), sa))
-                        bRef = sub;
+                        if (sub != bRef) { bRef = sub; substitutedHere = true; }
                 }
             }
             // fix #10112 (§14.2 *Interface conformance* rule 1, v0.361): the
@@ -18048,6 +18117,7 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
             frontier.push_back(b);
             frontierRef.push_back(bRef);
             frontierParent.push_back(node);
+            frontierSubstituted.push_back(substitutedHere);
         }
     }
     return false;
@@ -18056,8 +18126,10 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
 // The §14.2 *Interface conformance* walk, told whether the DECLARED bound is
 // OPEN — see `sema/OpenTypeBound.hpp`.
 bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
-                           SemaContext* ctx, bool boundIsOpen) {
-    return argSatisfiesTypeBoundImpl(arg, bound, ctx, boundIsOpen);
+                           SemaContext* ctx, bool boundIsOpen,
+                           std::string_view selfParamName) {
+    return argSatisfiesTypeBoundImpl(arg, bound, ctx, boundIsOpen,
+                                      selfParamName);
 }
 
 // The walk with no OPEN-bound flag: every bound is read as CONCRETE, which
@@ -19882,7 +19954,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         // the report; recheckDeferredTypeBounds re-runs the BFS after every
         // type's bases are populated and reports persistent failures.
         if (!::bezel::sema::argSatisfiesTypeBound(arg, bound, &ctx_,
-                                                   boundIsOpen)) {
+                                                   boundIsOpen, param)) {
             deferredTypeBoundFailures_.push_back(DeferredTypeBoundFailure{
                 useSite, param, boundName, argName, arg, bound, boundIsOpen});
         }
@@ -20178,7 +20250,8 @@ void Resolver::checkGenericConstraints(const ast::Type& t, TypeSymbol* tsym,
             const bool typeBoundDecided = decideOpenParamTypeBound(
                 t, tsym, pi, *gp, *argAst, argRefs, scope);
             if (td) {
-                recordDeferredNested(*argAst, *gp, *td, t, typeBoundDecided);
+                recordDeferredNested(*argAst, *gp, *td, t, typeBoundDecided,
+                                    tsym);
             } else {
                 // fix #10105 (§14.2 "A type parameter as the type argument" case
                 // 1, v0.363): an IMPORTED inner type has no declaring node, so
@@ -20856,7 +20929,8 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
                                     const GenericParamSymbol& innerParam,
                                     const ast::TypeDecl& innerDecl,
                                     const ast::Type& innerSite,
-                                    bool skipTypeItems) {
+                                    bool skipTypeItems,
+                                    TypeSymbol* innerType) {
     // §14.2: only obligations parameterised by a generic param of the type
     // whose body we are resolving can be discharged by re-checking that
     // type's concrete instantiation sites. A *method*-level generic param
@@ -20934,6 +21008,7 @@ void Resolver::recordDeferredNested(const ast::Type& argAst,
             ob.innerParamName = innerParam.name;
             ob.item = &item;
             ob.innerSite = &innerSite;
+            ob.innerType = innerType;
             deferredNested_.push_back(ob);
         }
     }
@@ -21064,6 +21139,9 @@ void Resolver::checkDeferredNestedConstraints() {
         std::string_view innerParamName;
         const ast::ConstraintItem* item;
         const ast::Type* innerSite;
+        // fix #10937 (§14.2 *Type-parameter bounds*, v0.376): the INNER type
+        // the constraint belongs to.
+        TypeSymbol* innerType;
     };
 
     // A binding that is itself an in-scope generic parameter (not a primitive,
@@ -21080,7 +21158,8 @@ void Resolver::checkDeferredNestedConstraints() {
     for (const DeferredNestedObligation& ob : deferredNested_) {
         if (ob.item && ob.outerType) {
             work.push_back({ob.outerType, ob.outerParamName,
-                            ob.innerParamName, ob.item, ob.innerSite});
+                            ob.innerParamName, ob.item, ob.innerSite,
+                            ob.innerType});
         }
     }
 
@@ -21123,7 +21202,8 @@ void Resolver::checkDeferredNestedConstraints() {
                 if (!inst.enclosingType) continue;
                 work.push_back({inst.enclosingType,
                                 boundAst->name->parts.front(),
-                                p.innerParamName, p.item, p.innerSite});
+                                p.innerParamName, p.item, p.innerSite,
+                                p.innerType});
                 continue;
             }
 
@@ -21141,17 +21221,38 @@ void Resolver::checkDeferredNestedConstraints() {
             GenericParamConstraint view;
             view.kind = p.item->kind;
             view.astBound = p.item->typeArg.get();
-            // fix #9052 (§14.1 / §14.2, v0.359): no owner arguments here.
-            // The deferred-nested record is AST-shaped and carries no
-            // resolved arguments for the INNER type's own parameters (the
-            // obligation names the OUTER type and the parameter that carries
-            // it), so a bound naming one of the inner type's OTHER
-            // parameters cannot be substituted at this site. RESIDUAL, as the
-            // ⚠ RESIDUAL note in `checkGenericConstraints` already records for
-            // this path — the direct instantiation sites (the issue's repro
-            // and every sibling shape) substitute the owner's arguments.
+            // fix #10937 (§14.1 / §14.2 *Type-parameter bounds*, v0.376):
+            // the INNER type's OWN type arguments at this site — the map the
+            // bound's type parameters substitute with (§14.1: "An
+            // instantiation of a generic declaration is the constructed type
+            // ... obtained by substituting type arguments for its type
+            // parameters"). The substitution is ONE pass, at EVERY depth, so
+            // a substitution `T := S, S := T` never runs into itself.
+            //
+            // The INNER type is the ENCLOSING type in the self-referential
+            // shape (`class Node<T, S> where S: Node<T, S>`): the constraint
+            // is Node's OWN, so it is read at each INSTANTIATION of Node —
+            // and the instantiation's arguments are the ones the bound
+            // substitutes with. Without them the bound stayed `Node<T, S>`
+            // and the check compared `Leaf` against the OPEN declaration:
+            // the program was REFUSED although `Leaf` derives from exactly
+            // `Node<int, Leaf>` (issue #10937).
+            std::unordered_map<std::string_view, TypeRef*> ownerArgs;
+            if (p.innerType && p.innerType == p.outerType) {
+                for (std::size_t k = 0; k < p.innerType->genericParams.size() &&
+                         k < inst.argRefs.size(); ++k) {
+                    Symbol* gp = p.innerType->genericParams[k];
+                    if (gp && inst.argRefs[k]) ownerArgs[gp->name] = inst.argRefs[k];
+                }
+            }
+            // The INNER type is NOT the enclosing type: its own parameters
+            // are substituted by the walk's own single-entry substitution
+            // (the candidate for the constraint's parameter), so no owner
+            // arguments are supplied here — the pre-#10937 behaviour of this
+            // path.
             checkOneConstraint(p.innerSite->span.begin, p.innerParamName, view,
-                               boundAst, bound, &boundScope, nullptr);
+                               boundAst, bound, &boundScope,
+                               ownerArgs.empty() ? nullptr : &ownerArgs);
         }
     }
 }

@@ -2237,6 +2237,15 @@ private:
         std::string_view innerParamName;        // e.g. "T" (on innerType)
         const ast::ConstraintItem* item = nullptr;  // the inner constraint
         const ast::Type* innerSite = nullptr;   // the `C<W>` AST node (span)
+        // fix #10937 (§14.2 *Type-parameter bounds*, v0.376): the INNER type
+        // the constraint belongs to (`C` above, `Node` in the self-referential
+        // shape). The deferred discharge reads the bound under the INNER
+        // type's own type arguments (§14.1), and the inner type's arguments
+        // at the site are the ENCLOSING type's instantiation arguments when
+        // the two are the SAME declaration (`class Node<T, S> where S:
+        // Node<T, S>` — the constraint is Node's own, checked at each
+        // instantiation of Node).
+        TypeSymbol* innerType = nullptr;
     };
     std::vector<DeferredNestedObligation> deferredNested_;
 
@@ -2504,7 +2513,8 @@ private:
                               const GenericParamSymbol& innerParam,
                               const ast::TypeDecl& innerDecl,
                               const ast::Type& innerSite,
-                              bool skipTypeItems = false);
+                              bool skipTypeItems = false,
+                              TypeSymbol* innerType = nullptr);
 
     // fix #10105 (§14.2 "A type parameter as the type argument" case 1,
     // v0.363): the SAME guarantee question, asked for an IMPORTED inner type.
