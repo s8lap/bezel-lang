@@ -89,7 +89,7 @@ spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	0	0	11	1	0	2	0	8	covered
-spec	11.2	Interface declaration	7	2	143	16	0	57	0	70	covered
+spec	11.2	Interface declaration	7	2	145	16	0	57	0	72	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
@@ -117,7 +117,7 @@ spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	105	1	0	19	0	85	covered
-spec	14.2	Constraints	7	15	522	44	0	234	0	244	covered
+spec	14.2	Constraints	7	15	523	44	0	234	0	245	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	0	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	178	0	0	72	0	106	covered
@@ -346,7 +346,7 @@ spec	35.13	FFI and serialization	0	0	1	0	0	1	0	0	covered
 stdlib	1	Conventions	19	0	13	0	0	3	0	10	covered
 stdlib	2	System (auto-imported)	0	0	0	0	0	0	0	0	n/a
 stdlib	2.1	Console	4	0	18	0	0	1	0	17	covered
-stdlib	2.2	Math	5	0	96	0	0	12	0	84	covered
+stdlib	2.2	Math	5	0	100	0	0	12	0	88	covered
 stdlib	2.3	Convert	2	0	35	0	0	9	0	26	covered
 stdlib	2.4	Environment	2	0	37	0	0	14	0	23	covered
 stdlib	2.5	DateTime, TimeSpan, DateOnly, TimeOnly	9	0	102	0	0	22	0	80	covered
@@ -393,7 +393,7 @@ stdlib	4.18	SortedSet<T>	1	0	15	0	0	0	0	15	covered
 stdlib	4.19	FrozenArray<T>	3	0	47	1	0	18	0	28	covered
 stdlib	4.20	Counter<K>	0	0	11	1	0	1	0	9	covered
 stdlib	4.21	OwningSlotMap<T> and SlotHandle	3	0	11	0	1	2	0	8	covered
-stdlib	5	System.Collections.Linq (auto-imported)	15	0	262	0	0	27	0	235	covered
+stdlib	5	System.Collections.Linq (auto-imported)	15	0	265	0	0	30	0	235	covered
 stdlib	5.1	No-selector aggregation overloads	0	0	69	0	0	16	0	53	covered
 stdlib	6	System.Threading	0	0	0	0	0	0	0	0	n/a
 stdlib	6.1	CancellationToken and CancellationTokenSource	10	0	13	0	0	0	0	13	covered
