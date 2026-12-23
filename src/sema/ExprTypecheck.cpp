@@ -1656,6 +1656,24 @@ void ExprTC::checkIntrinsicSpanWithReplacement(const TypeRef* spanTy,
     ctx_.diagnostics().report(Severity::Error, valLoc, msg);
 }
 
+// fix #9582 (§16.4 / §9.5, v0.365): "`r with(Step := 0)` is a compile error at
+// the `with` expression". The same constant fold as the range expression's.
+void ExprTC::rejectConstantZeroWith(const sema::BuiltinRecordComponent& comp,
+                                    const ast::Expr* value,
+                                    SourceLocation withLoc,
+                                    std::string_view where) {
+    if (!comp.rejectsZero || !value) return;
+    const auto folded = foldIntConstExprTC(*value);
+    if (!folded || *folded != 0) return;
+    ctx_.diagnostics().report(
+        Severity::Error, withLoc,
+        "a `with` that sets a range's `" + std::string(comp.name) +
+        "` to zero is a compile error when the value is a compile-time "
+        "constant, including after constant folding (§16.4, §9.5); a value "
+        "known only at run time raises `OverflowException` at the `with` "
+        "expression" + std::string(where));
+}
+
 // fix-forward 2 #9481 (§9.5, §3.6 rule 2, §14.1, v0.360): a `with` over a
 // type parameter reached through a CHAIN of generic declarations.
 //
@@ -1982,6 +2000,8 @@ void ExprTC::checkDeferredWithSourceInstantiations() {
                             "(§9.5, #878)" + atLine);
                         continue;
                     }
+                    rejectConstantZeroWith(*comp, ia.value.get(), site.loc,
+                                           atLineIn);
                     // §5.1 / #875: the replacement value must be assignable to
                     // the component's DECLARED type at this substitution.
                     if (ia.value) {

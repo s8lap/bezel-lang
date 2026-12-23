@@ -25329,6 +25329,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             "(§9.5, #878)");
                         continue;
                     }
+                    rejectConstantZeroWith(*comp, ia.value.get(),
+                                           we->span.begin, {});
                     // §5.1 / #875: the replacement value must be assignable to
                     // the component's DECLARED type.
                     if (ia.value) {

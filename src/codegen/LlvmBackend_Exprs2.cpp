@@ -8281,6 +8281,9 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                 builder_.CreateAnd(f, notMask, "with.flag.clear"),
                 "with.flags");
         };
+        // §16.4 / §9.5 (v0.365), #9582: the stored value of a component that
+        // rejects zero, checked once every replacement has been evaluated.
+        llvm::Value* mustNotBeZero = nullptr;
         for (const auto& a : we.assigns) {
             if (!a.value) continue;
             const sema::BuiltinRecordComponent* comp =
@@ -8424,6 +8427,17 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
             // store, no retain (the same treatment the user-record path
             // gives).
             builder_.CreateStore(coerced, slot);
+            if (comp->rejectsZero) mustNotBeZero = coerced;
+        }
+        // §16.4: "a computed zero raises `OverflowException` there" — the
+        // check a range expression makes on its step, at construction.
+        if (mustNotBeZero) {
+            emitGuardThrow(
+                builder_.CreateICmpEQ(
+                    mustNotBeZero,
+                    llvm::ConstantInt::get(mustNotBeZero->getType(), 0),
+                    "with.zero"),
+                "OverflowException");
         }
         // The amended flags byte (a replacement that touched one).
         if (flagsVal) {

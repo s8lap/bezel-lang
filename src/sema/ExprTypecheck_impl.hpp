@@ -2492,6 +2492,11 @@ private:
                                            const ast::Expr* value,
                                            SourceLocation valLoc,
                                            std::string_view where);
+    // §16.4 / §9.5 (v0.365), #9582: a constant zero written for a component
+    // that rejects zero. A value known only at run time is checked by codegen.
+    void rejectConstantZeroWith(const BuiltinRecordComponent& comp,
+                                const ast::Expr* value, SourceLocation withLoc,
+                                std::string_view where);
 
     // Slice DR1 (§21.7): does control definitely leave this statement
     // list abruptly (return / throw / non-terminating loop) before

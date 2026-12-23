@@ -279,6 +279,10 @@ struct BuiltinRecordComponent {
     // How the component's value is carried (the plain-slot model is `Slot`).
     BuiltinRecordComponentStorage storage =
         BuiltinRecordComponentStorage::Slot;
+    // A `with` may not put zero here: a constant zero is a compile error and
+    // a computed one raises OverflowException (§16.4, §9.5: `Range<T>`'s
+    // `Step`, which has no constructor to check it).
+    bool rejectsZero = false;
 };
 
 // stdlib §4.8 — `public record DictionaryEntry<K, V>(Key: K, Value: V);`
@@ -334,7 +338,7 @@ inline constexpr std::array<BuiltinRecordComponent, 6> kRangeComponents = {{
     {"End", 1, BuiltinRecordComponentType::Arg0Nullable, 3, 2,
      BuiltinRecordComponentStorage::SlotAbsent},
     {"Step", 2, BuiltinRecordComponentType::Long, -1, -1,
-     BuiltinRecordComponentStorage::Slot},
+     BuiltinRecordComponentStorage::Slot, true},
     {"IsEndInclusive", 3, BuiltinRecordComponentType::Bool, 3, 0,
      BuiltinRecordComponentStorage::FlagBit},
     {"IsOpenEnded", -1, BuiltinRecordComponentType::Bool, -1, -1,
