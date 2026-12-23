@@ -12,6 +12,8 @@
 #include "common/OwnershipFacts.hpp"  // isBorrowBearingRecordOrSpan (§30.1, #1595)
 #include "sema/BuiltinInterfaceAncestors.hpp"  // fix #10790: the §4.14 presentation split
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
+                                        // isNullableBuiltinValueTypeRef — the
+                                        // §7.2 carrier family (fix #11239)
 #include "sema/AgentSurface.hpp"  // fix #10244: the stdlib §2.14 agent surface — the §5.1 check at an agent call site
                                         // value record (fix #8237; shared with
                                         // codegen's comparator choice)
@@ -27,7 +29,6 @@
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
-#include "sema/SpanFamily.hpp"    // isSpanFamilyTypeRef — §3.3 / §4.14 / §4.15 span views (fix #8211)
 #include "sema/TypeResolution.hpp"  // typeRefEqual, overrideParamTypeMatches
 #include "sema/TypeBoundConformance.hpp"  // fix #10125: the §14.2 bound-adherence
                                           // predicates shared with the naming site
@@ -52163,15 +52164,15 @@ static TypeRef* qualifiedGenericInstantiation(SemaContext& ctx,
 
 void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // fix #10794 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363): publish a
-    // §7.4-NARROWED read of a nullable `Range<T>?` receiver, so codegen
-    // extracts the PAYLOAD of the `{i8 hasValue; {i64,i64,i64,i8}}` carrier
-    // the local still loads (SemaContext::markNarrowedValueRead; codegen's ONE
-    // central unwrap, fix #6674, does the extraction).
+    // §7.4-NARROWED read of a nullable built-in value receiver, so codegen
+    // extracts the PAYLOAD of the `{i8 hasValue; T}` carrier the local still
+    // loads (SemaContext::markNarrowedValueRead; codegen's ONE central unwrap,
+    // fix #6674, does the extraction).
     //
-    // A nullable `Range<T>?` is a nullable VALUE type — the Range is one of
-    // the nullable VALUE-STRUCT builtins (#2763) — and every Range consumer
-    // wants the BARE {i64,i64,i64,i8} struct: the member reads (`Start` /
-    // `End` / `Step` / `IsEndInclusive` / `IsOpenEnded` / `IsEmpty`),
+    // A nullable built-in value type — `Range<T>?` first (the Range is one of
+    // the nullable VALUE-STRUCT builtins, #2763) — is a nullable VALUE type,
+    // and every consumer wants the BARE payload struct: the member reads
+    // (`Start` / `End` / `Step` / `IsEndInclusive` / `IsOpenEnded` / `IsEmpty`),
     // `Contains`, `ToString` and the LINQ receiver path all read the Range's
     // four fields out of the value. The carrier reached them and bezelc
     // CRASHED — the carrier's field 2 is out of range for the payload's four
@@ -52179,11 +52180,11 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // same signature #8211 recorded for the span family.
     //
     // fix #10845 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363): the publisher
-    // below covered only the LOCAL / PARAMETER receiver. §7.4 narrows
-    // `readonly` FIELDS as well ("Narrowing applies to locals — and
-    // `readonly` fields — only"), and a field read is a DIFFERENT node
-    // shape, so the narrowed read of a `readonly Range<T>?` FIELD was never
-    // published — the carrier reached the Range member lowering and the
+    // below covers the LOCAL / PARAMETER receiver AND the `readonly` FIELD
+    // receiver. §7.4 narrows `readonly` FIELDS as well ("Narrowing applies to
+    // locals — and `readonly` fields — only"), and a field read is a DIFFERENT
+    // node shape, so the narrowed read of a `readonly Range<T>?` FIELD was
+    // never published — the carrier reached the Range member lowering and the
     // compiler SIGSEGVed (exit 139) on every Range member over it.
     //
     // #10794 is what made the carrier REACHABLE from a cast: §17.4 says the
@@ -52191,21 +52192,34 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
     // `Range<int>?` and the carrier. Before that change the cast produced
     // the BARE struct, and every consumer read the bare struct.
     //
-    // the compiler's own Range (a USER's `record Range` is a DIFFERENT type
-    // that merely shares the name, §2.8.3), in either spelling: the SYMBOL
-    // form (the TypeSymbol carries the builtin-range stamp) and the
-    // DECLARATION-LESS one (an annotation the resolver could not attach a
-    // symbol to — a user type of that name always carries a declaration).
-    auto isBuiltinRangeTypeRef = [](const TypeRef* t) -> bool {
-        if (!t || t->kind != TypeRef::Kind::Named) return false;
-        return (t->declaration && t->declaration->isBuiltinRangeSym()) ||
-               (!t->declaration && t->headName() == "Range");
-    };
     //
     // SOUNDNESS: the un-narrowed form is REFUSED (§7.4's member-access gate
     // below), so the unwrap applies to a narrowed read only — §22.6: "a read
     // of a binding §7.4 has narrowed non-null is of its non-nullable type".
-    auto publishNarrowedRangeRead = [&](const ast::Expr* target) {
+    //
+    // fix #11239 (§7.4 / §22.6 / §7.2, v0.376): the publisher is ONE place for
+    // the WHOLE built-in value family, not one per family. It was written for
+    // `Range<T>` alone (#10794 / #10845) and the DateTime/TimeSpan/DateOnly/
+    // TimeOnly and span families had their own, partial, publishers — which
+    // left two holes the matrix measured on the base r30-c1 (5f4b906a5):
+    //
+    //   * `CancellationToken?` (#11239): NO publisher at all, so the
+    //     `{i8 hasValue; ptr}` CARRIER reached `bz_ctoken_is_cancelled` and the
+    //     compiler's own verifier rejected the IR ("Call parameter type does
+    //     not match function signature!");
+    //   * a `readonly` FIELD receiver of the DateTime/TimeSpan/DateOnly/
+    //     TimeOnly family: the family was published for a LOCAL/PARAMETER
+    //     receiver only, so `b.F.Year` over a narrowed `readonly DateTime?`
+    //     field carried the carrier into `bz_datetime_year` — the same IR
+    //     verification failure, on the same shape the Range publisher had
+    //     already learned to cover (#10845).
+    //
+    // The type test is `isNullableBuiltinValueTypeRef`
+    // (sema/BuiltinValueTypes.hpp): the built-in value types whose §7.2
+    // nullable form is the tagged carrier — codegen's own carrier family
+    // spelled out, so the two halves agree. The receiver shapes and the
+    // narrowing-fact tests are #10794's / #10845's, unchanged.
+    auto publishNarrowedBuiltinValueRead = [&](const ast::Expr* target) {
         // §7.4's narrowing covers LOCALS and `readonly` FIELDS ("Narrowing
         // applies to locals — and `readonly` fields — only"), and the receiver
         // of a member access over either has THREE spellings:
@@ -52252,7 +52266,13 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
             return;
         }
         if (!dt || !dt->nullable) return;
-        if (!isBuiltinRangeTypeRef(dt)) return;
+        // §7.2: the carrier family — the built-in value types whose nullable
+        // form is the tagged `{i8 hasValue; T}` struct. A type OUTSIDE the
+        // family has no carrier to take a payload out of, so there is nothing
+        // to publish. The family is `isNullableBuiltinValueTypeRef`
+        // (sema/BuiltinValueTypes.hpp), which is codegen's own carrier
+        // family spelled out — the two halves must agree.
+        if (!isNullableBuiltinValueTypeRef(dt)) return;
         // the narrowing must HOLD: §7.4's flow fact for a local / parameter,
         // §7.4's readonly-field fact for a field. The fact is keyed on the
         // (root, field) path and holds only inside the guarded region.
@@ -52657,24 +52677,21 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // arms (`var d := DateOnly.ParseOrNull("…")` — the local's
                 // type is the call's own result type), so this is that
                 // fix's second half, not a separate defect.
-                auto isScalarValueBuiltinHead = [](const TypeRef* t) -> bool {
-                    if (!t || t->kind != TypeRef::Kind::Named) return false;
-                    std::string_view n = t->headName();
-                    if (n.empty() && t->declaration &&
-                        !isUserDeclaredTypeSym(t->declaration))
-                        n = t->declaration->name;
-                    return n == "DateTime" || n == "TimeSpan" ||
-                           n == "DateOnly" || n == "TimeOnly";
-                };
-                if (isSimpleVar && declaredNullable &&
-                    dt->kind == TypeRef::Kind::Named &&
-                    (isScalarValueBuiltinHead(dt) ||
-                     isSpanFamilyTypeRef(dt)))
-                    ctx_.markNarrowedValueRead(tid);
-                // fix #10794 (§7.4 / §22.6 / §16.3 / stdlib §9.8, v0.363):
-                // the compiler-intrinsic `Range<T>` joins the two families
-                // above, for the same reason and with the same mechanism.
-                publishNarrowedRangeRead(ma.target.get());
+                // fix #11239 (§7.4 / §22.6 / §7.2, v0.376): ONE publisher for
+                // the WHOLE built-in value family. It replaces the three
+                // partial publishers this site carried — the DateTime /
+                // TimeSpan / DateOnly / TimeOnly heads (#6842, spelled out by
+                // #10710), the span views (#8211) and the compiler-intrinsic
+                // `Range<T>` (#10794) — and it covers the `CancellationToken`
+                // (#11239), which had NO publisher at all. The two spellings
+                // #10710 named (the DECLARATION-LESS annotation and the
+                // `builtinClassSym` form) are both read by the family test
+                // `isNullableBuiltinValueTypeRef` (sema/BuiltinValueTypes.hpp),
+                // and the `readonly` FIELD
+                // receiver shapes #10845 added are covered by the same
+                // publisher, so a narrowed `readonly DateTime?` field no
+                // longer carries the carrier into `bz_datetime_year` either.
+                publishNarrowedBuiltinValueRead(ma.target.get());
                 // per §7.4 (#862): a bare identifier resolving to a FIELD or
                 // PROPERTY is never narrowable — fields can be reassigned by
                 // another thread between the null check and the use (TOCTOU).
@@ -52769,7 +52786,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // `Start` / `End` arm sees only those two members, and
                 // `.Step` / `.IsEmpty` / `.ToString()` / `.Contains()` reach
                 // the same carrier and crashed the compiler the same way.
-                publishNarrowedRangeRead(ma.target.get());
+                publishNarrowedBuiltinValueRead(ma.target.get());
             }
         } else if (dynamic_cast<const ast::IndexExpr*>(ma.target.get())) {
             // per §7.4 (#1161): the target is an index/indexer result
@@ -52912,7 +52929,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 // {i8 hasValue; {i64,i64,i64,i8}} CARRIER's fields as the
                 // Range's four (the carrier's field 2 is out of range, and
                 // `llvm::ExtractValueInst::Create` SIGSEGVs — exit 139).
-                publishNarrowedRangeRead(ma.target.get());
+                publishNarrowedBuiltinValueRead(ma.target.get());
                 auto* et = ctx_.makeTypeRef();
                 *et = *tt->genericArgs[0];
                 et->nullable = true;
