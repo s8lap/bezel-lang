@@ -22,7 +22,8 @@ Nothing in the original is edited; `selftest` and `selftest0212` still run its c
     tick                                       every task left running reads what it was given
   A read of an object another domain owns is a RACE; checked mode sees nothing. A read of a disposed one is a FAULT.
 
-  Rule knobs, all on in the proposal (`P0223`) and turned off one at a time as the deliberately broken variants:
+  Rule knobs, on in the proposal (`P0223`) and turned off one at a time as the deliberately broken variants, except the first,
+  which is off in the proposal and turned on to measure it:
     v_self_excluded     a value over what the holder owns is not stored in that holder (hself; hput of an hview or hget)
     v_erasure_barred    a value that holds a borrow is not converted to `Object` (fire v)
     v_mint_carries      a mint carries the sources of a value argument
@@ -2330,7 +2331,7 @@ def cmd_selftest0212():
 
 # ----------------------------------------------------------------------------- main
 
-P0223 = dict(P0212)
+P0223 = dict(P0212, v_self_excluded=False)     # the self-borrow case is left to 0212, as for a class
 # (title, program, variant flips, verdict and outcomes under 0223, the broken variant or None, its verdict and outcomes)
 SELFTEST_0223 = [
     ('a class keeps a record made outside it: used while the source lives', [('new','a'),('vnew','v','a'),('newh','h','v'),('huse','h')], {}, 'accept', ['ok'], None, None, None),
@@ -2340,17 +2341,18 @@ SELFTEST_0223 = [
     ('read back: the value outlives its holder, whose set still bounds it', [('new','a'),('vnew','v','a'),('newh','h','v'),('hget','w','h'),('send','a'),('vuse','w')], {}, 'reject:K5.1-frozen-transfer', None, 'v_read_back', 'accept', ['RACE']),
     ('read back: a value over the holder itself, kept past the scope of the holder', [('new','a'),('vnew','v','a'),('block',[('newh','h','v'),('hthis','h'),('hget','w','h'),('asgb','v','w')]),('vuse','v')], {}, 'reject:K2.3-borrow-outlives-source', None, 'v_read_binding', 'accept', ['FAULT']),
     ('one of two sources disposed: not certain, so a run-time fault (K4.2), as for a class in 0212', [('new','a'),('vnew','v','a'),('newh','h','v'),('hthis','h'),('hget','w','h'),('disp','h'),('vuse','w')], {}, 'accept', ['FAULT'], None, None, None),
-    ('self source, in a member: the field is replaced', [('new','a'),('vnew','v','a'),('newh','h','v'),('hself','h'),('hrenew','h'),('huse','h')], {}, 'reject:0223-self-source', None, 'v_self_excluded', 'accept', ['FAULT']),
-    ('self source, in a member: the field value is taken out and sent', [('new','a'),('vnew','v','a'),('newh','h','v'),('hself','h'),('htake','c','h'),('send','c'),('huse','h')], {}, 'reject:0223-self-source', None, 'v_self_excluded', 'accept', ['RACE']),
-    ('self source, from the caller', [('new','a'),('vnew','v','a'),('newh','h','v'),('hview','w','h'),('hput','h','w'),('hrenew','h'),('huse','h')], {}, 'reject:0223-self-source', None, 'v_self_excluded', 'accept', ['FAULT']),
+    ('self source, in a member: the field is replaced', [('new','a'),('vnew','v','a'),('newh','h','v'),('hself','h'),('hrenew','h'),('huse','h')], {}, 'accept', ['FAULT'], 'v_self_excluded', 'reject:0223-self-source', None),
+    ('self source, in a member: the field value is taken out and sent', [('new','a'),('vnew','v','a'),('newh','h','v'),('hself','h'),('htake','c','h'),('send','c'),('huse','h')], {}, 'accept', ['RACE'], 'v_self_excluded', 'reject:0223-self-source', None),
+    ('self source, from the caller', [('new','a'),('vnew','v','a'),('newh','h','v'),('hview','w','h'),('hput','h','w'),('hrenew','h'),('huse','h')], {}, 'accept', ['FAULT'], 'v_self_excluded', 'reject:0223-self-source', None),
+    ('an element read out and stored again in the same object', [('new','a'),('vnew','v','a'),('newh','h','v'),('hget','w','h'),('hput','h','w'),('huse','h')], {}, 'accept', ['ok'], 'v_self_excluded', 'reject:0223-self-source', None),
     ('a value over `this` is always live when the object is', [('new','a'),('vnew','v','a'),('newh','h','v'),('hthis','h'),('hrenew','h'),('huse','h')], {}, 'accept', ['ok'], None, None, None),
     ('erasure: a plain Object parameter ends in a task nobody awaits', [('new','a'),('vnew','v','a'),('fire','v'),('send','a'),('tick',)], {}, 'reject:0223-erasing-position', None, 'v_erasure_barred', 'accept', ['RACE']),
     ('the same with the object itself: recorded trust, in the spec today', [('new','a'),('fire','a'),('send','a'),('tick',)], {}, 'accept', ['RACE'], None, None, None),
     ('field paths: a value over a field of an outside object; the field value is moved out and sent', [('new','a'),('vfld','v','a'),('newh','h','v'),('fmove','c','a'),('send','c'),('huse','h')], {}, 'reject:K5.1-frozen-transfer', None, 'v_paths', 'accept', ['RACE']),
     ('a slot kill of an outside object: K5.6, as for a local value', [('new','a'),('vfld','v','a'),('newh','h','v'),('fst','a'),('huse','h')], {}, 'accept', ['FAULT'], None, None, None),
     ('the same with the value in a local', [('new','a'),('vfld','v','a'),('fst','a'),('vuse','v')], {}, 'accept', ['FAULT'], None, None, None),
-    ('taken out by a member, then sent, while a local value borrows it: a gap today (probe x1), no store involved', [('new','a'),('vnew','v','a'),('newh','h','v'),('hview','w','h'),('htake','c','h'),('send','c'),('vuse','w')], {}, 'accept', ['RACE'], None, None, None),
-    ('the same gap through a stored value', [('new','a'),('vnew','v','a'),('newh','h','v'),('hview','w','h'),('newh','g','w'),('htake','c','h'),('send','c'),('huse','g')], {}, 'accept', ['RACE'], None, None, None),
+    ('taken out by a member, then sent, while a local value borrows it: recorded trust today (probe x1, 28.3.12 clause 5), no store involved', [('new','a'),('vnew','v','a'),('newh','h','v'),('hview','w','h'),('htake','c','h'),('send','c'),('vuse','w')], {}, 'accept', ['RACE'], None, None, None),
+    ('the same through a stored value', [('new','a'),('vnew','v','a'),('newh','h','v'),('hview','w','h'),('newh','g','w'),('htake','c','h'),('send','c'),('huse','g')], {}, 'accept', ['RACE'], None, None, None),
 ]
 
 def run_case(prog, flips):
@@ -2362,7 +2364,7 @@ def cmd_selftest0223():
     fails = n = 0
     for title, prog, variant, e, o, knob, eb, ob in SELFTEST_0223:
         print('--- ' + title + '\n    ' + oneline(prog))
-        for tag, flips, expect, outs in [('0223', {}, e, o)] + ([('without ' + knob, {knob: False}, eb, ob)] if knob else []):
+        for tag, flips, expect, outs in [('0223', {}, e, o)] + ([(('with ' if not P0223.get(knob, True) else 'without ') + knob, {knob: not P0223.get(knob, True)}, eb, ob)] if knob else []):
             got = run_case(prog, dict(P0223, **variant, **flips)); ok = got == (expect, outs); n += 1; fails += not ok
             print(f'    {tag}: {got[0]}  runs: {got[1]}  ' + ('OK' if ok else f'MISMATCH (expected {expect} {outs})'))
     print(f'\nselftest0223: {n - fails} passed, {fails} failed'); return fails
@@ -2415,7 +2417,7 @@ def cmd_sweep0223(a, vs):
     '''For each variant: accepted programs, and for those that can race or fault, through what kind of read and how the object it
     reads had ended. A class is one (read, end) pair; `examples` prints the first program of each.'''
     progs = 0; stats = {}; first = {}
-    variants = [('the rule', {})] + [('without ' + k, {k: False}) for k in V_KNOBS]
+    variants = [('the rule', {})] + [(('without ' if P0223.get(k, True) else 'with ') + k, {k: not P0223.get(k, True)}) for k in V_KNOBS]
     if a.only: variants = [v for v in variants if a.only in v[0]]
     twins = Counter()
     for prog in programs0223(a, vs):

@@ -99,10 +99,6 @@
    OLD A borrow sourced at a plain class- or interface-typed parameter — the parameter, a borrow reached through it, or an instance that carries it — 
    NEW A borrow sourced at a plain parameter of a class or interface type — the parameter, a borrow reached through it, or an instance that carries it — and a borrow that a plain parameter of a value type that holds borrows carries, 
 
-  -10   +81  28.15 self-source (new sentence)
-   OLD an owner's child may hold a borrow of its owner. 
-   NEW an owner's child may hold a borrow of its owner. A value that holds a borrow of what an `owned` field or slot of an object holds is not stored in a field or collection of that object: `_view := _buf.AsSpan();` over an owned `_buf` is a compile error, and so is `d.SetView(scoped d.Span())`. Derive the value where it is used. An element or field that is read back and stored again in the same object is not such a value. 
-
   -12   +19  28.15 generic store: the substitutions
    OLD read at each instantiation that substitutes a class or interface type ( 
    NEW read at each instantiation that substitutes a class or interface type or a value type that holds borrows ( 
@@ -120,5 +116,5 @@
    OLD , and a value type that holds borrows is stored past its bound at no position ([§9.7]'s instance-field bullet; 
    NEW  ( 
 
--1612  +574  total; net -1038
-of which the additions to 28.15, 28.14 and stdlib 1: +124
+-1602  +493  total; net -1109
+of which the additions to 28.15, 28.14 and stdlib 1: +53

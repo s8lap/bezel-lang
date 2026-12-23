@@ -1,3 +1,7 @@
+== b1_owning_buffer_field: A class fills an OwningBuffer of records from its constructor's parameter; the source ends first.
+   compiles; trust lines 0
+   exit 70: item disposed|Unhandled exception: System.DisposedAccessException|
+   b1_owning_buffer_field.bzl:20:7: warning: owned value in `r` is implicitly disposed at the end of its scope (§28.3 must-use / auto-drop); declare it `using var` to make the scope-bound disposal explicit, or `move` / `return` / `.Dispose()` / `_ := …` to dis
 == c1_field_collection: A priority queue keeps records over nodes it does not own.
    rejected
 == c2_field_collection_parts: c1 as two parallel arrays, the form the present rules leave.
@@ -44,6 +48,13 @@
 == g3_same_t: An argument at a bare T, at a record that borrows: admitted today, no store.
    compiles; trust lines 0
    exit 0: 7|item disposed|
+== k1_awaited_token_keeper: An awaited result keeps a CancellationToken; the token's source ends first.
+   compiles; trust lines 0
+   exit 0: True|
+   k1_awaited_token_keeper.bzl:24:7: warning: owned value in `w` is implicitly disposed at the end of its scope (§28.3 must-use / auto-drop); declare it `using var` to make the scope-bound disposal explicit, or `move` / `return` / `.Dispose()` / `_ := …` to di
+== n1_null_source_field: A class with a null-source record field, built over a local and returned.
+   compiles; trust lines 0
+   exit 0: item disposed|7|
 == o1_object_abandoned: A synchronous callee hands its plain Object parameter to a task it abandons; the caller then sends the Item away.
    compiles; trust lines 0
    exit 0: item disposed|
@@ -73,7 +84,7 @@
    s5_child_parts.bzl:13:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the holder use
 == s6_child_parts_sent: s5, but the field value is taken out and sent to another domain: no flag stands behind this one.
    compiles; trust lines 1
-   exit 0: 8item disposed||
+   exit 0: item disposed8||
    s6_child_parts_sent.bzl:13:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the holde
 == t1_bag_temporary: A record over a temporary, consumed in the same full expression.
    compiles; trust lines 0
@@ -92,9 +103,12 @@
    compiles; trust lines 1
    exit 0: 7|item disposed|
    t5_kept_directly.bzl:11:38: warning: trust admission recorded (§28.3 borrowed-field store): the compiler is admitting a borrow of the receiver or a plain (non-`owned`, non-`scoped`) parameter whose source the caller must keep alive for as long as the holder u
+== t6_temporary_in_collection: A record over a temporary is stored in a local Array and read in a later statement.
+   compiles; trust lines 0
+   exit 0: after|7|end|
 == x1_taken_sent_borrow: A local borrow of an object's field value; another member takes the value out, and it is sent away. No value type and no store is involved.
    compiles; trust lines 0
    exit 70: item disposed|Unhandled exception: System.DisposedAccessException|
 == x2_taken_sent_record: x1 with the borrow in a local record, read while the other domain runs; what it prints varies.
    compiles; trust lines 0
-   exit 0: 7item disposed||
+   exit 70: item disposed|Unhandled exception: System.DisposedAccessException|

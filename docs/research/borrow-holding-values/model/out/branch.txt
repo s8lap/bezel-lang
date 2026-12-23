@@ -1,11 +1,11 @@
 programs with a value or a holder: 313800  (3 variables, up to 5 statements)
-accepted programs that store a value, against the same program with the stored value kept in a local: {'same runs': 8052, 'has no local twin': 8520}
+accepted programs that store a value, against the same program with the stored value kept in a local: {'same runs': 8052, 'has no local twin': 11712}
 
-the rule: accepted 145506, rejected 168294, can race 192, can fault 3510, stuck 0
-    FAULT by huse             object ended by explicit            120   e.g. new a / vnew b a / newh c b / if { / } else { /   disp a / } / huse c
-    FAULT by huse             object ended by slot-overwrite       72   e.g. new a / vfld b a / fst a / newh c b / huse c
+the rule: accepted 148698, rejected 165102, can race 192, can fault 3546, stuck 0
+    FAULT by huse             object ended by explicit            132   e.g. new a / vnew b a / newh c b / if { / } else { /   disp a / } / huse c
+    FAULT by huse             object ended by slot-overwrite       78   e.g. new a / vfld b a / fst a / newh c b / huse c
     FAULT by task over an object object ended by explicit            192   e.g. new a / fire a / vnew b a / disp a / tick
     FAULT by task over an object object ended by overwrite           264   e.g. new a / fire a / asg a / vnew b a / tick
-    FAULT by vuse             object ended by explicit           1554   e.g. new a / vfld b a / fmove c a / disp c / vuse b
-    FAULT by vuse             object ended by slot-overwrite     1440   e.g. new a / vfld b a / fst a / vuse b
+    FAULT by vuse             object ended by explicit           1566   e.g. new a / vfld b a / fmove c a / disp c / vuse b
+    FAULT by vuse             object ended by slot-overwrite     1446   e.g. new a / vfld b a / fst a / vuse b
     RACE  by task over an object object ended by sent                192   e.g. new a / fire a / vnew b a / send a / tick

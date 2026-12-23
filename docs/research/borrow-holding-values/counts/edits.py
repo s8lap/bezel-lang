@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The edits proposal 0223 would make to the spec and the standard library, as (label, file, old, new), and their word count.
-Each old text must occur once at the base (spec v0.370); it is given as its first and last words, joined by ' ... ', and the
+This is an estimate: it was drafted for the first version of the proposal and leaves out the passages that the critique added
+(proposal 0223, section 6). Each old text must occur once in the tree (checked at v0.371); it is given as its first and last words, joined by ' ... ', and the
 whole passage between them is replaced. Section links are left out of the new texts and of the count on both sides: a link's
 target is not a word.    python3 -I edits.py [--show]"""
 import re, os, sys
@@ -52,8 +53,6 @@ E = [
 ('28.15 later store: the types', S, 'an argument at a class- or interface-typed `scoped` parameter, which adds', 'an argument at a `scoped` parameter that is not a callback, which adds'),
 ('28.15 callee side: the types', S, 'A borrow sourced at a plain class- or interface-typed parameter — the parameter, a borrow reached through it, or an instance that carries it —',
  'A borrow sourced at a plain parameter of a class or interface type — the parameter, a borrow reached through it, or an instance that carries it — and a borrow that a plain parameter of a value type that holds borrows carries,'),
-('28.15 self-source (new sentence)', S, 'an owner\'s child may hold a borrow of its owner.',
- 'an owner\'s child may hold a borrow of its owner. A value that holds a borrow of what an `owned` field or slot of an object holds is not stored in a field or collection of that object: `_view := _buf.AsSpan();` over an owned `_buf` is a compile error, and so is `d.SetView(scoped d.Span())`. Derive the value where it is used. An element or field that is read back and stored again in the same object is not such a value.'),
 ('28.15 generic store: the substitutions', S, 'read at each instantiation that substitutes a class or interface type (', 'read at each instantiation that substitutes a class or interface type or a value type that holds borrows ('),
 ('28.14 scoped construction: the types', S, 'a class- or interface-typed parameter may be declared `scoped`', 'a parameter of a class or interface type, or of a value type that holds borrows, may be declared `scoped`'),
 # --- stdlib

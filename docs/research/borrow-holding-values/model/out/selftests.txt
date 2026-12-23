@@ -28,16 +28,20 @@ selftest0212: 61 passed, 0 failed
     0223: accept  runs: ['FAULT']  OK
 --- self source, in a member: the field is replaced
     new a / vnew v a / newh h v / hself h / hrenew h / huse h
-    0223: reject:0223-self-source  runs: None  OK
-    without v_self_excluded: accept  runs: ['FAULT']  OK
+    0223: accept  runs: ['FAULT']  OK
+    with v_self_excluded: reject:0223-self-source  runs: None  OK
 --- self source, in a member: the field value is taken out and sent
     new a / vnew v a / newh h v / hself h / htake c h / send c / huse h
-    0223: reject:0223-self-source  runs: None  OK
-    without v_self_excluded: accept  runs: ['RACE']  OK
+    0223: accept  runs: ['RACE']  OK
+    with v_self_excluded: reject:0223-self-source  runs: None  OK
 --- self source, from the caller
     new a / vnew v a / newh h v / hview w h / hput h w / hrenew h / huse h
-    0223: reject:0223-self-source  runs: None  OK
-    without v_self_excluded: accept  runs: ['FAULT']  OK
+    0223: accept  runs: ['FAULT']  OK
+    with v_self_excluded: reject:0223-self-source  runs: None  OK
+--- an element read out and stored again in the same object
+    new a / vnew v a / newh h v / hget w h / hput h w / huse h
+    0223: accept  runs: ['ok']  OK
+    with v_self_excluded: reject:0223-self-source  runs: None  OK
 --- a value over `this` is always live when the object is
     new a / vnew v a / newh h v / hthis h / hrenew h / huse h
     0223: accept  runs: ['ok']  OK
@@ -58,11 +62,11 @@ selftest0212: 61 passed, 0 failed
 --- the same with the value in a local
     new a / vfld v a / fst a / vuse v
     0223: accept  runs: ['FAULT']  OK
---- taken out by a member, then sent, while a local value borrows it: a gap today (probe x1), no store involved
+--- taken out by a member, then sent, while a local value borrows it: recorded trust today (probe x1, 28.3.12 clause 5), no store involved
     new a / vnew v a / newh h v / hview w h / htake c h / send c / vuse w
     0223: accept  runs: ['RACE']  OK
---- the same gap through a stored value
+--- the same through a stored value
     new a / vnew v a / newh h v / hview w h / newh g w / htake c h / send c / huse g
     0223: accept  runs: ['RACE']  OK
 
-selftest0223: 28 passed, 0 failed
+selftest0223: 30 passed, 0 failed

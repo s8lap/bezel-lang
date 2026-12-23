@@ -1,5 +1,5 @@
 #!/bin/bash
-# Regenerates out/. Two processes at a time; about 25 minutes.
+# Regenerates out/. Two processes at a time; about 7 minutes.
 cd "$(dirname "$0")"; mkdir -p out; M="python3 -I bzcore_0223.py"
 { $M selftest | tail -1; $M selftest0212 | tail -1; $M selftest0223; } > out/selftests.txt
 K='new a / vnew b a / newh c b'; F='new a / vfld b a / newh c b'

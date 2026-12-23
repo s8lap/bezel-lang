@@ -1,9 +1,9 @@
 programs with a value or a holder: 1022892  (3 variables, up to 5 statements)
-accepted programs that store a value, against the same program with the stored value kept in a local: {'same runs': 22152, 'has no local twin': 14880}
+accepted programs that store a value, against the same program with the stored value kept in a local: {'same runs': 22152, 'has no local twin': 20820}
 
-the rule: accepted 383886, rejected 639006, can race 72, can fault 10302, stuck 0
+the rule: accepted 389826, rejected 633066, can race 72, can fault 10356, stuck 0
     FAULT by huse             object ended by explicit             12   e.g. new a / vnew b a / newh c b / while { /   disp a /   asg a / } / huse c
-    FAULT by huse             object ended by slot-overwrite      306   e.g. new a / vfld b a / fst a / newh c b / huse c
+    FAULT by huse             object ended by slot-overwrite      330   e.g. new a / vfld b a / fst a / newh c b / huse c
     FAULT by task over a holder object ended by scope-end           108   e.g. new a / vnew b a / while { /   newh c b /   fire c / } / tick
     FAULT by task over a holder object ended by slot-overwrite       12   e.g. new a / vfld b a / newh c b / while { /   fst a /   fire c / } / tick
     FAULT by task over an object object ended by explicit             72   e.g. new a / fire a / vnew b a / disp a / tick
@@ -11,5 +11,5 @@ the rule: accepted 383886, rejected 639006, can race 72, can fault 10302, stuck 
     FAULT by task over an object object ended by scope-end           144   e.g. new a / vnew b a / while { /   new c /   fire c / } / tick
     FAULT by vuse             object ended by explicit            270   e.g. new a / vfld b a / fmove c a / disp c / vuse b
     FAULT by vuse             object ended by scope-end          1056   e.g. new a / vfld b a / while { /   fmove c a / } / vuse b
-    FAULT by vuse             object ended by slot-overwrite     5580   e.g. new a / vfld b a / fst a / vuse b
+    FAULT by vuse             object ended by slot-overwrite     5610   e.g. new a / vfld b a / fst a / vuse b
     RACE  by task over an object object ended by sent                 72   e.g. new a / fire a / vnew b a / send a / tick
