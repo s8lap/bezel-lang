@@ -6,7 +6,6 @@
 //! cites: 28.6, 28.7
 //! expect: run
 //! output: dtor I\nend\ndtor I\ndtor I\ndtor I\ndtor I
-//! issue: 11061
 //! notes: Trace: X disposes b.F's I, stores a new array with one I; scope end disposes b.F, b.FN, a.F, a.FN, one I each. Base refuses.
 module Conf;
 import System;

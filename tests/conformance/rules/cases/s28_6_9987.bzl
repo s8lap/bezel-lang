@@ -8,7 +8,6 @@
 //! cites: 28.6
 //! expect: reject
 //! diagnostic: cannot call `Dispose` on a borrowed owning collection
-//! issue: 8503
 //! notes: Trace: k.G returns this.L, a borrow-producing read. Base accepts it and the program crashes. The #8503 fix refuses it.
 module Conf;
 import System;

@@ -6,7 +6,6 @@
 //! cites: 28.6
 //! expect: run
 //! output: dtor I\nend\ndtor I\ndtor I\ndtor I
-//! issue: 11061
 //! notes: Trace: X disposes b.F (one I). At scope end b.F is a no-op, then b.FN, a.F and a.FN give one I each. Base refuses o.F.Dispose().
 module Conf;
 import System;

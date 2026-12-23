@@ -6,7 +6,6 @@
 //! cites: 28.6
 //! expect: run
 //! output: dtor I\nend\ndtor I\ndtor I\ndtor I
-//! issue: 11061
 //! notes: Trace: after the delay b.F is disposed; then b.FN, a.F, a.FN at the scope ends. Base refuses.
 module Conf;
 import System;

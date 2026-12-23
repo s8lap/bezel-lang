@@ -7,7 +7,6 @@
 //! cites: 28.6, 28.3
 //! expect: reject
 //! diagnostic: cannot call `Dispose()` on a getter result
-//! issue: 11055
 //! notes: Trace: both arms are getter results, so the joined receiver is a borrow. Base accepts it, disposes the object a owns and reads it afterwards.
 module Conf;
 import System;

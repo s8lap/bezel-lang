@@ -6,7 +6,6 @@
 //! cites: 28.6, 14
 //! expect: run
 //! output: dtor I\ndtor I\nend\ndtor I
-//! issue: 11061
 //! notes: Trace: X disposes b.F, Y disposes c.F (both inside Bx); c, b have nothing left, a.F gives the last line. Base refuses o.F.Dispose().
 module Conf;
 import System;

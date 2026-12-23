@@ -6,7 +6,6 @@
 //! cites: 28.6
 //! expect: run
 //! output: dtor I\nend\ndtor I
-//! issue: 11061
 //! notes: Trace: e.Value is a itself; its F is disposed in the loop, FN at the scope end of a, OF is empty. Base refuses.
 module Conf;
 import System;

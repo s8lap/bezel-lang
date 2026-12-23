@@ -7,7 +7,6 @@
 //! cites: 28.6, 28.3
 //! expect: reject
 //! diagnostic: cannot call `Dispose()`
-//! issue: 11055
 //! notes: Trace: First and Last lend list elements, so the ?? of them is a borrow. Base accepts it and disposes the object the using var owns.
 module Conf;
 import System;

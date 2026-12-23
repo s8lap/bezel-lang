@@ -6,7 +6,6 @@
 //! cites: 28.6
 //! expect: run
 //! output: dtor I\nend\ndtor I
-//! issue: 11061
 //! notes: Trace: C.X disposes d.F; c.F goes at c's scope end, d.F is then a no-op. Base refuses.
 module Conf;
 import System;

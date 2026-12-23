@@ -6,7 +6,6 @@
 //! cites: 28.6
 //! expect: run
 //! output: me\ndtor I\nend\ndtor I\ndtor I
-//! issue: 11061
 //! notes: Trace: o.Me() runs once and prints me; its F is disposed; FN and the OF element go at the scope end. Base refuses.
 module Conf;
 import System;
