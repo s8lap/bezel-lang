@@ -94,6 +94,7 @@ ModuleMetadata buildMathLibWithImportedPurity() {
         MetaType exc;
         exc.kind = TypeKind::Named;
         exc.namedName = "Exception";
+        exc.origin = NamedOrigin::BuiltIn;
         calc.baseTypes.push_back(exc);
     }
 
@@ -141,6 +142,7 @@ ModuleMetadata buildMathLibWithImportedPurity() {
         MetaType exc;
         exc.kind = TypeKind::Named;
         exc.namedName = "Exception";
+        exc.origin = NamedOrigin::BuiltIn;
         impure.baseTypes.push_back(exc);
     }
     {

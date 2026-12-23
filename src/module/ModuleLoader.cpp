@@ -403,13 +403,14 @@ static std::unique_ptr<ast::Expr> parseImportedDefaultExpression(
 // resolution within the loaded set).
 struct Loader {
     sema::SemaContext& ctx;
-    // §2.5: resolve a Named MetaType's `namedName` against the types reconstructed
-    // in THIS module first, then any type already loaded into the context (so a
-    // cross-module reference between two loaded dependencies still binds).
+    // The module whose metadata this loader reads, and the types reconstructed
+    // for it. A reference to a type of another module goes to the context's
+    // per-module table (`declaredType`).
+    const std::string& moduleName;
     std::unordered_map<std::string, sema::TypeSymbol*>& localTypes;
 
-    // fix #3540 (§11.6 / §2.8.3 rule 3 / §2.8.2, v0.285): Named references
-    // whose `lookupNamed` came back null at conversion time, retried once by
+    // fix #3540 (§11.6 / §2.8.3 rule 3 / §2.8.2, v0.285): references to a type
+    // of this module that `declaredType` did not find at conversion time, retried once by
     // `resolvePendingNamed` after every type of the module — including every
     // §11.6 NESTED type, which only comes into existence while pass 2 walks
     // its enclosing type's member list — has been registered in `localTypes`.
@@ -422,8 +423,7 @@ struct Loader {
     // name and the arity cannot drift apart.
     struct PendingNamed {
         sema::TypeRef* ref = nullptr;
-        std::string name;
-        std::size_t arity = 0;
+        const MetaType* type = nullptr;
     };
     std::vector<PendingNamed> pendingNamed;
 
@@ -443,111 +443,7 @@ struct Loader {
                 break;
             case TypeKind::Named: {
                 ref->kind = sema::TypeRef::Kind::Named;
-                // per §2.2 (v0.313), fix #5241: `<home module>.<Builtin>` is
-                // how the exporter spells an alias-qualified compiler built-in
-                // (ModuleMetadataBuilder::convertType). It names the stdlib
-                // type, never an exported user type, so it takes the builtin
-                // shape (`importedName` = bare name) with NO by-name lookup.
-                // fix #5255: only the '@'-marked spelling is the builtin; an
-                // unmarked `System.Diagnostics.Stopwatch` is a nested user
-                // type path (§11.6) and goes through `lookupNamed`.
-                if (!mt.namedName.empty() && mt.namedName[0] == '@') {
-                    std::string_view full =
-                        std::string_view(mt.namedName).substr(1);
-                    auto dot = full.rfind('.');
-                    if (dot != std::string::npos) {
-                        std::string_view bare = full.substr(dot + 1);
-                        if (common::builtinTypeHomeModuleOf(bare) ==
-                            full.substr(0, dot)) {
-                            ref->importedName = ctx.internString(std::string(bare));
-                            nameBuiltinValueHead(*ref);
-                            for (const MetaType& ga : mt.genericArgs)
-                                ref->genericArgs.push_back(convert(ga));
-                            break;
-                        }
-                    }
-                }
-                // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the lookup is
-                // keyed by the referent's IDENTITY (qualified name + the
-                // arity the reference fixes — the size of its own
-                // type-argument list).
-                ref->declaration = lookupNamed(mt.namedName, mt.genericArgs.size());
-                // §2.5 / §29.3 (issue #495): when the named type is a builtin
-                // interface or stdlib class (IEnumerable<T>, Array<T>, Task,
-                // etc.) it is NOT an exported user type in the dependency, so
-                // lookupNamed returns null.  The resulting TypeRef then has
-                // declaration=nullptr AND astNode=nullptr (no AST exists for an
-                // imported type), so lowerTypeRef cannot read the type's name
-                // from either field and falls through to the i32 default — which
-                // truncates pointer-sized types, causing SIGSEGV when the
-                // vtable-backed iterator pointer is stored in a 32-bit slot
-                // (bug A) or SIGABRT from the bad load type (bug B).
-                //
-                // Fix: record the name in importedName so lowerTypeRef can
-                // read it via the `importedName` path (the dedicated imported-
-                // type name branch, independent of astNode/declaration).
-                if (ref->declaration == nullptr && !mt.namedName.empty())
-                    ref->importedName = ctx.internString(mt.namedName);
-                // fix #2776 (spec §14.2 rule 3, §2.5, v0.240): give an IMPORTED
-                // occurrence of a synthesized builtin interface the SAME
-                // TypeSymbol identity a local occurrence gets.
-                //
-                // `lookupNamed` searches the dependency's exported user types,
-                // and `IComparable` is not one — it is compiler-synthesized —
-                // so the base recorded for an imported `interface IRank:
-                // IComparable<IRank>` came back with `declaration == nullptr`.
-                // MEASURED with a two-module build (`bezelc -c lib.bzl` then
-                // `--import lib.o app.bzl`): the base's head is `IComparable`
-                // but its declaration is nil while the local builtin symbol is
-                // a real pointer, so #1867's IDENTITY test — which
-                // TypeResolution_Checks.cpp's selfComparableIface applies, and
-                // which exists because "blanket-accepting by decl/name was too
-                // lenient" — could never match. The consequence was that
-                // `Array<IRank>.Sort()/.Min()/.Max()` and `Math.Min` all
-                // silently declined a document-admissible CROSS-MODULE element,
-                // the limit recorded on #2776 and noted in
-                // selfComparableIfaceCompareTo's header.
-                //
-                // Resolving to `builtinInterfaceSym` here fixes it once for
-                // EVERY consumer of that identity rather than per call site —
-                // which is the point of #2787 having collapsed the predicate to
-                // a single definition. The name set is
-                // SemaContext::isSynthesizedBuiltinInterfaceName, the same
-                // closed list the local name-resolution site uses, so the two
-                // cannot drift.
-                if (ref->declaration == nullptr && !mt.namedName.empty() &&
-                    sema::SemaContext::isSynthesizedBuiltinInterfaceName(
-                        mt.namedName))
-                    ref->declaration = ctx.builtinInterfaceSym(mt.namedName);
-                // fix #6905 (§2.5 / §16.5, v0.340): the same identity rule for
-                // `Range<T>`. A LOCAL `Range<T>`, whether annotated or inferred
-                // from a range expression, carries
-                // `declaration = builtinClassSym("Range")`
-                // (TypeResolution_Names.cpp, ExprTypecheck_Exprs.cpp), and every
-                // Range check in sema and codegen (`isRangeType`, the `in`
-                // operand typing, Contains/ToString/.Start, for-in) keys on that
-                // pointer. An imported `Range<uint>` came back declaration-less,
-                // so `for var x in Lib.MakeR(…)` was "not yet implemented",
-                // `r.Contains(x)` produced no value and `r.Start` read 0.
-                // `importedName` stays set, as for the interface twin above.
-                if (ref->declaration == nullptr && mt.namedName == "Range")
-                    ref->declaration = ctx.builtinClassSym("Range");
-                // fix #10917: a built-in value type that has no TypeSymbol.
-                if (!namesTypeParam(mt)) nameBuiltinValueHead(*ref);
-                // fix #3540 (§11.6 / §2.8.3 rule 3, v0.285): still unbound.
-                // It may simply be a name this loader can never resolve (a
-                // builtin like `Task` or `Array<T>` has no exported user type,
-                // which is what the `importedName` carriage above is for) — or
-                // it may be a type of THIS module that pass 2 has not created
-                // yet, which is the whole nested-type population. Record it and
-                // retry once at the end of pass 2; see `resolvePendingNamed`.
-                if (ref->declaration == nullptr && !mt.namedName.empty()) {
-                    PendingNamed pending;
-                    pending.ref = ref;
-                    pending.name = mt.namedName;
-                    pending.arity = mt.genericArgs.size();
-                    pendingNamed.push_back(std::move(pending));
-                }
+                bindNamed(*ref, mt);
                 for (const MetaType& ga : mt.genericArgs)
                     ref->genericArgs.push_back(convert(ga));
                 break;
@@ -610,66 +506,73 @@ struct Loader {
         return ref;
     }
 
-    sema::TypeSymbol* lookupNamed(const std::string& name,
-                                  std::size_t arity = 0) {
-        if (name.empty()) return nullptr;
-        // fix #10463 (§2.8.3 rule 3 / §2.2, v0.361): the lookup is keyed by
-        // the type's IDENTITY KEY — the qualified type name WITH the generic
-        // arity the reference fixes — so two modules exporting the same name
-        // at two arities are two DIFFERENT types and each reference reaches
-        // its own (§2.2: "arity selects among the types rule 1 of §2.7 finds
-        // for an identifier").
-        //
-        // `arity` is the size of the reference's own type-argument list, which
-        // is the arity it fixes (§2.2) — and, in a well-formed program, the
-        // arity the referent DECLARES. The metadata carries no separate arity
-        // field, and none is needed: a reference that supplies no type
-        // arguments fixes arity 0, and a reference to a GENERIC type that
-        // supplies none is Appendix C.1's arity error in the exporting
-        // module, so it never reaches the artifact.
-        const std::string key = sema::TypeSymbol::arityKeyFor(name, arity);
-        // Local types (the current module's own exported types) take priority.
-        auto it = localTypes.find(key);
-        if (it != localTypes.end()) return it->second;
-        // §2.5 / §12 / §11.3 (issue #1223): fall back to types already loaded
-        // from OTHER modules (e.g. a base class from a dependency when
-        // reconstructing a cross-module `Extended: Base` inheritance chain).
-        // Without this, `Extended.baseTypes` stays empty → lookupMember cannot
-        // walk up to `Base`'s members (BAD_REJECT on GetX()) AND
-        // collectInstanceStorage misses the base-subobject prefix → wrong
-        // field offsets (Sum() returns 400 instead of 300).
-        if (sema::TypeSymbol* t = ctx.lookupImportedTypeByName(name, arity))
-            return t;
-        // §2.2's SECOND clause (the arity-error case), v0.361: "where none
-        // has that arity, it resolves to the first of them and is Appendix
-        // C.1's arity error". The importer cannot report that error — the
-        // reference lives in a DEPENDENCY's metadata, with no source location
-        // to point at — so the reference resolves to the first type of that
-        // NAME, exactly as it did before the fix, and the arity error stays
-        // the EXPORTING module's to report (its own source-level check fires
-        // there first). Without this clause the fix would REJECT a program
-        // the base ran: a dependency whose signature names a generic type
-        // without its type arguments (an ill-formed reference, Appendix C.1)
-        // would bind to nothing at all here, and the consumer's IR would
-        // stop verifying.
-        //
-        // The local types come first (the base's precedence: the module's own
-        // type of that name before any imported one), and the name-only match
-        // is the LAST resort — after BOTH identity matches — so an arity
-        // match always wins over the fallback.
-        for (const auto& entry : localTypes) {
-            if (entry.second && entry.second->qualifiedTypeName() == name)
-                return entry.second;
+    // fix #11110 (§2.8.3 rule 3): bind a Named reference by the identity the
+    // exporter recorded. Each origin has one place to look; the NAME never
+    // selects between them, so what else the build imports cannot change what a
+    // signature means.
+    void bindNamed(sema::TypeRef& ref, const MetaType& mt) {
+        using Binding = sema::TypeRef::TypeParamBinding;
+        switch (mt.origin) {
+            case NamedOrigin::Declared:
+                ref.typeParam = Binding::NotParam;
+                ref.declaration = declaredType(mt);
+                if (ref.declaration != nullptr) return;
+                // A type of this module that is not created yet is retried by
+                // `resolvePendingNamed`.
+                ref.importedName = ctx.internString(mt.namedName);
+                if (mt.declaringModule == moduleName)
+                    pendingNamed.push_back({&ref, &mt});
+                return;
+            case NamedOrigin::BuiltIn:
+                ref.typeParam = Binding::NotParam;
+                ref.importedName = ctx.internString(mt.namedName);
+                bindBuiltIn(ref);
+                return;
+            case NamedOrigin::TypeParameter:
+                ref.typeParam = Binding::Param;
+                ref.importedName = ctx.internString(mt.namedName);
+                return;
+            case NamedOrigin::Unrecorded:
+                ref.importedName = ctx.internString(mt.namedName);
+                return;
         }
-        for (sema::Symbol* s : ctx.importedSymbols()) {
-            auto* t = dynamic_cast<sema::TypeSymbol*>(s);
-            if (t && t->qualifiedTypeName() == name) return t;
+    }
+
+    // A built-in reference takes the identity a LOCAL occurrence of the same
+    // built-in has. `importedName` stays set: lowerTypeRef and the head-name
+    // readers use it for the built-ins that have no TypeSymbol.
+    void bindBuiltIn(sema::TypeRef& ref) {
+        const std::string name(ref.importedName);
+        // fix #2776 (§14.2 rule 3): the compiler-synthesized interfaces. The
+        // name set is the one the local resolver uses.
+        if (sema::SemaContext::isSynthesizedBuiltinInterfaceName(name))
+            ref.declaration = ctx.builtinInterfaceSym(name);
+        // fix #6905 (§16.5): every Range check keys on this symbol.
+        else if (name == "Range")
+            ref.declaration = ctx.builtinClassSym("Range");
+        else
+            nameBuiltinValueHead(ref);  // fix #10917
+    }
+
+    // The type that a `Declared` reference names: declaring module, qualified
+    // type name and generic arity (§2.8.3 rule 3), or null. The arity is the
+    // number of type arguments the reference supplies (§2.2).
+    sema::TypeSymbol* declaredType(const MetaType& mt) const {
+        const std::string key = sema::TypeSymbol::arityKeyFor(
+            mt.namedName, mt.genericArgs.size());
+        if (mt.declaringModule == moduleName) {
+            auto it = localTypes.find(key);
+            return it == localTypes.end() ? nullptr : it->second;
         }
+        const auto* types = ctx.importedTypesOf(mt.declaringModule);
+        if (types == nullptr) return nullptr;
+        for (sema::TypeSymbol* t : *types)
+            if (t && t->arityEnclosingPath() == key) return t;
         return nullptr;
     }
 
-    // fix #3540 (§11.6 / §2.8.3 rule 3 / §2.8.2, v0.285): retry every Named
-    // reference `lookupNamed` could not bind while pass 2 was still running.
+    // fix #3540 (§11.6 / §2.8.3 rule 3 / §2.8.2, v0.285): retry every reference
+    // to a type of this module that was not created yet when it was converted.
     //
     // `loadMetadataPass1` registers `md.types` — this module's TOP-LEVEL types
     // — and nothing else. A §11.6 NESTED type's TypeSymbol is not created until
@@ -683,11 +586,9 @@ struct Loader {
     // declaration order in the same way #1487 made the top-level pass
     // order-independent.
     //
-    // The retry can only ever turn a null into a symbol. A reference that stays
-    // unresolved keeps EXACTLY its pre-#3540 shape, `importedName` included, so
-    // the builtin population (`Task`, `Array<T>`, `IEnumerable<T>`, …) is
-    // untouched. On a successful retry `importedName` is cleared, so the
-    // TypeRef becomes indistinguishable from one `lookupNamed` bound eagerly —
+    // The retry can only ever turn a null into a symbol. On a successful retry
+    // `importedName` is cleared, so the TypeRef becomes indistinguishable from
+    // one that `bindNamed` bound eagerly —
     // every reader that prefers `declaration` and falls back to `importedName`
     // (`typeRefSigText`, `TypeRef::headName`, codegen's name probes) then sees
     // one consistent state rather than a resolved symbol shadowed by a stale
@@ -696,35 +597,12 @@ struct Loader {
         for (auto& entry : pendingNamed) {
             sema::TypeRef* ref = entry.ref;
             if (ref->declaration != nullptr) continue;
-            if (sema::TypeSymbol* ts = lookupNamed(entry.name, entry.arity)) {
+            if (sema::TypeSymbol* ts = declaredType(*entry.type)) {
                 ref->declaration = ts;
                 ref->importedName = std::string_view{};
             }
         }
         pendingNamed.clear();
-    }
-
-    // §14.1: the type parameters in scope of the declaration being rebuilt,
-    // the enclosing types' first. The names view the loaded metadata.
-    std::vector<std::string_view> typeParamsInScope;
-
-    struct TypeParamScope {
-        Loader& loader;
-        std::size_t mark;
-        TypeParamScope(Loader& l, const std::vector<MetaGenericParam>& params)
-            : loader(l), mark(l.typeParamsInScope.size()) {
-            for (const MetaGenericParam& p : params)
-                l.typeParamsInScope.push_back(p.name);
-        }
-        ~TypeParamScope() { loader.typeParamsInScope.resize(mark); }
-    };
-
-    // A type parameter takes no type arguments and may be spelled like a
-    // built-in (`class Box<Guid>`).
-    bool namesTypeParam(const MetaType& mt) const {
-        return mt.genericArgs.empty() &&
-               std::find(typeParamsInScope.begin(), typeParamsInScope.end(),
-                         mt.namedName) != typeParamsInScope.end();
     }
 
     // fix #10917 (§2.5 / §2.8.2 clause 1): an imported reference to a built-in
@@ -738,9 +616,7 @@ struct Loader {
     // collection by that shape.
     void nameBuiltinValueHead(sema::TypeRef& ref) {
         const std::string_view name = ref.importedName;
-        if (ref.declaration != nullptr ||
-            !common::isNonHeapReservedBuiltin(name))
-            return;
+        if (!common::isNonHeapReservedBuiltin(name)) return;
         auto node = std::make_shared<ast::Type>();
         node->kind = ast::TypeKind::Named;
         node->name = std::make_unique<ast::QualifiedName>();
@@ -1026,11 +902,9 @@ struct Loader {
         // empty `members` / `baseTypes` and treat the type as i32 (the
         // silent truncation #495 records).
         //
-        // We look up the shell by its QUALIFIED name in BOTH tables —
-        // `localTypes` for the SAME-module walk (this loader's
-        // `registerNestedTypeShells` wrote the same module's nested
-        // shells there), and `importedByModule_` as a backstop in case
-        // a future caller doesn't pre-register locally.
+        // The shell is in `localTypes`, where `registerNestedTypeShells` put
+        // it. A type of the same name in another module is another type
+        // (§2.8.3 rule 3).
         const std::string_view tdName = ctx.internString(td.name);
         std::string qn;
         qn.reserve(parent.qualifiedTypeName().size() + 1 + tdName.size());
@@ -1047,10 +921,8 @@ struct Loader {
         const std::size_t arity = td.genericParams.size();
         const std::string key = sema::TypeSymbol::arityKeyFor(qn, arity);
         sema::TypeSymbol* t = nullptr;
-        if (auto it = localTypes.find(key); it != localTypes.end() && it->second)
+        if (auto it = localTypes.find(key); it != localTypes.end())
             t = it->second;
-        if (!t)
-            t = ctx.lookupImportedTypeByName(qn, arity);
         sema::TypeSymbol* fresh = nullptr;
         if (!t) {
             // Defensive: no shell was pre-registered (e.g. the recursive
@@ -1091,7 +963,6 @@ struct Loader {
         // exactly the pre-fix behaviour.
         t->importedNonTrivialDispose = td.nonTrivialDispose;
         t->invariantContracts = toContractRecords(td.invariants);
-        const TypeParamScope typeParams(*this, td.genericParams);
         t->genericParams = convertGenericParams(td.genericParams, t->memberScope);
         // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
         // parameter symbols — the same count pass 1 took from the metadata.
@@ -1106,7 +977,7 @@ struct Loader {
         // made baseTypeRefs longer than baseTypes for every imported type
         // whose metadata carried an UNRESOLVABLE named base (a transitive
         // dependency the importer does not load, or any name the importer's
-        // `lookupNamed` returns null for). Every consumer that walks the
+        // `declaredType` does not find). Every consumer that walks the
         // two vectors in lockstep (the indexed reads at
         // TypeResolution_Checks.cpp L2612 / L3123 / L4029 / L5335;
         // LlvmBackend_Disposal.cpp L3674; LlvmBackend_Layout.cpp L1748;
@@ -1170,7 +1041,6 @@ struct Loader {
     // caller) or null for member kinds not reconstructed in this increment.
     sema::Symbol* convertMember(const MetaMember& mm, sema::TypeSymbol& parent) {
         const sema::ScopeId scope = ctx.newScope();
-        const TypeParamScope typeParams(*this, mm.genericParams);
         auto applyBehavior = [&](sema::MemberSymbol* member) {
             if (!member) return;
             member->isPure = mm.isPure;
@@ -2145,14 +2015,8 @@ static std::string metaTypeToSourceText(const MetaType& mt) {
 // string round-trips verbatim through the wire, the stub source and
 // Loader::convert).
 //
-// #4521 (§14/#705, INVESTIGATED, no code change): the "typeRefSigText renders
-// declaration->name — the simple name" claim two lines up is only true when
-// `tr->declaration` is non-null. Its Named arm ALSO has an `importedName`
-// fallback for an UNRESOLVED reference, and that fallback can be the
-// QUALIFIED §11.6 name (`Loader::convert` sets it from `mt.namedName`
-// verbatim) where this function's Named arm always reduces to the SIMPLE
-// name via `metaNamedSimpleName`. See typeRefSigTextCore's Named case for the
-// full analysis of why this asymmetry cannot be observed today.
+// #4521: typeRefSigText reduces the qualified `importedName` of an unresolved
+// reference to the simple name too, as `metaNamedSimpleName` does here.
 static std::string metaTypeSigTextCore(const MetaType& mt);
 
 // The nullability-appending wrapper (fix #4516). Every recursive use below —
@@ -2418,40 +2282,15 @@ static std::string typeRefSigTextCore(const sema::TypeRef* tr) {
             }
         }
         case sema::TypeRef::Kind::Named: {
-            // #4521 (§14/#705, INVESTIGATED, no code change — see the issue's
-            // own review comment for the full write-up): the two arms below
-            // spell a §11.6 NESTED type DIFFERENTLY. `tr->declaration` resolved
-            // renders the SIMPLE name (`declaration->name`), matching
-            // metaTypeSigTextCore's `metaNamedSimpleName` reduction — the two
-            // sides agree whenever resolution succeeds, by construction. The
-            // `importedName` fallback below is reached only when `tr` is
-            // UNRESOLVED, and `Loader::convert`'s Named arm sets it to
-            // `mt.namedName` VERBATIM — the QUALIFIED wire name — whenever
-            // `ModuleMetadataBuilder::convertType` could not resolve the type
-            // at the EXPORTER (its Named arm's `else` branch: the reference's
-            // first AST name part, never dotted, is what reaches an
-            // unresolved case there instead — so a dotted `importedName` can
-            // ONLY originate from an exporter-side resolution, contradicting
-            // "this side is unresolved"). That contradiction is exactly why
-            // the drift cannot be observed today: reaching it needs a §11.6
-            // type the EXPORTER resolved and the IMPORTER cannot (the type's
-            // declaring module outside the consumer's import closure) — and
-            // that state is refused at codegen with a diagnostic naming
-            // #3577 (§2.8.3 rule 3) before any key built from this fallback
-            // is ever compared. Reducing this fallback to a simple name (to
-            // match the resolved arm unconditionally) would not fix anything
-            // observable and would turn a harmless MISMATCH into a possible
-            // COLLISION in that same unreachable state — see the issue's
-            // measured §4 for why that trade was declined. If EITHER
-            // precondition changes (the #3577 refusal softens, or an
-            // unresolved dotted name becomes reachable some other way), this
-            // pair must be revisited together — never one side alone,
-            // exactly as #4508 moved all three renderers in one commit.
+            // The SIMPLE name, as metaTypeSigTextCore's `metaNamedSimpleName`
+            // renders it. An unresolved reference carries its qualified name
+            // (`Loader::bindNamed`), so it is reduced the same way (#4521).
             std::string s;
             if (tr->declaration)
                 s = std::string(tr->declaration->name);
             else if (!tr->importedName.empty())
-                s = std::string(tr->importedName);
+                s = std::string(
+                    tr->importedName.substr(tr->importedName.rfind('.') + 1));
             else
                 return "?";
             if (!tr->genericArgs.empty()) {
@@ -7315,7 +7154,7 @@ static void registerNestedTypeShells(
 // register it globally, so a cross-reference (a member/base whose type is a
 // sibling or a type from ANOTHER dependency) resolves by name in pass 2
 // regardless of the order in which dependencies are loaded. `localTypes` records
-// this module's own name→shell map (same-module priority in Loader::lookupNamed);
+// this module's own name→shell map (read by Loader::declaredType);
 // `created` is parallel to md.types for pass 2. Registration is done HERE (it
 // used to happen at the end of pass 2, per type) so that a Named reference from a
 // dependency loaded *before* this one still binds to this type's shell — the
@@ -7412,7 +7251,7 @@ static void loadMetadataPass2(
     const ModuleMetadata& md, sema::SemaContext& ctx,
     std::unordered_map<std::string, sema::TypeSymbol*>& localTypes,
     const std::vector<sema::TypeSymbol*>& created) {
-    Loader loader{ctx, localTypes};
+    Loader loader{ctx, md.moduleName, localTypes};
 
     // fix #7008 (§17.11 / §2.8.2 clause 2, v0.340): the cross-module
     // `default(T)` CHAIN edges collected while the bodies were attached. The
@@ -7423,7 +7262,6 @@ static void loadMetadataPass2(
     for (std::size_t i = 0; i < md.types.size(); ++i) {
         const MetaTypeDecl& td = md.types[i];
         sema::TypeSymbol* t = created[i];
-        const Loader::TypeParamScope typeParams(loader, td.genericParams);
         t->genericParams =
             loader.convertGenericParams(td.genericParams, t->memberScope);
         // fix #10463 (§2.8.3 rule 3, v0.361): the arity, alongside the
@@ -8132,8 +7970,6 @@ static void loadMetadataPass2(
                 // rather than dispatched (the exporter's one symbol per
                 // extension member name is compiled against the exporting
                 // module's placeholder layout).
-                const Loader::TypeParamScope typeParams(loader,
-                                                        mm.genericParams);
                 ms->genericParams =
                     loader.convertGenericParams(mm.genericParams, scope);
                 ms->params = loader.convertParams(mm.params, scope);

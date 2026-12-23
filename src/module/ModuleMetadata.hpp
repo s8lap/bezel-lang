@@ -399,6 +399,17 @@ enum class PrimitiveKind : std::uint8_t {
     Object = 15,
 };
 
+// §2.8.3 rule 3 (v0.369): what the name of a `Named` MetaType refers to. The
+// name alone does not decide it: `Guid` may be the built-in, a type of this
+// module, a type of another module, or a type parameter, and only the exporter
+// knows which.
+enum class NamedOrigin : std::uint8_t {
+    Unrecorded = 0,    // no name (an unresolved reference)
+    TypeParameter = 1, // §14 a type parameter in scope of the declaration
+    BuiltIn = 2,       // a type of an implementation-provided module (§2.8.1)
+    Declared = 3,      // a type that the module `declaringModule` declares
+};
+
 // A type as it appears in a signature (field type, return type, parameter
 // type, base type, generic argument). Decoupled from sema::TypeRef: rather
 // than a TypeSymbol* it carries the referent's fully-qualified name by value
@@ -411,10 +422,14 @@ struct MetaType {
     // Primitive:
     PrimitiveKind primitive = PrimitiveKind::None;
 
-    // Named: the referent's name (a module-qualified or simple type name, or a
-    // generic-parameter name when this type is a use of an in-scope `T`). The
-    // loader resolves it; this schema does not embed a symbol pointer.
+    // Named: the referent's qualified type name (§11.6), or the parameter's
+    // name when this type is a use of an in-scope `T`. With `origin`,
+    // `declaringModule` and the size of `genericArgs` it is the referent's
+    // §2.8.3 rule 3 identity. The loader resolves it; this schema does not
+    // embed a symbol pointer.
     std::string namedName;
+    NamedOrigin origin = NamedOrigin::Unrecorded;
+    std::string declaringModule; // Declared only: the §2.1 dotted module name
     std::vector<MetaType> genericArgs; // §14 type arguments
 
     // InlineArray: [arraySize]element, owning when arrayOwned. arraySize is the

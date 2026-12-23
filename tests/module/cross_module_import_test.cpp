@@ -3076,6 +3076,7 @@ BEZEL_TEST(cross_module_import,
     fld.visibility = MetaVisibility::Public;
     fld.type.kind = TypeKind::Named;
     fld.type.namedName = "T";
+    fld.type.origin = NamedOrigin::TypeParameter;
     td.members.push_back(std::move(fld));
     // A constructor(v: T) with NO ctorBodyText (empty = not exported).
     MetaMember ctor;
@@ -3086,6 +3087,7 @@ BEZEL_TEST(cross_module_import,
     p.name = "v";
     p.type.kind = TypeKind::Named;
     p.type.namedName = "T";
+    p.type.origin = NamedOrigin::TypeParameter;
     ctor.params.push_back(std::move(p));
     // ctorBodyText intentionally left empty (no body text — v4 schema shape).
     td.members.push_back(std::move(ctor));

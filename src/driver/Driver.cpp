@@ -582,7 +582,7 @@ void injectStdlibPrelude(ast::SourceFile& unit) {
 //
 // THE DEFECT #10514 MEASURED. `module Lib; public record RS(r: Result<int,
 // string>)` exported to an importer left the imported `Result<int, string>`
-// reference UNBOUND: the loader's `lookupNamed` cannot find "Result" (the
+// reference UNBOUND: the loader cannot find "Result" (the
 // prelude decl is not exported — `ModuleMetadataBuilder` skips an
 // `isSynthesizedPrelude` type), so the reference arrives with
 // `declaration == nullptr` and `importedName == "Result"`, and
@@ -681,7 +681,9 @@ void bindImportedPreludeTypes(sema::SemaContext& ctx) {
         pending.pop_back();
         if (!t) continue;
         if (t->kind == sema::TypeRef::Kind::Named) {
-            if (!t->declaration && !t->importedName.empty()) {
+            // A type parameter may be spelled like a prelude type (§14.1).
+            if (!t->declaration && !t->importedName.empty() &&
+                !t->isResolvedTypeParam()) {
                 auto it = preludeEnums.find(t->importedName);
                 if (it != preludeEnums.end()) {
                     t->declaration = it->second;

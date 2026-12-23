@@ -1,5 +1,7 @@
 #include "module/ModuleMetadataBuilder.hpp"
 
+#include "module/ModuleLoader.hpp"  // isImplProvidedModuleName
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstdint>
@@ -119,10 +121,44 @@ std::vector<std::string> toStrings(const std::vector<std::string_view>& in) {
 
 // --- §3 TypeRef → MetaType --------------------------------------------------
 
+// §2.8.3 rule 3: write the identity of the type `sym` into `t`. The qualified
+// type name (§11.6) comes from `qualifiedTypeName()`, which is also what the
+// loader keys its tables on (fix #3540). fix #11110: with it goes the declaring
+// module, or the fact that the type is a built-in: the name alone let a type of
+// the same name in the importer's closure take the place of the referent.
+void nameDeclaredType(MetaType& t, const sema::TypeSymbol& sym) {
+    t.kind = TypeKind::Named;
+    t.namedName = sym.qualifiedTypeName();
+    // A prelude type (`Result<T, E>`, `DayOfWeek`) is compiled into every
+    // module, and a synthesized built-in symbol has no declaring module or an
+    // implementation-provided one (§2.8.1 rule 5).
+    if (sym.isSynthesizedPrelude || sym.moduleName.empty() ||
+        isImplProvidedModuleName(sym.moduleName)) {
+        t.origin = NamedOrigin::BuiltIn;
+        return;
+    }
+    t.origin = NamedOrigin::Declared;
+    t.declaringModule = sym.moduleName;
+}
+
+// The origin of a Named reference that has no TypeSymbol: a type parameter or a
+// built-in. The resolver records which (`TypeRef::typeParam`); a reference that a
+// later pass synthesized has no record, and names a built-in exactly when the
+// built-in registry knows the name.
+NamedOrigin originOfUndeclaredName(const sema::TypeRef& ref,
+                                   std::string_view name) {
+    if (name.empty()) return NamedOrigin::Unrecorded;
+    if (ref.isResolvedTypeParam()) return NamedOrigin::TypeParameter;
+    if (ref.isResolvedNonTypeParam() || common::isReservedBuiltinTypeName(name) ||
+        !common::builtinTypeHomeModuleOf(name).empty())
+        return NamedOrigin::BuiltIn;
+    return NamedOrigin::TypeParameter;
+}
+
 // Convert a resolved TypeRef (sema slice 2) into the by-value MetaType wire
-// form. Named types are carried by NAME (the loader resolves them against the
-// imported module's exports, §2.5) rather than by symbol pointer, so the schema
-// survives across compilations.
+// form. Named types are carried by their §2.8.3 identity (the loader resolves
+// them against the loaded modules, §2.5) rather than by symbol pointer, so the
+// schema survives across compilations.
 MetaType convertType(const sema::TypeRef* ref) {
     MetaType t;
     if (ref == nullptr) {
@@ -145,71 +181,18 @@ MetaType convertType(const sema::TypeRef* ref) {
             return t;
         case sema::TypeRef::Kind::Named:
             t.kind = TypeKind::Named;
-            // §14: carry the referent's name (a generic-parameter use resolves
-            // to a TypeSymbol named after the parameter, e.g. `T`).
             if (ref->declaration != nullptr) {
-                // fix #3540 (spec §11.6 / §2.8.3 rule 3 / §2.8.2, v0.285): the
-                // QUALIFIED type name, not the simple identifier. §2.8.3 rule 3
-                // identifies a type by "its **declaring module name, its
-                // qualified type name (including any enclosing-type path,
-                // [§11.6](#sec-nested-types)), and its generic arity**", and
-                // MetaType's own header already states that `namedName` "carries
-                // the referent's fully-qualified name by value". It carried the
-                // SIMPLE one, so a §11.6 nested type crossed the artifact
-                // boundary as "Box": the importer's `lookupNamed` — which only
-                // ever knew this module's TOP-LEVEL types — returned null, the
-                // parameter's TypeRef kept `declaration == nullptr`, and codegen
-                // lowered it to the i32 default (#495's fallback). The consumer
-                // then passed a `ptr` to an `i32` parameter and died in IR
-                // verification instead of reporting any language rule.
-                //
-                // `qualifiedTypeName()` is the single authority for this
-                // spelling (sema/Symbol.hpp), the same one `reconstructTypeSymbol`
-                // keys `localTypes` on, so the writer and the reader cannot
-                // drift. A TOP-LEVEL type has an empty enclosing path, so its
-                // `namedName` is byte-identical to the pre-#3540 spelling and
-                // the whole non-nested world is unchanged on the wire.
-                t.namedName = ref->declaration->qualifiedTypeName();
-            } else if (ref->astNode && ref->astNode->name &&
-                       !ref->astNode->name->parts.empty()) {
-                // §2.5 / §29.3 (issue #495): builtin types (IEnumerable<T>,
-                // Array<T>, Task, etc.) have no user TypeSymbol declaration —
-                // their TypeRef has declaration=nullptr and astNode set. Without
-                // this branch, namedName stays empty and the loader reconstructs
-                // an anonymous Named TypeRef that codegen lowers to i32 (the
-                // default for an unrecognised Named type), corrupting any
-                // pointer-sized builtin in an imported signature.  Carry the
-                // first part of the syntactic name so the loader can identify
-                // the type and lowerTypeRef can route it to ptrTy() (or the
-                // appropriate value-type for DateTime/Guid/etc.).
-                // §27.8 (v0.338, #6022): an alias is a pure synonym. A ref
-                // reached through `type A := Array<int>` keeps the USE-SITE
-                // name `A` on astNode, and an importer has no `A` to look up
-                // (the alias is not an exported type), so the signature
-                // crossed the boundary naming a type that does not exist.
-                // Carry the alias TARGET's head, recorded at alias resolution
-                // (TypeRef::aliasResolvedHead), exactly as a direct spelling
-                // would have been carried.
-                t.namedName = ref->aliasResolvedHead.empty()
-                                  ? std::string(ref->astNode->name->parts[0])
-                                  : std::string(ref->aliasResolvedHead);
-                // per §2.2 (v0.313), fix #5241: an alias-qualified built-in
-                // (`D.Stopwatch`, alias segment dropped by sema) must not be
-                // carried as the BARE name, which an importer would rebind to
-                // a same-named public type of this module (or of any module
-                // it imports). Carry the home-module-qualified spelling
-                // instead; ModuleLoader's Loader::convert recognizes it.
-                if (ref->astNode->aliasQualifiedBuiltin) {
-                    std::string_view home =
-                        common::builtinTypeHomeModuleOf(t.namedName);
-                    if (!home.empty())
-                        // fix #5255: the leading '@' is a marker no user
-                        // type path (`qualifiedTypeName()`, identifiers
-                        // only) can produce, so a nested user type spelled
-                        // `System.Diagnostics.Stopwatch` stays distinct.
-                        t.namedName =
-                            "@" + std::string(home) + "." + t.namedName;
-                }
+                nameDeclaredType(t, *ref->declaration);
+            } else {
+                // §2.5 / §29.3 (issue #495): a built-in (`IEnumerable<T>`,
+                // `Task`) or a type parameter has no TypeSymbol. Its head name
+                // is alias-transparent (§27.8, #6022): an importer has no alias
+                // `A` to look up. An import alias before a built-in
+                // (`D.Stopwatch`, §2.2, #5241) is no part of the name either;
+                // the origin says that it is the built-in.
+                const std::string_view head = ref->headName();
+                t.namedName = std::string(head);
+                t.origin = originOfUndeclaredName(*ref, head);
             }
             for (const sema::TypeRef* arg : ref->genericArgs)
                 t.genericArgs.push_back(convertType(arg));
@@ -594,9 +577,10 @@ std::string renderImportableDefaultText(const ast::Expr* e,
 bool metaTypeNamesAny(const MetaType& t,
                       const std::unordered_set<std::string>& names) {
     // EVERY dotted segment: a type reached through a hidden container
-    // (`Hid.N`) is itself unreachable for the importer.
+    // (`Hid.N`) is itself unreachable for the importer. The names are types
+    // that this module declares; a built-in or a type parameter is none.
     std::size_t start = 0;
-    while (start <= t.namedName.size() && !t.namedName.empty()) {
+    while (t.origin == NamedOrigin::Declared && start <= t.namedName.size()) {
         std::size_t dot = t.namedName.find('.', start);
         const std::size_t end = dot == std::string::npos ? t.namedName.size() : dot;
         if (names.count(t.namedName.substr(start, end - start)) != 0) return true;
@@ -3506,16 +3490,7 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             // this on import via `convertAstType`, the same code path the
             // rest of the export uses.
             if (pc.type) {
-                outPc.type.kind = TypeKind::Named;
-                outPc.type.namedName = std::string(pc.type->name);
-                // moduleName slot is left empty: §9.8 tier 4 lists entries
-                // by their short name in the registry; same-compilation
-                // entries are the common case, and #3144's choice carries
-                // the module name through the `baseTypeRefs` source rather
-                // than inline. A cross-module concrete type named in a
-                // polymorphic registry will lose resolution on import (and
-                // get rejected at sema, loudly, as a missing type) — same
-                // conservative shape every other tier-4-class surface has.
+                nameDeclaredType(outPc.type, *pc.type);
                 if (!outPc.type.namedName.empty())
                     out.serializedPolyCases.push_back(std::move(outPc));
             } else {

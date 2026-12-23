@@ -61,7 +61,7 @@ ModuleMetadata makeMetadataWithUnresolvableBase() {
     ModuleMetadata md;
     md.moduleName = "SynthLib3151";
 
-    // First class: the resolved base. Export it so `lookupNamed` finds it
+    // First class: the resolved base. Export it so the loader finds it
     // when the importer runs.
     MetaTypeDecl resolvedBase;
     resolvedBase.name = "ResolvedBase";
@@ -85,11 +85,15 @@ ModuleMetadata makeMetadataWithUnresolvableBase() {
     MetaType unresolvedBase;
     unresolvedBase.kind = TypeKind::Named;
     unresolvedBase.namedName = "UnresolvableBase";
+    unresolvedBase.origin = NamedOrigin::Declared;
+    unresolvedBase.declaringModule = "NotPresented3151";
     derived.baseTypes.push_back(std::move(unresolvedBase));
 
     MetaType resolvedBaseRef;
     resolvedBaseRef.kind = TypeKind::Named;
     resolvedBaseRef.namedName = "ResolvedBase";
+    resolvedBaseRef.origin = NamedOrigin::Declared;
+    resolvedBaseRef.declaringModule = md.moduleName;
     derived.baseTypes.push_back(std::move(resolvedBaseRef));
 
     md.types.push_back(std::move(derived));

@@ -15284,6 +15284,54 @@ void ExprTC::checkAssignable(
             }
         }
     }
+    // fix #11110 (§5.1 / §2.8.3 rule 3, v0.369): a standard-library type that
+    // has no declaration, against a type that a module declares or another such
+    // type. The Named-to-Named block above needs a declaration on both sides,
+    // so the pair was accepted: a built-in `Guid` was read as the program's own
+    // record `Guid`. A type's identity is its declaration, not its name, and
+    // between two types that are not interfaces §5.1 lists one conversion:
+    // class to base class. A value type has no base class and is none, and a
+    // built-in class has no base class that a module declares.
+    if (from->kind == TypeRef::Kind::Named && to->kind == TypeRef::Kind::Named) {
+        struct Side {
+            bool builtIn = false;    // a stdlib type, not an interface
+            bool declared = false;   // a module's type, not an interface
+            bool valueType = false;
+            std::string_view name;
+        };
+        const auto sideOf = [](const TypeRef* t) {
+            Side s;
+            if (t->declaration && isUserDeclaredTypeSym(t->declaration)) {
+                const ast::TypeDeclKind kind = t->declaration->kind;
+                s.declared = kind != ast::TypeDeclKind::Interface;
+                s.valueType = s.declared && kind != ast::TypeDeclKind::Class;
+                return s;
+            }
+            if (t->isResolvedTypeParam()) return s;
+            s.name = t->declaration ? std::string_view(t->declaration->name)
+                                    : t->headName();
+            s.builtIn = common::isReservedBuiltinTypeName(s.name) &&
+                        !common::isBuiltinInterfaceHead(s.name);
+            s.valueType = s.builtIn &&
+                          (common::isNonHeapReservedBuiltin(s.name) ||
+                           isValueBuiltinByName(s.name));
+            return s;
+        };
+        const Side source = sideOf(from);
+        const Side target = sideOf(to);
+        const bool eitherIsValueType = source.valueType || target.valueType;
+        // A span view passes to the other span views today. Stdlib §4.14 asks
+        // for an explicit `AsReadOnly()` there; that is not decided here.
+        const bool bothAreSpans =
+            isSpanFamilyHead(source.name) && isSpanFamilyHead(target.name);
+        if ((source.builtIn && target.declared) ||
+            (source.declared && target.builtIn && eitherIsValueType) ||
+            (source.builtIn && target.builtIn && eitherIsValueType &&
+             source.name != target.name && !bothAreSpans)) {
+            reportNotConvertible();
+            return;
+        }
+    }
     // Mixed / generic-parameter / null-literal cases: skip.
 }
 

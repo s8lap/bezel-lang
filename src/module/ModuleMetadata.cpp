@@ -250,6 +250,8 @@ void hashType(std::uint64_t& h, const MetaType& t) {
     hashBool(h, t.nullable);
     hashByte(h, static_cast<std::uint8_t>(t.primitive));
     hashStr(h, t.namedName);
+    hashByte(h, static_cast<std::uint8_t>(t.origin));
+    hashStr(h, t.declaringModule);
     hashU64(h, t.genericArgs.size());
     for (const MetaType& g : t.genericArgs) hashType(h, g);
     hashStr(h, t.arraySize);
@@ -690,6 +692,7 @@ bool MetaContractRecord::operator==(const MetaContractRecord& o) const {
 bool MetaType::operator==(const MetaType& o) const {
     return kind == o.kind && nullable == o.nullable &&
            primitive == o.primitive && namedName == o.namedName &&
+           origin == o.origin && declaringModule == o.declaringModule &&
            genericArgs == o.genericArgs && arraySize == o.arraySize &&
            arrayOwned == o.arrayOwned && children == o.children &&
            funcParamMods == o.funcParamMods &&
@@ -998,7 +1001,7 @@ void emitStringList(llvm::BitstreamWriter& w, const std::vector<std::string>& v)
 void emitType(llvm::BitstreamWriter& w, const MetaType& t) {
     w.EnterSubblock(METATYPE_BLOCK, 4);
     // scalar header: kind, nullable, primitive, arrayOwned, funcReturnOwned,
-    // genericArgs count, children count
+    // genericArgs count, children count, origin
     llvm::SmallVector<std::uint64_t, 8> sc{
         static_cast<std::uint64_t>(t.kind),
         t.nullable ? 1u : 0u,
@@ -1007,6 +1010,7 @@ void emitType(llvm::BitstreamWriter& w, const MetaType& t) {
         t.funcReturnOwned ? 1u : 0u,
         t.genericArgs.size(),
         t.children.size(),
+        static_cast<std::uint64_t>(t.origin),
     };
     w.EmitRecord(REC_SCALARS, sc);
     emitString(w, t.namedName);
@@ -1015,6 +1019,7 @@ void emitType(llvm::BitstreamWriter& w, const MetaType& t) {
     emitStringList(w, t.funcParamNames);
     for (const MetaType& g : t.genericArgs) emitType(w, g);
     for (const MetaType& c : t.children) emitType(w, c);
+    if (t.origin == NamedOrigin::Declared) emitString(w, t.declaringModule);
     w.ExitBlock();
 }
 
@@ -1989,7 +1994,9 @@ bool readType(Reader& r, MetaType& t); // fwd
 
 bool readTypeBody(Reader& r, MetaType& t) {
     llvm::SmallVector<std::uint64_t, 8> sc;
-    if (!expectScalars(r, sc) || sc.size() < 7) return false;
+    // The origin (8th scalar) is not optional: a reference without it has no
+    // §2.8.3 rule 3 identity, and §2.8.2 forbids to resolve it as if it had one.
+    if (!expectScalars(r, sc) || sc.size() < 8) return false;
     t.kind = static_cast<TypeKind>(sc[0]);
     t.nullable = sc[1] != 0;
     t.primitive = static_cast<PrimitiveKind>(sc[2]);
@@ -1997,6 +2004,7 @@ bool readTypeBody(Reader& r, MetaType& t) {
     t.funcReturnOwned = sc[4] != 0;
     std::uint64_t nGeneric = sc[5];
     std::uint64_t nChildren = sc[6];
+    t.origin = static_cast<NamedOrigin>(sc[7]);
     if (!expectString(r, t.namedName)) return false;
     if (!expectString(r, t.arraySize)) return false;
     if (!readStringList(r, t.funcParamMods)) return false;
@@ -2009,6 +2017,9 @@ bool readTypeBody(Reader& r, MetaType& t) {
     for (std::uint64_t i = 0; i < nChildren; ++i) {
         if (!readType(r, t.children[i])) return false;
     }
+    if (t.origin == NamedOrigin::Declared &&
+        !expectString(r, t.declaringModule))
+        return false;
     return finishBlock(r);
 }
 

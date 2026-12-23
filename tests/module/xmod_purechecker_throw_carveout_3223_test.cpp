@@ -101,6 +101,7 @@ ModuleMetadata buildDtorLib() {
         MetaType exc;
         exc.kind = TypeKind::Named;
         exc.namedName = "Exception";
+        exc.origin = NamedOrigin::BuiltIn;
         resDtor.baseTypes.push_back(exc);
     }
     // Pure constructor `ResDtor()` — the second throw-carve-out gate. The
@@ -141,6 +142,7 @@ ModuleMetadata buildTrivialDisposeLib() {
         MetaType exc;
         exc.kind = TypeKind::Named;
         exc.namedName = "Exception";
+        exc.origin = NamedOrigin::BuiltIn;
         plain.baseTypes.push_back(exc);
     }
     {
