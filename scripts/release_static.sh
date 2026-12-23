@@ -205,6 +205,38 @@ grep -E "static release|WARNING" -A2 "$BUILD_DIR/release-configure.log" || true
 RT="$BUILD_DIR/libbezel_runtime.a"
 [ -f "$RT" ] || die "build produced no libbezel_runtime.a"
 
+# --- the embedded-build-path check (FAIL CLOSED) ------------------------------
+# The release binary must not embed the path of the tree it was built in: the
+# tarball is relocatable, and an embedded build path names a directory that
+# does not exist on the user's machine.
+#
+# The check must FAIL CLOSED, and the old shape did not.  Two ways it failed
+# OPEN, and both read as "no match":
+#   - a `strings` that FAILED left the captured text EMPTY, and "the needle is
+#     not in an empty text" is not "the needle is not in the binary";
+#   - the HERE-STRING was written to a temp file by bash, and when that write
+#     failed (a full /tmp, a file-size limit) the here-string was EMPTY, grep
+#     found nothing, and the check passed SILENTLY.  MEASURED (2026-12-23,
+#     bash 5.3, BIN_STRINGS of a real bezelc = 3.9 MB):
+#         ( ulimit -f 0; grep -qF /bezel-musl-build <<<"$BIN_STRINGS" )
+#         -> "File size limit exceeded", and the `if` was FALSE: no match.
+# So the text is captured WITH its own status (a failed `strings` stops the
+# release), and the search runs inside bash: no temp file and no pipe between
+# the two steps, so nothing can be lost between them.
+# BEGIN build-path check -- scripts/gate/tests/test_release_static_build_path.py
+#                                runs this block on its own.
+check_no_embedded_path() {
+  local bin="$1" needle="$2" msg="$3" text rc=0
+  text="$(strings "$bin")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    die "strings failed on $bin (exit $rc) — the build-path check cannot be made, so the release stops here"
+  fi
+  case "$text" in
+    *"$needle"*) die "$msg" ;;
+  esac
+}
+# END build-path check
+
 # ---- the fully static musl bezelc (--full, #6715) --------------------------
 if [ "$FULL" = ON ]; then
   fetch_pinned "$FULL_SOURCES"
@@ -250,17 +282,13 @@ if [ "$FULL" = ON ]; then
   RELF=$(readelf -lW "$BIN") || die "readelf -l failed on $BIN"
   ! grep -q 'INTERP' <<<"$RELF" || die "the musl bezelc has a PT_INTERP"
   ! grep -q 'DYNAMIC' <<<"$RELF" || die "the musl bezelc has a dynamic section"
-  BIN_STRINGS="$(strings "$BIN")" || BIN_STRINGS=""
-  if grep -qF /bezel-musl-build <<<"$BIN_STRINGS"; then
-    die "bezelc embeds the container build-dir path /bezel-musl-build"
-  fi
+  check_no_embedded_path "$BIN" /bezel-musl-build \
+    "bezelc embeds the container build-dir path /bezel-musl-build"
 else
   BIN="$BUILD_DIR/bezelc"
   [ -x "$BIN" ] || die "build produced no bezelc"
-  BIN_STRINGS="$(strings "$BIN")" || BIN_STRINGS=""
-  if grep -qF "$BUILD_DIR" <<<"$BIN_STRINGS"; then
-    die "bezelc embeds the build-dir path $BUILD_DIR"
-  fi
+  check_no_embedded_path "$BIN" "$BUILD_DIR" \
+    "bezelc embeds the build-dir path $BUILD_DIR"
 fi
 
 # The release binary must not depend on the shared libLLVM or name the build

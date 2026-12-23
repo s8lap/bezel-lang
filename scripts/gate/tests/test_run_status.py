@@ -271,5 +271,35 @@ class RunStatusTest(unittest.TestCase):
         self.assertIn(" INFO ", self.row(out, "pool"))
         self.assertNotIn("ACTION: pool", out)
 
+    def test_the_lanes_marker_comment_says_what_the_marker_means(self):
+        """The comment above the marker lookup must not claim a wrong thing.
+
+        rv-minimax-A: the comment said a false miss of the marker is a
+        "SILENT UNDER-COUNT ... the lanes row says 0 active worktrees while
+        the pool is full".  It is not: the marker MEANS "there are no lanes",
+        and a MISS goes to the else branch, which counts 0 for the one-line
+        marker output too (MEASURED: `printf '%s\n' "$out" | sed -n '2,/^$/p'
+        | grep -c .` on a one-line output is 0).  Both branches give the same
+        number for every output, so there was never an under-count.
+        """
+        lines = (SCRIPTS / "run_status.sh").read_text().splitlines()
+        idx = next(i for i, l in enumerate(lines)
+                   if "no lane worktrees active" in l and "grep -q" in l)
+        block = []
+        i = idx - 1
+        while i >= 0 and lines[i].lstrip().startswith("#"):
+            block.append(lines[i])
+            i -= 1
+        # The comment as one text: the leading "# " of every line is dropped
+        # and the lines are joined, so a phrase that is wrapped across two
+        # lines is still ONE phrase.
+        comment = " ".join(l.lstrip().lstrip("#").strip() for l in reversed(block))
+        self.assertTrue(comment, "the marker lookup has no comment above it")
+        self.assertNotIn("SILENT UNDER-COUNT", comment,
+                         "the comment must not claim a miss under-counts a full pool:\n%s"
+                         % comment)
+        self.assertIn("NO lanes", comment,
+                      "the comment must say what the marker means:\n%s" % comment)
+
 if __name__ == "__main__":
     unittest.main()

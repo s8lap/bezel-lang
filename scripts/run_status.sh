@@ -491,9 +491,19 @@ probe_lanes() {
   # exits at the FIRST match and closes the read end, so the producer still
   # has bytes to write, dies of SIGPIPE, and `set -o pipefail` then hands the
   # PIPELINE's status (141) to the caller -- which reads "no lane worktrees
-  # active" for a table that has lanes.  A false miss HERE is a SILENT
-  # UNDER-COUNT: the lanes row says 0 active worktrees while the pool is
-  # full, and the heartbeat that reads it never refills a slot.
+  # active" for a table that has lanes.
+  #
+  # WHAT A MISS COSTS HERE: NOTHING -- and the earlier claim that a miss
+  # UNDER-COUNTED a full pool was WRONG.  The marker MEANS "there are NO
+  # lanes", so the `if` branch counts 0; and a MISS goes to the else branch,
+  # which counts the table's rows from line 2 -- for the one-line marker
+  # output (lane_status.sh prints exactly one line when there are no lanes)
+  # that is nothing, so the else branch counts 0 as well.  A table WITH lanes
+  # is counted by the else branch whether the marker was found or not.  Both
+  # branches therefore give the same number for every output, and there was
+  # never an under-count of a full pool.  The here-string is still the right
+  # FORM: it cannot be SIGPIPE'd, so the marker is found at all -- but no
+  # verdict rides on it.
   if grep -q 'no lane worktrees active' <<<"$out"; then n=0
   else n="$(printf '%s\n' "$out" | sed -n '2,/^$/p' | grep -c .)"; fi
   local stall; stall="$(printf '%s\n' "$out" | grep -c 'STALL?')"
