@@ -234,10 +234,8 @@ function(bezel_test_apply_common_compile_settings tgt)
     # every build after. Orthogonal to the CMAKE_BUILD_TYPE=RelWithDebInfo /
     # -DNDEBUG decision above (#3013): that one is about optimization level
     # and live asserts; this one is only about how much debug info a TEST TU
-    # carries. bezel_core — the compiler library actually under test — is
-    # UNAFFECTED and keeps full `-g`: a crash inside the forked
-    # Driver::compileFile child needs full frames, since that is the code
-    # being tested, not the harness driving it.
+    # carries. bezel_core has the same level for the same reason, through its
+    # own option (BEZEL_CORE_LINE_TABLES_ONLY in the top CMakeLists.txt).
     target_compile_options(${tgt} PRIVATE -gline-tables-only)
     # #5010: the five per-build absolute paths the harness needs
     # (BEZEL_RUNTIME_LIB_PATH, BEZEL_CORE_LIB_PATH, BEZELC_PATH,

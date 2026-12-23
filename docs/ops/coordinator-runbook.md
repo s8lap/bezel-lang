@@ -283,8 +283,8 @@ link.** The 12-header PCH is owned by a one-TU object library
 `REUSE_FROM`, so no group's compile depends on another group's target any more:
 `cmake --build build --target bezel_tests_module -- -n` after touching a codegen
 TU schedules **0** codegen compile actions (it was ~2,228 when codegen owned the
-PCH, measured 2026-08-13). Test TUs are compiled with `-gline-tables-only` (the
-compiler library keeps full `-g`), which roughly halved the six binaries
+PCH, measured 2026-08-13). Test TUs are compiled with `-gline-tables-only` (so is the
+compiler library since 2026-12-23, `BEZEL_CORE_LINE_TABLES_ONLY`), which roughly halved the six binaries
 (codegen 366 MB → 212 MB). ⚠ An earlier revision of this paragraph documented
 the opposite — that only `--area codegen` was narrow — and it was true until
 #3172 landed; if `--area <group>` ever schedules codegen actions again, the

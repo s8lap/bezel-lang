@@ -551,6 +551,24 @@ target_include_directories(bezel_core PUBLIC src)
 # LLVM headers as SYSTEM so their warnings don't trip our -Wall/-Werror.
 target_include_directories(bezel_core SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
 target_compile_options(bezel_core PUBLIC ${BEZEL_LLVM_DEFS})
+# The compiler's own objects carry line tables, not full debug info: function,
+# file and line, inlined frames included, which is all that a sanitizer report
+# or a crash backtrace prints. Local variables and types are gone from gdb; to
+# debug with them, reconfigure with -DBEZEL_CORE_LINE_TABLES_ONLY=OFF. PRIVATE,
+# so no test object's flags change; the runtime library keeps -g because it is
+# linked into the user's program. A build type without debug info (the static
+# release) is left alone.
+option(BEZEL_CORE_LINE_TABLES_ONLY
+    "Compile bezel_core with line tables instead of full debug info" ON)
+if(BEZEL_CORE_LINE_TABLES_ONLY AND CMAKE_BUILD_TYPE MATCHES "Deb"
+   AND NOT BEZEL_STATIC_RELEASE)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag(-gline-tables-only BEZEL_HAS_GLINE_TABLES_ONLY)
+    if(BEZEL_HAS_GLINE_TABLES_ONLY)
+        target_compile_options(bezel_core PRIVATE -gline-tables-only)
+        message(STATUS "Bezel: bezel_core carries line tables only (-gline-tables-only)")
+    endif()
+endif()
 target_link_libraries(bezel_core PRIVATE bezel_warnings)
 target_link_libraries(bezel_core PUBLIC ${BEZEL_LLVM_LIBS})
 
