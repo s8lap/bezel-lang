@@ -30,6 +30,7 @@ SECTION_REF_RE = re.compile(r'(?:§|Appendix (?=F\.))((?:F\.)?\d+(?:\.\d+)*)')
 # where it is now (`Now [§37.4](#...)`). Case ids and older citations keep the old
 # number; the matrix counts them at the first place the line names.
 MOVED_RE = re.compile(r'^Now \[(?:§|Appendix )([\dF.]+)\]\(#')
+MOVED_ALL_RE = re.compile(r'\[(?:§|Appendix )([\dF.]+)\]\(#')
 
 # The phrases the documents use to state a compiler-enforced consequence.
 DENSITY_RE = re.compile(
@@ -82,6 +83,7 @@ def parse_sections(path, doc_tag):
         prose = [line for line in s["body"] if _is_prose(line)]
         m = MOVED_RE.match(prose[0]) if len(prose) == 1 else None
         s["moved-to"] = m.group(1) if m else None
+        s["moved-all"] = MOVED_ALL_RE.findall(prose[0]) if m else []
         del s["body"]
     return sections
 
@@ -122,12 +124,15 @@ def parse_appendix_c(path):
     return rows
 
 
-def current_section(path, number):
-    """The number a section has now, for one that has moved."""
-    for s in parse_sections(path, ""):
-        if s["section"] == number and s["moved-to"]:
-            return s["moved-to"]
-    return number
+def current_sections(path, number):
+    """The section numbers that hold what `number` names: the number itself, or,
+    where it or a subsection of it has moved, every place that text went to."""
+    under = [s for s in parse_sections(path, "")
+             if s["section"] == number or s["section"].startswith(number + ".")]
+    out = [] if under and under[0]["moved-to"] else [number]
+    for s in under:
+        out += [n for n in s["moved-all"] if n not in out]
+    return out
 
 
 def parse_sentences(path, prefix):
@@ -336,13 +341,17 @@ def main(argv, base_dir=None):
         doc = "Bezel_Standard_Library.md" if want.startswith("lib:") \
             else "Bezel_Language_Spec.md"
         want = want[4:] if want.startswith("lib:") else want
-        want = current_section(os.path.join(args.docs, doc), want)
+        path = os.path.join(args.docs, doc)
+        places = current_sections(path, want)
+        if places != [want]:
+            print("\u00a7{} has moved: listing {}".format(want, ", ".join(places)))
         n = 0
-        for sec in parse_sentences(os.path.join(args.docs, doc), want):
-            print("\n\u00a7{}  {}".format(sec["section"], sec["title"]))
-            for sentence in sec["rules"]:
-                n += 1
-                print("  {:>3}. {}".format(n, sentence))
+        for place in places:
+            for sec in parse_sentences(path, place):
+                print("\n\u00a7{}  {}".format(sec["section"], sec["title"]))
+                for sentence in sec["rules"]:
+                    n += 1
+                    print("  {:>3}. {}".format(n, sentence))
         print("\n{} rule-stating sentences under \u00a7{}".format(n, want))
         return 0
 
@@ -359,11 +368,13 @@ def main(argv, base_dir=None):
                   .format(want.split(":", 1)[1]), file=sys.stderr)
             return 2
         spec = os.path.join(args.docs, "Bezel_Language_Spec.md")
-        want = current_section(spec, want)
+        places = current_sections(spec, want)
+        if places != [want]:
+            print("\u00a7{} has moved: listing {}\n".format(want, ", ".join(places)))
         rows = parse_appendix_c(spec)
         hits = [r for r in rows
                 if any(ref == want or ref.startswith(want + ".")
-                       for ref in r["refs"])]
+                       for ref in r["refs"] for want in places)]
         for row in hits:
             print("[{}] {}".format(row["group"], row["text"]))
             print()

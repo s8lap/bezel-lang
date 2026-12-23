@@ -17151,6 +17151,6 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 
   Citations: cite the new number in new text and code. An old number is still found through §28.
 
-  Rule corpus: case ids and sections keep the old numbers, and `coverage.py` counts them at the new ones. No expectation changes. Requoted: `s28_2_3605`. The coverage matrix is regenerated.
+  Rule corpus: existing case ids and sections keep the old numbers, and `coverage.py` counts them at the new ones. No expectation changes. Requoted: `s28_2_3605`, and 14 cases that quote *Captured owned bindings* (`s28_3_7_5304`, `5308`, `5309`, `7611`, `7612`; `s28_3_8205`–`8209`, `8215`–`8218`). New, for rules that had no case: `s39_4_0001`–`0003`; the compiler accepts `0003` today (#5698). The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

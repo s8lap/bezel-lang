@@ -13,4 +13,3 @@ spec	36	s17_13_0008	The intro restates chapter-level facts normative in §36.1 a
 spec	35	s35_1_0001	Pointer prose. Every substantive claim is homed in §35.1, §35.3 or §19.6.
 spec	2.8.6		OUT OF REACH. Every clause classifies a delta between two *versions* of one module's interface. A one-shot bezelc invocation has no surface for it — there is no accept/reject/warn/run a single compile could produce. Same format limit as §2.8.3's staleness clause.
 spec	39.3	s28_2_4803,s28_7_0005,s28_7_0018	The section gathers three rules that were in §28.2 and §28.7 until v0.374, and their cases keep those ids: use after a dominating disposal, after a dominating field write, and after a certain end.
-spec	39.4	s28_3_11_4701,s28_3_11_9501,s28_3_11_9502	The section was the second half of §28.3.11 until v0.374, and its cases keep that id.

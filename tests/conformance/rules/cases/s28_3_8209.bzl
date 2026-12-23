@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 28.3
 //! title: a conditional over a captured owned local as a call receiver in a closure is admitted
-//! rule: reads borrow (the producers rows above)
+//! rule: reads borrow (the producers rows, §36.4)
 //! cites: 28.3
 //! expect: run
 //! stdout: 1

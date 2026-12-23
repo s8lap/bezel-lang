@@ -12,7 +12,7 @@ A use after disposal is caught at several levels (spec §37.1):
 - If an explicit disposal always precedes a use of the variable, or of a borrow of its value, the use is a compile error. A use of the variable itself after a disposal on only some paths is a compile error too.
 - In the default, checked build, any member access through a disposed reference faults deterministically at run time.
 
-This guide shows the everyday patterns. It does not restate the full rules, which are in spec §28.
+This guide shows the everyday patterns. It does not restate the full rules, which are in spec §36 to §41.
 
 For every class-typed value, the whole model comes down to one question: am I responsible for disposing this, or is someone else? Owned means yes. Borrowed means no.
 
@@ -89,7 +89,7 @@ end Leak;
 
 There are two fixes: return an owned value instead (§6), or let the caller, who owns the source, take the borrow itself. A method whose return type is a plain class type like `View` can hand out a borrow only of a source that every caller can re-establish. That means its receiver, or for an extension method the receiver parameter. So it cannot return a view of a borrowed parameter either (spec §39.1, Borrow lifetime rules).
 
-Dispose a source after the last use of its borrows. Disposing a source early while a borrow of it exists is allowed: the `Dispose()` call is visible where it stands, and the disposed flag guards every later use. But if the disposal always precedes a use of the borrow, the compiler rejects that use (spec §37.1):
+Dispose a source after the last use of its borrows. Disposing a source early while a borrow of it exists is allowed: the `Dispose()` call is visible where it stands, and the disposed flag guards every later use. But if the disposal always precedes a use of the borrow, the compiler rejects that use (spec §39.3):
 
 ```bezel
 var c := new Connection("...");
@@ -169,7 +169,7 @@ end PrintStatement;                                    // stmt disposed first, t
 
 Three facts together make this static. The source must be declared before the holder. The source is frozen while the holder lives: no `move`, no reassignment, no `acct.Dispose()`. And locals are disposed in reverse declaration order. So `acct` provably outlives `stmt`, including `stmt`'s destructor. Spec §40.1 calls this bound fully static for the source's life.
 
-The bound covers `acct` itself, not the objects its fields point at. Such a field can still be overwritten while `stmt` lives (though a value that `stmt` was given a borrow of may not be sent away in the same method, spec §39.2), so a borrow read out of it is checked at run time in the checked build, like every field borrow. One such case is caught at compile time. A local copy of a field (`var b := _w;`) is rejected at its use if the field was reassigned or explicitly disposed before the use, in the same straight run of code, with no call in between that could have moved the value out (spec §38.3, Use after a dominating field write). The same holds for a copy of that copy, and for a borrow whose value you moved into a local that has since been disposed or gone out of scope (Use after a certain end). Use the copy first, or take the value out with `move _w with …`.
+The bound covers `acct` itself, not the objects its fields point at. Such a field can still be overwritten while `stmt` lives (though a value that `stmt` was given a borrow of may not be sent away in the same method, spec §39.2), so a borrow read out of it is checked at run time in the checked build, like every field borrow. One such case is caught at compile time. A local copy of a field (`var b := _w;`) is rejected at its use if the field was reassigned or explicitly disposed before the use, in the same straight run of code, with no call in between that could have moved the value out (spec §39.3, Use after a dominating field write). The same holds for a copy of that copy, and for a borrow whose value you moved into a local that has since been disposed or gone out of scope (Use after a certain end). Use the copy first, or take the value out with `move _w with …`.
 
 The `scoped` keyword changes nothing about the field. It is the same plain back-reference, and storing a plain (non-`scoped`) parameter the way `BankAccount` does stays legal under the trust regime. A source that is itself a plain parameter of the enclosing method needs no freeze, because it already outlives every local.
 
@@ -342,7 +342,7 @@ var displayName: string := user?.Name ?? "Anonymous";   // both sides are string
 
 `a ?? b` returns `a` when it is non-null, else `b`. The right side may be `T` or `T?`, and the result is nullable exactly when the right side is: `user?.Name ?? "Anonymous"` is a `string`, while `primary ?? fallback` over two `string?`s stays `string?`. Over a left side declared non-nullable, the right side must still convert to `T` or `T?` and the result is `T`, but the right side never runs, so the compiler warns (spec §7.7; for `??=`, the warning is that the assignment never happens, spec §6.6). The declared type decides: a `string?` that flow narrowing has made non-null draws no warning, and neither does an operand whose type is an unconstrained type parameter.
 
-On ownership, `??` works whenever `a` and `b` agree: two `string`s, two borrows, or two owned values freshly produced in the operands. Two borrows need not share a source, and the result is a borrow you use while both stay live. Two named owned locals as the operands are not consumed. A named owned binding read as an operand is a borrow, so the result is a borrow merge. To coalesce two owned locals into one owned result, use an `if` expression with marked arms, `(if a <> null then move a else move b)`, or an explicit `if`/`else` with `move` transfers (Pattern B below). The marker is never written in a `??` operand (spec §36.3). So `??` is rejected only when its two sides disagree on ownership, which is the single rule this section is about. The `?.` (null-conditional) and `??=` (assign-if-null) operators follow the same principle.
+On ownership, `??` works whenever `a` and `b` agree: two `string`s, two borrows, or two owned values freshly produced in the operands. Two borrows need not share a source, and the result is a borrow you use while both stay live. Two named owned locals as the operands are not consumed. A named owned binding read as an operand is a borrow, so the result is a borrow merge. To coalesce two owned locals into one owned result, use an `if` expression with marked arms, `(if a <> null then move a else move b)`, or an explicit `if`/`else` with `move` transfers (Pattern B below). The marker is never written in a `??` operand (spec §36.4). So `??` is rejected only when its two sides disagree on ownership, which is the single rule this section is about. The `?.` (null-conditional) and `??=` (assign-if-null) operators follow the same principle.
 
 You can also fix the method without a field. All you need is for the owned fallback to be live at the point of use, so stop trying to make one `target` span the merge, and put the write inside the block where the fallback is in scope:
 
@@ -435,7 +435,7 @@ using var l := move line;         // warning-free at the producer
 yield return l;
 ```
 
-In a borrowing iterator the bare `yield return line;` also compiles, because it re-borrows the value that lives in the frame, but it leaves the must-use warning on `line`. Both spellings give the element to the enumerator's frame, so a consumer's class-element terminal accessor (`First()`, `Last()` and so on) over such an iterator draws its own warning (Guide 5 §6; spec §29.11). In an owning iterator, the bare yield instead consumes `line`. The owning return type is the announcement (a marker-free position, spec §36.5), so no marker is needed.
+In a borrowing iterator the bare `yield return line;` also compiles, because it re-borrows the value that lives in the frame, but it leaves the must-use warning on `line`. Both spellings give the element to the enumerator's frame, so a consumer's class-element terminal accessor (`First()`, `Last()` and so on) over such an iterator draws its own warning (Guide 5 §6; spec §29.11). In an owning iterator, the bare yield instead consumes `line`. The owning return type is the announcement (a marker-free position, spec §38.1), so no marker is needed.
 
 An `owned` parameter of an iterator or async method is also adopted on entry. The frame disposes it at teardown, but at a non-trivial-dispose type the must-use warning still fires at the parameter. Writing `using var r := move reader;` on the first line declares the intent and silences the warning.
 
@@ -477,7 +477,7 @@ Pass a lambda literal or a method reference, because those are the forms whose c
 
 You have already met this shape in the standard library. `IEvent<T>.Subscribe(scoped handler)` returns an owned `Subscription`, so `using var sub := button.Clicked.Subscribe(lambda(e) => …)` bounds the handler by `sub` (stdlib §6.5). `TaskScope.Spawn(scoped body)` bounds child captures by the scope (Guide 4 §4). And `ScopeGuard`'s constructor parameter is `scoped`, which is why its captures freeze (§10).
 
-Three more rules round out the section. First, the discard `_ := x;` disposes `x` now and ends the binding; it is a marker-free consume. Afterward the compiler treats `x` exactly as after an explicit `.Dispose()`. A read that the discard always precedes, of `x` or of a borrow of its value, is a compile error (spec §37.1; §3). A second `_ := x;` does nothing and draws a warning. A read after a conditional discard, where one branch consumed `x` and another still owns it, is a compile error at the merge (Guide 2 §6).
+Three more rules round out the section. First, the discard `_ := x;` disposes `x` now and ends the binding; it is a marker-free consume. Afterward the compiler treats `x` exactly as after an explicit `.Dispose()`. A read that the discard always precedes, of `x` or of a borrow of its value, is a compile error (spec §39.3; §3). A second `_ := x;` does nothing and draws a warning. A read after a conditional discard, where one branch consumed `x` and another still owns it, is a compile error at the merge (Guide 2 §6).
 
 Second, a closure may read a captured owned value but may never dispose it, reassign it or move it out. Nor may it store an owned value in any captured local: return the value instead. A callback that must consume a value takes an `owned` parameter, and a callee that must keep a callback declares the parameter `scoped` (above).
 

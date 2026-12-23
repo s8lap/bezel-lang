@@ -259,7 +259,7 @@ Half-built calls are covered the same way: a call whose argument throws disposes
 
 If cleanup itself throws during an unwind, the new exception supersedes the one in flight and propagates instead. The old one is not lost: its type, message and stack trace go into the new one's `SupersededChain`, earliest first, and the uncaught report prints that chain (spec §31.2, §31.4). So the exception you see is always the last one thrown, and the first one, usually the real cause, is in the chain.
 
-Finally, using a value after disposing it is a compile error, both on a straight line (spec §37.1) and at the merge after a conditional dispose (spec §36.3). Only a borrow of such a value is left to run time, where using it is a deterministic `DisposedAccessException` in the default checked build.
+Finally, using a value after disposing it is a compile error, both on a straight line (spec §39.3) and at the merge after a conditional dispose (spec §36.3). Only a borrow of such a value is left to run time, where using it is a deterministic `DisposedAccessException` in the default checked build.
 
 ---
 

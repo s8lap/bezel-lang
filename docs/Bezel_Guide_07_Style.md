@@ -149,7 +149,7 @@ public sealed class Ledger
 end Ledger;
 ```
 
-The worked case is `0002-http-server.md` §4.1: the root service declares `_deps` — whose store the mounted children borrow — and then `_routes`, which owns those children. `_routes` is disposed first, the children die while `_deps` is intact, and §39.1's back-reference residual (the programmer's obligation that the source outlive the object) is discharged structurally, by declaration order, with no runtime backstop. Swap the two lines and the borrow outlives its source — a residual §37.5 places on the field order, reported at disposal if at all, never at either declaration. Where the ordering carries this weight, say so in a trailing comment — the reader cannot see it, which is §3's whole test.
+The worked case is `0002-http-server.md` §4.1: the root service declares `_deps` — whose store the mounted children borrow — and then `_routes`, which owns those children. `_routes` is disposed first, the children die while `_deps` is intact, and §39.1's back-reference residual (the programmer's obligation that the source outlive the object) is discharged structurally, by declaration order, with no runtime backstop. Swap the two lines and the borrow outlives its source — a residual §39.1 places on the field order, reported at disposal if at all, never at either declaration. Where the ordering carries this weight, say so in a trailing comment — the reader cannot see it, which is §3's whole test.
 
 ---
 

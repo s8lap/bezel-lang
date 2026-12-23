@@ -3,7 +3,7 @@
 //! section: 28.3.7
 //! title: a closure that reads a captured owned choice local in a borrowing position is accepted
 //! rule: Inside a closure, a captured owned binding — an owned local or `owned` parameter of the
-//!   enclosing body — is uniformly in borrow state: reads borrow (the producers rows above)
+//!   enclosing body — is uniformly in borrow state: reads borrow (the producers rows, §36.4)
 //! cites: 28.3.7, 27.5, 28.9, 35.5
 //! expect: run
 //! output: 200 200 1400
