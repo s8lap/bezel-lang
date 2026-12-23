@@ -5873,6 +5873,15 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // (§30.6): a bare `Task` (no generic arg) is a no-value task — leave
             // T null; `Task<T>` / `OwningTask<T>` carries the element type T.
             const sema::TypeRef* taskTy = savedExpectedFT->funcReturn;
+            // fix #11198 (§14.1): the target is the CALLEE's formal, so a type
+            // parameter in it is the callee's, not one of this scope's.
+            if (calleeFormalSubstParams_ && !calleeFormalSemaSubst_.empty())
+                for (const auto& p : *calleeFormalSubstParams_)
+                    if (p.type && ctx_.resolvedType(*p.type) == savedExpectedFT) {
+                        taskTy = types_->substitute(
+                            savedExpectedFT->funcReturn, calleeFormalSemaSubst_);
+                        break;
+                    }
             asyncDeclaredTaskTy = taskTy;
             if (!taskTy->genericArgs.empty() && taskTy->genericArgs[0])
                 asyncResultElemSemaTy = taskTy->genericArgs[0];
