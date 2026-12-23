@@ -13,14 +13,14 @@
 module Conf;
 record E(Name: string, N: int);
 public class Program
-  public static method Get(i: int): Object
+  public static method Get(i: int, other: Object?): Object
     var f := $"name{i},{i}".Split(',');
     return new E(f[0], i);
   end Get;
   public static method Main()
     var total := 0;
     for var i in 1..200 do
-      var e := Program.Get(i);
+      var e := Program.Get(i, null);
       total := total + (if e is E then 1 else 0);
     end;
     Console.WriteLine(total);

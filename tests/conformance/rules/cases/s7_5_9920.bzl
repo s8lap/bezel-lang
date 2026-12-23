@@ -21,15 +21,15 @@ public class Program
     return a;
   end Get;
 
-  public static method GetNull(): ICollection<int>?
+  public static method GetNull(none: ICollection<int>?): ICollection<int>?
     Console.WriteLine("evalnull");
-    return null;
+    return none;
   end GetNull;
 
   public static method Main()
     var a: Array<int> := [7, 8, 9];
     Console.WriteLine(Get(a)?.IsReadOnly ?? true);
-    Console.WriteLine(GetNull()?.IsReadOnly ?? true);
+    Console.WriteLine(GetNull(null)?.IsReadOnly ?? true);
     const r: bool? := Get(a)?.IsReadOnly;
     Console.WriteLine(r ?? true);
   end Main;

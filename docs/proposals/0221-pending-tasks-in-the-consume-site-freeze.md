@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — 2026-12-23, with the decisions in §8; not yet in the spec |
+| **Status** | graduated-v0.371 — 2026-12-23, with the decisions in §8 (spec §28.3.9 *Pending tasks*); compiler half outstanding |
 | **Tracking issue** | none yet |
 | **Target documents** | spec §28.3.1 (K4.3, K5.1, K5.5, K6.4), §28.3.8 (*Reach*), §28.3.9 (*Frame locals*, *Field paths*), §28.3.12 (clause 5), §28.14 (one sentence), §30.1 (*Borrowed parameters, `this`, and captures are held until settlement*), §30.14 (its example of a pending frame). rationale §12.10 and the sentence that pending frames are invisible to a body-local rule. code-generation reference (the freeze entry and one rejected shape). Guide 04 (§1's abandonment paragraph). No grammar change and no standard-library change. |
 | **Written against** | spec v0.370, `origin/main` at `3c4589d43` |

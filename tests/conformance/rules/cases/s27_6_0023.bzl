@@ -12,7 +12,7 @@
 module Conf;
 
 public class Program
-  public static method Mk(): IList<int>
+  public static method Mk(): owned IList<int>
     var a: Array<int> := [1, 2, 3];
     return a;
   end Mk;

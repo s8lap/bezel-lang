@@ -2,7 +2,8 @@
 //! doc: spec
 //! section: 28.3.9
 //! title: under the report mode, a transfer of an owned result reports beside a borrow of the receiver's field
-//! rule: is reported while a live local borrow may be the transferred value or lie inside it and only the caller, or code the body does not show, decides which
+//! rule: is reported while a live local borrow, or a pending task's (§28.3.9), may be the transferred value or lie
+//!   inside it and only the caller, or code the body does not show, decides which
 //! cites: 28.3.12, 28.3.9
 //! expect: warn
 //! flags: --report-trust-admissions

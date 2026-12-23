@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | accepted — stage 1 graduated v0.243 (ruled 2026-08-11; stage 2 stays on the shelf, gated on the first real selector want per Q2; [proposal 0222](0222-static-results-borrow-from-their-arguments.md), accepted 2026-12-23, replaces stage 2 with an unmarked form when it graduates) |
+| **Status** | graduated-v0.243 — stage 1 (ruled 2026-08-11; stage 2 replaced at v0.371 by the unmarked form of [proposal 0222](0222-static-results-borrow-from-their-arguments.md)) |
 | **Tracking issue** | [#3054](https://github.com/s8lap/bezel-lang/issues/3054) |
 | **Target module(s)** | Stage 1 (cheap, immediate): spec §28.3 (*Factory methods and sourceless returns* — diagnostic text only), rationale §5.7 (the cliff recorded). Stage 2 (gated): spec §28.3 (a `sourced` return announcement: caller-side classification row, callee-side admission), §22.1/§25 return-slot syntax, Appendix A (the return-slot productions), Appendix C.3; rationale §5.7 (the lift recorded). No stdlib signature changes in either stage. |
 | **Written against** | spec/stdlib v0.241 |

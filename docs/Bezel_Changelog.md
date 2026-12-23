@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.370 — December 2026**
+**Companion to the Bezel Language Specification, v0.371 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17007,3 +17007,42 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Rule corpus: no case stated the old rule. New, unclassified: `s28_7_0014`–`0032` and `s28_3_9_0128`. The manifest had missed v0.369's cases and is regenerated with them. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380). Spec §28.7 gains a block.
+
+### v0.371 changelog (v0.370 → v0.371)
+
+**A static method without `owned` lends from its arguments (2026-12-23).** [Proposal 0222](proposals/0222-static-results-borrow-from-their-arguments.md), which replaces stage 2 of [proposal 0088](proposals/0088-concrete-static-selectors.md). ([#3054](https://github.com/s8lap/bezel-lang/issues/3054).) Until now `static method Longer(a: Item, b: Item): Item` was rejected at its declaration, although the same body compiled as a generic method and as a lambda.
+
+- **The rule** (spec §28.3.6, rewritten; the announcement table's rows 4, 7 and 8; K1.5; the *Any call* row; Appendix C.3). A static method or operator with an unmarked class or interface result lends it. The result borrows from what each plain argument contributes. The declaration is rejected only where no plain parameter can contribute, and a body that returns a new object, or a borrow of a local or of an `owned` parameter, is rejected at the return.
+- **Values that hold borrows** (spec §9.7, §28.3.8). A static method may return a span, or a record or choice that holds a borrow, over its plain parameters, and the result carries the same sources. `Trim(s: Span<int>): Span<int>` is admitted. Static storage may be returned the same way.
+- **Interface members** (spec §11.8, §28.3.6 clause 4). A method that implements a static interface member is read by the member's row.
+- **Function values** (spec §27.1.1, §27.6). A value or a reference whose result is lent is not usable where the target's return is mint-announcing.
+- **Move-only arguments** (spec §28.3.5). One contributes the borrows it carries whether or not the parameter is spelled `owned`.
+
+**A value may not be transferred while a task started over it may still be running (2026-12-23).** [Proposal 0221](proposals/0221-pending-tasks-in-the-consume-site-freeze.md). Until now `using var t := Show(a); using var s := Domain.Spawn(Serve, move a);` compiled, and the two domains could use `a` at the same time.
+
+- **Pending tasks** (spec §28.3.9, a new rule; K4.3, K5.1, K5.5, K6.4; §28.3.8 *Reach*; §28.3.12 clause 5; §28.14; §30.1; §30.14; Appendix C). A task that the body starts counts as a live local borrow at a transfer until it has certainly settled: by an `await`, a completed `Wait()` or read of `Result`, either of these on a `Task.WhenAll` over it, a `Task.WhenEach` loop that runs to its end, or a completed `Join()` of its `TaskScope`. A `move` into a local and a store into an unfrozen owned field stay admitted, and so do a disposal and an overwrite.
+- **What is not seen:** a task that a callee starts and abandons, and the other shapes the rule lists. They stay under the frame-held clause (K4.3).
+
+**An arm of an expression-form `case` takes no type from the position of the `case` (2026-12-23).** ([#11171](https://github.com/s8lap/bezel-lang/issues/11171).) Spec §19.2 now says so, as §20 does for an `if` expression: a collection literal, the `new()` shorthand and a bare case construction are errors as an arm.
+
+- **Kernel.** Both rules are derivations: 0222 from K2.4, 0221 from K2.2, K5.1 and K6.4. No axiom is added. Body locality: local.
+
+**Documents touched.** Spec as listed. Rationale §5.7, §5.31, §12.10. Code-generation reference §4.3, §4.6, §7.2, the rejected shapes and the pins (v0.371). Guide 01 §4, Guide 04 §2, the Tour. The guides' and the Tour's pins are unchanged.
+
+**Migration.**
+
+  Newly accepted: static methods and operators that return a borrow of a plain parameter, or a value that holds one. A method made generic only to be accepted may drop the type parameter. The generic form still counts fewer arguments.
+
+  Newly rejected, static results: a function value or method reference with a lent result at a slot whose return is `IEnumerable<T>`, a `Task` or another mint-announcing type. Return the interface from the lambda through a fresh frame, or type the slot at the concrete collection. Also a use of a result beyond a move-only argument whose borrows it may carry, and a witness that returns a parameter its interface member does not count.
+
+  Newly rejected, tasks: a transfer of a value that a task started in the same body borrows, before the task has settled. Await the task first, give it the value (`owned`), or store the value first and start the task from its new holder. A transfer that stays in the domain is rejected too.
+
+  Newly rejected, `case`: an arm that needs a type from outside. Name the type in the arm, or use the statement form.
+
+  Behaviour: none. The checks change no generated code.
+
+  Spec-ahead-of-impl: both rules, and the `case` arm (#3054, #11171).
+
+  Rule corpus: `s28_3_0001`, `s28_3_6_9715`, `s9_7_0019` and `s9_7_0021` stated the old return rule and are changed. Seventeen cases declared a static method that no revision admitted, or one that hid the rule under test, and are repaired. New, unclassified: `s28_3_9_0129`–`0161`, `s28_3_6_0001`–`0016`, `s19_2_0371`–`0374`, `s27_1_1_0371` and `s27_6_0371`. The manifest and the coverage matrix are regenerated.
+
+  Doc-example corpus: not regenerated (#1380).

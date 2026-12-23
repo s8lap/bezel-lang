@@ -1,14 +1,11 @@
 //! case: s9_7_0021
 //! doc: spec
 //! section: 9.7
-//! title: a Box<T> return carrying a plain parameter's borrow is rejected at Wrap<Item>
-//! rule: Over `record Pair(Item: Item)` and `record Box<T>(V: T)`: `static method
-//!   Wrap<T>(a: T): Box<T> => new Box<T>(a);` is admitted at the declaration
-//!   and at `Wrap<int>`, and rejected at `Wrap<Item>` by the return bullet,
-//!   its return carrying a borrow of a plain parameter
+//! title: a Box<T> return carrying a plain parameter's borrow is admitted at Wrap<Item>
+//! rule: A borrow-bearing record may be returned only when every borrow it carries has a source the
+//!   caller re-establishes at the call site
 //! cites: 9.7, 3.6
-//! expect: reject
-//! diagnostic: plain parameter
+//! expect: accept
 //! issue: 5649
 module Conf;
 

@@ -17,11 +17,11 @@ module Conf;
 import System.Serialization;
 
 public class Program
-  static method Get(k: int): SerializationException?
-    return null;
+  static method Get(e: SerializationException?): SerializationException?
+    return e;
   end Get;
   public static method Main()
-    var e := Get(0);
+    var e := Get(null);
     var o: long? := e?.Offset;
     var l: int? := e?.Line;
     Console.WriteLine(o = null);

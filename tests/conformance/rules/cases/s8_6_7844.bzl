@@ -10,7 +10,7 @@ module Conf;
 public record V(X: int) end V;
 
 public class Program
-  public static method Make(n: int): Object
+  public static method Make(n: int, other: Object?): Object
     var v := new V(n);
     var o: Object := v;
     if v = o then
@@ -24,7 +24,7 @@ public class Program
   public static method Main(): int
     var t := 0;
     for var j in 0 ..< 200 do
-      var r := Make(j);
+      var r := Make(j, null);
       if r is V then
         t := t + 1;
       end if;
