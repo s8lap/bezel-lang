@@ -21255,6 +21255,23 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // it a perfectly good ordering that Math simply has no arm for.
             // Filed as its own defect; an inaccurate diagnostic would be a poor
             // trade for an assertion failure.
+            // ⚠ The DEAD "abstract template" pass — the same gate the
+            // `?.` call arm uses (LlvmBackend_Calls2.cpp's #6903 pattern), and
+            // load-bearing for the same reason. Sema resolves a generic
+            // method's body ONCE, at its declaration, so the operand names
+            // the bare, UNRESOLVED type parameter in EVERY codegen pass over
+            // this arm — including the dead, never-invoked template body
+            // every generic method's `emitFunctionBody` also compiles so its
+            // own IR verifies (§14.2 / #817). In that dead pass no
+            // comparator is reachable (the parameter is unresolved), and the
+            // message below would be a FALSE claim ("exposes no `CompareTo`
+            // reachable from here") about a body that never runs: the LIVE
+            // clone resolves the parameter to the concrete type and
+            // dispatches the comparison through it (§5.1's
+            // type-parameter-to-bound conversion; fix #10991). So the dead
+            // pass returns null WITHOUT a diagnostic, and the live copy's
+            // answer is the program's.
+            if (emittingGenericTemplateBody_) return true;
             ctx_.diagnostics().report(
                 Severity::Error, call.span.begin,
                 "`Math." + std::string(m) +

@@ -33500,20 +33500,42 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // of OPERANDS. This flag records that it has, so the
                         // check after the arm asks the question only where no
                         // arm has.
+                        // The T the bound is judged at: the WRITTEN type
+                        // argument when there is one (§14.5 *Explicit lists
+                        // are all-or-nothing*), else the OPERAND's own type.
+                        // The arm is entered by that T, not by the operand's
+                        // kind: a TYPE-PARAMETER operand (the enclosing body's
+                        // own `Q`) has no declaration, and the WRITTEN T is
+                        // the class the operand converts to at its argument
+                        // conversion site (§5.1's type-parameter-to-bound
+                        // conversion; §14.2 rule 6) — `Math.Min<Own>(a, b)` in
+                        // a body whose `Q` is bounded by `Own` (fix #10991).
+                        //
+                        // And a WRITTEN class T over a PRIMITIVE operand is
+                        // now judged at that T as well: §14.5's explicit list
+                        // BINDS T, so each argument converts to the written
+                        // T at its argument conversion site (§22.6), and an
+                        // `int` does not convert to a class — so
+                        // `Math.Min<Own>(1, 2)` is REFUSED, where the base
+                        // accepted it, ignored the written T and computed
+                        // `Math.Min(1, 2)` (a silent wrong answer; the theme
+                        // of #10967). The argument-conversion check below is
+                        // the one that reports it.
+                        const TypeRef* mathT = mathWitnessT(argTy);
                         bool mathClassArmAnswered = false;
                         if (argTy)
                             if (!timeProbe && !guidProbe &&
-                                argTy->kind == TypeRef::Kind::Named &&
-                                argTy->declaration &&
-                                (argTy->declaration->kind ==
+                                mathT && mathT->kind == TypeRef::Kind::Named &&
+                                mathT->declaration &&
+                                (mathT->declaration->kind ==
                                      ast::TypeDeclKind::Record ||
-                                 argTy->declaration->kind ==
+                                 mathT->declaration->kind ==
                                      ast::TypeDeclKind::Enum ||
                                  // #1148: a CLASS that implements IComparable<T>
                                  // (§14.2 / stdlib §2.2). Type the result as T
                                  // so member access on the returned borrow
                                  // resolves to the class's fields/methods.
-                                 argTy->declaration->kind ==
+                                 mathT->declaration->kind ==
                                      ast::TypeDeclKind::Class ||
                                  // fix #2782 (stdlib §2.2, spec §14.2, v0.240):
                                  // an INTERFACE argument was omitted here, so
@@ -33533,7 +33555,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                  // resolve. An annotated `var t: IFoo := …`
                                  // masked it, which is why the codegen half
                                  // alone was not enough.
-                                 argTy->declaration->kind ==
+                                 mathT->declaration->kind ==
                                      ast::TypeDeclKind::Interface)) {
                                 mathClassArmAnswered = true;
                                 // #1215 / §14.2: nullable types do not satisfy
@@ -33890,6 +33912,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                         boundT->declaration &&
                                         boundT->declaration->kind ==
                                             ast::TypeDeclKind::Interface &&
+                                        // fix #10991: the operand may be a
+                                        // TYPE PARAMETER (the enclosing
+                                        // body's own `Q`), which has no
+                                        // declaration at all — so this
+                                        // test reads it only when there IS
+                                        // one.
+                                        argTy->declaration &&
                                         (argTy->declaration->kind ==
                                              ast::TypeDeclKind::Record ||
                                          argTy->declaration->kind ==
