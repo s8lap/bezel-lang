@@ -1356,7 +1356,20 @@ private:
     // base method's (same arity, same parameter types after generic subst)?
     // Used to pick the correct overload among several same-name base members
     // before validating an override. Non-reporting.
-    bool overrideParamsMatch(MethodSymbol* derived, MethodSymbol* base);
+    //
+    // `viaWidening`, when given, answers whether the match needed §12.1's
+    // `T` -> `T?` widening of some parameter.
+    bool overrideParamsMatch(MethodSymbol* derived, MethodSymbol* base,
+                             bool* viaWidening = nullptr);
+
+    // §12.1: the member of `bases` (same-name base members, most-derived
+    // first) that `derived` is checked against: the nearest declaration its
+    // signature matches. A declaration that a nearer `override` in `bases`
+    // already overrides is no candidate ("an override matches against the
+    // nearest overridden declaration"). With no match, the nearest member of
+    // the same parameter count, for the diagnostic. Non-reporting.
+    MemberSymbol* overriddenMemberFor(MethodSymbol* derived,
+                                      const std::vector<MemberSymbol*>& bases);
 
     // Slice S15: §12.2 forbids a derived class from reusing a base
     // CLASS member's name except to override a virtual/abstract base

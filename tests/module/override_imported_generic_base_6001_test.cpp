@@ -126,4 +126,27 @@ BEZEL_TEST(module_override_imported_generic_base_6001,
     BEZEL_EXPECT_EQ(r.out, std::string("8\n"));
 }
 
+// #6701 (§12.1, v0.368): an imported base's two overloads of one parameter
+// count are told apart by their parameter types; both overrides were compared
+// with the first one.
+BEZEL_TEST(module_override_imported_overloads_6701,
+           each_override_matches_its_own_overload_spec_12_1) {
+    auto r = build6001x(
+        "module LibX; "
+        "public class B "
+        "public virtual method R(a: int): int => 1; "
+        "public virtual method R(a: string): int => 2; "
+        "public method Use(): int => this.R(5) * 100 + this.R(\"s\"); end B;",
+        "module AppY; import LibX; "
+        "class D: B public override method R(a: int): int => 23; "
+        "public override method R(a: string): int => 24; end D; "
+        "class P public static method Main(): int "
+        "  using var d := new D(); Console.WriteLine(d.Use()); "
+        "  return 0; end Main; end P;");
+    BEZEL_EXPECT_TRUE(r.libBuilt);
+    BEZEL_EXPECT_TRUE(r.appCompiled);
+    BEZEL_EXPECT_EQ(r.code, 0);
+    BEZEL_EXPECT_EQ(r.out, std::string("2324\n"));
+}
+
 }  // namespace bezel::module
