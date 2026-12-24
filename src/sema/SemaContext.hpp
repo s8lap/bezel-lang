@@ -1428,6 +1428,20 @@ public:
             : ast::Visibility::Private;
     }
 
+    // The visibility of an imported property's or indexer's getter (§13.6), which an
+    // override of the member is compared with (§12.1, v0.376). `None` when the
+    // metadata has none.
+    void setImportedPropertyGetterVisibility(const Symbol* m,
+                                             ast::Visibility v) {
+        importedPropertyGetterVisibility_[m] = v;
+    }
+    ast::Visibility importedPropertyGetterVisibility(const Symbol* m) const {
+        auto it = importedPropertyGetterVisibility_.find(m);
+        return it != importedPropertyGetterVisibility_.end()
+            ? it->second
+            : ast::Visibility::None;
+    }
+
     // fix #2478 (§9.2/§22.8): whether an imported Property member is declared
     // in AUTO form (a real instance-storage member, §9.2) — MetaMember::
     // isAutoProperty (see its field comment in ModuleMetadata.hpp for the
@@ -1914,6 +1928,9 @@ private:
     // MetaMember::setterVisibility.
     std::unordered_map<const Symbol*, ast::Visibility>
         importedPropertySetterVisibility_;
+    // MetaMember::getterVisibility (§13.6).
+    std::unordered_map<const Symbol*, ast::Visibility>
+        importedPropertyGetterVisibility_;
     // fix #2478 (§9.2/§22.8): imported property AUTO-storage classification,
     // from MetaMember::isAutoProperty.
     std::unordered_map<const Symbol*, bool> importedPropertyIsAutoStorage_;

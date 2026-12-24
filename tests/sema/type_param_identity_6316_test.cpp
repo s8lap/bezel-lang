@@ -29,7 +29,7 @@ BEZEL_TEST(type_param_identity_6316, abstract_indexer_value_bare_other_parameter
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -53,7 +53,7 @@ BEZEL_TEST(type_param_identity_6316, abstract_indexer_value_nested_other_paramet
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<P, Array<Q>?>
   public constructor() end constructor;
@@ -77,7 +77,7 @@ BEZEL_TEST(type_param_identity_6316, abstract_indexer_key_and_value_wrong_reject
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -101,7 +101,7 @@ BEZEL_TEST(type_param_identity_6316, abstract_property_value_other_parameter_rej
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property Val: W;
+  public abstract readonly property Val: W;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -125,7 +125,7 @@ BEZEL_TEST(type_param_identity_6316, abstract_indexer_value_through_chain_reject
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<X, Y>
   public constructor() end constructor;
@@ -176,7 +176,7 @@ BEZEL_TEST(type_param_identity_6316, abstract_property_value_swapped_chain_rejec
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property Val: W;
+  public abstract readonly property Val: W;
 end B2;
 public abstract class D<X, Y>: B2<Y, X>
   public constructor() end constructor;
@@ -307,7 +307,7 @@ public class Box<Z>
 end Box;
 public abstract class B3
   public constructor() end constructor;
-  public abstract property Val: Box<Exception>?;
+  public abstract readonly property Val: Box<Exception>?;
 end B3;
 public class E<U>: B3
   public constructor() end constructor;
@@ -363,7 +363,7 @@ BEZEL_TEST(type_param_identity_6316, virtual_chain_override_value_rejected_spec_
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<X, Y>
   public constructor() end constructor;
@@ -391,7 +391,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a01_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -416,7 +416,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a02_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<P, Array<Q>?>
   public constructor() end constructor;
@@ -441,7 +441,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a04_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<X, Y>
   public constructor() end constructor;
@@ -469,7 +469,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a05_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<Y, X>
   public constructor() end constructor;
@@ -497,7 +497,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a06_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<K, W>: B2<W, K>
   public constructor() end constructor;
@@ -522,7 +522,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a07_spec_12_1_11_2) {
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: int]: T;
+  public abstract readonly property [i: int]: T;
 end B;
 public class E<T>: B<Array<T>?>
   public constructor() end constructor;
@@ -547,7 +547,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a08_spec_12_1_11_2) {
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property Val: T;
+  public abstract readonly property Val: T;
 end B;
 public class E<T>: B<T>
   public constructor() end constructor;
@@ -597,7 +597,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a22_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property Val: W;
+  public abstract readonly property Val: W;
 end B2;
 public abstract class D<X, Y>: B2<X, Y>
   public constructor() end constructor;
@@ -628,7 +628,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a27_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property Val: W;
+  public abstract readonly property Val: W;
 end B2;
 public abstract class D<X, Y>: B2<Y, X>
   public constructor() end constructor;
@@ -764,7 +764,7 @@ public class Box<Z>
 end Box;
 public abstract class B3
   public constructor() end constructor;
-  public abstract property Val: Box<Exception>?;
+  public abstract readonly property Val: Box<Exception>?;
 end B3;
 public class E<U>: B3
   public constructor() end constructor;
@@ -855,7 +855,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a40_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<X, Y>
   public constructor() end constructor;
@@ -884,7 +884,7 @@ BEZEL_TEST(type_param_identity_6316, accepted_a41_spec_12_1_11_2) {
 module M;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<Y, X>
   public constructor() end constructor;

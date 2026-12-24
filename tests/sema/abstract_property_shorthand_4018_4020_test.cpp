@@ -77,7 +77,7 @@ BEZEL_TEST(sema_abstract_property_shorthand_4018_4020,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseAP4018 "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "  public constructor() end constructor; "
         "end BaseAP4018; "
         "class DAP4018 : BaseAP4018 "
@@ -101,7 +101,7 @@ BEZEL_TEST(sema_abstract_property_shorthand_4018_4020,
     auto r = runAot(
         "module M; "
         "public abstract class BaseAP4018Ctrl "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "  public property Extra: string; "
         "  public constructor() end constructor; "
         "end BaseAP4018Ctrl; "
@@ -140,7 +140,7 @@ BEZEL_TEST(sema_abstract_property_shorthand_4018_4020,
     auto r = runAot(
         "module M; "
         "class Base4020 "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "end Base4020; "
         "class C "
         "  public static method Main(): int "
@@ -191,7 +191,7 @@ BEZEL_TEST(sema_abstract_property_shorthand_4018_4020,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "abstract class Base4020Ok "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "end Base4020Ok; "
         "class D4020Ok : Base4020Ok "
         "  public override property Name: string => \"impl\"; "
@@ -215,7 +215,7 @@ BEZEL_TEST(sema_abstract_property_shorthand_4018_4020,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "abstract class Root4020 "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "end Root4020; "
         "class Mid4020 : Root4020 "
         "  public override property Name: string => \"mid\"; "
@@ -244,7 +244,7 @@ BEZEL_TEST(sema_abstract_property_shorthand_4018_4020,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BasePure4018 "
-        "  public pure abstract property Name: string; "
+        "  public pure abstract readonly property Name: string; "
         "end BasePure4018; "
         "class DPure4018 : BasePure4018 "
         "  public pure override property Name: string => \"pure\"; "

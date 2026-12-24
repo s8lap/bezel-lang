@@ -2691,8 +2691,10 @@ void Emitter::patchConcreteDerivedGenericBaseVtables() {
             // Resolve the most-derived implementation exactly as buildVtable
             // does, so this asks about the accessor that IS in the slot.
             sema::PropertySymbol* impl =
-                vs.prop->isIndexer ? classIndexerMatching(ts, vs.prop)
-                                   : classPropertyByName(ts, vs.prop->name);
+                vs.prop->isIndexer
+                    ? classIndexerMatching(ts, vs.prop, slotAccessor(vs.isSet))
+                    : classPropertyByName(ts, vs.prop->name,
+                                          slotAccessor(vs.isSet));
             if (!impl || !impl->parent) continue;
             llvm::Function* canon = templateAccessorFn(impl, vs.isSet);
             if (!canon) continue;

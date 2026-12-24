@@ -35,7 +35,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_bare_other_parameter_rejec
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<U>
   public constructor() end constructor;
@@ -54,7 +54,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_nested_other_parameter_rej
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<Array<U>>
   public constructor() end constructor;
@@ -73,7 +73,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_function_key_swapped_rejec
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<(U) -> V>
   public constructor() end constructor;
@@ -95,7 +95,7 @@ public class Box<Z>
 end Box;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<Box<U>>
   public constructor() end constructor;
@@ -114,7 +114,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_nullable_other_parameter_r
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<U?>
   public constructor() end constructor;
@@ -244,7 +244,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_same_parameter_accepted_sp
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<U>
   public constructor() end constructor;
@@ -270,7 +270,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_nested_same_parameter_acce
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class G<U, V>: B<Array<U>>
   public constructor() end constructor;
@@ -296,7 +296,7 @@ BEZEL_TEST(type_param_identity_6315, abstract_indexer_renamed_chain_accepted_spe
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public abstract class D<X>: B<X>
   public constructor() end constructor;

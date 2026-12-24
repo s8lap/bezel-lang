@@ -92,7 +92,7 @@ BEZEL_TEST(property_accessor_types_510, abstract_enum_property_via_base_method) 
         "module M; "
         "enum Color Red, Green, Blue; end Color; "
         "abstract class Shape "
-        "  public abstract property Hue: Color; "
+        "  public abstract readonly property Hue: Color; "
         "  public method HueInt(): int => int(Hue); "
         "end Shape; "
         "class Circle : Shape "
@@ -114,7 +114,7 @@ BEZEL_TEST(property_accessor_types_510, abstract_enum_property_via_base_ref) {
         "module M; "
         "enum Status Pending, Active, Closed; end Status; "
         "abstract class Item "
-        "  public abstract property State: Status; "
+        "  public abstract readonly property State: Status; "
         "end Item; "
         "class ActiveItem : Item "
         "  public override property State: Status => Status.Active; "
@@ -186,7 +186,7 @@ BEZEL_TEST(property_accessor_types_510, virtual_nullable_int_property_has_value)
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property MaybeVal: int?; "
+        "  public abstract readonly property MaybeVal: int?; "
         "end Base; "
         "class ValueReturner : Base "
         "  public override property MaybeVal: int? => 42; "
@@ -210,7 +210,7 @@ BEZEL_TEST(property_accessor_types_510, virtual_nullable_int_property_returns_nu
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property MaybeVal: int?; "
+        "  public abstract readonly property MaybeVal: int?; "
         "end Base; "
         "class NullReturner : Base "
         "  public override property MaybeVal: int? => null; "
@@ -235,7 +235,7 @@ BEZEL_TEST(property_accessor_types_510, virtual_nullable_bool_property_true) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property Flag: bool?; "
+        "  public abstract readonly property Flag: bool?; "
         "end Base; "
         "class TrueReturner : Base "
         "  public override property Flag: bool? => true; "
@@ -259,7 +259,7 @@ BEZEL_TEST(property_accessor_types_510, virtual_nullable_bool_property_null) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property Flag: bool?; "
+        "  public abstract readonly property Flag: bool?; "
         "end Base; "
         "class NullReturner : Base "
         "  public override property Flag: bool? => null; "
@@ -309,7 +309,7 @@ BEZEL_TEST(property_accessor_types_510, control_abstract_string_property) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "end Base; "
         "class Child : Base public override property Name: string => \"ok\"; "
         "  destructor end destructor; end Child; "

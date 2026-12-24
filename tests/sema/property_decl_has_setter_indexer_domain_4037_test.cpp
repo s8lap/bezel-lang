@@ -50,7 +50,7 @@ BEZEL_TEST(sema_property_decl_has_setter_indexer_domain_4037,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseIdx4037 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end BaseIdx4037; "
         "class DerivedIdx4037 : BaseIdx4037 "
         "  private _v: int := 42; "
@@ -78,7 +78,7 @@ BEZEL_TEST(sema_property_decl_has_setter_indexer_domain_4037,
     auto r = runAot(
         "module M; "
         "public abstract class BaseIdxSet4037 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end BaseIdxSet4037; "
         "class DerivedIdxSet4037 : BaseIdxSet4037 "
         "  private _v: int := 42; "
@@ -108,7 +108,7 @@ BEZEL_TEST(sema_property_decl_has_setter_indexer_domain_4037,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseNamed4037 "
-        "  public abstract property Val: int; "
+        "  public abstract readonly property Val: int; "
         "end BaseNamed4037; "
         "class DerivedNamed4037 : BaseNamed4037 "
         "  private _v: int := 7; "
@@ -134,7 +134,7 @@ BEZEL_TEST(sema_property_decl_has_setter_indexer_domain_4037,
     auto r = runAot(
         "module M; "
         "public abstract class BaseNamedSet4037 "
-        "  public abstract property Val: int; "
+        "  public abstract readonly property Val: int; "
         "end BaseNamedSet4037; "
         "class DerivedNamedSet4037 : BaseNamedSet4037 "
         "  private _v: int := 7; "

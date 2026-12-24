@@ -233,7 +233,7 @@ BEZEL_TEST(xmod_override_signature_2386,
     writeSource2386(aSrc.path,
                     "module ImportedAbstractPropLib2386T2; "
                     "public abstract class AbsPropBase2386T2 "
-                    "  public abstract property Val: int; "
+                    "  public abstract readonly property Val: int; "
                     "end AbsPropBase2386T2;");
     BEZEL_EXPECT_TRUE(compileToObj2386(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
@@ -344,7 +344,7 @@ BEZEL_TEST(xmod_override_signature_2386,
     std::string bSrc =
         "module LocalProp2386T5; "
         "public abstract class AbsPropBaseLocal2386T5 "
-        "  public abstract property Val: int; "
+        "  public abstract readonly property Val: int; "
         "end AbsPropBaseLocal2386T5; "
         "public class BadPropOverrideLocal2386T5: AbsPropBaseLocal2386T5 "
         "  private _s: string := \"x\"; "
@@ -400,7 +400,7 @@ BEZEL_TEST(xmod_override_signature_2386,
     int r = compileImportAndRun2386(
         "module ImportedAbstractPropLib2386T7; "
         "public abstract class AbsPropBase2386T7 "
-        "  public abstract property Val: int; "
+        "  public abstract readonly property Val: int; "
         "end AbsPropBase2386T7;",
         "module AppPropOverride2386T7; import ImportedAbstractPropLib2386T7; "
         "public class GoodPropOverride2386T7: AbsPropBase2386T7 "

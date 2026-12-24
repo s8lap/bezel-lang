@@ -52,7 +52,7 @@ public abstract class AbsG<T>: IEnumerator<long>
     _i := _i + 1;
     return _i <= 4;
   end MoveNext;
-  public abstract property Current: long;
+  public abstract readonly property Current: long;
 end AbsG;
 public class Mid: AbsG<string>
   public constructor() end constructor;
@@ -108,7 +108,7 @@ public abstract class AbsG<T>: IEnumerator<string>
     _i := _i + 1;
     return _i <= 3;
   end MoveNext;
-  public abstract property Current: string;
+  public abstract readonly property Current: string;
 end AbsG;
 public class Mid: AbsG<string>
   public constructor(t: string) base(t); end constructor;

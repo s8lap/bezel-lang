@@ -139,7 +139,7 @@ const char* kDirectPropertyLoop =
 const char* kVirtualClassPropertyLoop =
     "module M; "
     "public abstract class Base4952 "
-    "  public abstract property Tag: string; "
+    "  public abstract readonly property Tag: string; "
     "end Base4952; "
     "public class Leaf4952: Base4952 "
     "  private _v: int; "

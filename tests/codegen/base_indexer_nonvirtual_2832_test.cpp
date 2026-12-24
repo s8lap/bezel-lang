@@ -296,7 +296,7 @@ BEZEL_TEST(codegen_base_indexer_nonvirtual_2832,
            abstract_base_indexer_via_base_is_rejected_12_5) {
     auto r = runAot(
         "module M; "
-        "abstract class AB public abstract property [i: int]: int; end AB; "
+        "abstract class AB public abstract readonly property [i: int]: int; end AB; "
         "class AD: AB "
         "  public override property [i: int]: int => i + 200; "
         "  public method ViaBase(i: int): int => base[i]; "

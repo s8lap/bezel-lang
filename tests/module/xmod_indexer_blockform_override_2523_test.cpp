@@ -301,7 +301,7 @@ BEZEL_TEST(xmod_indexer_blockform_override_2523,
     writeSource2523(aSrc.path,
                     "module ShorthandIdxLib2523T4; "
                     "public abstract class AbsShorthandIdxBase2523T4 "
-                    "  public abstract property [i: int]: int; "
+                    "  public abstract readonly property [i: int]: int; "
                     "end AbsShorthandIdxBase2523T4;");
     BEZEL_EXPECT_TRUE(compileToObj2523(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;
@@ -351,7 +351,7 @@ BEZEL_TEST(xmod_indexer_blockform_override_2523,
     writeSource2523(aSrc.path,
                     "module ShorthandIdxLib2523T5; "
                     "public abstract class AbsShorthandIdxBase2523T5 "
-                    "  public abstract property [i: int]: int; "
+                    "  public abstract readonly property [i: int]: int; "
                     "end AbsShorthandIdxBase2523T5;");
     BEZEL_EXPECT_TRUE(compileToObj2523(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;

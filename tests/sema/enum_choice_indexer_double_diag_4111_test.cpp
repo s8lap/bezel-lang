@@ -165,7 +165,7 @@ BEZEL_TEST(enum_choice_indexer_double_diag_4111,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "abstract class GridBase4111 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end GridBase4111; "
         "class GridImpl4111 : GridBase4111 "
         "  public override property [i: int]: int => 9; "

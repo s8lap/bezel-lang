@@ -2318,95 +2318,20 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             // already names as the predicate's invariant).
             for (auto mod : m.modifiers)
                 if (mod == "abstract") { out.isAutoProperty = false; break; }
-            // fix #2400 (§23/§2.8.2/§2.8.3 rule 4): mirror
-            // LlvmBackend_impl.hpp's propertyHasSetter exactly. That codegen
-            // helper only ever operates on a LOCAL decl (the same `pd`
-            // available here, in the same translation unit as the export),
-            // so its logic is duplicated at export time rather than shared
-            // across the module/codegen boundary. See hasSetter's field
-            // comment in ModuleMetadata.hpp for why an importer cannot
-            // recover this from `modifiers` alone.
-            if (pd->bodyKind == ast::PropertyBodyKind::Expression) {
-                out.hasSetter = false;
-            } else if (pd->bodyKind == ast::PropertyBodyKind::Auto) {
-                out.hasSetter = true;
-                for (auto mod : pd->modifiers)
-                    if (mod == "readonly") { out.hasSetter = false; break; }
-                // fix #2939 follow-on wave-1-regression (§12.5/§23.1/§9.2,
-                // v0.240): mirror `propertyDeclHasSetter`'s abstract
-                // exclusion. An abstract Auto-bodied property
-                // (`public abstract property X: T;`) is implicitly get-only
-                // by §12.5 — "abstract on a member declares it without a
-                // body" — so it has no setter. Without this exclusion the
-                // wire bit answers `true` and the imported-base half of
-                // `checkPropertyOverrideSignatureMatch` (the
-                // `TypeResolution_Checks.cpp` override-match check at the
-                // imported branch) spuriously demanded a setter on the
-                // derived side, falsely rejecting the canonical
-                // `abstract property X: T;` + `public override property
-                // X: T => 7;` idiom across the module boundary. The
-                // correction stanza that lived at the override check
-                // (the `baseAbstract && isAutoShorthand` correction) used
-                // `isAutoProperty` (now correctly false for abstract after
-                // #2939) as its proxy; the wire bit itself is the single
-                // source of truth, so the correction becomes a no-op.
-                for (auto mod : pd->modifiers)
-                    if (mod == "abstract") { out.hasSetter = false; break; }
-            } else {
-                out.hasSetter = false;
-                for (const auto& a : pd->accessors)
-                    if (a.isSet) { out.hasSetter = true; break; }
-            }
-            // fix #2461 (§22.3/§23, v0.236): mirror
-            // ExprTypecheck_Calls.cpp's propertyDeclIsSetOnly predicate's
-            // INVERSE exactly — that LOCAL read-of-write-only gate returns
-            // true (write-only) iff Block bodyKind with a `set` arm but no
-            // `get` arm, so hasGetter is its negation on the getter axis:
-            // Expression/Auto bodyKinds always have a getter (the former's
-            // body IS the getter; the latter is backed by compiler storage
-            // with a synthesized get), and a Block bodyKind has a getter iff
-            // any accessor is a `get` arm. Computed here (export time) rather
-            // than shared across the module/codegen boundary because, like
-            // hasSetter above, the importer never reconstructs an
-            // ast::PropertyDecl to derive this from. Applied to BOTH
-            // properties and indexers (an indexer may also be write-only — a
-            // `set`-only indexer block — and §22.3's copy-in/getter rule
-            // applies to an indexer slot ref/out target identically, per
-            // checkRefOutPropertyOperand's IndexExpr path).
-            if (pd->bodyKind == ast::PropertyBodyKind::Expression) {
-                out.hasGetter = true;
-            } else if (pd->bodyKind == ast::PropertyBodyKind::Auto) {
-                out.hasGetter = true;
-            } else {
-                out.hasGetter = false;
-                for (const auto& a : pd->accessors)
-                    if (!a.isSet) { out.hasGetter = true; break; }
-            }
-            // fix #2415 (§13.6/§23.3/§2.8.2 clause 1/§2.8.3 rule 4): mirror
-            // ExprTypecheck.cpp's local `:=`-assignment-target `sv`
-            // computation exactly (and checkRefOutPropertyOperand's ref/out
-            // mirror of the same logic) — an accessor-level visibility
-            // override (`pd->accessors[i].visibility` for a block property,
-            // `pd->autoAccessorVis` for the `private set;` auto-property
-            // shorthand, §13.6) wins when present; otherwise the setter
-            // inherits the property's own declared visibility. Computed
-            // here (export time) rather than shared across the
-            // module/codegen boundary because, like hasSetter above, the
-            // importer never reconstructs an ast::PropertyDecl to read this
-            // from. Only meaningful when out.hasSetter is true; harmless
-            // (ignored on read) otherwise.
-            ast::Visibility sv = pd->visibility;
-            if (pd->bodyKind == ast::PropertyBodyKind::Block) {
-                for (const auto& a : pd->accessors)
-                    if (a.isSet && a.visibility != ast::Visibility::None) {
-                        sv = a.visibility;
-                        break;
-                    }
-            } else if (pd->bodyKind == ast::PropertyBodyKind::Auto &&
-                       pd->hasAutoAccessorVis && pd->autoAccessorIsSet) {
-                sv = pd->autoAccessorVis;
-            }
-            out.setterVisibility = toMetaVisibility(sv, inInterface);
+            // §12.5, §13.6, §23.3.
+            const sema::PropertyAccessorShape shape =
+                sema::propertyAccessorShape(*pd);
+            out.hasSetter = shape.hasSetter;
+            out.hasGetter = shape.hasGetter;
+            // fix #2415 (§13.6/§23.3/§2.8.2 clause 1/§2.8.3 rule 4): the
+            // setter's EFFECTIVE visibility (the accessor override when
+            // present, else the property's own declared visibility) — the
+            // already-resolved value, so the exporter and the local
+            // same-module check agree by construction.
+            out.setterVisibility = toMetaVisibility(shape.setterVisibility,
+                                                    inInterface);
+            out.getterVisibility = toMetaVisibility(shape.getterVisibility,
+                                                    inInterface);
             // fix #3618 (§22.15 / §2.8.2 / §2.8.3 rule 4): whether this
             // Property's GETTER ACCESSOR is declared `pure get` (§22.15 "Purity
             // attaches to the getter"). Computed exactly as the LOCAL predicate
@@ -2432,12 +2357,7 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             // fix #5209 (§23.3, v0.313): carry `set(owned)` so the importer's
             // caller-side unbound-temporary disposal (§28.3) skips a setter
             // that takes the value over. See MetaMember::setterTakesOwned.
-            out.setterTakesOwned = false;
-            for (const auto& a : pd->accessors)
-                if (a.isSet && a.setterParamMod == "owned") {
-                    out.setterTakesOwned = true;
-                    break;
-                }
+            out.setterTakesOwned = shape.setterTakesOwned;
             // §14.1 / §23 / §23.1 / §23.3 / §23.4 / §2.5 / §2.8.2 /
             // §2.8.3 rule 4 (fix #2893, v0.240): export the FULL
             // PropertyDecl source text (from the visibility/modifier

@@ -894,6 +894,12 @@ struct MetaMember {
     // hasSetter's own missing-scalar default is `false` rather than `true`.
     MetaVisibility setterVisibility = MetaVisibility::Public;
 
+    // The visibility of a property's or an indexer's getter: its own where it has
+    // one, and otherwise the member's (§13.6). An importer compares an override's
+    // getter with it, and one that the override cannot see is no override target
+    // (§12.1, v0.376). Unused for other kinds of members.
+    MetaVisibility getterVisibility = MetaVisibility::None;
+
     // §9.2 / §22.8 (fix #2478, additive within v7 — same shape as hasSetter/
     // setterVisibility above): for a Property member, whether it is declared
     // in AUTO form (`property X: T := v;` / `property X: T;` — backing

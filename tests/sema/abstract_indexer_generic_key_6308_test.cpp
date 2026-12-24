@@ -27,7 +27,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, concrete_key_implements_abstract_g
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class E: B<int>
   public constructor() end constructor;
@@ -53,7 +53,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, multi_parameter_generic_key_accept
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T, j: int]: int;
+  public abstract readonly property [i: T, j: int]: int;
 end B;
 public class E: B<int>
   public constructor() end constructor;
@@ -79,7 +79,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, three_level_chain_generic_key_acce
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public abstract class D<T>: B<T>
   public constructor() end constructor;
@@ -108,7 +108,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, swapped_type_arguments_key_is_seco
 module M;
 public abstract class B<X, Y>
   public constructor() end constructor;
-  public abstract property [i: Y]: int;
+  public abstract readonly property [i: Y]: int;
 end B;
 public class E: B<string, int>
   public constructor() end constructor;
@@ -159,7 +159,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, candidate_in_generic_ancestor_acce
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public abstract class N<U>: B<U>
   public constructor() end constructor;
@@ -188,7 +188,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, wrong_key_type_direct_base_rejecte
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class E: B<int>
   public constructor() end constructor;
@@ -212,7 +212,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, wrong_key_type_reverse_rejected_sp
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public class E: B<string>
   public constructor() end constructor;
@@ -235,7 +235,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, multi_parameter_second_key_mismatc
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T, j: int]: int;
+  public abstract readonly property [i: T, j: int]: int;
 end B;
 public class E: B<int>
   public constructor() end constructor;
@@ -258,7 +258,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, wrong_key_through_three_level_chai
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public abstract class D<T>: B<T>
   public constructor() end constructor;
@@ -307,7 +307,7 @@ BEZEL_TEST(abstract_indexer_generic_key_6308, candidate_in_generic_ancestor_key_
 module M;
 public abstract class B<T>
   public constructor() end constructor;
-  public abstract property [i: T]: int;
+  public abstract readonly property [i: T]: int;
 end B;
 public abstract class N<U>: B<U>
   public constructor() end constructor;

@@ -44,7 +44,7 @@ const char* const kAbsEn =
     "    _i := _i + 1;\n"
     "    return _i <= 4;\n"
     "  end MoveNext;\n"
-    "  public abstract property Current: int;\n"
+    "  public abstract readonly property Current: int;\n"
     "end AbsEn;\n";
 
 // `Sum Count view-for-in direct-for-in`, over the view and the source itself.

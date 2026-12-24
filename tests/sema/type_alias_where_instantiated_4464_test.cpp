@@ -481,7 +481,7 @@ module A;
 type Nl<T> := T?;
 public abstract class B<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B;
 public class E<P, Q>: B<P, Nl<int>>
   public constructor() end constructor;
@@ -508,7 +508,7 @@ module A;
 type Nl<T> := T?;
 public abstract class B<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B;
 public class E<P, Q>: B<P, Nl<int>>
   public constructor() end constructor;

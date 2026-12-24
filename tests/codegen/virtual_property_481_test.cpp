@@ -64,7 +64,7 @@ BEZEL_TEST(codegen_bug481, abstract_property_via_base_method) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "  public method GetName(): string => Name; "
         "end Base; "
         "class Child : Base public override property Name: string => \"ChildName\"; "
@@ -84,7 +84,7 @@ BEZEL_TEST(codegen_bug481, abstract_property_via_base_reference_int) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class Base "
-        "  public abstract property Code: int; "
+        "  public abstract readonly property Code: int; "
         "end Base; "
         "class Child : Base public override property Code: int => 42; "
         "  destructor end destructor; end Child; "
@@ -290,7 +290,7 @@ BEZEL_TEST(codegen_bug481, interface_property_via_abstract_base) {
         // interface_property_int above).
         "interface ISized readonly property Size: int; end ISized; "
         "abstract class Shape : ISized "
-        "  public abstract property Size: int; "
+        "  public abstract readonly property Size: int; "
         "end Shape; "
         "class Tile : Shape "
         "  public override property Size: int => 16; "

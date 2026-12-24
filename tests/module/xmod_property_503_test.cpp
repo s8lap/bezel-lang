@@ -478,7 +478,7 @@ BEZEL_TEST(xmod_property_503, abstract_property_dispatch_through_base_spec_12_23
     writeSource(aSrc.path,
         "module ShapeLib; "
         "public abstract class Shape "
-        "  public abstract property Area: int; "
+        "  public abstract readonly property Area: int; "
         "  destructor end destructor; "
         "end Shape;");
     writeSource(bSrc.path,

@@ -182,7 +182,7 @@ BEZEL_TEST(xmod_override_accessor_presence_2390,
     writeSource2390(aSrc.path,
                     "module ImportedGetOnlyLib2390T1; "
                     "public abstract class AbsGetOnlyBase2390T1 "
-                    "  public abstract property Val: int; "
+                    "  public abstract readonly property Val: int; "
                     "end AbsGetOnlyBase2390T1;");
     BEZEL_EXPECT_TRUE(compileToObj2390(aSrc.path, aObj.path));
     if (!std::ifstream(aObj.path).good()) return;  // toolchain unavailable
@@ -223,7 +223,7 @@ BEZEL_TEST(xmod_override_accessor_presence_2390,
     std::string bSrc =
         "module LocalGetOnly2390T2; "
         "public abstract class AbsGetOnlyBaseLocal2390T2 "
-        "  public abstract property Val: int; "
+        "  public abstract readonly property Val: int; "
         "end AbsGetOnlyBaseLocal2390T2; "
         "public class BadSetterOverrideLocal2390T2: AbsGetOnlyBaseLocal2390T2 "
         "  private _n: int := 0; "
@@ -304,7 +304,7 @@ BEZEL_TEST(xmod_override_accessor_presence_2390,
     int r = compileImportAndRun2390(
         "module ImportedGetOnlyLib2390T4; "
         "public abstract class AbsGetOnlyBase2390T4 "
-        "  public abstract property Val: int; "
+        "  public abstract readonly property Val: int; "
         "end AbsGetOnlyBase2390T4;",
         "module AppCorrectGetOnly2390T4; import ImportedGetOnlyLib2390T4; "
         "public class GoodGetOnlyOverride2390T4: AbsGetOnlyBase2390T4 "

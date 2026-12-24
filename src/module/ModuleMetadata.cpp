@@ -341,6 +341,8 @@ void hashMember(std::uint64_t& h, const MetaMember& m) {
     // loosening it) changes the cross-module contract, so it must fold
     // into the semantic hash the same way hasSetter does above.
     hashByte(h, static_cast<std::uint8_t>(m.setterVisibility));
+    // The getter's visibility decides which accessors an override declares (§12.1).
+    hashByte(h, static_cast<std::uint8_t>(m.getterVisibility));
     // fix #2478 (§9.2/§22.8): isAutoProperty is part of a Property's
     // signature identity for LAYOUT purposes — a library changing a
     // property from auto-storage form to computed form (or vice versa)
@@ -856,7 +858,8 @@ MetaMember::MetaMember(const MetaMember& o)
       propertyBodyText(o.propertyBodyText),
       erasedBodyUse(o.erasedBodyUse),  // fix #11040
       isPure(o.isPure), hasSetter(o.hasSetter),
-      setterVisibility(o.setterVisibility), isAutoProperty(o.isAutoProperty),
+      setterVisibility(o.setterVisibility),
+      getterVisibility(o.getterVisibility), isAutoProperty(o.isAutoProperty),
       hasGetter(o.hasGetter), isEventStatic(o.isEventStatic),
       isEventAsync(o.isEventAsync), isPositional(o.isPositional),
       posParamBodyRef(o.posParamBodyRef),
@@ -896,6 +899,7 @@ MetaMember& MetaMember::operator=(const MetaMember& o) {
         erasedBodyUse = o.erasedBodyUse;  // fix #11040
         isPure = o.isPure; hasSetter = o.hasSetter;
         setterVisibility = o.setterVisibility;
+        getterVisibility = o.getterVisibility;
         isAutoProperty = o.isAutoProperty; hasGetter = o.hasGetter;
         isEventStatic = o.isEventStatic; isEventAsync = o.isEventAsync;
         isPositional = o.isPositional;
@@ -945,6 +949,7 @@ bool MetaMember::operator==(const MetaMember& o) const {
            // setter's effective visibility is part of the Property's
            // signature identity — see the hashMember comment above.
            setterVisibility == o.setterVisibility &&
+           getterVisibility == o.getterVisibility &&
            // fix #2478 (§9.2/§22.8): auto vs. computed form is part of the
            // Property's signature identity for layout purposes — see the
            // hashMember comment above.
@@ -1342,6 +1347,8 @@ void emitMember(llvm::BitstreamWriter& w, const MetaMember& m) {
         // ModuleMetadata.hpp). A pre-fix reader reads `false` — the pre-fix
         // shape, which is what an artifact written before this fix carries.
         m.isVtableSlotOnly ? 1u : 0u,
+        // 25th: the getter's visibility (§13.6).
+        static_cast<std::uint64_t>(m.getterVisibility),
     };
     w.EmitRecord(REC_SCALARS, sc);
     emitString(w, m.name);
@@ -2395,6 +2402,9 @@ bool readMemberBody(Reader& r, MetaMember& m) {
     // member is not a slot placeholder), which is exactly what an artifact
     // written before this fix carries.
     m.isVtableSlotOnly = sc.size() >= 24 && sc[23] != 0;
+    m.getterVisibility = sc.size() >= 25
+        ? static_cast<MetaVisibility>(sc[24])
+        : MetaVisibility::None;
     if (!expectString(r, m.name)) return false;
     if (!readStringList(r, m.modifiers)) return false;
     if (!readType(r, m.type)) return false;

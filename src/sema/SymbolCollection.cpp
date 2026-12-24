@@ -1439,6 +1439,73 @@ bool isAbstractPropertyShorthand(const ast::PropertyDecl& p) {
     return false;
 }
 
+PropertyAccessorShape propertyAccessorShape(const ast::PropertyDecl& p) {
+    PropertyAccessorShape s;
+    switch (p.bodyKind) {
+        case ast::PropertyBodyKind::Expression:
+            s.hasGetter = true;
+            s.getterVisibility = p.visibility;
+            break;
+        case ast::PropertyBodyKind::Block: {
+            // The first arm of a kind that has a visibility decides it, as at
+            // the check of an assignment.
+            s.getterVisibility = p.visibility;
+            s.setterVisibility = p.visibility;
+            bool getterVisFixed = false;
+            bool setterVisFixed = false;
+            for (const auto& a : p.accessors) {
+                if (a.isSet) {
+                    s.hasSetter = true;
+                    if (!setterVisFixed &&
+                        a.visibility != ast::Visibility::None) {
+                        s.setterVisibility = a.visibility;
+                        setterVisFixed = true;
+                    }
+                    if (a.setterParamMod == "owned") s.setterTakesOwned = true;
+                } else {
+                    s.hasGetter = true;
+                    if (!getterVisFixed &&
+                        a.visibility != ast::Visibility::None) {
+                        s.getterVisibility = a.visibility;
+                        getterVisFixed = true;
+                    }
+                }
+            }
+            break;
+        }
+        case ast::PropertyBodyKind::Auto:
+            // §23.1, and §12.5 for the short form of an abstract member.
+            s.hasGetter = true;
+            s.getterVisibility = p.visibility;
+            for (auto mod : p.modifiers)
+                if (mod == "readonly") return s;
+            s.hasSetter = true;
+            s.setterVisibility = p.visibility;
+            if (p.hasAutoAccessorVis) {
+                // `property X: int private set := 0;` (§13.6)
+                if (p.autoAccessorIsSet) s.setterVisibility = p.autoAccessorVis;
+                else s.getterVisibility = p.autoAccessorVis;
+            }
+            break;
+    }
+    return s;
+}
+
+PropertyAccessorShape propertyAccessorShape(const PropertySymbol* ps,
+                                             const SemaContext& ctx) {
+    // SEAM-ACCESSOR: an imported property has no declaration (§2.8.2); its shape is
+    // read from the metadata below.
+    if (const auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl))
+        return propertyAccessorShape(*pd);
+    PropertyAccessorShape s;
+    s.hasGetter = ctx.importedPropertyHasGetter(ps);
+    s.hasSetter = ctx.importedPropertyHasSetter(ps);
+    s.getterVisibility = ctx.importedPropertyGetterVisibility(ps);
+    s.setterVisibility = ctx.importedPropertySetterVisibility(ps);
+    s.setterTakesOwned = ps->setterTakesOwned;
+    return s;
+}
+
 bool hasAstAutoPropertyDecl(const Symbol* m) {
     auto* ps = dynamic_cast<const PropertySymbol*>(m);
     if (!ps || ps->isIndexer) return false;

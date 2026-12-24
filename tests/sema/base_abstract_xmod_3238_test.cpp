@@ -205,8 +205,8 @@ bool has3238(const std::string& hay, const std::string& needle) {
 const char* kLib3238 =
     "module M3238; "
     "public abstract class Base3238 "
-    "  public abstract property P3238: int; "
-    "  public abstract property [i: int]: int; "
+    "  public abstract readonly property P3238: int; "
+    "  public abstract readonly property [i: int]: int; "
     "end Base3238; ";
 
 // T1 — IMPORTED `base.P` on imported abstract property must emit the
@@ -274,7 +274,7 @@ const char* kT3App3238 =
 const char* kT4Local3238 =
     "module M3238t4; "
     "abstract class B "
-    "  public abstract property P: int; "
+    "  public abstract readonly property P: int; "
     "end B; "
     "class D: B "
     "  public override property P: int => 7; "

@@ -2093,7 +2093,7 @@ void Emitter::declareVtables() {
                     continue;
                 }
                 sema::PropertySymbol* impl =
-                    classPropertyByName(ts, ip->name);
+                    classPropertyByName(ts, ip->name, SlotAccessor::Getter);
                 llvm::Constant* getFp =
                     llvm::ConstantPointerNull::get(ptrTy());
                 if (impl)
@@ -2110,9 +2110,13 @@ void Emitter::declareVtables() {
                 if (propertyHasSetter(ip)) {
                     llvm::Constant* setFp =
                         llvm::ConstantPointerNull::get(ptrTy());
-                    if (impl)
+                    // An override may leave out a setter it cannot see, and the
+                    // base class's setter then fills the slot (§12.1, v0.376).
+                    if (sema::PropertySymbol* setImpl =
+                            classPropertyByName(ts, ip->name,
+                                                SlotAccessor::Setter))
                         if (llvm::Function* acc = ensurePropertyAccessorFn(
-                                ts, impl, /*isSet=*/true))
+                                ts, setImpl, /*isSet=*/true))
                             setFp = llvm::cast<llvm::Constant>(acc);
                     itabElems.push_back(setFp);
                 }
@@ -2404,10 +2408,15 @@ void Emitter::declareVtables() {
                 // #1080: classPropertyByName skips indexers, so an indexer slot
                 // resolves its implementation via classIndexerMatching (by index
                 // signature, so an overloaded indexer fills its own slot).
+                // Each accessor is resolved by itself: an override leaves out one
+                // it cannot see, and the base class's own code continues to
+                // reach the base accessor (§12.1, v0.376).
                 sema::PropertySymbol* impl =
                     vs.prop->isIndexer
-                        ? classIndexerMatching(ts, vs.prop)
-                        : classPropertyByName(ts, vs.prop->name);
+                        ? classIndexerMatching(ts, vs.prop,
+                                               slotAccessor(vs.isSet))
+                        : classPropertyByName(ts, vs.prop->name,
+                                              slotAccessor(vs.isSet));
                 if (impl) {
                     // #1080: an indexer slot carries the INDEXER accessor (its
                     // signature has the index params), not the plain
@@ -4407,7 +4416,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         // of an indexer is left null too.
         if (vs.prop && !vs.prop->isIndexer) {
             const sema::PropertySymbol* impl =
-                classPropertyByName(ts, vs.prop->name);
+                classPropertyByName(ts, vs.prop->name, slotAccessor(vs.isSet));
             const auto& exportedFns = vs.isSet ? importedPropSetterDirectFns_
                                                : importedPropGetterDirectFns_;
             auto exported = exportedFns.find(impl);
@@ -4826,8 +4835,11 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 // Resolve the most-derived implementation exactly as buildVtable
                 // does, so this asks about the accessor that IS in the slot.
                 sema::PropertySymbol* impl =
-                    vs.prop->isIndexer ? classIndexerMatching(ts, vs.prop)
-                                       : classPropertyByName(ts, vs.prop->name);
+                    vs.prop->isIndexer
+                        ? classIndexerMatching(ts, vs.prop,
+                                               slotAccessor(vs.isSet))
+                        : classPropertyByName(ts, vs.prop->name,
+                                              slotAccessor(vs.isSet));
                 if (!impl || !impl->parent) continue;
                 llvm::Function* canon =
                     templateAccessorFn(impl, vs.isSet);
@@ -11939,40 +11951,7 @@ bool Emitter::indexerCandidateWireable(const sema::PropertySymbol* ps) const {
 // shape on any write attempt. The real hasSetter bit (computed at EXPORT
 // time from the actual PropertyDecl shape) has no such ambiguity.
 bool Emitter::propertyHasSetter(const sema::PropertySymbol* ps) {
-    auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
-    if (!pd) return ctx_.importedPropertyHasSetter(ps);
-    if (pd->bodyKind == ast::PropertyBodyKind::Expression) return false;
-    if (pd->bodyKind == ast::PropertyBodyKind::Auto) {
-        // Auto-property: read-write unless readonly OR abstract. (Auto-
-        // properties are not virtual unless on an interface, but interfaces
-        // don't carry an Auto body — they use the abstract/block form —
-        // so this branch is effectively for completeness.) An abstract
-        // auto-property (`public abstract property X: T;`) is implicitly
-        // get-only by §12.5 — "abstract on a member declares it without
-        // a body" — so it has no setter to dispatch through. The wire
-        // bit (`MetaMember::hasSetter` at ModuleMetadataBuilder.cpp)
-        // already carries this exclusion — added in this commit so the
-        // LOCAL path and the IMPORTED path answer identically, the same
-        // symmetric guarantee #2478's body already documents for
-        // `isAutoProperty`. Without the symmetric local exclusion the
-        // vtable layout for a class hierarchy with an abstract auto-
-        // property DIVERGES between the local-compile and the
-        // import-this-base path — the local path leaves a setter slot
-        // allocated (and the override in the derived class inserts a
-        // setter-named override-key mirroring the slot), the imported
-        // path doesn't, and the override's `propSetSlot_[ps] = ...`
-        // ends up indexing into the imported-class's vt at the wrong
-        // offset — the #3190 abstract-root case.
-        for (auto mod : pd->modifiers)
-            if (mod == "readonly") return false;
-        for (auto mod : pd->modifiers)
-            if (mod == "abstract") return false;
-        return true;
-    }
-    // Block form: a set accessor present.
-    for (const auto& a : pd->accessors)
-        if (a.isSet) return true;
-    return false;
+    return sema::propertyAccessorShape(ps, ctx_).hasSetter;
 }
 
 // fix #3119 (spec §8.5, v0.252; stdlib §2.13 rule 1 + rule 2): the module
@@ -12349,8 +12328,20 @@ std::string Emitter::spec85NameOnlyDefaultSpelling(const sema::TypeSymbol* ts) c
                : std::string(ts->name);
 }
 
+// Does `ps` declare `accessor`? (§12.1, §12.5)
+static bool declaresAccessor(const sema::PropertySymbol* ps,
+                             SlotAccessor accessor,
+                             const sema::SemaContext& ctx) {
+    if (accessor == SlotAccessor::Any) return true;
+    const sema::PropertyAccessorShape shape =
+        sema::propertyAccessorShape(ps, ctx);
+    return accessor == SlotAccessor::Setter ? shape.hasSetter
+                                            : shape.hasGetter;
+}
+
 sema::PropertySymbol* Emitter::classPropertyByName(const sema::TypeSymbol* cls,
-                                                   std::string_view name) {
+                                                   std::string_view name,
+                                                   SlotAccessor accessor) {
     for (const sema::TypeSymbol* t = cls; t;) {
         for (sema::Symbol* m : t->members) {
             auto* ps = dynamic_cast<sema::PropertySymbol*>(m);
@@ -12358,7 +12349,7 @@ sema::PropertySymbol* Emitter::classPropertyByName(const sema::TypeSymbol* cls,
             bool isStatic = false;
             for (auto mod : ps->modifiers)
                 if (mod == "static") { isStatic = true; break; }
-            if (!isStatic) return ps;
+            if (!isStatic && declaresAccessor(ps, accessor, ctx_)) return ps;
         }
         t = symbol_queries::baseClassOf(t);
     }
@@ -12790,7 +12781,8 @@ std::string Emitter::indexerSlotKey(const sema::PropertySymbol* ps,
 // §12.5 / TypeResolution_Checks.cpp's `ifaceIndexerObligations` loop,
 // which is scoped to `curIsIface` only).
 sema::PropertySymbol* Emitter::classIndexerMatching(const sema::TypeSymbol* cls,
-                                                    const sema::PropertySymbol* proto) {
+                                                    const sema::PropertySymbol* proto,
+                                                    SlotAccessor accessor) {
     if (!proto) return nullptr;
     const std::string want = indexerSlotKey(proto);
     for (const sema::TypeSymbol* t = cls; t;) {
@@ -12802,6 +12794,7 @@ sema::PropertySymbol* Emitter::classIndexerMatching(const sema::TypeSymbol* cls,
                 if (mod == "static") { isStatic = true; break; }
             if (isStatic || indexerSlotKey(ps) != want) continue;
             if (!indexerCandidateWireable(ps)) continue;  // keep searching up
+            if (!declaresAccessor(ps, accessor, ctx_)) continue;
             return ps;
         }
         t = symbol_queries::baseClassOf(t);

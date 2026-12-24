@@ -45,7 +45,7 @@ BEZEL_TEST(sema_base_abstract_property_2838,
     auto r = parseSemaAll(
         "module M; "
         "abstract class B "
-        "  public abstract property P: int; "
+        "  public abstract readonly property P: int; "
         "end B; "
         "class D: B "
         "  public override property P: int => 7; "
@@ -84,7 +84,7 @@ BEZEL_TEST(sema_base_abstract_property_2838,
     auto r = parseSemaAll(
         "module M; "
         "abstract class B "
-        "  public abstract property P: int; "
+        "  public abstract readonly property P: int; "
         "end B; "
         "class D: B "
         "  public override property P: int => 12; "

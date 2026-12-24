@@ -1386,6 +1386,7 @@ struct Loader {
                 // to read `pd->accessors[i].visibility` from at the
                 // cross-module assignment site.
                 propSetterVisibility_[p] = fromMetaVisibility(mm.setterVisibility);
+                propGetterVisibility_[p] = fromMetaVisibility(mm.getterVisibility);
                 // fix #2478 (§9.2/§22.8): MetaMember::isAutoProperty,
                 // published to ctx.importedPropertyIsAutoStorage() below —
                 // whether this Property is a real instance-storage member
@@ -1501,6 +1502,7 @@ struct Loader {
                 // comment in ModuleMetadata.hpp ("Ignored for every kind but
                 // Property/Indexer").
                 propSetterVisibility_[p] = fromMetaVisibility(mm.setterVisibility);
+                propGetterVisibility_[p] = fromMetaVisibility(mm.getterVisibility);
                 // fix #2478's bit: an indexer is never "auto" (the exporter's
                 // own `out.isAutoProperty` computation excludes
                 // `prop->isIndexer` unconditionally), so this is always
@@ -1625,6 +1627,9 @@ struct Loader {
     // ctx.setImportedPropertySetterVisibility() below.
     std::unordered_map<const sema::MemberSymbol*, ast::Visibility>
         propSetterVisibility_;
+    // The same for the getter, from MetaMember::getterVisibility (§12.1).
+    std::unordered_map<const sema::MemberSymbol*, ast::Visibility>
+        propGetterVisibility_;
     // fix #2478 (§9.2/§22.8): imported property AUTO-storage classification,
     // from MetaMember::isAutoProperty — published to
     // ctx.setImportedPropertyIsAutoStorage() below.
@@ -7909,6 +7914,8 @@ static void loadMetadataPass2(
     // module boundary the same way it already does locally.
     for (auto& [m, sv] : loader.propSetterVisibility_)
         ctx.setImportedPropertySetterVisibility(m, sv);
+    for (auto& [m, gv] : loader.propGetterVisibility_)
+        ctx.setImportedPropertyGetterVisibility(m, gv);
     // fix #2478 (§9.2/§22.8): publish imported property AUTO-storage
     // classification so collectInstanceStorage/collectRecordStorage's
     // isAutoPropertyStorageSymbol fallback (sema/Symbol.hpp) can lay out an

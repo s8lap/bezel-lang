@@ -58,7 +58,7 @@ const char* const kHeader =
     "    _i := _i + 1;\n"
     "    return _i <= 4;\n"
     "  end MoveNext;\n"
-    "  public abstract property Current: int;\n"
+    "  public abstract readonly property Current: int;\n"
     "  destructor\n"
     "    Counts.freed := Counts.freed + 1;\n"
     "  end destructor;\n"

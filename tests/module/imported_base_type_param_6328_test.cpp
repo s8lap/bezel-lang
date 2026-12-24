@@ -43,8 +43,8 @@ const char* kLib6328 =
     "module Lib6328;\n"
     "public abstract class B6328<K, W>\n"
     "  public constructor() end constructor;\n"
-    "  public abstract property V: W;\n"
-    "  public abstract property [i: K]: W;\n"
+    "  public abstract readonly property V: W;\n"
+    "  public abstract readonly property [i: K]: W;\n"
     "end B6328;\n";
 
 // The BASE DECLARATION spells its value type through a generic alias.
@@ -53,7 +53,7 @@ const char* kLib6328Alias =
     "type Id<T> := T;\n"
     "public abstract class B6328A<K, W>\n"
     "  public constructor() end constructor;\n"
-    "  public abstract property V: Id<W>;\n"
+    "  public abstract readonly property V: Id<W>;\n"
     "end B6328A;\n";
 
 // An INDIRECT imported generic base: `B6328C<A>: B6328A<A, A>`, so an app
@@ -63,7 +63,7 @@ const char* kLib6328Chain =
     "type Id<T> := T;\n"
     "public abstract class B6328CB<A, W>\n"
     "  public constructor() end constructor;\n"
-    "  public abstract property V: Id<W>;\n"
+    "  public abstract readonly property V: Id<W>;\n"
     "end B6328CB;\n"
     "public abstract class B6328C<A>: B6328CB<A, A>\n"
     "  public constructor() end constructor;\n"
@@ -75,7 +75,7 @@ const char* kLib6328Builtin =
     "module Lib6328B;\n"
     "public abstract class B6328B<K>\n"
     "  public constructor() end constructor;\n"
-    "  public abstract property V: Object?;\n"
+    "  public abstract readonly property V: Object?;\n"
     "end B6328B;\n";
 
 struct TempFile6328 {

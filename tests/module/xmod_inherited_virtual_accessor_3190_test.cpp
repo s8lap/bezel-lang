@@ -439,7 +439,7 @@ BEZEL_TEST(xmod_inherited_virtual_accessor_3190,
            two_level_imported_chain_abstract_root_12_5) {
     const std::string body =
         "public abstract class AAbs3190 "
-        "  public abstract property P: int; "
+        "  public abstract readonly property P: int; "
         "  public virtual property [i: int]: int => i + 1000; "
         "end AAbs3190; "
         "public class BMid3190: AAbs3190 "

@@ -18,9 +18,14 @@
 // produced 0 — codegen's `base`-bypass branch (lowerVirtualPropertyGet
 // / -Set's `baseQualified` decline, paired with the static accessor-body
 // path) found no body on the abstract base and zero-init'd. Reject here.
+//
+// fix #11266 (§12.5, v0.376): the abstract property shorthand declares a `get`
+// AND a `set`, so the declaration here spells the READ-ONLY form
+// (`abstract readonly property`) — the only form the get-only override may
+// override (§12.1).
 
 module M;
-abstract class B public abstract property P: int; end B;
+abstract class B public abstract readonly property P: int; end B;
 class D: B
   public override property P: int => 7;
   public method ViaBaseProp(): int

@@ -70,7 +70,7 @@ const char* kIssueRepro =
     "    _i := _i + 1; "
     "    return _i <= 3; "
     "  end MoveNext; "
-    "  public abstract property Current: string; "
+    "  public abstract readonly property Current: string; "
     "end AbsG; "
     "public class Mid: AbsG<string> "
     "  public constructor(t: string) base(t); end constructor; "

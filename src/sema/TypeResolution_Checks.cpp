@@ -8865,59 +8865,117 @@ void Resolver::checkOverrideSignatureMatch(MemberSymbol* derivedSym,
     }
 }
 
-// #1614 / §12.1: does a property/indexer declaration have a setter? Mirrors
-// codegen's Emitter::propertyHasSetter (LlvmBackend_impl.hpp) for the
-// concrete case, with one semantic refinement for the override-match: an
-// abstract Auto-shorthand property (`abstract property Name: T;`) declares a
-// single abstract getter (get-only) — the conventional reading of the §12.5
-// shorthand. (Codegen's predicate reports a spurious setter for such a
-// declaration because the Auto body has no `readonly`; that allocates an
-// empty setter vtable slot, which is harmless — an abstract class is never
-// instantiated and an abstract get-only property is never assigned. The
-// override check must use the semantic accessor shape, not the spurious slot,
-// or it would reject the common `abstract property P: T;` / `override
-// property P: T => e;` idiom.) An expression-bodied property is get-only; a
-// concrete auto-property is read-write unless `readonly`; a block-body
-// property has a setter iff it declares a `set` arm.
+// Does a property or an indexer declaration have a setter (§12.5, §23.3)?
 static bool propertyDeclHasSetter(const ast::PropertyDecl* pd) {
     if (!pd) return false;
-    if (pd->bodyKind == ast::PropertyBodyKind::Expression) return false;
-    if (pd->bodyKind == ast::PropertyBodyKind::Block) {
-        for (const auto& a : pd->accessors)
-            if (a.isSet) return true;
-        return false;
+    return propertyAccessorShape(*pd).hasSetter;
+}
+
+// Does a property or an indexer declaration have a getter (§12.5, §23.3)?
+static bool propertyDeclHasGetter(const ast::PropertyDecl* pd) {
+    if (!pd) return false;
+    return propertyAccessorShape(*pd).hasGetter;
+}
+
+// How a diagnostic spells an accessor's visibility (§13.1, §13.6).
+static const char* accessorVisibilityName(ast::Visibility v) {
+    switch (v) {
+        case ast::Visibility::Public: return "`public`";
+        case ast::Visibility::Protected: return "`protected`";
+        case ast::Visibility::Internal: return "`internal`";
+        case ast::Visibility::Private: return "`private`";
+        case ast::Visibility::None: return "unspecified";
     }
-    // Auto body. NOTE (#4037, LANE_RULES §6): replaces the prior inline
-    // modifier scan with a call to the shared `isAbstractPropertyShorthand`
-    // (sema/Symbol.hpp). After the #4037 fix to that predicate (removing the
-    // `p.isIndexer` guard), it is set-equal to the prior inline scan on the
-    // NAMED-property domain and also correct on the INDEXER domain (abstract
-    // auto-indexers are now correctly identified as shorthand/get-only). The
-    // abstract-indexer rows in the #4037 and #4100 regression tests pin the
-    // expected outcomes on both domains.
-    if (isAbstractPropertyShorthand(*pd)) return false;  // §12.5 shorthand
-    for (auto mod : pd->modifiers)
-        if (mod == "readonly") return false;
+    return "unspecified";
+}
+
+// §12.1 (v0.376): is a member or an accessor that `declaring` declares at
+// `visibility` visible at the declaration site of the class `at`, which derives
+// from it? `internal` reaches the declaring module (§13.4), and `private` reaches
+// between two classes one of which encloses the other (§11.6).
+static bool memberVisibleAtClass(const SemaContext& ctx,
+                                 const TypeSymbol* declaring,
+                                 ast::Visibility visibility,
+                                 const TypeSymbol* at) {
+    switch (visibility) {
+        case ast::Visibility::Public:
+        case ast::Visibility::None:
+        case ast::Visibility::Protected:
+            return true;
+        case ast::Visibility::Internal:
+            return !ctx.isImported(declaring);
+        case ast::Visibility::Private:
+            return isNestedWithin(at, declaring) ||
+                   isNestedWithin(declaring, at);
+    }
     return true;
 }
 
-// #2549 / §11.2 / §23.3 / §2.8.2 clause 1 / §2.8.3 rule 4
-// (v0.236): symmetric inverse of propertyDeclHasSetter — does the
-// property/indexer declaration have a getter? An expression-bodied property's
-// body IS the getter; an Auto-bodied property has the synthesized getter; a
-// Block-bodied property has a getter iff it declares a `get` arm. (The §12.5
-// abstract-shorthand refinement from propertyDeclHasSetter is irrelevant on
-// the getter axis: an abstract Auto-shorthand property still DECLARES a
-// getter, just no body to fill it — the iface-side getter-presence question
-// is satisfied even for an abstract read-write obligation.)
-static bool propertyDeclHasGetter(const ast::PropertyDecl* pd) {
-    if (!pd) return false;
-    if (pd->bodyKind == ast::PropertyBodyKind::Expression) return true;
-    if (pd->bodyKind == ast::PropertyBodyKind::Auto) return true;
-    // Block body: has a getter iff any accessor is a `get` arm.
-    for (const auto& a : pd->accessors)
-        if (!a.isSet) return true;
-    return false;
+// `shape` with its setter's form read at the type arguments of a base clause
+// (§12.1, v0.376): `substituted` is the member's type after the substitution. At a
+// value or a runtime-managed type the `owned` of `set(owned)` is erased (§36.2
+// clause 3), so `set` overrides it there.
+static PropertyAccessorShape accessorShapeAt(PropertyAccessorShape shape,
+                                             const TypeRef* substituted) {
+    if (shape.setterTakesOwned && substituted &&
+        !isObjectRootClass(substituted) &&
+        ownedMarkerErasedAtSubstitutedType(substituted))
+        shape.setterTakesOwned = false;
+    return shape;
+}
+
+// The declarations that override one abstract property or indexer, from a class up
+// to the abstract declaration: the accessors that they declare together, and the
+// first override, which is the one nearest to the abstract declaration. An override
+// leaves out an accessor it cannot see (§12.1, v0.376), so one declaration alone
+// does not say which accessors have a body.
+struct OverridingAccessors {
+    PropertyAccessorShape declared;
+    const PropertySymbol* first = nullptr;
+
+    // Called from the class upwards, so the last call names the first override.
+    void add(const PropertySymbol* ps, SemaContext& ctx) {
+        const PropertyAccessorShape shape = propertyAccessorShape(ps, ctx);
+        declared.hasGetter |= shape.hasGetter;
+        declared.hasSetter |= shape.hasSetter;
+        first = ps;
+    }
+};
+
+// §12.5 (v0.376): a concrete class must itself be `abstract` where it inherits an
+// `abstract` property or indexer with an accessor that it cannot override,
+// "because it cannot see the accessor or because the nearest overriding
+// declaration leaves it out". Where the first overriding declaration below
+// `abstractDecl` sees the accessor and leaves it out, that is already the §12.1
+// error there, so it is not reported a second time here.
+static void reportOpenAbstractAccessors(SemaContext& ctx, const TypeSymbol* cls,
+                                        const char* kindWord,
+                                        std::string_view memberName,
+                                        const PropertySymbol* abstractDecl,
+                                        const OverridingAccessors& overriding) {
+    const PropertyAccessorShape& implemented = overriding.declared;
+    const PropertyAccessorShape required =
+        propertyAccessorShape(abstractDecl, ctx);
+    auto check = [&](const char* accessor, bool isRequired, bool isImplemented,
+                     ast::Visibility visibility) {
+        if (!isRequired || isImplemented) return;
+        if (memberVisibleAtClass(ctx, abstractDecl->parent, visibility,
+                                 overriding.first->parent))
+            return;
+        ctx.diagnostics().report(
+            Severity::Error, cls->declLoc,
+            std::string("concrete ") + kindWord + " `" +
+            std::string(cls->name) + "` inherits the abstract member `" +
+            std::string(memberName) + "` with a `" + accessor +
+            "` accessor it cannot override — the accessor is " +
+            accessorVisibilityName(visibility) +
+            " and no overriding declaration has it, so the class must itself "
+            "be `abstract` (\xC2\xA7""12.5)");
+    };
+    check("get", required.hasGetter, implemented.hasGetter,
+          required.getterVisibility);
+    check("set", required.hasSetter, implemented.hasSetter,
+          required.setterVisibility);
 }
 
 void Resolver::checkPropertyOverrideSignatureMatch(PropertySymbol* derived,
@@ -9017,70 +9075,90 @@ void Resolver::checkPropertyOverrideSignatureMatch(PropertySymbol* derived,
             err("property type");
         }
 
-        // Accessor presence must match (§12.1): a property that adds or
-        // removes a setter relative to the base member changes the vtable
-        // slot shape — codegen installs a separate `$set` slot only when a
-        // property has a setter (LlvmBackend_Setup.cpp), so a mismatched
-        // override leaves a slot unfilled or orphaned. propertyDeclHasSetter
-        // is the same predicate codegen uses to decide slot allocation; it
-        // reads the base's AST accessor shape directly. For an IMPORTED base
-        // (bDecl null — ModuleLoader's Property case never reconstructs an
-        // ast::PropertyDecl, §2.8.2/§2.8.3: the artifact interface carries no
-        // AST) the bit rides the artifact interface instead: MetaMember::
-        // hasSetter, reconstructed by the loader into the #2400 side table
-        // ctx_.importedPropertyHasSetter — the accessor-presence analog of
-        // the property-TYPE fallback to ctx_.importedMemberType above
-        // (#2386). #2390: this fallback was deliberately deferred from
-        // #2386 because the hasSetter schema bit had not yet been added;
-        // #2400 added it (and codegen's propertyHasSetter already consumes
-        // it), so this sema check now consumes it too — closing the
-        // imported-base twin of the LOCAL-only gate #2386 had to leave in
-        // place.
-        //
-        // The builder bit mirrors CODEGEN's predicate, which — per
-        // propertyDeclHasSetter's own comment — SPURIOUSLY reports a setter
-        // for an abstract Auto-shorthand member (`abstract property P: T;` /
-        // `abstract property [i]: T;`, §12.5 = get-only): harmless for
-        // codegen's vtable slot allocation (an abstract class is never
-        // instantiated), but NOT for this semantic match, where it would
-        // false-reject the canonical `abstract property`/`abstract indexer`
-        // + get-only override idiom (the LOCAL twin of #1614's lit cases).
-        // Apply the same §12.5 correction sema's local predicate does.
-        // `importedPropertyIsAutoStorage` (#2478, extended by #2523 to cover
-        // Auto-body INDEXERS in addition to Auto-body properties) identifies
-        // the Auto-shorthand shape precisely — a block-form abstract
-        // property OR indexer with a real `set` arm keeps the builder bit
-        // (the local path accepts that exotic shape, and so does this one).
-        // Before #2523 the metadata bit was property-only
-        // (`hasAstAutoPropertyDecl` excluded indexers, #2478), so an abstract
-        // indexer could only be detected via the coarse `base->isIndexer`
-        // branch — which incorrectly fired for an exotic abstract BLOCK-
-        // form indexer with an explicit `set` arm too, false-rejecting the
-        // override (the #2390 residual #2523 fixes). Now the bit carries
-        // the §12.5-correct shape and the §12.5 correction is exactly
-        // `baseAbstract && isAutoShorthand`, with no indexer-specific
-        // special case. A pre-#2400 blob defaults the bit to false (see
-        // MetaMember::hasSetter's field comment); the project's
-        // recompile-the-world model means a stale dependency is recompiled
-        // rather than trusted with a stale accessor shape.
-        bool bHasSetter;
-        if (bDecl) {
-            bHasSetter = propertyDeclHasSetter(bDecl);
-        } else {
-            bHasSetter = ctx_.importedPropertyHasSetter(base);
-            if (bHasSetter) {
-                bool baseAbstract = false;
-                for (auto mod : base->modifiers)
-                    if (mod == "abstract") { baseAbstract = true; break; }
-                if (baseAbstract &&
-                    ctx_.importedPropertyIsAutoStorage(base)) {
-                    bHasSetter = false;  // §12.5 abstract shorthand = get-only
+        // §12.1 (v0.376), "Accessors of an override": `get` where the overridden
+        // member has a `get`, `set` where it has a `set`, each at the visibility
+        // of the one it overrides, and the setter's form read at the type
+        // arguments of the base clause.
+        const PropertyAccessorShape dShape =
+            accessorShapeAt(propertyAccessorShape(*dDecl), dTy);
+        const PropertyAccessorShape bShape =
+            accessorShapeAt(propertyAccessorShape(base, ctx_), bTySubst);
+
+        auto checkAccessor = [&](bool isSet) {
+            const bool bHas = isSet ? bShape.hasSetter : bShape.hasGetter;
+            const bool dHas = isSet ? dShape.hasSetter : dShape.hasGetter;
+            const ast::Visibility bVis =
+                isSet ? bShape.setterVisibility : bShape.getterVisibility;
+            const ast::Visibility dVis =
+                isSet ? dShape.setterVisibility : dShape.getterVisibility;
+            const char* kind = isSet ? "set" : "get";
+            if (!bHas) {
+                if (!dHas) return;
+                if (isSet) {
+                    err("accessor set/get presence");
+                } else {
+                    err("accessor set — the override declares a `get` "
+                        "accessor the overridden member does not have");
                 }
+                return;
             }
-        }
-        if (propertyDeclHasSetter(dDecl) != bHasSetter) {
-            err("accessor set/get presence");
-        }
+            if (!memberVisibleAtClass(ctx_, base->parent, bVis,
+                                      derived->parent)) {
+                if (!dHas) return;
+                err(std::string("accessor ") + kind + " — the overridden "
+                    "member's `" + kind + "` accessor is " +
+                    accessorVisibilityName(bVis) + " and is not visible here, so it is no "
+                    "override target; the override omits it");
+                return;
+            }
+            if (!dHas) {
+                if (isSet) {
+                    err("accessor set/get presence");
+                } else {
+                    // The spelling of the base accessor (§12.3).
+                    std::string baseAccess;
+                    if (derived->isIndexer) {
+                        std::string idx = "i";
+                        if (!derived->indexerParams.empty()) {
+                            if (auto* ps = dynamic_cast<ParameterSymbol*>(
+                                    derived->indexerParams[0])) {
+                                if (!ps->name.empty())
+                                    idx = std::string(ps->name);
+                            }
+                        }
+                        baseAccess = "base[" + idx + "]";
+                    } else {
+                        baseAccess = "base." + std::string(derived->name);
+                    }
+                    // An abstract accessor has no body to call (§12.5).
+                    const bool baseHasBody = !hasMod(base, "abstract");
+                    err("accessor set — the overridden member declares a `get` "
+                        "accessor and the override does not; " +
+                        (baseHasBody
+                             ? ("add `get => " + baseAccess + ";`")
+                             : std::string("the base accessor is abstract, so "
+                                           "implement it")));
+                }
+                return;
+            }
+            if (bVis != ast::Visibility::None &&
+                dVis != ast::Visibility::None && bVis != dVis) {
+                err(std::string("accessor visibility — the override's `") +
+                    kind + "` accessor is " + accessorVisibilityName(dVis) +
+                    " and the overridden member's is " + accessorVisibilityName(bVis) +
+                    "; each accessor has the visibility of the one it "
+                    "overrides");
+            }
+            if (isSet && dShape.setterTakesOwned != bShape.setterTakesOwned) {
+                err("setter form — the base member declares `set" +
+                    std::string(bShape.setterTakesOwned ? "(owned)" : "") +
+                    "` and the override declares `set" +
+                    std::string(dShape.setterTakesOwned ? "(owned)" : "") +
+                    "`");
+            }
+        };
+        checkAccessor(/*isSet=*/false);
+        checkAccessor(/*isSet=*/true);
     }
 
     // Indexer index-parameter signature: count, modifiers, and types (with
@@ -9150,17 +9228,10 @@ void Resolver::checkPropertyOverrideSignatureMatch(PropertySymbol* derived,
 static bool memberBlocksHiding(SemaContext& ctx, TypeSymbol* derived,
                                 TypeSymbol* declaringBase,
                                 MemberSymbol* baseMember) {
-    switch (baseMember->visibility) {
-        case ast::Visibility::Public:
-        case ast::Visibility::None:
-        case ast::Visibility::Protected:
-            return true;
-        case ast::Visibility::Internal:
-            return !ctx.isImported(baseMember);
-        case ast::Visibility::Private:
-            return isNestedWithin(derived, declaringBase);
-    }
-    return true;
+    if (baseMember->visibility == ast::Visibility::Private)
+        return isNestedWithin(derived, declaringBase);
+    return memberVisibleAtClass(ctx, declaringBase, baseMember->visibility,
+                                derived);
 }
 
 // §12.1 / §11.6 (v0.365, #10839): is `baseMember` visible at `derived`'s
@@ -9172,9 +9243,8 @@ static bool memberBlocksHiding(SemaContext& ctx, TypeSymbol* derived,
 static bool baseMemberVisibleAt(SemaContext& ctx, TypeSymbol* derived,
                                 TypeSymbol* declaringBase,
                                 MemberSymbol* baseMember) {
-    return memberBlocksHiding(ctx, derived, declaringBase, baseMember) ||
-           (baseMember->visibility == ast::Visibility::Private &&
-            isNestedWithin(declaringBase, derived));
+    return memberVisibleAtClass(ctx, declaringBase, baseMember->visibility,
+                                derived);
 }
 
 // The name a diagnostic prints for `member`; an indexer's `.this` is not one
@@ -11744,6 +11814,10 @@ void Resolver::checkAbstractImplementations() {
         std::unordered_map<std::string_view,
                            std::pair<PropertySymbol*, TypeSymbol*>> ifaceProps;
         std::unordered_map<std::string_view, PropertySymbol*> concreteProps;
+        // §12.5 (v0.376): the accessors that the classes reached so far declare for
+        // a property name.
+        std::unordered_map<std::string_view, OverridingAccessors>
+            overridingAccessors;
         // §9.1 / #2416: a RECORD's positional field auto-generates a public
         // read-only property of the same name (§9.1), but is represented
         // internally as a FieldSymbol with `posParam` set, not a
@@ -12124,8 +12198,17 @@ void Resolver::checkAbstractImplementations() {
                         // Name: string; }` compiled clean because `Base`'s
                         // own abstract property was accepted as proof `Base`
                         // implements `Base`).
-                        if (!unreachableAbstract(cur, ps))
+                        if (!unreachableAbstract(cur, ps)) {
                             abstractPropertyNames.insert(ps->name);
+                            // The walk reaches a class before its base, so
+                            // these are the declarations below `cur`.
+                            auto below = overridingAccessors.find(ps->name);
+                            if (!witnessOnly &&
+                                below != overridingAccessors.end())
+                                reportOpenAbstractAccessors(
+                                    ctx_, t, kindWord, ps->name, ps,
+                                    below->second);
+                        }
                     } else {
                         // fix #9398 (§11.2, v0.360): only a `public` member
                         // MATCHES an interface member, so for an ENUM a
@@ -12136,6 +12219,7 @@ void Resolver::checkAbstractImplementations() {
                         // A class PropertySymbol satisfies the contract.
                         concretePropertyNames.insert(ps->name);
                         concreteProps.emplace(ps->name, ps);
+                        overridingAccessors[ps->name].add(ps, ctx_);
                         if (memberIsPublic(ps)) publicPropertyNames.insert(ps->name);
                     }
                 }
@@ -14404,6 +14488,9 @@ void Resolver::checkAbstractImplementations() {
             // members then its base-class chain, gated on wireability — see
             // the block comment above.
             PropertySymbol* candidate = nullptr;
+            // For a class ancestor's obligation the walk covers every class below
+            // that ancestor (§12.5, v0.376).
+            OverridingAccessors overriding;
             // fix #10639 (§12.5 / §11.2 / §23.4, v0.362): a BUILT-IN head's
             // indexer obligation is an INTERFACE-shaped one (the head IS an
             // interface), so the candidate indexer must be `public` (§11.2) —
@@ -14412,7 +14499,9 @@ void Resolver::checkAbstractImplementations() {
             const bool obligationIsInterface =
                 builtinObligation ||
                 (obl.iface && obl.iface->kind == ast::TypeDeclKind::Interface);
-            for (TypeSymbol* cur = t; cur && !candidate;) {
+            for (TypeSymbol* cur = t;
+                 cur && (obligationIsInterface ? !candidate
+                                               : cur != obl.iface);) {
                 for (Symbol* m : cur->members) {
                     auto* cps = dynamic_cast<PropertySymbol*>(m);
                     if (!cps || !cps->isIndexer) continue;
@@ -14451,7 +14540,11 @@ void Resolver::checkAbstractImplementations() {
                             break;
                         }
                     }
-                    if (all) { candidate = cps; break; }
+                    if (all) {
+                        if (!candidate) candidate = cps;
+                        overriding.add(cps, ctx_);
+                        break;
+                    }
                 }
                 TypeSymbol* base = nullptr;
                 for (TypeSymbol* b : cur->baseTypes)
@@ -14548,7 +14641,14 @@ void Resolver::checkAbstractImplementations() {
             // interface member is never paired through the `override`
             // mechanism at all (structural conformance, not inheritance),
             // so nothing else checks it.
-            if (!obligationIsInterface) continue;
+            if (!obligationIsInterface) {
+                // An accessor that no override can declare is not a §12.1
+                // question: the class itself must be `abstract` (§12.5, v0.376).
+                if (!witnessOnly)
+                    reportOpenAbstractAccessors(ctx_, t, kindWord, "indexer",
+                                                ips, overriding);
+                continue;
+            }
 
             // fix #10792 (§22.15 rule 1, v0.363): the interface INDEXER arm
             // of "Purity is never dropped" — "a class member implementing a

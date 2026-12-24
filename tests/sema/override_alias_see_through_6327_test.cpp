@@ -49,7 +49,7 @@ module M;
 type Id<T> := T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B2;
 public class E<P, Q>: B2<P, Id<Q>>
   public constructor() end constructor;
@@ -76,7 +76,7 @@ module M;
 type Id<T> := T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B2;
 public class E<P, Q>: B2<P, Id<Q>>
   public constructor() end constructor;
@@ -102,7 +102,7 @@ type Id<T> := T;
 type Id2<T> := Id<T>;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B2;
 public class E<P, Q>: B2<P, Id2<Q>>
   public constructor() end constructor;
@@ -128,7 +128,7 @@ module M;
 type Lst<T> := Array<T>;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B2;
 public class E<P, Q>: B2<P, Lst<Q>>
   public constructor() end constructor;
@@ -153,7 +153,7 @@ module M;
 type Id<T> := T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<P, Id<Q>>
   public constructor() end constructor;
@@ -180,7 +180,7 @@ module M;
 type Id<T> := T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: Id<W>;
+  public abstract readonly property V: Id<W>;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -207,7 +207,7 @@ type Id<T> := T;
 type Id2<T> := Id<T>;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: Id2<W>;
+  public abstract readonly property V: Id2<W>;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -233,7 +233,7 @@ module M;
 type Pr<T> := (T) -> T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: Pr<W>;
+  public abstract readonly property V: Pr<W>;
 end B2;
 public class E<P, Q>: B2<P, Q>
   public constructor() end constructor;
@@ -292,7 +292,7 @@ module M;
 type Id<T> := T;
 public abstract class B1<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B1;
 public class E1: B1<int, Id<int>>
   public constructor() end constructor;
@@ -320,7 +320,7 @@ module M;
 type Id<T> := T;
 public abstract class B1<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B1;
 public class E1: B1<int, Id<int>>
   public constructor() end constructor;
@@ -347,7 +347,7 @@ type Id<T> := T;
 type Id2<T> := Id<T>;
 public abstract class B1<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
+  public abstract readonly property V: W;
 end B1;
 public class E1: B1<int, Id2<int>>
   public constructor() end constructor;
@@ -375,7 +375,7 @@ module M;
 type Id<T> := T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: Id<W>;
+  public abstract readonly property V: Id<W>;
 end B2;
 public class E1: B2<int, int>
   public constructor() end constructor;
@@ -402,7 +402,7 @@ type Id<T> := T;
 type Id2<T> := Id<T>;
 public abstract class B3<K, W>
   public constructor() end constructor;
-  public abstract property V: Id2<W>;
+  public abstract readonly property V: Id2<W>;
 end B3;
 public class E1: B3<int, int>
   public constructor() end constructor;
@@ -430,7 +430,7 @@ module M;
 type Id<T> := T;
 public abstract class B4<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B4;
 public class E1: B4<int, Id<int>>
   public constructor() end constructor;
@@ -460,7 +460,7 @@ module M;
 type Id<T> := T;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property [i: K]: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public class E<P, Q>: B2<Id<P>, Id<Q>>
   public constructor() end constructor;
@@ -504,8 +504,8 @@ type Pr<T> := (T) -> T;
 type Id2<T> := Id<T>;
 public abstract class B2<K, W>
   public constructor() end constructor;
-  public abstract property V: W;
-  public abstract property [i: K]: W;
+  public abstract readonly property V: W;
+  public abstract readonly property [i: K]: W;
 end B2;
 public abstract class D<X, Y>: B2<X, Y>
   public constructor() end constructor;

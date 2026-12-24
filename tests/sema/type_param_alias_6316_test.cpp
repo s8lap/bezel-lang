@@ -16,7 +16,7 @@ type Id<T> := T;
 type Nl<T> := T?;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property V: Id<X>;
+  public abstract readonly property V: Id<X>;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;
@@ -42,7 +42,7 @@ type Id<T> := T;
 type Nl<T> := T?;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property V: Nl<X>;
+  public abstract readonly property V: Nl<X>;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;
@@ -68,7 +68,7 @@ type Id<T> := T;
 type Nl<T> := T?;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property [i: int]: Id<X>;
+  public abstract readonly property [i: int]: Id<X>;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;
@@ -95,7 +95,7 @@ type Id2<T> := Id<T>;
 type Arr<T> := Array<T>;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property V: Id2<X>;
+  public abstract readonly property V: Id2<X>;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;
@@ -122,7 +122,7 @@ type Id2<T> := Id<T>;
 type Arr<T> := Array<T>;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property V: Arr<X>?;
+  public abstract readonly property V: Arr<X>?;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;
@@ -149,7 +149,7 @@ type Id2<T> := Id<T>;
 type Arr<T> := Array<T>;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property V: Arr<X>?;
+  public abstract readonly property V: Arr<X>?;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;
@@ -175,7 +175,7 @@ type Id<T> := T;
 type Nl<T> := T?;
 public abstract class B<X>
   public constructor() end constructor;
-  public abstract property [i: Id<X>]: int;
+  public abstract readonly property [i: Id<X>]: int;
 end B;
 public class E<P>: B<P>
   public constructor() end constructor;

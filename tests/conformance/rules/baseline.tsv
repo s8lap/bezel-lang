@@ -1396,6 +1396,7 @@ s11_7_0015	pass
 s11_7_0016	pass	
 s11_7_0017	pass	
 s11_7_0018	pass	
+s11_7_9101	pass	
 s11_7_9860	pass	
 s11_8_0001	pass	
 s11_8_0002	pass	
@@ -1444,6 +1445,19 @@ s12_1_0070	pass
 s12_1_0071	pass	
 s12_1_0072	pass	
 s12_1_0074	pass	
+s12_1_0080	pass	
+s12_1_0081	pass	
+s12_1_0082	pass	
+s12_1_0083	pass	
+s12_1_0084	pass	
+s12_1_0085	pass	
+s12_1_0086	pass	
+s12_1_0087	pass	
+s12_1_0088	pass	
+s12_1_0089	pass	
+s12_1_0090	pass	
+s12_1_0091	pass	
+s12_1_9101	pass	
 s12_1_9700	pass	
 s12_1_9801	pass	
 s12_1_9802	pass	
@@ -1463,8 +1477,11 @@ s12_4_0003	fail	#4391
 s12_4_0004	pass	
 s12_4_0005	pass	
 s12_4_0006	pass	
+s12_4_9102	pass	
 s12_5_0001	pass	
 s12_5_0002	pass	
+s12_5_0004	pass	
+s12_5_9101	pass	
 s12_6_0001	pass	
 s12_7_0001	pass	
 s12_7_0002	pass	
@@ -4646,6 +4663,7 @@ s29_2_0035	pass
 s29_2_0036	pass	
 s29_2_0037	pass	
 s29_2_6901	pass	
+s29_2_9000	pass	
 s29_2_9910	pass	
 s29_2_9911	pass	
 s29_2_9912	pass	

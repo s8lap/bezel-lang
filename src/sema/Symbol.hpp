@@ -1784,6 +1784,34 @@ bool isAutoPropertyStorageSymbol(const Symbol* m, const SemaContext& ctx);
 // name-based predicate on and are excluded here via `p.isIndexer`).
 bool isAbstractPropertyShorthand(const ast::PropertyDecl& p);
 
+// Which accessors a property or an indexer declares, at what visibility, and the
+// form of its setter (§12.1, §12.5, §13.6, §23.3, v0.376):
+//   * `property P: T => e;` has a `get`;
+//   * a block form has the accessors that its arms declare;
+//   * an auto-property has a `get` and a `set`, and with `readonly` only a
+//     `get`. The short form of an abstract member reads the same way.
+//
+// The override check, the module metadata and the slots of a vtable all read this
+// one predicate. If they disagreed, a class and an importer of its base class would
+// lay out the vtable differently.
+struct PropertyAccessorShape {
+    bool hasGetter = false;
+    bool hasSetter = false;
+    // An accessor without a visibility of its own has the one of the property
+    // (§13.6). `None`: the declaration has no visibility, as in an interface.
+    ast::Visibility getterVisibility = ast::Visibility::None;
+    ast::Visibility setterVisibility = ast::Visibility::None;
+    // `set(owned)` (§23.3).
+    bool setterTakesOwned = false;
+};
+
+PropertyAccessorShape propertyAccessorShape(const ast::PropertyDecl& p);
+
+// The same for a symbol. An imported one has no declaration (§2.8.2), and its shape
+// comes from the module metadata.
+PropertyAccessorShape propertyAccessorShape(const PropertySymbol* ps,
+                                             const SemaContext& ctx);
+
 // §9.2 / §22.9: the AST-ONLY half of the predicate above — "does this symbol
 // carry an `ast::PropertyDecl` that declares an auto-property?"
 //

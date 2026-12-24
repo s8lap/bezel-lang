@@ -130,7 +130,7 @@ BEZEL_TEST(abstract_property_shorthand_null_vtable_slot_4036,
         "module M; "
         "class Widget4036 end Widget4036; "
         "public abstract class BaseInit4036 "
-        "  public abstract property Current: Widget4036; "
+        "  public abstract readonly property Current: Widget4036; "
         "end BaseInit4036; "
         "class C4036 "
         "  public static method Main(): int return 0; end Main; "
@@ -179,7 +179,7 @@ BEZEL_TEST(abstract_property_shorthand_null_vtable_slot_4036,
     auto r = bezel::test::runAot(
         "module M; "
         "public abstract class BaseInit4036B "
-        "  public abstract property Current: int; "
+        "  public abstract readonly property Current: int; "
         "end BaseInit4036B; "
         "class Derived4036B : BaseInit4036B "
         "  public override property Current: int => 42; "
@@ -202,7 +202,7 @@ BEZEL_TEST(abstract_property_shorthand_null_vtable_slot_4036,
     auto r = bezel::test::runAot(
         "module M; "
         "public abstract class Root4036 "
-        "  public abstract property Name: int; "
+        "  public abstract readonly property Name: int; "
         "end Root4036; "
         "public abstract class Mid4036 : Root4036 "
         "end Mid4036; "

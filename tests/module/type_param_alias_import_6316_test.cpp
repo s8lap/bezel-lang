@@ -69,7 +69,7 @@ BEZEL_TEST(type_param_alias_import_6316, imported_alias_of_alias_property_overri
         "type Id2<T> := Id<T>; "
         "public abstract class B6316<Y> "
         "  public constructor() end constructor; "
-        "  public abstract property V: Id2<Y>; "
+        "  public abstract readonly property V: Id2<Y>; "
         "end B6316;";
     int r = compileImportAndRun6316(
         lib,

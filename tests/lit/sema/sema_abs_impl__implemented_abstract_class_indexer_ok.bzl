@@ -9,10 +9,15 @@
 //
 // Clean-compile ACCEPT control: bezelc -c must exit zero and emit no diagnostics.
 //
+// fix #11266 (§12.5, v0.376): the abstract indexer shorthand declares a `get`
+// AND a `set`, so the declaration here spells the READ-ONLY form
+// (`abstract readonly property`) — the only form the get-only override may
+// override (§12.1).
+//
 // RUN: %bezelc -c -o %t.o %s
 // RUN: %bezelc -c %s 2>&1 | FileCheck --check-prefix=NODIAG --allow-empty %s
 
-module M; abstract class Base public abstract property [i: int]: int; end Base; class D : Base public override property [i: int]: int => i; end D;
+module M; abstract class Base public abstract readonly property [i: int]: int; end Base; class D : Base public override property [i: int]: int => i; end D;
 
 // NODIAG-NOT: error
 // NODIAG-NOT: §

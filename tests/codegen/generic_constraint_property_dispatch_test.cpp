@@ -100,7 +100,7 @@ BEZEL_TEST(generic_constraint_property_dispatch, interface_constraint_expr_body_
 BEZEL_TEST(generic_constraint_property_dispatch, abstract_class_constraint_int_property_spec_14_2) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "abstract class Shape  public abstract property Area: int; end Shape; "
+        "abstract class Shape  public abstract readonly property Area: int; end Shape; "
         "class Square : Shape "
         "  public _s: int; "
         "  public constructor(s: int) _s := s; end constructor; "
@@ -120,7 +120,7 @@ BEZEL_TEST(generic_constraint_property_dispatch, abstract_class_constraint_int_p
 BEZEL_TEST(generic_constraint_property_dispatch, abstract_class_constraint_block_body_spec_14_2) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
-        "abstract class Shape  public abstract property Area: int; end Shape; "
+        "abstract class Shape  public abstract readonly property Area: int; end Shape; "
         "class Circle : Shape "
         "  public _r: int; "
         "  public constructor(r: int) _r := r; end constructor; "

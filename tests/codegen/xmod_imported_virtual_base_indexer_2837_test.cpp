@@ -406,7 +406,7 @@ BEZEL_TEST(xmod_imported_virtual_base_indexer_2837,
            abstract_imported_virtual_base_indexer_via_base_rejected_12_5) {
     const std::string libSrc =
         "public abstract class AB2837T6 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end AB2837T6; ";
     const std::string appBody =
         "public class D2837T6: AB2837T6 "

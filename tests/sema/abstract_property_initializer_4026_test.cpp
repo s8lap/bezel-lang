@@ -124,7 +124,7 @@ BEZEL_TEST(sema_abstract_property_initializer_4026,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseNoInit4026 "
-        "  public abstract property Name: string; "
+        "  public abstract readonly property Name: string; "
         "end BaseNoInit4026; "
         "class DNoInit4026 : BaseNoInit4026 "
         "  public override property Name: string => \"impl\"; "
@@ -166,7 +166,7 @@ BEZEL_TEST(sema_abstract_property_initializer_4026,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseOverrideInit4026 "
-        "  public abstract property Val: string; "
+        "  public abstract readonly property Val: string; "
         "end BaseOverrideInit4026; "
         "class DOverrideInit4026 : BaseOverrideInit4026 "
         "  public override readonly property Val: string := \"concrete\"; "

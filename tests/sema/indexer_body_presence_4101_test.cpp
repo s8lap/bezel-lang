@@ -159,7 +159,7 @@ BEZEL_TEST(sema_indexer_body_presence_4101,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class Base2_4101 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end Base2_4101; "
         "class Derived2_4101 : Base2_4101 "
         "  private _v: int := 7; "
@@ -309,7 +309,7 @@ BEZEL_TEST(sema_indexer_body_presence_4101,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class Base9_4101 "
-        "  public abstract property Name: int; "
+        "  public abstract readonly property Name: int; "
         "end Base9_4101; "
         "class Derived9_4101 : Base9_4101 "
         "  public override property Name: int => 11; "

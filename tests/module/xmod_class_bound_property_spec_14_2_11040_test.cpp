@@ -161,7 +161,7 @@ BEZEL_TEST(xmod_class_bound_property_spec_14_2_11040,
     const std::string lib =
         "public abstract class Base<W>\n"
         "  public V: W;\n"
-        "  public abstract property A: int;\n" + std::string(kArrow) +
+        "  public abstract readonly property A: int;\n" + std::string(kArrow) +
         "  public constructor(v: W) this.V := v; end constructor;\n"
         "end Base;\n"
         "public class D: Base<long>\n"

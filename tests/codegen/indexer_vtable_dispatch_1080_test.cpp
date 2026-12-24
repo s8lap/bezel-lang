@@ -48,7 +48,7 @@ BEZEL_TEST(indexer_vtable_dispatch_1080, this_index_in_base_method) {
     BEZEL_EXPECT_EQ(run(
         "module M; "
         "abstract class ABase "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "  public method GetZero(): int => this[0]; "
         "end ABase; "
         "class Concrete: ABase "

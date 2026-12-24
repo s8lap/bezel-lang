@@ -1421,6 +1421,16 @@ bool collectBuiltinRecordMembers(const sema::TypeRef* rt,
                                  std::vector<RecordMember>& out,
                                  std::vector<sema::TypeRef>& primTypes);
 
+// Which accessor of a property or an indexer a slot resolves. An accessor that an
+// override cannot see is left out of the override, and the base class's own code
+// continues to reach the base accessor (§12.1, v0.376), so the most-derived
+// declaration of a member need not declare both.
+enum class SlotAccessor { Any, Getter, Setter };
+
+inline SlotAccessor slotAccessor(bool isSet) {
+    return isSet ? SlotAccessor::Setter : SlotAccessor::Getter;
+}
+
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
 class Emitter {
@@ -9695,8 +9705,10 @@ private:
     // interface property or an inherited virtual property resolves to on the
     // implementing/most-derived class. Returns the most-derived match (walks
     // base-last), so a derived override is preferred over the base declaration.
-    sema::PropertySymbol* classPropertyByName(const sema::TypeSymbol* cls,
-                                              std::string_view name);
+    // With an `accessor`, the most-derived match that declares that accessor.
+    sema::PropertySymbol* classPropertyByName(
+        const sema::TypeSymbol* cls, std::string_view name,
+        SlotAccessor accessor = SlotAccessor::Any);
 
     // The spelling of a substituted argument, in the form the AST branch of the
     // matching slot key (methodSlotKey when !indexerKey, indexerSlotKey when
@@ -9731,9 +9743,11 @@ private:
                                const SlotSubst* subst = nullptr);
 
     // The most-derived indexer on the chain of `cls` whose index signature
-    // matches `proto` and that can fill a vtable slot (§23.4).
-    sema::PropertySymbol* classIndexerMatching(const sema::TypeSymbol* cls,
-                                               const sema::PropertySymbol* proto);
+    // matches `proto`, that declares `accessor` and that can fill a vtable slot
+    // (§23.4).
+    sema::PropertySymbol* classIndexerMatching(
+        const sema::TypeSymbol* cls, const sema::PropertySymbol* proto,
+        SlotAccessor accessor = SlotAccessor::Any);
 
     // #815 / §9.1: a positional record field generates a public read-only
     // property of the same name, but it is represented as a FieldSymbol (with a

@@ -168,7 +168,7 @@ BEZEL_TEST(sema_abstract_property_indexer_dead_body_4110,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseNamedNB4110 "
-        "  public abstract property Name4110c: int; "
+        "  public abstract readonly property Name4110c: int; "
         "end BaseNamedNB4110; "
         "class DNamedNB4110 : BaseNamedNB4110 "
         "  public override property Name4110c: int => 11; "
@@ -189,7 +189,7 @@ BEZEL_TEST(sema_abstract_property_indexer_dead_body_4110,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseIdxNB4110 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end BaseIdxNB4110; "
         "class DIdxNB4110 : BaseIdxNB4110 "
         "  public override property [i: int]: int => i * 3; "
@@ -245,7 +245,7 @@ BEZEL_TEST(sema_abstract_property_indexer_dead_body_4110,
     BEZEL_EXPECT_EQ(runProg(
         "module M; "
         "public abstract class BaseOverride4110 "
-        "  public abstract property [i: int]: int; "
+        "  public abstract readonly property [i: int]: int; "
         "end BaseOverride4110; "
         "class DOverride4110 : BaseOverride4110 "
         "  public override property [i: int]: int "
