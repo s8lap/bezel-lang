@@ -11815,9 +11815,15 @@ struct IfaceMemberTypeCompare {
 // or a class in its base-class closure — declare the member that MATCHES the
 // built-in head's obligation? Defined below, next to the §14.2 bound walk's
 // own member predicate it shares.
+//
+// fix #10942 (§11.2 *`owned` in interface signatures*, stdlib §6.5, v0.376):
+// `ownedReturnMismatch` reports the ONE axis the §11.2 match can fail on
+// besides the types — the return's `owned` marker — so the caller can name
+// it (§11.2's own report for the USER-declared path).
 static bool builtinHeadMemberMatchesAtDeclaration(
     SemaContext& ctx, const TypeSymbol* decl,
-    const CollectedBuiltinIfaceMember& req);
+    const CollectedBuiltinIfaceMember& req,
+    bool* ownedReturnMismatch = nullptr);
 
 void Resolver::checkAbstractImplementations() {
     if (!ctx_.module()) return;
@@ -13256,7 +13262,34 @@ void Resolver::checkAbstractImplementations() {
                     !cit->second.count(req.member->arity))
                     continue;  // the arity is wrong: reported above
             }
-            if (builtinHeadMemberMatchesAtDeclaration(ctx_, t, req)) continue;
+            // fix #10942 (§11.2 *`owned` in interface signatures*, stdlib §6.5,
+            // v0.376): the `owned` RETURN modifier is its own AXIS of the
+            // §11.2 match, and it gets its own report — the USER-declared
+            // interface path's report for the same axis
+            // ("does not match interface member `Subscribe`'s `owned` return
+            // modifier"), so the two paths name one rule in one wording.
+            //
+            // The report is INSTEAD of the general one below, because the
+            // general one names the parameter and return TYPES — and this
+            // mismatch is in neither: the types match exactly, and only the
+            // `owned` marker on the return differs. Naming the axis is what
+            // tells the author the remedy (declare the return `owned`).
+            bool ownedReturnMismatch = false;
+            if (builtinHeadMemberMatchesAtDeclaration(ctx_, t, req,
+                                                       &ownedReturnMismatch))
+                continue;
+            if (ownedReturnMismatch) {
+                ctx_.diagnostics().report(
+                    Severity::Error, t->declLoc,
+                    std::string("method `") + std::string(nm) +
+                    "` does not match interface member `" + std::string(nm) +
+                    "`'s `owned` return modifier (§11.2): the interface "
+                    "declares the return type `owned`; the implementation "
+                    "declares it without `owned` (§11.2) — declare the return "
+                    "type `owned` so the ownership the interface's caller "
+                    "takes is the ownership the implementation gives");
+                continue;
+            }
             ctx_.diagnostics().report(
                 Severity::Error, t->declLoc,
                 std::string("concrete ") + kindWord + " `" +
@@ -17647,6 +17680,87 @@ static TypeRef* builtinIfacePropertyType(SemaContext& ctx,
     return ctx.importedMemberType(ps);
 }
 
+// fix #10942 (spec §11.2 *`owned` in interface signatures*, stdlib §6.5,
+// v0.376): does the built-in interface member DECLARE an `owned` return that
+// an implementing member must declare too?
+//
+// THE HOUSE'S ONE TABLE. `kBuiltinOwnedReturns` (src/common/BuiltinRegistry.cpp)
+// is the list of the standard-library members whose declared return carries
+// `owned`; `common::builtinOwnedReturn` reads it, and
+// `scripts/check_builtin_owned_returns.py` derives that list from
+// `docs/Bezel_Standard_Library.md` and fails the gate when the two differ.
+// So this question has no SECOND answer: the built-in interface's declared
+// `owned` return is read from the SAME table the call-site ownership check
+// reads, and the standard library's own listing is the authority.
+//
+// §11.2 (v0.376), verbatim:
+//
+//   "`owned` on a mint-announcing return type — not compared. Where the
+//    return type, nullability stripped, is mint-announcing — a `Task`-family
+//    or iterable-family type — the announcement table's rows 2 and 3 are
+//    identical on both the caller and the callee side, so the marker
+//    announces nothing the declared type has not already announced: either
+//    spelling matches, in either direction."
+//
+// and, for the other carve-out, "for a slot whose declared type is a bare
+// type parameter of the interface, the marker is read from the substituted
+// signature, so at a value or runtime-managed implementing type a declared
+// `owned` marker is erased by the substitution (§36.2) and the implementation
+// is spelled without the marker".
+//
+// ⇒ BOTH carve-outs are read here, and both DROP the comparison: a member
+// whose declared return is a `Task`-family or iterable-family head, and a
+// member whose declared return is a bare type parameter (the table's EMPTY
+// result spelling), are not compared. What remains is the concrete,
+// non-mint-announcing return — and there the standard library declares the
+// marker on exactly the three EVENT faces (stdlib §6.5):
+//
+//   public interface IEvent<out T>
+//     method Subscribe(scoped handler: (T) -> ()): owned Subscription;
+//   public interface IAsyncEvent<out T>
+//     method Subscribe(scoped handler: (T) -> Task): owned Subscription;
+//   public interface ISharedEvent<out T>
+//     method Subscribe(handler: (T) -> ()): owned Subscription;
+//
+// The consequence §11.2 gives is the DEFECT this fixes: "Loosening `owned`
+// off a return type would leak ownership. If the interface declares
+// `Acquire(): owned Connection` and the implementation declares
+// `Acquire(): Connection`, callers calling through the interface classify the
+// call at the interface's declaration ... and take ownership, while the body
+// is admitted under row 4 to return a receiver-sourced borrow: the caller
+// would dispose a value the receiver still owns."
+//
+// THE TABLE'S NO-OPINION CONVENTION. For every member the table does not
+// list, the marker is NO OPINION — "a position with no type opinion costs a
+// rejection that does not fire, never a false one" — so the REVERSE
+// direction (an implementation that TIGHTENS `owned` onto a return the
+// interface declares without it) is not decided here. The one direction
+// §11.2's leak argument names — the implementation DROPPING the marker the
+// interface declares — is decided, and it is the direction the issue names.
+static bool builtinIfaceMemberDeclaresOwnedReturn(
+    const BuiltinIfaceMember& member) {
+    const common::BuiltinOwnedReturn* row = common::builtinOwnedReturn(
+        member.iface, member.member, /*isStatic=*/false, /*result=*/"");
+    if (!row) return false;                 // the table has no opinion
+    if (row->result.empty()) return false;  // a bare type parameter
+    if (common::isTaskFamilyHead(row->result)) return false;
+    if (common::isIterableInterfaceHead(row->result)) return false;
+    return true;
+}
+
+// fix #10942 (§11.2, v0.376): the IMPLEMENTING member's own DECLARED `owned`
+// return marker.
+//
+// THE HOUSE'S OWN both-sources accessor: `sema::methodReturnsOwned`
+// (sema/Symbol.hpp) — "the both-sources reader of a method's `owned` return
+// marker" (fix #3189, umbrella #3152). It reads the AST first (the marker is
+// SYNTAX, on the `ast::MethodDecl`) and the importer's side table second
+// (`SemaContext::importedReturnOwned`), so an IMPORTED method — which carries
+// no AST at all — is answered by the table the loader filled. This is the same
+// accessor the USER-declared interface path reads (fix #11244), so the two
+// paths cannot drift, and the read is not a second AST-gated classification
+// of its own.
+
 // fix #10746 (§11.2, v0.361): does the candidate's METHOD match the built-in
 // interface member's DECLARED signature?
 //
@@ -17678,7 +17792,8 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
                                        const std::vector<TypeRef*>& subst,
                                        const MethodSymbol* ms,
                                        const GenericSubstMap& classSubst,
-                                       bool* viaWidening = nullptr) {
+                                       bool* viaWidening = nullptr,
+                                       bool* ownedReturnMismatch = nullptr) {
     if (memberIsDeclaredWith(ms, "static") || !ms->genericParams.empty())
         return false;
     for (const Symbol* p : ms->params) {
@@ -17743,8 +17858,27 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
     if (expected.mismatch) return false;
     if (!expected.ref) return true;  // NO OPINION
     // §11.2 is STRICT on returns: no covariance, no widening.
-    return cmp.returnTypesMatch(expected.ref, rtInst,
-                                 /*im=*/nullptr, /*impl=*/nullptr);
+    if (!cmp.returnTypesMatch(expected.ref, rtInst,
+                              /*im=*/nullptr, /*impl=*/nullptr))
+        return false;
+    // fix #10942 (§11.2 *`owned` in interface signatures*, stdlib §6.5, v0.376):
+    // the RETURN's `owned` marker is part of the signature — "The 'must match
+    // exactly' rule above applies to every position where `owned` may appear"
+    // — so an implementation that DROPS the marker the interface declares does
+    // not MATCH the member, and the class does not conform.
+    //
+    // The comparison is the house's own (§11.2's carve-outs are read in
+    // `builtinIfaceMemberDeclaresOwnedReturn`; the implementing side is read
+    // in `sema::methodReturnsOwned`, the house's both-sources accessor), and
+    // the mismatch is handed back through `ownedReturnMismatch` so the
+    // DECLARATION-side check can name the axis (§11.2's own diagnostic for
+    // the USER-declared path).
+    if (builtinIfaceMemberDeclaresOwnedReturn(req) &&
+        !sema::methodReturnsOwned(*ms, ctx)) {
+        if (ownedReturnMismatch) *ownedReturnMismatch = true;
+        return false;
+    }
+    return true;
 }
 
 // fix #10746 (§11.2, v0.361): does the candidate's PROPERTY (or INDEXER)
@@ -17984,11 +18118,20 @@ static void checkBuiltinBaseOverrideSignature(
 static MemberSymbol* candidateDeclaresMember(
     SemaContext& ctx, const TypeSymbol* decl,
     const CollectedBuiltinIfaceMember& req, const GenericSubstMap& classSubst,
-    bool skipAbstract = false, bool* viaWidening = nullptr) {
+    bool skipAbstract = false, bool* viaWidening = nullptr,
+    bool* ownedReturnMismatch = nullptr) {
     if (viaWidening) *viaWidening = false;
+    if (ownedReturnMismatch) *ownedReturnMismatch = false;
     if (!decl) return nullptr;
     const BuiltinIfaceMember& member = *req.member;
     MemberSymbol* widened = nullptr;
+    // fix #10942 (§11.2 *`owned` in interface signatures*, stdlib §6.5,
+    // v0.376): a candidate that matched EVERY OTHER axis and failed ONLY on
+    // the return's `owned` marker. The fact is remembered here and handed
+    // back only if NO member matched — an overload of the right shape
+    // discharges the obligation (§11.2's own "the search CONTINUES"), so a
+    // mismatch on one candidate says nothing while another matches.
+    bool sawOwnedReturnMismatch = false;
     for (Symbol* mem : decl->members) {
         if (!mem) continue;
         if (auto* ms = dynamic_cast<MethodSymbol*>(mem)) {
@@ -18025,9 +18168,14 @@ static MemberSymbol* candidateDeclaresMember(
             // CONTINUES — a class that declares an OVERLOAD of the right
             // shape discharges the obligation through that one.
             bool widens = false;
+            bool thisOwnedReturnMismatch = false;
             if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms,
-                                           classSubst, &widens))
+                                           classSubst, &widens,
+                                           &thisOwnedReturnMismatch)) {
+                sawOwnedReturnMismatch =
+                    sawOwnedReturnMismatch || thisOwnedReturnMismatch;
                 continue;
+            }
             if (!widens) return ms;
             if (!widened) widened = ms;
         } else if (auto* ps = dynamic_cast<PropertySymbol*>(mem)) {
@@ -18055,6 +18203,7 @@ static MemberSymbol* candidateDeclaresMember(
         }
     }
     if (viaWidening) *viaWidening = widened != nullptr;
+    if (ownedReturnMismatch) *ownedReturnMismatch = sawOwnedReturnMismatch;
     return widened;
 }
 
@@ -18188,8 +18337,10 @@ static bool isCompilerGeneratedDisposeMember(const BuiltinIfaceMember& m) {
 static MemberSymbol* candidateOrBaseDeclaresMember(
     SemaContext& ctx, const TypeSymbol* decl,
     const std::vector<TypeRef*>& declArgs,
-    const CollectedBuiltinIfaceMember& req, bool skipAbstract = true) {
+    const CollectedBuiltinIfaceMember& req, bool skipAbstract = true,
+    bool* ownedReturnMismatch = nullptr) {
     if (!decl) return nullptr;
+    if (ownedReturnMismatch) *ownedReturnMismatch = false;
     MemberSymbol* widened = nullptr;
     // THE TERMINATION ARGUMENT. The walk READS the base-type graph; it never
     // CREATES a symbol, so the graph it traverses is FIXED and FINITE, and the
@@ -18231,11 +18382,22 @@ static MemberSymbol* candidateOrBaseDeclaresMember(
         // conformance (an abstract declaration is a promise, not an
         // implementation).
         bool viaWidening = false;
+        // fix #10942 (§11.2, v0.376): the `owned`-return mismatch fact is
+        // collected across the whole closure and handed back only if NO level
+        // declared a matching member — an overload of the right shape
+        // discharges the obligation (§11.2's own "the search CONTINUES").
+        bool thisOwnedReturnMismatch = false;
         if (MemberSymbol* m = candidateDeclaresMember(ctx, cur, req, subst,
                                                       skipAbstract,
-                                                      &viaWidening)) {
-            if (!viaWidening) return m;
+                                                      &viaWidening,
+                                                      &thisOwnedReturnMismatch)) {
+            if (!viaWidening) {
+                if (ownedReturnMismatch) *ownedReturnMismatch = false;
+                return m;
+            }
             if (!widened) widened = m;
+        } else if (thisOwnedReturnMismatch) {
+            if (ownedReturnMismatch) *ownedReturnMismatch = true;
         }
         if (cur->kind != ast::TypeDeclKind::Class) continue;  // sealed
         for (std::size_t bi = 0; bi < cur->baseTypes.size(); ++bi) {
@@ -18252,6 +18414,10 @@ static MemberSymbol* candidateOrBaseDeclaresMember(
             worklist.push_back(Level{b, std::move(bargs)});
         }
     }
+    // fix #10942 (§11.2, v0.376): a member that matched (here through §11.2's
+    // `T`-to-`T?` widening) discharges the obligation, so no mismatch is
+    // reported.
+    if (widened && ownedReturnMismatch) *ownedReturnMismatch = false;
     return widened;
 }
 
@@ -18351,11 +18517,14 @@ std::vector<BuiltinIfaceWitness> builtinIfaceMethodWitnesses(
 // read EXACTLY as #10541 read them, byte for byte.
 static bool builtinHeadMemberMatchesAtDeclaration(
     SemaContext& ctx, const TypeSymbol* decl,
-    const CollectedBuiltinIfaceMember& req) {
+    const CollectedBuiltinIfaceMember& req,
+    bool* ownedReturnMismatch) {
     if (!decl || !req.member) return false;
     const BuiltinIfaceMember& member = *req.member;
     if (!member.isProperty)
-        return candidateOrBaseDeclaresMember(ctx, decl, {}, req) != nullptr;
+        return candidateOrBaseDeclaresMember(ctx, decl, {}, req,
+                                             /*skipAbstract=*/true,
+                                             ownedReturnMismatch) != nullptr;
     // The PROPERTY form — the house's own predicate (a `public` property of
     // the same name, with §11.2's type comparison).
     if (candidateOrBaseDeclaresMember(ctx, decl, {}, req)) return true;
