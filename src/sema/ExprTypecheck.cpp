@@ -36151,9 +36151,17 @@ void ExprTC::visitMember(const ast::Member& m) {
 bool ExprTC::isConstInitExpr(const ast::Expr& e) {
     // §22.12 / §A.8: literals are constants — except interpolated strings,
     // which are not compile-time constants in general.
+    //
+    // fix #11350 (§17.14 / §18.6, v0.376): a VERBATIM string is a string
+    // literal too — §18.6 gives the `@` prefix to a string literal (it
+    // suppresses escape processing), and §17.14 admits "string literals" as
+    // constant expressions. The ordinary spelling was admitted and the
+    // verbatim one was not, so `public const A: string := @"a\b";` was
+    // refused as "not a compile-time-constant expression" although it is one.
     if (dynamic_cast<const ast::IntLiteralExpr*>(&e) ||
         dynamic_cast<const ast::FloatLiteralExpr*>(&e) ||
         dynamic_cast<const ast::StringLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::VerbatimStringExpr*>(&e) ||
         dynamic_cast<const ast::CharLiteralExpr*>(&e) ||
         dynamic_cast<const ast::BoolLiteralExpr*>(&e) ||
         dynamic_cast<const ast::NullLiteralExpr*>(&e))
