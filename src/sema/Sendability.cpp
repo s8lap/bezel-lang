@@ -472,26 +472,24 @@ bool isBareParameter(const TypeRef* t, const Symbol* param) {
            t->headName() == param->name;
 }
 
-// The classes of this module that name `decl` as their base, each with the
-// base clause as it is written (null when it is not recorded).
+// The classes of this module under the base type each one names, with the base
+// clause as it is written (null when it is not recorded).
 struct DirectSubclass {
     TypeSymbol* decl;
     const TypeRef* baseClause;
 };
-std::vector<DirectSubclass> directSubclassesOf(const TypeSymbol* decl,
-                                               SemaContext& ctx) {
-    std::vector<DirectSubclass> out;
+using SubclassesByBase =
+    std::unordered_map<const TypeSymbol*, std::vector<DirectSubclass>>;
+SubclassesByBase subclassesByBase(SemaContext& ctx) {
+    SubclassesByBase out;
     for (const auto& sym : ctx.symbols()) {
         auto* sub = dynamic_cast<TypeSymbol*>(sym.get());
-        if (!sub || sub == decl || sub->kind != ast::TypeDeclKind::Class)
-            continue;
-        for (std::size_t i = 0; i < sub->baseTypes.size(); ++i) {
-            if (sub->baseTypes[i] != decl) continue;
-            out.push_back({sub, i < sub->baseTypeRefs.size()
-                                    ? sub->baseTypeRefs[i]
-                                    : nullptr});
-            break;
-        }
+        if (!sub || sub->kind != ast::TypeDeclKind::Class) continue;
+        for (std::size_t i = 0; i < sub->baseTypes.size(); ++i)
+            if (sub->baseTypes[i] != sub)
+                out[sub->baseTypes[i]].push_back(
+                    {sub, i < sub->baseTypeRefs.size() ? sub->baseTypeRefs[i]
+                                                       : nullptr});
     }
     return out;
 }
@@ -503,10 +501,10 @@ std::vector<DirectSubclass> directSubclassesOf(const TypeSymbol* decl,
 // `P<Box<T>>`), §14.6 refuses the declaration.
 //
 // §30.14 rule 1 also leads from a `closed` class to its subclasses, which
-// §14.6 does not: `throughSubclasses` follows those edges too. The edge itself
-// never grows an argument (`typeInHierarchy` passes them on as they are).
+// §14.6 does not: with `subclasses` the walk follows those edges too. The edge
+// itself never grows an argument (`typeInHierarchy` passes them on as they are).
 bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx,
-                              bool throughSubclasses) {
+                              SubclassesByBase* subclasses) {
     struct Edge {
         const TypeSymbol* from;
         const TypeRef* to;  // null for the edge to a subclass
@@ -522,8 +520,8 @@ bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx,
             if (seen.insert(to->declaration).second)
                 work.push_back(to->declaration);
         }
-        if (!throughSubclasses || !typeIsClosed(decl)) continue;
-        for (const DirectSubclass& sub : directSubclassesOf(decl, ctx)) {
+        if (!subclasses || !typeIsClosed(decl)) continue;
+        for (const DirectSubclass& sub : (*subclasses)[decl]) {
             edgesInto[sub.decl].push_back({decl, nullptr});
             if (seen.insert(sub.decl).second) work.push_back(sub.decl);
         }
@@ -593,7 +591,7 @@ public:
         known.emplace(key, rt);
         if (known.size() == kAskForTheBound &&
             !instantiationsAreBounded(rt->declaration, ctx_,
-                                      /*throughSubclasses=*/false))
+                                      /*subclasses=*/nullptr))
             return Step::Refuse;
         if (rt->declaration->kind == ast::TypeDeclKind::Class) {
             unchecked_.push_back(rt);
@@ -610,9 +608,16 @@ public:
     bool hierarchyGrows(const TypeSymbol* decl) {
         const auto [it, isNew] = hierarchyGrows_.emplace(decl, false);
         if (isNew)
-            it->second = !instantiationsAreBounded(decl, ctx_,
-                                                   /*throughSubclasses=*/true);
+            it->second = !instantiationsAreBounded(decl, ctx_, &subclasses());
         return it->second;
+    }
+
+    // Read once for each question: a hierarchy asks at every class it meets.
+    // A walk may hold one entry while it asks for another: a new entry does not
+    // move the others.
+    SubclassesByBase& subclasses() {
+        if (!subclasses_) subclasses_ = subclassesByBase(ctx_);
+        return *subclasses_;
     }
 
     // The next class whose rules are still to be checked, or null.
@@ -661,6 +666,7 @@ private:
     std::vector<const TypeRef*> unchecked_;
     std::unordered_set<const TypeRef*> beingChecked_;  // value types only
     std::unordered_map<const TypeSymbol*, bool> hierarchyGrows_;
+    std::optional<SubclassesByBase> subclasses_;
 };
 
 // §30.14 rule 1: the type to weigh for `sub`, a direct subclass of the `closed`
@@ -1195,7 +1201,7 @@ bool componentsMeetSendableRules(const TypeRef* rt, SemaContext& ctx,
             // `closed` in turn brings its own, and any other must be
             // `sealed`. The fields declared here are weighed with each
             // `sealed` class that inherits them.
-            for (const DirectSubclass& sub : directSubclassesOf(decl, ctx))
+            for (const DirectSubclass& sub : underTest.subclasses()[decl])
                 if (!sendableUnderTest(typeInHierarchy(sub, rt, ctx, underTest),
                                        ctx, underTest))
                     return false;
