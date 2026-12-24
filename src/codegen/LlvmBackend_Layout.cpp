@@ -6013,6 +6013,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                 // type!"), so the cast emitted MALFORMED IR. The bare-value arm
                 // below is for the kinds with no carrier; the Range HAS one.
                 isRangeType(rt) ||
+                isDictEntryRecordTy(rt) || isNullableDictEntryTy(rt) ||
                 (rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
                  (rt->declaration->kind == ast::TypeDeclKind::Record ||
                   rt->declaration->kind == ast::TypeDeclKind::Enum ||
@@ -6541,55 +6542,24 @@ void Emitter::stampErasedDisposalRecord(llvm::Value* h,
 llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy,
                                ImportedCalleeBox* imported) {
     if (!value || !srcTy) return value;
+    // §14.1: inside a generic body the value has its instantiation's type, so
+    // that type decides whether it boxes, with which vtable and what it owns.
+    srcTy = types_->substitute(srcTy, genericSubstSemaTy_);
     // A nullable value type: strip the wrapper (§8.6). null → null Object;
     // non-null → box the underlying value. The lowered value is the tagged
-    // {i8 hasValue; T value} struct.
-    bool nullableValue = isNullableValueTy(srcTy);
-    if (!nullableValue && !isBoxableValueType(srcTy)) return value;  // ref: no box
-    llvm::GlobalVariable* vt = boxVtableFor(srcTy);
-    // fix #8476 (§8.6 "Nullable value-type boxing" / §5.1, v0.357): "When a
-    // nullable value type `T?` is boxed: ... If the value is non-null, the
-    // result is a boxed `T` (the non-nullable form). The nullable wrapper is
-    // stripped during boxing." The box therefore holds the BARE `T`, and the
-    // vtable it carries is T's — the lookup above asks for `srcTy` as it
-    // stands, which for a nullable source is `T?`, and a nullable
-    // VALUE-BUILTIN (`Guid?`, `DateTime?`, `TimeSpan?`, `DateOnly?`,
-    // `TimeOnly?`) has no vtable of its own: `valueBuiltinBoxName` excludes a
-    // nullable source (the wrapper is a different shape).
-    //
-    // So NO box was minted for those sources: the `{i8 hasValue; T}` CARRIER
-    // was stored in the Object/interface slot where a box POINTER belongs, and
-    // three defects followed from that one. (1) The local's slot was sized
-    // from the carrier rather than from the declared pointer type (the
-    // local-decl path sizes the slot from the value), so every interface
-    // member call on it failed to lower — #3079's "the argument of this
-    // `Console.WriteLine` failed to lower to a value, so the whole statement
-    // emits nothing". (2) The §8.6 scope-end `bz_box_release` (armed because
-    // the DECLARED type is an interface) then released the carrier's first
-    // word as a pointer — a garbage pointer: a SIGSEGV, or "refcount
-    // over-release (box) — two releases for one reference". (3) At a call
-    // argument the carrier was passed where the formal's `ptr` parameter type
-    // was expected — an IR verification failure ("Call parameter type does not
-    // match function signature").
-    //
-    // The fallback asks for the NON-NULLABLE type's vtable, which is the box's
-    // payload type's vtable by construction (the payload is `extractvalue
-    // value, 1` below). It fires ONLY where the lookup above found nothing —
-    // i.e. where NO box was minted at all — so every shape that already boxed
-    // (a nullable primitive, a nullable user record: both keyed by a
-    // nullability-independent vtable) is byte-identical.
-    //
-    // The wrapper is stripped only when the value IS the tagged carrier, so a
-    // site that hands this function a bare payload keeps its old answer.
-    if (!vt && nullableValue) {
+    // {i8 hasValue; T value} struct; a site that hands over anything else has
+    // taken the value out already.
+    const bool nullableValue = isNullableValueTy(srcTy);
+    if (nullableValue) {
         auto* st = llvm::dyn_cast<llvm::StructType>(value->getType());
-        if (st && st->getNumElements() == 2 &&
-            st->getElementType(0) == nullablePrimHasValTy()) {
-            sema::TypeRef present = *srcTy;
-            present.nullable = false;
-            vt = boxVtableFor(&present);
-        }
+        if (!st || st->getNumElements() != 2 ||
+            st->getElementType(0) != nullablePrimHasValTy())
+            return value;
+    } else if (!isBoxableValueType(srcTy)) {
+        return value;  // ref: no box
     }
+    // The vtable of the value the box holds: `T`'s for a `T?` (fix #8476).
+    llvm::GlobalVariable* vt = boxVtableFor(srcTy);
     if (!vt) return value;  // no descriptor (e.g. unsupported value kind)
     // §37.8: the box owns what its value owns exactly when its vtable can give
     // it back. Read before an imported callee's vtable replaces `vt`: that is
@@ -6644,21 +6614,6 @@ llvm::Value* Emitter::boxValue(llvm::Value* value, const sema::TypeRef* srcTy,
     // `o.ToString()` printed garbage bytes, a REGRESSION against the parent
     // (§2.8.3 rule 4: program-wide type identity). Eager minting puts the
     // replacement in EVERY module's table.
-    //
-    // ⚠ COVERED BY THE #8476 FALLBACK ABOVE: the NULLABLE value-builtin box
-    // (`DateTime?` → `Object`). `valueBuiltinBoxName` excludes a nullable
-    // source (a nullable value type has its own tagged layout and its own
-    // vtable path), so `boxVtableFor` finds NOTHING for `DateTime?` — and
-    // BEFORE fix #8476 that shape therefore minted NO BOX AT ALL: the tagged
-    // `{i8 hasValue; T}` CARRIER was stored where a box pointer belongs (the
-    // member call failed to lower, and the scope-end release freed the
-    // carrier's first word as a pointer). The fallback above now looks the
-    // vtable up for the source's NON-NULLABLE form, so the nullable
-    // value-builtin box carries the SAME replacement vtable (`pvtvb$<nm>`) as
-    // the non-nullable one, and its payload is the bare `T` (§8.6: "the
-    // nullable wrapper is stripped during boxing") — so `o.ToString()` renders
-    // the VALUE, exactly like the non-nullable box does.
-
 
     // The box struct { vtable*, i64 rc, payload }. The rc word (#422) sits at a
     // FIXED offset 8 between the vtable word and the payload, so bz_box_release's
@@ -7036,6 +6991,9 @@ llvm::Value* Emitter::boxForTarget(llvm::Value* v, const sema::TypeRef* declTy,
         declTy->kind == sema::TypeRef::Kind::Primitive &&
         v->getType()->isPointerTy())
         return isFnValuedExpr(*init) ? fnValToObjectView(v) : v;
+    // §14.1: a type that names a type parameter below its head (`[2]T`) is
+    // classified, like the bare `T` above, by its instantiation.
+    srcTy = types_->substitute(srcTy, genericSubstSemaTy_);
     if (!isBoxableValueType(srcTy) && !isNullableValueTy(srcTy)) return v;
     // The lowered value must be a scalar/struct (a value), not already a ptr
     // (which would mean it was lowered as a reference — leave it alone).
@@ -7063,6 +7021,8 @@ llvm::GlobalVariable* Emitter::importedCalleeBoxVtable(
     // `pvt$<nm>` / `pvtvb$<nm>`: linkonce_odr, one address program-wide.
     if (valueBuiltinBoxName(&bare)) return ownVt;
     if (bare.kind == K::Primitive) return ownVt;
+    // The entry's box vtable is one per program (ensureDictEntryBoxVtable).
+    if (isDictEntryRecordTy(&bare)) return ownVt;
     // An INLINE ARRAY, a SPAN and the unit value box with a vtable and a
     // descriptor minted on demand PER MODULE and with no exported twin: the
     // callee cannot recognise such a box, so they stay REFUSED.

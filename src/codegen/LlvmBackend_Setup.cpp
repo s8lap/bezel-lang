@@ -4850,6 +4850,18 @@ llvm::Value* Emitter::emitTypeParamPatternTest(const sema::TypeRef* ct,
         return builder_.getInt1(false);
     }
 
+    // An entry (stdlib §4.8) is a sealed value type: over a box the test is the
+    // box's own type, over an unboxed value it is decided statically.
+    if (isDictEntryRecordTy(ct) || isNullableDictEntryTy(ct)) {
+        if (scrut->getType()->isPointerTy())
+            return scrutObjectLike() ? guardedIsA(boxDescriptorFor(ct))
+                                     : builder_.getInt1(false);
+        return builder_.getInt1(
+            scrutTy && type_identity::typeIdentitySpelling(
+                           boxedTypeOf(scrutTy)) ==
+                           type_identity::typeIdentitySpelling(boxedTypeOf(ct)));
+    }
+
     // A class or interface substitution: runtime is-a. #1843: for a CONSTRUCTED
     // generic target (`T=Box<int>`) resolve the per-monomorphization descriptor
     // so it does not match a sibling instantiation (`Box<string>`); a non-generic

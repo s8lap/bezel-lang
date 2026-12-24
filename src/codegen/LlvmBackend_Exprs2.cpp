@@ -22572,7 +22572,10 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 // pattern name.
                 if (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration) {
                     const sema::TypeRef* ct = resolveTypeParamRef(rt);
-                    if (ct && ct != rt) {
+                    // A `DictionaryEntry<K, V>` pattern is a record's, with no
+                    // declaration for the Named arms below to read.
+                    if (ct && (ct != rt || isDictEntryRecordTy(ct) ||
+                               isNullableDictEntryTy(ct))) {
                         if (llvm::Value* m = emitTypeParamPatternTest(
                                 ct, scrut, scrutTy, bp->type->span.begin))
                             return m;

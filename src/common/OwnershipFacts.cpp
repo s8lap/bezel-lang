@@ -1768,6 +1768,16 @@ bool recordFieldTypeIsBorrowCarryingCommon(
     }
     switch (ft->kind) {
         case sema::TypeRef::Kind::Named: {
+            // stdlib §4.8: `record DictionaryEntry<K, V>(Key: K, Value: V)`
+            // has no declaration to walk; its type arguments are its fields.
+            if (!ft->declaration && ft->genericArgs.size() == 2 &&
+                borrowSpanNameHead(ft) == "DictionaryEntry") {
+                for (const sema::TypeRef* arg : ft->genericArgs)
+                    if (recordFieldTypeIsBorrowCarryingCommon(arg, ctx, seen,
+                                                              env, choiceSeen))
+                        return true;
+                return false;
+            }
             if (!ft->declaration) {
                 // §9.7 / §30.1 (#2145): a bare type-parameter field of a
                 // generic record — resolve through the instantiation-site
@@ -2044,14 +2054,18 @@ bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
         // Class/interface element → borrow-carrying
         if (isReferenceTypeForRecordField(el)) return true;
         // Record element → check if the record is borrow-bearing
-        if (el->kind == sema::TypeRef::Kind::Named && el->declaration &&
-            el->declaration->kind == ast::TypeDeclKind::Record) {
-            std::unordered_set<const sema::TypeRef*> seen;
-            return isBorrowBearingRecordCommon(el, ctx, seen, /*env=*/nullptr);
-        }
+        if (el->kind == sema::TypeRef::Kind::Named &&
+            (!el->declaration ||
+             el->declaration->kind == ast::TypeDeclKind::Record))
+            return isBorrowBearingRecordOrSpan(el, ctx);
         return false;
     }
     std::unordered_set<const sema::TypeRef*> seen;
+    // A built-in without a declaration: the entry record, whose fields are its
+    // type arguments.
+    if (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration)
+        return recordFieldTypeIsBorrowCarryingCommon(rt, ctx, seen,
+                                                     /*env=*/nullptr);
     return isBorrowBearingRecordCommon(rt, ctx, seen, /*env=*/nullptr);
 }
 

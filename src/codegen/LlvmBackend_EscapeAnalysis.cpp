@@ -29846,7 +29846,7 @@ struct BoxEscapeWalker {
     // The VALUE mode (§41.1 *The element slot policy*, v0.376), set by
     // `forVarOutlivesTurn` for an entry loop variable: the tracked variable
     // holds a `DictionaryEntry<K, V>` value, not a box, and `copyRoot` is
-    // the loop. A copy of a value is raw, so four rules differ:
+    // the loop. A copy of a value is raw, so five rules differ:
     //   * a local that the body binds to the value is asked the same question
     //     over the same loop, instead of being an escape;
     //   * a comparison and `e in d` only read (no user operator takes an
@@ -29854,6 +29854,8 @@ struct BoxEscapeWalker {
     //     behind (`builtinKeepsNoRawEntry`);
     //   * `return e.Value` leaves with the strings of the value when the
     //     value is itself a record, a choice or an array (`copiesStrings`).
+    //   * a box of the value holds references of its own (§8.6), so an
+    //     `Object` place that receives the value is no escape.
     // A captured copy escapes: its cell gives back a key when it dies.
     const ast::Stmt* copyRoot = nullptr;
     std::function<bool(const sema::TypeRef*)> copiesStrings;
@@ -30180,14 +30182,15 @@ struct BoxEscapeWalker {
     // `argc` arguments, leave no raw copy of an entry behind? A slot of an
     // `Array` takes a reference to the key it stores (fix #6557), a query
     // only reads, and `Dictionary.Add(entry)` is `Add(entry.Key, entry.Value)`
-    // (stdlib §4.8).
+    // (stdlib §4.8). `Aggregate` returns its seed (stdlib §5).
     bool builtinKeepsNoRawEntry(const ast::Expr* recv, std::string_view member,
                                 std::size_t argc) {
         const sema::TypeRef* t = recv ? ctx.exprType(*recv) : nullptr;
         if (!t || t->kind != sema::TypeRef::Kind::Named || t->declaration)
             return false;
         const std::string_view head = t->headName();
-        if (head == "Array" || head == "ArraySpan") return true;
+        if (head == "Array" || head == "ArraySpan")
+            return member != "Aggregate";
         if (member == "Contains" || member == "ContainsKey" ||
             member == "Remove")
             return true;
@@ -30682,7 +30685,9 @@ struct BoxEscapeWalker {
             // env that outlives the scope). Withholding the relaxation is the
             // safe direction: the box keeps leaking, it is never double-freed.
             if (copyRoot && isTargetIdent(ld->initializer.get())) {
-                escaped = inLambda || copyEscapes(ld);
+                const bool boxed =
+                    ld->type && isBoxingTarget(ctx.resolvedType(*ld->type));
+                escaped = inLambda || (!boxed && copyEscapes(ld));
                 return;
             }
             if (!narrowedRead && !inLambda && boxAliasBorrowTargets &&
@@ -30798,8 +30803,10 @@ struct BoxEscapeWalker {
             expr(as->target.get(), /*safeRead=*/false);
             auto* slot = dynamic_cast<const ast::IndexExpr*>(as->target.get());
             expr(as->value.get(),
-                 /*safeRead=*/copyRoot && slot &&
-                     builtinKeepsNoRawEntry(slot->target.get(), "", 1));
+                 /*safeRead=*/copyRoot &&
+                     (isBoxingTarget(ctx.exprType(*as->target)) ||
+                      (slot &&
+                       builtinKeepsNoRawEntry(slot->target.get(), "", 1))));
             return;
         }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
@@ -31195,7 +31202,12 @@ bool Emitter::forVarOutlivesTurn(const ast::ForStmt* fs, bool* rebinds) {
         w.userCallArgNonEscaping =
             [this](const ast::Expr* callee,
                    const std::vector<ast::CallArgument>& args, std::size_t i) {
-                return valueArgToUserCallNonEscaping(callee, args, i);
+                auto* ms =
+                    dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*callee));
+                return (ms && !ms->extensionDecl &&
+                        BoxEscapeWalker::isBoxingTarget(
+                            resolvedFormalType(ms, i))) ||
+                       valueArgToUserCallNonEscaping(callee, args, i);
             };
     }
     w.stmt(fs);

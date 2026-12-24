@@ -6905,6 +6905,13 @@ private:
     // formatted by its own type's ToString — recursing into nested records).
     llvm::Value* emitRecordToString(llvm::Value* recVal,
                                     const sema::TypeSymbol* rec);
+    // The rendering itself, for a struct value whose fields are `parts` in
+    // order: shared by the declared records and the `DictionaryEntry<K, V>`
+    // the compiler models without a declaration (stdlib §4.8).
+    llvm::Value* emitComponentListToString(
+        llvm::Value* val, std::string_view head,
+        const std::vector<std::pair<std::string_view, const sema::TypeRef*>>&
+            parts);
     // §8.3 / §9.1: record GetHashCode → fold the per-field hashes in
     // declaration order with hash = hash*31 + fieldHash. Consistent with the
     // structural equality emitted by emitStructEquality.
@@ -10570,6 +10577,8 @@ private:
     // has no user virtuals, so the slot is not one of theirs.
     static constexpr unsigned kBoxPayloadOwnerSlot = kVirtualMethodsBase;
     static constexpr unsigned kBoxVTableSlots = kBoxPayloadOwnerSlot + 1;
+    // The box vtable of the `DictionaryEntry<K, V>` type `rt` (stdlib §4.8).
+    llvm::GlobalVariable* ensureDictEntryBoxVtable(const sema::TypeRef* rt);
     // The payload-owner slot of a box of `rt` (§37.8).
     llvm::Constant* boxPayloadOwner(const sema::TypeRef* rt);
     // The type a box of an `rt` value holds (§8.6): `rt` under the active
@@ -10799,6 +10808,12 @@ private:
                                              const std::string& fnName);
     llvm::Function* boxRecordHashThunkCore(const sema::TypeSymbol* ts,
                                            const std::string& fnName);
+    // The `Equals` slot of a box whose payload is a `payloadTy`: false for
+    // null and for a box of another type (§8.3), else `equal` on the two
+    // payloads.
+    llvm::Function* boxEqualsThunkOver(
+        const std::string& fnName, llvm::Type* payloadTy,
+        llvm::function_ref<llvm::Value*(llvm::Value*, llvm::Value*)> equal);
     // fix #5068: the `IEquatable<T>.Equals` itable slot of a boxed record
     // whose witness is the synthesized `Equals(T)` (§9.1). Reads the ACTIVE
     // genericSubst_ like the two cores above.

@@ -3794,6 +3794,12 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
         phi->addIncoming(nullStr, nullEnd);
         return phi;
     }
+    // A `DictionaryEntry<K, V>` is a positional record without a declaration
+    // (stdlib §4.8), so it lists its two components as §9.1's records do.
+    if (isDictEntryRecordTy(fieldTy) && val->getType()->isStructTy())
+        return emitComponentListToString(val, "DictionaryEntry",
+                                         {{"Key", fieldTy->genericArgs[0]},
+                                          {"Value", fieldTy->genericArgs[1]}});
     // fix #2913 (spec §8.5 inline-array row / §18.5, v0.240): an INLINE ARRAY
     // renders as its type's NAME. §8.5 is explicit, and explicit about why:
     //
@@ -4548,8 +4554,24 @@ llvm::Value* Emitter::lowerObjectGetHashCode(llvm::Value* recv) {
 // of the property-listing format).
 llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
                                          const sema::TypeSymbol* rec) {
+    std::vector<const sema::Symbol*> storage;
+    collectRecordStorage(rec, storage);
+    std::vector<std::pair<std::string_view, const sema::TypeRef*>> parts;
+    parts.reserve(storage.size());
+    // issue #462 / §14.1: a generic record's `T`-typed field formats by its
+    // CONCRETE type under the active subst (a string renders its value, a
+    // record recurses) — not the type-erased shape fallback.
+    for (const sema::Symbol* m : storage)
+        parts.emplace_back(m->name, recordMemberTypeResolved(m));
+    return emitComponentListToString(recVal, rec->name, parts);
+}
+
+llvm::Value* Emitter::emitComponentListToString(
+        llvm::Value* val, std::string_view head,
+        const std::vector<std::pair<std::string_view, const sema::TypeRef*>>&
+            parts) {
     llvm::Value* acc = lowerStringLiteral(
-        std::string("\"") + std::string(rec->name) + "(\"", false);
+        std::string("\"") + std::string(head) + "(\"", false);
     // #2066 / §4.6 / §28.9: track whether `acc` currently holds a fresh +1
     // producer (a previous emitStringConcat result) or the initial literal
     // (a sentinel — release is a no-op). Each emitStringConcat mints a fresh
@@ -4566,13 +4588,11 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
     // FINAL `acc` is returned to the caller (the +1 it binds) and is NOT
     // released here.
     bool accIsPlusOne = false;   // `lowerStringLiteral` returns a sentinel.
-    std::vector<const sema::Symbol*> storage;
-    collectRecordStorage(rec, storage);
     unsigned idx = 0;       // struct element index
     bool first = true;
     using K = sema::TypeRef::Kind;
     using P = sema::PrimitiveType;
-    for (const sema::Symbol* m : storage) {
+    for (const auto& [name, fieldTy] : parts) {
         if (!first) {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, lowerStringLiteral("\", \"", false));
@@ -4585,15 +4605,11 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
         {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, lowerStringLiteral(
-                std::string("\"") + std::string(m->name) + ": \"", false));
+                std::string("\"") + std::string(name) + ": \"", false));
             if (accIsPlusOne) refs_->emitStringRelease(prev);
             accIsPlusOne = true;
         }
-        llvm::Value* fieldVal = builder_.CreateExtractValue(recVal, {idx});
-        // issue #462 / §14.1: a generic record's `T`-typed field formats by its
-        // CONCRETE type under the active subst (a string renders its value, a
-        // record recurses) — not the type-erased shape fallback.
-        const sema::TypeRef* fieldTy = recordMemberTypeResolved(m);
+        llvm::Value* fieldVal = builder_.CreateExtractValue(val, {idx});
         llvm::Value* fieldStr = emitValueToString(fieldVal, fieldTy);
         {
             llvm::Value* prev = acc;

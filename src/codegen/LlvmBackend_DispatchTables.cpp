@@ -8344,6 +8344,36 @@ llvm::Constant* Emitter::boxDefaultHashCodeThunk() {
 // per-instantiation variant installs the subst before calling this core.
 llvm::Function* Emitter::boxRecordEqualsThunkCore(const sema::TypeSymbol* ts,
                                                   const std::string& fnName) {
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        llvm::StructType* st = recordStruct(ts);
+        return boxEqualsThunkOver(
+            fnName, st, [&](llvm::Value* a, llvm::Value* b) {
+                return emitStructEquality(a, b, st, ts);
+            });
+    }
+    // fix #3900 (§35.7/§35.8, v0.294): structural tag+active-payload
+    // equality for a boxed choice. The caller (setupBoxDescriptors)
+    // only routes an auto-hashable choice's Equals slot to THIS
+    // thunk — a non-auto-hashable choice's slot is
+    // `boxDefaultEqualsThunk()` instead (see that call site's
+    // comment) — so `emitChoiceEquality` is always applied to a
+    // choice for which §35.7 actually defines `=`.
+    if (ts->kind == ast::TypeDeclKind::Choice)
+        return boxEqualsThunkOver(
+            fnName, choiceStruct(ts), [&](llvm::Value* a, llvm::Value* b) {
+                return emitChoiceEquality(a, b, ts);
+            });
+    // per §10.5 (v0.183): a user `Equals(E)` replaces the §8.3 default
+    // (underlying-integer comparison) for boxed dispatch.
+    return boxEqualsThunkOver(
+        fnName, enumLlvmType(ts), [&](llvm::Value* a, llvm::Value* b) {
+            return emitEnumEquals(a, b, ts);
+        });
+}
+
+llvm::Function* Emitter::boxEqualsThunkOver(
+        const std::string& fnName, llvm::Type* payloadTy,
+        llvm::function_ref<llvm::Value*(llvm::Value*, llvm::Value*)> equal) {
     auto* fnTy = llvm::FunctionType::get(i1(), {ptrTy(), ptrTy()},
                                          /*isVarArg=*/false);
     auto* thunk = llvm::Function::Create(
@@ -8396,32 +8426,9 @@ llvm::Function* Emitter::boxRecordEqualsThunkCore(const sema::TypeSymbol* ts,
             ptrTy(), self,  {builder_.getInt32(2)}, "beq.spay");
         llvm::Value* otherPayload = builder_.CreateGEP(
             ptrTy(), other, {builder_.getInt32(2)}, "beq.opay");
-        llvm::Value* eq;
-        if (ts->kind == ast::TypeDeclKind::Record) {
-            llvm::StructType* st = recordStruct(ts);
-            llvm::Value* sv = builder_.CreateLoad(st, selfPayload,  "beq.sv");
-            llvm::Value* ov = builder_.CreateLoad(st, otherPayload, "beq.ov");
-            eq = emitStructEquality(sv, ov, st, ts);
-        } else if (ts->kind == ast::TypeDeclKind::Choice) {
-            // fix #3900 (§35.7/§35.8, v0.294): structural tag+active-payload
-            // equality for a boxed choice. The caller (setupBoxDescriptors)
-            // only routes an auto-hashable choice's Equals slot to THIS
-            // thunk — a non-auto-hashable choice's slot is
-            // `boxDefaultEqualsThunk()` instead (see that call site's
-            // comment) — so `emitChoiceEquality` is always applied to a
-            // choice for which §35.7 actually defines `=`.
-            llvm::StructType* st = choiceStruct(ts);
-            llvm::Value* sv = builder_.CreateLoad(st, selfPayload,  "beq.sv");
-            llvm::Value* ov = builder_.CreateLoad(st, otherPayload, "beq.ov");
-            eq = emitChoiceEquality(sv, ov, ts);
-        } else {
-            // per §10.5 (v0.183): a user `Equals(E)` replaces the §8.3 default
-            // (underlying-integer comparison) for boxed dispatch.
-            llvm::Type* ety = enumLlvmType(ts);
-            llvm::Value* sv = builder_.CreateLoad(ety, selfPayload,  "beq.sv");
-            llvm::Value* ov = builder_.CreateLoad(ety, otherPayload, "beq.ov");
-            eq = emitEnumEquals(sv, ov, ts);
-        }
+        llvm::Value* eq = equal(
+            builder_.CreateLoad(payloadTy, selfPayload,  "beq.sv"),
+            builder_.CreateLoad(payloadTy, otherPayload, "beq.ov"));
         llvm::BasicBlock* checkEnd = builder_.GetInsertBlock();
         builder_.CreateBr(endBB);
 
@@ -11042,6 +11049,9 @@ bool Emitter::isBoxableValueType(const sema::TypeRef* rt) {
             return true;
         return false;
     }
+    // stdlib §4.8: `public record DictionaryEntry<K, V>(Key: K, Value: V);` is
+    // a record like any other, modelled without a declaration.
+    if (isDictEntryRecordTy(rt) || isNullableDictEntryTy(rt)) return true;
     // §4.16 / §8.6 (#970): span value structs box into IReadOnlySpan<T>.
     if (isSpanLikeTypeName(rt)) return true;
     // fix #2804 (§8.6 "Boxing of inline arrays"): "Non-owning inline arrays
@@ -11096,6 +11106,9 @@ bool Emitter::isObjectOrInterfaceTarget(const sema::TypeRef* target) {
 // §8.6: the box descriptor for a value type's type-test target.
 llvm::GlobalVariable* Emitter::boxDescriptorFor(const sema::TypeRef* rt) {
     if (!rt) return nullptr;
+    // §12.7: "A nullable target tests as its underlying type", and a box holds
+    // the value without its nullable wrapper (§8.6).
+    rt = boxedTypeOf(rt);
     using K = sema::TypeRef::Kind;
     // §8.6 / §2.5 (#1945): a value-builtin's box descriptor (primBoxDesc_, keyed
     // by the builtin name). Checked FIRST so a builtinClassSym-shaped value-
@@ -11128,21 +11141,7 @@ llvm::GlobalVariable* Emitter::boxDescriptorFor(const sema::TypeRef* rt) {
     // because a descriptor DID resolve. §12.7: "`is T` tests whether a value
     // is an instance of `T`"; §8.6: the boxed Range IS a Range, so the test
     // must be TRUE.
-    //
-    // The NULLABILITY is stripped first: §12.7 — "A nullable target tests as
-    // its underlying type: `x is T?` has the answer of `x is T`" — and §8.6's
-    // nullable-value-type boxing strips the wrapper, so a nullable Range's box
-    // carries the UNDERLYING type's tag. The strip is the same one §12.7's
-    // `rtBase` performs at the type-test site, and it is REQUIRED because
-    // `typeRefIdentityKey` DOES encode the top-level nullability
-    // (`appendDescKey`: `if (t->nullable) out += "?";`) — so the key of the
-    // nullable form is a DIFFERENT key, and the descriptor was minted under
-    // the non-nullable one.
-    {
-        sema::TypeRef rangeBase = *rt;
-        rangeBase.nullable = false;
-        if (rangeBoxable(&rangeBase)) return rangeBoxDescriptor(&rangeBase);
-    }
+    if (rangeBoxable(rt)) return rangeBoxDescriptor(rt);
     if (rt->kind == K::Named && rt->declaration) {
         auto it = descArray_.find(rt->declaration);
         return it != descArray_.end() ? it->second : nullptr;
@@ -11160,6 +11159,10 @@ llvm::GlobalVariable* Emitter::boxDescriptorFor(const sema::TypeRef* rt) {
     // fix #2915 (§8.6 "Boxing of the unit value"): `o is ()` — the same global
     // boxUnitValue stores at vtable[0], so the box and the target agree.
     if (rt->kind == K::Unit) return unitBoxDescriptor();
+    if (isDictEntryRecordTy(rt))
+        return llvm::cast<llvm::GlobalVariable>(
+            ensureDictEntryBoxVtable(rt)->getInitializer()->getAggregateElement(
+                0u));
     return nullptr;
 }
 
@@ -11429,7 +11432,63 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     return vtGV;
 }
 
-// §8.6: the box vtable for a boxable value type.
+// The entry is a record without a declaration, so its box vtable is minted from
+// the type alone, on demand. Vtable and descriptor are named by the type's full
+// identity and are one per program (§2.8.3 rule 4): a box made in one module
+// answers another module's type test, and no two types share a name.
+llvm::GlobalVariable* Emitter::ensureDictEntryBoxVtable(
+        const sema::TypeRef* rt) {
+    const std::string id = type_identity::typeIdentitySpelling(rt);
+    if (llvm::GlobalVariable* minted = module_->getNamedGlobal("bvt$box$" + id))
+        return minted;
+    llvm::Type* payloadTy = lowerTypeRef(rt);
+    auto thunk = [&](const char* prefix, llvm::Type* retTy,
+                     llvm::function_ref<llvm::Value*(llvm::Value*)> body) {
+        auto* fn = llvm::Function::Create(
+            llvm::FunctionType::get(retTy, {ptrTy()}, /*isVarArg=*/false),
+            llvm::Function::InternalLinkage, prefix + id, module_.get());
+        auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
+        ThunkScope scope(currentFn_, builder_, fn, entry);
+        ThunkUnwindIsolation unwindIso(*this);
+        llvm::Value* payload = builder_.CreateGEP(
+            ptrTy(), fn->getArg(0), {builder_.getInt32(2)}, "de.pay");
+        builder_.CreateRet(body(builder_.CreateLoad(payloadTy, payload, "de")));
+        return fn;
+    };
+    auto constant = [&](const std::string& name,
+                        const std::vector<llvm::Constant*>& elems) {
+        auto* ty = llvm::ArrayType::get(ptrTy(), elems.size());
+        return new llvm::GlobalVariable(
+            *module_, ty, /*isConstant=*/true,
+            llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantArray::get(ty, elems), name);
+    };
+    auto* null = llvm::ConstantPointerNull::get(ptrTy());
+    // The chain is the type itself: it implements no interface a box reaches.
+    llvm::GlobalVariable* desc = constant("btd$box$" + id, {null, null});
+    desc->setInitializer(llvm::ConstantArray::get(
+        llvm::cast<llvm::ArrayType>(desc->getValueType()), {desc, null}));
+
+    std::vector<llvm::Constant*> slots(kBoxVTableSlots, null);
+    slots[0] = desc;
+    slots[1] = constant("itmap$box$" + id, {null});
+    if (builtinDisposeFn_) slots[2] = builtinDisposeFn_;
+    slots[kToStringSlot] = thunk("bz$boxtostr$", ptrTy(), [&](llvm::Value* v) {
+        return emitValueToString(v, rt);
+    });
+    slots[kEqualsSlot] = boxEqualsThunkOver(
+        "bz$boxeq$" + id, payloadTy, [&](llvm::Value* a, llvm::Value* b) {
+            return emitValueEquality(a, b, rt);
+        });
+    slots[kGetHashCodeSlot] =
+        thunk("bz$boxhash$", i32(),
+              [&](llvm::Value* v) { return emitValueHashCode(v, rt); });
+    slots[kBoxPayloadOwnerSlot] = boxPayloadOwner(rt);
+    llvm::GlobalVariable* vt = constant("bvt$box$" + id, slots);
+    allVtables_.push_back(vt);  // §8.6 #417: bz_obj_is_string discriminator
+    return vt;
+}
+
 const sema::TypeRef* Emitter::boxedTypeOf(const sema::TypeRef* rt) {
     rt = types_->substitute(rt, genericSubstSemaTy_);
     if (!rt || !rt->nullable) return rt;
@@ -11466,8 +11525,10 @@ llvm::Constant* Emitter::boxPayloadOwner(const sema::TypeRef* rt) {
 }
 
 
+// §8.6: the box vtable for a boxable value type.
 llvm::GlobalVariable* Emitter::boxVtableFor(const sema::TypeRef* rt) {
     if (!rt) return nullptr;
+    rt = boxedTypeOf(rt);
     using K = sema::TypeRef::Kind;
     // §8.6 / §2.5 (#1945): a value-builtin's box vtable (primBoxVtable_, keyed by
     // the builtin name). Checked FIRST so boxValue finds a vtable for a value-
@@ -11508,6 +11569,7 @@ llvm::GlobalVariable* Emitter::boxVtableFor(const sema::TypeRef* rt) {
     // Gated by the same predicate isBoxableValueType uses (Kind::Unit), so
     // boxValue never leaves an admitted unit unboxed.
     if (rt->kind == K::Unit) return ensureUnitBoxVtable();
+    if (isDictEntryRecordTy(rt)) return ensureDictEntryBoxVtable(rt);
     // §4.16 / §8.6 (#970): span types box into IReadOnlySpan<T>.
     if (isSpanLikeTypeName(rt)) {
         llvm::Type* elemTy = i32();  // fallback: int element
