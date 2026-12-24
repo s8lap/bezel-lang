@@ -12797,15 +12797,43 @@ void Resolver::checkAbstractImplementations() {
                     return true;
                 };
                 bool nonPublicWitnessSkipped = false;
+                // fix #10974 (§11.2, §11.8, v0.376): a `static` member of the
+                // interface member's name and arity is NOT the interface
+                // member's witness. §11.8: "An interface member may be
+                // declared `static`: a contract the conforming type — not an
+                // instance — must satisfy." An INSTANCE interface member is a
+                // contract the instance must satisfy, and a static method is
+                // not an instance member — so a static method of that name
+                // discharges nothing, and §11.2's closing sentence ("A
+                // mismatch in any position is a compile error at the
+                // implementing class") refuses the class.
+                //
+                // Before this, the class's static method made the §12.5
+                // "missing member" report go quiet — the member was
+                // "declared" (the BFS above inserts every non-abstract method
+                // into `concreteNames`, static or not), so the class compiled
+                // clean and the call through the interface dispatched a NULL
+                // itable slot: a SEGV (the issue's own repro). The flag
+                // records that a static candidate of the right shape was
+                // seen, so the obligation loop below can say WHY the witness
+                // is missing instead of staying silent.
+                bool staticWitnessSkipped = false;
                 TypeSymbol* c = t;
                 while (c && !impl) {
                     MethodSymbol* firstArityMatch = nullptr;
                     TypeSymbol* firstArityMatchClass = nullptr;
                     for (Symbol* m : c->members) {
                         auto* ms = dynamic_cast<MethodSymbol*>(m);
-                        if (!ms || ms->isOperator || hasMod(ms, "static") ||
-                            ms->name != im->name || methodIsAbstract(ms))
+                        if (!ms || ms->isOperator || ms->name != im->name ||
+                            methodIsAbstract(ms))
                             continue;
+                        // fix #10974 (§11.2, §11.8, v0.376): the STATIC
+                        // candidate — recorded, not used as a witness.
+                        if (hasMod(ms, "static")) {
+                            if (ms->params.size() == im->params.size())
+                                staticWitnessSkipped = true;
+                            continue;
+                        }
                         // fix #9398 (§11.2, v0.360): only a `public` member
                         // MATCHES an interface member, so for an ENUM a
                         // non-public member is not a witness at all — it is
@@ -12854,6 +12882,12 @@ void Resolver::checkAbstractImplementations() {
                     }
                     c = nextClass;
                 }
+                // fix #10974 (§11.2, §11.8, v0.376): no INSTANCE candidate at
+                // all — not even a wrong-arity one — so the §12.5 arity report
+                // stays quiet and the static candidate (if any) is the only
+                // member of that name. Recorded before the `nameOnly` fallback
+                // below, which would otherwise mask it.
+                const bool noInstanceWitness = (!impl && !nameOnly);
                 if (!impl) impl = nameOnly;
                 if (!impl || impl->params.size() != im->params.size()) {
                     // fix #9398 (§10.5 / §14.2 rule 4 / §11.2, v0.360): an
@@ -12878,6 +12912,28 @@ void Resolver::checkAbstractImplementations() {
                             std::string(obl.iface->name) + "`'s member `" +
                             std::string(name) + "` — the matching member must "
                             "be declared `public` (§11.2, §14.2)");
+                    }
+                    // fix #10974 (§11.2, §11.8, v0.376): the STATIC twin of
+                    // the report above — the class declares a `static` member
+                    // of that name and arity, which is not the interface
+                    // member's witness (§11.8: "a contract the conforming
+                    // type — not an instance — must satisfy"), so the
+                    // obligation is unmet. The §12.5 "missing member" report
+                    // stays quiet here (the static member put the name into
+                    // `concreteNames`), so this is the only diagnostic the
+                    // class draws.
+                    if (!isEnum && !witnessOnly && staticWitnessSkipped &&
+                        noInstanceWitness) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, t->declLoc,
+                            std::string(kindWord) + " `" + std::string(t->name) +
+                            "` does not implement interface `" +
+                            std::string(obl.iface->name) + "`'s member `" +
+                            std::string(name) + "` — the matching member must "
+                            "be an instance method: a `static` member is a "
+                            "contract the conforming TYPE must satisfy "
+                            "(§11.8), and cannot witness an instance interface "
+                            "member (§11.2)");
                     }
                     continue;  // missing/arity mismatch already reported above
                 }
@@ -15243,6 +15299,18 @@ void Resolver::checkStaticInterfaceConformance() {
                     }
                     nameFound = true;
                     if (cms->params.size() != im->params.size()) continue;
+                    // fix #10974 (§11.2, v0.376): the member's OWN type
+                    // parameters take part in the match by NUMBER (§11.2:
+                    // "the same number of type parameters of its own"), and
+                    // §11.8 applies "the §11.2 matching rule … to statics".
+                    // A static method declaring a different number of type
+                    // parameters than the interface member has no positional
+                    // correspondence to compare under, so it is not the
+                    // member's witness: the call through the interface's
+                    // static dispatch would reach a body whose type
+                    // arguments are not the member's.
+                    if (cms->genericParams.size() != im->genericParams.size())
+                        continue;
                     // Param-by-param: modifier + substituted type.
                     bool ok = true;
                     for (std::size_t pi = 0; pi < im->params.size(); ++pi) {
@@ -15395,7 +15463,8 @@ void Resolver::checkStaticInterfaceConformance() {
                         "member `" + memberSpelling + "` of `" +
                         std::string(iface->name) +
                         "` with a different signature — the implementing static "
-                        "must match the interface member exactly: same "
+                        "must match the interface member exactly: the same "
+                        "number of type parameters of its own, the same "
                         "parameter count, parameter types and modifiers, and "
                         "return type including `owned` (§11.2 / §11.8)");
                 }
