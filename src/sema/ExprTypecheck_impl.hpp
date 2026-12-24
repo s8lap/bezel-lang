@@ -4352,6 +4352,38 @@ private:
     // head with no declaration (`IEnumerable<int>`) is read by name.
     static bool catchArmTypeIsInterface(const TypeRef* rt);
 
+    // §31.2.3 (v0.376): the UNREACHABLE-ARM WARNING — "An arm is unreachable
+    // when an earlier, unguarded arm already matches every exception it could
+    // match". The coverage relation, the arm-pair walk and the report:
+    //
+    //   * `checkCatchArmUnreachable` — the warning over every arm pair of one
+    //     `try`;
+    //   * `catchArmCoveredBy` — is the later ARM covered by the earlier one
+    //     (a guarded earlier arm covers nothing; a multi-type alternative is
+    //     covered only when every listed type is);
+    //   * `catchArmTypeCoveredBy` — is the later TYPE covered by the earlier
+    //     one (class/class by derivation, interface/class by conformance,
+    //     interface/interface by extension, class/interface only by the bare
+    //     `Exception` catch-all);
+    //   * `catchArmClassDerivesFrom` / `catchArmClassImplementsInterface` —
+    //     the two relations the above are built from;
+    //   * `catchArmTypeIsClass` / `catchArmTypeIsTypeParam` — the two
+    //     remaining shape facts.
+    void checkCatchArmUnreachable(const ast::TryStmt& trys);
+    bool catchArmCoveredBy(const ast::CatchArm& earlier,
+                           const ast::CatchArm& later);
+    bool catchArmTypeCoveredBy(TypeRef* earlier, TypeRef* later);
+    bool catchArmClassDerivesFrom(TypeRef* sub, TypeRef* base);
+    bool catchArmClassImplementsInterface(TypeRef* cls, TypeRef* iface);
+    // fix #8415 (§14.1, §14.2 rule 3, §31.2.3, v0.376): the ancestor chain
+    // of a type with each step read at ITS OWN instantiation — the type
+    // arguments are part of a generic type's identity, so `B<string>` derives
+    // from `A<string>` and NOT from `A<int>`.
+    std::vector<std::pair<std::string_view, TypeRef*>>
+    catchArmInstantiatedAncestors(TypeRef* ty);
+    static bool catchArmTypeIsClass(const TypeRef* rt);
+    bool catchArmTypeIsTypeParam(const TypeRef* rt) const;
+
     // #1621 / §31.2.1 / §20: the simple name of a Named TypeRef — its
     // TypeSymbol's name when declared, else the AST use-site's last
     // qualified-name part (for a built-in with no TypeSymbol, e.g.

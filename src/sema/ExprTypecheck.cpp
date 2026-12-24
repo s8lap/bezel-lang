@@ -16604,6 +16604,418 @@ TypeRef* ExprTC::catchArmNcb(
     return builtinAncestorTypeRef("Exception");
 }
 
+// §31.2.3 (v0.376): the UNREACHABLE-ARM WARNING.
+//
+// "An arm is unreachable when an earlier, unguarded arm already matches every
+// exception it could match — each type the later arm names being the earlier
+// arm's type, a class deriving from it, or a class implementing an interface
+// type the earlier arm names (§31.2.1 admits both class and interface arm
+// types) — and an earlier unguarded bare `Exception` arm covers every later
+// arm, interface arms included (`var ex: Exception => …, IFailure => ()` draws
+// the warning at the `IFailure` arm), because every throwable is an
+// `Exception` (§31.1) and so is every implementer an arm can ever match; a
+// multi-type alternative is unreachable only when every listed type is so
+// covered."
+//
+// The question is a question about the ARM TYPES, decided statically:
+//
+//   * the EARLIER arm's type E and the LATER arm's type L:
+//       - E a CLASS,   L a CLASS     → covered iff L derives from E.
+//       - E a CLASS,   L an INTERFACE → covered iff E is the bare
+//         `Exception`: every throwable is an `Exception` and so is every
+//         implementer an arm can ever match. (An earlier arm naming a
+//         NARROWER class does not cover an interface arm: another
+//         implementer may exist that the earlier arm does not match.)
+//       - E an INTERFACE, L a CLASS  → covered iff L implements E, directly
+//         or through its base chain (§14.2 rule 1 — conformance is
+//         inherited, so it cannot be shed).
+//       - E an INTERFACE, L an INTERFACE → covered iff L extends E (then
+//         every implementer of L implements E).
+//   * a multi-type alternative on the LATER side is unreachable only when
+//     EVERY listed type is covered; on the EARLIER side it covers the later
+//     type when AT LEAST ONE of its listed types covers it (the earlier arm
+//     matches the union of its types — §31.2.1: "Matches if the thrown
+//     exception is an instance of any of the listed types").
+//   * a GUARDED earlier arm covers nothing (§31.2.3: "A guarded earlier arm
+//     covers nothing — its guard may decline, leaving the later arm
+//     reachable"); a guard on the LATER arm does not rescue it.
+//   * a TYPE PARAMETER on either side leaves the coverage undetermined
+//     (§31.2.3: "Where either arm's type is a generic type parameter,
+//     coverage is not determined").
+//
+// The warning is a WARNING, not an error: "the arm is well-formed in
+// isolation and a reordering makes it live" (§31.2.3).
+
+// §31.2.3: is the resolved arm type a CLASS — a user class, or a built-in
+// exception class? An interface is not a class; a type parameter is neither.
+bool ExprTC::catchArmTypeIsClass(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (rt->declaration)
+        return rt->declaration->kind == ast::TypeDeclKind::Class;
+    return common::isBuiltinExceptionName(namedRefSimpleName(rt));
+}
+
+// §31.2.3: is the resolved arm type a TYPE PARAMETER? §31.2.1's
+// generic-parameter clause admits a type parameter as an arm's type when it
+// carries an `Exception`-derived class bound; the coverage of such an arm is
+// per-instantiation, so §31.2.3 leaves it undetermined.
+bool ExprTC::catchArmTypeIsTypeParam(const TypeRef* rt) const {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (rt->declaration) return false;
+    std::string_view n = namedRefSimpleName(rt);
+    if (n.empty()) return false;
+    return isEnclosingTypeParamName(n);
+}
+
+// fix #8415 (§14.1, §14.2 rule 3, §31.2.3, v0.376): are two type
+// ARGUMENTS the same type?
+//
+// `sema::typeRefEqual` is not the right reader here: it was written for the
+// type-PARAMETER case, where a declaration-less Named ref's only identity is
+// its spelling, so it equates ANY two declaration-less Named refs (`string`
+// with `IOException`). The head NAME is compared here, so `IGen<string>` and
+// `IGen<IOException>` are two different instantiations.
+static bool catchArmTypeArgEqual(const TypeRef* a, const TypeRef* b) {
+    if (!a || !b) return false;
+    if (a->kind != b->kind) return false;
+    if (a->nullable != b->nullable) return false;
+    switch (a->kind) {
+        case TypeRef::Kind::Error:
+            return false;
+        case TypeRef::Kind::Unit:
+            return true;
+        case TypeRef::Kind::Primitive:
+            return a->primitive == b->primitive;
+        case TypeRef::Kind::Named: {
+            if (a->declaration || b->declaration) {
+                if (a->declaration != b->declaration) return false;
+            } else if (a->headName() != b->headName()) {
+                return false;
+            }
+            if (a->genericArgs.size() != b->genericArgs.size()) return false;
+            for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+                if (!catchArmTypeArgEqual(a->genericArgs[i], b->genericArgs[i]))
+                    return false;
+            return true;
+        }
+        case TypeRef::Kind::InlineArray:
+        case TypeRef::Kind::Function:
+            // Neither kind is a declaration-less Named ref, so the shared
+            // reader's blind spot does not reach them.
+            return typeRefEqual(a, b);
+    }
+    return false;
+}
+
+// fix #8415 (§14.1, §14.2 rule 3, §31.2.3, v0.376): do two instantiations of
+// the same generic type carry the SAME type arguments? The type arguments are
+// part of the type's identity: `IGen<int>` and `IGen<string>` are two types,
+// and §12.9 is explicit that "A variance conversion establishes no
+// conformance" — a class that implements `IGen<int>` does not conform to
+// `IGen<string>`.
+static bool catchArmTypeArgsMatch(const TypeRef* a, const TypeRef* b) {
+    if (!a || !b) return false;
+    if (a->genericArgs.size() != b->genericArgs.size()) return false;
+    for (std::size_t i = 0; i < a->genericArgs.size(); ++i)
+        if (!catchArmTypeArgEqual(a->genericArgs[i], b->genericArgs[i]))
+            return false;
+    return true;
+}
+
+// fix #8415 (§14.1, §14.2 rule 3, §31.2.3, v0.376): the ancestor chain of
+// `ty` with each step read at ITS OWN instantiation.
+//
+// `namedAncestorChain` yields the DECLARED base refs — a base written in terms
+// of the derived type's own type parameters (`class B<T>: A<T>`) comes back as
+// `A<T>`, with the parameter still unbound. The §31.2.3 coverage relation
+// needs the instantiation, because the type arguments are part of a generic
+// type's identity: `B<string>` derives from `A<string>`, NOT from `A<int>`.
+// Reading each base at the instantiation its derived type names is §14.1's
+// instantiation rule.
+//
+// The cycle guard is instantiation-aware too (the same name at DIFFERENT
+// arguments is two different ancestors), which the name-only guard of
+// `namedAncestorChain` could not tell.
+std::vector<std::pair<std::string_view, TypeRef*>>
+ExprTC::catchArmInstantiatedAncestors(TypeRef* ty) {
+    std::vector<std::pair<std::string_view, TypeRef*>> result;
+    if (!ty || ty->kind != TypeRef::Kind::Named) return result;
+    struct Item {
+        TypeRef* ref;
+        std::vector<TypeRef*> args;
+    };
+    std::vector<Item> queue;
+    queue.push_back({ty, ty->genericArgs});
+    std::vector<std::pair<std::string_view, TypeRef*>> visited;
+    std::size_t walked = 0;
+    while (!queue.empty()) {
+        if (++walked > 8192) break;  // §31.2.1 NCB must terminate (#1624)
+        Item cur = queue.back();
+        queue.pop_back();
+        TypeRef* ref = cur.ref;
+        if (!ref || ref->kind != TypeRef::Kind::Named) continue;
+        std::string_view curName = namedRefSimpleName(ref);
+        if (curName.empty()) continue;
+        bool fresh = true;
+        for (const auto& [vn, vr] : visited) {
+            if (vn == curName && catchArmTypeArgsMatch(vr, ref)) {
+                fresh = false;
+                break;
+            }
+        }
+        if (!fresh) continue;
+        visited.emplace_back(curName, ref);
+        result.emplace_back(curName, ref);
+        if (ref->declaration) {
+            // The DECLARED base list: the user-declared bases with TypeSymbols
+            // (`baseTypeRefs`) plus the ones without (`nonSymbolBaseRefsOf`),
+            // exactly the two lists `namedAncestorChain` walks.
+            std::vector<TypeRef*> bases;
+            for (TypeRef* b : ref->declaration->baseTypeRefs) bases.push_back(b);
+            for (TypeRef* b : nonSymbolBaseRefsOf(ref->declaration))
+                bases.push_back(b);
+            for (TypeRef* b : bases) {
+                if (!b || b->kind != TypeRef::Kind::Named) continue;
+                // Read the base at the CURRENT instantiation (§14.1).
+                const TypeRef* inst = sema::typeAtInstantiation(
+                    b, ref->declaration, cur.args, ctx_);
+                TypeRef* instRef = const_cast<TypeRef*>(inst);
+                if (!instRef) continue;
+                queue.push_back({instRef, instRef->genericArgs});
+            }
+        } else {
+            // A built-in exception class: walk the built-in hierarchy, so two
+            // sibling built-ins still meet at their shared built-in ancestor.
+            std::string_view parentName =
+                common::builtinExceptionParentOf(namedTypeSimpleName(ref));
+            if (!parentName.empty())
+                queue.push_back({builtinAncestorTypeRef(parentName), {}});
+        }
+    }
+    return result;
+}
+
+
+// §31.2.3: does the class `sub` derive from the class `base`?
+//
+// The two directions the sources allow:
+//   * a USER class under a USER class — `isSubtype` walks the declared base
+//     chain (`TypeSymbol::baseTypes`), which is the §12 inheritance list;
+//   * anything under a BUILT-IN exception class — the ancestor-name walk
+//     (`namedAncestorChain`) reaches the built-in base through the declared
+//     base list (`nonSymbolBaseRefsOf`) and, above the built-in roots, through
+//     the built-in exception hierarchy table.
+//
+// A built-in class never derives from a user class, so that pair is false.
+bool ExprTC::catchArmClassDerivesFrom(TypeRef* sub, TypeRef* base) {
+    if (!sub || !base) return false;
+    if (base->declaration) {
+        if (!sub->declaration) return false;
+        if (!isSubtype(sub->declaration, base->declaration)) return false;
+        // fix #8415 (§14.2 rule 3, §12.9, v0.376): `isSubtype` compares the
+        // DECLARATIONS, so `B<string>` passes the `A<int>` test — but the type
+        // ARGUMENTS are part of the type's identity, and `B<string>` derives
+        // from `A<string>`, not from `A<int>`. Read the ancestor at its
+        // INSTANTIATION and compare the arguments.
+        if (base->genericArgs.empty() && sub->genericArgs.empty()) return true;
+        for (const auto& [name, ref] : catchArmInstantiatedAncestors(sub)) {
+            if (!ref || ref->declaration != base->declaration) continue;
+            if (catchArmTypeArgsMatch(ref, base)) return true;
+        }
+        return false;
+    }
+    std::string_view baseName = namedRefSimpleName(base);
+    if (baseName.empty()) return false;
+    return hasNamedAncestor(sub, baseName);
+}
+
+// §31.2.3: does the class `cls` implement the interface `iface` — directly,
+// or through its base chain (§14.2 rule 1: conformance is inherited, so a
+// subclass of a conforming class conforms too)?
+//
+// The three sources of the answer, in the order they are consulted:
+//   * a USER class's DECLARED bases — `isSubtype` over the base chain, whose
+//     `baseTypes` list carries the listed interfaces as well as the base
+//     class;
+//   * a USER class's listed BUILT-IN interface heads (no `TypeSymbol`, so
+//     they live in `nonSymbolBaseRefs` / `baseTypeRefs`);
+//   * a BUILT-IN exception class — only the failure marker `IFailure` is
+//     possible there, and `common::isBuiltinFailureMarkedException` is the
+//     ONE authority for which library classes carry it (§31.4; the same
+//     authority codegen reads).
+bool ExprTC::catchArmClassImplementsInterface(TypeRef* cls, TypeRef* iface) {
+    if (!cls || !iface) return false;
+    const std::string_view ifaceName = namedRefSimpleName(iface);
+    if (ifaceName.empty()) return false;
+    // Is the target the failure marker? A built-in exception class can
+    // implement no other interface, so this one fact decides the built-in
+    // leg. The marker is the synthesized built-in interface named
+    // `IFailure` (§31.4).
+    const bool ifaceIsFailureMarker =
+        iface->declaration &&
+        iface->declaration->isSynthesizedBuiltinInterface &&
+        iface->declaration->name == "IFailure";
+    // fix #8415 (§14.2 rule 3, §12.9, v0.376): the ancestor is read at its
+    // INSTANTIATION and the type ARGUMENTS are compared: a class that
+    // implements `IGen<int>` does not conform to `IGen<string>`.
+    for (const auto& [name, ref] : catchArmInstantiatedAncestors(cls)) {
+        if (!ref) continue;
+        if (!catchArmTypeArgsMatch(ref, iface)) continue;
+        if (ref->declaration) {
+            // A user class or interface in the chain.
+            if (iface->declaration &&
+                isSubtype(ref->declaration, iface->declaration))
+                return true;
+            if (name == ifaceName) return true;
+        } else {
+            // A built-in exception class in the chain: only the marker.
+            if (ifaceIsFailureMarker &&
+                common::isBuiltinFailureMarkedException(name))
+                return true;
+        }
+    }
+    return false;
+}
+
+// §31.2.3: is the LATER arm's type `later` fully matched by the EARLIER
+// arm's type `earlier`? See the header comment for the relation.
+bool ExprTC::catchArmTypeCoveredBy(TypeRef* earlier, TypeRef* later) {
+    if (!earlier || !later) return false;
+    // §31.2.3: "Where either arm's type is a generic type parameter,
+    // coverage is not determined."
+    if (catchArmTypeIsTypeParam(earlier) || catchArmTypeIsTypeParam(later))
+        return false;
+    const bool earlierIsIface = catchArmTypeIsInterface(earlier);
+    const bool laterIsIface = catchArmTypeIsInterface(later);
+    if (earlierIsIface) {
+        if (laterIsIface) {
+            // An interface arm covers a later interface arm when the later
+            // one EXTENDS it: every implementer of the later interface
+            // implements the earlier one.
+            if (!earlier->declaration || !later->declaration) return false;
+            if (!isSubtype(later->declaration, earlier->declaration))
+                return false;
+            // fix #8415 (§14.2 rule 3, §12.9, v0.376): the type ARGUMENTS
+            // decide the identity — `IGen<int>` is not `IGen<string>`, so an
+            // `IGen<string>` arm does not cover an `IGen<int>` one (MEASURED:
+            // the warning named the LIVE arm unreachable).
+            return catchArmTypeArgsMatch(earlier, later);
+        }
+        // An interface arm covers a later CLASS arm when that class
+        // implements the interface.
+        return catchArmClassImplementsInterface(later, earlier);
+    }
+    if (!catchArmTypeIsClass(earlier)) return false;
+    if (laterIsIface) {
+        // Only the catch-all covers an interface arm: "an earlier unguarded
+        // bare `Exception` arm covers every later arm, interface arms
+        // included" (§31.2.3). An earlier arm naming a narrower class does
+        // not: another implementer of the interface may exist.
+        return namedRefSimpleName(earlier) == "Exception" &&
+               !earlier->declaration;
+    }
+    return catchArmClassDerivesFrom(later, earlier);
+}
+
+// §31.2.3: is the LATER arm wholly covered by the EARLIER arm?
+//
+// The EARLIER arm MATCHES the union of its listed types (§31.2.1: "Matches if
+// the thrown exception is an instance of any of the listed types"), so it
+// covers a later type when AT LEAST ONE of its listed types covers it. (The
+// LATER arm is covered only when EVERY one of ITS listed types is covered —
+// "a multi-type alternative is unreachable only when every listed type is so
+// covered".)
+bool ExprTC::catchArmCoveredBy(const ast::CatchArm& earlier,
+                               const ast::CatchArm& later) {
+    if (earlier.types.empty() || later.types.empty()) return false;
+    // §31.2.3: "A guarded earlier arm covers nothing — its guard may
+    // decline, leaving the later arm reachable."
+    if (earlier.guard) return false;
+    for (const auto& laterTy : later.types) {
+        if (!laterTy) continue;
+        TypeRef* laterRef = ctx_.resolvedType(*laterTy);
+        bool covered = false;
+        for (const auto& earlierTy : earlier.types) {
+            if (!earlierTy) continue;
+            TypeRef* earlierRef = ctx_.resolvedType(*earlierTy);
+            if (catchArmTypeCoveredBy(earlierRef, laterRef)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+
+// §31.2.3: the spelling of an arm's listed types, as the source wrote them.
+//
+// §31.2.3: "The compiler emits a warning (not an error) at the later arm,
+// NAMING THE EARLIER ARM THAT COVERS IT" — so the diagnostic carries the
+// earlier arm's type list. The spelling is the source's own (§3.4's
+// qualified names), not the resolved type's: the reader of the diagnostic is
+// looking at the source, and the source is what names the arm.
+static std::string catchArmTypeSpelling(const ast::Type& t) {
+    std::string out;
+    if (t.name) {
+        for (std::size_t i = 0; i < t.name->parts.size(); ++i) {
+            if (i) out += ".";
+            out += std::string(t.name->parts[i]);
+        }
+    }
+    if (!t.genericArgs.empty()) {
+        out += "<";
+        for (std::size_t i = 0; i < t.genericArgs.size(); ++i) {
+            if (i) out += ", ";
+            if (t.genericArgs[i]) out += catchArmTypeSpelling(*t.genericArgs[i]);
+        }
+        out += ">";
+    }
+    return out;
+}
+
+// §31.2.3: the spelling of an arm's whole type list — the arm's types as the
+// source wrote them, separated by `|` (the alternative separator §31.2.1's
+// multi-type arm uses).
+static std::string catchArmTypesSpelling(const ast::CatchArm& arm) {
+    std::string out;
+    for (const auto& t : arm.types) {
+        if (!t) continue;
+        if (!out.empty()) out += " | ";
+        out += catchArmTypeSpelling(*t);
+    }
+    return out;
+}
+
+// §31.2.3: the unreachable-arm warning, over every pair of arms of one
+// `try`.
+void ExprTC::checkCatchArmUnreachable(const ast::TryStmt& trys) {
+    const std::size_t n = trys.catches.size();
+    for (std::size_t j = 1; j < n; ++j) {
+        const ast::CatchArm& later = trys.catches[j];
+        for (std::size_t i = 0; i < j; ++i) {
+            const ast::CatchArm& earlier = trys.catches[i];
+            if (!catchArmCoveredBy(earlier, later)) continue;
+            // The diagnostic is anchored on the LATER arm's body: the arm
+            // TYPE carries no span (`ast::Type` has none — see
+            // `checkCatchArmType`), so a type-anchored report would land on
+            // the degenerate 0:0.
+            SourceLocation loc = later.body ? later.body->span.begin
+                                            : trys.span.begin;
+            const std::string earlierSpelling = catchArmTypesSpelling(earlier);
+            ctx_.diagnostics().report(
+                Severity::Warning, loc,
+                "this `catch` arm is unreachable: the earlier arm on `" +
+                    (earlierSpelling.empty() ? std::string("<unnamed>")
+                                             : earlierSpelling) +
+                    "` already matches every exception this one could match "
+                    "(§31.2.3) — place the more specific arm first, or delete "
+                    "this one");
+            break;
+        }
+    }
+}
+
 // fix #6698 (§7.4 / §7.11 / §12.7 / §22.6, v0.361): the §7.11-narrowed
 // static type of a READ of a §7.4-narrowed carrier.
 //
@@ -40659,6 +41071,10 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         for (const auto& bs : dob->body) if (bs) visitStmt(*bs);
         currentScope_ = saveScope;
     } else if (auto* trys = dynamic_cast<const ast::TryStmt*>(&s)) {
+        // §31.2.3: the unreachable-arm warning — an arm that an earlier,
+        // unguarded arm already covers. The arms are analysed before they are
+        // visited, so the warning is reported in the arm's own order.
+        checkCatchArmUnreachable(*trys);
         // §7.4 (v0.214, #2116): a catch arm runs when the try body was
         // interrupted at ANY point — possibly before a fact-establishing guard
         // executed — so a readonly-field fact established INSIDE the try body
