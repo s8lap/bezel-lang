@@ -3541,6 +3541,8 @@ s27_6_9944	pass
 s27_6_9945	pass	
 s27_6_9977	pass	
 s27_6_9978	pass	
+s27_6_9979	pass	
+s27_6_9980	pass	
 s27_7_0001	pass	
 s27_7_0002	pass	
 s27_7_0003	pass	
@@ -5153,6 +5155,7 @@ s32_8_0006	fail	#4561
 s32_8_0007	pass	
 s32_8_0008	fail	#8070
 s32_9_0001	fail	divergence
+s32_10_0001	pass	
 s32_11_0001	pass	
 s32_11_0002	pass	
 s32_11_0003	pass	
