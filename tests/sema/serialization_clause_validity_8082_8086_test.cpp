@@ -156,18 +156,17 @@ BEZEL_TEST(sema_serialization_clause_validity_8083,
         "serialized");
 }
 
-// The ENUM site — an enum's serialized name is its encoded VALUE, but the
-// clause is still only an input to synthesis, so it is inert without the
-// conformance.
-BEZEL_TEST(sema_serialization_clause_validity_8083,
-           clause_on_enum_without_conformance_rejected_spec_9_8) {
-    expectDriverRejectsWithText(
-        "module Conf; "
-        "public enum Level "
-        "  Low serialized \"lo\", High; "
-        "end Level;",
-        "serialized");
-}
+// The ENUM site is NOT inert: §9.8 *Synthesis-eligibility*'s
+// component-admissibility rule says "Enums need no conformance of their own:
+// they are always eligible and are encoded as a name string rather than by
+// calling a member", so an enum's constant rename is read by the ENCLOSING
+// type's synthesized `Serialize` ("the enum-name string for an enum"), and the
+// enclosing type may be in another module. So there is no row here: the
+// admitting shape is green on the base, and a green-on-base gtest row pins
+// nothing (lane contract). The shape is carried by the matrix program
+// `v_enum_rename_without_conformance` and by the shipped
+// `xmod_enum_serialization_3140.local_enum_serialized_rename_exchange_control`
+// (module area), which is RED when the inert rule reaches an enum.
 
 // The CHOICE site.
 BEZEL_TEST(sema_serialization_clause_validity_8083,

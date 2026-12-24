@@ -26339,6 +26339,36 @@ void Resolver::checkSerializedClauseValidity() {
         const bool inSynthesis =
             (conformsIS && !handWritesS) || (conformsID && !handWritesD);
 
+        // §9.8 *Synthesis-eligibility*'s component-admissibility rule decides
+        // whether a clause on a type that declares NO conformance can still
+        // have meaning — and it splits the kinds:
+        //
+        //   "A component type is admissible as a serialized component when it
+        //   is: ... an enum; another serialization-eligible record that itself
+        //   declares `ISerializable`/`IDeserializable`; a value-like
+        //   serialization-eligible choice that itself declares
+        //   `ISerializable`/`IDeserializable`; a serialization-eligible
+        //   synthesized class (a class that declares
+        //   `ISerializable`/`IDeserializable` ...) ... Enums need no
+        //   conformance of their own: they are always eligible and are
+        //   encoded as a name string rather than by calling a member."
+        //
+        // A RECORD, a CHOICE and a CLASS are admissible as a component only
+        // when they declare the conformance THEMSELVES, so a clause on one of
+        // them can never have meaning: the type is outside synthesis whatever
+        // else references it. R1 fires for those three.
+        //
+        // An ENUM is different: it needs no conformance of its own, and the
+        // clause that renames one of its constants is read by the ENCLOSING
+        // type's synthesized `Serialize` ("the enum-name string for an enum",
+        // §9.8 *Synthesized `Serialize`* step 2), which writes the constant
+        // under its serialized name. The enclosing type may be in ANOTHER
+        // module — a dependency that declares the enum and a consumer that
+        // declares the record — and the declaring module cannot know that, so
+        // the clause cannot be called inert here. R1 does NOT fire for an
+        // enum's constants.
+        const bool clauseCanBeMeaningful = isEnum;
+
         // The type's components' serialized names, for R6. Populated for
         // every component of an in-synthesis type, whether or not it carries
         // a clause: "a rename equal to another member's identifier collides
@@ -26354,7 +26384,7 @@ void Resolver::checkSerializedClauseValidity() {
                                const ast::SerializedClause* sc,
                                const TypeRef* tr) {
             if (!sc) return true;
-            if (!inSynthesis) {
+            if (!inSynthesis && !clauseCanBeMeaningful) {
                 if (!inertReported) {
                     inertReported = true;
                     ctx_.diagnostics().report(
