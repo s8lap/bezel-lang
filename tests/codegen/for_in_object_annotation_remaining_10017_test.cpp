@@ -8,7 +8,10 @@
 //   2. `Array<T>` read inside a specialised generic body: the element was the
 //      TYPE PARAMETER `T`, unresolved, so the same;
 //   3. the per-iteration box leaked when the body REBOUND the variable and
-//      when the body was an iterator or an async method.
+//      when the body was an iterator or an async method;
+//   4. a `Dictionary` / `SortedDictionary` ENTRY source: the element is a
+//      `DictionaryEntry<K, V>` record (stdlib §4.8), a value type, so the
+//      variable holds a §8.6 box of it.
 //
 // spec §21.4 (v0.361): "An optional type annotation must match or be
 // implicitly convertible from the source's element type", and the loop
@@ -20,10 +23,8 @@
 // where `Object` (or an interface implemented by the value type) is expected,
 // the value is boxed: a heap-allocated wrapper holding the value."
 //
-// NOT covered (left out, see the issue): a `Dictionary` / `SortedDictionary`
-// entry. `DictionaryEntry<K,V>` is a synthetic record the compiler cannot box
-// ANYWHERE yet (`var o: Object := entry; o is DictionaryEntry<K,V>` already
-// fails to lower), so the loop shape is not a `for` defect.
+// Item 4 needed the entry's box itself (#10030, pinned by
+// dict_entry_box_object_10030_test.cpp); its row here is the loop shape.
 //
 // The ORACLE is the RUN with exact stdout (AOT harness, LeakSanitizer).
 
@@ -199,4 +200,34 @@ BEZEL_TEST(for_in_object_annotation_remaining_10017, async_body_releases_the_per
     for var k in 0..<50 do total := total + await Sum(a); end for;
     Console.WriteLine(total);
 )BZL"), 0, "100\n");
+}
+
+// 4. A `Dictionary<K, V>` source (§21.4, v0.368): the variable holds a box of
+// the ENTRY, which answers the entry's type tests and no component's, renders
+// as §9.1's positional records do, and is released at the end of its iteration
+// (§28.9).
+BEZEL_TEST(for_in_object_annotation_remaining_10017, dictionary_entry_source_boxes_the_entry) {
+    expectClean(run("", R"BZL(
+    var d := new Dictionary<string, int>();
+    d.Add("a", 1);
+    d.Add("b", 2);
+    var entryHits := 0;
+    var otherHits := 0;
+    var text := "";
+    for var kv: Object in d do
+      if kv is DictionaryEntry<string, int> then entryHits := entryHits + 1; end if;
+      if kv is int then otherHits := otherHits + 1; end if;
+      if kv is string then otherHits := otherHits + 1; end if;
+      text := kv.ToString();
+    end for;
+    Console.WriteLine(entryHits);
+    Console.WriteLine(otherHits);
+    Console.WriteLine(text);
+    for var k in 0..<200 do
+      for var kv: Object in d do
+        if kv is DictionaryEntry<string, int> then entryHits := entryHits + 1; end if;
+      end for;
+    end for;
+    Console.WriteLine(entryHits);
+)BZL"), 0, "2\n0\nDictionaryEntry(Key: b, Value: 2)\n402\n");
 }
