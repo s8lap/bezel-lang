@@ -2581,7 +2581,7 @@ private:
     // the §4.19 rule alone would change what those joins decide.
     std::vector<FrozenArraySite> frozenArrayExtensionSites_;
     void recordFrozenArrayExtensionSite(
-        const MethodSymbol* ms, const ast::MemberAccessExpr& ma,
+        const MethodSymbol* ms,
         const std::vector<std::pair<std::string, TypeRef*>>* binding,
         SourceLocation loc);
     // fix #10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376): publish the §4.19

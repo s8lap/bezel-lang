@@ -1373,7 +1373,7 @@ void ExprTC::noteFrozenArrayElementUse(const TypeRef* element) {
 // that list feeds the §17.11 / §12.7 / §19.3 joins, and a row added for the
 // §4.19 rule alone would change what those joins decide.
 void ExprTC::recordFrozenArrayExtensionSite(
-    const MethodSymbol* ms, const ast::MemberAccessExpr& ma,
+    const MethodSymbol* ms,
     const std::vector<std::pair<std::string, TypeRef*>>* binding,
     SourceLocation loc) {
     if (!ms || !ms->decl || !ms->extensionDecl || !binding ||

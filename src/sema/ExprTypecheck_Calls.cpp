@@ -34637,7 +34637,7 @@ void ExprTC::checkCallArity(
             // (§26.4). So the member's CALL is the instantiation site, and
             // its type argument is the RECEIVER's binding of the block's
             // parameters — the one the §26.5 rule-2 lookup recorded.
-            recordFrozenArrayExtensionSite(ms, *ma, extBinding, ce.span.begin);
+            recordFrozenArrayExtensionSite(ms, extBinding, ce.span.begin);
             // fix #5659 (§9.7 / §8.6 / §26.5, v0.330): the extension
             // RECEIVER — the one borrow-erasing POSITION no conversion-site
             // check runs through, because `checkArgsAgainstParams` below is
