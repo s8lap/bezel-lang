@@ -28921,7 +28921,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                                                  ctx_) ==
                                         FrozenArrayElement::Ineligible) {
                                         reportFrozenArrayElementRejected(
-                                            ctx_, ce.span.begin);
+                                            ctx_, ce.span.begin, elementTy);
                                     } else if (frozenArrayElementVerdict(
                                                    elementTy, ctx_) ==
                                                FrozenArrayElement::Undecided) {

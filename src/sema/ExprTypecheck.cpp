@@ -1735,7 +1735,7 @@ void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
                 (static_cast<std::uint64_t>(loc.line) << 32) |
                 static_cast<std::uint64_t>(loc.column);
             if (reported.insert(key).second)
-                reportFrozenArrayElementRejected(ctx_, loc);
+                reportFrozenArrayElementRejected(ctx_, loc, el);
             break;
         }
     }

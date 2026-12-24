@@ -12,6 +12,11 @@
 //   requires a sendable value type or string; T is not eligible. For class
 //   elements, frozen ownership trees are a designed future extension.'*"
 //
+// stdlib §4.19 (v0.377) adds: "In the message, `T` stands for the type
+// argument at the instantiation: `FrozenArray<Dog>` is reported as
+// 'FrozenArray<Dog> requires … ; Dog is not eligible'" (fix #10922) — so the
+// `T` of the quoted message is the ARGUMENT, not the type parameter.
+//
 // The restriction is a PER-INSTANTIATION check (spec §3.6 rule 2): it is read
 // at every site that names `FrozenArray<T>` — a typed local, a field, a
 // parameter, a return type, an alias, a type argument, and the
@@ -42,18 +47,32 @@
 #include "sema/Sendability.hpp"
 #include "sema/SubstArgs.hpp"
 #include "sema/TypeRef.hpp"
+#include "sema/TypeSpelling.hpp"  // spellTypeRefQualified — #10922
 
 namespace bezel::sema {
 
-// stdlib §4.19's diagnostic, VERBATIM (the stdlib quotes it), plus this
-// tree's usual citation suffix.
+// stdlib §4.19's diagnostic, with the type ARGUMENT spelled where the
+// stdlib's own `T` stands.
+//
+// fix #10922 (stdlib §4.19, v0.377): "In the message, `T` stands for the
+// type argument at the instantiation: `FrozenArray<Dog>` is reported as
+// 'FrozenArray<Dog> requires … ; Dog is not eligible'." The stdlib quotes the
+// message with the type PARAMETER's name; the ruling reads that `T` as the
+// ARGUMENT, so both occurrences are spelled with the offending type.
+//
+// The element type is spelled by the ONE speller (`spellTypeRefQualified`),
+// so the head and the offending argument cannot disagree — the #1463
+// name-list-skew lesson.
 inline void reportFrozenArrayElementRejected(SemaContext& ctx,
-                                             SourceLocation loc) {
+                                             SourceLocation loc,
+                                             const TypeRef* element) {
+    const std::string arg = spellTypeRefQualified(element);
     ctx.diagnostics().report(
         Severity::Error, loc,
-        "FrozenArray<T> requires a sendable value type or string; T is not "
-        "eligible. For class elements, frozen ownership trees are a designed "
-        "future extension. (stdlib \xC2\xA7""4.19, #9238)");
+        "FrozenArray<" + arg +
+            "> requires a sendable value type or string; " + arg +
+            " is not eligible. For class elements, frozen ownership trees are "
+            "a designed future extension. (stdlib \xC2\xA7""4.19, #9238)");
 }
 
 // The verdict on an element type, read at an instantiation site.

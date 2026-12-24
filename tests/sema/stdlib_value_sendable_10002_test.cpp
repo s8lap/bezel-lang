@@ -216,7 +216,7 @@ BEZEL_TEST(stdlib_value_sendable_10002,
            frozen_array_of_a_borrow_bearing_record_refused_stdlib_4_19) {
     auto r = runAot(kFrozenArrayOfToken);
     BEZEL_EXPECT_EQ(diagnosticMessageCount(
-                        r, "FrozenArray<T> requires a sendable value type"),
+                        r, "FrozenArray<CancellationToken> requires a sendable value type"),
                     1);
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
 }

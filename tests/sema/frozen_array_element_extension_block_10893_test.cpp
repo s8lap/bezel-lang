@@ -45,11 +45,18 @@ namespace {
 // The §4.19 diagnostic, VERBATIM as the stdlib quotes it. Asserted by TEXT,
 // so a rejection for an unrelated reason (a wrong arity, an unresolved name,
 // a §5.1 conversion failure) cannot pass.
-bool hasFrozenArrayElementRejection(const JitResult& r) {
+// `element` is the offending type ARGUMENT the instantiation names (stdlib
+// §4.19, v0.377: "In the message, `T` stands for the type argument at the
+// instantiation"; fix #10922). The rows below spell the element each of
+// their programs forms, so a row pins the ARGUMENT the message names and
+// not only the message's shape.
+bool hasFrozenArrayElementRejection(const JitResult& r, const char* element) {
+    const std::string head = std::string("FrozenArray<") + element +
+                             "> requires a sendable value type or string; " +
+                             element + " is not eligible";
     for (const auto& d : r.diagnostics.diagnostics())
         if (d.severity == bezel::Severity::Error &&
-            d.message.find("FrozenArray<T> requires a sendable value type or "
-                           "string; T is not eligible") != std::string::npos &&
+            d.message.find(head) != std::string::npos &&
             d.message.find("4.19") != std::string::npos)
             return true;
     return false;
@@ -202,7 +209,7 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionArrayParamRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Dog"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -217,7 +224,7 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionCallsGenericMethodRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Dog"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -230,7 +237,7 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionOnGenericClassRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Dog"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -244,7 +251,7 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionChainsToGenericMethodRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Dog"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -258,7 +265,7 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionInstantiatesGenericTypeRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Dog"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -368,7 +375,7 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionMemberClassArgumentProgram);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Two<int, Dog>"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -380,6 +387,6 @@ BEZEL_TEST(frozen_array_element_extension_block_10893,
     JitResult r = runAot(kExtensionReceiverClassArgumentProgram);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Two<Dog, int>"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }

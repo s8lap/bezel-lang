@@ -4426,7 +4426,7 @@ void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
     if (!el) return;
     switch (frozenArrayElementVerdict(el, ctx_)) {
     case FrozenArrayElement::Ineligible:
-        reportFrozenArrayElementRejected(ctx_, id.span.begin);
+        reportFrozenArrayElementRejected(ctx_, id.span.begin, el);
         break;
     case FrozenArrayElement::Undecided:
         // A bare generic parameter: the verdict belongs to the instantiation
@@ -6117,7 +6117,7 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     const TypeRef* el = ref.genericArgs[0];
                     switch (frozenArrayElementVerdict(el, ctx_)) {
                     case FrozenArrayElement::Ineligible:
-                        reportFrozenArrayElementRejected(ctx_, t.span.begin);
+                        reportFrozenArrayElementRejected(ctx_, t.span.begin, el);
                         break;
                     case FrozenArrayElement::Undecided:
                         // A bare generic parameter: no concrete element type

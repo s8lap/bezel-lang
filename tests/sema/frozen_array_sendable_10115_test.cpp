@@ -255,7 +255,7 @@ const char* kNotSendable = "Domain.Spawn argument is not sendable";
 
 // §4.19's element-restriction diagnostic, VERBATIM as the stdlib quotes it.
 const char* kElementRejected =
-    "FrozenArray<T> requires a sendable value type or string";
+    "FrozenArray<Box<Dog>> requires a sendable value type or string";
 
 }  // namespace
 

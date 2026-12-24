@@ -112,7 +112,8 @@ BEZEL_TEST(sema_atomic_type_argument_element_10986,
         "    return 0; "
         "  end Main; "
         "end Program;",
-        "Atomic<T> requires a cell-sized primitive type; T is not eligible");
+        "Atomic<Box<Klass>> requires a cell-sized primitive type; Box<Klass> "
+        "is not eligible");
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +141,8 @@ BEZEL_TEST(sema_atomic_type_argument_element_10986,
         "    return 0; "
         "  end Main; "
         "end Program;",
-        "Atomic<T> requires a cell-sized primitive type; T is not eligible");
+        "Atomic<double> requires a cell-sized primitive type; double is not "
+        "eligible");
 }
 
 // ---------------------------------------------------------------------------
@@ -175,7 +177,8 @@ BEZEL_TEST(sema_atomic_type_argument_element_10986,
         "    return 0; "
         "  end Main; "
         "end Program;",
-        "Atomic<T> requires a cell-sized primitive type; T is not eligible");
+        "Atomic<double> requires a cell-sized primitive type; double is not "
+        "eligible");
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +203,7 @@ BEZEL_TEST(sema_atomic_type_argument_element_10986,
         "    return 0; "
         "  end Main; "
         "end Program;",
-        "AtomicInteger<T> requires a primitive integer type");
+        "AtomicInteger<bool> requires a primitive integer type");
 }
 
 // ---------------------------------------------------------------------------

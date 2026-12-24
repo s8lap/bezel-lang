@@ -90,8 +90,8 @@ std::string needProgram(const std::string& decls, const std::string& calls) {
 }
 
 const char* const kFrozenElement =
-    "FrozenArray<T> requires a sendable value type or string; T is not "
-    "eligible";
+    "FrozenArray<Box<Klass>> requires a sendable value type or string; "
+    "Box<Klass> is not eligible";
 
 }  // namespace
 

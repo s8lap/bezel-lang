@@ -320,8 +320,9 @@ void expectFrozenArrayElementRejected(const char* src) {
     bool saw = false;
     for (const auto& d : r.diagnostics.diagnostics())
         if (d.severity == bezel::Severity::Error &&
-            d.message.find("FrozenArray<T> requires a sendable value type or "
-                           "string; T is not eligible") != std::string::npos &&
+            d.message.find("FrozenArray<() -> int> requires a sendable value "
+                           "type or string; () -> int is not eligible") !=
+                std::string::npos &&
             d.message.find("4.19") != std::string::npos) {
             saw = true;
             break;

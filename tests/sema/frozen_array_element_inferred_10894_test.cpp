@@ -48,8 +48,8 @@ namespace {
 bool hasFrozenArrayElementRejection(const JitResult& r) {
     for (const auto& d : r.diagnostics.diagnostics())
         if (d.severity == bezel::Severity::Error &&
-            d.message.find("FrozenArray<T> requires a sendable value type or "
-                           "string; T is not eligible") != std::string::npos &&
+            d.message.find("FrozenArray<Dog> requires a sendable value type or "
+                           "string; Dog is not eligible") != std::string::npos &&
             d.message.find("4.19") != std::string::npos)
             return true;
     return false;

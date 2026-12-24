@@ -13,6 +13,13 @@
 //     AtomicInteger<T>.Increment/Decrement/Add — available only on
 //       AtomicInteger; calling them on Atomic<T> is a name-resolution error.
 //
+//   stdlib §6.4 v0.377 (fix #10922): "As in §4.19, `T` in the message stands
+//     for the type argument" — so the quoted message's `T` is the ARGUMENT at
+//     the instantiation, and the rows below assert the message with the
+//     offending type spelled: `Atomic<float> requires a cell-sized primitive
+//     type; float is not eligible`, `AtomicInteger<bool> requires a
+//     primitive integer type …; bool is not eligible`.
+//
 // Tests cover:
 //   (a) Atomic<T> restriction — invalid T rejected with verbatim diagnostic.
 //   (b) Atomic<T> restriction — valid T accepted (positive cases).
@@ -72,9 +79,11 @@ BEZEL_TEST(atomic_647_sema_6_4,
         "    using var a := new Atomic<float>(0.0); "
         "  end Test; "
         "end C;");
-    // §6.4 verbatim: "Atomic<T> requires a cell-sized primitive type; T is not eligible."
+    // §6.4 (v0.377): "As in §4.19, `T` in the message stands for the type
+    // argument" — so `Atomic<float>` is reported as "Atomic<float> requires a
+    // cell-sized primitive type; float is not eligible" (fix #10922).
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "Atomic<T> requires a cell-sized primitive type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "Atomic<float> requires a cell-sized primitive type; float is not eligible"));
 }
 
 // §6.4 v0.140: Atomic<double> is rejected.
@@ -88,7 +97,7 @@ BEZEL_TEST(atomic_647_sema_6_4,
         "  end Test; "
         "end C;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "Atomic<T> requires a cell-sized primitive type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "Atomic<double> requires a cell-sized primitive type; double is not eligible"));
 }
 
 // §6.4 v0.140: Atomic<string> is rejected.
@@ -102,7 +111,7 @@ BEZEL_TEST(atomic_647_sema_6_4,
         "  end Test; "
         "end C;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "Atomic<T> requires a cell-sized primitive type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "Atomic<string> requires a cell-sized primitive type; string is not eligible"));
 }
 
 // ===========================================================================
@@ -183,9 +192,11 @@ BEZEL_TEST(atomic_647_sema_6_4,
         "    using var a := new AtomicInteger<bool>(false); "
         "  end Test; "
         "end C;");
-    // §6.4: bool is not eligible for AtomicInteger.
+    // §6.4 (v0.377): `T` stands for the type argument — "AtomicInteger<bool>
+    // requires a primitive integer type …; bool is not eligible" (#10922).
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "AtomicInteger<T> requires a primitive integer type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "AtomicInteger<bool> requires a primitive integer type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "bool is not eligible"));
 }
 
 // §6.4 v0.140: AtomicInteger<char> is rejected.
@@ -199,7 +210,8 @@ BEZEL_TEST(atomic_647_sema_6_4,
         "  end Test; "
         "end C;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "AtomicInteger<T> requires a primitive integer type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "AtomicInteger<char> requires a primitive integer type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "char is not eligible"));
 }
 
 // §6.4 v0.140: AtomicInteger<float> is rejected.
@@ -213,7 +225,8 @@ BEZEL_TEST(atomic_647_sema_6_4,
         "  end Test; "
         "end C;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "AtomicInteger<T> requires a primitive integer type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "AtomicInteger<float> requires a primitive integer type"));
+    BEZEL_EXPECT_TRUE(hasDiagContaining(r, "float is not eligible"));
 }
 
 // ===========================================================================

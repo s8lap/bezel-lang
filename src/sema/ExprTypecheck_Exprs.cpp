@@ -11793,7 +11793,8 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                         ctx_, ne->span.begin,
                         rt->headName() == "Atomic"
                             ? AtomicFamily::Atomic
-                            : AtomicFamily::AtomicInteger);
+                            : AtomicFamily::AtomicInteger,
+                        rt->genericArgs[0]);
                 // issue #545: `new __Buffer<T>(n)` — T-restriction check.
                 // __Buffer<T> requires T to be a value-type primitive in this revision:
                 // {bool, char, byte, sbyte, short, ushort, int, uint, long, ulong,

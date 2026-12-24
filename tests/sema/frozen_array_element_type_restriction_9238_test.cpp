@@ -36,14 +36,24 @@ using bezel::test::runAot;
 
 namespace {
 
-// The §4.19 diagnostic, VERBATIM as the stdlib quotes it. Asserted by TEXT,
-// so a rejection for an unrelated reason (a wrong arity, an unresolved name,
-// a §5.1 conversion failure) cannot pass.
-bool hasFrozenArrayElementRejection(const JitResult& r) {
+// The §4.19 diagnostic, VERBATIM as the stdlib quotes it — with the `T` of
+// the quoted message spelled as the TYPE ARGUMENT at the instantiation (stdlib
+// §4.19, v0.377: "In the message, `T` stands for the type argument at the
+// instantiation"; fix #10922). Asserted by TEXT, so a rejection for an
+// unrelated reason (a wrong arity, an unresolved name, a §5.1 conversion
+// failure) cannot pass.
+//
+// `element` is the offending type argument the instantiation names: the rows
+// below spell the element each of their programs forms — a function type, a
+// class, a generic value record — so the row pins the ARGUMENT the message
+// names, not only the message's shape.
+bool hasFrozenArrayElementRejection(const JitResult& r, const char* element) {
+    const std::string head = std::string("FrozenArray<") + element +
+                             "> requires a sendable value type or string; " +
+                             element + " is not eligible";
     for (const auto& d : r.diagnostics.diagnostics())
         if (d.severity == bezel::Severity::Error &&
-            d.message.find("FrozenArray<T> requires a sendable value type or "
-                           "string; T is not eligible") != std::string::npos &&
+            d.message.find(head) != std::string::npos &&
             d.message.find("4.19") != std::string::npos)
             return true;
     return false;
@@ -181,7 +191,7 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
     JitResult r = runAot(kFunctionElementRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "() -> int"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -193,7 +203,7 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
     JitResult r = runAot(kClassElementRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "Dog"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -206,7 +216,7 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
     JitResult r = runAot(kAnnotationRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "() -> int"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -219,7 +229,7 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
     JitResult r = runAot(kBareFromRepro);
     BEZEL_EXPECT_FALSE(r.ran);
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_TRUE(hasFrozenArrayElementRejection(r, "() -> int"));
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 }
 
@@ -230,7 +240,7 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
 BEZEL_TEST(frozen_array_element_type_restriction_9238,
            generic_value_record_element_admitted_spec_4_19) {
     JitResult r = runAot(kGenericRecordElementAdmitted);
-    BEZEL_EXPECT_FALSE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_FALSE(hasFrozenArrayElementRejection(r, "Box<int>"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("1\n"));
@@ -243,7 +253,7 @@ BEZEL_TEST(frozen_array_element_type_restriction_9238,
 BEZEL_TEST(frozen_array_element_type_restriction_9238,
            stdlib_value_record_elements_not_rejected_issue_10002) {
     JitResult r = runAot(kStdlibValueRecordsAdmitted);
-    BEZEL_EXPECT_FALSE(hasFrozenArrayElementRejection(r));
+    BEZEL_EXPECT_FALSE(hasFrozenArrayElementRejection(r, "Range<int>"));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("1\n"));

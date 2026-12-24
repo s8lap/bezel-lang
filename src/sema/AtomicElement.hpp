@@ -24,6 +24,10 @@
 // `short`, `ushort`, `int`, `uint`, `long`, `ulong` — "`bool`, `char`,
 // `IntPtr`, and `UIntPtr` are not eligible".
 //
+// stdlib §6.4 (v0.377) adds, of the message §6.4 quotes: "As in §4.19, `T`
+// in the message stands for the type argument" (fix #10922) — so the `T` of
+// the quoted message is the ARGUMENT, not the type parameter.
+//
 // §14.1 (v0.376) is what makes the restriction a rule about the TYPE and not
 // about the constructor: "A generic type is instantiated by being NAMED, not
 // only by being constructed: a constructed type in a field, local, parameter,
@@ -47,6 +51,7 @@
 #include "ast/Node.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/TypeRef.hpp"
+#include "sema/TypeSpelling.hpp"  // spellTypeRefQualified — #10922
 
 namespace bezel::sema {
 
@@ -62,26 +67,42 @@ enum class AtomicElement {
                 // the instantiation that binds it (§3.6 rule 2)
 };
 
-// stdlib §6.4's two diagnostics, VERBATIM for the `Atomic<T>` one (the
-// stdlib quotes it), plus this tree's usual citation suffix.
+// stdlib §6.4's two diagnostics, with the type ARGUMENT spelled where the
+// stdlib's own `T` stands.
+//
+// fix #10922 (stdlib §6.4, v0.377): "As in §4.19, `T` in the message stands
+// for the type argument" — so `Atomic<double>` is reported as "Atomic<double>
+// requires a cell-sized primitive type; double is not eligible". The element
+// type is spelled by the ONE speller (`spellTypeRefQualified`), so the head
+// and the offending argument cannot disagree — the #1463 name-list-skew
+// lesson.
+//
+// The `AtomicInteger<T>` message is NOT quoted by the stdlib (§6.4 states no
+// message for it); its wording mirrors §6.4's `AtomicInteger<T>` prose, and
+// the same rule applies to it — the ruling of #10922 says so.
 inline void reportAtomicElementRejected(SemaContext& ctx, SourceLocation loc,
-                                        AtomicFamily family) {
+                                        AtomicFamily family,
+                                        const TypeRef* element) {
+    const std::string arg = spellTypeRefQualified(element);
     if (family == AtomicFamily::AtomicInteger) {
         // Diagnostic NOT verbatim (§6.4 has none for AtomicInteger);
         // wording mirrors §6.4's AtomicInteger restriction prose.
         ctx.diagnostics().report(
             Severity::Error, loc,
-            "AtomicInteger<T> requires a primitive integer type (byte, sbyte, "
-            "short, ushort, int, uint, long, ulong); T is not eligible. For "
-            "bool, char, IntPtr, or UIntPtr atomics, use Atomic<T> and "
-            "CompareExchange directly. (stdlib \xC2\xA7""6.4, #647)");
+            "AtomicInteger<" + arg +
+                "> requires a primitive integer type (byte, sbyte, short, "
+                "ushort, int, uint, long, ulong); " + arg +
+                " is not eligible. For bool, char, IntPtr, or UIntPtr "
+                "atomics, use Atomic<" + arg +
+                "> and CompareExchange directly. (stdlib \xC2\xA7""6.4, #647)");
         return;
     }
     ctx.diagnostics().report(
         Severity::Error, loc,
-        "Atomic<T> requires a cell-sized primitive type; T is not eligible. "
-        "For floating-point atomics, use Atomic<int> with a bit-cast; for "
-        "record-typed atomics, use a Mutex. (stdlib \xC2\xA7""6.4, #647)");
+        "Atomic<" + arg + "> requires a cell-sized primitive type; " + arg +
+            " is not eligible. For floating-point atomics, use Atomic<int> "
+            "with a bit-cast; for record-typed atomics, use a Mutex. "
+            "(stdlib \xC2\xA7""6.4, #647)");
 }
 
 // stdlib §6.4's two element sets.

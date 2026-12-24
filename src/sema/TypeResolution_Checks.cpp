@@ -7098,7 +7098,8 @@ void Resolver::checkAtomicElementSites() {
                                                         : "Atomic|") +
                 spellTypeRefQualified(el);
             if (!reportedElements.insert(key).second) continue;
-            reportAtomicElementRejected(ctx_, s.spelling->span.begin, s.family);
+            reportAtomicElementRejected(ctx_, s.spelling->span.begin, s.family,
+                                        el);
             continue;
         }
         // (2) the OPEN site: the element still names a type parameter of the
@@ -7119,7 +7120,7 @@ void Resolver::checkAtomicElementSites() {
                 AtomicElement::Ineligible)
                 continue;
             if (!reportedInstantiations.insert(inst.siteKey).second) continue;
-            reportAtomicElementRejected(ctx_, inst.loc, s.family);
+            reportAtomicElementRejected(ctx_, inst.loc, s.family, substituted);
         }
     }
 }
