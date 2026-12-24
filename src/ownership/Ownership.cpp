@@ -8202,6 +8202,10 @@ ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
     // A getter "may not return a fresh owned value", an imported one included.
     if (dynamic_cast<sema::PropertySymbol*>(symbol))
         return ValueOwnership::Borrowed;
+    // fix #11058: "Field access `obj.f` where `f` is not `owned`" over a
+    // record the standard library declares, whose component has no symbol.
+    if (sema::readsBuiltinRecordComponent(ctx_, value))
+        return ValueOwnership::Borrowed;
     // §36.5 row 4. callResultIsAnnouncedBorrow does not know an imported
     // method; one that returns an owning collection is classified here.
     if (callResultIsAnnouncedBorrow(value)) return ValueOwnership::Borrowed;

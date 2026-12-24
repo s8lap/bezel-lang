@@ -26453,6 +26453,10 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
                     return isBorrowableOwnedSinkType(ctx_.exprType(*e));
             }
         }
+        // fix #11058 (stdlib §4.8, §36.4, v0.376): the same read on a record
+        // the standard library declares (`entry.Value`), which has no symbol.
+        if (sema::readsBuiltinRecordComponent(ctx_, *e))
+            return isBorrowableOwnedSinkType(ctx_.exprType(*e));
     }
     const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
     // fix #4008 (§28.3 / §20, v0.294): a borrow returned through either

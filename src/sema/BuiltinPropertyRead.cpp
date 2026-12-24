@@ -5,6 +5,7 @@
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
+#include "sema/WithFamily.hpp"  // builtinRecordComponent
 
 namespace bezel::sema {
 
@@ -99,6 +100,15 @@ bool readsBuiltinProperty(const SemaContext& ctx, const ast::Expr& read) {
     const std::string_view head = builtinPropertyReceiverHead(receiver);
     return common::isBuiltinExceptionName(head) &&
            onExceptionSurface(head, member);
+}
+
+bool readsBuiltinRecordComponent(const SemaContext& ctx,
+                                 const ast::Expr& read) {
+    const auto [target, member] = memberAccessOf(read);
+    if (!target || ctx.exprSymbol(read)) return false;
+    const TypeRef* receiver = ctx.exprType(*target);
+    return isBuiltinRecordTypeRef(receiver) &&
+           builtinRecordComponent(builtinRecordName(receiver), member);
 }
 
 }  // namespace bezel::sema

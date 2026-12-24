@@ -22,6 +22,7 @@
                                     // index parameter with (see allParamsMatch)
 #include "sema/TypeSpelling.hpp"  // spellTypeRefWithArgs — §9.5 the `with` source's
                                    // DECLARED type name (fix #9466)
+#include "sema/BuiltinPropertyRead.hpp"  // readsBuiltinRecordComponent (#11058)
 #include "sema/WithFamily.hpp"      // withSourceKind — §9.5 the `with` source's DECLARED kind (fix #9446)
 
 #include <cmath>
@@ -16187,6 +16188,18 @@ std::string ExprTC::moveThroughBorrowedMoveOnlyArrayWholeBindingName(
 // an interface slot, a pattern-binding array — all handled by sibling
 // helpers, OR a value-typed field, OR an `owned`-tagged field).
 std::string ExprTC::moveOnNonOwnedFieldName(const ast::Expr& operand) const {
+    // `x!` has "`x`'s own classification" (§36.4 *Producers*, v0.376). The
+    // capture of an `owned` primary-constructor parameter is left as it was:
+    // `move v!` is the spelling this compiler admits for consuming one in an
+    // initializer (§22.10), and nothing here follows that consume.
+    if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&operand)) {
+        if (!pb->operand) return "";
+        if (auto* fs = dynamic_cast<sema::FieldSymbol*>(
+                ctx_.exprSymbol(*pb->operand));
+            fs && fs->posParam && fs->posParam->modifier == "owned")
+            return "";
+        return moveOnNonOwnedFieldName(*pb->operand);
+    }
     auto isOwnedField = [](sema::Symbol* sym) -> bool {
         auto* fs = dynamic_cast<sema::FieldSymbol*>(sym);
         if (!fs) return false;
@@ -16232,8 +16245,11 @@ std::string ExprTC::moveOnNonOwnedFieldName(const ast::Expr& operand) const {
     if (dynamic_cast<const ast::MemberAccessExpr*>(&operand)) {
         sema::Symbol* sym = ctx_.exprSymbol(operand);
         if (isOwnedField(sym)) return {};
-        auto* fs = dynamic_cast<sema::FieldSymbol*>(sym);
-        if (!fs) return {};
+        // A component of a standard-library record (`entry.Value`) is such a
+        // field and carries no symbol. // per §9.7, #11058
+        if (!dynamic_cast<sema::FieldSymbol*>(sym) &&
+            !readsBuiltinRecordComponent(ctx_, operand))
+            return {};
         if (!isReferenceFieldType(operandTy)) return {};
         if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&operand)) {
             std::string recv;

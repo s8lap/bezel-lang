@@ -61,4 +61,12 @@ bool readsBuiltinProperty(const SemaContext& ctx, const ast::Expr& read);
 const common::BuiltinPropertyDecl* builtinPropertyRow(
     const SemaContext& ctx, const ast::Expr& read);
 
+// fix #11058 (stdlib §4.8, §9.7, §36.4 *Producers*, v0.376): true when
+// `read` reads a component of a record the standard library declares
+// (`entry.Value` on a `DictionaryEntry<K, V>`). The component is a field that
+// is not `owned`, which a record cannot have, so a class-typed one lends its
+// value. Like a built-in property, it carries no symbol. A `!` is not looked
+// through.
+bool readsBuiltinRecordComponent(const SemaContext& ctx, const ast::Expr& read);
+
 }  // namespace bezel::sema
