@@ -1366,8 +1366,16 @@ std::string recordFailurePath(const TypeRef* rt, SemaContext& ctx, int depth) {
             if (isSendableType(ft, ctx)) return {};
             std::string sub;
             if (depth + 1 < kMaxDepth) sub = recordFailurePath(ft, ctx, depth + 1);
+            // fix #10896 (§30.14 / §9.7, v0.376): the nested path is a SEPARATE
+            // step of the chain, and it needs a SEPARATOR: the fragment was
+            // appended with no separator at all, so a nested record read
+            // "…that is not sendablefield `K` has class type `Klass`" — two
+            // steps run together into one word. The separator the rest of the
+            // chain uses is ": " (the choice payload's arm below, the
+            // element-record arm, and the class arm's own `kPrefix`).
             return std::string("has record type `") +
-                   typeDisplayName(ft) + "` that is not sendable" + sub;
+                   typeDisplayName(ft) + "` that is not sendable" +
+                   (sub.empty() ? std::string() : std::string(": ") + sub);
         }
         if (isSendableType(ft, ctx)) return {};
         // §35.12: "Borrow-bearing choices are never sendable", an owning choice
@@ -1447,13 +1455,20 @@ std::string sealedClassFailurePath(const TypeRef* rt, SemaContext& ctx,
                 // reported as "not sealed".
                 innerSealed = innerSealed || typeIsClosed(ft->declaration);
                 sub = innerSealed ? sealedClassFailurePath(ft, ctx, depth + 1)
-                                  : std::string(" class `") +
+                                  : std::string("class `") +
                                         typeDisplayName(ft) +
                                         "` is neither `sealed` nor `closed` "
                                         "(§30.14 rule 1)";
             }
+            // fix #10896 (§30.14 / §9.7, v0.376): the nested path is a
+            // SEPARATE step of the chain and needs the SAME ": " separator
+            // the record arm above now uses — the fragment was appended with
+            // no separator (and carried a leading space of its own), so the
+            // two steps ran together: "…that is not sendable class `X` is
+            // neither `sealed` nor `closed`".
             return std::string("has `owned` class type `") +
-                   typeDisplayName(ft) + "` that is not sendable" + sub;
+                   typeDisplayName(ft) + "` that is not sendable" +
+                   (sub.empty() ? std::string() : std::string(": ") + sub);
         }
         if (!isSendableType(ft, ctx))
             return std::string("has type `") + typeDisplayName(ft) +
