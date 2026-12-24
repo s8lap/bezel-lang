@@ -1338,6 +1338,38 @@ BEZEL_TEST(sema_case_exhaust, type_bound_filters_solved_param_spec_19_6) {
     BEZEL_EXPECT_FALSE(exempt.diagnostics.hasErrors());
 }
 
+// fix #11049 (§19.6 / §14.2, v0.376): the bound's type arguments count, read at
+// the leaf's own. `Sq: IG<int>` satisfies `where K: IG<V>` at V = int, so
+// `B<Sq, int>` has the leaf L and the `case` without it draws the warning. At
+// V = string no `L` exists, and the arm for R covers `B<Sq, string>`: the leaf
+// was reported as missing there.
+BEZEL_TEST(sema_case_exhaust,
+           leaf_type_bound_over_another_parameter_is_read_at_the_solution_spec_19_6) {
+    auto run = [](const std::string& v) {
+        return parseSemaAll(
+            "module M; "
+            "interface IG<T> method G(): T; end IG; "
+            "class Sq : IG<int> public method G(): int => 1; end Sq; "
+            "closed class B<K, V> end B; "
+            "sealed class L<K, V> : B<K, V> where K: IG<V> end L; "
+            "sealed class R : B<Sq, " + v + "> end R; "
+            "class Calc "
+            "  public method M(b: B<Sq, " + v + ">): int "
+            "    var a := (case b of "
+            "      var r: R => 1 "
+            "); "
+            "    return a; "
+            "  end M; "
+            "end Calc;");
+    };
+    auto exists = run("int");
+    BEZEL_EXPECT_TRUE(hasNonExhaustiveWarning(exists));
+    BEZEL_EXPECT_FALSE(exists.diagnostics.hasErrors());
+    auto none = run("string");
+    BEZEL_EXPECT_FALSE(hasNonExhaustiveWarning(none));
+    BEZEL_EXPECT_FALSE(none.diagnostics.hasErrors());
+}
+
 // (b) THE CENSUS PROHIBITION guard. `L<Z>: Message where Z: SealedC`, with Z
 // having NO occurrence in the root instantiation `Message`. §19.6 v0.196: "a
 // parameter of L with no occurrence in the root instantiation leaves the

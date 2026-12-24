@@ -3793,18 +3793,19 @@ bool ExprTC::groundSatisfiesNew(const TypeRef* arg, bool& decided) {
 }
 
 // §19.6 (v0.196, #1816 s6): does a FULLY-GROUND solved type PROVABLY satisfy a
-// type-bound `where Y: I` (`item.kind == "type"`)? A type bound is discharged by
-// §14.2 declaration-based subtyping — ExprTC::isSubtype walks the class- and
-// interface-base chain and (deliberately) IGNORES generic arguments, which is
-// decidable ONLY on an already-GROUND σ(Y). A still-free parameter is NEVER
-// rescued here by enumerating the bound's conformers: that is the §19.6 CENSUS
-// PROHIBITION — a bound's conformer set is module-visibility-dependent, so a
-// census would make the verdict cross-module-unstable and could WRONGLY prove
-// exhaustiveness (declines D8: zero-conformer / sealed bounds do NOT become
-// census-resolved). A free param never reaches this filter anyway — the s3
-// no-occurrence check already returned Undetermined. `decided` is left false
-// whenever satisfaction is not verifiable here, so the caller KEEPS the solution
-// (a type-bound filter never causes a FALSE exemption of an inhabited leaf).
+// type-bound `where Y: I` (`item.kind == "type"`)? A generic bound is decided by
+// the §14.2 conformance walk an instantiation site uses
+// (`argSatisfiesTypeBound`), type arguments included; `bound` is the clause's
+// bound at the solution (`typeBoundAt`). A bound without type arguments is
+// decided by declaration. Both ONLY on an already-GROUND σ(Y). A still-free parameter is NEVER rescued here by enumerating the bound's
+// conformers: that is the §19.6 CENSUS PROHIBITION — a bound's conformer set is
+// module-visibility-dependent, so a census would make the verdict cross-module-
+// unstable and could WRONGLY prove exhaustiveness (declines D8: zero-conformer /
+// sealed bounds do NOT become census-resolved). A free param never reaches this
+// filter anyway — the s3 no-occurrence check already returned Undetermined.
+// `decided` is left false whenever satisfaction is not verifiable here, so the
+// caller KEEPS the solution (a type-bound filter never causes a FALSE exemption
+// of an inhabited leaf).
 bool ExprTC::groundSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                                       bool& decided) {
     decided = false;
@@ -3819,12 +3820,12 @@ bool ExprTC::groundSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
     // method-call-site check, ExprTypecheck_Calls.cpp). Provably violated.
     if (arg->nullable) { decided = true; return false; }
     if (arg->kind == TypeRef::Kind::Named && arg->declaration) {
-        // §14.2 declaration-based subtyping — decidable on a ground σ(Y). It
-        // conservatively ignores generic args, so a same-declaration but wrong-
-        // generic-arg conformer reads as SATISFYING (a spurious KEEP, never a
-        // false exemption — the sound direction).
+        // fix #11049 (§14.2 *Interface conformance* rule 1, §12.9, v0.376):
+        // `IG<int>` does not satisfy `where T: IG<string>`.
         decided = true;
-        return isSubtype(arg->declaration, bound->declaration);
+        return bound->genericArgs.empty()
+                   ? isSubtype(arg->declaration, bound->declaration)
+                   : argSatisfiesTypeBound(arg, bound, &ctx_);
     }
     if (arg->kind == TypeRef::Kind::Primitive) {
         // A primitive conforms ONLY to the compiler-provided builtin interfaces
@@ -3841,6 +3842,30 @@ bool ExprTC::groundSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
     // Unit / InlineArray / Function ground σ(Y): value/function types whose
     // conformance to an interface bound is not modeled here — defer (keep).
     return false;
+}
+
+// The bound of a `where Y: I<...>` clause at the type arguments `solution`
+// gives (`where K: IG<V>` at K = Z, V = int is `IG<int>`). Null when one of
+// them is not known, which leaves the clause undecided. A type parameter in
+// scope that arrives as an argument is marked as a type of its own (#8741): the
+// conformance walk reads an unmarked one as the constraint's parameter.
+TypeRef* ExprTC::typeBoundAt(
+    TypeRef* bound,
+    const std::unordered_map<std::string_view, TypeRef*>& solution) {
+    if (!bound || bound->genericArgs.empty()) return bound;
+    for (const auto& [name, ty] : solution)
+        if (!ty) return nullptr;
+    bound = substituteReturnType(bound, solution);
+    if (!bound) return nullptr;
+    TypeRef* at = ctx_.makeTypeRef(*bound);
+    for (TypeRef*& a : at->genericArgs) {
+        if (!a || a->kind != TypeRef::Kind::Named || a->declaration ||
+            !a->genericArgs.empty() || !isInScopeTypeParam(a->headName()))
+            continue;
+        a = ctx_.makeTypeRef(*a);
+        a->typeParam = TypeRef::TypeParamBinding::NotParam;
+    }
+    return at;
 }
 
 // §19.6 (v0.196, #1816 s5+s6): CLAUSE (b) of the determination rule. After the
@@ -3863,6 +3888,12 @@ bool ExprTC::leafSolutionViolatesScalarConstraint(
     TypeSymbol* leaf, TypeSymbol* root,
     const std::unordered_map<std::string_view, TypeRef*>& solution) {
     if (!leaf) return false;
+
+    // argSubst: cur's own generic-param NAME -> the ground TypeRef it stands for
+    // under σ. At the leaf itself each param maps to its σ binding; at each base
+    // level the param maps to the arg it received (expressed in leaf params,
+    // then σ-substituted).
+    std::unordered_map<std::string_view, TypeRef*> argSubst;
 
     // Apply ONE scalar constraint item to a ground argument; true iff it is
     // PROVABLY violated (the §14.2 reported-violation conditions of
@@ -3902,20 +3933,17 @@ bool ExprTC::leafSolutionViolatesScalarConstraint(
                 bound = ctx_.resolvedType(*item.astBound);
             }
             bool decided = false;
-            bool ok = groundSatisfiesTypeBound(arg, bound, decided);
+            bool ok = groundSatisfiesTypeBound(
+                arg, typeBoundAt(bound, argSubst), decided);
             return decided && !ok;  // provably outside the bound ⇒ σ drops out
         }
         return false;  // unknown kind: not a scalar filter
     };
 
     const TypeSymbol* cur = leaf;
-    // argSubst: cur's own generic-param NAME -> the ground TypeRef it stands for
-    // under σ. At the leaf itself each param maps to its σ binding; at each base
-    // level the param maps to the arg it received (expressed in leaf params,
-    // then σ-substituted). curSubst: cur's param -> its arg expressed in LEAF
-    // params, the composition state that carries to the next base (identity at
-    // the leaf), mirroring leafRootInstantiation.
-    std::unordered_map<std::string_view, TypeRef*> argSubst;
+    // curSubst: cur's param -> its arg expressed in LEAF params, the
+    // composition state that carries to the next base (identity at the leaf),
+    // mirroring leafRootInstantiation.
     for (const Symbol* gp : leaf->genericParams)
         if (gp) {
             auto it = solution.find(gp->name);
@@ -24019,7 +24047,8 @@ bool ExprTC::typeParamArgProvablyLacksBound(const TypeRef* arg,
 // *applicability* filter, never a ranking signal"), not an additional
 // diagnostic site.
 bool ExprTC::extConstraintItemProvablyViolated(
-    const ast::ConstraintItem& item, const TypeRef* arg) {
+    const ast::ConstraintItem& item, const TypeRef* arg,
+    const std::unordered_map<std::string_view, TypeRef*>& solution) {
     if (!arg || arg->kind == TypeRef::Kind::Error) return false;
     if (item.kind == "notnull") {
         // §14.2: a `where T: notnull` excludes every nullable type.
@@ -24086,14 +24115,12 @@ bool ExprTC::extConstraintItemProvablyViolated(
     if (item.kind == "type") {
         // §14.2 type-bound `where T: IFoo`. Resolve the bound's AST node to a
         // TypeRef (resolveTypes populates ctx.resolvedType for every visitable
-        // type node). The bound's own generic args may still name block-level
-        // type parameters — fine, because declaration-based subtyping
-        // (groundSatisfiesTypeBound's `isSubtype` walk, §14.2) IGNORES generic
-        // args, which is the SOUND direction for our purposes (a
-        // wrong-generic-arg conformer reads as SATISFYING — a spurious KEEP,
-        // never a false drop). An unbound bound (null astBound) keeps.
+        // type node). It is read at the block's type arguments, as an
+        // instantiation site does (§26.4, v0.376). A bound that did not
+        // resolve keeps.
         TypeRef* bound = nullptr;
-        if (item.typeArg) bound = ctx_.resolvedType(*item.typeArg);
+        if (item.typeArg)
+            bound = typeBoundAt(ctx_.resolvedType(*item.typeArg), solution);
         bool decided = false;
         bool ok = groundSatisfiesTypeBound(arg, bound, decided);
         if (decided) return !ok;
@@ -24127,9 +24154,8 @@ bool ExprTC::extConstraintItemProvablyViolated(
 // would apply to EVERY receiver, and the importer would refuse (naming the
 // shape) a call the same-module program resolves through another block.
 //
-// WHAT THIS DOES. It resolves the bound's HEAD — the only part the §14.2
-// type-bound check reads (`groundSatisfiesTypeBound` compares declarations
-// and ignores generic args) — to a TypeRef in THIS context:
+// WHAT THIS DOES. It resolves the bound — its HEAD and its type ARGUMENTS —
+// to a TypeRef in THIS context:
 //
 //   * a type the block's DEFINING module exports (looked up by its qualified
 //     name, then by its simple name, in that module's exported types only —
@@ -24139,29 +24165,88 @@ bool ExprTC::extConstraintItemProvablyViolated(
 //     `IEqualityComparer`, `IReadOnlySpan`, `INumber`, `ISteppable`,
 //     `IParsable` — stdlib §2.19).
 //
-// A bound that resolves to NOTHING stays unresolved: §26.5.1's filter then
-// keeps the candidate (the sound direction — a candidate that MIGHT apply is
-// never dropped), and the call is refused with the shape-naming diagnostic
-// rather than answered by a different block.
+// The type arguments count (§14.2 rule 1, §12.9): a class that implements
+// `IG<int>` does not satisfy `where T: IG<string>`, so the block is not a
+// candidate (§26.5.1).
+//
+// A bound that resolves to NOTHING — or one whose type ARGUMENTS do not all
+// resolve here — stays unresolved: §26.5.1's filter then keeps the candidate
+// (the sound direction — a candidate that MIGHT apply is never dropped), and
+// the call is refused with the shape-naming diagnostic rather than answered by
+// a different block.
 //
 // A LOCAL block's bound is already resolved by the type resolver, so this
 // never runs for one: the local path is unchanged.
-static TypeRef* resolveImportedExtensionBound(
-    SemaContext& ctx, const ast::ExtensionDecl& decl, const ast::Type& bound) {
-    if (TypeRef* already = ctx.resolvedType(bound)) return already;
-    if (bound.kind != ast::TypeKind::Named) return nullptr;
-    if (!bound.name || bound.name->parts.empty()) return nullptr;
-    // §26.5 rule 4: the candidate is identified by what it HAS — its
-    // DEFINING MODULE among them. The ExtensionSymbol carries it (§2.8.3
-    // rule 3 / #2335).
-    const ExtensionSymbol* extSym = ctx.extensionSymbolOf(&decl);
-    if (extSym == nullptr) return nullptr;
+//
+// The block's FREE TYPE VARIABLES (§26.4: the head's argument positions
+// introduce them) are collected here: a clause that names one of them
+// (`where T: IG<T>`) resolves to the block's own parameter — an OPEN marker —
+// exactly as it does in the defining module.
+static void collectImportedExtensionFreeVars(
+    SemaContext& ctx, const ast::ExtensionDecl& decl,
+    std::unordered_set<std::string>& out) {
+    // The names the block's CLAUSES constrain are its parameters too (§26.4:
+    // the head binds them; a clause names one of them).
+    for (const ast::GenericConstraint& gc : decl.genericConstraints)
+        if (!gc.typeParam.empty()) out.insert(std::string(gc.typeParam));
+    // …and the names the HEAD's argument positions introduced (§26.4). They
+    // ride on the resolved head TypeRef (the importer's synthetic head AST
+    // spells only the head's last segment).
+    if (!decl.targetType) return;
+    const TypeRef* head = ctx.resolvedType(*decl.targetType);
+    if (!head) return;
+    std::function<void(const TypeRef*)> scan = [&](const TypeRef* tr) {
+        if (!tr) return;
+        if (tr->kind == TypeRef::Kind::Named && !tr->declaration) {
+            std::string_view vname;
+            if (tr->astNode && tr->astNode->name && !tr->astNode->name->parts.empty())
+                vname = tr->astNode->name->parts.back();
+            else if (!tr->importedName.empty())
+                vname = tr->importedName;
+            if (!vname.empty() && tr->genericArgs.empty())
+                out.insert(std::string(vname));
+        }
+        for (const TypeRef* ga : tr->genericArgs) scan(ga);
+    };
+    scan(head);
+}
+
+// Resolve ONE Named type node of an IMPORTED extension block's clause, in
+// the IMPORTER's context. Null when the name does not resolve HERE — the
+// caller then leaves the whole bound unresolved (the sound direction).
+static TypeRef* resolveImportedExtensionTypeNode(
+    SemaContext& ctx, const ExtensionSymbol* extSym,
+    const std::unordered_set<std::string>& freeVars, const ast::Type& ty) {
+    if (ty.kind != ast::TypeKind::Named) return nullptr;
+    if (!ty.name || ty.name->parts.empty()) return nullptr;
     std::string qualified;
-    for (std::size_t i = 0; i < bound.name->parts.size(); ++i) {
+    for (std::size_t i = 0; i < ty.name->parts.size(); ++i) {
         if (i) qualified += '.';
-        qualified += std::string(bound.name->parts[i]);
+        qualified += std::string(ty.name->parts[i]);
     }
-    const std::string_view simple = bound.name->parts.back();
+    const std::string_view simple = ty.name->parts.back();
+    // A single-part bare identifier in the block's own scope is the block's
+    // type parameter — the head binds it "always, shadowing any same-named
+    // type in scope" (§26.4). It resolves to an OPEN MARKER (no
+    // declaration), which §14.2's conformance walk reads as the constraint's
+    // own parameter.
+    if (ty.name->parts.size() == 1 && freeVars.count(std::string(simple))) {
+        TypeRef* ref = ctx.makeTypeRef();
+        ref->kind = TypeRef::Kind::Named;
+        ref->astNode = &ty;  // the name rides on the node (namedLeafName)
+        ref->nullable = ty.nullable;
+        return ref;
+    }
+    // A PRIMITIVE type name (§3.4's keyword set, and its PascalCase aliases).
+    if (ty.name->parts.size() == 1) {
+        const PrimitiveType prim = primitiveFromName(simple);
+        if (prim != PrimitiveType::None)
+            return ctx.primitiveTypeRef(prim, ty.nullable);
+    }
+    // A type the DEFINING module exports — by its qualified name, then by its
+    // simple name, in that module's exported types only (never another
+    // imported module's same-named type, which would make the verdict depend
+    // on import order).
     TypeSymbol* sym = nullptr;
     if (const std::vector<TypeSymbol*>* types =
             ctx.importedTypesOf(extSym->moduleName)) {
@@ -24174,15 +24259,38 @@ static TypeRef* resolveImportedExtensionBound(
             }
         }
     }
-    if (!sym) sym = ctx.builtinInterfaceSym(simple);
-    if (!sym) return nullptr;  // unresolvable → keep the candidate (see above)
+    if (!sym && ty.name->parts.size() == 1)
+        sym = ctx.builtinInterfaceSym(simple);
+    if (!sym) return nullptr;  // unresolvable here → the bound stays unresolved
     TypeRef* ref = ctx.makeTypeRef();
     ref->kind = TypeRef::Kind::Named;
     ref->declaration = sym;
-    ref->nullable = bound.nullable;
-    // The bound's type ARGUMENTS are deliberately NOT resolved: §14.2's
-    // type-bound check compares declarations and ignores generic args (a
-    // wrong-generic-arg conformer reads as SATISFYING — the sound direction).
+    ref->nullable = ty.nullable;
+    // The type's own arguments, resolved the same way.
+    for (const auto& ga : ty.genericArgs) {
+        if (!ga) return nullptr;
+        TypeRef* argRef = resolveImportedExtensionTypeNode(
+            ctx, extSym, freeVars, *ga);
+        if (!argRef) return nullptr;
+        ref->genericArgs.push_back(argRef);
+    }
+    return ref;
+}
+
+static TypeRef* resolveImportedExtensionBound(
+    SemaContext& ctx, const ast::ExtensionDecl& decl, const ast::Type& bound) {
+    if (TypeRef* already = ctx.resolvedType(bound)) return already;
+    if (bound.kind != ast::TypeKind::Named) return nullptr;
+    if (!bound.name || bound.name->parts.empty()) return nullptr;
+    // §26.5 rule 4: the candidate is identified by what it HAS — its
+    // DEFINING MODULE among them. The ExtensionSymbol carries it (§2.8.3
+    // rule 3 / #2335).
+    const ExtensionSymbol* extSym = ctx.extensionSymbolOf(&decl);
+    if (extSym == nullptr) return nullptr;
+    std::unordered_set<std::string> freeVars;
+    collectImportedExtensionFreeVars(ctx, decl, freeVars);
+    TypeRef* ref = resolveImportedExtensionTypeNode(ctx, extSym, freeVars, bound);
+    if (!ref) return nullptr;  // unresolvable → keep the candidate (see above)
     ctx.setResolvedType(&bound, ref);
     return ref;
 }
@@ -24201,6 +24309,8 @@ static TypeRef* resolveImportedExtensionBound(
 bool ExprTC::extWhereClauseProvablyViolated(
     const ast::ExtensionDecl& decl,
     const std::vector<std::pair<std::string, TypeRef*>>& binding) {
+    const std::unordered_map<std::string_view, TypeRef*> solution(
+        binding.begin(), binding.end());
     for (const auto& gc : decl.genericConstraints) {
         // §14.4 modifier-constraint form (`where T is owned` / `is not owned`)
         // — REMOVED at v0.97; populators filter this out, so a non-empty
@@ -24221,7 +24331,7 @@ bool ExprTC::extWhereClauseProvablyViolated(
             resolveImportedExtensionBound(ctx_, decl, *item.typeArg);
         }
         for (const auto& item : gc.items) {
-            if (extConstraintItemProvablyViolated(item, arg))
+            if (extConstraintItemProvablyViolated(item, arg, solution))
                 return true;
         }
     }

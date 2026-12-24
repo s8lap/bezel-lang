@@ -3281,6 +3281,12 @@ private:
     bool groundSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                                   bool& decided);
 
+    // §14.2 / §26.4: a clause's type bound at the clause's type arguments; see
+    // the definition.
+    TypeRef* typeBoundAt(
+        TypeRef* bound,
+        const std::unordered_map<std::string_view, TypeRef*>& solution);
+
     // §5.1 / §19 (#1153): range-check each integer `case` pattern constant /
     // range-bound literal against an integer scrutinee's type. A literal that
     // does not fit was silently truncated to the scrutinee width at codegen
@@ -3295,7 +3301,8 @@ private:
     // is intentionally a SILENT applicability filter (§26.5.1 "A `where`
     // clause is an *applicability* filter, never a ranking signal").
     bool extConstraintItemProvablyViolated(
-        const ast::ConstraintItem& item, const TypeRef* arg);
+        const ast::ConstraintItem& item, const TypeRef* arg,
+        const std::unordered_map<std::string_view, TypeRef*>& solution);
     // fix #10197 (§26.5.1 / §26.4 / §14.2 *A type parameter as the type
     // argument*, v0.361): does the constraint set IN SCOPE of the type
     // parameter `arg` PROVABLY fail to establish the bound `bound`? See the
