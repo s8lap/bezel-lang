@@ -17220,11 +17220,18 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
 - **§30.14: a task dropped in a spawned domain keeps the rule of its drop (ruling; [#11337](https://github.com/s8lap/bezel-lang/issues/11337)).** After the entry completes, the exception of a task that nothing has disposed is logged. The exception of a task that a `using var` or a scope end dropped is swallowed, as in any other domain. Declined: logging both.
 - **Standard library §4.19, §6.4: `T` in the two element diagnostics stands for the type argument (ruling; [#10922](https://github.com/s8lap/bezel-lang/issues/10922)).** `FrozenArray<Dog>` is reported with "Dog is not eligible". Declined: printing the letter, because it names nothing in the program.
 
+**A review of the code examples (editorial).** All 386 code blocks of the chapters and of Appendix F were read against the prose around them, and most were compiled. 37 corrections follow. No rule changes. They are of these kinds:
+
+- Examples that broke a rule of the spec: a member without a visibility keyword (§14.2, §30.5), a non-nullable field that is never assigned (§13.7, §36.7), an undeclared field (§12.6), a class that lists an interface and has none of its members (§11.1), an internal interface on a public class (§11.2), a binding atom without its parentheses (§22.16), a `catch` arm without its `end` (§31.1), `Length` on an `Array<T>` (§37.6), and `extern "sqlite3"` for a library whose name is `libsqlite3` (§32.5, §32.8, §32.12, §32.13).
+- Text and example that disagreed: the `Count` of a heap array is not its capacity (§15.2, §15.5), a class named wrongly (§37.2), a family name (§14.4), a list of generic kinds without choices (§14.1), a transfer out of a `using var` (§17.4), a getter with a `value` (§23.3), calls of an `open` that §32.11 forbids (§32.6, §32.9), a pattern with a field its case does not have (§35.5), an overload conflict that the standard library's own `First` made three-way (§26.5.1), and a null-conditional call of a procedure, whose result is `()` (§27.7).
+- Examples that drew a warning their section does not mention, or did not show their point (§9.2, §17.13, §17.15, §18.5, §19.1, §22.5, §27.3, §27.6, §30.2, §30.11, §38.2, §38.4).
+- Shortened listings of library types that did not say so, or left out the member under discussion (§11.2, §11.8, §12.9, §23.4, §30.11), and links inside code blocks, which are not rendered (§30.3, §31.4).
+
 **Classification.** Kernel: no contact. The ruling on §30.10 applies K4.2, which permits an explicit disposal while borrows of the value live. Body-locality: seven rulings are local, because they read declarations or decide what the runtime does. The diagnostic text of the standard library is reported where §3.6 already checks the instantiation.
 
 **Interface deltas (Appendix E).** The row on added variance now says that a type test can succeed where it failed before.
 
-**Documents touched.** Spec §11.2, §12.2, §12.5, §12.7, §19.3, §30.10, §30.14, Appendix C.1 and Appendix E. Standard library §2.13, §4.19, §6.4 and §6.7. Rationale §8.1.1, §8.5 (new), §10.4.3 and §12.12. The code-generation reference (class hierarchies). Seven rows in the decline index. The pins of the standard library, the rationale and the code-generation reference (v0.377).
+**Documents touched.** Spec §11.2, §12.2, §12.5, §12.7, §19.3, §30.10, §30.14, Appendix C.1 and Appendix E, and the examples of the sections named above. Standard library §2.13, §4.19, §6.4 and §6.7. Rationale §8.1.1, §8.5 (new), §10.4.3 and §12.12. The code-generation reference (class hierarchies). Seven rows in the decline index. The pins of the standard library, the rationale and the code-generation reference (v0.377).
 
 **Migration.**
 

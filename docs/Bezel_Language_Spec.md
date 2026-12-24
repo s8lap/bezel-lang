@@ -1417,7 +1417,7 @@ record Interval
     _cachedLen := hi - lo;
   end constructor;
 end Interval;
-// new Interval(1, 5) = new Interval(1, 5) is true whatever the cache states.
+// new Interval(1, 5) = new Interval(1, 5) is true; without `equality skip` the field would make `=` a compile error.
 ```
 
 The worked consequences:
@@ -1978,7 +1978,7 @@ If no base class is specified, the implicit base is `Object`.
 A class may declare parameters in parentheses after its name, analogous to a record's positional fields:
 
 ```bezel
-public class BankAccount(name: string, initialBalance: decimal): IBankAccount
+public class BankAccount(name: string, initialBalance: decimal)
   private _name: string := name;
   private _balance: decimal := initialBalance;
 end BankAccount;
@@ -2029,7 +2029,7 @@ An `owned` primary-constructor parameter referenced in a body position is captur
 (A class member implementing a `pure` interface member is declared `pure` — [§22.15](#sec-pure-dispatch). Interface members may carry contract clauses, inherited by implementations and never restated; multi-root contracts combine per [§22.16](#sec-contract-inheritance).)
 
 ```bezel
-interface IBankAccount
+public interface IBankAccount
   method Deposit(amount: decimal);
   method Withdraw(amount: decimal);
   property Balance: decimal;
@@ -2097,10 +2097,11 @@ An interface may extend other interfaces:
 ```bezel
 interface IList<T>: IReadOnlyList<T>, ICollection<T>
   property [i: int]: T;
+  method Insert(index: int, item: T);
 end IList;
 ```
 
-Multiple-interface inheritance is permitted. Diamond resolution: a single implementation in the implementing class satisfies all interface methods with the same signature. A read-write member satisfies a read-only interface member of the same name and type: if `IReadOnlyList<T>` declares `readonly property [i: int]: T` and `IList<T>` declares `property [i: int]: T`, a single read-write indexer in the implementing class satisfies both. `Add`, `Clear`, `Remove`, and the rest of the mutating surface in the example above are inherited from `ICollection<T>`. `Count` reaches `IList<T>` through two inheritance paths — through `IReadOnlyList<T>` via `IReadOnlyCollection<T>`, and through `ICollection<T>` via `IReadOnlyCollection<T>` again — but both paths substitute to the same property declared on `IReadOnlyCollection<T>`, so the implementing class satisfies both inherited declarations with a single property.
+Multiple-interface inheritance is permitted. Diamond resolution: a single implementation in the implementing class satisfies all interface methods with the same signature. A read-write member satisfies a read-only interface member of the same name and type: if `IReadOnlyList<T>` declares `readonly property [i: int]: T` and `IList<T>` declares `property [i: int]: T`, a single read-write indexer in the implementing class satisfies both. The example does not repeat `Add`, `Clear` and `Remove`, which `IList<T>` inherits from `ICollection<T>`. `Count` reaches `IList<T>` through two inheritance paths — through `IReadOnlyList<T>` via `IReadOnlyCollection<T>`, and through `ICollection<T>` via `IReadOnlyCollection<T>` again — but both paths substitute to the same property declared on `IReadOnlyCollection<T>`, so the implementing class satisfies both inherited declarations with a single property.
 
 <a id="sec-member-body"></a>
 ### 11.3 Member body
@@ -2201,7 +2202,7 @@ Because `Shape` is `closed`, no class outside the declaring module may extend it
 An interface member may be declared `static`: a contract the conforming type — not an instance — must satisfy. Static interface members are abstract-only (no default bodies; the same diamond-avoidance posture as the declined default interface methods, rationale §17.4) and may be methods or operators; static constants and properties are deferred (spell a constant as a nullary method: `Zero()`).
 
 ```bezel
-interface INumber<T> where T: INumber<T>
+public interface INumber<T> where T: INumber<T>   // shortened: stdlib §2.19 also declares One, -, / and <
   static method Zero(): owned T;
   static operator +(a: T, b: T): owned T;
   static operator *(a: T, b: T): owned T;
@@ -2340,7 +2341,9 @@ public abstract class DataSource
   public abstract method SaveAsync(data: string): Task;
 end DataSource;
 
-public class FileSource: DataSource
+public class FileSource(path: string): DataSource
+  private _path: string := path;
+
   public async override method LoadAsync(): Task<string>
     return await File.ReadAllTextAsync(_path);
   end LoadAsync;
@@ -2473,6 +2476,7 @@ end IReadOnlyList;
 
 public interface IList<T>: IReadOnlyList<T>, ICollection<T>
   property [i: int]: T;
+  method Insert(index: int, item: T);
 end IList;
 ```
 
@@ -2579,10 +2583,10 @@ public class Outer
   
   // ERROR: _x is internal, but NestedPrivate is private — the field's
   //        type is not as visible as the field.
-  internal _x: NestedPrivate;
+  internal _x: NestedPrivate?;
 
   // OK: also private, matches NestedPrivate's visibility.
-  private _y: NestedPrivate;
+  private _y: NestedPrivate?;
 end Outer;
 ```
 
@@ -2594,7 +2598,7 @@ end Outer;
 <a id="sec-generic-declarations"></a>
 ### 14.1 Generic declarations
 
-Classes, interfaces, records, and methods may be generic:
+Classes, interfaces, records, choices ([§35.11](#sec-choice-generics)), and methods may be generic:
 
 ```bezel
 class MyArray<T>
@@ -2756,8 +2760,8 @@ interface IProducer<out T>
   method Make(): T;
 end IProducer;
 
-static method Bounded<T>(x: T): int where T: IProducer<Animal> => 1;
-static method Typed(x: IProducer<Animal>): int => 1;
+public static method Bounded<T>(x: T): int where T: IProducer<Animal> => 1;
+public static method Typed(x: IProducer<Animal>): int => 1;
 
 // `Kennel` lists `IProducer<Dog>`, and `Dog` derives from `Animal`.
 Bounded(kennel);                        // ERROR: `Kennel` does not conform to `IProducer<Animal>`
@@ -2827,7 +2831,7 @@ Generic types that store class-typed values do not, by themselves, become "ownin
 
 **Nullable class types and interfaces are admitted.** The owning-type instantiation rule checks the underlying type, not the nullable-wrapper. `OwningTask<Lock?>` (a Pattern B task whose result is `owned Lock | null`) is admitted because `Lock` is a class type; the nullability of the result is independent of the disposal obligation. This rule, not [§14.2](#sec-constraints)'s `class` row, is the element rule of the owning types the paragraph above lists: the `where T: class` their declarations carry is read by it, nullability stripped, concretely and at a type parameter alike. So `OwningTask<T?>` or `OwningArray<T?>` formed in a generic body is admitted at the declaration exactly where `OwningArray<T>` is — under a constraint set that guarantees `class` ([§14.2](#sec-constraints): `where T: class`, a class bound, a bound naming `IDisposable` or an interface extending it) — and decided at `T`'s substitutions as every instantiation-site rule is ([§3.6](#sec-derived-type-properties) rule 2); under any other constraint set, an unconstrained `T` included, both are rejected at the declaration. The same applies to interface types: `OwningArray<IConnection>` is admitted because `IConnection` may be implemented by class types with real disposal obligations; iteration produces borrows of `IConnection`, and `Add(owned)` takes ownership of an `IConnection` reference whose runtime dispatch resolves to a real class's `Dispose()` at disposal time.
 
-A user-defined generic type that needs to own its elements composes over `OwningArray<T>` (or another `Owned…` collection type):
+A user-defined generic type that needs to own its elements composes over `OwningArray<T>` (or another `Owning…` collection type):
 
 ```bezel
 public class OwningCache<T> where T: class
@@ -3142,7 +3146,7 @@ Inline arrays of class-typed, interface-typed, record-typed, or runtime-managed-
 
 `Array<T>` and `OwningArray<T>` are the heap-allocated array types, documented in standard library [§4.4](Bezel_Standard_Library.md#sec-arrayt) and [§4.5](Bezel_Standard_Library.md#sec-ownedarrayt) respectively. They are class types allocated with `new` and requiring disposal via `using var`, owned field, or explicit `.Dispose()`.
 
-Both support resizing operations. Users who want fixed-size discipline do not call resizing methods; the array's `Count` matches its construction-time capacity throughout its lifetime. The language does not provide a separate "fixed-size heap array" type; the discipline of not resizing is sufficient.
+Both support resizing operations. Users who want fixed-size discipline do not call resizing methods; the array's `Count` keeps its construction-time value throughout its lifetime. The language does not provide a separate "fixed-size heap array" type; the discipline of not resizing is sufficient.
 
 ```bezel
 // General use — resizable
@@ -3410,7 +3414,7 @@ One rule assigns the member name: fixed extent ⇒ `.Length`; resizable ⇒ `.Co
 | `.Length` | `[N]T` (inline), `string`, and the fixed-extent buffer/span family (`OwningBuffer<T>`, `Span<T>`/`ReadOnlySpan<T>`, `ArraySpan<T>`/`ReadOnlyArraySpan<T>`) | Size, compile-time constant for inline arrays |
 | `.Count` | `Array<T>`, `OwningArray<T>`, and other resizable collections | Current size; may change for resizable collections |
 
-Heap arrays expose `.Count`. A heap array used in fixed-size discipline still has `.Count`, equal to its capacity, throughout its lifetime; the language does not enforce immutability of `.Count`, only the user's discipline.
+Heap arrays expose `.Count`. A heap array used in fixed-size discipline still has `.Count`, which keeps its construction-time value throughout its lifetime; the language does not enforce immutability of `.Count`, only the user's discipline.
 
 <a id="sec-slicing"></a>
 ### 15.6 Slicing
@@ -3681,8 +3685,8 @@ using var thing: Animal := Acquire();          // owned
 var maybeDog := thing as Dog;                  // borrow; thing still owned
 if maybeDog <> null then
   // maybeDog is a borrowed Dog reference; thing remains the owner.
-  // To transfer ownership, the standard owned-local rules of §38.1 apply
-  // to `thing`, not to the result of `as`.
+  // A transfer moves `thing` itself, not the result of `as` (§38.1), and needs
+  // `thing` declared with plain `var`: a `using var` is never moved out of (§37.4).
 end;
 ```
 
@@ -3944,11 +3948,10 @@ The bare token `_` is reserved ([§1.3](#sec-identifiers), Appendix [B.1](#sec-r
 **Pattern position.** Inside a `case` arm or destructuring pattern, `_` matches any value without binding.
 
 ```bezel
-case shape of
+var name := (case shape of
   Circle(_) => "circle",
   Rectangle(_, _) => "rectangle",
-  _ => "other"
-end;
+  _ => "other");
 ```
 
 **Out-argument position.** As a positional argument with the `out` modifier, `_` discards the out-parameter result.
@@ -4055,7 +4058,7 @@ The binding atom names a subexpression within expression position (grammar A.7 `
 The parentheses are part of the form: in atom-start position, `(` followed by the reserved `var` — which begins no other expression — commits the reading at the second token, exactly as the `(if …)` and `(case …)` atoms commit ([§20](#sec-the-if-expression)); in call- and index-argument position the atom supplies its own pair. Each clause — `var x := E;` or `var x: T := E;` — introduces one binding and is terminated by `;` (no expression contains a top-level `;`, so the clause's extent is unambiguous); at least one clause is required; clauses chain; the body is one full expression, and the atom's value, type, and ownership classification are the body's. The atom takes no precedence-table entry ([§17.1](#sec-precedence)): it is self-delimited and composes in any operand position, exactly as the other paren atoms do.
 
 ```bezel
-var area := (var w := bounds.Width(); w * w);
+var widthSquared := (var w := bounds.Width(); w * w);
 var label := (var n := items.Count; (if n = 1 then "one item" else $"{n} items"));
 ```
 
@@ -4137,7 +4140,7 @@ A `$` prefix introduces interpolation. Any expression may appear inside `{}`:
 
 ```bezel
 var greeting := $"Hello, {name}!";
-var msg := $"({point.X}, {point.Y}) - area = {point.Area()}";
+var msg := $"({rect.X}, {rect.Y}) - area = {rect.Area()}";
 ```
 
 An interpolation may include alignment and a format specifier:
@@ -4241,12 +4244,11 @@ Surrogate escapes (U+D800–U+DFFF) are compile errors.
 **The `of` delimiter.** The keyword `of` terminates the scrutinee and introduces the arms — the Pascal-heritage spelling (`case x of`). Because the boundary is explicit, the scrutinee is a full Expression with no precedence restriction and no parenthesization rule: `case x - 1 of`, `case flags & mask of`, and `case lo..hi of` are all direct. A first pattern may begin with any pattern token — a negative range bound in particular — with no possibility of the scrutinee absorbing it:
 
 ```bezel
-case delta of
-  -10..-6 => "strongly down",
-  ..<0    => "down",
-  0       => "flat",
-  _       => "up"
-end;
+var trend := (case delta of
+  -5..-1 => "slightly down",
+  ..<0   => "down",
+  0      => "flat",
+  _      => "up");
 ```
 
 A missing `of` is a syntax error at the first arm token; the diagnostic names the delimiter ("expected `of` after the case scrutinee").
@@ -4933,9 +4935,9 @@ A default-value expression is evaluated at each call site where the default is u
 This rule lets default-value expressions be non-constant:
 
 ```bezel
-public method OpenAsync(path: string, timeout: TimeSpan := TimeSpan.FromSeconds(30))
-public method LogAt(message: string, at: DateTime := DateTime.Now)
-public method NewBuffer(size: int := 4096, fill: byte := 0)
+public method OpenAsync(path: string, timeout: TimeSpan := TimeSpan.FromSeconds(30));
+public method LogAt(message: string, at: DateTime := DateTime.Now);
+public method NewBuffer(size: int := 4096, fill: byte := 0);
 ```
 
 `TimeSpan.FromSeconds(30)` and `DateTime.Now` evaluate per call. The first two examples produce a fresh value each time the default is taken; the third uses an integer literal whose evaluation is observably the same per call. There is no Python-style "default value is constructed once at definition and shared across calls" behavior: each call that omits a parameter materializes the default expression's value fresh, per call — the materialized value belongs to the caller's side of the call (the calling statement's full expression, [§37.6](#sec-unbound-owned-temporaries)), never to the callee's activation frame.
@@ -5781,7 +5783,7 @@ end Account;
 <a id="sec-clause-typing"></a>
 #### Clause typing: `bool`, pure, borrow-only
 
-A contract clause's expression — and each operand of `old` within it — is type-checked in the context of the declaring member: the member's parameters (all modifiers), `this` where the member has one, and the enclosing scopes' static and type members are in scope; the member's body locals are not. A binding atom ([§17.15](#sec-the-binding-atom)) is admitted — its bindings are clause-internal names, letting a clause name a subresult instead of recomputing it (`ensures(var n := result.Count; n >= 0 and n <= _capacity)`); its initializers and body are checked under this section's rules expression-wise; owned productions cannot arise in them (the pure fragment's records-only allocation), so clause atoms never carry disposals; and an atom clause spelled as a marked transfer (`var y := move x;` — a [K3.4](#sec-kernel-k3) consuming position elsewhere, [§17.15](#sec-the-binding-atom)) is rejected in a contract clause, preserving the borrow-only guarantee below. The expression must be of type `bool` ([§4.1](#sec-bool) — no truthiness), and is admitted under the pure-body rules of [§22.15](#sec-pure-body-rules), applied expression-wise, with three clause-specific amendments: `throw` is rejected (a clause states a proposition; the mechanism, message, and blame of a violation belong to this section's machinery — the pure fragment's throw carve-out remains available to callees of the clause); `await` is rejected, on every member including `async` ones (a clause is not part of an async body's statement sequence and has no suspension semantics); `old` and `result` are admitted only as this section defines, and anywhere else each is an ordinary identifier ([Appendix B.2](#sec-contextual-keywords)).
+A contract clause's expression — and each operand of `old` within it — is type-checked in the context of the declaring member: the member's parameters (all modifiers), `this` where the member has one, and the enclosing scopes' static and type members are in scope; the member's body locals are not. A binding atom ([§17.15](#sec-the-binding-atom)) is admitted — its bindings are clause-internal names, letting a clause name a subresult instead of recomputing it (`ensures((var n := result.Count; n >= 0 and n <= _capacity))`); its initializers and body are checked under this section's rules expression-wise; owned productions cannot arise in them (the pure fragment's records-only allocation), so clause atoms never carry disposals; and an atom clause spelled as a marked transfer (`var y := move x;` — a [K3.4](#sec-kernel-k3) consuming position elsewhere, [§17.15](#sec-the-binding-atom)) is rejected in a contract clause, preserving the borrow-only guarantee below. The expression must be of type `bool` ([§4.1](#sec-bool) — no truthiness), and is admitted under the pure-body rules of [§22.15](#sec-pure-body-rules), applied expression-wise, with three clause-specific amendments: `throw` is rejected (a clause states a proposition; the mechanism, message, and blame of a violation belong to this section's machinery — the pure fragment's throw carve-out remains available to callees of the clause); `await` is rejected, on every member including `async` ones (a clause is not part of an async body's statement sequence and has no suspension semantics); `old` and `result` are admitted only as this section defines, and anywhere else each is an ordinary identifier ([Appendix B.2](#sec-contextual-keywords)).
 
 The borrow-only guarantee — a clause may not consume, dispose, move, or reassign — is the sum of existing classifications, not a new checker: assignment, compound assignment, and `++`/`--` are statements and cannot be spelled in an expression; stores reachable through calls are excluded because callees must be pure; no owned-consuming position can arise (pure callees declare no `owned` parameters, `move` is prohibited by purity, the `throw` operand is rejected above, the discard is a statement, the marked-transfer atom is inadmissible in clause position — A.7's positional admission — and `set(owned)` stores are stores) — a read of a named owned binding in a clause is always [§38.1](#sec-move-semantics-for-owned-locals)'s unmarked borrow read; and `Dispose()` is never pure-declared. An `ensures` clause reading an `owned` parameter is checked against §36.3's per-path ownership state at each return edge: on a path where the binding was moved out, the read is a moved-from read and a compile error naming the consuming site — the idiom for contracts over consumed inputs is `old(…)` over a copyable projection of the input — a whole-value `old` of a move-only input is rejected by the capture taxonomy below. Flow narrowing works inside clauses unchanged (`requires(x <> null and x.Count > 0)` narrows per [§7.4](#sec-member-access-on-nullable-values)).
 
@@ -5997,7 +5999,7 @@ Accessor visibility ([§13.6](#sec-accessor-visibility)) may make a getter or se
 ```bezel
 public class OwningArray<T> where T: class
   public property [i: int]: T
-    get;                     // implicit value: T, borrow-returning
+    get;                     // returns a borrow of the slot's element
     set(owned);              // explicit owned: takes owned T;
                              //   disposes previous slot value
   end;
@@ -6036,6 +6038,7 @@ Indexers may be declared in interfaces with the body-less form (write `readonly`
 ```bezel
 interface IList<T>: IReadOnlyList<T>, ICollection<T>
   property [i: int]: T;
+  method Insert(index: int, item: T);
 end IList;
 ```
 
@@ -6320,22 +6323,22 @@ By contrast, two candidates whose substituted heads are identical are equally sp
 
 ```bezel
 extension IEnumerable<T> where T: value
-  public method First(): T
+  public method Head(): T
     for var item in this do return item; end;
     throw new InvalidOperationException("empty sequence");
-  end First;
+  end Head;
 end;
 
 extension IEnumerable<int>
-  public method First(): int
+  public method Head(): int
     // a hand-specialized int form
     for var item in this do return item; end;
     throw new InvalidOperationException("empty sequence");
-  end First;
+  end Head;
 end;
 
 var xs: Array<int> := [1, 2, 3];
-var f := xs.First();     // ERROR: ambiguous — both substituted heads are IEnumerable<int>
+var f := xs.Head();      // ERROR: ambiguous — both substituted heads are IEnumerable<int>
 ```
 
 The diagnostic names both candidates, and the remedies are rule 4's ([§26.5](#sec-resolution)).
@@ -6480,7 +6483,8 @@ Expression-bodied lambdas need no inference rule: the body expression's type is 
 
 For procedure lambdas, the body may also be a single expression whose result is discarded — a target-driven classification: at an overloaded call such a lambda is applicable at a procedure slot (`-> ()`) and ranks converting there ([§22.6](#sec-overloading) *Lambda-literal arguments*); the discarded result is under [§21.9](#sec-statement-form-of-expressions)'s expression-statement regime — a warning for a copyable, `string`, runtime-managed or trivial-dispose result, and for a non-trivial-dispose class, an interface-typed or a `Task`-family result the hard error directing to `_ := …` or `using var _ := …` ([§17.13](#sec-the-discard-_)) in a block body:
 ```bezel
-var log := lambda(msg: string) => Console.WriteLine(msg);
+// seen: Set<string>
+var remember: (string) -> () := lambda(s) => seen.TryAdd(s);   // the `bool` result is discarded, with §21.9's warning
 ```
 
 <a id="sec-parameter-type-inference"></a>
@@ -6574,8 +6578,8 @@ A method reference, bound or unbound, or a property reference formed over a cond
 When the named method (or property) is overloaded, the reference is resolved using the target function type at the use site. The compiler selects the overload whose parameter types and return type unify with the target's parameter and return types under the standard implicit-conversion rules ([§5.1](#sec-implicit-conversions)):
 
 ```bezel
-var sortedByAbs := numbers.OrderBy(Math.Abs);     // double or int? Resolved
-                                                  //   from numbers.ElementType
+var sortedByAbs := numbers.OrderBy(Math.Abs);     // double or int? Resolved from
+                                                  //   the element type of `numbers`
                                                   //   and OrderBy's target type.
 ```
 
@@ -6597,7 +6601,7 @@ var maybeHandler: ((int) -> ())? := null;
 maybeHandler?(42);                      // null-conditional call; no-op when null
 ```
 
-The null-conditional call result is nullable. Both forms are positional: the named-argument form is not admitted at a call through a function-typed value ([§27.1](#sec-function-types)).
+The null-conditional call result is nullable, or `()` for a procedure-typed value ([§7.6](#sec-null-conditional-call-args)). Both forms are positional: the named-argument form is not admitted at a call through a function-typed value ([§27.1](#sec-function-types)).
 
 <a id="sec-equality-of-function-values"></a>
 #### 27.7.1 Equality of function values
@@ -7447,10 +7451,11 @@ end Pool;
 `await` suspends the current async method until a task completes:
 
 ```bezel
-var result := await someTask;
+var result := await someTask;     // `Task<T>`: the result
+await otherTask;                  // `Task`: no result to bind
 ```
 
-The shape above is the simple case — appropriate when `someTask` returns a value type, `string`, or `Task` (no value). When the task's result type is a class, [§30.5](#sec-result-lifetime-and-task-disposal)'s patterns govern which operands an await accepts and where its result may flow.
+The shapes above are the simple case — appropriate when the awaited task is a plain `Task`, or its result is a value type or `string`. When the task's result type is a class, [§30.5](#sec-result-lifetime-and-task-disposal)'s patterns govern which operands an await accepts and where its result may flow.
 
 Behavior:
 
@@ -7477,7 +7482,7 @@ public class Task
                     //   unconsumed `owned` result. Disposing a task
                     //   abandons a running operation, which is why
                     //   `_ := someAsyncCall();` is rejected
-                    //   ([§17.13](#sec-the-discard-_), A6).
+                    //   (§17.13, A6).
 end Task;
 
 public class Task<T>: Task
@@ -7691,7 +7696,7 @@ For class T, use `Task.FromOwnedResult<T>(owned value: T): OwningTask<T>` instea
 
 ```bezel
 class TaskFactoryDemo
-  async method Consume(): Task
+  public async method Consume(): Task
     var i := await Task.FromResult(42);                                // T = int, value-typed
     var s := await Task.FromResult("done");                            // T = string, runtime-managed
     using var m := await Task.FromOwnedResult<MyClass>(new MyClass());  // T = MyClass → OwningTask<MyClass>
@@ -7958,6 +7963,8 @@ public class TaskCompletionSource<T>
   public method TrySetResult(result: T): bool;
   public method TrySetException(owned exception: Exception): bool;
   public method TrySetCancelled(): bool;
+  destructor;    // disposes the produced task, faulting it first if the source
+                 //   is disposed before completion (below)
 end TaskCompletionSource;
 ```
 
@@ -7978,6 +7985,8 @@ public class OwningTaskCompletionSource<T> where T: class
   public method TrySetResult(owned result: T): bool;
   public method TrySetException(owned exception: Exception): bool;
   public method TrySetCancelled(): bool;
+  destructor;    // disposes the produced task, faulting it first if the source
+                 //   is disposed before completion (below)
 end OwningTaskCompletionSource;
 ```
 
@@ -8005,7 +8014,7 @@ public async method ReadSectorAsync(dev: BlockDevice, lba: long): Task<int>
   using var tcs := new TaskCompletionSource<int>();
 
   dev.BeginRead(lba, lambda(status) => do        // BeginRead invokes the callback ONCE
-    tcs.TrySetResult(status);
+    _ := tcs.TrySetResult(status);
   end);
 
   return await tcs.Task;
@@ -8021,7 +8030,7 @@ public async method LoadResourceAsync(path: string): OwningTask<Resource>
   using var tcs := new OwningTaskCompletionSource<Resource>();
 
   StartLoadInBackground(path, lambda(owned loaded: Resource) => do
-    tcs.TrySetResult(move loaded);                       // ownership moves into tcs's task
+    _ := tcs.TrySetResult(move loaded);                  // ownership moves into tcs's task
   end);
 
   return await tcs.Task;                            // moves ownership out of tcs's task
@@ -8445,10 +8454,12 @@ Inside a catch arm, the bound exception variable (`var ex: Exception` in the arm
 **Which closures may outlive the arm.** A closure capturing the binding may outlive the arm exactly when the closure's value can leave the arm — [§39.1](#sec-borrow-lifetime-rules)'s closure-capture rule, read with the arm body as the source's scope: the closure is returned from the enclosing method, or from an enclosing lambda whose own value can leave the arm (the same test, applied to that lambda in turn); it is assigned to a binding declared outside the arm — a local of an enclosing block, an `out` or `ref` parameter — or stored in an instance or static field, or into any collection, one local to the arm included (a function value read from a collection carries the empty set, [§39.1](#sec-borrow-lifetime-rules)'s closure bullet); it is passed to a `scoped` parameter whose bounding object ([§40.1](#sec-scoped-callback-parameters)) outlives the arm — `this`, or a `using var` local declared outside it — or to a deferred-activation callee whose returned frame leaves the arm ([§40.1](#sec-scoped-callback-parameters), Call-bounded × deferred activation: the retention rides the frame, and the frame escapes by these same forms); it is captured by a closure that may itself outlive the arm, by this same test; or it reaches a position another section governs by its own capture rule — [§30.11](#sec-taskcompletionsourcet-and-ownedtaskcompletionsourcet)'s completion-source carve, [§30.14](#sec-multiple-domains)'s capture-free spawn entries, [§32.8](#sec-callbacks)'s `env`-paired extern callbacks — which decide the capture under their own rules. In particular, a closure over the binding is confined to the arm — and admitted, however many lambdas nest inside it — whenever its value stays inside the arm under §39.1's source-set rule, as it does when it is immediately invoked, bound to an arm-local (plain `var` or `using var` alike — [§37.8](#sec-runtime-managed-types): the `using var` adds only non-reassignability), or passed as an argument to a call-bounded parameter ([§40.1](#sec-scoped-callback-parameters)), among other in-arm holders. A lambda built, invoked, and dropped inside the arm outlives nothing, and a `return` inside a lambda leaves only that lambda:
 
 ```bezel
-catch var ex: FormatException => do
-  var mk := lambda(): () -> int => do return lambda() => Use(ex); end;
-  var g := mk();                 // `g` never leaves the arm
-  total := g() + g();            // admitted: every closure over `ex` is bound inside the arm
+catch
+  var ex: FormatException => do
+    var mk := lambda(): () -> int => do return lambda() => Use(ex); end;
+    var g := mk();                 // `g` never leaves the arm
+    total := g() + g();            // admitted: every closure over `ex` is bound inside the arm
+  end
 end;
 ```
 
@@ -8672,11 +8683,11 @@ The following exception types are language-built-in and available without import
 
 ```text
 Exception
-├─ ContractViolationException — a `requires`/`ensures`/`invariant` clause evaluated `false` ([§22.16](#sec-contract-clauses))
+├─ ContractViolationException — a `requires`/`ensures`/`invariant` clause evaluated `false` (§22.16)
 ├─ ArgumentException                — invalid arguments.
 │   └─ ArgumentNullException        — a null argument where non-null was required.
 ├─ ArithmeticException              — base for arithmetic errors.
-│   ├─ OverflowException            — a value outside the destination type's or operation's domain: integer/decimal overflow ([§6.1](#sec-integer-arithmetic)/[§6.4](#sec-decimal-arithmetic)), checked narrowings and enum casts ([§5.2](#sec-explicit-conversions)/[§5.4](#sec-enum-casts)), out-of-domain shift counts ([§6.5](#sec-bitwise-operations)), a zero range step ([§16.4](#sec-stride)).
+│   ├─ OverflowException            — a value outside the destination type's or operation's domain: integer/decimal overflow (§6.1/§6.4), checked narrowings and enum casts (§5.2/§5.4), out-of-domain shift counts (§6.5), a zero range step (§16.4).
 │   └─ DivideByZeroException        — division by zero.
 ├─ InvalidOperationException        — operation not valid in current state.
 │   └─ DisposedAccessException      — member access on a disposed instance (checked disposal mode only).
@@ -8835,7 +8846,7 @@ On extern parameters whose type is an FFI-compatible scalar (integer types, `flo
 - Not admitted, with reasons: `out owned` (ownership transfer through an out-slot has no defined native contract — who allocated, who frees? the `owned CString` return contract of [§32.6](#sec-string-marshalling) covers the owning case; typed handles plus `out h: IntPtr` cover the rest); `owned` parameters (no native contract for consuming a Bezel-owned argument — extern-scoped, like every rule of this section: outside `extern` signatures the FFI-boundary classes are ordinary non-trivial-dispose classes, and an ordinary Bezel method may declare `owned c: CString` per [§36.2](#sec-where-the-owned-modifier-can-appear)); `ref`/`out` on `CString`/`WString`/`RawBytes`/function types (a `char**` out-parameter bundles allocation, ownership, and encoding in one slot — declare `out p: IntPtr` and read/wrap explicitly at the use site); `scoped` (illegal on extern, unchanged).
 
 ```bezel
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_open(filename: CString, out db: IntPtr): int;
   public method sqlite3_close(db: IntPtr): int;
 end;
@@ -8868,7 +8879,7 @@ The `CString` class is for caller-owned strings: those that the Bezel side alloc
 public static class FileOps
   public static method OpenForReading(path: string): int
     using var cpath := CString.From(path);   // owned CString; disposed by using var
-    return open(cpath, O_RDONLY);
+    return Open2(cpath, O_RDONLY);           // open(2), bound as §32.11 shows
   end OpenForReading;
 end FileOps;
 ```
@@ -8976,7 +8987,7 @@ import System.Interop;
 // C: int sqlite3_exec(sqlite3*, const char* sql,
 //                     int (*cb)(void*, int, char**, char**),
 //                     void* user, char** errmsg);
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_exec(db: IntPtr, sql: CString,
       cb: (env, int, Ptr<IntPtr>, Ptr<IntPtr>) -> int,   // env: where C passes user-data INTO the callback
       env,                                               // env: which extern argument carries it
@@ -9144,7 +9155,7 @@ import System.IO;                    // IOException (§31.4; stdlib §7.5)
 
 public static class FileOps
   public static method OpenChecked(path: CString): int
-    var fd := open(path, O_RDONLY);
+    var fd := Open2(path, O_RDONLY);         // open(2), bound as §32.11 shows
     if fd < 0 then
       var e := Interop.LastErrno();          // read FIRST — the interpolation below allocates,
                                              //   and allocation is a runtime operation that may
@@ -9254,7 +9265,7 @@ Worked — the sqlite3 blob read (the gate, `Zero`, and the one-explicit-copy pr
 ```bezel
 import System.Interop;
 
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_column_blob(stmt: IntPtr, col: int): Ptr<byte>;   // borrowed; valid
   public method sqlite3_column_bytes(stmt: IntPtr, col: int): int;        //   until next step
 end;
@@ -9312,7 +9323,7 @@ Worked — typed handles (the type-confusion half of the handle problem):
 public record Sqlite3Db(Raw: IntPtr);
 public record Sqlite3Stmt(Raw: IntPtr);
 
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_open(filename: CString, out db: Sqlite3Db): int;
   public method sqlite3_prepare_v2(db: Sqlite3Db, sql: CString, nByte: int,
       out stmt: Sqlite3Stmt, out tail: IntPtr): int;
@@ -9664,7 +9675,7 @@ If no arm of an owning match selects: in statement position the construct comple
 <a id="sec-case-patterns"></a>
 #### Case patterns
 
-- A payload-free case is matched by its bare name (`NotModified`) — a constant-style pattern resolving through the scrutinee-type prefix-omission rule, extended from enums ([§10.6](#sec-case-matching), [§19.8](#sec-inside-enum-scrutinees)): within a `case` whose scrutinee is a choice, the choice prefix may be omitted. A name resolving to a case is a case pattern, never a type test. At a nested slot of a destructuring pattern the omission is read against the slot's declared type, under the scrutinee's type arguments ([§19.3](#sec-patterns)), whatever the scrutinee's own type: a nested head names a case of the choice that types the slot (`Wrap(W(var a, var b))` over a `Box` whose `Wrap` payload is an `Outer`, `W` being `Outer`'s case; `Got(inner = Fetched(status = 200))` at a named slot), and a named slot's bare identifier names a payload-free case of that choice or a constant of that enum (`Pix(C = Red)`), the slot's type deciding at every depth. A positional slot's naked identifier is a binding ([§19.3](#sec-patterns)), so a nested payload-free case or enum constant at a positional slot keeps its prefix, `Wrap(Outer.X)` and `Val(Color.Green)` — the spelling the omission shortens.
+- A payload-free case is matched by its bare name (`NotModified`) — a constant-style pattern resolving through the scrutinee-type prefix-omission rule, extended from enums ([§10.6](#sec-case-matching), [§19.8](#sec-inside-enum-scrutinees)): within a `case` whose scrutinee is a choice, the choice prefix may be omitted. A name resolving to a case is a case pattern, never a type test. At a nested slot of a destructuring pattern the omission is read against the slot's declared type, under the scrutinee's type arguments ([§19.3](#sec-patterns)), whatever the scrutinee's own type: a nested head names a case of the choice that types the slot (`Wrap(W(var a, var b))` over a `Box` whose `Wrap` payload is an `Outer`, `W` being `Outer`'s case; `Got(inner = Failed(status = 504))` at a named slot), and a named slot's bare identifier names a payload-free case of that choice or a constant of that enum (`Pix(C = Red)`), the slot's type deciding at every depth. A positional slot's naked identifier is a binding ([§19.3](#sec-patterns)), so a nested payload-free case or enum constant at a positional slot keeps its prefix, `Wrap(Outer.X)` and `Val(Color.Green)` — the spelling the omission shortens.
 - A payload case is matched by a positional destructuring pattern `CaseName(slot, …)` with the case's exact payload arity — grammar A.7's existing destructuring production. All [§19.3](#sec-patterns) slot rules carry over: naked identifiers bind, `var x` binds explicitly, `_` discards per slot, per-slot `|` alternatives among binding-free members, nested patterns recurse.
 - A payload case's slots may equivalently be matched by name — `Fetched(response = var r)` — resolving the case's payload field names ([§19.3](#sec-patterns) *Named destructuring*, [§35.1](#sec-choice-declaration)); the slot list is positional or named, never mixed. All the same slot rules carry over. The borrowing match binds payload borrows. A named slot never transfers, in an owning match included: a named-matched owned or move-only value payload is borrowed during the arm and disposed at construct completion ([§19.3](#sec-patterns)). A program wanting the payload transferred writes the positional destructure.
 - A payload case may not be matched bare: `Fetched` without parentheses is a compile error naming the arity — matching a payload while ignoring it is spelled visibly as `Fetched(_)`, the same explicitness §19.3 demands of record destructuring arity.
@@ -10307,10 +10318,10 @@ Console.WriteLine(get().Name + m.Name);
 A field marked `owned` belongs to the containing object exclusively:
 
 ```bezel
-class BankAccount
-  private owned _transactions: Array<Transaction>;       // non-nullable, owned
-  private owned _cache: TransactionCache?;               // nullable, owned
-  private _owner: Customer;                              // back-reference, not owned
+class BankAccount(owner: Customer)
+  private owned _transactions: OwningArray<Transaction> := new OwningArray<Transaction>();   // non-nullable, owned
+  private owned _cache: TransactionCache?;      // nullable, owned
+  private _owner: Customer := owner;            // back-reference, not owned
 end BankAccount;
 ```
 
@@ -10434,7 +10445,7 @@ There is no `disposing` parameter, no manual `_disposed` flag, no `base.Dispose(
 
 Three actions still run after a constructor body's last statement, and each can throw into that unwind: the constructor's `ensures` clauses and the construction-exit invariant check ([§22.16](#sec-contract-clauses)), and the scope-end disposals of the body's `using var` locals. A class that releases a raw resource in its destructor therefore holds exactly that one resource and acquires it as its constructor's final act, declaring no `invariant` member and no constructor `ensures` and arranging its `using var` locals so that their scope-end disposals precede the acquisition.
 
-The `FileStream` example above acquires as its final act and declares neither; its `cpath`, the acquisition's own argument and so live at the `NativeOpen` call, is the one disposal left between acquisition and completion — the residual that the rule below, that destructors should not throw, covers.
+The `NativeFile` example above acquires as its final act and declares neither; its `cpath`, the acquisition's own argument and so live at the `NativeOpen` call, is the one disposal left between acquisition and completion — the residual that the rule below, that destructors should not throw, covers.
 
 A class needing two raw resources — or fallible work after an acquisition — wraps each resource in its own such class and composes the wrappers as `owned` fields ([§36.7](#sec-owned-fields)): owned fields assigned before the throwing statement are disposed on every unwind edge ([§22.9](#sec-owned-fields-and-exception-safety)), and the composite then needs no destructor at all ([§36.7](#sec-owned-fields); rationale [§5.29](Bezel_Design_Rationale.md#sec-destructor-body-not-on-ctor-unwind)).
 
@@ -10745,7 +10756,7 @@ end try;
 
 A retention a declaration announces is rejected instead: the deferred-activation callees ([§39.4](#sec-deferred-activation)), a borrow-bearing record's or choice's construction ([§9.7](#sec-records-and-disposal)), a `scoped` parameter ([§40.1](#sec-scoped-callback-parameters)), and an assignment through an instance property of a class or interface, which is a store, not a call (*Property stores of a borrow-carrying value*, [§39.1](#sec-borrow-lifetime-rules)): `holder.Item := new Item();` is rejected unless `Item`'s setter is declared `set(owned)`.
 
-The rule is uniform across the source of the temporary: a user method declared `owned` and the standard-library materializers — themselves declared `owned`: `ToArray(): owned Array<T>`, `Sorted()`, `Reversed()`, `ToSet(): owned Set<T>`, `ToDictionary(...): owned Dictionary<K, V>` ([§5.11](Bezel_Design_Rationale.md#sec-owning-collections); these own the container, borrowing the elements) — are treated identically, so an unbound materializer result in a chain (`items.Where(p).ToArray().Length`) is reclaimed at end-of-statement by the same rule. The `owned` return qualifier is the single signal that drives the reclaim; there is no special-cased list of method names.
+The rule is uniform across the source of the temporary: a user method declared `owned` and the standard-library materializers — themselves declared `owned`: `ToArray(): owned Array<T>`, `Sorted()`, `Reversed()`, `ToSet(): owned Set<T>`, `ToDictionary(...): owned Dictionary<K, V>` ([§5.11](Bezel_Design_Rationale.md#sec-owning-collections); these own the container, borrowing the elements) — are treated identically, so an unbound materializer result in a chain (`items.Where(p).ToArray().Count`) is reclaimed at end-of-statement by the same rule. The `owned` return qualifier is the single signal that drives the reclaim; there is no special-cased list of method names.
 
 <a id="sec-choosing-a-disposal-form"></a>
 ### 37.7 Choosing a disposal form (recap)
@@ -11071,13 +11082,7 @@ public static method NewBuffer(size: int): owned Array<byte>
 end NewBuffer;
 ```
 
-The owned-field assignment in `TakeOwnership` drop-on-overwrites the displaced value ([§38.3](#sec-reassigning-owned-fields)): a replacement method needs no explicit dispose-first step — the assignment alone suffices:
-
-```bezel
-public method ReplaceResource(owned resource: Stream)
-  _resource := resource;   // previous _resource disposed here, implicitly (§38.3)
-end ReplaceResource;
-```
+The owned-field assignment in `TakeOwnership` drop-on-overwrites the displaced value ([§38.3](#sec-reassigning-owned-fields)): a replacement method needs no explicit dispose-first step — the assignment alone suffices.
 
 Moving an owned field's contents out of the field uses the `move` expression form ([§38.4](#sec-the-move-expression); [K9.1](#sec-kernel-k9)–[K9.2](#sec-kernel-k9): the replacing `move` stores a replacement in the step that takes, so the field is never left empty). The pattern for "atomically take this field's contents and return them as owned" is:
 
@@ -11199,7 +11204,7 @@ The cascade therefore meets live values and nulls only, at every level of the hi
 
 ```bezel
 public method TransferToHelper()
-  TakeOwnership(move _resource with new FileStream(_path, FileMode.Open));   // owned argument; the field is never empty
+  Archive(move _resource with new FileStream(_path, FileMode.Open));   // `Archive` takes an owned `Stream`; the field is never empty
 end TransferToHelper;
 ```
 
