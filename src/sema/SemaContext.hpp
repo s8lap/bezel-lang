@@ -118,6 +118,29 @@ public:
     bool reportTrustAdmissions() const { return reportTrustAdmissions_; }
     void setReportTrustAdmissions(bool v) { reportTrustAdmissions_ = v; }
 
+    // fix #10640 (§33.6 / §2.8.4 rule 1, v0.376): true when this compilation
+    // is a LIBRARY build — the `-c` route (`Driver::compileObject`), the one a
+    // dependency module is compiled through (§2.5).
+    //
+    // §2.8.4 rule 1: "Whether a compilation produces an executable or a
+    // library … is a property of the build request, not of the source text."
+    // §33.6: "A library build has no entry point (§2.8.4); a qualifying
+    // `Main` in a library compilation is an ordinary method."
+    //
+    // So a qualifying `Main`'s `int` result is a PROCESS EXIT CODE only in an
+    // EXECUTABLE build. In a library build it is an ordinary `int` — the
+    // §33.3 8-bit range check has nothing to check there, and a `return 999`
+    // in a library's `Main` is an ordinary value, not a refusal.
+    //
+    // The flag is a property of the BUILD, so the driver sets it (the library
+    // path sets it true; the executable path leaves it false) before the sema
+    // pipeline runs. Codegen asks the same question through the artifact kind
+    // it already carries: `Emitter::isMain` reads `isMainModule_ &&
+    // sema::isQualifyingMain(*ms)`, and the library path forces `isMainModule`
+    // false (§33.1/§2.4/§33.6).
+    bool isLibraryBuild() const { return libraryBuild_; }
+    void setLibraryBuild(bool v) { libraryBuild_ = v; }
+
     // Allocate-and-own a symbol of the requested kind. Returns a raw pointer
     // that's stable for the lifetime of the context. The new symbol is
     // appended to the global symbol list (queryable via symbols()).
@@ -2012,6 +2035,9 @@ private:
     ScopeId nextScope_ = kModuleScope + 1;
     // §28.3 *Diagnostics* trust-admission report mode (v0.307, #4605).
     bool reportTrustAdmissions_ = false;
+    // fix #10640 (§33.6 / §2.8.4 rule 1, v0.376): this compilation is a
+    // LIBRARY build — see `isLibraryBuild()` above.
+    bool libraryBuild_ = false;
     // fix #10849 (§12.1 / §2.8.2, v0.363): this context holds an importer-side
     // re-parse of an imported declaration's RECONSTRUCTION, never user source.
     bool importedReparse_ = false;

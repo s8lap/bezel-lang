@@ -44,4 +44,17 @@ bool checkEntryPoint(const ast::SourceFile& src, SemaContext& ctx);
 // program's entry point.
 bool isQualifyingMain(const MethodSymbol& ms);
 
+// per §33.2: the DECLARATION-level form of the same predicate, for a reader
+// that holds the `ast::MethodDecl` rather than the symbol — the expression
+// typechecker's `currentMethodDecl_`, which is what the §33.3 exit-code
+// check asks (fix #10640, §33.2 / §33.3, v0.376).
+//
+// It is the SAME rule, not a second list of the eight signatures: the
+// symbol-level form above copies the declaration's `visibility` and
+// `modifiers` verbatim (`SymbolCollection::collectMember`), so the two
+// answer identically for every declaration both can see. The symbol form
+// keeps the two symbol-only facts (an operator is never an entry point; an
+// imported method has no `ast::MethodDecl`).
+bool isQualifyingMain(const ast::MethodDecl& md);
+
 }  // namespace bezel::sema

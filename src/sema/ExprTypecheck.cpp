@@ -5,6 +5,7 @@
 #include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTopLevelParam — §26.4's head argument
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #10004
 #include "sema/EnumerableElem.hpp"  // fix #9899: userEnumerableElemType — the shared user-IEnumerable element recognizer (§29.2 / §14.1)
+#include "sema/EntryPoint.hpp"     // fix #10640: isQualifyingMain — the ONE decision on "is this the entry point" (§33.2 / §33.3, v0.376)
 #include "sema/Formattability.hpp"  // fix #8059: namedTypeName / isIntrinsicTemporalOrGuid — the shared stdlib-value-builtin name reader
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/GroupingElem.hpp"  // fix #8542: the ONE IGrouping element-type recognizer (stdlib §5) — shared with `ExprTypecheck_Calls.cpp`'s LINQ sites
@@ -6922,8 +6923,51 @@ void ExprTC::checkReturnForm(const ast::ReturnStmt& rs) {
             // fix #4641 (§33.3, v0.315): Main(): int return values exceeding
             // 255 are truncated to 8 bits by the OS exit-status mechanism. Reject
             // at compile time so the programmer's intent is preserved.
-            if (currentMethodDecl_ &&
-                currentMethodDecl_->name == "Main" &&
+            //
+            // fix #10640 (§33.2 / §33.3, v0.376): the check asked "is this
+            // method NAMED `Main`?" where §33.3 asks "is this the ENTRY
+            // POINT?". The two are not the same question: §33.2 says "A
+            // signature outside this set does not qualify as an entry point;
+            // a method named `Main` with a non-qualifying signature is an
+            // ordinary method." So a `public static method Main(n: int): int`
+            // — or an instance `Main`, or a private one, or a generic one —
+            // is an ORDINARY method, its `int` result is an ordinary `int`,
+            // and the 8-bit truncation rule of §33.3 does not apply to it: the
+            // name test refused a well-formed program.
+            //
+            // The predicate asked now is `sema::isQualifyingMain` — the ONE
+            // decision on "is this method the program's entry point", the
+            // same predicate §33.5's resolution and codegen's `Emitter::isMain`
+            // read (fix #10631). A SECOND list of the eight signatures is not
+            // written here: the declaration-level form of that predicate is
+            // the one called.
+            //
+            // `!inLambda_` is the other half of the same question: §33.3's
+            // exit code is `Main`'s OWN return value, and a `return` inside a
+            // lambda body is the LAMBDA's value (§27.3 — a lambda body is its
+            // own function), not the program's. The lambda's enclosing
+            // `currentMethodDecl_` is still the qualifying `Main`, so without
+            // this the check would fire on a lambda's `int` result. `inLambda_`
+            // is the house's own "we are inside a lambda body" marker
+            // (§29.9 / #747).
+            //
+            // fix #10640 (§33.6 / §2.8.4 rule 1, v0.376): the THIRD half of
+            // the same question — "is this the entry point OF THIS ARTIFACT?"
+            // §33.6: "A library build has no entry point (§2.8.4); a
+            // qualifying `Main` in a library compilation is an ordinary
+            // method." So in a LIBRARY build (§2.8.4 rule 1: the artifact
+            // kind is a property of the build request, not of the source
+            // text) this `int` is an ordinary `int` — there is no process
+            // exit code to truncate, so the 8-bit range rule has nothing to
+            // check. `ctx_.isLibraryBuild()` is the driver's answer to "is
+            // this build request a library?", and it is the SAME question
+            // codegen asks through the artifact kind it already carries
+            // (`Emitter::isMain` reads `isMainModule_ &&
+            // sema::isQualifyingMain(*ms)`, and the library path forces
+            // `isMainModule` false).
+            if (currentMethodDecl_ && !inLambda_ &&
+                !ctx_.isLibraryBuild() &&
+                sema::isQualifyingMain(*currentMethodDecl_) &&
                 currentReturnType_ &&
                 currentReturnType_->kind == TypeRef::Kind::Primitive &&
                 currentReturnType_->primitive == PrimitiveType::Int &&

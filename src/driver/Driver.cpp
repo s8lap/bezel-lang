@@ -1449,6 +1449,15 @@ CompileResult Driver::compileObject(const std::string& path,
         // Off by default; set before any pass runs so every admission site in
         // the ownership pass can consult it.
         semaCtx.setReportTrustAdmissions(opts.reportTrustAdmissions);
+        // fix #10640 (§33.6 / §2.8.4 rule 1, v0.376): THIS build request is a
+        // LIBRARY build — the `-c` route — so it has no entry point, and a
+        // qualifying `Main` here is an ORDINARY method (§33.6). The
+        // consequence for sema is the §33.3 exit-code check: a `Main`'s `int`
+        // result is a PROCESS EXIT CODE only in an executable build, so the
+        // 8-bit range check must not fire here. The flag is set before the
+        // pipeline runs because the artifact kind is a property of the BUILD
+        // REQUEST (§2.8.4 rule 1), not of the source text.
+        semaCtx.setLibraryBuild(true);
         sema::collectSymbols(*unit, semaCtx);
         // §2.8.1 rule 5 (#1729, v0.188): impl-provided-name check (mirrors
         // compileExecutableObject). The SemaContext's ModuleSymbol carries
