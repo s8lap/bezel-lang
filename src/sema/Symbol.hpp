@@ -1970,6 +1970,43 @@ bool recordIsConstructorOnly(const TypeSymbol* rec);
 bool isPositionalRecordEqualityBearing(const TypeSymbol* rec,
                                         SemaContext& ctx);
 
+// §9.2 / §9.8 (v0.376): the BODY-RECORD member list, read two ways.
+//
+// §9.8 states the reuse: "Body records (§9.2) are serialization-eligible
+// under exactly the auto-equality membership conditions of §9.2 — the §9.2
+// member list and admissible-component rule are the single normative
+// statement, applied here unchanged, evaluated with BOTH packages' skips
+// applied (§9.2's skip-model table — this eligibility gate reads both
+// clauses, so a member marked `serialized skip` or `equality skip` is
+// structurally absent from the membership conditions for this check), with
+// the equality package's operator clause read out in both of its statements:
+// §9.2's homogeneous-`=`/`<>` disqualifier and the matching exclusion in
+// §9.2's membership list belong to the equality package and are NOT read
+// here — for this check a homogeneous `=`/`<>` overload is an admitted member
+// exactly as any other operator overload is ... The `override
+// Equals`/`GetHashCode` disqualifier is read out for the same reason — and
+// additionally every auto-property's type is admissible as a serialized
+// component."
+//
+// So the member list is ONE list with two readings, and the walk below
+// applies the reading the caller asks for.
+enum class BodyRecordMembership {
+    // §9.2's own rule (the EQUALITY package): an auto-property of an
+    // admissible component type, a method, a computed property, a
+    // non-equality operator overload, or a constructor. A homogeneous
+    // `=`/`<>` overload and an `Equals`/`GetHashCode` method DISQUALIFY, and
+    // the auto-property's TYPE is judged by §9.2's admissible-component rule.
+    AutoEquality,
+    // §9.8's body-record rule: the same member list with the equality
+    // package's operator clause and its `Equals`/`GetHashCode` disqualifier
+    // read OUT (so a homogeneous `=`/`<>` overload and an `Equals`/`GetHashCode`
+    // method are ADMITTED members), and with the auto-property's TYPE left
+    // to §9.8's own admissibility rule (a serialized component), which the
+    // caller applies. An EXPLICIT field declaration still disqualifies —
+    // that is the row §9.8's reuse keeps.
+    Serialization,
+};
+
 // §9.2 (v0.158) auto-equality eligibility for a *body record* (a record with
 // no positional fields). Returns true iff the record is "auto-hashable":
 // every member is an auto-property whose type is an **admissible component
@@ -1998,8 +2035,18 @@ bool isPositionalRecordEqualityBearing(const TypeSymbol* rec,
 //
 // Returns false for positional / combined-form records (they get the §9.1
 // positional synthesis instead) and for non-record types.
+//
+// §9.8 (v0.376) reads the SAME member list, with two of the equality
+// package's clauses read OUT — see `BodyRecordMembership` below. The mode
+// selects which reading the walk applies; `firstOffender`, when non-null,
+// receives the name of the first member that disqualified the record (the
+// diagnostic names it — §9.8: "naming the first offending member and the
+// reason").
 bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
-                                     SemaContext& ctx);
+                                     SemaContext& ctx,
+                                     BodyRecordMembership mode =
+                                         BodyRecordMembership::AutoEquality,
+                                     std::string* firstOffender = nullptr);
 
 // §9.2 v0.210 (#2083) auto-equality eligibility for a *value-like choice*
 // (a choice whose §35.4 classification is ValueLike — every payload is a

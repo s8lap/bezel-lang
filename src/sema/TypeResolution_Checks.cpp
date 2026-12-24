@@ -25794,6 +25794,15 @@ void Resolver::checkSerializationEligibility() {
                 if (pd->serialized && pd->serialized->isSkip) {
                     continue;  // excluded from the serialized set (§9.8)
                 }
+                // §9.2 (v0.376) *The `equality skip` clause*'s two-package skip
+                // model: the SERIALIZATION package's ELIGIBILITY GATE reads
+                // BOTH packages' skips — "a component skipped by either clause
+                // is structurally absent from §9.8's eligibility gate" — so an
+                // `equality skip` auto-property does not make the record
+                // ineligible here. (Participation is a different question and
+                // is untouched: an equality-skipped component "is still a
+                // serialized component when the type opts into §9.8".)
+                if (memberEqualitySkip(m)) continue;
                 if (!pd->type) continue;
                 const TypeRef* tr = ctx_.resolvedType(*pd->type);
                 if (!tr) continue;
@@ -25808,17 +25817,37 @@ void Resolver::checkSerializationEligibility() {
                 }
             }
             if (!foundError) {
-                // §9.8/§9.2: a body record must also be auto-hashable
-                // for synthesis to apply (same membership conditions as §9.2).
-                // If it is not auto-hashable AND doesn't have hand-written
-                // Serialize/Deserialize, the synthesis cannot proceed.
-                // (We don't require auto-hashable for synthesis per the
-                // spec wording; we require the §9.8 body-record conditions which
-                // are the same as §9.2 "auto-hashable" conditions. The
-                // spec says "under exactly the auto-equality membership conditions"
-                // so treat them identically.)
-                // Note: we only report this if there are actually auto-properties
-                // to serialize — an empty record body is still eligible (trivially).
+                // §9.8/§9.2 (v0.376): a BODY record's eligibility is "exactly
+                // the auto-equality membership conditions of §9.2" — the §9.2
+                // member list, read with the equality package's operator
+                // clause and its `Equals`/`GetHashCode` disqualifier read OUT,
+                // and with BOTH packages' skips applied. The member list is
+                // ONE list (`sema::isAutoEqualityBearingBodyRecord`, read in
+                // its §9.8 reading): the row that disqualifies a body record
+                // here is the EXPLICIT field declaration — exactly as it
+                // disqualifies the auto-equality package — so a body record
+                // with an explicit field is not serialization-eligible unless
+                // the field is skipped.
+                //
+                // An EMPTY record body stays eligible (trivially): the walk
+                // finds no offending member.
+                std::string offender;
+                if (!isAutoEqualityBearingBodyRecord(
+                        t, ctx_, BodyRecordMembership::Serialization,
+                        &offender)) {
+                    // The walk names the offending member; an empty name means
+                    // the record is not a body record at all (the walk's own
+                    // early return) — nothing to report for it.
+                    if (!offender.empty()) {
+                        reportIneligible(offender,
+                            "is an explicit field declaration, which §9.8's "
+                            "body-record rule (§9.2's auto-equality membership "
+                            "conditions) disqualifies — mark it `equality skip` "
+                            "to take it out of the computation, or remove the "
+                            "conformance declaration");
+                        foundError = true;
+                    }
+                }
             }
         }
 

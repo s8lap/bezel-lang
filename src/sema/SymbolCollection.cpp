@@ -2172,11 +2172,22 @@ bool recordIsConstructorOnly(const TypeSymbol* rec) {
 // and was wrongly disqualifying a record for exactly the "Origin-style
 // constant" pattern §9.2 gives as the motivating example — fixed here.
 bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
-                                     SemaContext& ctx) {
+                                     SemaContext& ctx,
+                                     BodyRecordMembership mode,
+                                     std::string* firstOffender) {
     if (!rec || rec->kind != ast::TypeDeclKind::Record) return false;
     // §9.3: a record with positional fields is positional / combined form; it
     // gets the §9.1 positional synthesis, not this body-record path.
     if (recordIsPositional(rec)) return false;
+
+    // §9.8 (v0.376): the record of the disqualifying member, for the
+    // diagnostic that names it ("naming the first offending member and the
+    // reason").
+    auto disqualify = [&](const Symbol* m) {
+        if (firstOffender && firstOffender->empty())
+            *firstOffender = std::string(m->name);
+        return false;
+    };
 
     for (const Symbol* m : rec->members) {
         // An auto-property is the participating storage — eligible only when its
@@ -2198,8 +2209,13 @@ bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
         // cache field whose address identity must not enter auto-`=`).
         if (isAutoPropertyStorageSymbol(m, ctx)) {
             if (memberEqualitySkip(m)) continue;
+            // §9.8 (v0.376): in the SERIALIZATION reading the auto-property's
+            // TYPE is not judged here — §9.8 judges it by its own rule (a
+            // serialized component), which the caller applies. The member
+            // itself is admitted either way.
+            if (mode == BodyRecordMembership::Serialization) continue;
             if (!isAdmissibleComponentType(storageComponentType(m, ctx), ctx, 0))
-                return false;
+                return disqualify(m);
             continue;
         }
         // A non-auto property (expression-bodied or block-form) is a computed
@@ -2222,7 +2238,33 @@ bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
                 if (mod == "static") { isStatic = true; break; }
             if (isStatic) continue;
             if (memberEqualitySkip(m)) continue;
-            return false;
+            // §9.8 (v0.376): the explicit-field row is the one §9.8's reuse of
+            // §9.2's member list KEEPS — "the §9.2 member list and
+            // admissible-component rule are the single normative statement,
+            // applied here unchanged" — so a body record with an explicit
+            // field declaration is not serialization-eligible either, unless
+            // the field is skipped.
+            //
+            // §9.2 (v0.376) *The `equality skip` clause*'s two-package skip
+            // model decides WHICH skip rescues it, and it decides differently
+            // for the two packages:
+            //
+            //   | The two-package skip model | Equality package | Serialization
+            //   | package |
+            //   | Eligibility gate | `equality skip` only — gate and
+            //   participation are the same set within the package, so a
+            //   `serialized skip` never rescues an equality-inadmissible
+            //   component | Both packages' skips — a component skipped by
+            //   either clause is structurally absent from §9.8's eligibility
+            //   gate |
+            //
+            // So in the EQUALITY reading a `serialized skip` does NOT rescue
+            // the field (the equality package's gate reads its own clause
+            // only), and in the SERIALIZATION reading either clause does.
+            if (mode == BodyRecordMembership::Serialization &&
+                serializedComponentClause(m).skip)
+                continue;
+            return disqualify(m);
         }
         if (auto* meth = dynamic_cast<const MethodSymbol*>(m)) {
             // A manually-declared equality member suppresses the auto package
@@ -2233,9 +2275,10 @@ bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
             // nothing — neither qualifies nor disqualifies, exactly as
             // §25.2 frees it from the co-declaration obligation for the
             // same reason.
+            if (mode == BodyRecordMembership::Serialization) continue;
             if (meth->isOperator) {
                 if (isHomogeneousEqualityOperatorOverload(meth, rec, ctx))
-                    return false;
+                    return disqualify(m);
                 continue;  // any other operator overload is fine (§9.2)
             }
             // §9.2 v0.158 (narrowed, was #1249-A): a `ToString` override alone no
@@ -2245,7 +2288,7 @@ bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
             // (codegen prefers the user method). Only `Equals`/`GetHashCode`
             // (the equality surface) still disqualify.
             if (meth->name == "Equals" || meth->name == "GetHashCode")
-                return false;
+                return disqualify(m);
             continue;  // ordinary methods (and `ToString`) do not disqualify (§9.2)
         }
         // §9.2 v0.182 (#1572): a constructor — instance or static, regardless
@@ -2259,7 +2302,7 @@ bool isAutoEqualityBearingBodyRecord(const TypeSymbol* rec,
         if (dynamic_cast<const NestedTypeSymbol*>(m)) continue;
         // Anything else (e.g. an event, a destructor — neither is valid on a
         // record per §9.7) is conservatively treated as disqualifying.
-        return false;
+        return disqualify(m);
     }
     return true;
 }
