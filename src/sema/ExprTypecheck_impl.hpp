@@ -6406,9 +6406,11 @@ private:
     // user type by the caller. // per §22.5 / §17.7, fix #3425
     void checkBuiltinCtorNamedArgs(const ast::NewExpr& ne, const std::string& head);
     // fix #6782 (§7, §7.3, v0.340): the positional twin of the member check
-    // below, for the declared non-nullable parameters of `head`.
-    void checkBuiltinNullableCtorArgs(const ast::NewExpr& ne,
-                                      const std::string& head);
+    // below, for the declared non-nullable parameters of `head`. The check
+    // reads the ARGUMENT LIST, so the `new` site and the `base(...)` chain
+    // site of a built-in constructor share ONE body (fix #6824).
+    void checkBuiltinNullableCtorArgs(
+        const std::vector<ast::CallArgument>& args, const std::string& head);
     // fix #7820 (§5.1, §22.6, v0.350): the argument TYPES of a built-in
     // constructor against the declared parameter types in the registry rows.
     void checkBuiltinCtorArgTypes(const ast::NewExpr& ne,

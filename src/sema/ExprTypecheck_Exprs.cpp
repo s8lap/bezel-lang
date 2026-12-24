@@ -2503,7 +2503,7 @@ void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
     checkBuiltinCtorNamedArgs(ne, n);
     // fix #6782 (§7, §7.3, v0.340): the positional §7 null check for the
     // declared non-nullable parameters of this built-in constructor.
-    checkBuiltinNullableCtorArgs(ne, n);
+    checkBuiltinNullableCtorArgs(ne.args, n);
     // fix #7820 (§5.1, §22.6, v0.350): the TYPE of each argument against the
     // declared parameter type. Run only when the checks above spoke nothing, so
     // a call they already rejected draws one diagnostic.
@@ -2518,15 +2518,24 @@ void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
 // Exception("m", null)` (a null `cause`, §31.4) were admitted with a null at a
 // declared non-nullable parameter. Named arguments are left to
 // `checkBuiltinCtorNamedArgs`, as in the member twin.
-void ExprTC::checkBuiltinNullableCtorArgs(const ast::NewExpr& ne,
-                                          const std::string& head) {
+//
+// fix #6824 (§7, §7.3, §31.4, v0.376): the check reads the ARGUMENT LIST,
+// not the `new` expression, so the OTHER construction site of a built-in
+// constructor — the `base(...)` chain call of a class deriving from a built-in
+// exception — is checked by the SAME body. The `new` site and the chain site
+// are ONE rule (§22.5: "every construction site in the language reaches it
+// through the same binding"), and the declared parameter surface is ONE table
+// (`common::kBuiltinParams`), so the two sites cannot disagree about which
+// positions are non-nullable.
+void ExprTC::checkBuiltinNullableCtorArgs(
+    const std::vector<ast::CallArgument>& args, const std::string& head) {
     const std::string what = "argument to `" + head + "` constructor";
-    for (std::size_t i = 0; i < ne.args.size(); ++i) {
-        const auto& a = ne.args[i];
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto& a = args[i];
         if (!a.value || a.isDiscard || !a.modifier.empty() || !a.name.empty())
             continue;
         if (!common::builtinParamIsNonNullable(head, /*member=*/"",
-                                               ne.args.size(), i))
+                                               args.size(), i))
             continue;
         reportBuiltinArgIfNullable(a.value.get(), what);
         // fix #7692 (§7.4, §22.6, v0.350): the extraction twin of the member

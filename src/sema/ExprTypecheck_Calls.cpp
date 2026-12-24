@@ -36652,7 +36652,40 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
         for (TypeSymbol* b : currentType_->baseTypes)
             if (b && b->kind == ast::TypeDeclKind::Class) { target = b; break; }
     }
-    if (!target) return;
+    if (!target) {
+        // fix #6824 (§7, §7.3, §31.4, v0.376): a `base(...)` chain call into a
+        // BUILT-IN base.
+        //
+        // THE DEFECT. The built-in exception family has NO user declaration,
+        // so it carries no TypeSymbol on `baseTypes` and no ConstructorSymbol
+        // — the base is recorded in `nonSymbolBaseRefs` instead. The chain
+        // call therefore reached NO check: `class MyEx: Exception` with
+        // `constructor(m: string?) base(m);` compiled clean, and the null
+        // reached `Exception.Message` (measured: the program printed an
+        // empty line). The `new` site of the SAME constructor — `new
+        // Exception(m)` — is refused by `checkBuiltinNullableCtorArgs` (§7.3:
+        // "a nullable value is not assignable to a non-nullable target"), so
+        // two spellings of one construction disagreed in ADMISSION.
+        //
+        // §31.4 declares every constructor of the base `Exception` surface
+        // with a NON-NULLABLE `message: string` (and `cause: Exception`), so
+        // the un-narrowed nullable has no applicable constructor.
+        //
+        // The check is the `new` site's OWN body, reading the ONE built-in
+        // parameter table's §7.3 nullability mask — so the two construction
+        // sites of one built-in constructor cannot disagree, and no second
+        // copy of the §7.3 rule is introduced.
+        if (isThis) return;
+        std::string baseHead;
+        for (const TypeRef* br : nonSymbolBaseRefsOf(currentType_)) {
+            if (!isBuiltinExceptionRef(br)) continue;
+            baseHead = std::string(namedRefSimpleName(br));
+            break;
+        }
+        if (baseHead.empty()) return;
+        checkBuiltinNullableCtorArgs(chain->args, baseHead);
+        return;
+    }
     if (target->hasPositionalFields && ctx_.isImported(target)) return;
     // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the BASE class's
     // INSTANTIATION at this site. The base's own type parameters are written
