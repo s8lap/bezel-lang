@@ -9,6 +9,9 @@
 #include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // genericParamCount / genericParamNameAt — #3143
 #include "sema/LinqStdlibOverloads.hpp"  // stdlibLinqLookup — stdlib §5's operator
+#include "sema/NullCondResult.hpp"       // nullCondInvocationResult — §7.5 / §7.6
+                                         //   (fix #11380): the result type of a
+                                         //   null-conditional invocation
 #include "sema/QualifiedTypeArity.hpp"   // fix #7578: §2.2's arity selection over the
                                         // module's own declarations
                                          // names (fix #10530)
@@ -21898,14 +21901,30 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             // return type made NULLABLE (null when f is null). Type it so an
             // inferred local / null check / arithmetic on the result resolves
             // (previously untyped → codegen produced a wrong value).
+            //
+            // fix #11380 (§7.6, v0.377, ruling at #11380): the result of a
+            // null-conditional invocation is the callee's DECLARED result
+            // lifted to its nullable form — EXCEPT a procedure-typed callee,
+            // whose result is `()` and not `()?`. §7.6, verbatim: "The result
+            // type is nullable (or `()` for procedure-typed values)."
+            //
+            // THE DEFECT. The lift below was unconditional, so
+            // `h?("x");` over an `h: ((string) -> ())?` was typed `()?` — a
+            // non-`()` type — and the §21.9 discarded-result warning fired
+            // on a statement §7.6 has always excluded ("Method calls
+            // returning `()` ... no warning is emitted for these"). The
+            // `?.` member twin (`user?.Log("x");`) already answered `()`
+            // — §7.5 (v0.377, ruling at #11380) takes over §7.6's words —
+            // so the two spellings of ONE rule disagreed.
+            //
+            // The rule now reads ONE place (`sema::nullCondInvocationResult`),
+            // so the two spellings cannot drift apart.
             if (nc->callee) {
                 if (TypeRef* ft = ctx_.exprType(*nc->callee))
-                    if (ft->kind == TypeRef::Kind::Function && ft->funcReturn) {
-                        TypeRef* r = ctx_.makeTypeRef();
-                        *r = *ft->funcReturn;
-                        r->nullable = true;
-                        ctx_.setExprType(&e, r);
-                    }
+                    if (ft->kind == TypeRef::Kind::Function && ft->funcReturn)
+                        if (TypeRef* r = sema::nullCondInvocationResult(
+                                ctx_, ft->funcReturn))
+                            ctx_.setExprType(&e, r);
             }
         }
     } else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {

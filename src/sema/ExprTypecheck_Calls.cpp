@@ -27,6 +27,9 @@
 #include "sema/IfaceBound.hpp"  // fix #10112: the §14.2 bound a call's member was read at
                                    // vocabulary predicate (fix #7333)
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
+#include "sema/NullCondResult.hpp"   // nullCondInvocationResult — §7.5 / §7.6
+                                    //   (fix #11380): the result type of a
+                                    //   null-conditional invocation
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
@@ -34621,10 +34624,24 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             }
         }
         if (auto* ct = ctx_.exprType(ce)) {
+            // fix #11380 (§7.5 / §7.6, v0.377, ruling at #11380): the result
+            // of a null-conditional invocation is the DECLARED result lifted
+            // to its nullable form — EXCEPT a procedure-typed callee, whose
+            // result is `()` and not `()?`. §7.5 (v0.377) takes over §7.6's
+            // words: "Where the last member of a `?.` chain has the result
+            // `()`, the chain has the type `()`."
+            //
+            // The rule reads ONE place (`sema::nullCondInvocationResult`),
+            // which the `?(args)` twin (ExprTypecheck_Exprs.cpp) reads too,
+            // so the two spellings of ONE rule cannot disagree about the
+            // type of a procedure-typed callee.
+            //
+            // The GUARD is kept: the recorded type is left alone when it is
+            // already nullable or already `()` — the lift is a no-op there,
+            // and the recorded TypeRef keeps its identity.
             if (!ct->nullable && ct->kind != TypeRef::Kind::Unit) {
-                TypeRef* nn = ctx_.makeTypeRef(*ct);
-                nn->nullable = true;
-                ctx_.setExprType(&ce, nn);
+                ctx_.setExprType(&ce,
+                                 sema::nullCondInvocationResult(ctx_, ct));
             }
         }
     }
