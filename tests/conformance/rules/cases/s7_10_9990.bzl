@@ -18,7 +18,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public abstract class Mid<U>: AbsG<U?>
   public constructor(t: U?) base(t); end constructor;

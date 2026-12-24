@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.376. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.377. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.376 and `Bezel_Standard_Library.md` v0.376 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.377 and `Bezel_Standard_Library.md` v0.377 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -704,7 +704,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.376 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.377 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 
@@ -1809,7 +1809,7 @@ end;
 
 Leave the last two arms out unless the code is a boundary — a request loop, a job runner, `Main` or a supervisor: a bug should propagate, and so does every exception no arm names — an arm that only re-raises is never needed, except the cancellation arm ahead of a catch-all, which keeps the request to stop from being swallowed (§31.2.5, §30.8). `IFailure => ()` suppresses only `IFailure`-marked exceptions; `FormatException` and `SerializationException` are not marked, so a boundary that expects bad input names them. To reach an interface's own members inside an arm, test in the body: `var r := ex as IRetryable;`.
 
-**A class hierarchy.** Members are non-virtual unless marked; an override restates the signature exactly and says `override` (§12.1, §12.5). A hook for derived classes is `protected virtual`: a base class's `private virtual` is no override target outside the classes nested in it. An overriding property or indexer declares the same accessors as the base one: `public abstract property Name: string;` is read-write, so write `public abstract readonly property Name: string;` when overrides are `=> …`, and write `get => base.P;` to keep a base accessor (§12.1, §12.5).
+**A class hierarchy.** Members are non-virtual unless marked; an override restates the signature exactly and says `override` (§12.1, §12.5). A hook for derived classes is `protected virtual`: a base class's `private virtual` is no override target outside the classes nested in it. An overriding property or indexer declares the same accessors as the base one: `public abstract property Name: string;` is read-write, so write `public abstract readonly property Name: string;` when overrides are `=> …`, and write `get => base.P;` to keep a base accessor (§12.1, §12.5). A member that only implements an interface member takes no `override` (§11.2). An abstract class declares each interface member it leaves open, `public abstract method Area(): decimal;`, and the subclass then writes `override` (§11.2, §12.5).
 
 ```bezel
 public abstract class Shape(name: string)

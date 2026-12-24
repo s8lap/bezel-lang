@@ -21,4 +21,5 @@ public class Box<W>: Base<W> where W: Mid
 end Box;
 
 public abstract class Mid: IFoo
+  public abstract method F();
 end Mid;

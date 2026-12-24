@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.376 — December 2026**
+**Companion to the Bezel Language Specification, v0.377 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17204,5 +17204,38 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Compiler tests: four lit tests hold the old reading of the short abstract form (#1614): `sema_prop_override_1614__abstract_shorthand_override_ok`, `sema_prop_override_1614__abstract_indexer_override_ok`, `sema_abs_impl__abstract_class_indexer_satisfied_two_levels_up_ok` and `sema_abs_impl__implemented_abstract_class_indexer_ok`. They change with the implementation of #11266, not here. Other tests use the same shape as part of their set-up.
 
   Rule corpus: 30 new cases: `s12_1_0082`–`0091`, `s12_3_0002`, `s12_3_0003`, `s12_5_0003`, `s12_5_0004`, `s14_2_0918`–`0921`, `s17_15_0009`–`0013` and `s22_16_0036`–`0042`. Six cases declared `abstract property Current` with get-only overrides, and are now `readonly`: `s11_7_9101`, `s12_1_9101`, `s12_4_9102`, `s12_5_9101`, `s29_2_0037` and `s29_2_9000`. Their expectations are unchanged. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.377 changelog (v0.376 → v0.377)
+
+**Eight rulings on interfaces, blocked names, type tests and tasks (2026-12-24).** Each settles a case that the text left open.
+
+- **§11.2, §12.5: an abstract class declares the interface members it leaves open (ruling; [#11330](https://github.com/s8lap/bezel-lang/issues/11330)).** An `abstract` or `closed` class that lists an interface has every member of it: inherited, implemented, or declared `abstract`. A static interface member has no `abstract` form in a class, so it is declared with its body. Members that the compiler supplies need no declaration. Declined: treating a missing member as abstract without a declaration.
+- **§11.2: a member implements an interface member of its own kind (ruling; [#11133](https://github.com/s8lap/bezel-lang/issues/11133)).** A method does not implement a property, and a method `Current()` does not implement the `Current` of `IEnumerator<T>`. Declined: an exception for that one member.
+- **§11.2: `override` on an implementing member (ruling; [#10934](https://github.com/s8lap/bezel-lang/issues/10934)).** On a class, the marker is written only where the member also overrides a virtual member of a base class. On a member that only implements an interface member it is a compile error, by the rule of §12.1. Declined: admitting it as an optional marker.
+- **§12.2: a `private` base member blocks a name where it is visible (ruling; [#10921](https://github.com/s8lap/bezel-lang/issues/10921)).** The text named only a class nested in its base. A class that derives from a type nested in it sees the `private` members of that type too, and is blocked by them. Everywhere else a `private` member still blocks nothing. Declined: keeping the second case unblocked.
+- **§12.7, §19.3: a type test against an interface follows variance (ruling; [#10987](https://github.com/s8lap/bezel-lang/issues/10987)).** Where a class lists `IProducer<Dog>`, its instances answer `True` to `is IProducer<Animal>`. The same holds for `is not`, `as`, type patterns and `Type.IsAssignableFrom`. The limits of §12.9 apply, and a constraint is still satisfied by no variance conversion (§14.2). Declined: testing only for the instantiation the type lists, because a local declared at an interface type could then fail the test for that type.
+- **§30.10: an input disposed before its `Task.WhenAll` aggregate has settled counts as failed (ruling; [#11160](https://github.com/s8lap/bezel-lang/issues/11160)).** Where it is the first non-successful input in input order, the runtime raises a fresh `InvalidOperationException`, as awaiting that input directly would (§30.5). Declined: delivering its value when it had settled first, because the result would depend on timing; and rejecting the `Dispose()` call at compile time.
+- **§30.14: a task dropped in a spawned domain keeps the rule of its drop (ruling; [#11337](https://github.com/s8lap/bezel-lang/issues/11337)).** After the entry completes, the exception of a task that nothing has disposed is logged. The exception of a task that a `using var` or a scope end dropped is swallowed, as in any other domain. Declined: logging both.
+- **Standard library §4.19, §6.4: `T` in the two element diagnostics stands for the type argument (ruling; [#10922](https://github.com/s8lap/bezel-lang/issues/10922)).** `FrozenArray<Dog>` is reported with "Dog is not eligible". Declined: printing the letter, because it names nothing in the program.
+
+**Classification.** Kernel: no contact. The ruling on §30.10 applies K4.2, which permits an explicit disposal while borrows of the value live. Body-locality: seven rulings are local, because they read declarations or decide what the runtime does. The diagnostic text of the standard library is reported where §3.6 already checks the instantiation.
+
+**Interface deltas (Appendix E).** The row on added variance now says that a type test can succeed where it failed before.
+
+**Documents touched.** Spec §11.2, §12.2, §12.5, §12.7, §19.3, §30.10, §30.14, Appendix C.1 and Appendix E. Standard library §2.13, §4.19, §6.4 and §6.7. Rationale §8.1.1, §8.5 (new), §10.4.3 and §12.12. The code-generation reference (class hierarchies). Seven rows in the decline index. The pins of the standard library, the rationale and the code-generation reference (v0.377).
+
+**Migration.**
+
+  Newly rejected: an `abstract` or `closed` class that lists an interface and leaves a member out without declaring it (add `public abstract method …;`, and write `override` in the subclass that implements it); a method that stands in for an interface property, most often `method Current()` in an enumerator (write `property Current`); `override` on a member that only implements an interface member (delete the word); and a class that derives from a type nested in it and reuses the name of one of that type's `private` members (rename one of the two).
+
+  Changed at run time: a type test or a type pattern against an interface succeeds through variance, so an earlier arm of a `case` can match a value that a later arm matched before. Awaiting a `Task.WhenAll` whose input was disposed before the aggregate settled raises.
+
+  Spec-ahead-of-impl, measured on the prerelease `r48-25714df8`: #11330 for the members of an interface, #11133 for `Current` (for other interfaces the compiler rejects the mismatch), #10934 where no base class has the name, #10921, #10987, #11160 (the value is delivered) and #10922. The compiler already behaves as §30.14 now says, except that `Task.FireAndForget` does not log yet (#11181).
+
+  Compiler tests that hold the old reading, to change with the implementation: for #11330, three files (`async_disposable_conformance_7569`, `linq_inherited_where_abstract_witness_8259` and `virtual_current_generic_ancestor_10076`); for #11133, eleven files that write `method Current()`; for #10934, `generic_iface_recursive_property_5343` and `generic_interface_widened_nullable_record_10812`; for #10922, `frozenarray_upcast_8257`, `frozen_array_element_type_restriction_9238`, `atomic_647` and `array_function_element_slot_ownership_9104`.
+
+  Rule corpus: 27 new cases: `s11_2_9840`–`9849`, `s12_2_0007`–`0010`, `s12_7_0078`–`0083`, `s30_10_0026`–`0029`, `l4_19_0010`, `l4_19_0011` and `l6_4_0004`. One case changes its verdict: `s12_5_8902` now rejects an abstract class that lists `IList<int>` and leaves its members out. Nine keep their verdict and change their text: `s12_5_8901` and `s14_2_9963` declare the interface member `abstract`, and `s7_7_9990`, `s7_10_9990`, `s12_9_9990`, `s14_1_9990`, `s14_1_9991`, `s29_1_9940` and `s29_1_9941` declare `Current` as a property. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

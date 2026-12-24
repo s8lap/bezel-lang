@@ -1,12 +1,13 @@
 //! case: s12_5_8902
 //! doc: spec
 //! section: 12.5
-//! title: an abstract class listing IList<int> need not declare the members it leaves abstract
-//! rule: An abstract class need not override every abstract member of its base.
+//! title: an abstract class listing IList<int> that leaves out its members is rejected
+//! rule: It has every member of an interface that it lists, at least as an `abstract` declaration
 //! cites: 12.5, 11.2
-//! expect: run
-//! stdout: ok
-//! notes: Harvested from rev-m65 (#10639): the abstract class is not charged the head's obligation.
+//! expect: reject
+//! diagnostic: MyL
+//! issue: 11330
+//! notes: Harvested from rev-m65 (#10639) with the opposite verdict; v0.377 decided the question (#11330): an abstract class that lists an interface declares the members it leaves open.
 module Conf;
 
 public abstract class MyL: IList<int>
