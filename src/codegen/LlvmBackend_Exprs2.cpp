@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/LlvmBackend_ChannelItem.hpp"  // channelCellBytes
@@ -18057,6 +18058,22 @@ void Emitter::retainReturnedRecordLocalStrings(const ast::Expr* src,
             same, held, llvm::ConstantPointerNull::get(ptrTy()),
             "rec.ret.take"));
     }
+}
+
+void Emitter::requestOwningReturn(const ast::Expr* src) {
+    if (!src || owningReturns_->returnOf(currentFn_) != src) return;
+    owningReturns_->request(dynamic_cast<const ast::CallExpr*>(src));
+}
+
+// §37.8 (v0.377): the returned copy outlives the slot it was read from, so it
+// takes one reference to each string, while the dictionary still holds its own.
+void Emitter::takeOwningReturnReferences(const ast::Expr* src, llvm::Value* v) {
+    if (!src || !v || diverged_ || owningReturns_->returnOf(currentFn_) != src)
+        return;
+    if (owningReturns_->takeBound(dynamic_cast<const ast::CallExpr*>(src))) return;
+    llvm::AllocaInst* copy = entryAlloca(v->getType());
+    builder_.CreateStore(v, copy);
+    emitRecordStringFieldRetains_impl(copy, ctx_.exprType(*src));
 }
 
 llvm::Value* Emitter::buildRecordValue(

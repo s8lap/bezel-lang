@@ -3,6 +3,7 @@
 // using-variables, and building a local from a collection literal.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -748,11 +749,18 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // path introduces one).
     const bool savedRecordCallResultInitOutermost =
         recordCallResultInitOutermost_;
+    auto* slotReadCall = dynamic_cast<const ast::CallExpr*>(init);
+    if (!owningReturns_->callsSlotRead(slotReadCall)) slotReadCall = nullptr;
     if (init && currentFn_ == recordCallResultReleaseEligibleFn_ &&
         recordCallResultReleaseEligible_.count(
             static_cast<const void*>(declNode)) &&
         dynamic_cast<const ast::CallExpr*>(init)) {
-        recordCallResultInitOutermost_ = true;
+        // #9203: a record read out of a dictionary holds nothing of the
+        // arguments, so their releases stay as they are.
+        if (slotReadCall)
+            owningReturns_->request(slotReadCall);
+        else
+            recordCallResultInitOutermost_ = true;
     }
     // fix #4300: also arm the Class-with-Record/Choice-field flag for a
     // Class-typed local in classCallResultWithRecordFieldEligible_ whose
@@ -3103,6 +3111,8 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
         currentFn_ == recordCallResultReleaseEligibleFn_ &&
         recordCallResultReleaseEligible_.count(
             static_cast<const void*>(declNode)) &&
+        // #9203: only an owning face gave the copy references to release.
+        (!slotReadCall || owningReturns_->takeBound(slotReadCall)) &&
         !disposeStack_.empty()) {
         // Recover the record TypeSymbol from the declared annotation, or
         // — for an inferred `var p := Mk()` — from the initializer's

@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -4843,6 +4844,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     smKind_ == SuspendKind::Await && smStateStruct_ &&
                     asyncResumeFn_ && currentFn_ == asyncResumeFn_ &&
                     !asyncResultTy_;
+                requestOwningReturn(rs->value.get());
                 v = (asyncUnitReturn ||
                      borrowReturnFns_.count(
                          builder_.GetInsertBlock()->getParent()))
@@ -4855,6 +4857,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // return e;` (see retainReturnedRecordLocalStrings).
                 if (v && returnsRecordByValue)
                     retainReturnedRecordLocalStrings(rs->value.get(), v);
+                takeOwningReturnReferences(rs->value.get(), v);
             }
             // fix #6557 follow-up (§28.11, §28.9, v0.357): `return arr[i];`
             // out of a co-owning array that dies at this return gives the

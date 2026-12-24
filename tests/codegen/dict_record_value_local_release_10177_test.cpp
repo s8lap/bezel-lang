@@ -66,14 +66,11 @@
 // THE ROWS. Each loops 200x (a one-shot leak can hide under the sanitizer's
 // noise) and asserts the exact stdout and the exit code. The four leak rows
 // are RED on the base (the leak) and green with the fix; the fifth row pins
-// the NO-CRASH invariant of the read-out interaction and is green on both.
+// the read-out interaction (clean since #9203).
 //
-// RESIDUAL (not this issue's scope, and NOT a regression of it): the copy the
-// dictionary hands out takes no reference of its own (#9203), so a copy read
-// out of the dictionary and used after the dictionary's death is #9203's
-// defect — for the INLINE source it is already a SEGV on the base. The fix
-// does not change that shape's verdict (the gate above keeps the
-// conservative escape there), and this file pins the no-crash half of it.
+// RESIDUAL: outside the owning faces of #9203 the copy the dictionary hands out
+// takes no reference of its own, so a copy used after the dictionary's death is
+// #9203's defect. The gate above keeps the conservative escape there.
 
 #include <string>
 
@@ -256,23 +253,17 @@ BEZEL_TEST(dict_record_value_local_release_10177,
 // ---------------------------------------------------------------------------
 // The READ-OUT interaction — the shape the fix's READ-SIDE gate governs.
 //
-// A copy read OUT of a dictionary's value slot takes NO reference of its own
-// (#9203): it borrows the slot's reference. Here the copy is read out by a
-// CALLEE (`Get(d, "a")`) and returned, so it outlives the dictionary — and
-// the dictionary is PASSED TO A CALL, which is exactly what the fix's gate
-// (`dictValueSlotStoreBorrowSafe`) refuses: the dictionary escapes its scope,
-// so the store keeps the conservative escape and the source's +1 is NOT
-// discharged. The shape therefore keeps the base's verdict — it prints
-// "name7" and neither leaks nor crashes.
+// A copy read OUT of a dictionary's value slot takes no reference of its own: it
+// borrows the slot's. Here the copy is read out by a CALLEE (`Get(d, "a")`) and
+// returned, so it outlives the dictionary. `Main` keeps the result in a local,
+// so its call runs the owning face of `Make` (#9203,
+// src/codegen/OwningReturnFaces.hpp). There the returned copy takes references of
+// its own before the scope is disposed, and so the store of `e` may discharge
+// the local's reference: nothing leaks and nothing dangles.
 //
-// WITHOUT THE GATE the store would discharge the source's +1, the string
-// would die with the dictionary's slot, and the returned copy would read a
-// freed string: MEASURED on the gate-less build as an AddressSanitizer SEGV
-// in `bz_string_to_utf8z` (`read9203_local.bzl`).
-//
-// This row is the NO-CRASH pin for that interaction (green on the base and on
-// the tip); the leak the conservative escape leaves there is #9203's residual,
-// not this issue's.
+// Until #9203 this program leaked its string. A single run hid that, because
+// LeakSanitizer found a stale pointer to it; the looped form is
+// dict_record_return_9203.record_stored_from_a_local_spec_37_8.
 // ---------------------------------------------------------------------------
 
 BEZEL_TEST(dict_record_value_local_release_10177,

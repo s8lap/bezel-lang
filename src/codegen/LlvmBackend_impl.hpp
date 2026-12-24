@@ -1380,6 +1380,7 @@ bool isBuiltinEventRemoveHandlerArg(const ast::Expr* callee, std::size_t i,
 // here).
 
 class EnumeratorDispatch;
+class OwningReturnFaces;
 class RefCounting;
 class TypeInstantiator;
 struct UserEnumerable;
@@ -12634,6 +12635,9 @@ private:
     std::unique_ptr<TypeInstantiator> types_;
     std::unique_ptr<WitnessResolver> witnesses_;
     std::unique_ptr<EnumeratorDispatch> enumerators_;
+    // #9203: the bodies that return a record read out of a dictionary with
+    // references of its own.
+    std::unique_ptr<OwningReturnFaces> owningReturns_;
     // Per-monomorphization vtable, keyed by the instance descriptor global so a
     // generic instantiation whose only per-instantiation need is its descriptor
     // (slot 0) still gets a distinct vtable. Finer than the layout key above
@@ -25051,6 +25055,11 @@ private:
                                             const ast::Expr* init,
                                             const ast::Type* typeNode,
                                             bool isUsing);
+    // #9203: in an owning face, around the lowering of the returned `src`: ask
+    // for the face of a forwarded call, then take the references of `v` that
+    // the call did not bring. Nothing in every other function.
+    void requestOwningReturn(const ast::Expr* src);
+    void takeOwningReturnReferences(const ast::Expr* src, llvm::Value* v);
     void retainReturnedRecordLocalStrings(const ast::Expr* src,
                                           llvm::Value* v);
 

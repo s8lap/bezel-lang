@@ -6,6 +6,7 @@
 // emits IR goes to the lowering of its construct instead.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -6769,6 +6770,11 @@ struct StringEscapeWalker {
     // the ASSIGNMENT-TARGET visit in progress: an indexer-SET on the tracked
     // dictionary WRITES its slot; it does not read a value out of it.
     bool dictSlotWriteVisit = false;
+    // #9203: set for the body of an owning face, whose returned copy takes
+    // references of its own (`ownedSlotReturn`): that read lets no borrow of
+    // the slot out.
+    const OwningReturnFaces* owningReturns = nullptr;
+    const ast::Expr* ownedSlotReturn = nullptr;
 
     // fix-forward #8964 (§28.9 / §28.3, v0.359): set when the walk sees a READ,
     // rooted at the tracked record local, of a component that may hold a closure
@@ -7057,7 +7063,13 @@ struct StringEscapeWalker {
         StringEscapeWalker w3{ctx, static_cast<const void*>(loc->decl)};
         w3.dictSlotReadOutMode = true;
         for (auto& s2 : *wholeBody) {
-            w3.stmt(s2.get());
+            auto* rs = dynamic_cast<const ast::ReturnStmt*>(s2.get());
+            std::vector<const ast::Expr*> operands;
+            if (rs && ownedSlotReturn && rs->value.get() == ownedSlotReturn &&
+                owningReturns->readsOnlySlotOf(ownedSlotReturn, loc, operands))
+                for (const ast::Expr* o : operands) w3.expr(o, /*safeRead=*/false);
+            else
+                w3.stmt(s2.get());
             if (w3.escaped || w3.dictSlotReadOut) break;
         }
         return !w3.escaped && !w3.dictSlotReadOut;
@@ -23539,6 +23551,17 @@ void Emitter::collectRecordCallResultReleaseEligible(
                             // construction holds a fresh choice component.
                             if (freshChoiceComponentAdmitted_)
                                 choiceDependentInit.insert(v.init);
+                        } else if (owningReturns_->callsSlotRead(call)) {
+                            // #9203: the owning face of the callee hands out
+                            // a copy with references of its own. A record or
+                            // a choice inside it is copied on without one, so
+                            // a local that has one is released only where all
+                            // its reads are scalar fields, as in #9719.
+                            addCandidate(s, 1);
+                            const ComponentPlan plan = componentPlanOf(tr);
+                            for (const ComponentPlan::Component& c : plan.fields)
+                                if (c.nested && c.nested->shape != PlanShape::Scalar)
+                                    choiceDependentInit.insert(v.init);
                         }
                         freshChoiceComponentAdmitted_ = false;
                     }
@@ -24299,6 +24322,9 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // already walks each candidate against, just also handed to any
         // nested walker the copy-alias relaxation constructs.
         w.wholeBody = &body;
+        w.owningReturns = owningReturns_.get();
+        w.ownedSlotReturn =
+            owningReturns_->returnOf(recordCallResultReleaseEligibleFn_);
         // fix #2481 (consumer 2/3, #1747 record-call-result): OPT-IN the
         // case-scrutinee relaxation — see the scrutineeBorrowMode flag
         // comment (struct StringEscapeWalker, above) for the general

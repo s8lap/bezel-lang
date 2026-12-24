@@ -2,6 +2,7 @@
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/ExprQueries.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -30268,6 +30269,11 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // algorithm may pass through broken intermediate states".
     if (thisReceiver)
         if (llvm::Function* face = uncheckedFaceFor(ms)) callee = face;
+    // #9203: the caller gives back the references that the owning face takes. A
+    // body inlined below for a type argument would take none.
+    if (callee == it->second && genericSubst_.empty() &&
+        owningReturns_->requested(callExpr))
+        callee = owningReturns_->bind(callExpr, ms, callee);
     // CG-generic: if the generic substitution is active and the method
     // is on a class that has generic parameters, we must specialize the
     // call — even for methods with non-generic param/return types (like

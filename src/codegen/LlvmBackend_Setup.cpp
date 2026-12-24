@@ -5,6 +5,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -7859,10 +7860,12 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         // after the return slot's reference is taken (the mints below), not
         // when the body's lowerExpr returns — the ReturnStmt arm's hold.
         K8BoundaryHold k8ArrowHold(*this, ci.exprBody);
+        requestOwningReturn(ci.exprBody);
         if (!v)
             v = (fn->getReturnType()->isVoidTy() || borrowReturnFns_.count(fn))
                     ? lowerExpr(*ci.exprBody)
                     : lowerChainCallHandedOff(ci.exprBody);
+        takeOwningReturnReferences(ci.exprBody, v);
         // #9543 step F1: the body's value with its cleanup's handle.
         ManagedValue arrowMv = followManaged(ManagedValue{}, v);
         expectedFunctionType_ = savedArrowLambdaTarget;
@@ -15091,6 +15094,7 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
     witnesses_ = std::make_unique<WitnessResolver>(
         ctx_, *types_, [this](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
         [this](const sema::MethodSymbol* m) { return vtableSlot_.count(m) != 0; });
+    owningReturns_ = std::make_unique<OwningReturnFaces>(ctx_);
     enumerators_ = std::make_unique<EnumeratorDispatch>(
         IrContext{llvm_, *module_, builder_, module_->getDataLayout()}, runtime_,
         *refs_, [this](const std::string& text) {
@@ -15440,6 +15444,13 @@ std::unique_ptr<llvm::Module> Emitter::run() {
     // one too. Before finalizeVtableTable() for the reason stated there —
     // every body must be lowered before allVtables_ is closed.
     emitPendingUncheckedFaces();
+    // #9203: and the owning faces that the bodies above asked for. A face can ask
+    // for another of either kind.
+    for (auto faces = owningReturns_->takePending(); !faces.empty();
+         faces = owningReturns_->takePending()) {
+        for (auto& [ms, face] : faces) emitFunctionBody(ms, face);
+        emitPendingUncheckedFaces();
+    }
     // #1843 / §8.6 #417: now that every method/ctor/disposer/init body has
     // been lowered, allVtables_ holds every vtable an object can carry —
     // including the per-monomorphization vt$C$specN created lazily above.
