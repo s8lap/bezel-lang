@@ -4,6 +4,7 @@
 
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
+#include "codegen/InterfaceVariance.hpp"
 #include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
@@ -4810,7 +4811,7 @@ llvm::Value* Emitter::emitTypeParamPatternTest(const sema::TypeRef* ct,
     // false when the scrutinee could hold one (emitIsA would fault walking a
     // vtable-less bz_string*). Mirrors lowerTypeTest's / patternMatches' guard.
     auto guardedIsA = [&](llvm::GlobalVariable* desc) -> llvm::Value* {
-        if (!scrutMayBeString()) return emitIsA(scrut, desc);
+        if (!scrutMayBeString()) return emitIsA(scrut, desc, ct);
         llvm::BasicBlock* preBB = builder_.GetInsertBlock();
         auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
         llvm::Value* isStr = builder_.CreateICmpNE(
@@ -4820,7 +4821,7 @@ llvm::Value* Emitter::emitTypeParamPatternTest(const sema::TypeRef* ct,
         auto* joinBB = llvm::BasicBlock::Create(llvm_, "tp.isa.join", currentFn_);
         builder_.CreateCondBr(isStr, joinBB, doIsaBB);
         builder_.SetInsertPoint(doIsaBB);
-        llvm::Value* isa = emitIsA(scrut, desc);
+        llvm::Value* isa = emitIsA(scrut, desc, ct);
         llvm::BasicBlock* isaEnd = builder_.GetInsertBlock();
         builder_.CreateBr(joinBB);
         builder_.SetInsertPoint(joinBB);
@@ -15099,6 +15100,13 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
         IrContext{llvm_, *module_, builder_, module_->getDataLayout()}, runtime_,
         *refs_, [this](const std::string& text) {
             return lowerStringLiteralConst("\"" + text + "\"", /*verbatim=*/false);
+        });
+    variance_ = std::make_unique<InterfaceVariance>(
+        IrContext{llvm_, *module_, builder_, module_->getDataLayout()}, runtime_,
+        *types_,
+        [this](const sema::TypeSymbol* iface,
+               const std::vector<const sema::TypeRef*>& args) {
+            return ifaceInstItabKey(iface, args);
         });
 }
 

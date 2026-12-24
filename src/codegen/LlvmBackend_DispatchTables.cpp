@@ -5,6 +5,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/BuiltinFaceDispatch.hpp"
+#include "codegen/InterfaceVariance.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -33,6 +34,13 @@ static std::vector<sema::TypeRef*> typeArgsUnder(
         args.push_back(const_cast<sema::TypeRef*>(it->second));
     }
     return args;
+}
+
+static std::vector<const sema::TypeRef*> argTypesUnder(
+    const sema::TypeSymbol* ts,
+    const std::unordered_map<std::string_view, const sema::TypeRef*>& subst) {
+    const std::vector<sema::TypeRef*> args = typeArgsUnder(ts, subst);
+    return {args.begin(), args.end()};
 }
 
 void Emitter::buildVtable(const sema::TypeSymbol* t) {
@@ -2347,6 +2355,8 @@ void Emitter::declareVtables() {
             llvm::GlobalValue::InternalLinkage,
             llvm::ConstantArray::get(itmapArrTy, itmapElems),
             "itmap$" + type_identity::mangledTypeName(ts));
+        // Per §12.9: the record its instances are tested by.
+        itmapGV = variance_->withTypeRecord(itmapGV, ts, /*args=*/{});
         itmaps_[ts] = itmapGV;
 
         // Build vtable (CG35-itable + §8.6/§8.5 #417 + §9.6 #946): [0]=td$C,
@@ -4030,6 +4040,8 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         "itmap$" + type_identity::mangledTypeName(ts) + suffix);
 
     itmapGV = itmapWithEnumerator(ts, itmapGV);
+    itmapGV = variance_->withTypeRecord(
+        itmapGV, ts, argTypesUnder(ts, genericSubstSemaTy_));
 
     // --- (c) Specialized disposer ---
     // emitSpecializedDisposer builds BOTH the public Dispose (run-once flag
@@ -5510,8 +5522,15 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     if (specDispose)
         elems[2] = llvm::cast<llvm::Constant>(specDispose);  // slot 2 = Dispose
     if (specItmapGV || needsSpecEnumerator)  // slot 1 = itmap
-        elems[1] = itmapWithEnumerator(ts, specItmapGV ? specItmapGV
-                                                       : itmaps_.at(ts));
+        specItmapGV = itmapWithEnumerator(ts, specItmapGV ? specItmapGV
+                                                          : itmaps_.at(ts));
+    // Per §12.9: the erased itmap has no record, whatever else it shares.
+    if (auto erased = itmaps_.find(ts); specItmapGV || erased != itmaps_.end()) {
+        llvm::GlobalVariable* itmap = specItmapGV ? specItmapGV : erased->second;
+        llvm::GlobalVariable* own = variance_->withTypeRecord(
+            itmap, ts, argTypesUnder(ts, genericSubstSemaTy_));
+        if (specItmapGV || own != itmap) elems[1] = own;
+    }
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
     return gv;
 }
@@ -7018,6 +7037,7 @@ void Emitter::setupBoxDescriptors() {
             llvm::GlobalValue::InternalLinkage,
             llvm::ConstantArray::get(itmapArrTy, itmapElems),
             "itmap$box$" + std::string(ts->name));
+        boxItmapGV = variance_->withTypeRecord(boxItmapGV, ts, /*args=*/{});
 
         // Vtable (§8.6/§8.5 #417 + §9.6 #946): [0]=td, [1]=itmap$box$C,
         // [2]=Dispose (no-op), [3]=ToString (synthesized record/enum form, or
@@ -11279,6 +11299,10 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     // replace that one slot with a thunk compiled under this instantiation.
     if (vtElems.size() > 1)
         vtElems[1] = specializedIEquatableItmap(ts, args, readable, vtElems[1]);
+    // Per §12.9: the record of this instantiation.
+    if (auto* itmap = llvm::dyn_cast<llvm::GlobalVariable>(
+            vtElems.size() > 1 ? vtElems[1]->stripPointerCasts() : nullptr))
+        vtElems[1] = variance_->withTypeRecord(itmap, ts, args);
     auto* vtTy = llvm::ArrayType::get(ptrTy(), vtElems.size());
     // fix #10782 (§2.8.3 rule 4, §8.6, v0.363): the per-instantiation BOX
     // vtable of a generic record is PROGRAM-WIDE (linkonce_odr), like the

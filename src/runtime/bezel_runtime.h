@@ -2269,6 +2269,12 @@ void bz_encoding_write_bytes(int kind, const void* str, void* dest);
 // interior pointer into the static global itmap.
 void** bz_itable_lookup(void** itmap, void* iface_td);
 void** bz_itable_lookup_inst(void** itmap, void* inst_td, void* iface_td);
+void** bz_itable_lookup_variant(void** itmap, void* inst_td, void* iface_td,
+                                const void* to);
+// §12.9: does the type of `obj`, or the type `from` describes, convert to the
+// type `to` describes?
+int32_t bz_type_converts(void* obj, const void* to);
+int32_t bz_type_rec_converts(const void* from, const void* to);
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------

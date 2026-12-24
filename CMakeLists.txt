@@ -520,6 +520,7 @@ add_library(bezel_core STATIC
     src/codegen/BuiltinFaceDispatch.cpp
     src/codegen/ExprQueries.cpp
     src/codegen/FrameReferences.cpp
+    src/codegen/InterfaceVariance.cpp
     src/codegen/ManagedValueDefect.cpp
     src/codegen/OwningReturnFaces.cpp
     src/codegen/ErasedBodyUse.cpp

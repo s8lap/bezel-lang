@@ -21936,24 +21936,6 @@ static bool builtinConformanceSetFullyModeled(std::string_view name) {
 // §12.9 (issue #1180) — generic variance helpers
 // ---------------------------------------------------------------------------
 
-// Variance annotation of the i-th type parameter of a known BUILTIN generic
-// interface (those with null TypeSymbol declarations).  Returns "out"
-// (covariant), "in" (contravariant), or "" (invariant).
-// Per §12.9 and the language-primitives table in §2.1:
-//   covariant (out T): IEnumerable, IEnumerator, IAsync*, IReadOnlyCollection,
-//                      IReadOnlyList, IEvent, IAsyncEvent.
-//   invariant: IList, ICollection, IOwningList, IOwningCollection, Array,
-//              OwningArray, Stack, Queue, Set, LinkedList, etc.
-static std::string_view builtinParamVariance(std::string_view name,
-                                              std::size_t /*i*/) {
-    if (name == "IEnumerable" || name == "IEnumerator" ||
-        name == "IAsyncEnumerable" || name == "IAsyncEnumerator" ||
-        name == "IReadOnlyCollection" || name == "IReadOnlyList" ||
-        name == "IEvent" || name == "IAsyncEvent")
-        return "out";
-    return "";  // invariant
-}
-
 // §12.9 / L1592: is a TypeRef a VALUE type that cannot participate in a
 // covariant/contravariant generic conversion?
 // Value types in Bezel: numeric primitives, bool, char (PrimitiveType except
@@ -22533,7 +22515,7 @@ static bool variantGenericAssignable(
         std::string_view variance;
         if (!to->declaration) {
             // Builtin: use the hardcoded variance table.
-            variance = builtinParamVariance(toName, i);
+            variance = builtinInterfaceParamVariance(toName);
         } else {
             // User-declared: read from the GenericParam annotations.
             // fix #3143 (§12.9 / §14.1 / §2.5, v0.254): through the one

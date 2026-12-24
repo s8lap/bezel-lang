@@ -36,6 +36,134 @@ extern "C" void** bz_itable_lookup_inst(void** itmap, void* inst_td,
     return shared;
 }
 
+// ---------------------------------------------------------------------------
+// §12.9: does one type convert to another? The compiler's side, with the
+// meaning of each part, is `InterfaceVariance` (src/codegen).
+
+struct bz_type_rec;
+
+struct bz_type_arg {
+    const bz_type_rec* type;
+    int64_t marks;  // 1 the argument is nullable, 2 an `out` parameter, 4 `in`
+};
+
+struct bz_type_rec {
+    int64_t kind;  // 0 a value type, 1 a reference type, 2 `Object`
+    const void* head;     // the variant interface it instantiates, or null
+    const void* itab_key; // that instantiation's key in an itmap, or null
+    const bz_type_rec* const* supertypes;  // ends at null; null when empty
+    int64_t arg_count;
+    bz_type_arg args[1];
+};
+
+extern "C" {
+// Keys of an itmap. The value of the first is the record of the object's type.
+// The second stands before the shared entry of an interface that the type
+// lists at two or more instantiations, with the same value.
+extern const char bz_itmap_type_key = 0;
+extern const char bz_itmap_choice_key = 0;
+}
+
+// A conversion that is being decided. `class C: IN<IN<C>>` with `IN<in T>` asks
+// for `C` to `IN<C>` while it decides that very question; a conversion that
+// rests on itself does not hold.
+struct bz_conversion {
+    const bz_type_rec* from;
+    const bz_type_rec* to;
+    const bz_conversion* outer;
+};
+
+static bool bz_rec_converts(const bz_type_rec* from, const bz_type_rec* to,
+                            const bz_conversion* outer);
+
+// The arguments of two instantiations of one interface, in declaration order.
+static bool bz_args_convert(const bz_type_rec* from, const bz_type_rec* to,
+                            const bz_conversion* outer) {
+    for (int64_t i = 0; i < to->arg_count; ++i) {
+        const bz_type_arg& f = from->args[i];
+        const bz_type_arg& t = to->args[i];
+        if (f.type == t.type && f.marks == t.marks) continue;
+        const bool in = (t.marks & 4) != 0;
+        if (!in && !(t.marks & 2)) return false;
+        // Per §12.9: an argument of a value type is matched by identity.
+        if (!f.type->kind || !t.type->kind) return false;
+        const bz_type_arg& s = in ? t : f;  // `in` turns the direction round
+        const bz_type_arg& d = in ? f : t;
+        if ((s.marks & 1) && !(d.marks & 1)) return false;
+        if (!bz_rec_converts(s.type, d.type, outer)) return false;
+    }
+    return true;
+}
+
+static bool bz_instance_converts(const bz_type_rec* from, const bz_type_rec* to,
+                                 const bz_conversion* outer) {
+    return from == to ||
+           (from->head && from->head == to->head &&
+            bz_args_convert(from, to, outer));
+}
+
+// Does `from`, a class or the type of a boxed value, convert to `to`?
+static bool bz_rec_converts(const bz_type_rec* from, const bz_type_rec* to,
+                            const bz_conversion* outer) {
+    if (from == to || to->kind == 2) return true;
+    for (const bz_conversion* c = outer; c; c = c->outer)
+        if (c->from == from && c->to == to) return false;
+    const bz_conversion here{from, to, outer};
+    if (bz_instance_converts(from, to, &here)) return true;
+    if (const bz_type_rec* const* s = from->supertypes)
+        for (; *s; ++s)
+            if (bz_instance_converts(*s, to, &here)) return true;
+    return false;
+}
+
+extern "C" int32_t bz_type_rec_converts(const void* from, const void* to) {
+    return bz_rec_converts((const bz_type_rec*)from, (const bz_type_rec*)to,
+                           nullptr);
+}
+
+// `obj` is null or has a vtable at word 0.
+extern "C" int32_t bz_type_converts(void* obj, const void* to) {
+    if (!obj) return 0;
+    void** vtable = *(void***)obj;
+    // The frame of an iterator has a shorter vtable, which names itself in
+    // slot 0 and has no itmap.
+    if (vtable[0] == (void*)vtable) return 0;
+    void** itmap = (void**)vtable[1];
+    if (!itmap) return 0;
+    for (void** p = itmap; *p; p += 2)
+        if (p[0] == &bz_itmap_type_key) return bz_type_rec_converts(p[1], to);
+    return 0;
+}
+
+// `bz_itable_lookup_inst` for an instantiation that others convert to. An
+// object whose type lists only such others has the first of them that converts
+// answer the call (§12.9, §11.1): each has its own implementations.
+extern "C" void** bz_itable_lookup_variant(void** itmap, void* inst_td,
+                                           void* iface_td, const void* to) {
+    if (!itmap) return nullptr;
+    const bz_type_rec* target = (const bz_type_rec*)to;
+    const bz_type_rec* choice = nullptr;
+    for (void** p = itmap; *p; p += 2) {
+        if (p[0] == inst_td) return (void**)p[1];
+        if (p[0] == &bz_itmap_choice_key) {
+            choice = (const bz_type_rec*)p[1];
+            continue;
+        }
+        if (p[0] != iface_td) {
+            choice = nullptr;
+            continue;
+        }
+        if (choice)
+            for (const bz_type_rec* const* s = choice->supertypes; *s; ++s) {
+                if (!bz_instance_converts(*s, target, nullptr)) continue;
+                for (void** q = itmap; *q; q += 2)
+                    if (q[0] == (*s)->itab_key) return (void**)q[1];
+            }
+        return (void**)p[1];
+    }
+    return nullptr;
+}
+
 // §31.4 (v0.162/v0.163) built-in exception object layout — byte offsets that
 // must match the codegen constants in LlvmBackend_impl.hpp (kExc*Offset):
 //   [0] vtable  [8] Message  [16] InnerException(TIE)  [24] CauseChain

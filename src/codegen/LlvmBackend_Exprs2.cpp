@@ -20740,14 +20740,15 @@ llvm::Value* Emitter::lowerBindExpr(const ast::BindExpr& bx) {
 // scrutinee (mayBeString false), so it never disturbs class/exception dispatch.
 llvm::Value* Emitter::emitStringGuardedIsA(llvm::Value* scrut,
                                            llvm::GlobalVariable* desc,
-                                           const sema::TypeRef* scrutTy) {
+                                           const sema::TypeRef* scrutTy,
+                                           const sema::TypeRef* target) {
     bool mayBeString =
         !scrutTy ||
         (scrutTy->kind == sema::TypeRef::Kind::Primitive &&
          scrutTy->primitive == sema::PrimitiveType::Object) ||
         (scrutTy->kind == sema::TypeRef::Kind::Named && scrutTy->declaration &&
          scrutTy->declaration->kind == ast::TypeDeclKind::Interface);
-    if (!mayBeString) return emitIsA(scrut, desc);
+    if (!mayBeString) return emitIsA(scrut, desc, target);
     llvm::BasicBlock* preBB = builder_.GetInsertBlock();
     auto* isStrFn = runtime_.declare("bz_obj_is_string", i32(), {ptrTy(), ptrTy()});
     llvm::Value* isStr = builder_.CreateICmpNE(
@@ -20757,7 +20758,7 @@ llvm::Value* Emitter::emitStringGuardedIsA(llvm::Value* scrut,
     auto* joinBB = llvm::BasicBlock::Create(llvm_, "pm.isa.join", currentFn_);
     builder_.CreateCondBr(isStr, joinBB, doIsaBB);
     builder_.SetInsertPoint(doIsaBB);
-    llvm::Value* isa = emitIsA(scrut, desc);
+    llvm::Value* isa = emitIsA(scrut, desc, target);
     llvm::BasicBlock* isaEnd = builder_.GetInsertBlock();
     builder_.CreateBr(joinBB);
     builder_.SetInsertPoint(joinBB);
@@ -22739,7 +22740,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                         return builder_.getInt1(false);
                     if (llvm::GlobalVariable* pid =
                             perInstDescriptorForTarget(rt))
-                        return emitStringGuardedIsA(scrut, pid, scrutTy);
+                        return emitStringGuardedIsA(scrut, pid, scrutTy, rt);
                     // fix #10794 (§19.3 / §8.6 / §12.7, v0.363): the target of
                     // a type PATTERN is the BOX's descriptor for a boxable VALUE
                     // type — the same descriptor the value's box carries at

@@ -9698,7 +9698,7 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
             if (llvm::GlobalVariable* pid = perInstDescriptorForTarget(resolved))
                 desc = pid;
             if (!desc) continue;
-            matched = builder_.CreateOr(matched, emitIsA(exc, desc));
+            matched = builder_.CreateOr(matched, emitIsA(exc, desc, resolved));
         }
         bool needsPrep =
             arm.guard || (arm.hasBinding && arm.body);

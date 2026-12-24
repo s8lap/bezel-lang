@@ -60,6 +60,7 @@
 #include <vector>
 
 #include "ast/Node.hpp"
+#include "common/BuiltinRegistry.hpp"
 #include "sema/Symbol.hpp"
 
 namespace bezel::sema {
@@ -123,6 +124,18 @@ inline std::string_view genericParamVariance(const TypeSymbol* ts,
     if (const auto* gps =
             dynamic_cast<const GenericParamSymbol*>(ts->genericParams[i]))
         return gps->variance;
+    return {};
+}
+
+// §12.9: the marker of every parameter of a built-in generic interface that has
+// no declaration. These are the ones declared with `out` (stdlib §4.1, §4.12,
+// §6.5); none has `in`, and every other built-in type is invariant.
+inline std::string_view builtinInterfaceParamVariance(std::string_view name) {
+    if ((common::isIterableInterfaceHead(name) &&
+         !common::isOwningIterableInterfaceHead(name)) ||
+        name == "IReadOnlyCollection" || name == "IReadOnlyList" ||
+        name == "IEvent" || name == "IAsyncEvent")
+        return "out";
     return {};
 }
 

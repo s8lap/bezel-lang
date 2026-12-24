@@ -1381,6 +1381,7 @@ bool isBuiltinEventRemoveHandlerArg(const ast::Expr* callee, std::size_t i,
 
 class EnumeratorDispatch;
 class OwningReturnFaces;
+class InterfaceVariance;
 class RefCounting;
 class TypeInstantiator;
 struct UserEnumerable;
@@ -10004,7 +10005,8 @@ private:
     // (#1852) — the two paths must stay consistent.
     llvm::Value* emitStringGuardedIsA(llvm::Value* scrut,
                                       llvm::GlobalVariable* desc,
-                                      const sema::TypeRef* scrutTy);
+                                      const sema::TypeRef* scrutTy,
+                                      const sema::TypeRef* target = nullptr);
 
     // fix #10389 (§28.2 / §31.4, v0.361): the §28.2 member-ENTRY backstop for
     // a BUILT-IN exception receiver — the flag test on member entry that
@@ -10552,7 +10554,11 @@ private:
 
     // CG19: emit a runtime is-a test — is `targetDesc` present in `obj`'s
     // type-descriptor array (vtable[0])? Null operand → false. Returns i1.
-    llvm::Value* emitIsA(llvm::Value* obj, llvm::GlobalVariable* targetDesc);
+    // `target` is the tested type. When its type arguments may vary (§12.9), an
+    // instantiation that converts to it passes too; without `target` only the
+    // type itself and what names it as a base do.
+    llvm::Value* emitIsA(llvm::Value* obj, llvm::GlobalVariable* targetDesc,
+                         const sema::TypeRef* target = nullptr);
 
     // fix #6776 (§8.2 / §12.7 / stdlib §3.1 / §6.2, v0.340): the runtime type
     // identity of the vtable-less built-ins that reach `Object`
@@ -12652,6 +12658,7 @@ private:
     // #9203: the bodies that return a record read out of a dictionary with
     // references of its own.
     std::unique_ptr<OwningReturnFaces> owningReturns_;
+    std::unique_ptr<InterfaceVariance> variance_;
     // Per-monomorphization vtable, keyed by the instance descriptor global so a
     // generic instantiation whose only per-instantiation need is its descriptor
     // (slot 0) still gets a distinct vtable. Finer than the layout key above

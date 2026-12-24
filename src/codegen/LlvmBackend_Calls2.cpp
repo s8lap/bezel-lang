@@ -3,6 +3,7 @@
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/OwningReturnFaces.hpp"
+#include "codegen/InterfaceVariance.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -29884,6 +29885,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // `I` at several instantiations (each obligation may have a
             // different witness overload), else the shared td$I entry.
             llvm::GlobalVariable* instTd = nullptr;
+            std::vector<const sema::TypeRef*> instArgs;
             // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2,
             // v0.361): the §14.2 BOUND the sema resolved this call's member at
             // names the interface INSTANTIATION the member belongs to. It
@@ -29988,15 +29990,12 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 // SEGV).
                 if (type_identity::ifaceInstArgsConcrete(ra))
                     instTd = ifaceInstItabKey(iface, ra);
+                instArgs = ra;
             }
             llvm::Value* itab = nullptr;
             if (instTd) {
-                auto* instLookupFn = runtime_.declare("bz_itable_lookup_inst", ptrTy(),
-                                                      {ptrTy(), ptrTy(), ptrTy()});
-                itab = builder_.CreateCall(
-                    llvm::FunctionType::get(ptrTy(),
-                                            {ptrTy(), ptrTy(), ptrTy()}, false),
-                    instLookupFn, {itmapPtr, instTd, ifaceTd}, "itab");
+                itab = variance_->emitItabLookup(itmapPtr, instTd, ifaceTd, iface,
+                                                 instArgs);
             } else {
                 itab = builder_.CreateCall(
                     llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),

@@ -19,7 +19,7 @@ namespace bezel::codegen {
 //        WitnessResolver
 //   3    ManagedValue, reportManagedValueDefect
 //   4    RefCounting, FrameReferences
-//   5    EnumeratorDispatch
+//   5    EnumeratorDispatch, InterfaceVariance
 //   top  Emitter: everything that has no class of its own yet
 //
 // A new member that one class or one file uses goes to that class or file, not

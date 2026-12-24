@@ -1,6 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/BuiltinFaceDispatch.hpp"
+#include "codegen/InterfaceVariance.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -5042,8 +5043,16 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             answer = sema::argSatisfiesTypeBound(valueOpTy, rt, &ctx_);
         }
         llvm::Value* holds = builder_.getInt1(answer);
+        // Per §12.9: by the variance of the interface it may still convert.
+        if (llvm::GlobalVariable* record =
+                answer ? nullptr
+                       : variance_->targetRecord(
+                             types_->substitute(rt, genericSubstSemaTy_))) {
+            holds = variance_->emitBoxConverts(valueOpTy, record);
+            answer = true;
+        }
         if (nullableCarrier && answer)  // per §12.7: null is an instance of no type
-            holds = nullablePrimHasValue(obj);
+            holds = builder_.CreateAnd(holds, nullablePrimHasValue(obj));
         return te.op == "is" ? holds : builder_.CreateNot(holds);
     }
     // §8.6 / §12.7 (#417): `is string` / `as string`. A string stored in an
@@ -5908,7 +5917,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
             llvm::BasicBlock::Create(llvm_, "isa.guarded", currentFn_);
         builder_.CreateCondBr(isStr, afterGuardBB, notStrBB);
         builder_.SetInsertPoint(notStrBB);
-        llvm::Value* isAReal = emitIsA(obj, targetDesc);
+        llvm::Value* isAReal = emitIsA(obj, targetDesc, rt);
         llvm::BasicBlock* emitEndBB = builder_.GetInsertBlock();
         builder_.CreateBr(afterGuardBB);
         builder_.SetInsertPoint(afterGuardBB);
@@ -5917,7 +5926,7 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
         phi->addIncoming(isAReal, emitEndBB);
         isA = phi;
     } else {
-        isA = emitIsA(obj, targetDesc);
+        isA = emitIsA(obj, targetDesc, rt);
     }
     if (te.op == "is") { releaseFreshBoxTemp(); return isA; }
     if (te.op == "is not") {
@@ -6105,7 +6114,8 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
 }
 
 
-llvm::Value* Emitter::emitIsA(llvm::Value* obj, llvm::GlobalVariable* targetDesc) {
+llvm::Value* Emitter::emitIsA(llvm::Value* obj, llvm::GlobalVariable* targetDesc,
+                              const sema::TypeRef* target) {
     auto* nullBB = llvm::BasicBlock::Create(llvm_, "isa.null", currentFn_);
     auto* loadBB = llvm::BasicBlock::Create(llvm_, "isa.load", currentFn_);
     auto* bodyBB = llvm::BasicBlock::Create(llvm_, "isa.body", currentFn_);
@@ -6147,7 +6157,25 @@ llvm::Value* Emitter::emitIsA(llvm::Value* obj, llvm::GlobalVariable* targetDesc
     result->addIncoming(builder_.getInt1(false), nullBB);
     result->addIncoming(builder_.getInt1(false), bodyBB);    // hit null
     result->addIncoming(builder_.getInt1(true), matchBB);    // matched
-    return result;
+    llvm::GlobalVariable* record =
+        target ? variance_->targetRecord(
+                     types_->substitute(target, genericSubstSemaTy_))
+               : nullptr;
+    if (!record) return result;
+
+    // Per §12.7 (v0.377): the test is that of the reference conversion, so an
+    // instantiation that converts by variance (§12.9) passes as well.
+    auto* variantBB = llvm::BasicBlock::Create(llvm_, "isa.variance", currentFn_);
+    auto* doneBB = llvm::BasicBlock::Create(llvm_, "isa.done", currentFn_);
+    builder_.CreateCondBr(result, doneBB, variantBB);
+    builder_.SetInsertPoint(variantBB);
+    llvm::Value* converts = variance_->emitConverts(obj, record);
+    builder_.CreateBr(doneBB);
+    builder_.SetInsertPoint(doneBB);
+    auto* either = builder_.CreatePHI(i1(), 2);
+    either->addIncoming(builder_.getInt1(true), endBB);
+    either->addIncoming(converts, variantBB);
+    return either;
 }
 
 // fix #6776 (§8.2 / §12.7 / stdlib §3.1 / §6.2, v0.340): see the declaration.
@@ -11252,16 +11280,9 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                     instTd = ifaceInstItabKey(ms->parent, mrefIfaceArgs);
                 llvm::Value* itab = nullptr;
                 if (instTd) {
-                    auto* instLookupFn = runtime_.declare("bz_itable_lookup_inst",
-                                                          ptrTy(),
-                                                          {ptrTy(), ptrTy(), ptrTy()});
-                    itab = builder_.CreateCall(
-                        llvm::FunctionType::get(ptrTy(),
-                                                {ptrTy(), ptrTy(), ptrTy()},
-                                                false),
-                        instLookupFn,
-                        {itmapPtr, instTd, descIt->second},
-                        "thunk.itab");
+                    itab = variance_->emitItabLookup(itmapPtr, instTd,
+                                                     descIt->second, ms->parent,
+                                                     mrefIfaceArgs);
                 } else {
                     auto* lookupFn = runtime_.declare("bz_itable_lookup", ptrTy(),
                                                       {ptrTy(), ptrTy()});
