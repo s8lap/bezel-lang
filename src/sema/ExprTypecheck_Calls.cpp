@@ -20543,7 +20543,7 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 if (!at) continue;
                 checkAssignable(
                     at, pt, a.value->span.begin,
-                    "the argument for parameter `" + std::string(fp.name) +
+                    "argument for parameter `" + std::string(fp.name) +
                         "` of the extern call",
                     a.value.get());
             }
