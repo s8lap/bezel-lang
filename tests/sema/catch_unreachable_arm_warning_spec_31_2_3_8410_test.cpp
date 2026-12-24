@@ -193,3 +193,52 @@ BEZEL_TEST(catch_unreachable_arm_8410,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("b\n"));
 }
+
+// The type arguments that count are those at which the later type IMPLEMENTS
+// the interface, not its own (§14.2 rule 3). `B<int>` implements `IGen<string>`
+// here, so an `IGen<int>` arm does not cover it.
+BEZEL_TEST(catch_unreachable_arm_8410,
+           arm_is_compared_at_the_interface_it_implements_spec_31_2_3) {
+    struct Case { const char* decls; const char* earlier; const char* later; };
+    for (const Case& c : {
+             Case{"public class B<T>: Exception, IGen<string> "
+                  "public constructor() base(\"x\"); end constructor; end B; ",
+                  "IGen<int>", "B<int>"},
+             Case{"public interface IB<T>: IGen<string> end IB; "
+                  "public class B<T>: Exception, IB<T> "
+                  "public constructor() base(\"x\"); end constructor; end B; ",
+                  "IGen<int>", "IB<int>"},
+             Case{"public interface IGen2<X, Y> end IGen2; "
+                  "public class B<T>: Exception, IGen2<string, T> "
+                  "public constructor() base(\"x\"); end constructor; end B; ",
+                  "IGen2<int, string>", "B<int>"},
+         }) {
+        const std::string prog =
+            "module M; public interface IGen<T> end IGen; " +
+            std::string(c.decls) +
+            "public class C public static method Main(): int "
+            "try throw new B<int>(); catch var a: " +
+            c.earlier + " => Console.WriteLine(\"a\"), var b: " + c.later +
+            " => Console.WriteLine(\"b\"), end try; return 0; end Main; end C;";
+        BEZEL_EXPECT_FALSE(hasAnyUnreachableWarning(prog));
+        auto r = runAotChecked(prog);
+        BEZEL_EXPECT_TRUE(r.ran);
+        BEZEL_EXPECT_EQ(r.stdoutText, std::string("b\n"));
+    }
+}
+
+// An interface that extends the earlier arm's interface is covered, also when
+// it has no type arguments of its own.
+BEZEL_TEST(catch_unreachable_arm_8410,
+           generic_interface_arm_covers_a_later_extending_interface_spec_31_2_3) {
+    BEZEL_EXPECT_TRUE(hasUnreachableWarning(
+        "module M; public interface IGen<T> end IGen; "
+        "public interface IB: IGen<string> end IB; "
+        "public class B: Exception, IB "
+        "public constructor() base(\"x\"); end constructor; end B; "
+        "public class C public static method Main(): int "
+        "try throw new B(); catch var a: IGen<string> => Console.WriteLine(\"a\"), "
+        "var b: IB => Console.WriteLine(\"b\"), end try; return 0; end Main; "
+        "end C;",
+        "IGen<string>"));
+}

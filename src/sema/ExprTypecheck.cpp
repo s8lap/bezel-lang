@@ -17452,8 +17452,6 @@ bool ExprTC::catchArmClassDerivesFrom(TypeRef* sub, TypeRef* base) {
 //     authority codegen reads).
 bool ExprTC::catchArmClassImplementsInterface(TypeRef* cls, TypeRef* iface) {
     if (!cls || !iface) return false;
-    const std::string_view ifaceName = namedRefSimpleName(iface);
-    if (ifaceName.empty()) return false;
     // Is the target the failure marker? A built-in exception class can
     // implement no other interface, so this one fact decides the built-in
     // leg. The marker is the synthesized built-in interface named
@@ -17469,11 +17467,10 @@ bool ExprTC::catchArmClassImplementsInterface(TypeRef* cls, TypeRef* iface) {
         if (!ref) continue;
         if (!catchArmTypeArgsMatch(ref, iface)) continue;
         if (ref->declaration) {
-            // A user class or interface in the chain.
-            if (iface->declaration &&
-                isSubtype(ref->declaration, iface->declaration))
-                return true;
-            if (name == ifaceName) return true;
+            // The walk reaches the interface itself, at the instantiation the
+            // class implements. An ancestor that EXTENDS it does not decide:
+            // its own type arguments are not the interface's.
+            if (ref->declaration == iface->declaration) return true;
         } else {
             // A built-in exception class in the chain: only the marker.
             if (ifaceIsFailureMarker &&
@@ -17500,13 +17497,12 @@ bool ExprTC::catchArmTypeCoveredBy(TypeRef* earlier, TypeRef* later) {
             // one EXTENDS it: every implementer of the later interface
             // implements the earlier one.
             if (!earlier->declaration || !later->declaration) return false;
-            if (!isSubtype(later->declaration, earlier->declaration))
-                return false;
             // fix #8415 (§14.2 rule 3, §12.9, v0.376): the type ARGUMENTS
             // decide the identity — `IGen<int>` is not `IGen<string>`, so an
             // `IGen<string>` arm does not cover an `IGen<int>` one (MEASURED:
-            // the warning named the LIVE arm unreachable).
-            return catchArmTypeArgsMatch(earlier, later);
+            // the warning named the LIVE arm unreachable). The ancestor is read
+            // at its instantiation, as for a class.
+            return catchArmClassDerivesFrom(later, earlier);
         }
         // An interface arm covers a later CLASS arm when that class
         // implements the interface.
