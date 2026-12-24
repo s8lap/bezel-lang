@@ -176,3 +176,38 @@ BEZEL_TEST(bind_atom_named_owned_11263,
             "a borrow cannot be passed where an `owned` value is required"),
         "");
 }
+
+// §36.4, the `a ?? b` row (v0.376): "A named owned binding of class or
+// interface type written as an arm is an unmarked read and therefore a borrow
+// arm". The three positions above see it through `valueOwnership`.
+BEZEL_TEST(bind_atom_named_owned_11263,
+           named_owned_arm_is_refused_at_the_same_positions_spec_36_4) {
+    const std::string kTake =
+        "  static method E(owned i: I) i.Dispose(); end E;\n";
+    BEZEL_EXPECT_EQ(
+        notRefused({{"`??` at an `owned` argument",
+                     program("var n: I? := new I(); Program.E(n ?? o);",
+                             kTake)},
+                    {"`??` over a throw",
+                     program("var n: I? := new I(); "
+                             "Program.E(n ?? throw new Exception(\"e\"));",
+                             kTake)}},
+                   "a borrow cannot be passed where an `owned` value is "
+                   "required"),
+        "");
+    BEZEL_EXPECT_EQ(
+        notRefused({{"element",
+                     program("var n: I? := new I(); "
+                             "using var a: OwningArray<I> := [n ?? o];")},
+                    {"conditional in an atom",
+                     program("var p := new I(); using var a: OwningArray<I> "
+                             ":= [(var z := 1; (if z = 1 then o else p))];")}},
+                   "a borrow cannot be stored into a slot of an owning "
+                   "collection literal"),
+        "");
+    BEZEL_EXPECT_EQ(
+        notRefused({{"`??=`", program("var p := new I(); "
+                                      "h.F ??= (if p.N = 7 then o else p);")}},
+                   "a borrow cannot be stored into an `owned` field"),
+        "");
+}

@@ -8200,6 +8200,111 @@ ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
     return ValueOwnership::Unknown;
 }
 
+void MethodOwnership::forEachValueArm(
+    const ast::Expr& value, const std::function<void(const ast::Expr&)>& fn) {
+    const ast::Expr* x = lookThroughForceUnwrap(&value);
+    if (const ast::Expr* body = common::peelBindAtomToBody(x); body != x) {
+        forEachValueArm(*body, fn);
+    } else if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(x)) {
+        if (cond->thenValue) forEachValueArm(*cond->thenValue, fn);
+        if (cond->elseValue) forEachValueArm(*cond->elseValue, fn);
+    } else if (const auto* sel = dynamic_cast<const ast::CaseExpr*>(x)) {
+        for (const ast::CaseArm& arm : sel->arms)
+            if (arm.bodyKind == ast::CaseArmBodyKind::Expression &&
+                arm.exprBody)
+                forEachValueArm(*arm.exprBody, fn);
+    } else if (const auto* bin = dynamic_cast<const ast::BinaryExpr*>(x);
+               bin && bin->op == "??" && !ctx_.exprSymbol(*bin) &&
+               bin->left && bin->right) {
+        forEachValueArm(*bin->left, fn);
+        forEachValueArm(*bin->right, fn);
+    } else {
+        fn(*x);
+    }
+}
+
+ValueOwnership MethodOwnership::bindingOwnership(
+    const ast::IdentifierExpr& id) {
+    if (!isBorrowableOwnedSinkType(ctx_.exprType(id)))
+        return ValueOwnership::Unknown;
+    sema::Symbol* const symbol = ctx_.exprSymbol(id);
+    const auto* const param = dynamic_cast<sema::ParameterSymbol*>(symbol);
+    const bool ownedParam = param && (param->modifier == "owned" ||
+                                      param->modifier == "out owned");
+    // "Parameter `p` (no modifier) | Borrowed (source: caller)", whatever a
+    // later store left in the state table.
+    if (param && !ownedParam) return ValueOwnership::Borrowed;
+    const auto* const local = dynamic_cast<sema::LocalSymbol*>(symbol);
+    // "`const` binds values and borrows that carry no obligation" (§37.4), so
+    // one of class type is a borrow whatever state its initializer left.
+    if (local && dynamic_cast<const ast::LocalConstDecl*>(local->decl))
+        return ValueOwnership::Borrowed;
+    if (const LocalOwnership* st = lookupStateFor(id)) {
+        // A local bound to an owned standard-library materializer is owned
+        // although the table says Borrowed (`isMaterializerCarveOutBorrow`).
+        if (st->state == OwnershipState::Owned ||
+            isMaterializerCarveOutBorrow(id))
+            return ValueOwnership::Owned;
+        return ValueOwnership::Unknown;
+    }
+    // Not in the state table. A binding of a `case` arm is a borrow in a
+    // borrowing match (§19.3) and owned where an owning match transferred the
+    // payload into it (§35.5). The compiler records both. A slot of an owning
+    // match that it does not transfer is in neither record's proven half:
+    // `ownedArgSourceIsBorrow` calls it a borrow by default, which is no proof.
+    if (local && dynamic_cast<const ast::BindingPattern*>(local->decl)) {
+        if (isOwningMatchTransferredArmBinding(symbol))
+            return ValueOwnership::Owned;
+        const auto arm = borrowOnlyArmBindings_.find(symbol);
+        return arm != borrowOnlyArmBindings_.end() && !arm->second.owningMatch
+                   ? ValueOwnership::Borrowed
+                   : ValueOwnership::Unknown;
+    }
+    // The other rows `ownedArgSourceIsBorrow` knows: `this`, a `catch`
+    // variable, a field by its bare name, a loop variable over a borrowing
+    // collection, a clause binding of an atom.
+    if (ownedArgSourceIsBorrow(id)) return ValueOwnership::Borrowed;
+    return ownedParam ? ValueOwnership::Owned : ValueOwnership::Unknown;
+}
+
+ValueOwnership MethodOwnership::storedValueOwnership(const ast::Expr& value) {
+    if (!isBorrowableOwnedSinkType(ctx_.exprType(value)))
+        return ValueOwnership::Unknown;
+    if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(&value)))
+        return bindingOwnership(*name);
+    // `valueOwnership` reads every named binding in an arm as a borrow. That
+    // holds for a classified binding. A local in the Borrowed state that
+    // nothing classified may hold an owned or a runtime-managed value, and a
+    // value-typed one holds no borrow at all.
+    bool classified = true;
+    forEachValueArm(value, [&](const ast::Expr& arm) {
+        const auto* name = dynamic_cast<const ast::IdentifierExpr*>(&arm);
+        if (!name) return;
+        sema::Symbol* const symbol = ctx_.exprSymbol(*name);
+        if (!dynamic_cast<sema::LocalSymbol*>(symbol) &&
+            !dynamic_cast<sema::ParameterSymbol*>(symbol))
+            return;
+        const LocalOwnership* st = lookupStateFor(*name);
+        if (!isBorrowableOwnedSinkType(ctx_.exprType(*name)) ||
+            (st && st->state == OwnershipState::Borrowed &&
+             bindingOwnership(*name) == ValueOwnership::Unknown))
+            classified = false;
+    });
+    return classified ? valueOwnership(value) : ValueOwnership::Unknown;
+}
+
+bool MethodOwnership::storesProvenBorrow(const ast::Expr& value) {
+    const ValueOwnership whose = storedValueOwnership(value);
+    if (whose != ValueOwnership::PartlyBorrowed)
+        return whose == ValueOwnership::Borrowed;
+    bool ownedArm = false;
+    forEachValueArm(value, [&](const ast::Expr& arm) {
+        ownedArm = ownedArm || producerState(arm) == OwnershipState::Owned;
+    });
+    return !ownedArm;
+}
+
 // fix #10750 (§28.3 *Captured owned bindings*, v0.365): does storing
 // `value` at a location of type `target` give that location an OWNED value?
 // `frame` is the lambda whose body the store is in (null: the method body); an
@@ -8766,8 +8871,7 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
             // The position was not examined before, so it asks for a proven
             // loan.
             if (!(named && owningLiteralSlotConsumesBinding(sym)) &&
-                isBorrowableOwnedSinkType(ctx_.exprType(*el)) &&
-                ownedLocationSourceIsBorrow(*el, LoanProof::Proven)) {
+                storesProvenBorrow(*el)) {
                 reportOnce(
                     Severity::Error, el->span.begin,
                     "a borrow cannot be stored into a slot of an owning "

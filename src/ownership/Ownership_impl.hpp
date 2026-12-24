@@ -2509,6 +2509,31 @@ private:
     ValueOwnership valueOwnership(const ast::Expr& e);
     ValueOwnership joinOwnership(const std::vector<const ast::Expr*>& arms);
 
+    // §36.3: what the binding that `id` names holds; the answer
+    // `valueOwnership` leaves to the state. Owned: an Owned-state local, an
+    // `owned` parameter, a payload an owning match transferred. Borrowed: a
+    // binding the producers table makes a borrow (a plain parameter, `this`,
+    // a `catch` or loop variable, a binding of a borrowing match). Unknown: a
+    // local in the Borrowed state, which an unclassified producer leaves as
+    // well as a loan does; a null; a value. // per §36.3, §36.4, v0.376
+    ValueOwnership bindingOwnership(const ast::IdentifierExpr& id);
+    // The value a store receives, for a position where a borrow is an error
+    // (§37.3). A bare name there (also `x!`) is no arm: it hands over what
+    // the binding owns, so `bindingOwnership` answers. Any other form is
+    // `valueOwnership`'s, except that a name in an arm or in an atom's body
+    // is a borrow only of a classified binding; over an unclassified one, and
+    // for a value that is no class instance, the answer is Unknown.
+    ValueOwnership storedValueOwnership(const ast::Expr& value);
+    // True when `storedValueOwnership` proves a borrow. A join with a
+    // borrowed arm counts unless an arm is owned: that join is mixed, and the
+    // mixed-meet rule (K7.3) reports it.
+    bool storesProvenBorrow(const ast::Expr& value);
+    // `value` itself, or the arms of the `??`, `if` or `case` it is, seen
+    // through `!` and binding atoms: "a nested `??`, `if` or `case` arm
+    // examined by its own arms" (§37.4). A block-bodied `case` arm has none.
+    void forEachValueArm(const ast::Expr& value,
+                         const std::function<void(const ast::Expr&)>& fn);
+
     // §21.1 (v0.201), fix #2709: THE authority for "would §21.1 reject this as
     // a `const` local's initializer?". Exactly two callers, and they are the
     // whole point of it existing:
@@ -7153,18 +7178,7 @@ private:
     // classify (e.g. `this`, an unresolved symbol, a non-`owned` field) is
     // conservatively treated as NOT a borrow, so it is never falsely rejected.
     // // per §28.8, §28.3, §28.8.1
-    //
-    // `proof` says what a Borrowed STATE that nothing proves a loan counts as.
-    // `producerState` answers Borrowed for every producer it cannot classify,
-    // so a local bound from one, and a `??` over two such calls, are in that
-    // state without being borrows. `AsRecorded` takes the state as it stands:
-    // what every position asked before #11263. `Proven` answers true only
-    // where the form itself is a borrow by the producers table; a position
-    // that newly refuses asks this, so it refuses no value that may be owned.
-    // // per §36.4, v0.376
-    enum class LoanProof { AsRecorded, Proven };
-    bool ownedArgSourceIsBorrow(const ast::Expr& argValue,
-                                LoanProof proof = LoanProof::AsRecorded);
+    bool ownedArgSourceIsBorrow(const ast::Expr& argValue);
 
     // fix #9550 (§28.3.4 *Producers*, the "Any **call**" row; §28.3.5 *The
     // announcement table* row 4; §28.6; v0.360): true when `e` is a CALL whose
@@ -7188,15 +7202,13 @@ private:
     // the issues they name) — this predicate is consulted at the owned-LOCATION
     // stores (`ownedLocationSourceIsBorrow`) and, since fix #9683, at the
     // `owned`-PARAMETER sinks (`checkOwnedArgOtherBorrow`).
-    bool callResultIsAnnouncedBorrow(const ast::Expr& e,
-                                     LoanProof proof = LoanProof::AsRecorded);
+    bool callResultIsAnnouncedBorrow(const ast::Expr& e);
     // §28.6 (v0.360): "A **borrow** stored into an owned location — an
     // `owned` field, an owning-collection slot … — is an **error**". The
     // classifier for a store into an `owned` field (declaration initializer
     // or assignment) or an owning inline-array slot: `ownedArgSourceIsBorrow`
     // plus the call face above (#9550). // per §28.6, §28.3.4
-    bool ownedLocationSourceIsBorrow(const ast::Expr& value,
-                                     LoanProof proof = LoanProof::AsRecorded);
+    bool ownedLocationSourceIsBorrow(const ast::Expr& value);
 
     // fix #4042 / #4057 (§21.1 / §28.3 / §28.5 / §28.11, stdlib §5/§4.4/§9.6):
     // true iff `name` is a tracked local currently Borrowed whose LocalDecl
