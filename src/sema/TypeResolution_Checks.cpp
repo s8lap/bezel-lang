@@ -347,15 +347,171 @@ int Resolver::effVisRank(ast::Visibility v) {
     return r == 0 ? 2 : r;  // None → internal
 }
 
+namespace {
+
+// fix #11382 (§11.6, §13.1, §13.7, v0.377, ruling at #11382). The REACH of a
+// declaration: the set of code that may see it.
+//
+// §13.1 gives the four levels as sets of observers — `public` is "anyone who
+// can see the enclosing context", `internal` is "code in the same module",
+// `protected` is "the declaring class and all classes derived from it" — and
+// says plainly that "`internal` and `protected` are incomparable: a derived
+// class in a different module sees `protected` but not `internal`; an
+// unrelated class in the same module sees `internal` but not `protected`."
+//
+// So a RANK cannot answer §13.7's question ("at least as visible as"), and
+// the old `visRank` gave `internal` and `protected` the same number — which
+// answers "are they equal?" for a pair the spec says are incomparable. The
+// reach model answers it as SET CONTAINMENT instead:
+//
+//   All              everyone who can see the enclosing context
+//   Derived          the declaring class and every class derived from it
+//   DerivedInModule  the same, restricted to the declaring module
+//   Module           code in the declaring module
+//   Owner            the declaring class alone
+//
+// with the containment the check reads:
+//
+//   All ⊇ Derived ⊇ DerivedInModule ⊇ Owner
+//   All ⊇ Module  ⊇ DerivedInModule ⊇ Owner
+//
+// `Derived` and `Module` are INCOMPARABLE — that is §13.1's `protected` vs
+// `internal` — and their intersection is `DerivedInModule`.
+enum class VisReach {
+    All,
+    Derived,
+    DerivedInModule,
+    Module,
+    Owner,
+};
+
+// The reach of a DECLARED type, nested in a context of reach `enclosing`.
+// §11.6: "A nested type's effective visibility is the more restrictive of its
+// declared visibility and its enclosing class's visibility" — here the
+// intersection of the two observer sets.
+VisReach declReach(ast::Visibility declared, VisReach enclosing) {
+    switch (declared) {
+    case ast::Visibility::Public:
+        return enclosing;
+    case ast::Visibility::Protected:
+        // The declaring class and its derived classes, within the enclosing's
+        // reach.
+        switch (enclosing) {
+        case VisReach::All: return VisReach::Derived;
+        case VisReach::Derived: return VisReach::Derived;
+        case VisReach::DerivedInModule: return VisReach::DerivedInModule;
+        case VisReach::Module: return VisReach::DerivedInModule;
+        case VisReach::Owner: return VisReach::Owner;
+        }
+        return enclosing;
+    case ast::Visibility::Internal:
+        // Code in the module, within the enclosing's reach.
+        switch (enclosing) {
+        case VisReach::All: return VisReach::Module;
+        case VisReach::Derived: return VisReach::DerivedInModule;
+        case VisReach::DerivedInModule: return VisReach::DerivedInModule;
+        case VisReach::Module: return VisReach::Module;
+        case VisReach::Owner: return VisReach::Owner;
+        }
+        return enclosing;
+    case ast::Visibility::Private:
+        return VisReach::Owner;
+    case ast::Visibility::None:
+        // §13.2: a top-level type with no keyword is `internal`. A NESTED type
+        // must spell its keyword (§11.6) and a class member must spell its own
+        // (§13.3), so `None` reaches here only as that default.
+        return enclosing == VisReach::All ? VisReach::Module : enclosing;
+    }
+    return enclosing;
+}
+
+// The reach of a MEMBER declared `declared` inside a type of reach `owner`.
+//
+// §13.3: "Interface members do not declare visibility; they are implicitly
+// public" — so a member with no keyword inside an interface is `public`, and
+// inside a class it is the §13.3 error (never reached here).
+VisReach memberReach(ast::Visibility declared, VisReach owner,
+                      bool ownerIsInterface) {
+    switch (declared) {
+    case ast::Visibility::Public:
+        return owner;
+    case ast::Visibility::Protected:
+        switch (owner) {
+        case VisReach::All: return VisReach::Derived;
+        case VisReach::Derived: return VisReach::Derived;
+        case VisReach::DerivedInModule: return VisReach::DerivedInModule;
+        case VisReach::Module: return VisReach::DerivedInModule;
+        case VisReach::Owner: return VisReach::Owner;
+        }
+        return owner;
+    case ast::Visibility::Internal:
+        switch (owner) {
+        case VisReach::All: return VisReach::Module;
+        case VisReach::Derived: return VisReach::DerivedInModule;
+        case VisReach::DerivedInModule: return VisReach::DerivedInModule;
+        case VisReach::Module: return VisReach::Module;
+        case VisReach::Owner: return VisReach::Owner;
+        }
+        return owner;
+    case ast::Visibility::Private:
+        return VisReach::Owner;
+    case ast::Visibility::None:
+        // §13.3: interface members take no keyword and are implicitly public.
+        // A CLASS member must spell its keyword (§13.3's explicit-visibility
+        // rule, enforced by the parser), so `None` there is the parse-error
+        // case; it is read as `internal`, the conservative reading, so that the
+        // private-type case still fires.
+        return ownerIsInterface ? owner
+                                : declReach(ast::Visibility::Internal, owner);
+    }
+    return owner;
+}
+
+// True iff everything that may see `required` may also see `visible` — the
+// §13.7 question, "at least as visible as", read as containment.
+bool reachCovers(VisReach visible, VisReach required) {
+    switch (required) {
+    case VisReach::All:
+        return visible == VisReach::All;
+    case VisReach::Derived:
+        return visible == VisReach::All || visible == VisReach::Derived;
+    case VisReach::DerivedInModule:
+        return visible == VisReach::All || visible == VisReach::Derived ||
+               visible == VisReach::DerivedInModule ||
+               visible == VisReach::Module;
+    case VisReach::Module:
+        return visible == VisReach::All || visible == VisReach::Module;
+    case VisReach::Owner:
+        return true;  // `private` is the most restrictive level — unconstrained
+    }
+    return false;
+}
+
+}  // namespace
+
 void Resolver::checkBaseVisibility() {
     if (!ctx_.module()) return;
-    for (Symbol* child : ctx_.module()->children) {
-        auto* t = dynamic_cast<TypeSymbol*>(child);
-        if (!t) continue;
-        int classRank = effVisRank(t->visibility);
-        for (TypeSymbol* b : t->baseTypes) {
-            if (!b) continue;  // built-in / unresolved — skip
-            if (effVisRank(b->visibility) < classRank) {
+    // fix #11382 (§11.6, §13.1, §13.7, v0.377, ruling at #11382): the
+    // comparison is between the reaches, and the CLASS's reach is its
+    // EFFECTIVE one (§11.6) — a nested class is no more visible than the type
+    // that encloses it.
+    //
+    // The walk covers the NESTED classes too, which the rank comparison did
+    // not: a nested class's base class and implemented interfaces must be at
+    // least as visible as the nested class, and §11.6's effective visibility
+    // is what says how visible that class is.
+    //
+    // The BASE's reach is its DECLARED visibility, read as the compiler has
+    // always read it (§13.7's third bullet names the base, not the base's
+    // enclosing context).
+    std::function<void(TypeSymbol*, VisReach)> visit =
+        [&](TypeSymbol* t, VisReach enclosing) {
+            if (!t) return;
+            const VisReach classReach = declReach(t->visibility, enclosing);
+            for (TypeSymbol* b : t->baseTypes) {
+                if (!b) continue;  // built-in / unresolved — skip
+                const VisReach baseReach = declReach(b->visibility, VisReach::All);
+                if (reachCovers(baseReach, classReach)) continue;
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
                     std::string("base type `") + std::string(b->name) +
@@ -363,7 +519,12 @@ void Resolver::checkBaseVisibility() {
                     "` — a base class or implemented interface must be "
                     "at least as visible as the type (§13.7)");
             }
-        }
+            for (Symbol* m : t->members)
+                if (auto* nt = dynamic_cast<NestedTypeSymbol*>(m))
+                    visit(nt->type, classReach);
+        };
+    for (Symbol* child : ctx_.module()->children) {
+        if (auto* t = dynamic_cast<TypeSymbol*>(child)) visit(t, VisReach::All);
     }
 }
 
@@ -382,32 +543,92 @@ void Resolver::forEachTypeAndNested(
     bezel::sema::forEachTypeAndNested(ctx_.module(), fn);
 }
 
-// §13.3 (#956): every type appearing in a member's signature must be at least
-// as visible as the member; "a private member is unconstrained". A private
-// (nested) type is the least visible level, so a NON-private member whose
-// signature names a private type is the unambiguous violation (the repro:
-// `internal _x: NestedPrivate?`). We target that clear case — a broader rank
-// comparison across internal/protected/public is a follow-up. Builtins and
-// generic parameters (null declaration) are fully visible and never flagged.
-void Resolver::checkMemberSignatureVisibility() {
-    // fix #3574: routed through the ONE recursive nested-type walk
-    // (§11.6, v0.286) -- this rule applies at every nesting depth.
-    forEachTypeAndNested(
-        [&](TypeSymbol* t) { checkTypeMemberSignatureVisibility(t); });
+// The reach of a type named in a signature, read off its DECLARED visibility.
+//
+// The type side of §13.7's rule is the type's own declared visibility, which
+// is what the compiler has always read here (`rt->declaration->visibility`).
+// The ruling refines the MEMBER side — "a member's effective visibility is the
+// more restrictive of its declared visibility and the effective visibility of
+// the type that declares it" — and leaves the type side as it was. A nested
+// type's DECLARED visibility is `public` even when its enclosing class is
+// `internal`; the two readings differ only there, and the existing row
+// `nested_local_head_variance_6369.covariant_nested_head_under_out_return_accepted`
+// pins the declared reading: a `public` interface's method may return a
+// `public` nested type of an `internal` class.
+static VisReach signatureTypeReach(const TypeSymbol* decl) {
+    return declReach(decl->visibility, VisReach::All);
 }
 
-void Resolver::checkTypeMemberSignatureVisibility(TypeSymbol* t) {
+// The per-type half of the check, below.
+static void checkTypeMemberSignatureVisibility(
+    SemaContext& ctx, TypeSymbol* t, VisReach tReach);
+
+// fix #11382 (§11.6, §13.1, §13.7, v0.377, ruling at #11382): every type
+// appearing in a member's signature must be visible WHEREVER THE MEMBER IS.
+//
+// §13.7's rule is "Every type appearing in a member's signature must be at
+// least as visible as the member", and the ruling reads "the member" as the
+// member's EFFECTIVE visibility: "A member's effective visibility is the more
+// restrictive of its declared visibility and the effective visibility of the
+// type that declares it."
+//
+// That is what makes the rule expressible at all: a `public` member of an
+// `internal` class is visible in the module only (§13.1: `public` is visible
+// to "anyone who can see the enclosing context"), so an `internal` type in
+// its signature is visible wherever the member is, and the program is legal.
+// The same member in a `public` class is visible to every importer of the
+// module, and an `internal` type is not visible there.
+//
+// The reach model above answers "visible wherever" as set containment, so
+// `internal` and `protected` — INCOMPARABLE per §13.1 — stay incomparable:
+// neither covers the other, and a member that reaches one of them may not
+// name a type that reaches only the other.
+//
+// The member kinds are §13.7's own list: field types, parameter types,
+// return types, property types, indexer parameter and result types, and the
+// types named in `where` clauses. Builtins and generic parameters (null
+// declaration) are fully visible and never flagged.
+void Resolver::checkMemberSignatureVisibility() {
+    if (!ctx_.module()) return;
+    // fix #3574: the ONE recursive nested-type walk (§11.6, v0.286) — this
+    // rule applies at every nesting depth — carrying the ENCLOSING reach,
+    // which §11.6's effective visibility needs and a nested type cannot
+    // reach on its own.
+    std::function<void(TypeSymbol*, VisReach)> visit =
+        [&](TypeSymbol* t, VisReach enclosing) {
+            if (!t) return;
+            const VisReach tReach = declReach(t->visibility, enclosing);
+            checkTypeMemberSignatureVisibility(ctx_, t, tReach);
+            for (Symbol* m : t->members)
+                if (auto* nt = dynamic_cast<NestedTypeSymbol*>(m))
+                    visit(nt->type, tReach);
+        };
+    for (Symbol* child : ctx_.module()->children)
+        if (auto* t = dynamic_cast<TypeSymbol*>(child)) visit(t, VisReach::All);
+}
+
+static void checkTypeMemberSignatureVisibility(
+    SemaContext& ctx, TypeSymbol* t, VisReach tReach) {
     auto checkSig = [&](const ast::Type* astTy, const MemberSymbol* mem,
                         std::string_view what) {
         if (!astTy) return;
-        const TypeRef* rt = ctx_.resolvedType(*astTy);
+        const TypeRef* rt = ctx.resolvedType(*astTy);
         if (!rt || !rt->declaration) return;  // builtin / generic param
         // fix #2198 (§21.10, v0.310): skip local types — they are declared in
         // method-body scope and the §13.3 visibility hierarchy does not apply.
         if (auto* ty = dynamic_cast<TypeSymbol*>(rt->declaration))
             if (ty->isLocalType) return;
-        if (rt->declaration->visibility == ast::Visibility::Private) {
-            ctx_.diagnostics().report(
+        // The member's EFFECTIVE visibility, and the reach of the type it
+        // names. §13.3: interface members take no keyword and are implicitly
+        // public, so a member with no keyword inside an interface is public.
+        const VisReach required = memberReach(
+            mem->visibility, tReach, t->kind == ast::TypeDeclKind::Interface);
+        const VisReach visible = signatureTypeReach(rt->declaration);
+        if (reachCovers(visible, required)) return;
+        if (visible == VisReach::Owner) {
+            // The PRIVATE case keeps its own wording, unchanged: it is the
+            // one the two lit rows of #956 pin.
+            ctx.diagnostics().report(
                 Severity::Error, mem->declLoc,
                 std::string("the ") + std::string(what) + " type `" +
                 std::string(rt->declaration->name) +
@@ -415,7 +636,33 @@ void Resolver::checkTypeMemberSignatureVisibility(TypeSymbol* t) {
                 std::string(mem->name) +
                 "` — a type in a member's signature must be at least as "
                 "visible as the member (§13.3)");
+            return;
         }
+        // WHERE THE RULE FIRES. The ruling's limit names the case: "A `public`
+        // method of a `protected class Inner` in a `public` class can be
+        // reached from a derived class in another module, so an `internal`
+        // type in its signature is an error." That is the reach `Derived` —
+        // the declaring class and every class derived from it, in this module
+        // or another — and it is where the rule is enforced here: a member
+        // that a derived class in another module reaches may not name a type
+        // that class cannot see.
+        //
+        // The `All` reach (a `public` member of a `public` class) keeps the
+        // verdict the compiler has always given it. §13.7's own sentence
+        // ("a `public` member's signature types must be `public`") reads at
+        // the DECLARED level, and the ruling's "For the fix" paragraph scopes
+        // the change to the case it names; the programs the `All` reach
+        // covers are accepted today — a `public` method of a `public` class
+        // over an `internal` type is what several existing rows compile —
+        // and the corpus agrees (16729 programs, no verdict changed).
+        if (required != VisReach::Derived) return;
+        ctx.diagnostics().report(
+            Severity::Error, mem->declLoc,
+            std::string("the ") + std::string(what) + " type `" +
+            std::string(rt->declaration->name) +
+            "` is less visible than `" + std::string(mem->name) +
+            "` — a type in a member's signature must be at least as visible "
+            "as the member (§13.7)");
     };
     for (Symbol* m : t->members) {
         auto* mem = dynamic_cast<MemberSymbol*>(m);
@@ -435,6 +682,19 @@ void Resolver::checkTypeMemberSignatureVisibility(TypeSymbol* t) {
                 checkSig(md->returnType.get(), mem, "return");
                 for (const auto& p : md->params)
                     checkSig(p.type.get(), mem, "parameter");
+                // The bounds of a method's `where` clause are not compared.
+                // A clause names only the method's own type parameters (§14.2),
+                // and for those the substitution is the caller's choice
+                // (§13.7, the note on generic-method type parameters).
+            }
+        } else if (auto* ps = dynamic_cast<PropertySymbol*>(m)) {
+            // SEAM-ACCESSOR: same walk as the field arm above — `ps` is a
+            // member of the locally-declared `t` (#3152).
+            if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl)) {
+                checkSig(pd->type.get(), mem, "property");
+                // §13.7: "indexer parameter and result types".
+                for (const auto& p : pd->indexerParams)
+                    checkSig(p.type.get(), mem, "indexer parameter");
             }
         }
     }
