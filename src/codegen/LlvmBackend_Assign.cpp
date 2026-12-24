@@ -11480,7 +11480,8 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                 llvm::AllocaInst* tmp = entryAlloca(aty);
                 for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                     if (!cl->elements[i]) continue;
-                    llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                    llvm::Value* ev = lowerCollectionElementAtTargetType(
+                        *cl->elements[i], propTy->arrayElement);
                     ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                     if (!ev) {
                         ev = lowerCollectionLiteralElementOrUnitNull(
@@ -12406,7 +12407,8 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
                 llvm::AllocaInst* tmp = entryAlloca(aty);
                 for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                     if (!cl->elements[i]) continue;
-                    llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                    llvm::Value* ev = lowerCollectionElementAtTargetType(
+                        *cl->elements[i], propTy->arrayElement);
                     if (!ev) {
                         ev = lowerCollectionLiteralElementOrUnitNull(
                             *cl->elements[i], elemTy);
@@ -20361,7 +20363,8 @@ bool Emitter::fillOmittedParamDefaults(
                          k < cl->elements.size() &&
                          k < aty->getNumElements(); ++k) {
                         if (!cl->elements[k]) continue;
-                        llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        llvm::Value* ev = lowerCollectionElementAtTargetType(
+                            *cl->elements[k], formalTy->arrayElement);
                         if (!ev) {
                             // #1386: ICE — lowerExpr returned null for an
                             // inline-array element of an omitted default;
@@ -21245,7 +21248,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                          k < cl->elements.size() &&
                          k < aty->getNumElements(); ++k) {
                         if (!cl->elements[k]) continue;
-                        llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        llvm::Value* ev = lowerCollectionElementAtTargetType(
+                            *cl->elements[k], pt->arrayElement);
                         if (!ev) {
                             // #1386: ICE — lowerExpr returned null for a
                             // non-null inline-array element in buildOrderedArgs;

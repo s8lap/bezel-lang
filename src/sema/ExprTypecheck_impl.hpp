@@ -2077,6 +2077,24 @@ private:
         const std::unordered_set<std::string_view>* freeTypeParamNames =
             nullptr);
 
+    // fix #11179 (§15.4 / §27.4, v0.376): the TARGET type of a collection
+    // literal, recorded by the position that supplies it BEFORE the literal
+    // is visited, so that a LAMBDA element takes its parameter types from the
+    // element type. A no-op when `e` is not a collection literal. A position
+    // that records nothing leaves such a lambda without a target (§27.4).
+    void noteLiteralTarget(const ast::Expr* e, const TypeRef* target);
+    // The same for an ARGUMENT, whose target is the callee's formal: a formal
+    // that still names a type parameter (the CALLEE's, not a type of the
+    // caller's scope) is not recorded.
+    void noteLiteralArgTarget(const ast::Expr* e, const TypeRef* formal);
+    std::unordered_map<const ast::CollectionLiteralExpr*, const TypeRef*>
+        literalTargets_;
+    // Visits the elements of `cl` (the VALUES at the dictionary form): a lambda
+    // at the element type of the recorded target, any other one with
+    // `widenTo`, see `visitLiteralElementWithTarget`.
+    void visitLiteralValues(const ast::CollectionLiteralExpr& cl,
+                            const TypeRef* widenTo);
+
     // fix #10522 (§15.4, §5.1, §22.5, §22.10, v0.361): bind a DEFAULT-VALUE
     // expression's COLLECTION LITERAL to the parameter's declared type — the
     // ONE funnel that decides §15.4's admissibility list, §15.4's inline-array
@@ -6743,10 +6761,13 @@ private:
     // winner's row is the call's row; a losing candidate's row never speaks
     // for this call. `openReturn` leaves the return slot open, for the
     // §14.5 phase-2 case where the slot names a type parameter the inferred
-    // return type is to bind.
+    // return type is to bind. `writtenTarget` (fix #11179): `slot` is no
+    // candidate's row but a type written for this position (a collection
+    // literal's element type), so the §27.3 check runs here.
     const TypeRef* retypeOverloadLambda(const ast::LambdaExpr& lam,
                                          const TypeRef* slot,
-                                         bool openReturn = false);
+                                         bool openReturn = false,
+                                         bool writtenTarget = false);
 
     // fix #6312 (§14.5, §22.6, v0.338): a call whose explicit type-argument
     // list left exactly ONE generic candidate of an overload set, mapped to

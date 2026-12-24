@@ -7133,7 +7133,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                             for (std::size_t i = 0;
                                  i < cl->elements.size(); ++i) {
                                 if (!cl->elements[i]) continue;
-                                llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                                llvm::Value* ev = lowerCollectionElementAtTargetType(
+                                    *cl->elements[i], rt->arrayElement);
                                 if (!ev) {
                                     ev = lowerCollectionLiteralElementOrUnitNull(
                                         *cl->elements[i], elemTy);
@@ -8650,7 +8651,10 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                          k < cl->elements.size() &&
                          k < aty->getNumElements(); ++k) {
                         if (!cl->elements[k]) continue;
-                        llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        const sema::TypeRef* withArrTy = recordMemberTypeResolved(m);
+                        llvm::Value* ev = lowerCollectionElementAtTargetType(
+                            *cl->elements[k],
+                            withArrTy ? withArrTy->arrayElement : nullptr);
                         ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                         if (!ev) {
                             // #1386: ICE — lowerExpr returned null for a
@@ -18241,7 +18245,8 @@ llvm::Value* Emitter::buildRecordValue(
                         builder_.CreateStructGEP(st, slot, idxIt->second);
                     for (std::size_t k = 0; k < cl->elements.size(); ++k) {
                         if (!cl->elements[k]) continue;
-                        llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                        llvm::Value* ev = lowerCollectionElementAtTargetType(
+                            *cl->elements[k], elemSemaTy);
                         ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                         if (!ev)
                             ev = lowerCollectionLiteralElementOrUnitNull(
@@ -18668,7 +18673,11 @@ llvm::Value* Emitter::buildRecordValue(
                                 for (std::size_t k = 0; k < cl->elements.size();
                                      ++k) {
                                     if (!cl->elements[k]) continue;
-                                    llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                                    const sema::TypeRef* recArrTy =
+                                        recordMemberTypeResolved(posFields[i]);
+                                    llvm::Value* ev = lowerCollectionElementAtTargetType(
+                                        *cl->elements[k],
+                                        recArrTy ? recArrTy->arrayElement : nullptr);
                                     ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                                     if (!ev) {
                                         // #1386: ICE — lowerExpr returned null

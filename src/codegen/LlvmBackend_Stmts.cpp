@@ -1081,7 +1081,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                      i < cl->elements.size(); ++i) {
                                     if (!cl->elements[i]) continue;
                                     llvm::Value* ev =
-                                        lowerExpr(*cl->elements[i]);
+                                        lowerCollectionElementAtTargetType(
+                                            *cl->elements[i], idxTy->arrayElement);
                                     if (!ev) {
                                         // #1386: a UNIT-typed element is not a
                                         // lowering failure — same shared
@@ -1551,7 +1552,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                      i < aty->getNumElements(); ++i) {
                                     if (!cl->elements[i]) continue;
                                     llvm::Value* ev =
-                                        lowerExpr(*cl->elements[i]);
+                                        lowerCollectionElementAtTargetType(
+                                            *cl->elements[i], elemSemaTy4317);
                                     if (!ev) {
                                         // #1386: ICE — lowerExpr returned null
                                         // for an inline-array assignment element;

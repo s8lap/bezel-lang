@@ -20680,7 +20680,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                  k < aty->getNumElements(); ++k) {
                                 if (!argLit->elements[k]) continue;
                                 llvm::Value* ev =
-                                    lowerExpr(*argLit->elements[k]);
+                                    lowerCollectionElementAtTargetType(
+                                        *argLit->elements[k], formalTy->arrayElement);
                                 if (!ev) continue;
                                 // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                                 // (see lowerLocalDecl's inline-array literal arm, #10620).

@@ -6431,6 +6431,45 @@ void ExprTC::visitLiteralElementWithTarget(const ast::Expr& el,
     currentLiteralTargetType_ = savedTarget;
 }
 
+void ExprTC::visitLiteralValues(const ast::CollectionLiteralExpr& cl,
+                                const TypeRef* widenTo) {
+    auto it = literalTargets_.find(&cl);
+    const TypeRef* target = it == literalTargets_.end() ? nullptr : it->second;
+    const TypeRef* elemTy = collectionLiteralElementTypeFor(target, cl.isDict);
+    // §15.4 / §27.4, v0.376: the element type is a lambda element's target
+    // type. Only where the compiled literal HOLDS a function element (§37.8,
+    // §41.1): the Stack / Queue / LinkedList literal drops the reference, so a
+    // lambda without parameter types stays refused there. So does one that
+    // returns `owned` (§28.8): a call through an element, `fs[0](x)`, disposes
+    // the object that it hands to the caller.
+    const bool elemIsTarget =
+        elemTy && elemTy->kind == TypeRef::Kind::Function &&
+        !elemTy->funcReturnOwned &&
+        (target->kind == TypeRef::Kind::InlineArray ||
+         target->headName() == "Array" || target->headName() == "Dictionary");
+    for (const auto& v : cl.elements) {
+        if (!v) continue;
+        auto* lam = dynamic_cast<const ast::LambdaExpr*>(v.get());
+        if (!lam || !elemIsTarget) {
+            noteLiteralTarget(v.get(), elemTy);  // a nested literal
+            visitLiteralElementWithTarget(*v, widenTo);
+            continue;
+        }
+        // §30.6: the element of a task-family return slot, for the
+        // forgotten-`await` check, as at a typed local.
+        TypeRef* savedRet = pendingLambdaReturnType_;
+        if (isTaskFamilyRef(elemTy->funcReturn) &&
+            !elemTy->funcReturn->genericArgs.empty())
+            pendingLambdaReturnType_ = elemTy->funcReturn->genericArgs.front();
+        const TypeRef* savedTarget = currentLiteralTargetType_;
+        currentLiteralTargetType_ = nullptr;  // the body is no element
+        retypeOverloadLambda(*lam, elemTy, /*openReturn=*/false,
+                             /*writtenTarget=*/true);
+        currentLiteralTargetType_ = savedTarget;
+        pendingLambdaReturnType_ = savedRet;
+    }
+}
+
 void ExprTC::visitExpr(const ast::Expr& e) {
     // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7 / §9.6, v0.350): the
     // §26.5 rule-1 COMMITMENT for the `?.` spelling.
@@ -17716,7 +17755,8 @@ static std::string_view calleeDisplayName(const ast::CallExpr* ce) {
 // the value returned.
 const TypeRef* ExprTC::retypeOverloadLambda(const ast::LambdaExpr& lam,
                                              const TypeRef* slot,
-                                             bool openReturn) {
+                                             bool openReturn,
+                                             bool writtenTarget) {
     if (!slot || slot->kind != TypeRef::Kind::Function) return nullptr;
     std::vector<TypeRef*> savedParams = pendingLambdaParamTypes_;
     TypeRef* savedRet = pendingLambdaTargetReturn_;
@@ -17731,15 +17771,15 @@ const TypeRef* ExprTC::retypeOverloadLambda(const ast::LambdaExpr& lam,
     // fix #10094 (§5.1, §14.2, §3.6 rule 2, §27.3, v0.361): the slot is the
     // winner's INFERRED formal, not a type written at the call site, so the
     // §27.3 returned-value check does not read it as a written target.
-    pendingLambdaTargetIsWritten_ = false;
+    pendingLambdaTargetIsWritten_ = writtenTarget;
     // fix #3756 (§27.4): a call-argument lambda always has a target-type
     // context — here the winner's formal.
-    pendingLambdaArgContext_ = true;
+    pendingLambdaArgContext_ = !writtenTarget;
     // fix #6161 (§22.6): a formal of an OVERLOADED callee is one
     // candidate's, not the resolution's pick — the §27.3 target check is
     // deferred to the call site, which runs it against the chosen
     // candidate's formal.
-    pendingLambdaTargetAmbiguous_ = true;
+    pendingLambdaTargetAmbiguous_ = !writtenTarget;
     visitExpr(lam);
     pendingLambdaParamTypes_ = savedParams;
     pendingLambdaTargetReturn_ = savedRet;
@@ -21438,6 +21478,15 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 }();
                 const std::size_t olDiagMark2 =
                     ctx_.diagnostics().diagnostics().size();
+                // fix #11179 (§22.6, v0.376): an OVERLOADED callee's formal
+                // is one candidate's, so it is no target here. Neither is a
+                // chained constructor's (its pick is by arity alone).
+                if (calleeMs2 ? isSoleNamedCandidate(calleeMs2) ||
+                                    calleeResolutionUnique2
+                              : !calleeChainCtor2)
+                    noteLiteralArgTarget(
+                        a.value.get(),
+                        formalOutParamType2(formalIndexOf2(pos2)));
                 visitExpr(*a.value);
                 if (argScope2)
                     for (const auto& h : hiddenOutNames2)
@@ -22421,6 +22470,10 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     }
                 }
             }
+            // fix #11179: `posn` names the formal of a positional argument.
+            if (!ctorOverloaded && a.name.empty())
+                noteLiteralArgTarget(a.value.get(),
+                                     formalCtorOutParamType(posn));
             if (a.value) visitExpr(*a.value);
             pendingLambdaArgContext_ = savedArgCtxNew;
             // fix #3772: restore the lambda-typing threading state so it
@@ -26211,8 +26264,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         const TypeRef* valueTy = cl->isDict ? dictValueTy : seqElemTy;
         for (const auto& k : cl->keys)
             if (k) visitLiteralElementWithTarget(*k, keyTy);
-        for (const auto& v : cl->elements)
-            if (v) visitLiteralElementWithTarget(*v, valueTy);
+        visitLiteralValues(*cl, valueTy);
         // fix #2678 / §28.11 / §15.4 (v0.282): a NESTED `CollectionLiteralExpr`
         // in a dictionary-literal KEY position is degenerate at run time — the
         // literal mints a FRESH mutable collection (§15.4's literal-tree rule),

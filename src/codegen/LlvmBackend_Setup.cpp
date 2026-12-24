@@ -8533,7 +8533,8 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                                                  {ptrTy(), ptrTy()->getPointerTo()});
                     for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                         if (!cl->elements[i]) continue;
-                        llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                        llvm::Value* ev = lowerCollectionElementAtTargetType(
+                            *cl->elements[i], elemSemaTy);
                         if (!ev) {
                             // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a
                             // UNIT-typed element is not a lowering failure —
@@ -10409,7 +10410,9 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                 llvm::Type* elemTy = aty->getElementType();
                 for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                     if (!cl->elements[i]) continue;
-                    llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                    llvm::Value* ev = lowerCollectionElementAtTargetType(
+                        *cl->elements[i],
+                        fieldRt ? fieldRt->arrayElement : nullptr);
                     ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                     if (!ev) {
                         // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a

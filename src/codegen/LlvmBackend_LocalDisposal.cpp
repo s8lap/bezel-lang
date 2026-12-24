@@ -531,9 +531,13 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             // Store each element via GEP.
             auto* aty = llvm::dyn_cast<llvm::ArrayType>(arrTy);
             llvm::Type* elemTy = aty ? aty->getElementType() : i32();
+            const sema::TypeRef* declSemaTy =
+                declType ? ctx_.resolvedType(*declType) : nullptr;
             for (std::size_t i = 0; i < cl->elements.size(); ++i) {
                 if (!cl->elements[i]) continue;
-                llvm::Value* ev = lowerExpr(*cl->elements[i]);
+                llvm::Value* ev = lowerCollectionElementAtTargetType(
+                    *cl->elements[i],
+                    declSemaTy ? declSemaTy->arrayElement : nullptr);
                 ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
                 if (!ev) {
                     // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a UNIT-typed
@@ -11241,7 +11245,8 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
         llvm::AllocaInst* tmp = entryAlloca(aty);
         for (std::size_t i = 0; i < cl->elements.size(); ++i) {
             if (!cl->elements[i]) continue;
-            llvm::Value* ev = lowerExpr(*cl->elements[i]);
+            llvm::Value* ev = lowerCollectionElementAtTargetType(
+                *cl->elements[i], targetTy->arrayElement);
             ManagedValue evMv = followManaged(ManagedValue{}, ev);  // #9543 step F1
             if (!ev) {
                 // fix #3712 (§3.2 / §15.1 / §17.11, v0.286): a UNIT-typed

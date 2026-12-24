@@ -2180,6 +2180,33 @@ llvm::Value* Emitter::lowerFloatLiteralAtType(
 // (#10589).
 llvm::Value* Emitter::lowerCollectionElementAtTargetType(
         const ast::Expr& e, const sema::TypeRef* elemTy) {
+    // fix #11179 (§27.3, §5.1, §15.4, v0.376): a lambda element is at a
+    // target-typed position, like a lambda at a typed local: its returned
+    // value converts to the element type's return slot (a widening, a
+    // nullable carrier, a box).
+    if (const auto* lam =
+            elemTy ? dynamic_cast<const ast::LambdaExpr*>(&e) : nullptr) {
+        const sema::TypeRef* fnTy = resolveTypeParamRef(elemTy);
+        // Not where the task of an async lambda (or of one that the element
+        // returns) would own a class result (§30.5 Pattern A): the ownership
+        // pass does not see an element's target, so nothing refuses a BORROWED
+        // result there (`[async lambda(x) => q]` over a `using var q`), and
+        // a disposer on the task would release it a second time.
+        const sema::TypeRef* ret = fnTy;
+        while (ret && ret->kind == sema::TypeRef::Kind::Function)
+            ret = ret->funcReturn;
+        if (fnTy && fnTy->kind == sema::TypeRef::Kind::Function &&
+            !patternAResultDisposerFor(ret)) {
+            const sema::TypeRef* savedExpected = expectedFunctionType_;
+            const ast::LambdaExpr* savedTargetSlot = targetSlotLambda_;
+            expectedFunctionType_ = fnTy;
+            targetSlotLambda_ = lam;
+            llvm::Value* closure = lowerExpr(e);
+            expectedFunctionType_ = savedExpected;
+            targetSlotLambda_ = savedTargetSlot;
+            return closure;
+        }
+    }
     if (!elemTy || ctx_.exprType(e)) return lowerExpr(e);
     const sema::TypeRef* target = resolveTypeParamRef(elemTy);
     if (!target || target->kind != sema::TypeRef::Kind::Primitive ||

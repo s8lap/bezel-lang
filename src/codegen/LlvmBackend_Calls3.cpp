@@ -10099,7 +10099,8 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                  k < cl->elements.size() &&
                                  k < aty->getNumElements(); ++k) {
                                 if (!cl->elements[k]) continue;
-                                llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                                llvm::Value* ev = lowerCollectionElementAtTargetType(
+                                    *cl->elements[k], elemTy->arrayElement);
                                 if (!ev) {
                                     ctx_.diagnostics().report(
                                         Severity::Error,
@@ -10180,7 +10181,8 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                  k < cl->elements.size() &&
                                  k < aty->getNumElements(); ++k) {
                                 if (!cl->elements[k]) continue;
-                                llvm::Value* ev = lowerExpr(*cl->elements[k]);
+                                llvm::Value* ev = lowerCollectionElementAtTargetType(
+                                    *cl->elements[k], elemTy->arrayElement);
                                 if (!ev) {
                                     ctx_.diagnostics().report(
                                         Severity::Error,

@@ -33406,6 +33406,9 @@ void ExprTC::runMethodBody(
         if (params[i].type)
             if (auto* drt = ctx_.resolvedType(*params[i].type))
                 currentLiteralTargetType_ = drt;
+        if (params[i].type)
+            noteLiteralArgTarget(params[i].defaultValue.get(),
+                                 ctx_.resolvedType(*params[i].type));  // #11179
         visitExpr(*params[i].defaultValue);
         currentLiteralTargetType_ = savedDefaultTarget;
         inDefaultValueExpr_ = saveDefault;
@@ -33688,6 +33691,11 @@ void ExprTC::runMethodBody(
             applyDeclaredResultCaseReading(*exprBodySlot);
             exprBody = exprBodySlot->get();
         }
+        // fix #11179: not at an inline array. A property getter
+        // `=> [e]` of type `[N]T` reads as zero whatever `e` is.
+        if (returnCtx_ == ReturnCtx::ValueMethod && currentReturnType_ &&
+            currentReturnType_->kind != TypeRef::Kind::InlineArray)
+            noteLiteralTarget(exprBody, currentReturnType_);
         visitExpr(*exprBody);
         pendingLambdaTargetReturn_ = savedLamTargetRet;
         pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
@@ -34340,6 +34348,27 @@ void ExprTC::checkBorrowingFamilyLiteralElements(
                  /*owningFamilyIsARemedy=*/!userBorrowTarget, valueElementTy);
 }
 
+void ExprTC::noteLiteralTarget(const ast::Expr* e, const TypeRef* target) {
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e))
+        literalTargets_[cl] = target;
+}
+
+static bool mentionsResolvedTypeParam(const TypeRef* t) {
+    if (!t) return false;
+    if (t->isResolvedTypeParam() || mentionsResolvedTypeParam(t->arrayElement) ||
+        mentionsResolvedTypeParam(t->funcReturn))
+        return true;
+    for (const TypeRef* ga : t->genericArgs)
+        if (mentionsResolvedTypeParam(ga)) return true;
+    for (const TypeRef::FuncParam& fp : t->funcParams)
+        if (mentionsResolvedTypeParam(fp.type)) return true;
+    return false;
+}
+
+void ExprTC::noteLiteralArgTarget(const ast::Expr* e, const TypeRef* formal) {
+    noteLiteralTarget(e, mentionsResolvedTypeParam(formal) ? nullptr : formal);
+}
+
 // fix #4310 (§5.1 *Implicit conversions* / §11.2 *Interface declaration*,
 // v0.298): the per-ELEMENT sibling of `checkBorrowingFamilyLiteralElements`
 // above. §11.2 states conformance as: "A class implements an interface
@@ -34830,6 +34859,9 @@ void ExprTC::visitMember(const ast::Member& m) {
                     }
                 }
             }
+            if (fd->type)
+                noteLiteralTarget(fd->initializer.get(),
+                                  ctx_.resolvedType(*fd->type));  // #11179
             visitExpr(*fd->initializer);
             pendingLambdaTargetReturn_ = savedLamTargetRet;
             pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
@@ -35474,6 +35506,9 @@ void ExprTC::visitMember(const ast::Member& m) {
                     }
                 }
             }
+            if (pd->type)
+                noteLiteralTarget(pd->autoInitializer.get(),
+                                  ctx_.resolvedType(*pd->type));  // #11179
             visitExpr(*pd->autoInitializer);
             currentLiteralWideningHint_ = savedPropHint;
             currentLiteralTargetType_ = savedPropTarget;
@@ -36806,6 +36841,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             ld->type ? dynamic_cast<const ast::CallExpr*>(ld->initializer.get())
                      : nullptr;
         phase3TargetCall_ = phase3InitCall;
+        if (ld->type)
+            noteLiteralTarget(ld->initializer.get(),
+                              ctx_.resolvedType(*ld->type));  // #11179
         if (ld->initializer) visitExpr(*ld->initializer);
         phase3TargetCall_ = savedPhase3Call;
         if (!ld->type) checkAscribedLambdaInitializer(ld->initializer.get());
@@ -37437,6 +37475,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         if (lc->type)
             if (auto* crt = ctx_.resolvedType(*lc->type))
                 currentLiteralTargetType_ = crt;
+        if (lc->type)
+            noteLiteralTarget(lc->value.get(),
+                              ctx_.resolvedType(*lc->type));  // #11179
         if (lc->value) visitExpr(*lc->value);
         if (!lc->type) checkAscribedLambdaInitializer(lc->value.get());
         currentLiteralTargetType_ = savedConstTarget;
@@ -37715,6 +37756,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                     : nullptr;
             phase3TargetCall_ = phase3RetCall;
             if (rs->value) {
+                if (returnCtx_ == ReturnCtx::ValueMethod)
+                    noteLiteralTarget(rs->value.get(),
+                                      currentReturnType_);  // #11179
                 visitExpr(*rs->value);
                 const ast::Expr& core = peelBang(*rs->value);
                 auto* local = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(core));
@@ -39305,6 +39349,9 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             // the entry back for the RHS visit only, then drop it again.
             if (narrowedTargetSym && narrowedTargetTy)
                 narrowings_[narrowedTargetSym] = narrowedTargetTy;
+            if (as->target)
+                noteLiteralTarget(as->value.get(),
+                                  ctx_.exprType(*as->target));  // #11179
             visitExpr(*as->value);
             if (as->target && (as->op == ":=" || as->op == "??="))
                 if (auto* local = dynamic_cast<LocalSymbol*>(
