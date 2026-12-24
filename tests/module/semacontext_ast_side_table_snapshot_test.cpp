@@ -533,6 +533,36 @@ const Entry kAstKeyedTables[] = {
      "with `ctx.registerExtensionForDecl`) and is read from `mainCtx` during "
      "codegen — the reconstruction loop has no `freshCtx` entry to carry, "
      "and no consumer would consult one if it did."},
+    {"localReturns_",
+     "NOT carried: REFILLED in the fresh context and consumed there. #8193 / "
+     "#6710 (§36.3, §36.5 rows 1 and 4, v0.376): what the local named by a "
+     "returned expression holds at that `return` (a fresh value, a lent "
+     "one), written by `ExprTC` when it visits the `return`. Every "
+     "`parseAndAttach*` path types the re-parsed body with "
+     "`sema::typecheckExpressions(*sf, freshCtx)`, and that pass writes "
+     "the table for the body in `freshCtx`. The table has three readers. "
+     "(1) `ExprTC::lambdaReturnIsFreshOwned` runs inside the same typing "
+     "pass, on `freshCtx`; what it decides is stored in the lambda's "
+     "function TypeRef (`funcReturnOwned`), and `exprTypes_` carries "
+     "that. (2) and (3) are checks of the ownership pass "
+     "(`checkOneLambdaOwnedReturnDirectBorrow` and "
+     "`returnValueIsFreshOwned` in Ownership.cpp). The driver calls "
+     "`ownership::checkOwnership` for the unit's own source files only, "
+     "never for a re-parsed dependency body, and the exporter's own "
+     "compilation has already given that body its diagnostics. Codegen does "
+     "not read the table. So nothing asks the importer's context for an "
+     "entry, and a copy would have no reader. No two-module program was "
+     "found that tells a carried table from this one: the candidates "
+     "(`var f := lambda() => do var q := new Array<int>(3, 1); return q; "
+     "end; var c := f();` in a method of an imported generic class) leak "
+     "two allocations a call, but so does the same body without the lambda "
+     "(`var c := new Array<int>(3, 1);`), and it did before the table "
+     "existed (measured on 3eed7aee8): a plain `var` local that owns a "
+     "value is not disposed in a re-parsed body, which is a fault of its "
+     "own and not this table's. ⚠ If the ownership pass is ever run over a "
+     "re-parsed body, this table must be carried, with the keys remapped as "
+     "`exprSymbols_` is: its keys are the returned IdentifierExprs of "
+     "that body"},
 };
 
 // Every member name declared as an AST-keyed `std::unordered_map`, in
