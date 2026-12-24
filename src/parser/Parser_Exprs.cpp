@@ -1742,6 +1742,20 @@ std::unique_ptr<ast::Pattern> Parser::parsePrimaryPattern(
     // pattern (slice 44). Otherwise it's a NamedPattern (sema resolves
     // Constant-vs-Type-test).
     if (current_.kind == TokenKind::Identifier) {
+        // A.7 `Pattern ::= Type`: a name with type arguments can only be a type.
+        // No other pattern goes on with `<` after a name.
+        std::size_t k = 1;
+        auto punctuatorAt = [&](std::size_t i, std::string_view text) {
+            const Token& t = peekAt(i);
+            return t.kind == TokenKind::Punctuator && t.text == text;
+        };
+        while (punctuatorAt(k, ".") && peekAt(k + 1).kind == TokenKind::Identifier)
+            k += 2;
+        if (punctuatorAt(k, "<")) {
+            auto tp = std::make_unique<ast::TypePattern>();
+            tp->type = parseType();
+            return std::unique_ptr<ast::Pattern>(tp.release());
+        }
         auto qn = parseQualifiedName();
         if (consumePunctuator("(")) {
             auto dp = std::make_unique<ast::DestructuringPattern>();

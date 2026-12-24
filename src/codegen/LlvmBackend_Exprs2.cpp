@@ -22266,7 +22266,16 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
     // §19.5's "matches only non-null values" holds trivially. (A nullable
     // VALUE-type scrutinee is handled by the isNullableVal branch above,
     // which never falls through to here.)
-    if (auto* tp = dynamic_cast<const ast::TypePattern*>(pat)) {
+    // The type that a typed binding `var x: T` or a constructed type pattern
+    // (`IProducer<Animal>`) tests: per §19.3 both are the test of §12.7.
+    const auto* binding = dynamic_cast<const ast::BindingPattern*>(pat);
+    const ast::Type* testType = binding ? binding->type.get() : nullptr;
+    const auto* typePattern = dynamic_cast<const ast::TypePattern*>(pat);
+    if (typePattern && typePattern->type)
+        if (const sema::TypeRef* rt = ctx_.resolvedType(*typePattern->type);
+            rt && rt->kind == sema::TypeRef::Kind::Named)
+            testType = typePattern->type.get();
+    if (const ast::TypePattern* tp = testType ? nullptr : typePattern) {
         // sweep #7 [4]: a primitive type pattern (`string`, `int`, …) against a
         // scrutinee of a DIFFERENT concrete primitive type can NEVER match — e.g.
         // a `string` pattern on an `int` scrutinee. The unconditional match below
@@ -22601,10 +22610,10 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
     // Unconstrained `var x` always matches and binds the scrutinee's value
     // to `x` within the arm body. The binding is a borrow (non-destructive).
     // `var x: T` with a type annotation is a type-test + binding.
-    if (auto* bp = dynamic_cast<const ast::BindingPattern*>(pat)) {
+    if (binding || testType) {
         // Look up the LocalSymbol for this binding from sema.
         // Sema symbolizes binding-pattern names in the arm scope.
-        // We need to make the scrutinee value available as `bp->name`.
+        // We need to make the scrutinee value available as its name.
         // For now, store into the arm's local symbol slot if we can find it.
         // The alloca for the binding variable is created in lowerCaseExpr/Stmt
         // by looking up the arm's symbols — but currently we don't thread that
@@ -22612,10 +22621,10 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // resolve the name directly through the scrutinee slot.
         // TODO: wire binding symbol → alloca and store scrut into it.
         // For the type-constrained form (`var x: T`), emit a type test:
-        if (bp->type) {
+        if (testType) {
             // §19.3/§19.5: `var x: T` is a type-test + binding — it matches
             // if the scrutinee is-a T and (§19.5) is non-null.
-            if (auto* rt = ctx_.resolvedType(*bp->type)) {
+            if (auto* rt = ctx_.resolvedType(*testType)) {
                 // §19.3 (v0.182, #1852): when the annotation is a bare TYPE
                 // PARAMETER (a single-part Named ref with no user declaration),
                 // resolve it through the active monomorphization substitution and
@@ -22635,7 +22644,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     if (ct && (ct != rt || isDictEntryRecordTy(ct) ||
                                isNullableDictEntryTy(ct))) {
                         if (llvm::Value* m = emitTypeParamPatternTest(
-                                ct, scrut, scrutTy, bp->type->span.begin))
+                                ct, scrut, scrutTy, testType->span.begin))
                             return m;
                         // BELT-AND-SUSPENDERS (#1852 blocker 1): the param
                         // resolved to a concrete type the helper cannot lower —
@@ -22681,7 +22690,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     // The scrutinee is a heap exception object (object-like);
                     // emit the runtime is-a test.
                     if (llvm::GlobalVariable* desc =
-                            descriptorForPatternName(bp->type->name.get()))
+                            descriptorForPatternName(testType->name.get()))
                         // #1938: string-in-Object guard (see emitStringGuardedIsA)
                         return emitStringGuardedIsA(scrut, desc, scrutTy);
                 }
@@ -22736,7 +22745,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     // (probes p_case_stmt/p_case_val: rc=0, answered TRUE on
                     // c3ea38c). This covers BOTH the statement- and value-form case
                     // (both route through patternMatches).
-                    if (rejectCollapsedTypeTestTarget(rt, bp->type->span.begin))
+                    if (rejectCollapsedTypeTestTarget(rt, testType->span.begin))
                         return builder_.getInt1(false);
                     if (llvm::GlobalVariable* pid =
                             perInstDescriptorForTarget(rt))
@@ -22767,7 +22776,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     // #473: a named class with no descArray_ entry can still
                     // be resolved by name (mirrors the bare-NamedPattern path).
                     if (llvm::GlobalVariable* desc =
-                            descriptorForPatternName(bp->type->name.get()))
+                            descriptorForPatternName(testType->name.get()))
                         return emitStringGuardedIsA(scrut, desc, scrutTy);
                 }
                 // #473 / §19.3: `var v: P` where P is a primitive type. When

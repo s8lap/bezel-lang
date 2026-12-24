@@ -1571,7 +1571,7 @@ struct RelOpPattern : Pattern {                     // `< EXPR`, `>= EXPR`, ...
     std::unique_ptr<Expr> expr;
 };
 
-struct TypePattern : Pattern {                      // primitive-type-led
+struct TypePattern : Pattern {                      // primitive or constructed
     std::unique_ptr<Type> type;
 };
 
