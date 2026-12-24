@@ -12716,7 +12716,37 @@ void Resolver::checkAbstractImplementations() {
                     auto* ip = dynamic_cast<ParameterSymbol*>(im->params[pi]);
                     auto* cp = dynamic_cast<ParameterSymbol*>(impl->params[pi]);
                     if (!ip || !cp) continue;
-                    if (ip->modifier == cp->modifier) continue;
+                    // fix #11244 (§11.2 "owned in interface signatures", v0.376):
+                    // the SUBSTITUTION-ERASURE clause — "for a slot whose
+                    // declared type is a bare type parameter of the interface,
+                    // the marker is read from the substituted signature, so at
+                    // a value or runtime-managed implementing type a declared
+                    // `owned` marker is erased by the substitution (§36.2) and
+                    // the implementation is spelled without the marker (which
+                    // the concrete type would reject)". The INSTANCE arm of
+                    // §11.2 did not apply it; the STATIC arm
+                    // (checkStaticInterfaceConformance) has applied it since
+                    // v0.196 (#2063), and this check now reads the SAME
+                    // predicate (`ownedMarkerErasedAtSubstitutedType`).
+                    //
+                    // The erasure is keyed on the SUBSTITUTED type, so it
+                    // fires only where the substitution rewrote the slot: at a
+                    // class or interface type argument the marker still counts
+                    // (the implementation must repeat it), and a concretely
+                    // spelled `owned C` interface parameter (already validated
+                    // at the interface's own declaration) is unaffected.
+                    std::string_view imMod = ip->modifier;
+                    if (imMod == "owned" || imMod == "out owned") {
+                        TypeRef* it = ip->declType ? resolvedOf(ip->declType)
+                                                    : ip->resolvedDeclType;
+                        if (it) {
+                            const TypeRef* itSub = substTypeRef(it, obl.subst);
+                            if (itSub != it &&
+                                ownedMarkerErasedAtSubstitutedType(itSub))
+                                imMod = (imMod == "out owned") ? "out" : "";
+                        }
+                    }
+                    if (imMod == cp->modifier) continue;
                     ctx_.diagnostics().report(
                         Severity::Error, implLoc,
                         std::string("method `") + std::string(name) +
@@ -12725,7 +12755,7 @@ void Resolver::checkAbstractImplementations() {
                         "parameter " + std::to_string(pi + 1) +
                         " — `ref`/`out`/`owned`/`scoped` must match exactly "
                         "(§11.2): the interface declares it " +
-                        describeModifier(ip->modifier) +
+                        describeModifier(imMod) +
                         "; the implementation declares it " +
                         describeModifier(cp->modifier) + " (§11.2)");
                     break;  // one diagnostic per member is enough
@@ -12852,14 +12882,39 @@ void Resolver::checkAbstractImplementations() {
                     if (r && r->kind != TypeRef::Kind::Unit) implRetRef = r;
                     implDeclaresReturn = (implRetRef != nullptr);
                 }
-                if (implRetKnown && imRetOwned != implRetOwned) {
+                // fix #11244 (§11.2 "owned in interface signatures", v0.376):
+                // the SAME substitution-erasure clause the parameter side
+                // above now reads: "for a slot whose declared type is a bare
+                // type parameter of the interface, the marker is read from the
+                // substituted signature, so at a value or runtime-managed
+                // implementing type a declared `owned` marker is erased by the
+                // substitution (§36.2) and the implementation is spelled
+                // without the marker". `owned T` as the interface's RETURN
+                // type substitutes to plain `T` at a value or runtime-managed
+                // conformer, so the witness is spelled without the marker
+                // (the concrete type would reject it). At a class or interface
+                // type argument the marker still counts.
+                bool effImRetOwned = imRetOwned;
+                if (effImRetOwned && imRetRef) {
+                    // The same substitution the parameter side above reads,
+                    // applied to the RETURN slot (§36.2 clause 3's
+                    // per-instantiation rule). `substGenericArg` delegates to
+                    // `substTypeRef` for every kind but a function type, so
+                    // the STATIC arm's `subst` and this one agree.
+                    const TypeRef* irtSub =
+                        substGenericArg(imRetRef, obl.subst);
+                    if (irtSub != imRetRef &&
+                        ownedMarkerErasedAtSubstitutedType(irtSub))
+                        effImRetOwned = false;
+                }
+                if (implRetKnown && effImRetOwned != implRetOwned) {
                     ctx_.diagnostics().report(
                         Severity::Error, implLoc,
                         std::string("method `") + std::string(name) +
                         "` does not match interface member `" +
                         std::string(name) + "`'s `owned` return modifier "
                         "(§11.2): the interface declares the return type " +
-                        (imRetOwned
+                        (effImRetOwned
                              ? std::string("`owned`")
                              : std::string("without `owned`")) +
                         "; the implementation declares it " +
