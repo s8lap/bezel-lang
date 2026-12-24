@@ -117,6 +117,20 @@ Fit fit(const common::ErasedBodyUse* use, bool argumentsAreInt,
         bool signatureLikeInt, llvm::StructType* object,
         const llvm::DataLayout& layout);
 
+// §14.1, §2.8.2: whether the body reads a member of the object at an offset
+// that the instantiation does not have it at. `here` is the layout of the class
+// at the instantiation and `erased` the one the body was compiled for. Only a
+// member with one type in both counts: `X: T` before `V: int` moves V at
+// `string`. Without a complete record (`use`) every member counts as read.
+// False is not a proof that the body is right, as `Fit::Fits` is. The body may
+// read the `T`-typed member itself, which it takes for an `int`. The record does
+// not list a member that is read elsewhere for the body: in a member called
+// through a slot, in a static or a generic method, through the parameter of a
+// lambda, or in an object of another generic class at `T`.
+bool readsMovedMember(const common::ErasedBodyUse* use,
+                      llvm::StructType* here, llvm::StructType* erased,
+                      const llvm::DataLayout& layout);
+
 // Why `fit` answered as it did, for a diagnostic: the end of a sentence that
 // begins "the defining module compiled it once, for an `int` argument, and".
 // `owner`: the name of the member's class.

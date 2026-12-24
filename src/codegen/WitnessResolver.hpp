@@ -119,6 +119,12 @@ public:
                            const sema::MethodSymbol* iface,
                            std::vector<const sema::TypeRef*> args) const;
 
+    // The type arguments that the parameters of `declaring` have in the type
+    // `type`, for `type`'s own declaration or a base class of it (§14.1).
+    // Empty when `declaring` is not generic or not in the chain.
+    TypeArgs typeArgsAt(const sema::TypeRef* type,
+                        const sema::TypeSymbol* declaring) const;
+
     // Does a more derived class of the chain override `b`? §12.1 makes the two
     // one member and §11.2 judges the witness at the implementing type, so
     // `findInterfaceImpl` skips a superseded declaration, even where it matches

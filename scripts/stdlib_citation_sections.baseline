@@ -16,7 +16,7 @@
 # -- and NO line number, because a line-numbered key would fail the
 # gate on every unrelated commit that moved a comment.
 #
-count: 495
+count: 497
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	IOwningEnumerable	4.5
 site:	src/codegen/LlvmBackend_Assign.cpp	wrong-section	Range	4.4
 site:	src/codegen/LlvmBackend_Calls.cpp	wrong-section	Array	2.6
@@ -202,6 +202,7 @@ site:	tests/codegen/collection_interface_853_test.cpp	wrong-section	IndexOf	4.1
 site:	tests/codegen/collection_literal_arg_999_test.cpp	wrong-section	OwningArray	4.2
 site:	tests/codegen/collection_method_group_signature_7098_test.cpp	wrong-section	Contains	4.1
 site:	tests/codegen/collection_task_add_appends_2999_test.cpp	wrong-section	Task	4.4
+site:	tests/codegen/comparator_nullable_compareto_param_10906_test.cpp	wrong-section	IComparable	5
 site:	tests/codegen/concrete_is_as_decision_4858_test.cpp	wrong-section	IEquatable	9.6
 site:	tests/codegen/console_append_builtin_render_6753_test.cpp	wrong-section	StringBuilder	2.1
 site:	tests/codegen/constraint_family_typeparam_bounds_8240_8262_8312_test.cpp	wrong-section	IComparable	2.2

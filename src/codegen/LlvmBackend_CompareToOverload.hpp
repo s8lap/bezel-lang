@@ -28,13 +28,10 @@
 // match exactly … only the T -> T? nullability widening admitted",
 // §11.2) — so the member this lookup picks is the very one sema matched.
 //
-// WHY A HEADER OF ITS OWN. The lookup is asked from two translation units:
-// the comparator thunk builder (LlvmBackend_Calls3.cpp) and the collection /
-// builtin class arms (LlvmBackend_Calls.cpp). One spelling, not two, is what
-// keeps them agreeing. `LlvmBackend_impl.hpp` is included by EVERY
-// `LlvmBackend_*` translation unit (CLAUDE.md, *Style and conventions*:
-// "Avoid gratuitous edits to widely-included headers"), so the helper lives
-// here and is included by exactly those two units.
+// The one caller is the class arm of the collection `Min` / `Max` family
+// (LlvmBackend_Calls.cpp). The comparator thunk and `Math.Min` / `Max` /
+// `Clamp` ask `compareToWitness` (LlvmBackend_CompareTo.hpp), which also
+// answers for a member inherited from a generic base.
 //
 // `hasFn` is the caller's "this member has a compiled body" test
 // (`methodFns_.count`), the same demand `findMethodByName` makes. Null when

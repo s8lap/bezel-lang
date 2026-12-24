@@ -17821,15 +17821,17 @@ private:
     // leaves it `{}` and reports unlocated, exactly as before.
     SourceLocation importedFieldInitDiagLoc_{};
     // fix #5009 (§14.1 / §2.8.3, v0.307): the location of the call currently
-    // being lowered (scoped in lowerCall). Only consumer: the constraint-route
+    // being lowered (scoped in lowerCall). Read by the constraint-route
     // backstop in emitInlineGenericMethod, whose shipped body's own nodes carry
-    // fresh-AST coordinates that do not locate anything in the importer.
+    // fresh-AST coordinates that do not locate anything in the importer, and by
+    // buildObjectCompareToThunk.
     SourceLocation callSiteLoc_{};
     // #9543 (design note step P0.1): the start of the full expression
     // currently open (scoped by FullExprScope), or `{}` outside one. Read by
     // reportManagedValueDefect, so an invariant violation names the statement
-    // whose lowering broke it, and by the errors about a constant or an omitted
-    // default of an imported declaration, which have no node here.
+    // whose lowering broke it, and by the errors that have no node here: those
+    // about a constant or an omitted default of an imported declaration, and
+    // those of buildObjectCompareToThunk.
     SourceLocation fullExprLoc_{};
 
     // CG16: if `s` is a leading constructor chain call (`base(...)` or
@@ -25788,20 +25790,13 @@ private:
     // pre-#3530 one-thunk-per-type sharing exactly.
     std::map<std::string, llvm::Function*> classCmpThunks_;
 
-    // fix #3530 (§14.1, v0.283): the `CompareTo` body MONOMORPHIZED for one
-    // concrete instantiation of a generic class. `methodFns_[ms]` holds the
-    // UNSPECIALIZED TEMPLATE, whose `T`-typed fields sit at the i32-placeholder
-    // offsets — calling it from the comparator thunk compared the wrong bytes.
-    // `instArgs` are the caller's `TypeInstantiator::substitute`-composed type
-    // arguments, the same values that keyed the thunk. Null when the shape is
-    // not one the thunk's `i32 (ptr, ptr)` ABI can carry, and for an INHERITED
-    // `CompareTo` (issue 3566 — `gpNames` are then the wrong parameter names);
-    // the caller then keeps the template call it made before this fix.
+    // The function that runs the `CompareTo` `ms` for one instantiation of its
+    // generic declaring class, whose parameters `typeArgs` binds (§14.1), or
+    // null when there is none that reads the storage of that instantiation.
     llvm::Function* specializedClassCompareToFn(
-        const sema::TypeRef* ty, sema::MethodSymbol* ms,
-        const std::vector<std::string_view>& gpNames,
-        const std::vector<const sema::TypeRef*>& instArgs,
-        llvm::Function* templateFn);
+        sema::MethodSymbol* ms,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>&
+            typeArgs);
 
     // fix #3488 / stdlib §4.17 (v0.283): the (hash, eq) pair that makes
     // `CompareTo`-equality the STORED IDENTITY of a reference key, for the one

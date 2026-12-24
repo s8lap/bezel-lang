@@ -297,6 +297,13 @@ WitnessResolver::BoundWitness WitnessResolver::witnessAt(
     return {match.method, composedArgs(match.level->subst)};
 }
 
+WitnessResolver::TypeArgs WitnessResolver::typeArgsAt(
+    const sema::TypeRef* type, const sema::TypeSymbol* declaring) const {
+    for (const SlotChainLevel& lv : levelsAt(type))
+        if (lv.type == declaring) return composedArgs(lv.subst);
+    return {};
+}
+
 sema::MethodSymbol* WitnessResolver::findInterfaceImplAt(
     const sema::TypeSymbol* cls, const sema::MethodSymbol* iface,
     const std::vector<const sema::TypeRef*>& args,

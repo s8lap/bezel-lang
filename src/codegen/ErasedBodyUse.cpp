@@ -948,6 +948,24 @@ Fit fit(const common::ErasedBodyUse* use, bool argumentsAreInt,
     return storageMoved ? Fit::StorageMoved : Fit::Fits;
 }
 
+bool readsMovedMember(const common::ErasedBodyUse* use,
+                      llvm::StructType* here, llvm::StructType* erased,
+                      const llvm::DataLayout& layout) {
+    const llvm::StructLayout* places = layout.getStructLayout(here);
+    const llvm::StructLayout* compiled = layout.getStructLayout(erased);
+    auto moved = [&](unsigned i) {
+        if (i >= here->getNumElements()) return true;
+        return here->getElementType(i) == erased->getElementType(i) &&
+               places->getElementOffset(i) != compiled->getElementOffset(i);
+    };
+    if (use && use->complete())
+        return std::any_of(use->storage.begin(), use->storage.end(),
+                           [&](const auto& slot) { return moved(slot.index); });
+    for (unsigned i = 0; i < here->getNumElements(); ++i)
+        if (moved(i)) return true;
+    return false;
+}
+
 std::string reason(Fit fit, const common::ErasedBodyUse* use,
                    const std::string& owner) {
     switch (fit) {

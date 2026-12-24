@@ -8,8 +8,6 @@
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
-#include "codegen/LlvmBackend_CompareToOverload.hpp"  // fix #9974: bezel::codegen::classCompareToOverload
-                                                        // — the CLASS element's self-typed `CompareTo`
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
 #include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
@@ -1117,24 +1115,21 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         return nullptr;
     }
 
-    // fix #9974 (spec §14.2 *Interface conformance* rule 2, §22.6, §11.2,
-    // v0.361; stdlib §2.8 / §4.4): the overload whose parameter IS the
-    // element type, NOT the first member of the name. `findMethodByName`
-    // returns the first `CompareTo` it meets, and overloads are legal
-    // (§22.6), so a `CompareTo(other: int)` declared before
-    // `CompareTo(other: C)` was dispatched in the class thunk's place: the
-    // `int` overload's ABI is `int CompareTo(ptr, i32)`, so the thunk
-    // called it with the ELEMENT POINTER where the callee wanted an `i32`
-    // and the IR verifier ABORTED the compiler. The `vtableSlot_` lookup
-    // below follows the CHOSEN symbol, so the virtual arm dispatches the
-    // self-typed overload's own slot.
-    sema::MethodSymbol* cmpMs = classCompareToOverload(
-        ctx_, ty->declaration,
-        [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
-        [&](const sema::TypeSymbol* d) {
-            return witnesses_->findMethodByName(d, "CompareTo");
-        });
-    if (!cmpMs || cmpMs->params.size() != 1) return nullptr;
+    // The ordering is the element type's witness of `IComparable<ty>`, read at
+    // the instantiation being emitted (§14.1, §14.2 rule 1). An element class
+    // that inherits only the ordering of its base (`CompareTo(other: Base)`)
+    // has no such witness, and is ordered by the member of that name.
+    const sema::TypeRef* elemTy = types_->substitute(ty, genericSubstSemaTy_);
+    WitnessResolver::BoundWitness order =
+        compareToWitness(ctx_, *witnesses_, elemTy);
+    const bool hasWitness = order.method != nullptr;
+    if (!order.method) {
+        order.method = witnesses_->findMethodByName(ty->declaration, "CompareTo");
+        if (!order.method) return nullptr;
+        order.typeArgs = witnesses_->typeArgsAt(elemTy, order.method->parent);
+    }
+    sema::MethodSymbol* cmpMs = order.method;
+    if (cmpMs->params.size() != 1) return nullptr;
 
     // fix #3512 (spec §2.8.3 rule 3, v0.283): the cache key is the
     // MODULE-QUALIFIED name, matching `ensureIfaceCmpThunk`'s interface arm
@@ -1259,243 +1254,83 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         result = thunkB.CreateCall(cmpToTy, fnPtr, {aPtr, bPtr});
     } else {
         auto fnIt = methodFns_.find(cmpMs);
-        // findMethodByName already demands `methodFns_.count(ms)`, so the miss
-        // arm is unreachable; keep it well-formed rather than trusting that.
-        if (fnIt == methodFns_.end()) {
-            classCmpThunks_.erase(thunkKey);
-            fn->eraseFromParent();
-            return nullptr;
+        llvm::Function* target =
+            fnIt == methodFns_.end() ? nullptr : fnIt->second;
+        // `methodFns_` holds the erased template of a generic class's method,
+        // which reads every `T`-typed field at the placeholder layout. The
+        // member is called at its declaring class's own instantiation (§14.1),
+        // which for an inherited one is the base's, not the element's.
+        if (!order.typeArgs.empty())
+            target = specializedClassCompareToFn(cmpMs, order.typeArgs);
+        if (!target || target->getFunctionType() != cmpToTy) {
+            const std::string name(ty->declaration->name);
+            // Two refusals. A type without a witness is not the `IComparable`
+            // of itself that an ordering key must be (§14.2, stdlib §5). With
+            // one, the member has no function for this instantiation: the body
+            // of an imported generic class's member that this module could not
+            // rebuild runs only at the placeholder layout (#2821).
+            ctx_.diagnostics().report(
+                Severity::Error,
+                callSiteLoc_.line ? callSiteLoc_ : fullExprLoc_,
+                "`" + name + "` cannot be ordered here: " +
+                    (hasWitness
+                         ? "ordering by the `CompareTo` of the generic class `" +
+                               std::string(cmpMs->parent->name) +
+                               "` is not supported yet at this instantiation; "
+                               "the body of an imported member is compiled "
+                               "only for the layout that `int` arguments "
+                               "give (§14.1, §2.8.2)"
+                         : "no `CompareTo` takes two `" + name +
+                               "` values, and an ordering key must implement "
+                               "`IComparable<" + name +
+                               ">` (§14.2, stdlib §5)"));
+            // The program is refused. The thunk stays, so that no consumer adds
+            // that the type has no `CompareTo`.
+            thunkB.CreateRet(thunkB.getInt32(0));
+            return fn;
         }
-        // fix #3530 (§14.1 / stdlib §4.4, v0.283): for a GENERIC class,
-        // `methodFns_[cmpMs]` is the UNSPECIALIZED TEMPLATE — the body emitted
-        // with every type parameter at its placeholder lowering (`T` -> i32),
-        // which the emitter itself documents as "never the call target — every
-        // call binds the concrete substitution and routes to a specialization"
-        // (emittingGenericTemplateBody_, LlvmBackend_impl.hpp). Calling it here
-        // read every field of a `Box<long>` at the `Box<int>` OFFSETS: measured
-        // on e57a1eb, `class Box<T>` with `Lead: T; V: int` had the template
-        // load `V` at +0x10 (Lead as i32) where the instantiation's own
-        // `Box$CompareTo$spec` loads it at +0x18, so `CompareTo` compared the
-        // low half of `Lead` instead of `V` and `Array<Box<long>>.Sort()`
-        // returned the array in INSERTION order with nothing diagnosed —
-        // a stdlib §4.4 "in place" natural-order sort silently not performed.
-        // The VIRTUAL arm above was already correct (the per-instantiation
-        // `vt$<C>$specN` carries the specialized method), which is why only a
-        // non-virtual `CompareTo` was affected.
-        // fix #3566 (second shape, stdlib §4.17 / §2.8.3 rule 4, v0.306): the
-        // `genericInst` gate asks whether the ELEMENT type is a constructed
-        // generic, which is the right question only while the `CompareTo`
-        // being specialized is declared by that element type. A NON-generic
-        // class over a generic base — `class DPlain: GBase<long>` — has no
-        // generic params of its own, so `genericInst` is false and the
-        // placeholder template was called: measured `first=3 last=2 count=3`
-        // (insertion order) on the identical `SortedDictionary` repro. The
-        // layout that matters belongs to `GBase<long>`, not to `DPlain`.
-        // `specializedClassCompareToFn` resolves the base's parameters from
-        // the base CLAUSE in that case, so the element type need not be
-        // generic at all; `instArgs` and `gpNames` are both empty here, which
-        // its own `instArgs.size() != gpNames.size()` guard admits, and the
-        // thunk name and cache key (`descIdentityKey(decl, {})`) are the
-        // pre-#3530 one-thunk-per-type form, unchanged.
-        llvm::Function* target = nullptr;
-        if (genericInst || (cmpMs->parent && ty->declaration &&
-                            cmpMs->parent != ty->declaration))
-            target = specializedClassCompareToFn(ty, cmpMs, gpNames, instArgs,
-                                                 fnIt->second);
-        if (!target) target = fnIt->second;
-        result = thunkB.CreateCall(target->getFunctionType(), target,
-                                   {aPtr, bPtr});
+        result = thunkB.CreateCall(cmpToTy, target, {aPtr, bPtr});
     }
     thunkB.CreateRet(result);
     return fn;
 }
 
 
-// fix #3530 (§14.1 / §2.8.3 rule 4 monomorphization, v0.283): the
-// `CompareTo` body MONOMORPHIZED for one concrete instantiation of a generic
-// class, for buildObjectCompareToThunk to call in place of the placeholder
-// template. Null when the shape is not one this thunk's ABI can carry, in
-// which case the caller keeps the pre-#3530 template call — a fallback that is
-// no worse than the behaviour it replaces and cannot introduce a new mis-typed
-// call.
-//
-// The substitution install is the same param<->arg binding RecordSubstGuard and
-// the generic-class RECEIVER path (LlvmBackend_Layout.cpp's computed-accessor
-// prolog, #3143) perform, and it consumes the caller's ALREADY-COMPOSED
-// `instArgs` — the `TypeInstantiator::substitute` results that also keyed the
-// thunk's name and cache entry — so the name, the cache key and the emitted
-// body cannot disagree about which instantiation this is. RecordSubstGuard
-// itself is not reused: it deliberately admits only Record and Choice
-// declarations, and widening its kind filter would change every one of its
-// dozen existing call sites that can be handed a class TypeRef.
 llvm::Function* Emitter::specializedClassCompareToFn(
-        const sema::TypeRef* ty, sema::MethodSymbol* ms,
-        const std::vector<std::string_view>& gpNames,
-        const std::vector<const sema::TypeRef*>& instArgs,
-        llvm::Function* templateFn) {
-    // fix #3566 (stdlib §4.17 / spec §2.8.3 rule 4 / §14.1, v0.306) — AN
-    // INHERITED `CompareTo` IS NOW SPECIALIZED, not declined.
-    //
-    // `findMethodByName` walks the base chain, so `ms` can belong to a BASE
-    // class whose body reads the BASE's type-parameter names — while `gpNames`
-    // are the DERIVED class's. For `class GBase<T>` / `class Derived<U>:
-    // GBase<U>`, installing {"U" -> long} leaves `GBase`'s `T` unbound, so the
-    // "specialization" lowered `GBase`'s `T`-typed fields at the i32
-    // placeholder and came out INSTRUCTION-IDENTICAL to the template. #3530
-    // therefore silently did nothing for that shape, and #3566 declined it
-    // outright rather than emit a body that was still effectively a template.
-    //
-    // MEASURED consequence of the decline (on integration HEAD 00e10c0e, the
-    // issue's own repro): `SortedDictionary<Derived<long>, int>` with keys
-    // inserted 3, 1, 2 printed `first=3 last=2 count=3` — insertion order, i.e.
-    // the comparator answered garbage for every pair. stdlib §4.17 makes
-    // `K`'s `IComparable<K>.CompareTo` the ordering authority AND the key
-    // identity ("two keys are the same key exactly when `CompareTo` returns
-    // 0"), so a comparator reading the wrong field offsets decides both
-    // ITERATION ORDER and MAP MEMBERSHIP. Silent wrong answer, rc=0.
-    //
-    // THE FIX is the one #3566 proposes, and it reuses the walk that already
-    // exists rather than adding a second spelling of it (LANE_RULES §6):
-    // `computeAncestorGenericSubst` walks `ty->declaration`'s base chain up to
-    // `ms->parent`, composing each level's `baseTypeRefs[i]->genericArgs`
-    // through the substitution built so far, and fills both maps keyed by the
-    // ANCESTOR's parameter names. It is the same authority `fieldAddr`'s
-    // inherited-field branch uses (#2840/#585), so the body is lowered against
-    // exactly the offsets the field reads use. It is called BEFORE the new maps
-    // are installed, so its own seed composes through the still-active outer
-    // substitution (the transitive `Outer<X>` case, #2202).
-    //
-    // The thunk NAME and CACHE KEY keep using the DERIVED class's `instArgs`
-    // — correct, because the thunk is per derived instantiation; only the
-    // substitution the BODY is built under moves to the base's names.
-    if (!ms->parent || !ty->declaration) return nullptr;
-    const bool inheritedCompareTo = (ms->parent != ty->declaration);
-    // The thunk loads two `ptr`s and calls `i32 (ptr, ptr)`. The TEMPLATE's
-    // own shape decides whether the specialization can carry that call.
-    //
-    // fix #10020 (spec §14.1 *Instantiation and its site* / §14.2 *Interface
-    // conformance* rule 1, stdlib §4.4 / §2.8, v0.361): a `CompareTo(other:
-    // T)` declared by a GENERIC base and INHERITED by the element lowers its
-    // parameter to the i32 PLACEHOLDER in the erased template, while the
-    // SPECIALIZATION at the element's own instantiation takes the BOUND type
-    // — a class, hence a `ptr`. So the placeholder shape is ADMITTED here,
-    // and the SPECIALIZATION's own shape — re-derived under the ancestor
-    // substitution, and checked after the body is built — is what decides.
-    // That is the same discipline #8272's collection path uses: the
-    // ordering call must reach `B2<Item2>.CompareTo(other: Item2)`, never
-    // the erased `B2<T>.CompareTo(other: T)`.
-    //
-    // The `other: Self` shape (a class-typed parameter) lowers to a `ptr` in
-    // the template exactly as in the specialization, so it is unaffected.
-    llvm::FunctionType* tft = templateFn ? templateFn->getFunctionType()
-                                         : nullptr;
-    if (!tft || tft->getNumParams() != 2 || tft->isVarArg() ||
-        !tft->getReturnType()->isIntegerTy(32) ||
-        !tft->getParamType(0)->isPointerTy())
-        return nullptr;
-    const bool templateTakesPointer = tft->getParamType(1)->isPointerTy();
-    // The placeholder shape is only meaningful for an INHERITED member of a
-    // GENERIC base: that is the shape whose compiled body IS the erased
-    // template, and whose specialization the ancestor substitution composes.
-    // A member the element declares ITSELF, and a member of a non-generic
-    // base, are declined here exactly as before.
-    if (!templateTakesPointer &&
-        (!inheritedCompareTo || sema::genericParamCount(ms->parent) == 0))
-        return nullptr;
-    if (symbol_queries::isStaticMethod(ms)) return nullptr;  // `this` is the thunk's first arg
-
-    CallableInfo ci;
-    if (!callableInfo(ms, ci)) return nullptr;  // abstract / no AST body
-
-    if (instArgs.size() != gpNames.size()) return nullptr;
+        sema::MethodSymbol* ms,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>&
+            typeArgs) {
     auto savedSubst = genericSubst_;
     auto savedSemaTy = genericSubstSemaTy_;
-    std::unordered_map<std::string_view, llvm::Type*> newSubst;
-    std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
-    if (inheritedCompareTo) {
-        // fix #3566: the body reads the DECLARING BASE's parameter names.
-        // `computeAncestorGenericSubst` re-derives them POSITIONALLY from each
-        // base clause, so a renamed parameter (`Derived<U>: GBase<U>`, body
-        // reading `T`) resolves exactly as an identically-spelled one does; a
-        // shared spelling never reaches it by name. It returns false when the
-        // ancestor is non-generic or the chain could not pin every parameter —
-        // and in both cases declining is still the honest answer: the template
-        // is then either already correct (nothing to substitute) or we cannot
-        // prove what to substitute, which is #3530's own "no worse than the
-        // behaviour it replaces" fallback.
-        if (!computeAncestorGenericSubst(ty, ms->parent, newSubst, newSema))
-            return nullptr;
+    std::unordered_map<std::string_view, llvm::Type*> lowered;
+    for (const auto& [name, arg] : typeArgs) lowered[name] = lowerTypeRef(arg);
+    genericSubst_ = std::move(lowered);
+    genericSubstSemaTy_ = typeArgs;
+    // The thunk passes two references. A member whose parameter is a value at
+    // this instantiation cannot take them.
+    llvm::Function* target = nullptr;
+    CallableInfo ci;
+    if (callableInfo(ms, ci)) {
+        if (lowerTypeRef(paramTypeOf(ms->params[0]))->isPointerTy())
+            target = buildSpecializedMethodFn(ms, ci, {ptrTy(), ptrTy()});
     } else {
-        // Both halves come from the caller's composed `instArgs`, in the
-        // lockstep order the sibling site uses (`newSubst[p] =
-        // lowerTypeRef(argSema); newSema[p] = argSema;`), so the LLVM and sema
-        // maps cannot desync — the desync #3020 records as corrupting the
-        // buildSpecializedMethodFn cache key.
-        for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
-            newSubst[gpNames[gi]] = lowerTypeRef(instArgs[gi]);
-            newSema[gpNames[gi]] = instArgs[gi];
-        }
+        // The body of an imported method could not be rebuilt here. The one its
+        // own module compiled, with every type parameter as an `int`, is called
+        // unless it reads a member that this instantiation has at another
+        // offset (§14.1, §2.8.2).
+        llvm::StructType* here = classStruct(ms->parent);
+        genericSubst_.clear();
+        genericSubstSemaTy_.clear();
+        llvm::StructType* erased = classStruct(ms->parent);
+        auto it = methodFns_.find(ms);
+        if (it != methodFns_.end() &&
+            !erased_body::readsMovedMember(ctx_.erasedBodyUse(ms), here, erased,
+                                           module_->getDataLayout()))
+            target = it->second;
     }
-    if (!templateTakesPointer) {
-        // fix #10020: the DECLARED parameter must be the ANCESTOR's own type
-        // parameter — `CompareTo(other: T)` in `class B2<T>` — so that the
-        // ancestor substitution binds it and the specialization's parameter
-        // is the BOUND type. A parameter of any other declared type
-        // (`other: int`) does not move under the substitution, so the
-        // specialization would be built with a `ptr` parameter its body does
-        // not read as one; declining HERE (before the body is emitted) leaves
-        // the pre-#10020 behaviour untouched rather than emitting a body
-        // whose shape does not match its call.
-        //
-        // The check reads the DECLARATION's spelling (`ci.params`), not a
-        // second resolution of it: the parameter's type must be spelled as
-        // one of the ancestor's OWN type parameters, and the substitution's
-        // LLVM half must lower that parameter to a POINTER — the thunk calls
-        // the comparator with the ELEMENT POINTER.
-        std::string_view declaredParamTypeParam;
-        if (ci.params && ci.params->size() == 1) {
-            const ast::Type* pt = (*ci.params)[0].type.get();
-            if (pt && pt->kind == ast::TypeKind::Named && !pt->nullable &&
-                pt->name && pt->name->parts.size() == 1)
-                declaredParamTypeParam = pt->name->parts[0];
-        }
-        bool isAncestorTypeParam = false;
-        for (std::string_view n : sema::genericParamNames(ms->parent))
-            if (n == declaredParamTypeParam) { isAncestorTypeParam = true; break; }
-        if (!isAncestorTypeParam) return nullptr;
-        auto lit = newSubst.find(declaredParamTypeParam);
-        if (lit == newSubst.end() || !lit->second->isPointerTy())
-            return nullptr;
-    }
-    genericSubst_ = std::move(newSubst);
-    genericSubstSemaTy_ = std::move(newSema);
-    // buildSpecializedMethodFn caches on (ms, subst, identity keys, paramTys),
-    // so an instantiation whose `CompareTo` was already specialized for an
-    // ordinary source-level call is REUSED rather than emitted twice; it also
-    // saves and restores the whole builder/state-machine context itself, which
-    // is what makes it safe to call from the middle of another body's lowering.
-    llvm::Function* specFn =
-        buildSpecializedMethodFn(ms, ci, {ptrTy(), ptrTy()});
     genericSubst_ = std::move(savedSubst);
     genericSubstSemaTy_ = std::move(savedSemaTy);
-    if (!specFn) return nullptr;
-    // The RETURN type is the one shape the template pre-check cannot settle: it
-    // is re-derived from the declared return type UNDER the substitution, so a
-    // `CompareTo(): T` bound to `long` is `i32` on the template and `i64` here.
-    // The PARAMETER shapes are settled the same way for the fix #10020
-    // placeholder shape — the specialization's own parameters are what the
-    // thunk's call must match — so unlike the `other: Self` shape (whose
-    // parameter does not move under the substitution, and is therefore settled
-    // by the template pre-check above) this check necessarily runs AFTER the
-    // body is built, and declining leaves an unused internal function in the
-    // module (harmless — nothing references it — but it is not the "no dead
-    // body" the parameter pre-check gives).
-    llvm::FunctionType* sft = specFn->getFunctionType();
-    if (sft->getNumParams() != 2 || !sft->getReturnType()->isIntegerTy(32) ||
-        !sft->getParamType(0)->isPointerTy() ||
-        !sft->getParamType(1)->isPointerTy())
-        return nullptr;
-    return specFn;
+    return target;
 }
 
 // fix #9444 (spec §14.2 *Interface conformance* rule 2 and §22.6, v0.361;
