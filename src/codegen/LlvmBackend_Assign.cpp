@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -3308,6 +3309,7 @@ const sema::TypeSymbol* Emitter::indexReceiverDecl(const ast::Expr* target) {
                         return t->declaration;
                 }
             }
+            if (auto* m = owningReturns_->methodOf(currentFn_)) return m->parent;
             if (currentSpecMethodSymbol_ && currentSpecMethodSymbol_->parent)
                 return currentSpecMethodSymbol_->parent;
             // #1237: same for a specialised extension method body.

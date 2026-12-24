@@ -3,6 +3,7 @@
 // owning fields and locals, and the pins that keep a value alive across a statement.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/ManagedValueDefect.hpp"
 #include "codegen/RefCounting.hpp"
@@ -3125,6 +3126,9 @@ bool Emitter::classifiedUnderReceiverSubst(
                             enclosing = m2->parent;
                             break;
                         }
+                if (!enclosing)
+                    if (auto* m = owningReturns_->methodOf(currentFn_))
+                        enclosing = m->parent;
             }
             if (!enclosing) enclosing = owner.type;
             // An extension body over a NON-generic head (`extension DS` with
@@ -3432,6 +3436,8 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
             cls = kv.first->parent;
             break;
         }
+    if (!cls)
+        if (auto* m = owningReturns_->methodOf(currentFn_)) cls = m->parent;
     if (!cls) {
         const sema::TypeRef* rt = ctx_.exprType(*ma->target);
         if (rt && rt->kind == sema::TypeRef::Kind::Named)

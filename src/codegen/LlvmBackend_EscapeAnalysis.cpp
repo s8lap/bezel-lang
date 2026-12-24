@@ -24323,8 +24323,12 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // nested walker the copy-alias relaxation constructs.
         w.wholeBody = &body;
         w.owningReturns = owningReturns_.get();
-        w.ownedSlotReturn =
-            owningReturns_->returnOf(recordCallResultReleaseEligibleFn_);
+        // The face takes references to the strings only. A source with a closure
+        // to release keeps the conservative escape.
+        if (auto k = candidateKind.find(ld);
+            k == candidateKind.end() || !(k->second & 2u))
+            w.ownedSlotReturn =
+                owningReturns_->returnOf(recordCallResultReleaseEligibleFn_);
         // fix #2481 (consumer 2/3, #1747 record-call-result): OPT-IN the
         // case-scrutinee relaxation — see the scrutineeBorrowMode flag
         // comment (struct StringEscapeWalker, above) for the general

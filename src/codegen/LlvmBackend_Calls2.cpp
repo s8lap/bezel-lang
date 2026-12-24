@@ -15675,6 +15675,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             cg_cls = kv.first->parent;
                             break;
                         }
+                    if (!cg_cls)
+                        if (auto* m = owningReturns_->methodOf(currentFn_))
+                            cg_cls = m->parent;
                     if (!cg_cls) {
                         const sema::TypeRef* btRecvTy =
                             ctx_.exprType(*cg_ma->target);
@@ -16628,6 +16631,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             if (kv.second == currentFn_ && kv.first) {
                                 beh_cls = kv.first->parent; break;
                             }
+                        if (!beh_cls)
+                            if (auto* m = owningReturns_->methodOf(currentFn_))
+                                beh_cls = m->parent;
                         if (!beh_cls) {
                             const sema::TypeRef* bty =
                                 ctx_.exprType(*ma->target);
@@ -21505,6 +21511,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             enclosingCls = m2->parent;
                             break;
                         }
+                if (!enclosingCls)
+                    if (auto* m = owningReturns_->methodOf(currentFn_))
+                        enclosingCls = m->parent;
                 if (!enclosingCls && currentSpecMethodSymbol_)
                     enclosingCls = currentSpecMethodSymbol_->parent;
             }
@@ -21849,6 +21858,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             enclosingCls = m2->parent;
                             break;
                         }
+                if (!enclosingCls)
+                    if (auto* m = owningReturns_->methodOf(currentFn_))
+                        enclosingCls = m->parent;
                 if (!enclosingCls && currentSpecMethodSymbol_)
                     enclosingCls = currentSpecMethodSymbol_->parent;
             }

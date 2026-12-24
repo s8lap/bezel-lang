@@ -211,7 +211,7 @@ llvm::Function* OwningReturnFaces::bind(const ast::CallExpr* call,
                                       function->getParent());
         face->setAttributes(function->getAttributes());
         face->setCallingConv(function->getCallingConv());
-        returns_[face] = read;
+        bodies_[face] = {ms, read};
         pending_.push_back({ms, face});
     }
     requested_ = nullptr;
@@ -220,8 +220,14 @@ llvm::Function* OwningReturnFaces::bind(const ast::CallExpr* call,
 }
 
 const ast::Expr* OwningReturnFaces::returnOf(const llvm::Function* fn) const {
-    auto it = returns_.find(fn);
-    return it == returns_.end() ? nullptr : it->second;
+    auto it = bodies_.find(fn);
+    return it == bodies_.end() ? nullptr : it->second.read;
+}
+
+const sema::MethodSymbol* OwningReturnFaces::methodOf(
+    const llvm::Function* fn) const {
+    auto it = bodies_.find(fn);
+    return it == bodies_.end() ? nullptr : it->second.method;
 }
 
 std::vector<std::pair<sema::MethodSymbol*, llvm::Function*>>

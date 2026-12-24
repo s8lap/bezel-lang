@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/OwningReturnFaces.hpp"
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -3350,6 +3351,9 @@ Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
                 if (t) { o.direct = t; break; }
             }
         }
+        // #9203: an owning face is a second body of its method.
+        if (!o.type && !o.direct)
+            if (auto* m = owningReturns_->methodOf(currentFn_)) o.type = m->parent;
         // 2. a CONSTRUCTOR body (ctors have no MethodSymbol and are never
         //    registered in methodFns_ — #4056's recorded reason).
         if (!o.type && !o.direct) {
@@ -12379,6 +12383,9 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
                         enclosingCls = sym->parent;
                         break;
                     }
+                if (!enclosingCls)
+                    if (auto* m = owningReturns_->methodOf(currentFn_))
+                        enclosingCls = m->parent;
             }
             if (enclosingCls) {
                 synth.kind = sema::TypeRef::Kind::Named;
@@ -13143,6 +13150,9 @@ llvm::Value* Emitter::implicitFieldAddr(const ast::Expr& e, llvm::Type*& elemTy)
                     hostCls = sym->parent;
                     break;
                 }
+            if (!hostCls)
+                if (auto* m = owningReturns_->methodOf(currentFn_))
+                    hostCls = m->parent;
         }
         const ThisReceiverOwner owner = thisReceiverOwner();
         const sema::TypeSymbol* cands[3] = { specCls, owner.type, hostCls };
@@ -14476,6 +14486,9 @@ llvm::Value* Emitter::fieldAddr(const ast::MemberAccessExpr& ma,
                         hostCls = sym->parent;
                         break;
                     }
+                if (!hostCls)
+                    if (auto* m = owningReturns_->methodOf(currentFn_))
+                        hostCls = m->parent;
             }
             const ThisReceiverOwner owner = thisReceiverOwner();
             // fix #10242 (§14.1 / §12, v0.361): the body of a GENERIC EXTENSION

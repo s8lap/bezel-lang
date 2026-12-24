@@ -68,6 +68,11 @@ public:
     // owning face.
     const ast::Expr* returnOf(const llvm::Function* fn) const;
 
+    // The method whose body the owning face `fn` holds; null when `fn` is no
+    // owning face. The emitter finds the class of the body it lowers by the
+    // body's function, and a face is not the method's registered function.
+    const sema::MethodSymbol* methodOf(const llvm::Function* fn) const;
+
     // The faces made since the last call, whose bodies are still to be lowered,
     // in the order of their names.
     std::vector<std::pair<sema::MethodSymbol*, llvm::Function*>> takePending();
@@ -85,7 +90,11 @@ private:
     const ast::CallExpr* requested_ = nullptr;
     std::unordered_set<const ast::CallExpr*> bound_;
     std::unordered_map<const sema::MethodSymbol*, llvm::Function*> faces_;
-    std::unordered_map<const llvm::Function*, const ast::Expr*> returns_;
+    struct Face {
+        const sema::MethodSymbol* method = nullptr;
+        const ast::Expr* read = nullptr;
+    };
+    std::unordered_map<const llvm::Function*, Face> bodies_;
     std::vector<std::pair<sema::MethodSymbol*, llvm::Function*>> pending_;
 };
 
