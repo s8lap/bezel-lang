@@ -3798,8 +3798,8 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
     // (stdlib §4.8), so it lists its two components as §9.1's records do.
     if (isDictEntryRecordTy(fieldTy) && val->getType()->isStructTy())
         return emitComponentListToString(val, "DictionaryEntry",
-                                         {{"Key", fieldTy->genericArgs[0]},
-                                          {"Value", fieldTy->genericArgs[1]}});
+                                         {{"Key", fieldTy->genericArgs[0], 0},
+                                          {"Value", fieldTy->genericArgs[1], 1}});
     // fix #2913 (spec §8.5 inline-array row / §18.5, v0.240): an INLINE ARRAY
     // renders as its type's NAME. §8.5 is explicit, and explicit about why:
     //
@@ -4552,24 +4552,46 @@ llvm::Value* Emitter::lowerObjectGetHashCode(llvm::Value* recv) {
 // (§9.2) — the same order emitStructEquality and recordStruct iterate. A
 // zero-storage record yields `"TypeName()"` (§9.2 — the natural specialization
 // of the property-listing format).
+//
+// fix #11381 (§8.5 / §9.1 / §9.2, v0.377, ruling at #11381): the rendered
+// members are the record's COMPONENTS — the auto-properties, and the
+// positional fields of a record that has them — and NOTHING else.
+//
+// THE DEFECT. The list was the record's whole STORAGE, so an EXPLICIT field
+// was printed: a body record whose `equality skip` field `_cachedLen` held
+// rendered as `Interval(Lo: 1, Hi: 5, _cachedLen: 4)`. §9.2 generates the
+// `ToString` "over its auto-properties (and only its auto-properties)", and
+// §9.8 says of the same list "explicit fields were never serialized
+// components" — so the field is in neither package's component list.
+//
+// What is NOT changed: a skipped auto-property is still printed (it IS an
+// auto-property — §9.2's clause removes a member from EQUALITY, not from the
+// rendering), and a skipped positional field is still printed (§9.3: "the
+// field is excluded from equality but present, constructed, and rendered").
 llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
                                          const sema::TypeSymbol* rec) {
     std::vector<const sema::Symbol*> storage;
     collectRecordStorage(rec, storage);
-    std::vector<std::pair<std::string_view, const sema::TypeRef*>> parts;
+    std::vector<ToStringComponent> parts;
     parts.reserve(storage.size());
-    // issue #462 / §14.1: a generic record's `T`-typed field formats by its
-    // CONCRETE type under the active subst (a string renders its value, a
-    // record recurses) — not the type-erased shape fallback.
-    for (const sema::Symbol* m : storage)
-        parts.emplace_back(m->name, recordMemberTypeResolved(m));
+    // The SLOT is the record's LAYOUT index: a component list is a SUBSET of
+    // the layout, so the element index a component is read from is its layout
+    // index and not its position in the list (the discipline
+    // `emitRecordHashCode` follows).
+    for (unsigned slot = 0; slot < storage.size(); ++slot) {
+        const sema::Symbol* m = storage[slot];
+        if (!symbol_queries::isRecordComponent(m)) continue;
+        // issue #462 / §14.1: a generic record's `T`-typed field formats by its
+        // CONCRETE type under the active subst (a string renders its value, a
+        // record recurses) — not the type-erased shape fallback.
+        parts.push_back({m->name, recordMemberTypeResolved(m), slot});
+    }
     return emitComponentListToString(recVal, rec->name, parts);
 }
 
 llvm::Value* Emitter::emitComponentListToString(
         llvm::Value* val, std::string_view head,
-        const std::vector<std::pair<std::string_view, const sema::TypeRef*>>&
-            parts) {
+        const std::vector<ToStringComponent>& parts) {
     llvm::Value* acc = lowerStringLiteral(
         std::string("\"") + std::string(head) + "(\"", false);
     // #2066 / §4.6 / §28.9: track whether `acc` currently holds a fresh +1
@@ -4588,11 +4610,12 @@ llvm::Value* Emitter::emitComponentListToString(
     // FINAL `acc` is returned to the caller (the +1 it binds) and is NOT
     // released here.
     bool accIsPlusOne = false;   // `lowerStringLiteral` returns a sentinel.
-    unsigned idx = 0;       // struct element index
     bool first = true;
     using K = sema::TypeRef::Kind;
     using P = sema::PrimitiveType;
-    for (const auto& [name, fieldTy] : parts) {
+    for (const auto& part : parts) {
+        const std::string_view name = part.name;
+        const sema::TypeRef* fieldTy = part.declaredTy;
         if (!first) {
             llvm::Value* prev = acc;
             acc = emitStringConcat(acc, lowerStringLiteral("\", \"", false));
@@ -4609,7 +4632,10 @@ llvm::Value* Emitter::emitComponentListToString(
             if (accIsPlusOne) refs_->emitStringRelease(prev);
             accIsPlusOne = true;
         }
-        llvm::Value* fieldVal = builder_.CreateExtractValue(val, {idx});
+        // The element index is the component's LAYOUT slot (fix #11381): a
+        // component list is a SUBSET of the layout, so the slot is not the
+        // list's own position.
+        llvm::Value* fieldVal = builder_.CreateExtractValue(val, {part.slot});
         llvm::Value* fieldStr = emitValueToString(fieldVal, fieldTy);
         {
             llvm::Value* prev = acc;
@@ -4635,7 +4661,6 @@ llvm::Value* Emitter::emitComponentListToString(
             fieldTy->kind == K::Primitive &&
             fieldTy->primitive == P::String;
         if (!fieldStrIsBorrow) refs_->emitStringRelease(fieldStr);
-        ++idx;
     }
     {
         llvm::Value* prev = acc;

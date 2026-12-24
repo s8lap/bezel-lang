@@ -30,6 +30,29 @@ bool isStaticMethod(const sema::MethodSymbol* ms) {
     return false;
 }
 
+// fix #11381 (§8.5 / §9.1 / §9.2 / §9.8, v0.377, ruling at #11381): the
+// record's COMPONENT list — the members the generated `ToString` and the
+// synthesized `Serialize` read.
+//
+//   an auto-property    → a component
+//   a positional field  → a component (§9.1: a positional field is an
+//                         auto-property in §23.1's sense)
+//   an EXPLICIT field   → NOT a component
+//
+// §9.2: the generated `ToString` is "over its auto-properties (and only its
+// auto-properties)". §9.8: "explicit fields were never serialized
+// components" — the serializer's side of the same list.
+//
+// The POSITIONAL marker is the `posParam` pointer, which is set both locally
+// (a real `ast::Param`) and on import (a synthetic one) — the same marker
+// `emitRecordSerialize` reads — so an IMPORTED record's components are the
+// same list a local one's are.
+bool isRecordComponent(const sema::Symbol* m) {
+    const auto* fs = dynamic_cast<const sema::FieldSymbol*>(m);
+    if (!fs) return true;              // an auto-property
+    return fs->posParam != nullptr;    // a positional field
+}
+
 ConstructorChoice constructorByArity(const sema::TypeSymbol* type,
                                      std::size_t argCount) {
     std::vector<const ast::ConstructorDecl*> decls;

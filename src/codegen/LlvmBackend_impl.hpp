@@ -1406,6 +1406,21 @@ struct RecordMember {
     const sema::TypeRef* declaredTy; // the member's DECLARED type
 };
 
+// One component of a component-list rendering (§8.5): the component's NAME,
+// its DECLARED type (the value's own `ToString` renders it), and the STRUCT
+// ELEMENT INDEX it sits at.
+//
+// The SLOT travels with the component because a component list is a SUBSET
+// of the record's LAYOUT — the generated `ToString` prints the record's
+// components (§9.2), and the layout holds every storage member — so the
+// element index of a component is its LAYOUT index, not its position in the
+// list. The same discipline `emitRecordHashCode` follows.
+struct ToStringComponent {
+    std::string_view name;
+    const sema::TypeRef* declaredTy;
+    unsigned slot;
+};
+
 // fix #11173 (§9.1 / §31.4 / stdlib §4.8, v0.376): the DECLARED members of
 // the BUILT-IN record `rt` — its declared components, each with the
 // component's DECLARED type — when the record's runtime layout IS its
@@ -6921,8 +6936,7 @@ private:
     // the compiler models without a declaration (stdlib §4.8).
     llvm::Value* emitComponentListToString(
         llvm::Value* val, std::string_view head,
-        const std::vector<std::pair<std::string_view, const sema::TypeRef*>>&
-            parts);
+        const std::vector<ToStringComponent>& parts);
     // §8.3 / §9.1: record GetHashCode → fold the per-field hashes in
     // declaration order with hash = hash*31 + fieldHash. Consistent with the
     // structural equality emitted by emitStructEquality.

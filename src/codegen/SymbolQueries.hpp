@@ -25,6 +25,21 @@ const sema::TypeRef* baseTypeRefOf(const sema::TypeSymbol* child,
 // Is `ms` called without a receiver? An operator always is (§25).
 bool isStaticMethod(const sema::MethodSymbol* ms);
 
+// Is `m` a COMPONENT of its record — a storage member the generated
+// `ToString` (§8.5 / §9.2) and the synthesized `Serialize` (§9.8) read?
+//
+//   an auto-property       → yes
+//   a positional field     → yes (§9.1 makes a positional field an
+//                            auto-property in §23.1's sense)
+//   an EXPLICIT field      → no  (§9.2: the generated `ToString` is "over
+//                            its auto-properties (and only its
+//                            auto-properties)"; §9.8: "explicit fields were
+//                            never serialized components")
+//
+// The ONE list both packages read, so the two cannot disagree about which
+// members a record has.
+bool isRecordComponent(const sema::Symbol* m);
+
 // One constructor: by its declaration, or by its symbol when it is imported
 // and has no declaration. Both null: none found.
 struct ConstructorChoice {
