@@ -1888,7 +1888,13 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             if (out.posParamDefaultText.empty() && !source.empty() &&
                 fs->posParam && fs->posParam->defaultValue) {
                 const ast::Expr* dv = fs->posParam->defaultValue.get();
-                if (dv->span.begin.offset < dv->span.end.offset &&
+                // An enum constant the importer reads as another value is not
+                // carried in this form either (#11314).
+                auto* constant = dynamic_cast<const sema::EnumConstantSymbol*>(
+                    ctx.exprSymbol(*dv));
+                const bool misread = constant && constant->parent &&
+                                     !importerReadsEnumConstant(*constant);
+                if (!misread && dv->span.begin.offset < dv->span.end.offset &&
                     dv->span.end.offset <= source.size()) {
                     out.posParamDefaultSourceText = std::string(
                         source.substr(dv->span.begin.offset,

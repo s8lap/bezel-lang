@@ -256,6 +256,31 @@ BEZEL_TEST(xmod_constant_text, enum_value_spec_10_2) {
         "-1 10 10 11 12\n-1 10 10 11 12\n11\n");
 }
 
+// §22.5 / §10.2, a control: the importer reads the values of an enum that is not
+// over `int` wrongly (#11314), so omitting such a default stays refused. Red when
+// a primary constructor carries the default as source text: `new P(1)` read 1.
+BEZEL_TEST(xmod_constant_text, byte_enum_default_is_not_misread_spec_22_5) {
+    const auto r = runAotModules(
+        {{"OLib",
+          "module OLib; import System; "
+          "public enum Small: byte A := 4, B := 7; end Small; "
+          "public class P(k: int, e: Small := Small.B) "
+          "public method S(): int => int(e); "
+          "end P; "},
+         {"M",
+          "module M; import System; import OLib; "
+          "public class Program "
+          "public static method Main(): int "
+          "Console.WriteLine(new P(1).S()); "
+          "return 0; "
+          "end Main; "
+          "end Program; "}},
+        "M");
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "`new P`: required parameter `e` is not supplied"));
+}
+
 // §22.12: an imported constant read where its initializer is negative, folds, or
 // names another constant; each read 0.
 BEZEL_TEST(xmod_constant_text, imported_const_read_spec_22_12) {
