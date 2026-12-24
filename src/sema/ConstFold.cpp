@@ -289,7 +289,33 @@ std::optional<long long> foldIntConst(
         if (!v) return std::nullopt;
         if (u->op == "-") return -*v;
         if (u->op == "+") return *v;
-        if (u->op == "~") return ~*v;
+        if (u->op == "~") {
+            // fix #11349 (§6.5, v0.376): the complement is taken over the
+            // OPERAND's width and signedness — "`~x` is the bitwise
+            // complement; for signed types, `~x = -(x + 1)`", and for an
+            // UNSIGNED operand the complement within its width. Folding it
+            // at the `int` width read `~0u` as `-1`, so a `uint` const's
+            // initializer was refused ("value -1 does not fit its declared
+            // type") although the expression has the value 4294967295 at
+            // run time. With the operand's type known, the complement is
+            // computed over that width. A 64-bit unsigned operand keeps the
+            // 64-bit fold: its value is the same bit pattern the runtime
+            // computes, and the range table admits any 64-bit pattern.
+            if (typeOfRef) {
+                const auto p = constantExprType(*u->operand, *typeOfRef);
+                if (p && intPrimitiveUnsigned(*p)) {
+                    const int width = intPrimitiveWidth(*p);
+                    if (width > 0 && width < 64) {
+                        const unsigned long long mask =
+                            (1ULL << width) - 1ULL;
+                        const unsigned long long bits =
+                            static_cast<unsigned long long>(*v) & mask;
+                        return static_cast<long long>(mask - bits);
+                    }
+                }
+            }
+            return ~*v;
+        }
         return std::nullopt;
     }
 

@@ -68,14 +68,14 @@ std::optional<PrimitiveType> constantExprType(
 // returns that sibling's underlying value. On error (self/forward reference)
 // the callback should return `std::nullopt` and set `*errorSeen = true`.
 //
-// fix #11348 (§6.3 / §6.4 / §17.14, v0.376): an optional `typeOfRef` callback
-// answers the primitive type of a reference to a named constant, which is
-// what makes the division-by-zero probe TYPE-AWARE: §6.3 gives a
-// binary-float division no division fault (`1.0 / 0.0` is `Infinity`,
-// `0.0 / 0.0` is `NaN`) and §6.4 gives a `decimal` division by zero a
-// `DivideByZeroException`, so only an INTEGER or `decimal` divisor can be a
-// fault at all. Nullopt (the default) keeps the historical shape-only
-// behaviour: every un-foldable divisor is treated as a possible zero.
+// fix #11349 (§6.5, v0.376): an optional `typeOfRef` callback answers the
+// primitive type of a reference to a named constant. It is what lets the
+// complement be computed at the OPERAND's width and signedness — `~0u` is
+// the `uint` complement (4294967295), not the `int` one (-1) — and what tells
+// the division-by-zero probe that a `float`/`double` divisor has no fault
+// (§6.3). Nullopt (the default) keeps the historical shape-only behaviour:
+// the complement at the `int` width, and every un-foldable divisor treated
+// as a possible zero.
 std::optional<long long> foldIntConst(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&

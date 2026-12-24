@@ -28671,6 +28671,20 @@ std::optional<long long> ExprTC::foldIntConstExprTC(const ast::Expr& e) {
         [this](std::string_view name, int d) -> std::optional<long long> {
         return foldConstIdentTC(name, d);
     };
+    // fix #11349 (§6.5, v0.376): the TYPE of a reference to a named constant,
+    // read from the reference's own recorded type. It is what lets the
+    // complement be taken over the OPERAND's width and signedness — `~0u`
+    // is the `uint` complement (4294967295), not the `int` one (-1), so a
+    // `uint` const's initializer holds the value the expression has at run
+    // time. A reference whose type is not recorded yet (the node has not been
+    // visited) answers nullopt, and the fold keeps its historical behaviour.
+    const ConstRefTypeResolver typeOfRef =
+        [this](const ast::Expr& ref) -> std::optional<PrimitiveType> {
+        const TypeRef* t = ctx_.exprType(ref);
+        if (!t || t->kind != TypeRef::Kind::Primitive || t->nullable)
+            return std::nullopt;
+        return t->primitive;
+    };
     // fix #2986 (§17.14 / §5.1 / §22.12, v0.240): admit a qualified class
     // const `C.GK` as a compile-time integer constant so it can drive §5.1
     // narrowing. The bare-name resolver above walks lexical / enclosing-type
@@ -28706,10 +28720,11 @@ std::optional<long long> ExprTC::foldIntConstExprTC(const ast::Expr& e) {
         }
         // fix #4856 (§17.14 / §2.8.3, v0.307): fold `C.K`'s initializer in
         // C's (the declaring type's) scope, not the use site's.
-        return inConstDeclScope(
-            cms, [&] { return foldIntConst(*cd->value, resolve, 1); });
+        return inConstDeclScope(cms, [&] {
+            return foldIntConst(*cd->value, resolve, 1, nullptr, &typeOfRef);
+        });
     }
-    return foldIntConst(e, resolve, 0);
+    return foldIntConst(e, resolve, 0, nullptr, &typeOfRef);
 }
 
 // fix #6869 / #6913 / #6915 (§17.14, §6.1, §4.2, v0.340): see the contract

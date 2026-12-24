@@ -895,7 +895,38 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
         }
         return builder_.CreateNeg(v);
     }
-    if (op == "~") return builder_.CreateNot(v);   // bitwise complement
+    if (op == "~") {
+        // fix #11349 (§6.5, v0.376): the complement is taken over the
+        // OPERAND's width — "`~x` is the bitwise complement; for signed
+        // types, `~x = -(x + 1)`", and for an unsigned operand the
+        // complement within its width. A `byte` operand's complement is
+        // therefore 255, not -1.
+        //
+        // The operand's VALUE may be carried wider than its type: a class
+        // const's value is materialized at the `int` width the literal fold
+        // produced (constMemberValue widens but never narrows), so `~Z` over
+        // a `byte` const was complemented at 32 bits and read -1 where the
+        // expression has 255 at run time. Truncating the operand to its own
+        // type's width before the complement puts the two in agreement; a
+        // local or a plain expression is already at its width and is
+        // untouched.
+        if (un.operand) {
+            if (const sema::TypeRef* ot = ctx_.exprType(*un.operand)) {
+                if (ot->kind == sema::TypeRef::Kind::Primitive &&
+                    !ot->nullable) {
+                    llvm::Type* wantTy = lowerPrimitive(ot->primitive);
+                    llvm::Type* gotTy = v->getType();
+                    if (wantTy != gotTy && wantTy->isIntegerTy() &&
+                        gotTy->isIntegerTy() &&
+                        wantTy->getIntegerBitWidth() <
+                            gotTy->getIntegerBitWidth()) {
+                        v = builder_.CreateTrunc(v, wantTy);
+                    }
+                }
+            }
+        }
+        return builder_.CreateNot(v);   // bitwise complement
+    }
     if (op == "+") return v;                       // identity
     if (op == "not") return builder_.CreateNot(v); // i1 logical negation
     // §28.3: `move x` is a compile-time ownership transfer.  At runtime it

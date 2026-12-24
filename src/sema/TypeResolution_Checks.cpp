@@ -3522,7 +3522,8 @@ void Resolver::checkTypeConsts(TypeSymbol* t) {
             // §17.14 (v0.184, #1688): fitsConstIntRange is shared with the
             // local-`const` fault check (ExprTypecheck.cpp) so both const forms
             // agree on exactly one "fits" definition (ConstFold.hpp).
-            if (auto folded = foldIntConst(*cd->value, resolve)) {
+            if (auto folded = foldIntConst(*cd->value, resolve, 0, nullptr,
+                                          &typeOfRef)) {
                 if (!fitsConstIntRange(*folded, p)) {
                     ctx_.diagnostics().report(
                         Severity::Error, m->declLoc,
