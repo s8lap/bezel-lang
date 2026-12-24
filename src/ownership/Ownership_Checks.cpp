@@ -27240,6 +27240,18 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
     if (const ast::Expr *atom = lookThroughForceUnwrap(e),
                         *body = common::peelBindAtomToBody(atom);
         body != atom) {
+        // narrow #11012 (§36.2 clause 3, §37.8, v0.376): a named value whose
+        // type provably holds no borrow (a number, a `string`, an enum, a
+        // record or choice of such) lends nothing and nobody disposes it, so
+        // as an atom's body it is no borrow here. A type that may hold one, a
+        // function value among them, keeps the answer below
+        // (`scopedCaptureTypeHoldsBorrow` fails closed). Only a bare name,
+        // and only at an argument: a computed `string` body, and such a body
+        // at an `owned` `Object` field or return, would compile to a leak.
+        if (dynamic_cast<const ast::IdentifierExpr*>(
+                lookThroughForceUnwrap(body)) &&
+            !scopedCaptureTypeHoldsBorrow(ctx_.exprType(*body)))
+            return false;
         if (!isNamedOwnedBinding(*body) && !ownedArgSourceIsBorrow(*body))
             return false;
         reportBorrowAtOwnedSink(argValue.span.begin);
