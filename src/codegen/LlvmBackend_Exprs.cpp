@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/ManagedValueDefect.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -7661,7 +7662,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             bool ncExcReceiver = false;
             if (ncRtt && ncRtt->kind == sema::TypeRef::Kind::Named &&
                 ctx_.exprSymbol(e) == nullptr) {
-                if (isBuiltinExceptionTypeRef(ncRtt))
+                if (isBuiltinExceptionReceiver(ncRtt, builtinVtable_))
                     ncExcReceiver = true;
                 else if (ncRtt->declaration &&
                          hasBuiltinExceptionBase(ncRtt->declaration))
@@ -7779,7 +7780,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             const sema::TypeRef* ncAt = ctx_.exprType(e);
             bool ncExcReceiver =
                 ncRtt && ncRtt->kind == sema::TypeRef::Kind::Named &&
-                (isBuiltinExceptionTypeRef(ncRtt) ||
+                (isBuiltinExceptionReceiver(ncRtt, builtinVtable_) ||
                  (ncRtt->declaration &&
                   hasBuiltinExceptionBase(ncRtt->declaration)));
             if (ncExcReceiver && ncAt &&
@@ -19610,7 +19611,7 @@ bool Emitter::isInheritedExcSurfaceAccess(const ast::MemberAccessExpr* ma) const
     // through the active substitution before the tests below.
     const sema::TypeRef* rtt =
         resolveTypeParamRef(ctx_.exprType(*ma->target));
-    if (isBuiltinExceptionTypeRef(rtt)) return true;
+    if (isBuiltinExceptionReceiver(rtt, builtinVtable_)) return true;
     if (ctx_.exprSymbol(*ma) != nullptr) return false;
     if (rtt) {
         return rtt->kind == sema::TypeRef::Kind::Named &&

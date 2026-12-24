@@ -3,6 +3,7 @@
 // owning fields and locals, and the pins that keep a value alive across a statement.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/ManagedValueDefect.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
@@ -637,7 +638,8 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                     //     exception object's word 0 is one of the vtables
                     //     `bz_obj_is_string` scans, so it answers "not a
                     //     string") and are +1-or-sentinel regardless.
-                    if (call->args.empty() && isBuiltinExceptionTypeRef(tt) &&
+                    if (call->args.empty() &&
+                        isBuiltinExceptionReceiver(tt, builtinVtable_) &&
                         !dynamic_cast<sema::MethodSymbol*>(
                             ctx_.exprSymbol(*call->callee)))
                         return true;

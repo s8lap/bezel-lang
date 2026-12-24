@@ -2579,35 +2579,6 @@ bool ExprTC::builtinExceptionBoundTypeParam(const TypeRef* ty) {
     return !typeParamBuiltinExceptionBase(n).empty();
 }
 
-// fix #8552-ff1 (§31.2.1 "Interface arm types", v0.361): is `value` a
-// CATCH-ARM BINDING over an INTERFACE?
-//
-// §31.2.1: "An interface named in an arm is a filter: the arm takes exactly
-// the throwables whose class implements it. It does not type a binding. […]
-// a binding arm over an interface binds `name` at `Exception` […] The binding
-// therefore reads `Message`, is an argument where an `Exception` is expected,
-// and chains as a cause (§31.4), whatever interface selected it."
-//
-// The compiler types the binding at the INTERFACE today (`catchArmNcb` returns
-// the single listed type) — a separate, pre-existing typing defect, NOT this
-// fix's to make — so the `cause` / `inner` position, where §31.2.1 says the
-// binding IS an `Exception` argument, has to admit the binding itself.
-//
-// NARROWLY: the test is on the SYMBOL (a catch-arm binding — `LocalSymbol`'s
-// `isCatchBinding`), not on the type: an interface-typed value from anywhere
-// else stays refused at this position (§31.1: "no interface derives from
-// `Exception`").
-bool ExprTC::isInterfaceArmCatchBinding(const ast::Expr& value) {
-    Symbol* sym = ctx_.exprSymbol(value);
-    const LocalSymbol* ls = dynamic_cast<const LocalSymbol*>(sym);
-    if (!ls || !ls->isCatchBinding) return false;
-    const TypeRef* dt = ls->declType;
-    if (!dt || dt->kind != TypeRef::Kind::Named) return false;
-    if (dt->declaration)
-        return dt->declaration->kind == ast::TypeDeclKind::Interface;
-    return common::isBuiltinInterfaceHead(namedRefSimpleName(dt));
-}
-
 void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
                                       const std::string& head) {
     // fix #9146 (stdlib §4.14, §27.1.1 fourth bullet, §28.3.5 rows 1 and 4,
@@ -3232,23 +3203,6 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
             // admits, and §5.1's assignment reading (§5.1, `var e: Exception
             // := t`) admits it too.
             if (builtinExceptionBoundTypeParam(argTy)) continue;  // admitted
-            // fix #8552-ff1 (§31.2.1 "Interface arm types", v0.361): "a
-            // binding arm over an interface binds `name` at `Exception` […]
-            // The binding therefore reads `Message`, is an argument where an
-            // `Exception` is expected, and chains as a cause (§31.4),
-            // whatever interface selected it." So a catch-arm binding over an
-            // interface IS an `Exception` argument here, and the position
-            // admits it.
-            //
-            // NARROWLY: only a CATCH-ARM BINDING is admitted (the symbol's
-            // own `isCatchBinding`), so an interface-typed value from
-            // anywhere else stays refused at this position — §31.1: "no
-            // interface derives from `Exception`". The binding's own static
-            // type is the INTERFACE today (`catchArmNcb` returns the single
-            // listed type) — a separate, pre-existing typing defect, which
-            // this fix does NOT make: only this position reads §31.2.1's
-            // "is an argument where an `Exception` is expected" clause.
-            if (isInterfaceArmCatchBinding(*arg.value)) continue;  // admitted
             ctx_.diagnostics().report(
                 Severity::Error, arg.value->span.begin,
                 "the `" + std::string(pname) + "` argument of the `" + head +

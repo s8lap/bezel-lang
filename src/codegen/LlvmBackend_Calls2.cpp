@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/EventFaceDispatch.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/RefCounting.hpp"
@@ -15792,7 +15793,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // confusing a type-parameter T with a builtin exception name).
                 bool cg_isBuiltinEx =
                     genericSubstSemaTy_.empty() &&
-                    isBuiltinExceptionTypeRef(cg_recvTy);
+                    isBuiltinExceptionReceiver(cg_recvTy, builtinVtable_);
                 // Route through lowerObjectToString (vtable slot 3,
                 // classToStringThunk) for ALL ToString calls on user-class and
                 // builtin-exception receivers, regardless of whether sema
@@ -16481,7 +16482,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // a few thousand lines up in this file for the full analysis
                 // and the confirmed crash repro) to the same precise
                 // isBuiltinExceptionTypeRef name-check used there.
-                bool isBuiltinExRecv = isBuiltinExceptionTypeRef(recvTy);
+                bool isBuiltinExRecv =
+                    isBuiltinExceptionReceiver(recvTy, builtinVtable_);
                 if (isObjectRecv || isIfaceRecv || isNamedClassRecv ||
                         isBuiltinExRecv) {
                     llvm::Value* recv = lowerExpr(*ma->target);

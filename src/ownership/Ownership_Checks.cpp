@@ -1649,6 +1649,51 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
                             return;
                         }
                     }
+                    // fix #8415 (§31.1, §38.1, v0.376): the CATCH BINDING is
+                    // a borrow of the in-flight exception ("Inside a catch
+                    // arm, the bound exception variable ... is a borrow of
+                    // the in-flight exception; its source is the runtime, and
+                    // its lifetime is the arm body's", §31.1), so §38.1's
+                    // FIRST spelling error applies to it — "the marker on a
+                    // borrow or fresh-producer right-hand side" is an error,
+                    // and the §38.1 example spells the diagnostic: "`b` is a
+                    // borrow; there is nothing to transfer". The runtime, not
+                    // this scope, owns the exception, and it disposes it after
+                    // the arm completes.
+                    //
+                    // MEASURED (the hole this closes): the marker BYPASSED
+                    // the borrow rules, so `q := move f;` escaped the arm
+                    // while the bare borrow `q := f;` was rejected by the
+                    // §31.1 escape check ("caught exception `f` may not be
+                    // assigned to `q` ... `q` lives in an enclosing block
+                    // that outlives the arm") — the same escape, refused
+                    // without the marker and admitted with it. The admitted
+                    // program then read a DISPOSED exception: a
+                    // heap-use-after-free (the runtime frees the instance
+                    // when the arm completes). The plain `Exception` arm
+                    // already had the defect (it predates this commit); the
+                    // interface arm regressed with #8415's §31.2.1 typing
+                    // (the binding is typed at `Exception`, so the marker
+                    // became reachable there).
+                    //
+                    // The wording follows this file's established shape for
+                    // the same rule (the plain-parameter and loop-variable
+                    // arms below): "`move` is not admitted on a borrow".
+                    if (isCatchBorrow(sym)) {
+                        reportOnce(
+                            Severity::Error, id->span.begin,
+                            std::string("`move` is not admitted on a "
+                                        "borrow: `") +
+                                std::string(id->name) +
+                                "` is a caught exception — a borrow of the "
+                                "in-flight exception whose lifetime is the "
+                                "catch arm body (the runtime disposes it after "
+                                "the arm completes), so there is nothing to "
+                                "transfer; copy the data you need out of it — "
+                                "e.g. its message — into an owned value "
+                                "instead (\xc2\xa7""31.1, \xc2\xa7""38.1)");
+                        return;
+                    }
                     // fix #9698 (§28.8, §28.11, §28.3.7, v0.360): the
                     // iteration variable of a for-in over a BORROWING source
                     // (`Array<T>`, `OwningArray<T>`, ...) is "a default-

@@ -10036,6 +10036,15 @@ private:
     // name, so it does not match other types without a declaration.
     bool isBuiltinExceptionTypeRef(const sema::TypeRef* tt) const;
 
+    // fix #8415 (§31.2.1, §31.4, v0.376): the READ-site recognizer for a
+    // built-in exception receiver is the free function
+    // `codegen::isBuiltinExceptionReceiver` (BuiltinExceptionReceiver.hpp),
+    // which reads BOTH of the two name carriers a TypeRef carries — the AST
+    // node and the `importedName`. It is not a member here: the ratchet
+    // `check_emitter_member_count` refuses a rise in this class's member
+    // count, and the predicate needs only the built-in vtable table, which it
+    // takes as an argument.
+
     // Does `ma` read `StackTrace`, `CauseChain` or `ParamName` from the
     // inherited exception header, rather than a member the class declares
     // (§31.4)?

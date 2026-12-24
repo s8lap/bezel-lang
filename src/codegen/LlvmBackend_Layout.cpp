@@ -15388,6 +15388,17 @@ bool Emitter::isBuiltinExceptionTypeRef(const sema::TypeRef* tt) const {
                std::string(ty->name->parts.back())) != builtinVtable_.end();
 }
 
+// fix #8415 (§31.2.1, §31.4, v0.376): the READ-site recognizer — the free
+// function `codegen::isBuiltinExceptionReceiver` in
+// codegen/BuiltinExceptionReceiver.hpp — reads BOTH of the two name carriers
+// a TypeRef carries (the AST node and the `importedName`), so it answers for
+// the headless catch-arm ref AND for an IMPORTED module's built-in exception
+// type. It is confined to the READ sites (§31.4's surface; `ToString`): the
+// LAYOUT and DISPOSAL paths keep `isBuiltinExceptionTypeRef`, whose AST-node
+// form does not reach an imported built-in exception type — treating that
+// type as the built-in exception there made the CALLER release an instance
+// the HOLDER releases again (a double free: #8415's F1).
+
 // #595 / §12 / §31: detect whether a user-defined class or any of its user-
 // class ancestors has a built-in exception type as a direct AST-declared base
 // (e.g. `class ErrA: Exception`, or `class ErrB: ErrA` where ErrA: Exception).

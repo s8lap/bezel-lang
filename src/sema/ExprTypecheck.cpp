@@ -16498,9 +16498,49 @@ TypeRef* ExprTC::nullableFormOf(TypeRef* otherCommon) {
     return nn;
 }
 
+// §31.2.1 *Interface arm types*: is the arm type an INTERFACE?
+//
+// The rule, verbatim: "An interface named in an arm is a filter: the arm takes
+// exactly the throwables whose class implements it. It does not type a
+// binding. Every throwable is an instance of an `Exception`-derived class
+// (§31.1), and nothing narrower is known of one matched through an interface,
+// so a binding arm over an interface binds `name` at `Exception`, and an
+// interface listed in a binding alternative counts as `Exception` in the
+// nearest-common-base computation".
+//
+// So an interface in an arm changes the BINDING's type and nothing else: the
+// arm still FILTERS on the interface (the dispatch is by the thrown value's
+// runtime type), and the arm's own pattern shape is unchanged.
+//
+// The two shapes an interface can take here:
+//   * a USER interface (and the built-in `IFailure` marker, §31.4) — these
+//     carry a `TypeSymbol`, so the declaration's kind answers it;
+//   * a BUILT-IN interface head with no declaration (`IEnumerable<int>` and
+//     the rest of `common::kBuiltinInterfaceHeads`) — read by name.
+//
+// A TYPE PARAMETER is never an interface here: §31.2.1's generic-parameter
+// clause requires an `Exception`-derived CLASS bound, so an arm naming one
+// binds at that class, not at `Exception`.
+bool ExprTC::catchArmTypeIsInterface(const TypeRef* rt) {
+    if (!rt || rt->kind != TypeRef::Kind::Named) return false;
+    if (rt->declaration)
+        return rt->declaration->kind == ast::TypeDeclKind::Interface;
+    return common::isBuiltinInterfaceHead(namedRefSimpleName(rt));
+}
+
 // §31.2.1: nearest common base (NCB) of the types listed in a multi-type
 // catch-arm binding (`var e: T1, T2, ...`). The binding's static type is the
 // most specific type that is a base of ALL listed types.
+//
+// §31.2.1 *Interface arm types* (v0.376) takes precedence over the NCB
+// search: "an interface listed in a binding alternative counts as `Exception`
+// in the nearest-common-base computation". Every listed CLASS type is
+// `Exception`-derived (the arm-type rule), so `Exception` is a base of every
+// one of them — and an interface contributes `Exception` to the computation —
+// so the common base of a list that names an interface is `Exception` exactly.
+// (The NCB search below would answer the same for most lists, but not for all:
+// `var ex: MyEx | IFailure` folds to `IFailure` itself when `MyEx` implements
+// it, and `var ex: MyEx | IOther` has no common base at all.)
 //
 // Two-step approach, per §31.2.1:
 //
@@ -16520,6 +16560,15 @@ TypeRef* ExprTC::nullableFormOf(TypeRef* otherCommon) {
 TypeRef* ExprTC::catchArmNcb(
     const std::vector<std::unique_ptr<ast::Type>>& types) {
     if (types.empty() || !types[0]) return nullptr;
+
+    // --- §31.2.1 *Interface arm types*: an interface in the list binds at
+    // `Exception` -------------------------------------------------------
+    for (const auto& t : types) {
+        if (!t) continue;
+        if (catchArmTypeIsInterface(ctx_.resolvedType(*t)))
+            return builtinAncestorTypeRef("Exception");
+    }
+
     if (types.size() == 1) return ctx_.resolvedType(*types[0]);
 
     // --- Step 1: fold commonTypeOf ----------------------------------------

@@ -4338,8 +4338,19 @@ private:
     // every listed type. When no user-declared common base exists (e.g. all
     // types directly inherit a built-in like `Exception`), the built-in base
     // TypeRef is returned. Returns null if the types are empty or unresolved.
+    //
+    // §31.2.1 *Interface arm types* (v0.376): a list naming an INTERFACE
+    // binds at `Exception` — "an interface listed in a binding alternative
+    // counts as `Exception` in the nearest-common-base computation" — so the
+    // interface case is answered before the NCB search runs.
     TypeRef* catchArmNcb(
         const std::vector<std::unique_ptr<ast::Type>>& types);
+
+    // §31.2.1 *Interface arm types* (v0.376): is the resolved arm type an
+    // interface? A user interface (and the built-in `IFailure` marker) carries
+    // a `TypeSymbol`, so its declaration's kind answers; a built-in interface
+    // head with no declaration (`IEnumerable<int>`) is read by name.
+    static bool catchArmTypeIsInterface(const TypeRef* rt);
 
     // #1621 / §31.2.1 / §20: the simple name of a Named TypeRef — its
     // TypeSymbol's name when declared, else the AST use-site's last
@@ -5104,15 +5115,6 @@ private:
     // Exception`, `where TEx: U`, a user class deriving from a built-in
     // exception).
     bool builtinExceptionBoundTypeParam(const TypeRef* ty);
-
-    // fix #8552-ff1 (§31.2.1 "Interface arm types", v0.361): is `value` a
-    // CATCH-ARM BINDING whose arm type is an INTERFACE? §31.2.1 types such a
-    // binding at `Exception` and says it "is an argument where an `Exception`
-    // is expected, and chains as a cause (§31.4), whatever interface selected
-    // it". The compiler types the binding at the INTERFACE today (a separate,
-    // pre-existing typing defect), so the `cause` / `inner` position admits
-    // the binding itself.
-    bool isInterfaceArmCatchBinding(const ast::Expr& value);
 
     // stdlib §2.14 / §2.15 (v0.360, #9511 / #2349): does the enclosing
     // declaration's constraint set bound `paramName` by the DECLARATION-LESS

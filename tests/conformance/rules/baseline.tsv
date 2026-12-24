@@ -4992,7 +4992,7 @@ s31_2_0010	pass
 s31_2_0011	pass	
 s31_2_0012	pass	
 s31_2_0013	pass	
-s31_2_0014	fail	#8415
+s31_2_0014	pass	
 s31_2_6438	pass	
 s31_2_6439	pass	
 s31_2_1_0001	pass	
@@ -5004,6 +5004,15 @@ s31_2_1_0006	pass
 s31_2_1_0007	pass	
 s31_2_1_0008	pass	
 s31_2_1_0009	pass	
+s31_2_1_0010	pass	
+s31_2_1_0011	pass	
+s31_2_1_0012	pass	
+s31_2_1_0013	pass	
+s31_2_1_0014	pass	
+s31_2_1_0015	pass	
+s31_2_1_0016	pass	
+s31_2_1_0017	pass	
+s31_2_1_0018	pass	
 s31_2_1_9501	pass	
 s31_2_1_9502	pass	
 s31_2_2_0001	pass	
@@ -6013,7 +6022,7 @@ l6_1_0007	pass
 l6_1_0008	pass	
 l6_1_0009	pass	
 l6_1_0010	fail	divergence
-l6_1_0011	fail	#8415
+l6_1_0011	pass	
 l6_1_9920	pass	
 l6_2_0001	pass	
 l6_2_0002	pass	

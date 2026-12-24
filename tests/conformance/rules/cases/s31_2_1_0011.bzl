@@ -9,7 +9,16 @@
 //! expect: run
 //! stdout: 1
 //! issue: 8415
+//! notes: The raised exception is `IOException`, one of the library's
+//!   `IFailure`-marked classes (stdlib §1 *The failure marker*: "The
+//!   `IFailure`-marked classes this document declares are `IOException` and
+//!   the classes deriving from it (§7.5) …"), because an `IFailure` arm
+//!   takes an `IFailure`-marked exception and lets every other one pass
+//!   (spec §31.4 *The failure marker*): a `FormatException` "makes no
+//!   statement" (stdlib §2.17) and so never reaches the arm at all.
 module Conf;
+
+import System.IO;
 
 public class LoadError: Exception, IFailure
   public constructor(message: string, cause: Exception) base(message, cause);
@@ -17,9 +26,9 @@ public class LoadError: Exception, IFailure
 end LoadError;
 
 public class Program
-  public static method Load(text: string): int
+  public static method Load(): int
     try
-      return int.Parse(text);
+      throw new IOException("cannot load");
     catch
       var f: IFailure => do
         throw new LoadError("cannot load", f);
@@ -29,7 +38,7 @@ public class Program
 
   public static method Main()
     try
-      _ := Program.Load("12x");
+      _ := Program.Load();
     catch
       var ex: LoadError => Console.WriteLine(ex.CauseChain.Count)
     end;
