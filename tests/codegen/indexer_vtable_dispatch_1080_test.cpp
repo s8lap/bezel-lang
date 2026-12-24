@@ -251,11 +251,11 @@ BEZEL_TEST(indexer_vtable_dispatch_6319, base_typed_get_substitutes_generic_elem
         "  public virtual property [i: int]: T => _v; "
         "end VB; "
         "public class E<V>: VB<V> "
-        "  public constructor() base(\"didx\"); end constructor; "
+        "  public constructor(v: V) base(v); end constructor; "
         "  public override property [i: int]: V => _v; "
         "end E; "
         "public class Program public static method Main(): int "
-        "  using var e := new E<string>(); "
+        "  using var e := new E<string>(\"didx\"); "
         "  var b: VB<string> := e; "
         "  if b[0] = \"didx\" then return 1; end; "
         "  return 0; "                                 // 1 (pre-fix: returned 0)
