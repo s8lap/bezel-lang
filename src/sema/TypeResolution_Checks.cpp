@@ -14,6 +14,7 @@
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/Formattability.hpp"  // fix #10466: isIntrinsicTemporalOrGuid — stdlib §2.18's intrinsic formattability
 #include "sema/GenericParams.hpp"  // detail::astGenericParams — §14.6 in-scope name set (#3271)
+#include "sema/NestedTypeScope.hpp"  // fix #10702: the §11.6 diagnostic, shared with the field site
 #include "sema/NestedTypeWalk.hpp"  // fix #3597: promoted so PureChecker.cpp can share it too
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
@@ -2907,8 +2908,41 @@ void Resolver::checkGenericConstraintTargets() {
     // rebuild for a diagnostic's column. The message names the offending
     // identifier, which is what the reader needs.
     if (!ctx_.module()) return;
+    // fix #10702 (§11.6, v0.376): a nested type's `where` clause that names
+    // its ENCLOSING type's type parameter is the SAME rule the field site
+    // refuses — §11.6 puts the enclosing type's parameters out of scope in a
+    // nested type's DECLARATION, "its base list, `where` clauses, fields,
+    // member signatures and bodies, and those of the types nested in it" — so
+    // the clause site said "unresolved type name `E`" while the field site
+    // named §11.6. The message was doubly wrong: §11.6 raises the error
+    // "whatever else holds the name" — the parameter IS found, at its type's
+    // link of §2.7's *Through nesting* chain — so the name is not unresolved;
+    // it resolves to a parameter that is out of scope there.
+    //
+    // So the clause site needs the ENCLOSING type's parameter names: a name
+    // that is one of them gets the §11.6 diagnostic (the same sentence the
+    // field site uses — src/sema/NestedTypeScope.hpp), and a name that is
+    // not keeps the ordinary unresolved-name error.
+    //
+    // The enclosing chain is read from the §2.8.3 rule 3 path each type
+    // carries (`enclosingTypePath` / `arityEnclosingPath()`): a nested type's
+    // `enclosingTypePath` names its immediate enclosing type, and that type's
+    // own names the one above it, so the chain is walked up by path. The
+    // walk below is PRE-ORDER, so every ancestor is in the table before the
+    // type that needs it.
+    //
+    // The chain and the lookup of the link that DECLARES a parameter are the
+    // tree's shared ones (src/sema/NestedTypeScope.hpp) — the field site of
+    // this very rule walks the same chain, and the rule says the parameter is
+    // found "at its type's link of §2.7's *Through nesting* chain (rule 1)".
+    std::unordered_map<std::string, TypeSymbol*> byPath;
+    auto enclosingChainOf = [&](TypeSymbol* t) {
+        return enclosingTypeChain(byPath, t);
+    };
     auto checkTargets = [&](const std::vector<ast::GenericConstraint>& gcs,
                             const std::vector<std::string_view>& ownParams,
+                            const std::vector<TypeSymbol*>& enclosingChain,
+                            std::string_view nestedTypeName,
                             SourceLocation declLoc) {
         std::unordered_set<std::string> reported;
         for (const auto& gc : gcs) {
@@ -2916,8 +2950,41 @@ void Resolver::checkGenericConstraintTargets() {
             if (std::find(ownParams.begin(), ownParams.end(), gc.typeParam) !=
                 ownParams.end())
                 continue;
+            // The enclosing chain's parameter names (§11.6): the name of one
+            // of them is FOUND — at the enclosing type's link of the §2.7
+            // *Through nesting* chain — and is out of scope in this
+            // declaration, so the error is §11.6's, not an unresolved name.
+            //
+            // The link that holds it is the one that DECLARES it, which is
+            // not always the IMMEDIATE enclosing type: in `class Outer<T> {
+            // class Inner<U> { class Deep where T: class } }` the clause
+            // names `Outer`'s `T`, and `Inner` declares none. The message
+            // names the type that declares the parameter, so the reader is
+            // told whose parameter it is.
+            const TypeSymbol* owner =
+                enclosingTypeDeclaringParam(enclosingChain, gc.typeParam);
             // one diagnostic per offending identifier
             if (!reported.insert(std::string(gc.typeParam)).second) continue;
+            if (owner) {
+                // The §11.6 diagnostic — the same sentence the FIELD site
+                // uses, naming the rule and the remedy. The enclosing type
+                // named is the one that DECLARES the parameter (§11.6: the
+                // parameter "is found at its type's link of §2.7's *Through
+                // nesting* chain"), which is the field site's own answer.
+                const std::string nested(nestedTypeName);
+                const std::string param(gc.typeParam);
+                ctx_.diagnostics().report(
+                    Severity::Error, declLoc,
+                    nestedTypeEnclosingParamMessage(
+                        nested, param,
+                        owner->arityEnclosingPath(),
+                        std::string("Declare `") + nested +
+                            "` as its own generic (`class " + nested +
+                            "<U>` and use `U` instead of `" + param +
+                            "`), or move `" + nested +
+                            "` to module scope"));
+                continue;
+            }
             ctx_.diagnostics().report(
                 Severity::Error, declLoc,
                 "unresolved type name `" + std::string(gc.typeParam) + "`");
@@ -2926,6 +2993,9 @@ void Resolver::checkGenericConstraintTargets() {
 
     // Types — module-level and nested, at every depth (§11.6's one walk).
     forEachTypeAndNested([&](TypeSymbol* t) {
+        // The chain table is filled as the walk goes (the walk is PRE-ORDER,
+        // so every ancestor is in the table before the type that needs it).
+        byPath[t->arityEnclosingPath()] = t;
         // SEAM-ACCESSOR: `t` is drawn from `forEachTypeAndNested` (#3574),
         // which walks only this module's own declaration tree — never an
         // imported symbol (#3152). A clause of an IMPORTED type was checked
@@ -2935,7 +3005,8 @@ void Resolver::checkGenericConstraintTargets() {
         if (!td) return;
         std::vector<std::string_view> ownParams;
         for (const auto& gp : td->genericParams) ownParams.push_back(gp.name);
-        checkTargets(td->genericConstraints, ownParams, td->span.begin);
+        checkTargets(td->genericConstraints, ownParams, enclosingChainOf(t),
+                     t->name, td->span.begin);
     });
 
     // Type aliases (§27.8): the alias's own parameters, and only those.
@@ -2946,7 +3017,10 @@ void Resolver::checkGenericConstraintTargets() {
         if (!ad) continue;
         std::vector<std::string_view> ownParams;
         for (const auto& gp : ad->genericParams) ownParams.push_back(gp.name);
-        checkTargets(ad->genericConstraints, ownParams, ad->span.begin);
+        // A type alias is a MODULE-LEVEL declaration (§27.8) — it has no
+        // enclosing type, so the chain is empty and every clause that names
+        // a parameter of its own is fine.
+        checkTargets(ad->genericConstraints, ownParams, {}, "", ad->span.begin);
     }
 }
 

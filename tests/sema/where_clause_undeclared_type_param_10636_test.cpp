@@ -114,6 +114,12 @@ BEZEL_TEST(where_clause_undeclared_type_param_10636,
 // member signatures and bodies, and those of the types nested in it." So a
 // nested type's `where` clause naming the enclosing type's parameter names
 // nothing there either — and the base accepted it, dropping the constraint.
+//
+// The refusal is §11.6's, and it NAMES the rule (fix #10702): the clause
+// site used to say "unresolved type name `E`" — a name that IS resolved (to
+// the enclosing type's parameter, which is then out of scope there) — and
+// named no rule. The row's VERDICT is unchanged (the declaration is still
+// refused, with exactly one message); its EXPECTED TEXT is §11.6's sentence.
 BEZEL_TEST(where_clause_undeclared_type_param_10636,
            nested_type_where_clause_naming_enclosing_param_rejected) {
     BEZEL_EXPECT_EQ(
@@ -123,6 +129,7 @@ BEZEL_TEST(where_clause_undeclared_type_param_10636,
                                "end Inner; "
                                "end Outer; ") +
                        kMain,
-                   "unresolved type name `E`"),
+                   "nested type `Inner` references type parameter `E` of its "
+                   "enclosing type `Outer.1`"),
         1);
 }

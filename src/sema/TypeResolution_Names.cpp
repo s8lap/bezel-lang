@@ -15,6 +15,7 @@
 #include "sema/FieldSymbolAccessors.hpp"  // fieldDeclTypeOf — fix #5082 (§14.6, v0.307)
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/MemberSignatureKey.hpp"
+#include "sema/NestedTypeScope.hpp"  // fix #10702: the §11.6 diagnostic, shared with the `where` clause site
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/QualifiedTypeArity.hpp"  // fix #10485: §2.2's arity selection among a module's
@@ -5716,37 +5717,53 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     }
                 }
                 if (!isOwnParam) {
-                    // Walk the scope chain to find the owning type for the
-                    // diagnostic. `scope->names` carries generic-param
-                    // markers as nullptr; the scope that owns the marker is
-                    // the type whose body introduced it. We don't have a
-                    // direct scope→type mapping, so we approximate: the
-                    // enclosing type's name is `currentOuterType_->enclosingTypePath`,
-                    // which is populated for both local and imported types
-                    // (#3529 §2.8.3 rule 3). That path is the LAST segment
-                    // of the dotted nesting chain (the immediate parent
-                    // type), which is where the binding lives for the
-                    // common single-level nesting case. Multi-level
-                    // nesting (`A.B.C` referencing `A`'s T) is named by the
-                    // same path: it's still the immediate parent that owns
-                    // the binding we walked through.
+                    // The scope chain carries the generic-param markers as
+                    // nullptr, but there is no scope→type mapping — so the
+                    // OWNING type is found by walking the §2.7 *Through
+                    // nesting* chain of §11.6's rule, the same walk the
+                    // `where` clause site of that rule walks
+                    // (src/sema/NestedTypeScope.hpp).
+                    //
+                    // fix #10702 (§11.6 / §14.1, v0.376): the §11.6
+                    // diagnostic is ONE sentence, shared with the `where`
+                    // clause site (src/sema/NestedTypeScope.hpp) — the same
+                    // rule, refused the same way, says the same thing. The
+                    // remedy names the ACTUAL nested type and the ACTUAL
+                    // parameter (it used to name `Tag` and `T` whatever the
+                    // declaration was, so the advice did not fit the code it
+                    // was attached to).
+                    //
+                    // The enclosing type named is the one that DECLARES the
+                    // parameter — not always the IMMEDIATE enclosing type:
+                    // §11.6 finds the parameter "at its type's link of
+                    // §2.7's *Through nesting* chain (rule 1)", and in
+                    // `class Outer<T> { class Inner<U> { class Deep { _x:
+                    // T } } }` the link that holds `T` is `Outer`'s, not
+                    // `Inner`'s. The chain and the lookup of the declaring
+                    // link are the tree's shared ones (the same ones the
+                    // `where` clause site of this rule walks), so the two
+                    // sites cannot disagree about whose parameter it is.
+                    const TypeSymbol* owner = enclosingTypeDeclaringParam(
+                        enclosingTypeChain(typePathMap(ctx_.module()),
+                                           currentOuterType_),
+                        first);
+                    const std::string ownerPath =
+                        owner ? owner->arityEnclosingPath()
+                              : currentOuterType_->enclosingTypePath;
+                    const std::string nestedName(currentOuterType_->name);
+                    const std::string paramName(first);
                     ctx_.diagnostics().report(
                         Severity::Error, t.span.begin,
-                        std::string("nested type `") +
-                            std::string(currentOuterType_->name) +
-                            "` references type parameter `" +
-                            std::string(first) +
-                            "` of its enclosing type `" +
-                            std::string(
-                                currentOuterType_->enclosingTypePath) +
-                            "` \xe2\x80\x94 a nested type may not use "
-                            "the enclosing type's type parameters "
-                            "(\xc2\xa7""11.6 / \xc2\xa7""14.1, v0.314). "
-                            "Declare `Tag` as its own generic "
-                            "(`class Tag<U>` and use `U` instead of `T`), "
-                            "move `Tag` to module scope, or make the "
-                            "enclosing class carry the field instead "
-                            "of the nested type");
+                        nestedTypeEnclosingParamMessage(
+                            nestedName, paramName,
+                            ownerPath,
+                            std::string("Declare `") + nestedName +
+                                "` as its own generic (`class " + nestedName +
+                                "<U>` and use `U` instead of `" + paramName +
+                                "`), move `" + nestedName +
+                                "` to module scope, or make the enclosing "
+                                "class carry the field instead of the nested "
+                                "type"));
                     ref.kind = TypeRef::Kind::Error;
                     return;
                 }
