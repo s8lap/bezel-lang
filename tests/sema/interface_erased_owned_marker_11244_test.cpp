@@ -251,3 +251,50 @@ BEZEL_TEST(interface_erased_owned_marker_11244,
                             "App11244");
     ranWith(r, "1\n");
 }
+
+// `Object` is the root CLASS (§8.1), so §36.2 keeps the marker there: an
+// implementation that repeats it is valid, and one that drops it would keep a
+// borrow of a value the caller hands over.
+BEZEL_TEST(interface_erased_owned_marker_11244,
+           at_the_root_class_the_marker_stays_spec_36_2) {
+    const auto program = [](const std::string& slots) {
+        return "module M; "
+               "public class Dog "
+               "  public N: int; "
+               "  public constructor(n: int) N := n; end constructor; "
+               "end Dog; "
+               "public interface I<T> "
+               "  method Mk(): owned T; "
+               "  method Put(owned x: T); "
+               "end I; "
+               "public class G: I<Object> "
+               "  public constructor() end constructor; " + slots +
+               "end G; "
+               "public class Program "
+               "  public static method Main(): int "
+               "    using var g := new G(); "
+               "    var i: I<Object> := g; "
+               "    var n := 0; "
+               "    for var k in 0..<200 do "
+               "      using var o := i.Mk(); "
+               "      if o is Dog then n := n + 1; end if; "
+               "      i.Put(new Dog(k)); "
+               "    end for; "
+               "    Console.WriteLine(n); "
+               "    return 0; "
+               "  end Main; "
+               "end Program;";
+    };
+    auto kept = runAotChecked(
+        program("  public method Mk(): owned Object => new Dog(4); "
+                "  public method Put(owned x: Object) end Put; "));
+    ranWith(kept, "200\n");
+    assertNoLeak(kept);
+    const auto dropped = runAot(
+        program("  public method Mk(): owned Object => new Dog(4); "
+                "  public method Put(x: Object) end Put; "));
+    BEZEL_EXPECT_TRUE(
+        diagnosticText(dropped).find("method `Put` does not match interface "
+                                     "member `Put`'s parameter modifier") !=
+        std::string::npos);
+}

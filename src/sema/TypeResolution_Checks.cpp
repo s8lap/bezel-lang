@@ -66,6 +66,14 @@ bool refusedCircularInheritance(const DiagnosticEngine& diags) {
 // (mirroring ExprTypecheck_Calls.cpp's ownedMarkerErasedAtSubstitutedType,
 // same reasoning) so the two layers do not share mutable state; the
 // classification is deliberately identical.
+// `Object` is the root CLASS (§8.1): at an `Object` type argument the marker
+// of an interface slot keeps its meaning (§36.2 clause 3), so an
+// implementation repeats it.
+static bool isObjectRootClass(const TypeRef* t) {
+    return t && t->kind == TypeRef::Kind::Primitive &&
+           t->primitive == PrimitiveType::Object;
+}
+
 static bool ownedMarkerErasedAtSubstitutedType(const TypeRef* t) {
     if (!t) return false;
     switch (t->kind) {
@@ -13062,7 +13070,7 @@ void Resolver::checkAbstractImplementations() {
                                                     : ip->resolvedDeclType;
                         if (it) {
                             const TypeRef* itSub = substTypeRef(it, obl.subst);
-                            if (itSub != it &&
+                            if (itSub != it && !isObjectRootClass(itSub) &&
                                 ownedMarkerErasedAtSubstitutedType(itSub))
                                 imMod = (imMod == "out owned") ? "out" : "";
                         }
@@ -13224,7 +13232,7 @@ void Resolver::checkAbstractImplementations() {
                     // the STATIC arm's `subst` and this one agree.
                     const TypeRef* irtSub =
                         substGenericArg(imRetRef, obl.subst);
-                    if (irtSub != imRetRef &&
+                    if (irtSub != imRetRef && !isObjectRootClass(irtSub) &&
                         ownedMarkerErasedAtSubstitutedType(irtSub))
                         effImRetOwned = false;
                 }
