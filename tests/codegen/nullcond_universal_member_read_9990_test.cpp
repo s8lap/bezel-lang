@@ -19,7 +19,9 @@
 // ── THE FIX ────────────────────────────────────────────────────────────────
 //
 // The `?.` resolver types the READ of `ToString` / `GetType` as the `.`
-// spelling does, lifted to nullable per §7.5 (`string?` / `Type?`). The CALL
+// spelling does, lifted to nullable per §7.5. Since #10910 `x.ToString` without
+// parentheses is a reference to the method (§27.6), so the read is a
+// `(() -> string)?`, and `x?.GetType` stays `Type?`. The CALL
 // spelling (`q?.ToString()`) is typeCall's and is unchanged. The admitting
 // shapes (`q?.ToString()` into `string?`, `?? ""`, chains, `?.GetHashCode()`,
 // `?.Equals(x)`) are pinned by the conformance-corpus candidates, not here.
@@ -71,8 +73,8 @@ BEZEL_TEST(codegen_nullcond_universal_member_read_9990,
         "end Program;\n";
     BEZEL_EXPECT_TRUE(hasErrorAtLine(
         program,
-        "the initializer for `s2` is nullable but the target type is "
-        "non-nullable (\xC2\xA7""7)",
+        "the initializer for `s2` has a type that is not implicitly "
+        "convertible to the target type (\xC2\xA7""5.1)",
         11));
 }
 
@@ -94,8 +96,8 @@ BEZEL_TEST(codegen_nullcond_universal_member_read_9990,
         "end Program;\n";
     BEZEL_EXPECT_TRUE(hasErrorAtLine(
         program,
-        "the initializer for `m` is nullable but the target type is "
-        "non-nullable (\xC2\xA7""7)",
+        "the initializer for `m` has a type that is not implicitly "
+        "convertible to the target type (\xC2\xA7""5.1)",
         6));
 }
 
