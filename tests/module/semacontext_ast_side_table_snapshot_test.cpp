@@ -507,6 +507,14 @@ const Entry kAstKeyedTables[] = {
      "The two companion vectors (`typeQualifiedPropertyRefAst_`, "
      "`typeQualifiedPropertyRefTypes_`) are ownership storage, not "
      "AST-keyed tables."},
+    {"externCallBindings_",
+     "NOT CARRIED: the §22.5 binding of an `extern` call's named arguments "
+     "(#10640), read by codegen at the call. An importer does not see a "
+     "dependency's `extern` declaration, so it never types such a call in a "
+     "re-parsed body: the method that contains the call runs as the "
+     "dependency compiled it, and in a constructor the call does not lower "
+     "(#2961). Measured at a plain method, a generic method and a method of "
+     "a generic class with the arguments out of order"},
     {"builtinCallBindings_",
      "NOT carried. fix #3423 (§22.5, v0.283): the named-argument binding "
      "permutation for builtin calls is published by `checkBuiltinNamedArgs` "
