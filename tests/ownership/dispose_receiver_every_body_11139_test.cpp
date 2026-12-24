@@ -415,3 +415,101 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
              {"move", make("Take(move r);"), "cannot `move`" + slot}}),
         "");
 }
+
+// #11135: §28.10 — "No `Dispose()` is called, because the value is not owned by
+// this scope". The base disposed the owner's collection at the end of the
+// getter or of the lambda, so the second read crashed.
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           using_var_over_a_borrow_in_a_getter_block_disposes_nothing_spec_28_10) {
+    const std::string x =
+        "public class R "
+        "  public static method Run(f: () -> int): int => f(); "
+        "end R; "
+        "public class X "
+        "  public H: C; "
+        "  public constructor(h: C) this.H := h; end constructor; "
+        "  public property Field: int get => do "
+        "    using var z := this.H.L; return z.Count; end; end Field; "
+        "  public property Named: int get => do "
+        "    var y := this.H.L; using var z := y; return z.Count; "
+        "  end; end Named; "
+        "  public property Joined: int get => do "
+        "    using var z := (if this.H.F.Id = 7 then this.H.L else this.H.L); "
+        "    return z.Count; end; end Joined; "
+        "  public method Lambda(): int => R.Run(lambda() => do "
+        "    using var z := this.H.L; return z.Count; end); "
+        "end X; ";
+    std::string bad;
+    for (const std::string read : {"Field", "Named", "Joined", "Lambda()"}) {
+        const std::string line = "Console.WriteLine(x." + read + "); ";
+        const auto r = runAotChecked(
+            program(x, "using var x := new X(c); " + line + line));
+        if (r.exitCode != 0 || r.stdoutText != "1\n1\ndrop\ndrop\n")
+            bad += read + " -> " + whyNotRefused(r, "?") + r.stdoutText +
+                   "; ";
+    }
+    BEZEL_EXPECT_EQ(shown(bad), "");
+}
+
+// #11135, a control: §37.8 — a box is runtime-managed. The scope end of the
+// `using var` is what frees a box that a call made (§8.6), although the call
+// lends by its type. It also frees the box in a plain `Array`, which frees none.
+// Red when the flag follows `valueOwnership` alone: each read then leaks its
+// boxes.
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           using_var_frees_the_box_a_call_made_in_a_getter_block_spec_37_8) {
+    const std::string reads =
+        "using var a: IShape := this.Mq(); "
+        "using var b: IShape := this.Mn()!!; "
+        "using var d: IShape? := (this.Mq() as IShape); "
+        "using var e: IShape := (if k = 1 then this.Mq() else this.Mq()); "
+        "using var l: Array<IShape> := [this.Q]; "
+        "using var g: IShape := l[0]; "
+        "return a.Area() + b.Area() + e.Area() + g.Area(); ";
+    const std::string x =
+        "public interface IShape method Area(): int; end IShape; "
+        "public record Sq(S: int): IShape "
+        "  public method Area(): int => S * S; "
+        "end Sq; "
+        "public class R "
+        "  public static method Run(f: () -> int): int => f(); "
+        "end R; "
+        "public class X "
+        "  public Q: Sq := new Sq(2); "
+        "  public method Mq(): IShape => this.Q; "
+        "  public method Mn(): IShape? => this.Q; "
+        "  public property Getter: int get => do var k := 1; " +
+        reads +
+        "  end; end Getter; "
+        "  public method Lambda(k: int): int => R.Run(lambda() => do " +
+        reads +
+        "  end); "
+        "end X; ";
+    const auto r = runAotChecked(
+        program(x, "using var x := new X(); var total := 0; "
+                   "for var i in 1..200 do "
+                   "  total := total + x.Getter + x.Lambda(1); "
+                   "end for; Console.WriteLine(total); "));
+    BEZEL_EXPECT_EQ(shown(whyNotRefused(r, "?")), "accepted");
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "6400\ndrop\ndrop\n");
+}
+
+// #11135: §36.4 — a join of owned arms is owned, whatever form each arm has, so
+// the `using var` disposes it. The base leaked it.
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           using_var_over_a_join_of_owned_arms_disposes_it_spec_36_4) {
+    const auto r = runAotChecked(
+        program("public class X "
+                "  public static method Make(): owned OwningArray<I> => "
+                "    [new I()]; "
+                "  public static method Block(n: int): int "
+                "    using var z := (if n = 1 then (var w := 1; X.Make()) "
+                "                    else X.Make()); "
+                "    return z.Count; end Block; "
+                "end X; ",
+                "Console.WriteLine(X.Block(1)); "));
+    BEZEL_EXPECT_EQ(shown(whyNotRefused(r, "?")), "accepted");
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "drop\n1\ndrop\ndrop\n");
+}

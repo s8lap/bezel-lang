@@ -16271,6 +16271,11 @@ void MethodOwnership::scanFieldReadArgsInStmt(const ast::Stmt& s) {
     };
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         ex(ld->initializer);
+        // §37.4 (#11135): no dataflow reaches a getter's block body, or a
+        // lambda outside a method's, so a `using var` there is told here that
+        // its initializer lends and its scope end disposes nothing.
+        if (ld->isUsing && usingVarViewsBorrow(*ld))
+            const_cast<ast::LocalDecl*>(ld)->usingVarSourceIsBorrow = true;
         return;
     }
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
@@ -33478,18 +33483,9 @@ void MethodOwnership::annotateSuspendLocals(const flow::CFG& cfg) {
         // `LocalDecl` carries `isAwaitUsing`; `LocalConstDecl` has no such
         // field and §21.1's `const` is never `using`), so a `const` local is
         // never an await-using site; a `const` as the pin's SOURCE is read
-        // through the IdentifierExpr arm below, independent of its decl kind.
+        // as an identifier, independent of its decl kind.
         const auto* ld = dynamic_cast<const ast::LocalDecl*>(n);
-        if (!ld || !ld->isAwaitUsing || !ld->initializer ||
-            ld->initializerHasOwnedMarker)
-            return false;
-        const ast::Expr* init = ld->initializer.get();
-        while (const auto* bang =
-                   dynamic_cast<const ast::PostfixBangExpr*>(init))
-            init = bang->operand.get();
-        if (!init) return false;
-        if (dynamic_cast<const ast::IdentifierExpr*>(init)) return true;
-        return usingVarInitIsRecognizedBorrow(*init);
+        return ld && ld->isAwaitUsing && usingVarViewsBorrow(*ld);
     };
     auto blockSuspends = [&](const flow::CFGBlock* b) {
         for (const ast::Node* n : b->awaitSites)

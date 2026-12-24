@@ -8206,6 +8206,48 @@ ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
     return ValueOwnership::Unknown;
 }
 
+bool MethodOwnership::usingVarViewsBorrow(const ast::LocalDecl& ld) {
+    // Only a class implements `IAsyncDisposable` (§37.9), so an `await using`
+    // takes no box.
+    return ld.initializer && !ld.initializerHasOwnedMarker &&
+           valueOwnership(*ld.initializer) == ValueOwnership::Borrowed &&
+           (ld.isAwaitUsing || !mayBeNewBox(*ld.initializer));
+}
+
+// See the header.
+bool MethodOwnership::mayBeNewBox(const ast::Expr& e) {
+    bool found = false;
+    forEachValueArm(e, [&](const ast::Expr& arm) {
+        const ast::Expr& value = *lookThroughForceUnwrap(&arm);
+        const sema::TypeRef* const type = ctx_.exprType(value);
+        const bool isObjectSlot = isObjectOrInterfaceSlotType(type);
+        const char* moveOnlyKind = nullptr;  // §8.6: it "cannot be boxed"
+        const auto* const cast = dynamic_cast<const ast::TypeTestExpr*>(&value);
+        const auto* const slot = dynamic_cast<const ast::IndexExpr*>(&value);
+        if (dynamic_cast<const ast::NullLiteralExpr*>(&value) ||
+            dynamic_cast<const ast::ThrowExpr*>(&value) ||
+            (!isObjectSlot && (isClassOrInterfaceResult(type) ||
+                               isCollectionTypeHead(typeRefHeadName(type)))) ||
+            common::isMoveOnlyValueType(type, ctx_, moveOnlyKind))
+            return;
+        if (&value != &arm)
+            found = found || mayBeNewBox(value);
+        else if (cast && cast->op == "as" && cast->operand)
+            found = found || mayBeNewBox(*cast->operand);
+        else
+            // A field or an element holds a box that its owner frees. A plain
+            // `Array` frees none, so a scope end is what frees its boxes.
+            found = found || !isObjectSlot ||
+                    !(dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(value)) ||
+                      (slot && slot->target &&
+                       typeRefHeadName(ctx_.exprType(*slot->target)) !=
+                           "Array" &&
+                       isCollectionTypeHead(
+                           typeRefHeadName(ctx_.exprType(*slot->target)))));
+    });
+    return found;
+}
+
 void MethodOwnership::forEachValueArm(
     const ast::Expr& value, const std::function<void(const ast::Expr&)>& fn) {
     const ast::Expr* x = lookThroughForceUnwrap(&value);
@@ -10928,6 +10970,10 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
             // was accepted. A move-only value binding is excluded: its
             // unmarked read moves and is an owned right-hand side (§28.10's
             // borrow paragraph; §15.3), never a pin. // per §17.8, §28.10
+            // #11135: producerState does not know every owned arm or body.
+            const bool valueIsOwned =
+                lo.state == OwnershipState::Owned ||
+                valueOwnership(*init) == ValueOwnership::Owned;
             const ast::IdentifierExpr* bangPinId = nullptr;
             if (dynamic_cast<const ast::PostfixBangExpr*>(init)) {
                 const ast::Expr* core = init;
@@ -11021,7 +11067,7 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 // into the #2072 funnel at landing: batch B added this branch
                 // inside the pre-funnel fork; here it is one more layered
                 // using-var decision over the unified state.]
-                if (lo.state != OwnershipState::Owned)
+                if (!valueIsOwned)
                     const_cast<ast::LocalDecl&>(ld).usingVarSourceIsBorrow = true;
             } else if (dynamic_cast<const ast::ConditionalExpr*>(init) ||
                        dynamic_cast<const ast::CaseExpr*>(init)) {
@@ -11030,8 +11076,7 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 // reads, which producerState does not report Borrowed over a
                 // move-only field (`(if c then h.F else h2.F)` over an owning
                 // choice disposed the selected field's payload twice).
-                if (lo.state != OwnershipState::Owned ||
-                    usingVarMeetArmsAreStorageReads(*init))
+                if (!valueIsOwned || usingVarMeetArmsAreStorageReads(*init))
                     const_cast<ast::LocalDecl&>(ld).usingVarSourceIsBorrow = true;
             } else if (dynamic_cast<const ast::BinaryExpr*>(init) &&
                        usingVarMeetArmsAreStorageReads(*init)) {

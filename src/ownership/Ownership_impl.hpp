@@ -7513,6 +7513,18 @@ private:
     //     reads — `h.G!`, `h?.F` — which read the same storage (#7688).
     bool usingVarInitIsRecognizedBorrow(const ast::Expr& init) const;
 
+    // §37.4: whether an unmarked `using var` is known to view a value that is
+    // not its own. (One over a named OWNED binding is rejected on its own
+    // ground, #7568.)
+    bool usingVarViewsBorrow(const ast::LocalDecl& ld);
+
+    // Whether `e` may be a box made for this read (§8.6). A box is
+    // runtime-managed (§37.8), but the generated code frees such a one only at
+    // the scope end of the `using var` that takes it. False only for what
+    // cannot be one: a value of a class type, and a field or an element, whose
+    // box has an owner.
+    bool mayBeNewBox(const ast::Expr& e);
+
     // fix #7688 (§28.10 / §17.8 / §7.5, v0.350): the STORAGE-READ core of a
     // `using var` initializer — `init` with its postfix `!` layers peeled,
     // when what remains is a member read (`recv.m` / `recv?.m`) or a bare
