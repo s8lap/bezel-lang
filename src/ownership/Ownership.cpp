@@ -16794,7 +16794,13 @@ void MethodOwnership::checkOneLambdaBodyEscapes(const ast::LambdaExpr& lam) {
     // locals and reject `lambda(): () -> int => lambda(): int => r.V();` over
     // a method-scope `using var r` — a program whose escape this pre-pass
     // cannot decide (issue 3702) and which was accepted before.
+    // narrow #10910 (§39.1, v0.376): "Invoking a function value yields a
+    // value carrying the invoked value's set" is not read at an invocation,
+    // so a reference a lambda returns leaves its receiver's scope unseen
+    // (`var mk := lambda() => c.Cancel; f := mk();`).
+    const std::string_view returned = "the value a lambda returns";
     if (lam.exprBody) {
+        checkBuiltinMethodReferenceOperand(lam.exprBody.get(), returned);
         checkClosureEscapesOnReturn(*lam.exprBody, EscapeScope::LambdaBody);
         // fix #4628 (§28.9 / §15.3): needs no `states_` / flow input (a pure
         // span-containment + type check), so it runs independent of the
@@ -16809,6 +16815,11 @@ void MethodOwnership::checkOneLambdaBodyEscapes(const ast::LambdaExpr& lam) {
     // "strictly encloses" comparison means the same thing here.
     collectLocalDepths(lam.stmts);
     seedLambdaBodyOwnedLocals(lam.stmts);
+    for (const auto& s : lam.stmts)
+        if (s)
+            scanReturnsIn(*s, [&](const ast::Expr& re) {
+                checkBuiltinMethodReferenceOperand(&re, returned);
+            });
     for (const auto& s : lam.stmts)
         if (s) scanCatchBorrowClosureReturns(*s);
     for (const auto& s : lam.stmts)

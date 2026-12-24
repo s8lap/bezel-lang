@@ -6907,6 +6907,16 @@ private:
     bool formTypeQualifiedPropertyRef(const ast::MemberAccessExpr& ma,
                                       TypeRef* recvTy);
 
+    // Types a lambda the compiler made, at the parameter types it was made
+    // for. What the enclosing site seeded for a lambda ARGUMENT is set aside.
+    void typeSynthesizedLambda(const ast::LambdaExpr& lam,
+                               std::vector<TypeRef*> paramTypes);
+
+    // §27.6 (#10910): gives `ref`, a reference to the method `member` of the
+    // built-in type of `target`, its symbol and formed type.
+    void formBuiltinMethodRef(const ast::Expr& ref, const ast::Expr* target,
+                              std::string_view member);
+
     // §27.6 (issue #4978, v0.307): the spec's no-target rule — "When no
     // target type is available (e.g., `var f := Math.Abs;` with no
     // annotation), the reference is ambiguous and the compiler reports an

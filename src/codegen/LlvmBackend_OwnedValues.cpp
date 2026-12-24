@@ -5912,8 +5912,7 @@ bool Emitter::isPlusOneClosureProducer(const ast::Expr* init) const {
             // predicate the `ncmref` arm reads
             // (`nullCondMethodRefReceiverOk`, LlvmBackend_NullCondMRef.hpp),
             // so the admission and the formation cannot drift.
-            if (symbol_queries::isStaticMethod(emit) || isExtensionMethod(emit))
-                return false;
+            if (symbol_queries::isStaticMethod(emit)) return false;
             return nullCondMethodRefReceiverOk(emit, resolveTypeParamRef(rt));
         }
         return propertyReadMintsClosureRef(init);

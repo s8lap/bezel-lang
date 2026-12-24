@@ -27,6 +27,7 @@
 #include "ast/Node.hpp"
 #include "common/BuiltinRegistry.hpp"
 #include "common/OwnershipFacts.hpp"  // §35.4/§35.5 (#2208): substitutedChoicePayloadType
+#include "sema/BuiltinMethodSymbols.hpp"
 #include "sema/ConstFold.hpp"
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeInstantiationSites.hpp"  // fix #10892: the generic TYPE's instantiation sites, published by the Resolver (§14.1 / §3.6 rule 2)
@@ -9865,6 +9866,188 @@ bool ExprTC::extensionRefIsUnbound(const ast::MemberAccessExpr& ma) {
     return false;
 }
 
+void ExprTC::typeSynthesizedLambda(const ast::LambdaExpr& lam,
+                                   std::vector<TypeRef*> paramTypes) {
+    TypeRef* savedParamType = pendingLambdaParamType_;
+    std::vector<TypeRef*> savedParamTypes = std::move(pendingLambdaParamTypes_);
+    TypeRef* savedRetHint = pendingLambdaReturnType_;
+    TypeRef* savedTargetRet = pendingLambdaTargetReturn_;
+    const bool savedTargetRetOwned = pendingLambdaTargetReturnOwned_;
+    const bool savedTargetAmbiguous = pendingLambdaTargetAmbiguous_;
+    const bool savedArgContext = pendingLambdaArgContext_;
+    pendingLambdaParamType_ = nullptr;
+    pendingLambdaParamTypes_ = std::move(paramTypes);
+    pendingLambdaReturnType_ = nullptr;
+    pendingLambdaTargetReturn_ = nullptr;
+    pendingLambdaTargetReturnOwned_ = false;
+    pendingLambdaTargetAmbiguous_ = false;
+    pendingLambdaArgContext_ = false;
+    visitExpr(lam);
+    pendingLambdaParamType_ = savedParamType;
+    pendingLambdaParamTypes_ = std::move(savedParamTypes);
+    pendingLambdaReturnType_ = savedRetHint;
+    pendingLambdaTargetReturn_ = savedTargetRet;
+    pendingLambdaTargetReturnOwned_ = savedTargetRetOwned;
+    pendingLambdaTargetAmbiguous_ = savedTargetAmbiguous;
+    pendingLambdaArgContext_ = savedArgContext;
+}
+
+// §27.6: "Method references work for static methods, instance methods ...". A
+// method of a built-in type has no MethodSymbol in the program, so nothing gave
+// `cts.Cancel` a type and codegen lowered the reference to nothing (#10910).
+// The reference is given the symbol of the stdlib's own declaration, as an
+// access to a user method is given its declaration's; overload selection (§22.6
+// by the target), the §5.1 formation check and the ownership rules then read
+// it. Its code is the call itself: each overload carries
+// `lambda(r, p...) => r.M(p...)`, which codegen runs on the bound receiver.
+void ExprTC::formBuiltinMethodRef(const ast::Expr& ref, const ast::Expr* target,
+                                  std::string_view member) {
+    if (!target) return;
+    auto denote = [&](MethodSymbol* ms) {
+        ctx_.setExprSymbol(&ref, ms);
+        TypeRef* formed = buildMethodRefType(ms, target);
+        // §7.5: the result of `x?.M` is nullable.
+        formed->nullable = !dynamic_cast<const ast::MemberAccessExpr*>(&ref);
+        ctx_.setExprType(&ref, formed);
+    };
+    if (Symbol* known = ctx_.exprSymbol(ref)) {
+        // A second visit (an argument of a LINQ operator is typed again at the
+        // element type) resolved the member anew and typed it as a call of it.
+        if (auto* ms = dynamic_cast<MethodSymbol*>(known);
+            ms && ms->builtinAdapter)
+            denote(ms);
+        return;
+    }
+    // The read of a member no rule knows can carry the type of a CALL of it.
+    if (const TypeRef* t = ctx_.exprType(ref);
+        t && t->kind == TypeRef::Kind::Function)
+        return;
+    TypeRef* recv = ctx_.exprType(*target);
+    if (!recv) return;
+    // One receiver type for the two forms a built-in class has: the stub a call
+    // or a factory gives (`Encoding.UTF8`) and the name written in a program.
+    // Codegen lowers a parameter by the name. A value type's stub is kept: it
+    // is the identity of the type (`Range<T>`, §9.8).
+    const bool stub = recv->kind == TypeRef::Kind::Named &&
+                      recv->declaration &&
+                      !recv->declaration->isValueBuiltin &&
+                      !isUserDeclaredTypeSym(recv->declaration);
+    if (recv->nullable || stub) {
+        auto* plain = ctx_.makeTypeRef();
+        *plain = *recv;
+        plain->nullable = false;
+        if (stub) {
+            plain->declaration = nullptr;
+            if (plain->headName().empty())
+                plain->importedName = recv->declaration->name;
+        }
+        recv = plain;
+    }
+    if ((member == "Dispose" || member == "DisposeAsync") &&
+        !isUserDeclaredTypeSym(recv->declaration)) {
+        // §8.7: every class type has a `Dispose`; a value type has none. Only
+        // a type that declares `DisposeAsync` has that one (§37.9).
+        const TypeSymbol* type = builtinMethods(ctx_, recv);
+        if (!type ||
+            (member == "DisposeAsync" &&
+             std::none_of(type->members.begin(), type->members.end(),
+                          [&](const Symbol* m) { return m->name == member; })))
+            return;
+        if (type->kind != ast::TypeDeclKind::Class)
+            ctx_.diagnostics().report(
+                Severity::Error, ref.span.begin,
+                "a value type has no member `Dispose` (\xC2\xA7""8.7)");
+        else
+            ctx_.diagnostics().report(
+                Severity::Error, ref.span.begin,
+                "a method reference to `" + std::string(member) +
+                    "` is a compile error (\xC2\xA7""27.6): it would dispose "
+                    "the receiver through a borrow; write the call `." +
+                    std::string(member) +
+                    "();`, the discard `_ := x;`, or a lambda that disposes an "
+                    "`owned` parameter");
+        return;
+    }
+    const TypeSymbol* type = builtinMethods(ctx_, recv);
+    if (!type) return;
+    MethodSymbol* named = nullptr;
+    for (Symbol* m : type->members) {
+        auto* ms = static_cast<MethodSymbol*>(m);
+        if (ms->name != member) continue;
+        // A span is a borrow of its source (stdlib §3.3, §4.14), and no
+        // ownership walker follows it through a function value: the reference
+        // could be called after the source is gone.
+        if (isSpanFamilyTypeRef(recv) ||
+            isSpanFamilyTypeRef(ctx_.importedReturnType(ms))) {
+            ctx_.diagnostics().report(
+                Severity::Error, ref.span.begin,
+                "a method reference to `" + std::string(member) +
+                    "`, whose receiver or result is a span, is not yet "
+                    "supported (#10910); call the method instead "
+                    "(\xC2\xA7""27.6)");
+            return;
+        }
+        if (!named) named = ms;
+        if (ms->builtinAdapter) continue;
+        // No name a program can spell, so none is captured or shadowed.
+        static constexpr std::string_view kNames[] = {
+            "this$recv", "arg$0", "arg$1", "arg$2", "arg$3"};
+        auto read = [&](std::string_view name) {
+            auto id = std::make_unique<ast::IdentifierExpr>();
+            id->span = ref.span;
+            id->name = name;
+            return id;
+        };
+        auto lam = std::make_unique<ast::LambdaExpr>();
+        lam->span = ref.span;
+        auto call = std::make_unique<ast::CallExpr>();
+        call->span = ref.span;
+        auto callee = std::make_unique<ast::MemberAccessExpr>();
+        callee->span = ref.span;
+        callee->target = read(kNames[0]);
+        callee->member = ms->name;
+        call->callee = std::move(callee);
+        std::vector<TypeRef*> types{recv};
+        lam->params.emplace_back();
+        lam->params.back().name = kNames[0];
+        lam->params.back().loc = ref.span.begin;
+        for (std::size_t i = 0; i < ms->params.size(); ++i) {
+            auto* ps = static_cast<ParameterSymbol*>(ms->params[i]);
+            types.push_back(ps->resolvedDeclType);
+            lam->params.emplace_back();
+            lam->params.back().name = kNames[i + 1];
+            lam->params.back().modifier = ps->modifier;
+            lam->params.back().loc = ref.span.begin;
+            ast::CallArgument arg;
+            arg.value = read(kNames[i + 1]);
+            if (ps->modifier == "owned") {
+                auto mv = std::make_unique<ast::UnaryExpr>();
+                mv->span = ref.span;
+                mv->op = "move";
+                mv->operand = std::move(arg.value);
+                arg.value = std::move(mv);
+            } else if (ps->modifier != "scoped") {
+                arg.modifier = ps->modifier;
+            }
+            call->args.push_back(std::move(arg));
+        }
+        lam->exprBody = std::move(call);
+        ms->builtinAdapter = lam.get();
+        typeSynthesizedLambda(*lam, std::move(types));
+        // The declaration gives the result; sema leaves some calls of a
+        // built-in method untyped (`Subscribe` through an event face).
+        if (TypeRef* fn = ctx_.exprType(*lam);
+            fn && fn->kind == TypeRef::Kind::Function) {
+            fn->funcReturn = ctx_.importedReturnType(ms);
+            fn->funcReturnOwned = ctx_.importedReturnOwned(ms);
+            if (!ctx_.exprType(*lam->exprBody))
+                ctx_.setExprType(lam->exprBody.get(), fn->funcReturn);
+        }
+        ctx_.ownSyntheticLambda(std::move(lam));
+    }
+    if (named) denote(named);
+}
+
 // fix #9811 (§27.6 / §26.5 rule 2, v0.360): form the TYPE-QUALIFIED reference
 // `T.P` over the INSTANCE property `P` of the receiver type `recvTy`.
 //
@@ -9926,30 +10109,7 @@ bool ExprTC::formTypeQualifiedPropertyRef(const ast::MemberAccessExpr& ma,
         lam = nl.get();
         ctx_.setTypeQualifiedPropertyRef(&ma, std::move(nl));
     }
-    // The getter's parameter is the receiver; nothing the enclosing site
-    // seeded for a lambda ARGUMENT applies to this synthesized one.
-    TypeRef* savedParamType = pendingLambdaParamType_;
-    std::vector<TypeRef*> savedParamTypes = std::move(pendingLambdaParamTypes_);
-    TypeRef* savedRetHint = pendingLambdaReturnType_;
-    TypeRef* savedTargetRet = pendingLambdaTargetReturn_;
-    const bool savedTargetRetOwned = pendingLambdaTargetReturnOwned_;
-    const bool savedTargetAmbiguous = pendingLambdaTargetAmbiguous_;
-    const bool savedArgContext = pendingLambdaArgContext_;
-    pendingLambdaParamType_ = nullptr;
-    pendingLambdaParamTypes_ = {recvTy};
-    pendingLambdaReturnType_ = nullptr;
-    pendingLambdaTargetReturn_ = nullptr;
-    pendingLambdaTargetReturnOwned_ = false;
-    pendingLambdaTargetAmbiguous_ = false;
-    pendingLambdaArgContext_ = false;
-    visitExpr(*lam);
-    pendingLambdaParamType_ = savedParamType;
-    pendingLambdaParamTypes_ = std::move(savedParamTypes);
-    pendingLambdaReturnType_ = savedRetHint;
-    pendingLambdaTargetReturn_ = savedTargetRet;
-    pendingLambdaTargetReturnOwned_ = savedTargetRetOwned;
-    pendingLambdaTargetAmbiguous_ = savedTargetAmbiguous;
-    pendingLambdaArgContext_ = savedArgContext;
+    typeSynthesizedLambda(*lam, {recvTy});
     TypeRef* fnTy = ctx_.exprType(*lam);
     const TypeRef* propTy =
         lam->exprBody ? ctx_.exprType(*lam->exprBody) : nullptr;
@@ -10104,7 +10264,8 @@ ExprTC::selectMethodRefOverload(const ast::Expr* fromExpr,
     // reported as a tie and the reference was refused.
     const std::size_t arity = target->funcParams.size();
     auto reportTieAtSelectedArity = [&](std::size_t n) {
-        if (!ms->extensionDecl) return;
+        // A built-in member is not looked up among the extension blocks.
+        if (!ms->extensionDecl || ms->builtinAdapter) return;
         const TypeRef* recv = methodRefReceiverType(ctx_, fromExpr);
         if (!recv) return;
         // Is the rule-4 tie REAL at this arity? The lookup answers that
@@ -10358,7 +10519,9 @@ bool ExprTC::reportUncalledOverloadedMethodRef(const ast::Expr* initExpr,
         // member regardless of arity — so a tie between blocks whose members
         // have DIFFERENT arities was reported as a tie, and a tie at an arity
         // the target does not select was reported too.
-        const TypeRef* recv = methodRefReceiverType(ctx_, initExpr);
+        const TypeRef* recv = ms->builtinAdapter
+                                  ? nullptr
+                                  : methodRefReceiverType(ctx_, initExpr);
         if (recv) {
             std::vector<std::size_t> arities;
             for (MethodSymbol* ov : overloads) {

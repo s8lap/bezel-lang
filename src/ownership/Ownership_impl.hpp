@@ -1617,6 +1617,18 @@ public:
     // carries), not the binding — so its source set is not the binding's.
     // // per §27.6, §28.3.8, §9.4, v0.361
     bool methodReferenceReceiverIsValueShaped(const ast::Expr& value) const;
+    // narrow #10910 (§27.6, §36.1, v0.376): refuses a reference to a BUILT-IN
+    // type's method whose by-reference receiver is read through a local that
+    // views a built-in class without owning it. This pass records no source
+    // for such a view, so the reference would carry none. Called for every
+    // member read `checkRead` walks.
+    void checkBuiltinMethodReferenceReceiver(const ast::Expr& ref);
+    // narrow #10910 (§27.6, §39.1, v0.376): refuses such a reference as the
+    // value of an arm of a conditional or `case` expression or as an element
+    // of a collection literal (`position` names which), through which no
+    // borrow source is read.
+    void checkBuiltinMethodReferenceOperand(const ast::Expr* value,
+                                            std::string_view position);
     // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §9.4, v0.361): the
     // capture a bound method reference contributes, and whether it is the
     // enclosing RECEIVER (the bare method group, or a reference over `this`)

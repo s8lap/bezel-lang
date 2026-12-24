@@ -1130,13 +1130,12 @@ end Program;
 }
 
 // A BUILT-IN method named WITHOUT a call as the continuation
-// (`a?.Name.ToUpper`). Sema types the bare built-in name as the method's
-// RESULT (the `.` spelling's own hole — `var f := a.Name.ToUpper;` compiles
-// and the program dies with SIGSEGV), so the chain would promise a `string?`
-// it has no value for: the first fix compiled it and `f` read `null` over a
-// NON-null `a`. The chain refuses it, by name.
+// (`a?.Name.ToUpper`): "a suffix to the right of a `?.` is typed at the value
+// it meets on the path where it runs" (§7.5), so it is the method reference
+// `Name.ToUpper` forms (§27.6) over a non-null `a` and `null` over a null one.
+// It was refused while the `.` spelling had no value either (#10910).
 BEZEL_TEST(null_cond_chain_continuation_6070,
-           bare_builtin_method_name_continuation_is_refused_7_5) {
+           bare_builtin_method_name_continuation_forms_the_reference_7_5) {
     auto r = runAot(R"bzl(
 module Conf;
 
@@ -1147,12 +1146,14 @@ public class Program
   public static method Main()
     var a: Box? := new Box();
     var f := a?.Name.ToUpper;
-    Console.WriteLine($"{f}");
+    if f <> null then Console.WriteLine(f()); end if;
+    var n: Box? := null;
+    var g := n?.Name.ToUpper;
+    Console.WriteLine(g = null);
   end Main;
 end Program;
 )bzl");
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        r, "the continuation `.ToUpper` of this null-conditional chain does "
-           "not lower to a value"));
-    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("ABC\nTrue\n"));
 }

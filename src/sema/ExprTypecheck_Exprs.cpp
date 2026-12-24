@@ -5632,6 +5632,9 @@ void ExprTC::resolveMemberAccessWithRule1(const ast::MemberAccessExpr& ma) {
         if (ModuleSymbol* mod = ctx_.module()) mod->children = savedChildren;
         importedExtensions_ = std::move(savedImported);
     }
+    if (&ma != calleeOfCallCtx_ &&
+        ctx_.diagnostics().errorCount() == errorsBefore)
+        formBuiltinMethodRef(ma, ma.target.get(), ma.member);
     // ---- 2. the failure ----------------------------------------------
     // A call that supplies arguments to a member the receiver's declared type
     // declares with arity 0. On the built-in value records this was rule 1's
@@ -10863,6 +10866,9 @@ void ExprTC::visitExpr(const ast::Expr& e) {
             rule1Hide.hide();
         const std::size_t errorsBeforeNullCond = ctx_.diagnostics().errorCount();
         resolveNullCondMember(*nm);
+        if (!nullCondIsCall &&
+            ctx_.diagnostics().errorCount() == errorsBeforeNullCond)
+            formBuiltinMethodRef(*nm, nm->target.get(), nm->member);
         // The extensions are back in reach BEFORE the refusal below, so the
         // rule-1 NOTE ("an extension member named `X` also matches this
         // receiver but was not considered") can see them — the same order the

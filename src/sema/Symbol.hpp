@@ -1107,6 +1107,10 @@ struct MethodSymbol : MemberSymbol {
     // (`this`) type — by-value for a value/primitive extended type, by-pointer
     // for a class.
     const ast::ExtensionDecl* extensionDecl = nullptr;
+    // §27.6 (#10910): the body of a reference to a BUILT-IN type's method,
+    // `lambda(r, p...) => r.M(p...)`. Set only on the symbols
+    // sema/BuiltinMethodSymbols makes, which have no declaration.
+    const ast::LambdaExpr* builtinAdapter = nullptr;
 };
 
 struct ConstructorSymbol : MemberSymbol {

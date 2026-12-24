@@ -7,6 +7,7 @@
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #10608: the ONE built-in console-stream property-read classifier (the `Object` view)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/Sendability.hpp"  // isDeclarationlessBuiltinClassType
 #include "sema/WithFamily.hpp"  // fix #11173: builtinRecordComponents — §9.1/§31.4/stdlib §4.8 the built-in records' DECLARED components
 #include "sema/TypeSpelling.hpp"  // fix #10661: the refusal names the argument's and the formal's type
 
@@ -10013,7 +10014,8 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     // generic EXTENSION BLOCK is the #8121 path below; a member with its own
     // method-level type parameters is the #5814 path below; a virtual or
     // interface member dispatches dynamically and keeps its own body.
-    if (recvStaticTy && recvStaticTy->kind == sema::TypeRef::Kind::Named &&
+    if (!ms->builtinAdapter && recvStaticTy &&
+        recvStaticTy->kind == sema::TypeRef::Kind::Named &&
         recvStaticTy->declaration && ms->parent &&
         recvStaticTy->declaration == ms->parent &&
         !recvStaticTy->genericArgs.empty() &&
@@ -10045,6 +10047,105 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     llvm::Function* origFn = nullptr;
     auto it = methodFns_.find(ms);
     if (it != methodFns_.end()) origFn = it->second;
+    // §27.6 (#10910): a built-in type's method has no function of its own; the
+    // runtime calls are written where a call is lowered. Its function is made
+    // here, once for each constructed receiver, from the call sema formed,
+    // `lambda(r, p...) => r.M(p...)`.
+    std::string builtinKey;
+    if (!origFn && ms->builtinAdapter) {
+        // A reference without a value is an error where it is formed.
+        auto unformed = [&]() -> llvm::Value* {
+            ctx_.diagnostics().report(
+                Severity::Error,
+                refExpr ? refExpr->span.begin : SourceLocation{},
+                "the reference to the built-in method `" +
+                    std::string(ms->name) +
+                    "` cannot be formed (\xC2\xA7""27.6); write a lambda that "
+                    "calls the method");
+            return nullptr;
+        };
+        const sema::TypeRef* adapterTy = ctx_.exprType(*ms->builtinAdapter);
+        if (!adapterTy || adapterTy->kind != sema::TypeRef::Kind::Function)
+            return unformed();
+        // The receiver (first) carries the type arguments.
+        builtinKey = std::string(ms->name);
+        for (const auto& p : adapterTy->funcParams)
+            builtinKey += "|" + type_identity::typeRefIdentityKey(
+                                    genericSubstSemaTy_.empty()
+                                        ? p.type
+                                        : types_->substitute(
+                                              p.type, genericSubstSemaTy_));
+        const std::string fnName = escapedSymbol("bz$bmref$", builtinKey);
+        origFn = module_->getFunction(fnName);
+        if (!origFn) {
+            llvm::Function* const outerFn = currentFn_;
+            llvm::Value* const outerThis = currentThis_;
+            llvm::BasicBlock* const outerBB = builder_.GetInsertBlock();
+            auto outerLocals = locals_;
+            auto outerParams = paramSlots_;
+            auto outerRefParams = refParams_;
+            auto outerLoops = loopStack_;
+            auto outerFinally = finallyStack_;
+            auto outerFinallyBodies = finallyBodyStack_;
+            const sema::TypeRef* const outerExpected = expectedFunctionType_;
+            llvm::Function* adapter = nullptr;
+            {
+                ThunkUnwindIsolation unwind{*this};
+                PendingLambdaCellsScope pendingCells(*this);
+                // The lambda is lowered in a function nothing calls: only its
+                // code is wanted, not a closure in the caller.
+                currentFn_ = llvm::Function::Create(
+                    llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_), false),
+                    llvm::Function::InternalLinkage, fnName + "$form",
+                    module_.get());
+                currentThis_ = nullptr;
+                locals_.clear(); paramSlots_.clear(); refParams_.clear();
+                loopStack_.clear(); finallyStack_.clear();
+                finallyBodyStack_.clear();
+                builder_.SetInsertPoint(
+                    llvm::BasicBlock::Create(llvm_, "entry", currentFn_));
+                expectedFunctionType_ = adapterTy;
+                llvm::Value* cell = lowerLambda(*ms->builtinAdapter);
+                if (cell)
+                    for (llvm::User* u : cell->users())
+                        if (auto* st = llvm::dyn_cast<llvm::StoreInst>(u))
+                            if (st->getPointerOperand() == cell && !adapter)
+                                adapter = llvm::dyn_cast<llvm::Function>(
+                                    st->getValueOperand());
+                builder_.CreateRetVoid();
+                pendingCells.restore();
+            }
+            expectedFunctionType_ = outerExpected;
+            currentFn_ = outerFn;
+            currentThis_ = outerThis;
+            locals_ = std::move(outerLocals);
+            paramSlots_ = std::move(outerParams);
+            refParams_ = std::move(outerRefParams);
+            loopStack_ = std::move(outerLoops);
+            finallyStack_ = std::move(outerFinally);
+            finallyBodyStack_ = std::move(outerFinallyBodies);
+            if (outerBB) builder_.SetInsertPoint(outerBB);
+            if (!adapter) return unformed();
+            // (receiver, p...) -> R over the lambda's (env, receiver, p...).
+            auto paramTys = adapter->getFunctionType()->params().drop_front();
+            origFn = llvm::Function::Create(
+                llvm::FunctionType::get(adapter->getReturnType(), paramTys,
+                                        false),
+                llvm::Function::InternalLinkage, fnName, module_.get());
+            llvm::IRBuilder<> b(
+                llvm::BasicBlock::Create(llvm_, "entry", origFn));
+            std::vector<llvm::Value*> args{
+                llvm::ConstantPointerNull::get(ptrTy())};
+            for (llvm::Argument& a : origFn->args()) args.push_back(&a);
+            llvm::Value* r = b.CreateCall(adapter, args);
+            if (r->getType()->isVoidTy()) b.CreateRetVoid();
+            else b.CreateRet(r);
+        }
+        llvm::Type* const thisTy = origFn->getArg(0)->getType();
+        if (receiverVal && receiverVal->getType()->isPointerTy() &&
+            !thisTy->isPointerTy())
+            receiverVal = builder_.CreateLoad(thisTy, receiverVal);
+    }
     // §27.6 (#738): a method reference to a VIRTUAL or INTERFACE method dispatches
     // DYNAMICALLY through the receiver's vtable/itable when invoked (not the
     // statically-resolved origFn). An INTERFACE method has no concrete body /
@@ -10667,7 +10768,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     const std::string thunkIfaceInst =
         (!mrefIfaceArgs.empty() && type_identity::ifaceInstArgsConcrete(mrefIfaceArgs))
             ? type_identity::ifaceInstItabKeyName(ms->parent, mrefIfaceArgs)
-            : std::string();
+            : builtinKey;
     if (auto cit = methodThunks_.find(
             {ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb, thunkIfaceInst});
         cit != methodThunks_.end())
@@ -10738,14 +10839,17 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         for (const auto& sp : mrParamPlan)
             if (sp.kind != MrSlotAdapt::None) bridged = true;
         const bool genericOwner =
-            !ms->genericParams.empty() ||
-            (ms->parent && sema::genericParamCount(ms->parent) != 0) ||
-            genericExtBlockBinding(ctx_, ms, refExpr);
+            builtinKey.empty() &&
+            (!ms->genericParams.empty() ||
+             (ms->parent && sema::genericParamCount(ms->parent) != 0) ||
+             genericExtBlockBinding(ctx_, ms, refExpr));
         const bool sharedCallee =
-            dynamicDispatch || (origFn && !origFn->hasLocalLinkage());
+            dynamicDispatch || (origFn && !origFn->hasLocalLinkage()) ||
+            !builtinKey.empty();  // the same call in every module
         if (kind != FVK_REF_IDENTITY && !bridged && !genericOwner &&
             sharedCallee && thunkSig == methTy) {
-            std::string key = methodRefIdentityKey(ms);
+            std::string key = builtinKey.empty() ? methodRefIdentityKey(ms)
+                                                 : builtinKey;
             key += extRef ? "|unbound" : (instMethod ? "|bound" : "|static");
             std::string shared = escapedSymbol("bz$mref$", key);
             if (!module_->getFunction(shared)) {
@@ -10859,7 +10963,9 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                 }
             }
         }
-        if (!isExtensionMethod(ms) && ms->parent &&
+        if (!builtinKey.empty()) {
+            thisLoadTy = origFn->getArg(0)->getType();
+        } else if (!isExtensionMethod(ms) && ms->parent &&
             ms->parent->kind == ast::TypeDeclKind::Record) {
             // fix #5237 (§27.6, v0.313): record-declared method, by-copy env.
             thisLoadTy = recordStruct(ms->parent);
@@ -12051,8 +12157,12 @@ FnValKind Emitter::closureKindForMethod(sema::MethodSymbol* ms,
         if (ms->extensionDecl && ms->extensionDecl->targetType) {
             const sema::TypeRef* rt =
                 ctx_.resolvedType(*ms->extensionDecl->targetType);
+            // A built-in class has no declaration in a type position, and a
+            // built-in value type's symbol reads `Class` (#10910).
+            if (sema::isDeclarationlessBuiltinClassType(rt))
+                return FVK_FN_PLUS_RECV;
             if (rt && rt->kind == sema::TypeRef::Kind::Named &&
-                rt->declaration) {
+                rt->declaration && !rt->declaration->isValueBuiltin) {
                 auto k = rt->declaration->kind;
                 if (k == ast::TypeDeclKind::Class ||
                     k == ast::TypeDeclKind::Interface)

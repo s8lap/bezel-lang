@@ -1577,19 +1577,23 @@ const sema::TypeRef* Emitter::thisReceiverTypeRef(const ast::Expr* e) {
 // (one word), so one disposer serves all. The module lookup keeps it
 // per-module without a new Emitter member (the widely-included
 // `LlvmBackend_impl.hpp` is deliberately not touched — CLAUDE.md rule 20).
-static llvm::Function* makeStringReceiverEnvdtor(llvm::Module& mod,
-                                                  llvm::LLVMContext& ctx,
-                                                  llvm::Type* voidTy,
-                                                  llvm::Type* ptrTy,
-                                                  llvm::Function* strRelease) {
-    const char* name = "bz$mref$strrecv$envdtor";
+//
+// fix #10910 (§27.6 / §27.7.1): a captured FUNCTION VALUE, the other
+// identity-free reference value, has the same one-word env; `name` and
+// `release` are its own.
+static llvm::Function* makeCountedReceiverEnvdtor(llvm::Module& mod,
+                                                   llvm::LLVMContext& ctx,
+                                                   llvm::Type* voidTy,
+                                                   llvm::Type* ptrTy,
+                                                   const char* name,
+                                                   llvm::Function* release) {
     if (llvm::Function* existing = mod.getFunction(name)) return existing;
     auto* fnTy = llvm::FunctionType::get(voidTy, {ptrTy}, /*isVarArg=*/false);
     auto* fn = llvm::Function::Create(fnTy, llvm::Function::InternalLinkage,
                                       name, &mod);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
-    llvm::Value* s = b.CreateLoad(ptrTy, fn->getArg(0), "str.recv");
-    b.CreateCall(strRelease, {s});
+    llvm::Value* s = b.CreateLoad(ptrTy, fn->getArg(0), "counted.recv");
+    b.CreateCall(release, {s});
     b.CreateRetVoid();
     return fn;
 }
@@ -6931,6 +6935,36 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     auto installValueShapedMRefCapture =
         [&](llvm::Value* cell, const sema::MethodSymbol* emitMs,
             const sema::TypeRef* captureRecvTy) {
+        // fix #7518 / #10910 (§27.6 / §37.8, v0.376): the two identity-free
+        // REFERENCE values, a `string` and a function value, are captured by
+        // copy, and a copy is a counted reference to the same immutable data.
+        // The env block's one word is that reference: it takes its own +1,
+        // and the disposer in the cell's env slot (offset 3) drops it when
+        // `bz_closure_release` ends the cell.
+        const bool ofString =
+            captureRecvTy &&
+            captureRecvTy->kind == sema::TypeRef::Kind::Primitive &&
+            captureRecvTy->primitive == sema::PrimitiveType::String;
+        const bool ofFunction =
+            captureRecvTy &&
+            captureRecvTy->kind == sema::TypeRef::Kind::Function;
+        if (cell && (ofString || ofFunction)) {
+            llvm::StructType* const cellTy = runtimeTypes_.closureCellType();
+            llvm::Type* const voidTy = llvm::Type::getVoidTy(llvm_);
+            llvm::Value* env = builder_.CreateLoad(
+                ptrTy(), builder_.CreateStructGEP(cellTy, cell, 1), "mref.env");
+            llvm::Value* held = builder_.CreateLoad(ptrTy(), env);
+            refs_->emitRcRetain(held, ofString);
+            builder_.CreateStore(
+                makeCountedReceiverEnvdtor(
+                    *module_, llvm_, voidTy, ptrTy(),
+                    ofString ? "bz$mref$strrecv$envdtor"
+                             : "bz$mref$fnrecv$envdtor",
+                    ofString ? refs_->stringReleaseFn()
+                             : functionElementReleaseThunk()),
+                builder_.CreateStructGEP(cellTy, cell, 3));
+            return;
+        }
         // fix #9442 (§27.6 / §28.9 / §35.4, v0.360): a bound method
         // reference over a VALUE-SHAPED receiver — a record or a copyable
         // choice — captures the receiver's VALUE (§27.6: "by copy for
@@ -8446,8 +8480,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return nullCondMethodRefReceiverOk(ncMrefEmit,
                                                    ncMrefConcreteTy);
             };
-            if (!symbol_queries::isStaticMethod(ncMrefEmit) && !isExtensionMethod(ncMrefEmit) &&
-                ncMrefKindOk()) {
+            if (!symbol_queries::isStaticMethod(ncMrefEmit) && ncMrefKindOk()) {
                 llvm::Value* ncMrefRecv = lowerExpr(*nm->target);
                 // fix #10431: the CARRIER's type is the NULLABLE CONCRETE
                 // type at the instantiation — a nullable bare type parameter
@@ -8550,6 +8583,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 }
                 installValueShapedMRefCapture(ncMrefCell, ncMrefEmit,
                                               ncMrefCaptureTy);
+                stampFnValFormedType(ncMrefCell, ctx_.exprType(e));
                 auto* ncMrefAccEnd = builder_.GetInsertBlock();
                 builder_.CreateBr(ncMrefEnd);
                 builder_.SetInsertPoint(ncMrefEnd);
@@ -15133,55 +15167,18 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         boxReceiverEnvdtor(),
                         builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cell, 3));
             }
-            // fix #7518 (§27.6 / §28.9, v0.355): a bound reference over a
-            // `string` receiver captures the receiver BY COPY — §27.6: "by
-            // reference for a class- or interface-typed receiver, by copy for
-            // a value-shaped one — a record, an enum, a copyable choice, a
-            // non-owning inline array, a primitive, the unit value, a
-            // `string` or a function value". A `string` is a runtime-managed
-            // REFERENCE (§28.9), so its copy is a new reference to the same
-            // immutable data: the capture takes its own +1 and the env
-            // disposer drops it, so the closure keeps the string alive
-            // however long it lives. Without the retain the env held the
-            // producer's raw pointer, and a closure that outlived the
-            // producer's release read a freed string (the twin of #7841's
-            // `extension string` `this` capture and of #2689's captured
-            // `string` parameter, which both take the +1).
-            //
-            // The disposer is the closure cell's env slot (offset 3), the
-            // same slot the #6057 box-receiver path uses: `bz_closure_release`
-            // calls it as `envdtor(env)` at the cell's last drop, and the env
-            // block's one word IS the captured receiver
-            // (`buildMethodClosureCell` stores `receiverVal` verbatim).
-            //
-            // The RECEIVER PRODUCER's own +1 is discharged here too — the
-            // reference form's twin of the CALL form's receiver release
-            // (fix #7841's `k8ExtStringRecvCalls_` path in
-            // LlvmBackend_Calls2.cpp, which releases it once the call has
-            // returned). The closure's construction is the use that consumed
-            // the producer, so the producer's reference is released right
-            // after it; the env's own copy (the retain above) is what keeps
-            // the string alive for the closure. Without this the producer's
-            // +1 was orphaned: MEASURED, 50 leaked strings (1790 B) over a
-            // 50-iteration loop of `Make.Str(i).Twice`.
+            // The capture ownership (§27.6: "by copy for value-shaped
+            // receivers"): the copy owns what it holds, by the captured
+            // value's type (see installValueShapedMRefCapture above).
+            if (recv) installValueShapedMRefCapture(cell, emitMs, captureRecvTy);
+            // fix #7518 (§27.6, v0.355): forming the closure is the use that
+            // consumed a fresh `string` receiver (`Make.Str(i).Twice`), so the
+            // producer's own +1 ends here; the capture above holds its own.
             if (cell && recv && recv->getType()->isPointerTy() && recvTy &&
                 recvTy->kind == sema::TypeRef::Kind::Primitive &&
-                recvTy->primitive == sema::PrimitiveType::String) {
-                refs_->emitStringRetain(recv);
-                if (isPlusOneStringProducer(ma->target.get()))
-                    refs_->emitStringRelease(recv);
-                builder_.CreateStore(
-                    makeStringReceiverEnvdtor(
-                        *module_, llvm_, llvm::Type::getVoidTy(llvm_), ptrTy(),
-                        runtime_.declare("bz_string_release",
-                                         llvm::Type::getVoidTy(llvm_), {ptrTy()})),
-                    builder_.CreateStructGEP(runtimeTypes_.closureCellType(), cell, 3));
-            }
-            // fix #9492 (§27.6 / §28.9 / §35.4, v0.360): the capture
-            // ownership — the receiver's payload is retained and the cell's
-            // env disposer discharges it (see
-            // installValueShapedMRefCapture above).
-            installValueShapedMRefCapture(cell, emitMs, captureRecvTy);
+                recvTy->primitive == sema::PrimitiveType::String &&
+                isPlusOneStringProducer(ma->target.get()))
+                refs_->emitStringRelease(recv);
             return ownedResult(cell, RcKind::Closure);  // #9543 F1
         }
         // fix #7025 (§8.7 / §27.6 / §28.2, v0.340): a bare method-group

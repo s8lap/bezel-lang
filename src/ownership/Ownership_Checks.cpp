@@ -24,6 +24,7 @@
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
+#include "sema/Sendability.hpp"  // isDeclarationlessBuiltinClassType
 #include "sema/SubstArgs.hpp"  // fix #10181: instantiation substitution
 #include <unordered_map>
 #include "common/PatternAResultCollection.hpp"  // fix #3638: the both-sides
@@ -5236,6 +5237,10 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
             if (cd->condition) checkRead(*cd->condition, false);
             if (cd->thenValue) checkRead(*cd->thenValue, false);
             if (cd->elseValue) checkRead(*cd->elseValue, false);
+            checkBuiltinMethodReferenceOperand(
+                cd->thenValue.get(), "the value of an arm of a conditional");
+            checkBuiltinMethodReferenceOperand(
+                cd->elseValue.get(), "the value of an arm of a conditional");
             return;
         }
         auto* ce = static_cast<const ast::CaseExpr*>(&e);
@@ -5251,8 +5256,12 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
         for (const auto& arm : ce->arms) {
             if (arm.guard) checkRead(*arm.guard, false);
             if (arm.bodyKind == ast::CaseArmBodyKind::Expression &&
-                arm.exprBody)
+                arm.exprBody) {
                 checkRead(*arm.exprBody, false);
+                checkBuiltinMethodReferenceOperand(
+                    arm.exprBody.get(),
+                    "the value of an arm of a `case` expression");
+            }
         }
         return;
     }
@@ -5554,6 +5563,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
                 }
             checkRead(*ma->target, /*selfTarget=*/false);
         }
+        checkBuiltinMethodReferenceReceiver(*ma);
         return;
     }
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
@@ -5992,7 +6002,11 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
     // ordinary read positions. // per §15.4
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         for (const auto& k : cl->keys) readOperand(k.get());
-        for (const auto& el : cl->elements) readOperand(el.get());
+        for (const auto& el : cl->elements) {
+            readOperand(el.get());
+            checkBuiltinMethodReferenceOperand(
+                el.get(), "an element of a collection literal");
+        }
         return;
     }
     // §18.5 / §18.7: each interpolation hole is a read of its expression.
@@ -6047,6 +6061,7 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
     };
     if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
         readNullCondReceiver(ncm->target.get(), /*selfTarget=*/false);
+        checkBuiltinMethodReferenceReceiver(*ncm);
         return;
     }
     if (auto* ncc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
@@ -6228,11 +6243,20 @@ bool MethodOwnership::returnedExprMayBorrow(const ast::Expr& e) const {
     // borrow's source (the receiver root) is a scope-bound local, returning or
     // storing the reference lets the borrow outlive its source (a UAF at the
     // deferred call), which the escape checks must catch.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
-        (void)ma;
-        if (const sema::TypeRef* t = ctx_.exprType(e)) {
+    //
+    // `x?.M` binds the receiver `x.M` binds (§7.5), and `!` over either is
+    // the same value at its non-nullable type (§7.8), so every spelling is
+    // read here; a `?.` node that carries no type (#9614) is read by the
+    // conservative fallback at the end.
+    const ast::Expr* ref = &e;
+    while (const auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(ref)) {
+        if (!pb->operand) break;
+        ref = pb->operand.get();
+    }
+    if (methodReferenceReceiverExpr(*ref)) {
+        if (const sema::TypeRef* t = ctx_.exprType(*ref)) {
             if (t->kind == sema::TypeRef::Kind::Function) {
-                sema::Symbol* sym = ctx_.exprSymbol(e);
+                sema::Symbol* sym = ctx_.exprSymbol(*ref);
                 // A METHOD reference always captures the receiver.
                 if (dynamic_cast<const sema::MethodSymbol*>(sym))
                     return true;
@@ -9064,7 +9088,17 @@ bool MethodOwnership::checkFnValueCapturesEscape(
         // Null declType → unknown; isBorrowableType is conservative
         // (true), but we additionally already gated on Owned, so this
         // only admits genuine owned-reference captures.
-        if (declTy && !isBorrowableType(declTy) && !moveOnlyCapture)
+        // A built-in class (`StringBuilder`, `Atomic<T>`) has no declaration
+        // here and is a reference as a user class is (#10910). A built-in
+        // INTERFACE stays exempt, and so does a stored lazy query, whose type
+        // has no head name: the closure that captures the query keeps its
+        // frame (§27.5, #4694).
+        const bool builtinClass =
+            sema::isDeclarationlessBuiltinClassType(declTy) &&
+            !declTy->headName().empty() &&
+            !common::isBuiltinInterfaceHead(declTy->headName());
+        if (declTy && !isBorrowableType(declTy) && !moveOnlyCapture &&
+            !builtinClass)
             continue;
         report(
             Severity::Error, id->span.begin,
@@ -12763,6 +12797,15 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                 // state. // per §28.3, §28.3.8, §28.3.9, stdlib §9.6
                 if ((baseGate && isOwnedTrackedLocal(sym)) ||
                     isFreshOwnedArrayMaterializerLocal(sym))
+                    return sym;
+                // §31.1, §27.6 (#10910): a method reference over the caught
+                // exception captures the instance by reference, so it borrows
+                // the catch binding as `var b := ex;` does (the first arm of
+                // this function), and as the multi-hop leg below already reads
+                // a reference over `b`.
+                if (baseGate && isCatchBorrow(sym) &&
+                    methodReferenceCaptureId(rhs) &&
+                    !methodReferenceReceiverIsValueShaped(rhs))
                     return sym;
                 // Multi-hop alias chain (#386 case 3): the re-borrow's root is
                 // not itself owned but is a tracked local that already carries
@@ -29438,18 +29481,24 @@ bool MethodOwnership::fnValueBindingCapture(
 // per §27.6, §28.3.8, v0.361
 const ast::IdentifierExpr* MethodOwnership::methodReferenceCaptureId(
     const ast::Expr& value) const {
-    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&value)) {
-        if (!ma->target) return nullptr;
-        if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*ma)))
+    if (const ast::Expr* receiver = methodReferenceReceiverExpr(value)) {
+        if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(value)))
             return nullptr;
-        const sema::TypeRef* ty = ctx_.exprType(*ma);
-        if (!ty || ty->kind != sema::TypeRef::Kind::Function) return nullptr;
-        if (ma->member == "Dispose" || ma->member == "DisposeAsync")
+        // §7.5: `x?.M` binds the receiver `x.M` binds. Its node has no type
+        // of its own (#9614).
+        const auto* ncm =
+            dynamic_cast<const ast::NullCondMemberExpr*>(&value);
+        const sema::TypeRef* ty = ctx_.exprType(value);
+        if (ty ? ty->kind != sema::TypeRef::Kind::Function : !ncm)
             return nullptr;
+        const std::string_view member =
+            ncm ? ncm->member
+                : static_cast<const ast::MemberAccessExpr&>(value).member;
+        if (member == "Dispose" || member == "DisposeAsync") return nullptr;
         // The receiver's BASE — peeled through the member and index chains
         // above it, but NOT through a call (`MakeD().M` reads through a
         // temporary, which is no binding).
-        const ast::Expr* base = ma->target.get();
+        const ast::Expr* base = receiver;
         for (;;) {
             if (const auto* m =
                     dynamic_cast<const ast::MemberAccessExpr*>(base)) {
@@ -29582,6 +29631,8 @@ const ast::Expr* MethodOwnership::methodReferenceReceiverExpr(
     const ast::Expr& value) const {
     if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&value))
         return ma->target.get();
+    if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(&value))
+        return nm->target.get();
     return nullptr;
 }
 
@@ -29601,6 +29652,7 @@ static bool methodReferenceTypeIsValueShaped(const sema::TypeRef* ty) {
     // A primitive (a `string` among them), the unit value, an inline array and
     // a function value are value-shaped (§27.6's list).
     if (ty->kind != sema::TypeRef::Kind::Named) return true;
+    if (sema::isStdlibValueType(ty)) return true;  // `DateTime`, `Range<T>`
     if (!ty->declaration)
         return false;  // a builtin class or a bare type parameter → class-shaped
     const ast::TypeDeclKind k = ty->declaration->kind;
@@ -29650,6 +29702,97 @@ bool MethodOwnership::methodReferenceReceiverIsValueShaped(
                  k == ast::TypeDeclKind::Interface);
     }
     return methodReferenceTypeIsValueShaped(ctx_.exprType(*recv));
+}
+
+// narrow #10910 (§27.6, §39.1, v0.376): a reference to a built-in type's method
+// as the value of an arm of a conditional or of a `case` expression, or as an
+// element of a collection literal.
+//
+// `borrowSourceForExpr` reads no source through such a construct, for a user
+// class's reference or a lambda either, so a reference that leaves its
+// receiver's scope this way (`f := (if k then c.Cancel else f);`,
+// `return [c.Cancel];`) is admitted and called on a disposed receiver. Until
+// these positions are read, a reference that borrows its receiver is refused
+// in them. For the element, §39.1 says so of every function value: "While its
+// source set is non-empty, a function value may not be stored in a field, in
+// any collection".
+void MethodOwnership::checkBuiltinMethodReferenceOperand(
+    const ast::Expr* value, std::string_view position) {
+    if (!value) return;
+    const ast::Expr* ref = peelTopCastBang(value);
+    const auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*ref));
+    if (!ms || !ms->builtinAdapter || !methodReferenceReceiverExpr(*ref) ||
+        methodReferenceReceiverIsValueShaped(*ref))
+        return;
+    report(Severity::Error, ref->span.begin,
+           "a reference to a built-in type's method is not yet supported as " +
+               std::string(position) +
+               ": the borrow it holds of its receiver is not traced through "
+               "the construct — bind the reference to a local in a statement "
+               "of its own instead (§27.6, §39.1, #10910)");
+}
+
+// narrow #10910 (§27.6, §36.1, v0.376): a reference to a built-in type's method
+// whose by-reference receiver is read through a local that does not own it.
+//
+// §27.6: "the instance is captured at formation -- by reference for class- or
+// interface-typed receivers". The reference then borrows what the receiver's
+// binding borrows, and for a local that views a built-in class (`var d := c;`,
+// `var d := h.Sb;`, `var o: Object := c;`, an element read, a loop variable)
+// this pass records no source: `isBorrowableType` reads a declaration, which a
+// built-in class has not, so the borrow-or-copy gate of `borrowSourceForExpr`
+// takes the view for a copy. A reference formed through it would escape every
+// check a user class's reference meets, and so would one whose receiver is no
+// binding at all (a conditional). Both are refused here, at the formation,
+// until a view of a built-in class is a tracked borrow; the same reference
+// taken from the owning binding, a parameter, a field or a fresh object is
+// formed and checked as a user class's is.
+void MethodOwnership::checkBuiltinMethodReferenceReceiver(
+    const ast::Expr& ref) {
+    const auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(ref));
+    if (!ms || !ms->builtinAdapter) return;
+    const ast::Expr* recv = methodReferenceReceiverExpr(ref);
+    if (!recv || methodReferenceReceiverIsValueShaped(ref)) return;
+    const ast::IdentifierExpr* root = identifierRootThroughCastBang(*recv);
+    if (!root) {
+        if (dynamic_cast<const ast::NewExpr*>(peelTopCastBang(recv))) return;
+        report(Severity::Error, ref.span.begin,
+               "a reference to a built-in type's method is not yet supported "
+               "over this receiver: it is neither read through a binding nor "
+               "a fresh object, so the borrow the reference holds cannot be "
+               "traced — bind the receiver to a local first (§27.6, #10910)");
+        return;
+    }
+    auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*root));
+    if (!ls || !ls->declType) return;
+    // The local types a view of a built-in class has: the class itself, a
+    // built-in interface, or `Object`. A built-in exception is followed as a
+    // user class is.
+    const sema::TypeRef* lt = ls->declType;
+    const bool objectView = lt->kind == sema::TypeRef::Kind::Primitive &&
+                            lt->primitive == sema::PrimitiveType::Object;
+    if (!objectView && (isBorrowableType(lt) ||
+                        !sema::isDeclarationlessBuiltinClassType(lt)))
+        return;
+    auto it = states_.find(ls);
+    if (it != states_.end()) {
+        // An owner, or a local another diagnostic already speaks for.
+        if (it->second.state != OwnershipState::Borrowed &&
+            it->second.state != OwnershipState::PolyNull)
+            return;
+        if (it->second.source) return;  // a view this pass does follow
+    } else if (isOwnedTrackedLocalInEnclosingFrame(ls)) {
+        return;  // a lambda body reading an owner of the enclosing frame
+    }
+    if (isFreshOwnedArrayMaterializerLocal(ls)) return;
+    report(Severity::Error, ref.span.begin,
+           std::string("a reference to a built-in type's method through `") +
+               std::string(ls->name) +
+               "` is not yet supported: `" + std::string(ls->name) +
+               "` views an object it does not own, and the borrow of a "
+               "built-in class is not followed through such a local — form "
+               "the reference from the binding that owns the object, or pass "
+               "the object and call the method there (§27.6, #10910)");
 }
 
 // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, §9.4, v0.361): the
@@ -31757,6 +31900,9 @@ void MethodOwnership::deferredActivationCaptureSources(
     // call sites are unaffected.
     std::unordered_set<sema::Symbol*> forwardedInternalParams;
     std::vector<const ast::IdentifierExpr*> rawIds;
+    // §27.6 (#10910): as in checkScopedAdmission, the binding a by-reference
+    // receiver is read through is a capture when it holds a built-in class.
+    bool refByReference = false;
     if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(&arg)) {
         // FIRST provenance row (T2): a lambda LITERAL — enumerate its
         // captures. The sink records the forwarded lambda's params (and any
@@ -31780,10 +31926,12 @@ void MethodOwnership::deferredActivationCaptureSources(
         // fetch) resolves to no MethodSymbol and contributes nothing.
         // // per §28.3, §27.6, §28.14, v0.196
         if (dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(arg)) &&
-            mref->target)
+            mref->target) {
             scopedCaptureWalkExpr(*mref->target, rawIds);
-        else
+            refByReference = !methodReferenceReceiverIsValueShaped(arg);
+        } else {
             return;
+        }
     } else if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&arg)) {
         // TRACED-LOCAL provenance row (T5, §28.3, v0.196): a plain identifier
         // argument bound to a LOCAL. Trace the local to its SOUND provenance
@@ -31873,7 +32021,9 @@ void MethodOwnership::deferredActivationCaptureSources(
             // lost its scope-bound borrow. Every other type keeps
             // isBorrowableType's answer verbatim.
             // // per §28.3 v0.326, §28.1 v0.326
-            if (ls->declType && !captureTypeIsBorrowBearing(ls->declType))
+            if (ls->declType && !captureTypeIsBorrowBearing(ls->declType) &&
+                !(refByReference &&
+                  sema::isDeclarationlessBuiltinClassType(ls->declType)))
                 continue;
             // fix #3746: the same one predicate; its LocalSymbol arm delegates
             // to `localIsOwnedObligation` verbatim, so this row is unchanged.
@@ -38079,6 +38229,12 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
                                            const ast::Expr* eventTarget) {
     // Classify the argument form and enumerate its captures.
     std::vector<const ast::IdentifierExpr*> rawIds;
+    // §27.6 (#10910): the argument is a bound method reference whose receiver
+    // is captured by reference ("by reference for class- or interface-typed
+    // receivers"). The binding such a receiver is read through is a capture
+    // when it holds a built-in class too: `isBorrowableType`, which reads the
+    // captures of the lambda spelling, answers false for one.
+    bool refByReference = false;
     // fix #9293 (§28.14, v0.361): the BARE instance method group — the
     // argument is an `IdentifierExpr` resolving to an instance `MethodSymbol`
     // of the enclosing type — captures the IMPLICIT `this` (§27.6: "the
@@ -38235,6 +38391,7 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
         if (dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(arg)) &&
             mref->target) {
             scopedCaptureWalkExpr(*mref->target, rawIds);
+            refByReference = !methodReferenceReceiverIsValueShaped(arg);
         } else {
             report(Severity::Error, arg.span.begin,
                    "the captures of this function-typed expression cannot be "
@@ -38386,7 +38543,10 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             const sema::TypeRef* pDeclTy = nullptr;
             if (ps->declType) pDeclTy = ctx_.resolvedType(*ps->declType);
             else pDeclTy = ps->resolvedDeclType;
-            if (pDeclTy && !isBorrowableType(pDeclTy)) continue;
+            if (pDeclTy && !isBorrowableType(pDeclTy) &&
+                !(refByReference &&
+                  sema::isDeclarationlessBuiltinClassType(pDeclTy)))
+                continue;
             anyCapture = true;
             nonThisCaptures.push_back(id);  // a param is not `this` (forms 3/4)
             // Parameters precede every local — declaration order holds. An
@@ -38418,7 +38578,10 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             // closure keeps alive — no lifetime constraint. Only a capture of
             // a class/interface reference can dangle. Null declType stays
             // conservative (treated as a reference).
-            if (ls->declType && !isBorrowableType(ls->declType)) continue;
+            if (ls->declType && !isBorrowableType(ls->declType) &&
+                !(refByReference &&
+                  sema::isDeclarationlessBuiltinClassType(ls->declType)))
+                continue;
             anyCapture = true;
             nonThisCaptures.push_back(id);  // a local is not `this` (forms 3/4)
             sources.push_back({id, sym, ls->decl});
@@ -42313,6 +42476,8 @@ void MethodOwnership::processMarkedArmConstruct(const ast::Expr& e) {
 // guard's rationale.
 void MethodOwnership::processBindAtom(const ast::BindExpr& bx) {
     if (!bindAtomsProcessed_.insert(&bx).second) return;
+    checkBuiltinMethodReferenceOperand(bx.body.get(),
+                                       "the value of a binding atom");
     for (const auto& cl : bx.clauses) {
         if (!cl) continue;
         // §28.3 v0.184 (#1958): a closure inside a CLAUSE INITIALIZER that

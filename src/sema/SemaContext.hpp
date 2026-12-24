@@ -868,6 +868,37 @@ public:
         typeQualifiedPropertyRefTypes_.push_back(std::move(t));
         return raw;
     }
+    // §27.6 (#10910): owns the body of a reference to a built-in type's method
+    // (`MethodSymbol::builtinAdapter`).
+    void ownSyntheticLambda(std::unique_ptr<ast::LambdaExpr> lam) {
+        typeQualifiedPropertyRefAst_.push_back(std::move(lam));
+    }
+    // The built-in method symbols by receiver head, one owner for each
+    // constructed receiver type. sema/BuiltinMethodSymbols fills it.
+    // They are signatures without a layout or a body, so they are in neither
+    // `symbols()` nor `importedSymbols()`: codegen makes a vtable for a class
+    // it finds there.
+    template <typename S>
+    S* makeBuiltinMethodSymbol() {
+        auto owned = std::make_unique<S>();
+        S* raw = owned.get();
+        builtinMethodSymbols_.push_back(std::move(owned));
+        return raw;
+    }
+    // The extension block a method of the built-in type `target` reads as one
+    // of: the symbols above name their receiver type through it.
+    const ast::ExtensionDecl* makeSyntheticExtension(const TypeRef* target) {
+        auto ext = std::make_unique<ast::ExtensionDecl>();
+        ext->targetType = std::make_unique<ast::Type>();
+        setResolvedType(ext->targetType.get(), const_cast<TypeRef*>(target));
+        syntheticExtensions_.push_back(std::move(ext));
+        return syntheticExtensions_.back().get();
+    }
+    using BuiltinMethodOwners =
+        std::vector<std::pair<const TypeRef*, TypeSymbol*>>;
+    std::unordered_map<std::string, BuiltinMethodOwners>& builtinMethodOwners() {
+        return builtinMethodOwners_;
+    }
     const ast::LambdaExpr* typeQualifiedPropertyRef(const ast::Expr* ref) const {
         if (!ref) return nullptr;
         auto it = typeQualifiedPropertyRefs_.find(ref);
@@ -1800,6 +1831,9 @@ private:
     // fix #9811: see setTypeQualifiedPropertyRef.
     std::unordered_map<const ast::Expr*, const ast::LambdaExpr*> typeQualifiedPropertyRefs_;
     std::vector<std::unique_ptr<ast::LambdaExpr>> typeQualifiedPropertyRefAst_;
+    std::unordered_map<std::string, BuiltinMethodOwners> builtinMethodOwners_;
+    std::vector<std::unique_ptr<Symbol>> builtinMethodSymbols_;
+    std::vector<std::unique_ptr<ast::ExtensionDecl>> syntheticExtensions_;
     std::vector<std::unique_ptr<ast::Type>> typeQualifiedPropertyRefTypes_;
     std::unordered_map<const ast::LambdaExpr*, const TypeSymbol*> lambdaEnclosingType_;  // #5226
     // fix #3196 (§22.5 / §22.10 / v0.254): per-NewExpr §22.5 binding of call

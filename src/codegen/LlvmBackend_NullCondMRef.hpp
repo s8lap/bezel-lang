@@ -46,6 +46,10 @@ namespace bezel::codegen {
 // Returns true when the `?.` arm forms the reference for this receiver.
 inline bool nullCondMethodRefReceiverOk(
     const sema::MethodSymbol* emitMs, const sema::TypeRef* concreteRecvTy) {
+    // An extension member is not formed here, a built-in type's method is
+    // (#10910), whatever the kind of its receiver.
+    if (emitMs && emitMs->builtinAdapter) return true;
+    if (emitMs && emitMs->extensionDecl) return false;
     if (!emitMs || !emitMs->parent || !concreteRecvTy ||
         concreteRecvTy->kind != sema::TypeRef::Kind::Named ||
         !concreteRecvTy->declaration)
