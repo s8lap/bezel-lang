@@ -15238,15 +15238,22 @@ void Resolver::checkStaticInterfaceConformance() {
         return node ? ctx_.resolvedType(*node) : nullptr;
     };
 
-    for (Symbol* child : ctx_.module()->children) {
-        auto* t = dynamic_cast<TypeSymbol*>(child);
-        if (!t) continue;
+    std::unordered_set<const TypeSymbol*> topLevel;
+    for (Symbol* child : ctx_.module()->children)
+        if (auto* tt = dynamic_cast<TypeSymbol*>(child)) topLevel.insert(tt);
+
+    // fix #9805 (§11.6, §11.8, v0.376): nested types owe the members too.
+    forEachTypeAndNested([&](TypeSymbol* t) {
         // fix #9496 (§11.8, §10.5, §14.2 rule 4, v0.360): an ENUM that lists an
-        // interface with static members must supply them too.
-        if (t->kind != ast::TypeDeclKind::Class &&
-            t->kind != ast::TypeDeclKind::Record &&
-            t->kind != ast::TypeDeclKind::Enum)
-            continue;
+        // interface with static members must supply them too. fix #9805
+        // (§14.2 rule 7, v0.376): and so must a CHOICE.
+        const char* kindWord =
+            t->kind == ast::TypeDeclKind::Class    ? "class"
+            : t->kind == ast::TypeDeclKind::Record ? "record"
+            : t->kind == ast::TypeDeclKind::Enum   ? "enum"
+            : t->kind == ast::TypeDeclKind::Choice ? "choice"
+                                                   : nullptr;
+        if (!kindWord) return;
         // §11.8 (#1425 sub-item 1): a class conforms via a DERIVED interface
         // (`class Meters: IRich<Meters>` where `IRich<T>: INumber<T>`) —
         // IRich declares no statics of its own, they live on the ANCESTOR
@@ -15344,18 +15351,20 @@ void Resolver::checkStaticInterfaceConformance() {
                 // Candidates on the conforming type itself: statics only.
                 bool nameFound = false;
                 bool matched = false;
+                // fix #9805 (§11.2, v0.376): a member matches "when it is
+                // declared `public`".
+                auto suppliesName = [&](Symbol* m) {
+                    auto* cms = dynamic_cast<MethodSymbol*>(m);
+                    if (!cms || !memberIsPublic(cms)) return false;
+                    if (im->isOperator)
+                        return cms->isOperator &&
+                               cms->operatorToken == im->operatorToken;
+                    return !cms->isOperator && cms->name == im->name &&
+                           hasMod(cms, "static");
+                };
                 for (Symbol* cm : t->members) {
-                    auto* cms = dynamic_cast<MethodSymbol*>(cm);
-                    if (!cms) continue;
-                    if (im->isOperator) {
-                        if (!cms->isOperator ||
-                            cms->operatorToken != im->operatorToken)
-                            continue;
-                    } else {
-                        if (cms->isOperator || cms->name != im->name ||
-                            !hasMod(cms, "static"))
-                            continue;
-                    }
+                    if (!suppliesName(cm)) continue;
+                    auto* cms = static_cast<MethodSymbol*>(cm);
                     nameFound = true;
                     if (cms->params.size() != im->params.size()) continue;
                     // fix #10974 (§11.2, v0.376): the member's OWN type
@@ -15413,8 +15422,8 @@ void Resolver::checkStaticInterfaceConformance() {
                     bool cRetOwned = false;
                     if (auto* cmd =
                             // SEAM-ACCESSOR: `cms` is drawn ONLY from `t->members` (the "Candidates on the
-                            // conforming type itself" loop ~150 lines above) — `t` comes from
-                            // `ctx_.module()->children`, so `cms` is always LOCAL; this function
+                            // conforming type itself" loop ~150 lines above) — `t` is
+                            // a type that this module declares, so `cms` is always LOCAL; this function
                             // does not walk a base-class chain to find a static witness (#3152).
                             dynamic_cast<const ast::MethodDecl*>(cms->decl)) {
                         cRetNode = cmd->returnType.get();
@@ -15496,15 +15505,32 @@ void Resolver::checkStaticInterfaceConformance() {
                     break;
                 }
                 if (matched) continue;
+                // §14.2 rule 1: a class may also INHERIT the witness, and the
+                // search above reads own members only. A nested class whose
+                // base class has a static of that name is therefore not
+                // judged: refusing it would refuse valid programs.
+                if (!nameFound && !topLevel.count(t)) {
+                    bool inherited = false;
+                    std::unordered_set<const TypeSymbol*> seen;
+                    std::vector<const TypeSymbol*> chain{t};
+                    while (!chain.empty() && !inherited) {
+                        const TypeSymbol* c = chain.back();
+                        chain.pop_back();
+                        for (const TypeSymbol* b : c->baseTypes) {
+                            if (!b || b->kind != ast::TypeDeclKind::Class ||
+                                !seen.insert(b).second)
+                                continue;
+                            chain.push_back(b);
+                            for (Symbol* bm : b->members)
+                                inherited |= suppliesName(bm);
+                        }
+                    }
+                    if (inherited) continue;
+                }
                 if (!nameFound) {
                     ctx_.diagnostics().report(
                         Severity::Error, t->declLoc,
-                        (t->kind == ast::TypeDeclKind::Record
-                             ? std::string("record `")
-                             : t->kind == ast::TypeDeclKind::Enum
-                                   ? std::string("enum `")
-                                   : std::string("class `")) +
-                        std::string(t->name) +
+                        std::string(kindWord) + " `" + std::string(t->name) +
                         "` does not implement static interface member `" +
                         memberSpelling + "` of `" + std::string(iface->name) +
                         "` — a type declaring conformance to an interface with "
@@ -15513,12 +15539,8 @@ void Resolver::checkStaticInterfaceConformance() {
                 } else {
                     ctx_.diagnostics().report(
                         Severity::Error, t->declLoc,
-                        (t->kind == ast::TypeDeclKind::Record
-                             ? std::string("record `")
-                             : t->kind == ast::TypeDeclKind::Enum
-                                   ? std::string("enum `")
-                                   : std::string("class `")) +
-                        std::string(t->name) + "` implements static interface "
+                        std::string(kindWord) + " `" + std::string(t->name) +
+                        "` implements static interface "
                         "member `" + memberSpelling + "` of `" +
                         std::string(iface->name) +
                         "` with a different signature — the implementing static "
@@ -15577,7 +15599,7 @@ void Resolver::checkStaticInterfaceConformance() {
             std::unordered_set<TypeSymbol*> visited;
             checkIfaceStatics(iface, map, visited);
         }
-    }
+    });
 }
 
 bool Resolver::checkCycleFrom(
