@@ -15,6 +15,43 @@
 
 namespace bezel::sema {
 
+// fix #11348 / #11349 (§6.3 / §6.5 / §17.14, v0.376): the primitive type of
+// a REFERENCE to a named constant — a bare identifier (`Z`) or a qualified
+// one (`K.Z`, `Lib.K.Z`). The callback answers nullopt when the reference is
+// not a constant, when its type is not a primitive value type, or when the
+// name does not resolve at all.
+//
+// It is the ONE channel by which the AST-only folder learns the TYPE of a
+// constant it cannot type structurally: a `uint` const's complement is the
+// `uint` complement (§6.5), and a `double` const's divisor has no
+// division fault (§6.3).
+using ConstRefTypeResolver =
+    std::function<std::optional<PrimitiveType>(const ast::Expr&)>;
+
+// fix #11348 / #11349 (§4.2 / §4.3 / §4.4 / §6.2, v0.376): the primitive
+// type of a constant expression, decided from its AST shape:
+//   * an integer literal — `int`, or the type its suffix names (`long`,
+//     `uint`, `ulong`); an unsuffixed literal beyond `int`'s range is a
+//     TARGET-TYPED integer constant (§4.2) whose type the context decides,
+//     so its type is not decidable here;
+//   * a floating-point literal — `double`, `float` (an `f` suffix) or
+//     `decimal` (an `m` suffix);
+//   * a character, boolean or string literal — `char`, `bool`, `string`;
+//   * a unary `-`/`+`/`~` — its operand's type; a unary `not` — `bool`;
+//   * a binary arithmetic or bitwise operator — the §6.2 promotion of its
+//     two operand types; a comparison — `bool`;
+//   * an `(if …)` — its branches' type;
+//   * a reference to a named constant — the type `typeOfRef` answers.
+//
+// nullopt when the shape does not decide the type (an unknown reference, a
+// `null` literal, a mixed `double`/`decimal` operation, a target-typed
+// integer literal). A nullopt answer is never a guess: every caller treats
+// it as "the type is not known" and keeps its historical behaviour.
+std::optional<PrimitiveType> constantExprType(
+    const ast::Expr& e,
+    const ConstRefTypeResolver& typeOfRef,
+    int depth = 0);
+
 // Fold `e` to a compile-time `long long`. Admits integer literals, unary
 // `+ - ~`, binary arithmetic/bitwise (`+ - * / % << >> & | ^`), and bare
 // identifiers — the latter resolved through `resolveIdent(name, depth)`, which
@@ -30,6 +67,15 @@ namespace bezel::sema {
 // to the current enum and the member is an earlier sibling constant, it
 // returns that sibling's underlying value. On error (self/forward reference)
 // the callback should return `std::nullopt` and set `*errorSeen = true`.
+//
+// fix #11348 (§6.3 / §6.4 / §17.14, v0.376): an optional `typeOfRef` callback
+// answers the primitive type of a reference to a named constant, which is
+// what makes the division-by-zero probe TYPE-AWARE: §6.3 gives a
+// binary-float division no division fault (`1.0 / 0.0` is `Infinity`,
+// `0.0 / 0.0` is `NaN`) and §6.4 gives a `decimal` division by zero a
+// `DivideByZeroException`, so only an INTEGER or `decimal` divisor can be a
+// fault at all. Nullopt (the default) keeps the historical shape-only
+// behaviour: every un-foldable divisor is treated as a possible zero.
 std::optional<long long> foldIntConst(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
@@ -37,7 +83,8 @@ std::optional<long long> foldIntConst(
     int depth = 0,
     std::function<std::optional<long long>(
         const ast::Expr& base, std::string_view member, bool& errorSeen)>
-        resolveMemberAccess = nullptr);
+        resolveMemberAccess = nullptr,
+    const ConstRefTypeResolver* typeOfRef = nullptr);
 
 // §17.14 (v0.184, #1688): does the compile-time-constant value `v` fit the
 // representable range of integer-family primitive type `p`? Shared by every
@@ -58,11 +105,27 @@ bool fitsConstIntRange(long long v, PrimitiveType p);
 // structurally a constant expression" (a different diagnostic, e.g.
 // unresolved names). `resolveIdent` should be the SAME resolver passed to
 // the sibling `foldIntConst` call so both walks see consistent const values.
+//
+// fix #11348 (§6.3 / §6.4 / §17.14, v0.376): an optional `typeOfRef` callback
+// makes the probe TYPE-AWARE, which is what the rule actually says: §6.3
+// gives a binary-float division NO division fault (`1.0 / 0.0` is
+// `Infinity`, `0.0 / 0.0` is `NaN`), and §6.4 gives a `decimal` division by
+// zero a `DivideByZeroException` — so only an INTEGER or `decimal` divisor
+// can be a fault at all. With `typeOfRef`:
+//   * a `float`/`double` divisor is NEVER a fault;
+//   * a `decimal` divisor is a fault only when its value is zero;
+//   * an integer divisor is a fault when its value is zero, and — as before —
+//     when its value cannot be folded at all (the conservative reading);
+//   * a divisor whose type cannot be decided keeps the conservative
+//     reading (reported as a possible division by zero).
+// Without `typeOfRef` (the default) the probe is the historical one: every
+// un-foldable divisor is reported.
 bool containsConstDivByZero(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
         resolveIdent,
-    int depth = 0);
+    int depth = 0,
+    const ConstRefTypeResolver* typeOfRef = nullptr);
 
 // per §6.5 (v0.242, #3045): the shift count's DOMAIN is `0 .. width−1`, where
 // width is the bit width of the **left (shifted) operand's type** — 8 for

@@ -3297,6 +3297,110 @@ void Resolver::checkTypeConsts(TypeSymbol* t) {
         // SEAM-ACCESSOR: `cs` is a member of the locally-declared `t` (forEachTypeAndNested,
         // #3574); `t`'s OWN const members are always local (#3152).
         auto* cd = dynamic_cast<const ast::ConstDecl*>(cs->decl);
+        // fix #11348 / #11349 (§6.3 / §6.5 / §17.14, v0.376): the TYPE of a
+        // named constant. Two rules need it and neither could decide it
+        // before: §6.3 gives a binary-float division NO division fault
+        // (`1.0 / 0.0` is `Infinity`, `0.0 / 0.0` is `NaN`), so a `double`
+        // divisor is not a fault and the div-by-zero probe must not report
+        // it; and §6.5 takes the complement over the OPERAND's width, so
+        // `~0u` is the `uint` complement (4294967295) and not the `int` one
+        // (-1) — the value a `uint` const's initializer has at run time.
+        //
+        // A bare name resolves to a const of this class or of a class in
+        // its base chain (the same reach the `resolve` closure below has);
+        // a qualified `T.M` resolves through the module's own types and the
+        // imported ones.
+        std::unordered_set<const ConstMemberSymbol*> inTypeProbe;
+        std::function<std::optional<PrimitiveType>(const ConstMemberSymbol*)>
+            declaredConstType =
+                [&](const ConstMemberSymbol* scs)
+                    -> std::optional<PrimitiveType> {
+            if (!scs) return std::nullopt;
+            // A cyclic const pair (`const A := B; const B := A;`) would
+            // otherwise recurse forever through the inferred-type arm.
+            if (!inTypeProbe.insert(scs).second) return std::nullopt;
+            struct PopGuard {
+                std::unordered_set<const ConstMemberSymbol*>& s;
+                const ConstMemberSymbol* k;
+                ~PopGuard() { s.erase(k); }
+            } pop{inTypeProbe, scs};
+            if (scs->declaredPrimitiveType) return *scs->declaredPrimitiveType;
+            // SEAM-DEBT: #11348 a LOCAL const member's DECLARED type is read
+            // off its AST initializer (an imported one carries
+            // `declaredPrimitiveType` instead, so the cast answers null for
+            // it) — the div-by-zero probe needs the divisor's type to know
+            // that a `double` divisor has no §6.3 fault.
+            auto* scd = dynamic_cast<const ast::ConstDecl*>(scs->decl);
+            if (!scd) return std::nullopt;
+            if (scd->type) {
+                const TypeRef* srt = ctx_.resolvedType(*scd->type);
+                if (!srt || srt->kind != TypeRef::Kind::Primitive ||
+                    srt->nullable)
+                    return std::nullopt;
+                return srt->primitive;
+            }
+            // An INFERRED type: the initializer's own shape. The reference
+            // resolver is not followed here (the guard above already
+            // bounds the recursion), so a reference inside the initializer
+            // leaves the type undecided.
+            if (scd->value) {
+                const ConstRefTypeResolver noRefs =
+                    [](const ast::Expr&) -> std::optional<PrimitiveType> {
+                    return std::nullopt;
+                };
+                return constantExprType(*scd->value, noRefs);
+            }
+            return std::nullopt;
+        };
+        std::function<std::optional<PrimitiveType>(const ast::Expr&)>
+            typeOfRef = [&](const ast::Expr& ref)
+                -> std::optional<PrimitiveType> {
+            if (const auto* id =
+                    dynamic_cast<const ast::IdentifierExpr*>(&ref)) {
+                for (TypeSymbol* ts = t; ts;) {
+                    for (Symbol* sm : ts->members) {
+                        auto* scs = dynamic_cast<ConstMemberSymbol*>(sm);
+                        if (!scs || scs->name != id->name) continue;
+                        return declaredConstType(scs);
+                    }
+                    TypeSymbol* nb = nullptr;
+                    for (TypeSymbol* base : ts->baseTypes)
+                        if (base && base->kind == ast::TypeDeclKind::Class) {
+                            nb = base;
+                            break;
+                        }
+                    ts = nb;
+                }
+                return std::nullopt;
+            }
+            const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&ref);
+            if (!ma) return std::nullopt;
+            const auto* head =
+                dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
+            if (!head) return std::nullopt;
+            TypeSymbol* owner = nullptr;
+            if (ctx_.module())
+                for (Symbol* child : ctx_.module()->children)
+                    if (auto* cts = dynamic_cast<TypeSymbol*>(child))
+                        if (cts->name == head->name) {
+                            owner = cts;
+                            break;
+                        }
+            if (!owner)
+                if (const auto* imported =
+                        ctx_.importedTypesOf(std::string(head->name)))
+                    for (TypeSymbol* its : *imported)
+                        if (its->name == head->name) {
+                            owner = its;
+                            break;
+                        }
+            if (!owner) return std::nullopt;
+            for (Symbol* sm : owner->members)
+                if (auto* scs = dynamic_cast<ConstMemberSymbol*>(sm))
+                    if (scs->name == ma->member)
+                        return declaredConstType(scs);
+            return std::nullopt;
+        };
         // Build the `resolve` closure once — used by the (type-independent)
         // div-by-zero probe below AND by the integer-range check further down.
         //
@@ -3332,7 +3436,8 @@ void Resolver::checkTypeConsts(TypeSymbol* t) {
                             dynamic_cast<const ast::ConstDecl*>(scs->decl))
                         if (scd->value)
                             return foldIntConst(*scd->value, resolve,
-                                                 depth + 1);
+                                                 depth + 1, nullptr,
+                                                 &typeOfRef);
                     // fix #3230 (§17.14 / §15.1 / §22.12; family M11 of
                     // umbrella #3152): an imported sibling const has no AST
                     // TypeDecl (the symbol is reconstructed from
@@ -3360,8 +3465,17 @@ void Resolver::checkTypeConsts(TypeSymbol* t) {
         // was silently accepted because the `!cd->type` guard below skipped the
         // whole block. The probe is type-independent — it needs only the
         // initializer expression — so it runs before that guard.
+        //
+        // fix #11348 (§6.3 / §6.4 / §17.14, v0.376): the probe is now
+        // TYPE-AWARE. §6.3 gives a binary-float division no division fault
+        // ("Division by zero produces `±Infinity` or `NaN`. No exception is
+        // raised"), so `const A: double := 1.0 / 3.0;` — and `1.0 / 0.0`,
+        // whose value is `Infinity` — is a constant expression that folds, not
+        // a fault. §6.4's `decimal` division by zero is left to the TYPED
+        // fold, which knows the divisor's exact value.
         if (cd->value) {
-            bool hasDivZero = containsConstDivByZero(*cd->value, resolve);
+            bool hasDivZero = containsConstDivByZero(*cd->value, resolve, 0,
+                                                     &typeOfRef);
             if (hasDivZero) {
                 ctx_.diagnostics().report(
                     Severity::Error, m->declLoc,

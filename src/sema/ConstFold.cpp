@@ -1,6 +1,9 @@
 #include "sema/ConstFold.hpp"
 
+#include <cstdint>
 #include <functional>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -8,6 +11,148 @@
 #include "common/IntLiteral.hpp"
 
 namespace bezel::sema {
+
+namespace {
+
+// fix #11348 / #11349 (§4.2 / §4.3 / §6.2, v0.376): the bit width of an
+// integer primitive, and whether it is unsigned. 0 / false for a
+// non-integer primitive.
+int intPrimitiveWidth(PrimitiveType p) {
+    using P = PrimitiveType;
+    switch (p) {
+        case P::Byte: case P::SByte:  return 8;
+        case P::Short: case P::UShort: return 16;
+        case P::Int: case P::UInt:     return 32;
+        case P::Long: case P::ULong:   return 64;
+        default:                       return 0;
+    }
+}
+
+bool intPrimitiveUnsigned(PrimitiveType p) {
+    using P = PrimitiveType;
+    return p == P::Byte || p == P::UShort || p == P::UInt || p == P::ULong;
+}
+
+// §4.2: the type an integer literal has. A suffix names it (`L`/`l` — long,
+// `u`/`U` — uint, both — ulong); without one it is `int` when the magnitude
+// fits, and otherwise a TARGET-TYPED integer constant (§4.2) whose type the
+// context decides — not decidable from the literal alone, so nullopt.
+std::optional<PrimitiveType> intLiteralType(std::string_view text) {
+    std::string_view t = text;
+    bool isLong = false, isUnsigned = false;
+    if (!t.empty() && (t.back() == 'L' || t.back() == 'l')) {
+        isLong = true;
+        t.remove_suffix(1);
+    }
+    if (!t.empty() && (t.back() == 'u' || t.back() == 'U')) {
+        isUnsigned = true;
+        t.remove_suffix(1);
+    }
+    if (isLong && isUnsigned) return PrimitiveType::ULong;
+    if (isLong) return PrimitiveType::Long;
+    if (isUnsigned) return PrimitiveType::UInt;
+    const std::int64_t mag = common::parseIntLiteral(text);
+    if (mag < 0 || mag > 2147483647LL) return std::nullopt;
+    return PrimitiveType::Int;
+}
+
+// §4.3 / §4.4: the type a floating-point literal has — `double`, `float`
+// (an `f` suffix) or `decimal` (an `m` suffix).
+PrimitiveType floatLiteralType(std::string_view text) {
+    if (text.empty()) return PrimitiveType::None;
+    const char suf = (char)std::tolower((unsigned char)text.back());
+    if (suf == 'm') return PrimitiveType::Decimal;
+    if (suf == 'f') return PrimitiveType::Float;
+    return PrimitiveType::Double;
+}
+
+// §6.2: the type a binary arithmetic or bitwise operation has over two
+// operand types. The floats promote in the order decimal > double > float;
+// two integers keep the wider one, and a mixed-signedness pair is the
+// §6.2 "constant operand across signedness" case, which this shape-only
+// reading does not decide (nullopt).
+std::optional<PrimitiveType> arithmeticResultType(
+    std::optional<PrimitiveType> left, std::optional<PrimitiveType> right) {
+    using P = PrimitiveType;
+    if (!left || !right) return std::nullopt;
+    if (*left == P::Decimal || *right == P::Decimal) {
+        if (*left == P::Decimal && *right == P::Decimal) return P::Decimal;
+        return std::nullopt;  // §6.2: `double` beside `decimal` is an error
+    }
+    if (*left == P::Double || *right == P::Double) return P::Double;
+    if (*left == P::Float || *right == P::Float) return P::Float;
+    const int lw = intPrimitiveWidth(*left), rw = intPrimitiveWidth(*right);
+    if (lw == 0 || rw == 0) return std::nullopt;
+    if (intPrimitiveUnsigned(*left) != intPrimitiveUnsigned(*right))
+        return std::nullopt;  // §6.2's signedness case — not decidable here
+    return lw >= rw ? *left : *right;
+}
+
+}  // namespace
+
+// fix #11348 / #11349 (§4.2 / §4.3 / §4.4 / §6.2, v0.376): the primitive
+// type of a constant expression, decided from its AST shape.
+std::optional<PrimitiveType> constantExprType(
+    const ast::Expr& e,
+    const ConstRefTypeResolver& typeOfRef,
+    int depth) {
+    if (depth > 32) return std::nullopt;
+    if (auto* il = dynamic_cast<const ast::IntLiteralExpr*>(&e))
+        return intLiteralType(il->text);
+    if (auto* fl = dynamic_cast<const ast::FloatLiteralExpr*>(&e))
+        return floatLiteralType(fl->text);
+    if (dynamic_cast<const ast::CharLiteralExpr*>(&e))
+        return PrimitiveType::Char;
+    if (dynamic_cast<const ast::BoolLiteralExpr*>(&e))
+        return PrimitiveType::Bool;
+    if (dynamic_cast<const ast::StringLiteralExpr*>(&e) ||
+        dynamic_cast<const ast::VerbatimStringExpr*>(&e))
+        return PrimitiveType::String;
+    if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+        if (u->op == "not") return PrimitiveType::Bool;
+        if (!u->operand) return std::nullopt;
+        if (u->op == "~") {
+            // §6.5: the complement's type is its operand's.
+            return constantExprType(*u->operand, typeOfRef, depth + 1);
+        }
+        if (u->op == "-" || u->op == "+" || u->op == "move")
+            return constantExprType(*u->operand, typeOfRef, depth + 1);
+        return std::nullopt;
+    }
+    if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        if (!b->left || !b->right) return std::nullopt;
+        const std::string_view op = b->op;
+        if (op == "=" || op == "<>" || op == "<" || op == ">" || op == "<=" ||
+            op == ">=")
+            return PrimitiveType::Bool;
+        if (op == "and" || op == "or") return PrimitiveType::Bool;
+        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "mod" ||
+            op == "%" || op == "&" || op == "|" || op == "^") {
+            return arithmeticResultType(
+                constantExprType(*b->left, typeOfRef, depth + 1),
+                constantExprType(*b->right, typeOfRef, depth + 1));
+        }
+        if (op == "<<" || op == ">>") {
+            // fix #11349 (§6.5, v0.376): "A shift's result type is the type
+            // of its left operand. The right operand supplies only the shift
+            // count: it does not participate in the mixed-type promotion of
+            // §6.2" — so `1u << 31` is a `uint`, and `~(1u << 31)` is the
+            // `uint` complement (2147483647), not the `int` one. The shift
+            // is not promoted with its count.
+            return constantExprType(*b->left, typeOfRef, depth + 1);
+        }
+        return std::nullopt;
+    }
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (!c->condition || !c->thenValue || !c->elseValue)
+            return std::nullopt;
+        return constantExprType(*c->thenValue, typeOfRef, depth + 1);
+    }
+    if (dynamic_cast<const ast::IdentifierExpr*>(&e) ||
+        dynamic_cast<const ast::MemberAccessExpr*>(&e))
+        return typeOfRef ? typeOfRef(e) : std::nullopt;
+    return std::nullopt;
+}
 
 // per §6.5 (#1210; domain rule since v0.242, #3045; result truncation since
 // v0.247, #3078): the shift count's domain is bounded by the LEFT operand's
@@ -101,7 +246,8 @@ std::optional<long long> foldIntConst(
     int depth,
     std::function<std::optional<long long>(
         const ast::Expr& base, std::string_view member, bool& errorSeen)>
-        resolveMemberAccess) {
+        resolveMemberAccess,
+    const ConstRefTypeResolver* typeOfRef) {
     if (depth > 64) return std::nullopt;  // cyclic / runaway const reference
 
     // Integer literal — the leaf case.
@@ -139,7 +285,7 @@ std::optional<long long> foldIntConst(
         // absent operand declines to fold instead of dereferencing null.
         if (!u->operand) return std::nullopt;
         auto v = foldIntConst(*u->operand, resolveIdent, depth + 1,
-                              resolveMemberAccess);
+                              resolveMemberAccess, typeOfRef);
         if (!v) return std::nullopt;
         if (u->op == "-") return -*v;
         if (u->op == "+") return *v;
@@ -161,9 +307,9 @@ std::optional<long long> foldIntConst(
         // null.
         if (!b->left || !b->right) return std::nullopt;
         auto l = foldIntConst(*b->left, resolveIdent, depth + 1,
-                              resolveMemberAccess);
+                              resolveMemberAccess, typeOfRef);
         auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
-                              resolveMemberAccess);
+                              resolveMemberAccess, typeOfRef);
         if (!l || !r) return std::nullopt;
         if (b->op == "+") return *l + *r;
         if (b->op == "-") return *l - *r;
@@ -271,27 +417,52 @@ bool containsConstDivByZero(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
         resolveIdent,
-    int depth) {
+    int depth,
+    const ConstRefTypeResolver* typeOfRef) {
     if (depth > 64) return false;  // cyclic / runaway const reference
     if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
         if (!b->left || !b->right) return false;
         if (b->op == "/" || b->op == "mod") {
-            auto r = foldIntConst(*b->right, resolveIdent, depth + 1);
-            // §17.14 (v0.184, #1688): a division/modulo-by-zero in a const
-            // initializer is a compile error. When `foldIntConst` returns a
-            // value, check if it is zero. When it returns nullopt (the
-            // divisor's value cannot be folded — e.g. a forward reference, an
-            // imported const, or a non-integer const), we cannot prove the
-            // divisor is non-zero at compile time, so we conservatively report
-            // division-by-zero rather than silently accepting the const.
-            if (!r || *r == 0) return true;
+            // fix #11348 (§6.3 / §6.4 / §17.14, v0.376): an evaluation fault
+            // is a division by zero at an INTEGER or `decimal` type. §6.3
+            // gives a binary-float division NO division fault — "Division by
+            // zero produces `±Infinity` or `NaN`. No exception is raised" —
+            // so a `float`/`double` divisor is never reported here; the
+            // constant folds to `Infinity`/`NaN` as at run time. A `decimal`
+            // divisor is left to the TYPED fold (§6.4's
+            // `DivideByZeroException`), which knows the divisor's exact
+            // value and reports the §17.14 fault at the constant
+            // expression; guessing here would be a second, weaker verdict.
+            bool report = true;
+            if (typeOfRef) {
+                const auto dt = constantExprType(*b->right, *typeOfRef);
+                if (dt && (*dt == PrimitiveType::Float ||
+                           *dt == PrimitiveType::Double ||
+                           *dt == PrimitiveType::Decimal))
+                    report = false;
+            }
+            if (report) {
+                auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
+                                      nullptr, typeOfRef);
+                // §17.14 (v0.184, #1688): a division/modulo-by-zero in a const
+                // initializer is a compile error. When `foldIntConst` returns a
+                // value, check if it is zero. When it returns nullopt (the
+                // divisor's value cannot be folded — e.g. a forward reference, an
+                // imported const, or a non-integer const), we cannot prove the
+                // divisor is non-zero at compile time, so we conservatively report
+                // division-by-zero rather than silently accepting the const.
+                if (!r || *r == 0) return true;
+            }
         }
-        return containsConstDivByZero(*b->left, resolveIdent, depth + 1) ||
-               containsConstDivByZero(*b->right, resolveIdent, depth + 1);
+        return containsConstDivByZero(*b->left, resolveIdent, depth + 1,
+                                     typeOfRef) ||
+               containsConstDivByZero(*b->right, resolveIdent, depth + 1,
+                                     typeOfRef);
     }
     if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
         return u->operand &&
-               containsConstDivByZero(*u->operand, resolveIdent, depth + 1);
+               containsConstDivByZero(*u->operand, resolveIdent, depth + 1,
+                                      typeOfRef);
     return false;
 }
 
