@@ -48,13 +48,14 @@
 // THE ONE CASE THAT IS STILL MATERIALIZED. §28.3 (v0.357), "Returning a
 // deferred-activation frame": every borrow a returned frame carries must be
 // "sourced from the method's own parameters or receiver"; one that reaches a
-// scope-bound local is to be materialized instead. Where the returned
-// pipeline reaches a local of the returning activation that the ownership
-// checker did not reject (#8565) — an owned local captured by the callback —
-// or an `owned` parameter, the edge keeps the eager drain: MEASURED, deferring those is a heap-use-after-free
-// (or, for the captured local, silently enumerates nothing). The
-// `materialized_*` rows pin them under the strict oracle. The same fallback
-// covers a pipeline first bound to a local (`var q := ...; return q;`).
+// scope-bound local is rejected at the return. Where the returned pipeline
+// reaches an `owned` parameter, the edge keeps the eager drain: MEASURED,
+// deferring that is a heap-use-after-free. The `materialized_*` row pins it
+// under the strict oracle. An owned local captured by the callback took the same
+// way while the ownership checker did not reject it (#8565); since #10910 it
+// does, for a built-in class as for a user class, and the
+// `captured_owned_local_*` row pins the refusal. The fallback also covers a
+// pipeline first bound to a local (`var q := ...; return q;`).
 //
 // THE ORACLE. Every row is `runAotChecked` (generated-code ASan + LSan) unless
 // it says otherwise, loops 200 times, and reads its counts off stdout (exit
@@ -76,6 +77,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
@@ -552,40 +554,40 @@ BEZEL_TEST(async_return_ienumerable_coercion_7867,
                       "200 9200 0\n");
 }
 
-// §28.3 (v0.357), "Returning a deferred-activation frame": a frame that
-// reaches storage the returning activation releases is materialized, not
-// deferred. The ownership checker admits these shapes, so the return edge has
-// to decide: an owned local captured by the predicate (`a` holds 2 and 3: 5
-// per iteration; `a` holds 1: 1 per iteration, also with the result bound), and
-// an `owned` parameter (5 per iteration). STRICT oracle. (A typed
-// collection-literal local, `var a: Array<int> := [1, 2, 3]`, is NOT among
-// them: since #7980 the checker rejects it, §28.3 borrow-lifetime rule; that
-// program is a conformance-corpus reject candidate.)
-// MEASURED with the pipeline deferred unconditionally: heap-use-after-free,
-// "0" (the captured local is gone when the predicate finally runs), and
-// heap-use-after-free.
+// §39.4 (v0.377), "Returning a deferred-activation frame": the frame's borrow of
+// an `owned` parameter is sourced from the method's own parameter, so the return
+// is admitted, but the activation releases the parameter. The query is
+// materialized, not deferred (5 per iteration). STRICT oracle. MEASURED with the
+// pipeline deferred unconditionally: heap-use-after-free.
 BEZEL_TEST(async_return_ienumerable_coercion_7867,
            materialized_when_the_frame_reaches_activation_owned_storage_spec_28_3) {
-    const std::string af =
-        "  public static async method AF(s: string, xs: Array<int>): "
-        "Task<IEnumerable<int>> ";
-    expectLazyStrict(af + "var a := new Array<int>(); a.Add(2); a.Add(3); "
-                          "return xs.Where(lambda(x) => a.Contains(x)); end AF;\n",
-                     "t := t + (await AF(loc, shared)).Sum();", "1000 0 0\n");
-    expectLazyStrict(af + "var a := new Array<int>(); a.Add(1); "
-                          "return xs.Where(lambda(x) => a.Contains(x)); end AF;\n",
-                     "t := t + (await AF(loc, shared)).Sum();", "200 0 0\n");
     expectLazyStrict(
         "  public static method Mk(): owned Array<int> var a := new Array<int>(); "
         "a.Add(1); a.Add(2); a.Add(3); return a; end Mk;\n"
         "  public static async method AO(owned xs: Array<int>): "
         "Task<IEnumerable<int>> return xs.Where(lambda(x) => x > 1); end AO;\n",
         "t := t + (await AO(Program.Mk())).Sum();", "1000 0 0\n");
-    // A captured `new` local with the result BOUND (LeakSanitizer off, #8528).
-    expectLazyLenient(af + "var a := new Array<int>(); a.Add(1); "
-                           "return xs.Where(lambda(x) => a.Contains(x)); end AF;\n",
-                      "var it := await AF(loc, shared); for var x in it do t := t + x; end;",
-                      "200 0 0\n");
+}
+
+// §39.4 (v0.377): "A capture-set contribution that reaches a scope-bound local
+// [...] is rejected at the return site exactly as a directly-carried borrow of
+// one is". Before #10910 the checker did not read the capture of a built-in
+// class (#8565): these programs ran, because the query was materialized at the
+// return, while the same program over a user class was refused.
+BEZEL_TEST(async_return_ienumerable_coercion_7867,
+           captured_owned_local_in_a_returned_query_is_refused_spec_39_4) {
+    for (const char* decl :
+         {"  public static async method AF(xs: Array<int>): Task<IEnumerable<int>> ",
+          "  public static method AF(xs: Array<int>): IEnumerable<int> "}) {
+        bezel::test::JitResult r = bezel::test::runAot(lazyProgram(
+            std::string(decl) +
+                "var a := new Array<int>(); a.Add(2); a.Add(3); "
+                "return xs.Where(lambda(x) => a.Contains(x)); end AF;\n",
+            "t := t + 1;"));
+        BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+        BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+            r, "returned closure captures `a` whose source is disposed"));
+    }
 }
 
 // DECLARED CONTROL 2 of 2: the non-async twin. The sync `return` edge has
