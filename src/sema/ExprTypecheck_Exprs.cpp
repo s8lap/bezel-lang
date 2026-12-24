@@ -24140,6 +24140,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                             "ascribed variable type "
                             "(`var f: (\xe2\x80\xa6) -> T := \xe2\x80\xa6`) "
                             "(\xc2\xa7""27.3)");
+                        // fix #10936 (stdlib §5, spec §27.3, v0.376): this
+                        // lambda has NO return type — the one it carries is
+                        // the first `return`'s type, a placeholder the
+                        // compiler disclaims above. A gate that reads a
+                        // §5 callback's return type must stay UNDECIDED for
+                        // it, so it is recorded here.
+                        divergentReturnLambdas_.insert(&e);
                     }
                 }
             }

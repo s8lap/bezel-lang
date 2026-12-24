@@ -22,6 +22,9 @@
 #include "sema/EnumerableElem.hpp"  // fix-forward #9491: sema::userEnumerableClassElemType — the
                                    // ONE "user class implements IEnumerable<T>" recognizer
                                    // (stdlib §5 / §4.12), shared with sema
+#include "sema/LinqStdlibOverloads.hpp"  // fix #10936: the §5 SELECTOR bound's
+                                         // ONE message, shared with sema (the
+                                         // ORDERING key's is read from here too)
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #7299/#7300 shared parse guard)
 
 #include <cerrno>  // ERANGE — stdlib §2.3's 64-bit conversion range failure (fix #8576)
@@ -8674,17 +8677,27 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (!recCmpThunk && recCmpMs)
                         recCmpThunk = buildGenericRecordCompareToThunk(uRef);
                     if (!recCmpThunk) {
+                        // fix #10936 (stdlib §5, spec §14.2 *Interface
+                        // conformance*, v0.376): the §5 SELECTOR bound is read
+                        // by TWO layers, and they share ONE sentence — the
+                        // message lives in `sema/LinqStdlibOverloads.hpp`,
+                        // beside the ORDERING one, and SEMA reads the same
+                        // function (the #1463 name-list-skew lesson: two
+                        // readers of one rule must not disagree about the same
+                        // element type). Only the trailing clause is this
+                        // layer's own reason — the `CompareTo` could not be
+                        // dispatched, which is the fact only CODEGEN has.
+                        //
+                        // The type is named the way SEMA names it (the head
+                        // name), so the two layers' sentences differ in the
+                        // REASON and in nothing else.
                         const std::string_view en = uRef->declaration->name;
                         ctx_.diagnostics().report(
                             Severity::Error, call.span.begin,
-                            std::string(m) +
-                            "() with a selector requires the selector's result "
-                            "type to satisfy `U: IComparable<U>` (stdlib §5 / §2.8, "
-                            "spec §14.2); `" +
-                            (en.empty() ? std::string("<result>")
-                                        : std::string(en)) +
-                            "` does not — its `CompareTo` could not be "
-                            "resolved for dispatch.");
+                            sema::stdlibLinqSelectorResultNotComparableMessage(
+                                m,
+                                en.empty() ? std::string_view("<result>") : en,
+                                sema::kLinqSelectorResultNotComparableReasonDispatch));
                         return llvm::ConstantPointerNull::get(ptrTy());
                     }
                     // The record's own layout — the same struct the thunk

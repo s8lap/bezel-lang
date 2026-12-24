@@ -856,6 +856,19 @@ private:
     bool linqSelectorUnsatisfied(const ast::CallExpr& ce, const TypeRef* u,
                                  std::string_view m);
     std::unordered_set<const ast::CallExpr*> linqSelectorGateReported_;
+    // fix #10936 (stdlib §5, spec §27.3, v0.376): the LAMBDA LITERALS whose
+    // return type could NOT be inferred — §27.3's "a block-bodied lambda with
+    // no target type has divergent `return` types — its return type cannot be
+    // inferred".
+    //
+    // Such a lambda has NO return type: the compiler has already said so, and
+    // the type it carries (the first `return`'s type) is a placeholder the
+    // compiler itself disclaims. A gate that reads the key's type must
+    // therefore stay UNDECIDED — it must not add a second, untrue "the key
+    // does not implement `IComparable`" on top of the inference error
+    // (the §5 ORDERING gate's shape; the §5 SELECTOR gate's own nullable arm
+    // is pre-existing and keeps its wording).
+    std::unordered_set<const ast::Expr*> divergentReturnLambdas_;
     // fix #9471 (stdlib §5 / §5.1, spec §14.2 *Interface conformance* rule 4
     // / §10.5, v0.360): does the ENUM `elem` conform to `IComparable<elem>`
     // (the self-recurrent bound an enum satisfies only by LISTING
@@ -864,6 +877,21 @@ private:
     // was reported, once per call). Defined beside `linqSelectorUnsatisfied`
     // in ExprTypecheck_Calls.cpp.
     bool enumSelfComparable(const TypeRef* elem);
+    // fix #10936 (stdlib §4.4 / §4.5 / §5 / §2.8, spec §14.2 *Interface
+    // conformance* / §14.1, v0.376): does `elem` satisfy the bound
+    // `T: IComparable<T>`? THE ONE verdict — the §4.4 / §4.5 `Sort()` /
+    // `Sorted()` gate reads it, so that gate's answer is unchanged.
+    // Defined in ExprTypecheck_Calls.cpp beside `enumSelfComparable`.
+    bool typeSatisfiesSelfComparable(const TypeRef* elem);
+    // fix #10936 (stdlib §5 / §2.8, spec §14.2 *Interface conformance* rules 1
+    // and 3, v0.376): the §5 FAMILY's answer to the same bound — the §4.4 chain
+    // above PLUS the RECORD family (`userRecordComparableAtInstance`), which is
+    // the verdict the §5.1 `Min()` / `Max()` gate reads for a record. The §5
+    // ORDERING operators' `TKey: IComparable<TKey>` key gate and the §5
+    // selector `Min<U>` / `Max<U>` gate read THIS one, so the two §5 gates
+    // cannot disagree with each other. Defined beside
+    // `typeSatisfiesSelfComparable` in ExprTypecheck_Calls.cpp.
+    bool typeSatisfiesSelfComparableForLinq(const TypeRef* elem);
     bool linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
                                            std::string_view m);
     bool linqNoSelectorEnumNotComparable(const ast::CallExpr& ce,

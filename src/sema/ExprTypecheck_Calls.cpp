@@ -1928,6 +1928,60 @@ bool ExprTC::linqSelectorComparableUnsatisfied(const ast::CallExpr& ce,
                 "substitutions (spec §14.2).");
         return true;
     }
+    // fix #10936 (stdlib §5, spec §14.2 *Interface conformance* / §14.1,
+    // v0.376): a CLASS / RECORD / INTERFACE `U` that does NOT satisfy
+    // `U: IComparable<U>`.
+    //
+    // THE DEFECT THIS CLOSES. The bound is the SELF-recurrence — §14.2's
+    // *Interface conformance* rules 1, 2 and 3 read `T: IComparable<T>` as
+    // "the type reaches `IComparable` AT ITS OWN TYPE ARGUMENTS" (§14.1's
+    // substitution is what tells `Box<int>` from `Box<string>`), and §12.9's
+    // own instantiation walk is what composes it. The gate above decided
+    // only the ENUM family (rule 4) and the NULLABLE family; a CLASS, a
+    // RECORD and an INTERFACE `U` were NOT decided at all, so
+    //
+    //     class B<T>: IComparable<B<string>>
+    //       public V: T;
+    //       public method CompareTo(other: B<string>): int => other.V.Length;
+    //     end B;
+    //     class D: B<int> … end D;
+    //
+    // was admitted as the `U` of `Min<U>(selector: (T) -> U): U`, and the
+    // comparison then read the `int` field as a `string` — the
+    // heap-buffer-overflow of issue #10936, on the SELECTOR path.
+    //
+    // THE VERDICT is `typeSatisfiesSelfComparableForLinq` — THE ONE predicate
+    // the §5 ORDERING operators' key gate reads for the same bound, so the two
+    // §5 gates cannot disagree about what a type is comparable to itself. It
+    // is the §4.4 / §4.5 `Sort()` / `Sorted()` gate's chain PLUS the RECORD
+    // family (the §5.1 `Min()` / `Max()` gate's own verdict for a record) —
+    // the chain alone has no record arm, and §14.2's rule 1 admits a record
+    // that reaches `IComparable<Self>` through an extending interface (the
+    // corpus case `l2_8_9960` pins the selector form over such a record as
+    // admitted, and it ran on the base).
+    //
+    // ⚠ ONLY THE CLASS / RECORD / INTERFACE FAMILIES ARE DECIDED HERE. The
+    // enum family is the arm above's own (with its §10.5 wording, which the
+    // corpus cases l5_9982 / l5_9983 / l5_9984 pin), the nullable family is
+    // the arm above that one's, and the remaining shapes — a `bool`
+    // projection (stdlib §9.4 declares no `IComparable<bool>`), a projection
+    // at a TYPE PARAMETER, a projection at a built-in value record — are
+    // left as they are today. Deciding them is a separate question; this
+    // commit decides the one the issue reports.
+    if (u->kind == TypeRef::Kind::Named && u->declaration &&
+        (u->declaration->kind == ast::TypeDeclKind::Class ||
+         u->declaration->kind == ast::TypeDeclKind::Record ||
+         u->declaration->kind == ast::TypeDeclKind::Interface) &&
+        !typeSatisfiesSelfComparableForLinq(u)) {
+        if (!linqSelectorGateReported_.insert(&ce).second) return true;
+        const std::string spelling = spellTypeRefForDiag(u);
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            bezel::sema::stdlibLinqSelectorResultNotComparableMessage(
+                m, spelling,
+                bezel::sema::kLinqSelectorResultNotComparableReasonConformance));
+        return true;
+    }
     return false;
 }
 
@@ -12752,6 +12806,214 @@ bool ExprTC::enumSelfComparable(const TypeRef* elem) {
         elem, ctx_.builtinInterfaceSym("IComparable"));
 }
 
+// fix #10936 (stdlib §4.4 / §4.5 / §5 / §2.8, spec §14.2 *Interface
+// conformance* / §14.1 *Instantiation and its site*, v0.376): does the type
+// `elem` satisfy the bound `T: IComparable<T>`?
+//
+// THE ONE VERDICT. stdlib §4.4's `Array<T>.Sort()` / `Sorted()` and §4.5's
+// `OwningArray<T>.Sort()` carry the bound `where T: IComparable<T>` on the
+// ELEMENT type, and stdlib §5's `OrderBy<TKey>` / `OrderByDescending<TKey>` /
+// `ThenBy<TKey>` / `ThenByDescending<TKey>` carry it on the KEY type and its
+// selector forms of `Min<U>` / `Max<U>` on the PROJECTION type. The bound is
+// ONE bound, so the answer is ONE answer: this predicate. Before this fix the
+// §4.4 gate held the answer in an inline chain inside the collection arm and
+// the §5 gates held none at all — so a class that implements
+// `IComparable<ANOTHER TYPE>` was refused by `Sort()` and ADMITTED by
+// `OrderBy()`, which then dispatched a `CompareTo(other: int)` with an object
+// pointer (issue #10936: a heap-buffer-overflow, and a wrong order whose
+// result varies between builds).
+//
+// THE ANSWER IS §14.2'S, AT THE INSTANTIATION. The bound names the
+// SELF-recurrence: `IComparable<T>` at `T`'s OWN type arguments. So the
+// question is not "does the type reach `IComparable`" but "does it reach
+// `IComparable<elem>`" — §14.1's substitution (the instance's arguments into
+// the declaration) is what tells `Box<int>` from `Box<string>`, and §12.9's
+// own instantiation walk (`collectAncestorInstantiationsOf`) is what composes
+// it. The arms below are the §4.4 gate's own, moved here unchanged.
+//
+// THE ARMS, in the §4.4 gate's order:
+//
+//   (a) a PRIMITIVE that conforms to `IComparable<Self>` — stdlib §2.8
+//       declares the interface, and §9.1 / §9.2 / §9.3 / §9.5 / §9.6 declare
+//       the primitives that conform to it (spec §14.2 *Interface
+//       conformance* rule 5). `bool` (§9.4) and `Object` (§8.1) declare none.
+//   (b) the DIRECT base list's own `IComparable<elem>` entry — the
+//       substitution-aware check of #2772 item 2 (a class `X:
+//       IComparable<Other>` is NOT comparable by X's own identity).
+//   (c) the IMPORTED-class fallback of #3139 (the name is right, the type
+//       argument cannot be composed) — the conservative position.
+//   (d) the CLASS / INTERFACE closure (§14.2 rules 1 and 3) — the
+//       instantiation-aware predicate `classOrIfaceComparableAtInstance`.
+//   (e) the INTERFACE extension chain (§14.2 rule 3) — `selfComparableIface`.
+//   (f) the built-in VALUE records of stdlib §2.5 / §2.6 (`DateTime`,
+//       `TimeSpan`, `DateOnly`, `TimeOnly`, `Guid`) — they carry no user
+//       TypeDecl, so no arm above can see their conformance.
+//   (g) a TYPE PARAMETER whose OWN declared constraints guarantee the
+//       conformance (§14.2 rule 6) — `typeParamGuaranteesSelfInterface`.
+//
+// ⚠ A NULLABLE type satisfies NOTHING here: spec §14.2's constraint table
+// reads `where T: IFoo` as "NON-NULLABLE types conforming to `IFoo`", so
+// `int?` is not `int` and `K?` is not `K`. Every arm below either excludes
+// the nullable spelling outright or compares the type argument with
+// `typeRefEqual`, which distinguishes the two.
+//
+// ⚠ AN UNDECIDABLE shape is ADMITTED (the sound direction): a type this
+// predicate cannot read (an unresolved placeholder, a shape with no
+// declaration and no stdlib name) is not refused here. §14.2's deferral to
+// the instantiation covers a constraint that is UNDECIDABLE at the
+// declaration, and an unreadable one cannot establish the conformance
+// either — but the §4.4 gate has always refused an unreadable element, and
+// the two gates must agree, so an unreadable shape is REFUSED here exactly
+// as the §4.4 gate refuses it.
+bool ExprTC::typeSatisfiesSelfComparable(const TypeRef* elem) {
+    if (!elem) return false;
+    // (a) a PRIMITIVE that conforms to `IComparable<Self>`.
+    bool ok = (elem->kind == TypeRef::Kind::Primitive && !elem->nullable &&
+               primitiveIsSelfComparable(elem->primitive));
+    // (g) a TYPE PARAMETER whose own constraints guarantee the conformance.
+    if (!ok && linqElemIsInScopeTypeParam(elem))
+        ok = typeParamGuaranteesSelfInterface(
+                 elem->headName(), elem,
+                 ctx_.builtinInterfaceSym("IComparable")) ==
+             SelfBoundVerdict::Guaranteed;
+    if (!ok && elem->kind == TypeRef::Kind::Named) {
+        // (b) the DIRECT base list's own `IComparable<elem>` entry, with the
+        // element's own generic arguments substituted into it (§14.1).
+        //
+        // fix #2772 item 2 (spec §14.2, stdlib §4.4, v0.276): the arm must
+        // also check the TYPE ARGUMENT of `IComparable<T>` — the conformance
+        // requirement is `T: IComparable<T>`, not just `T: IComparable<Any>`.
+        // A class `X: IComparable<Other>` is NOT comparable by X's own
+        // identity; only `X: IComparable<X>` satisfies the self-recurrence.
+        //
+        // A generic class (`Box<T>: IComparable<Box<T>>`) needs the same
+        // strict check as a non-generic class, but the baseTypeRef contains
+        // the UNSUBSTITUTED generic form (`Box<T>`), so the element type's own
+        // generic arguments are substituted in before the comparison: for
+        // `Box<int>` the substitution `T -> int` turns `IComparable<Box<T>>`
+        // into `IComparable<Box<int>>`, whose argument equals `Box<int>` —
+        // YES; for `Box<T>: IComparable<Other>` it stays `IComparable<Other>`
+        // — NO.
+        auto* icomparableSym = ctx_.builtinInterfaceSym("IComparable");
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        if (elem->declaration &&
+            !elem->declaration->genericParams.empty()) {
+            for (std::size_t i = 0;
+                 i < elem->declaration->genericParams.size() &&
+                 i < elem->genericArgs.size();
+                 ++i) {
+                if (auto* gp = dynamic_cast<GenericParamSymbol*>(
+                        elem->declaration->genericParams[i])) {
+                    subst[gp->name] = elem->genericArgs[i];
+                }
+            }
+        }
+        bool baseTypeRefsHasIComparableEntry = false;
+        if (elem->declaration) {
+            for (const TypeRef* bt : elem->declaration->baseTypeRefs) {
+                if (!bt || bt->nullable || bt->kind != TypeRef::Kind::Named ||
+                    bt->declaration != icomparableSym ||
+                    bt->genericArgs.size() != 1)
+                    continue;
+                baseTypeRefsHasIComparableEntry = true;
+                TypeRef* btArgSubst = sema::substituteGenericArgs(
+                    bt->genericArgs[0], sema::SubstArgs{ctx_, subst});
+                if (typeRefEqual(btArgSubst, elem)) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        // (c) the IMPORTED-class fallback of #3139: the name is right and the
+        // type argument cannot be composed — the conservative position.
+        if (!ok && elem->declaration && !baseTypeRefsHasIComparableEntry &&
+            declaresBuiltinInterface(elem->declaration, "IComparable"))
+            ok = true;
+        // (d) the CLASS closure (§14.2 rule 1), at the element's OWN type
+        // arguments.
+        //
+        // fix #10020 (spec §14.2 *Interface conformance* rule 1 / §14.1, stdlib
+        // §4.4 / §2.8, v0.361): the CLASS family is decided by
+        // `classOrIfaceComparableAtInstance` — THE ONE predicate the §5.1
+        // `Min()` / `Max()` gate reads for a class — so the two gates cannot
+        // disagree about the same element type. The predicate answers BOTH
+        // questions the hand-rolled chain answered separately: the NAME
+        // question (does the closure reach `IComparable` at all?) and the
+        // INSTANTIATION question (at the element's OWN type arguments, does it
+        // reach `IComparable<elem>`?).
+        if (!ok && elem->declaration &&
+            elem->declaration->kind == ast::TypeDeclKind::Class)
+            ok = !elem->nullable && classOrIfaceComparableAtInstance(elem);
+        // (e) the INTERFACE extension chain (§14.2 rule 3).
+        //
+        // #2768 (stdlib §4.4 / §2.8, spec §14.2, v0.240): an INTERFACE
+        // element that names `IComparable<E>` with E the interface ITSELF.
+        // §14.2's interface-conformance rule 3 admits an interface
+        // substitution, and the self-recurrence is what keeps `string`
+        // (stdlib §9.6 declares it at its OWN type arguments, never
+        // `IComparable<IComparable<string>>`) out of this arm.
+        if (!ok && selfComparableIface(ctx_, elem, icomparableSym)) ok = true;
+        // (f) the built-in VALUE records of stdlib §2.5 / §2.6.
+        //
+        // fix #7766 (stdlib §2.5 / §4.4 / §2.8, spec §14.2, v0.355):
+        // `DateTime`, `TimeSpan`, `DateOnly` and `TimeOnly` carry no user
+        // TypeDecl (no `baseTypeRefs`), so none of the arms above saw their
+        // conformance. `Guid` (stdlib §2.6, `IComparable<Guid>`) is a
+        // 128-bit struct whose lowering is not a scalar word, so it needs its
+        // own arm.
+        if (!ok && !elem->nullable &&
+            !(elem->declaration && elem->declaration->decl)) {
+            const std::string_view bn = namedTypeName(elem);
+            if (bn == "DateTime" || bn == "TimeSpan" || bn == "DateOnly" ||
+                bn == "TimeOnly")
+                ok = true;
+        }
+        if (!ok && sema::isStdlibGuidType(elem)) ok = true;
+    }
+    return ok;
+}
+
+// fix #10936 (stdlib §5 / §2.8, spec §14.2 *Interface conformance* rules 1
+// and 3, v0.376): the §5 FAMILY's answer to `T: IComparable<T>` — the §4.4
+// chain above PLUS the RECORD family.
+//
+// WHY THE RECORD FAMILY IS ITS OWN ARM. The §4.4 / §4.5 `Sort()` / `Sorted()`
+// chain has NO record arm: a RECORD that reaches `IComparable<Self>` through
+// an EXTENDING INTERFACE — `record Pt: IRank<Pt>`, `interface IRank<T>:
+// IComparable<T>` — is REFUSED by `Array<Pt>.Sort()` ("Pt does not implement
+// IComparable<Pt>"), while §14.2 rule 1 admits the shape ("T is a class that
+// lists I (or any interface extending I) in its inheritance clause, that
+// inherits from a class which conforms to I, or that conforms implicitly").
+// MEASURED on the base: `Array<Pt>.Sort()` and `Array<Pt>.Sorted()` were
+// refused, while `Array<Pt>.Min()` (the §5.1 no-selector form) and
+// `arr.OrderBy(lambda(p) => p)` (the §5 ordering form) were ADMITTED and
+// printed the right order.
+//
+// ⚠ SO THE §5 GATES MUST NOT INHERIT THAT REFUSAL. §14.2's rule 1 admits the
+// shape; the §5.1 `Min()` / `Max()` gate admits it (through
+// `userRecordComparableAtInstance` — the §12.9 instantiation walk, the same
+// walk the assignment check reads); the corpus case `l2_8_9960` PINS it
+// ("Max(selector) and Min(selector) over a record U conforming through an
+// interface chain" — expected `run`). Refusing it here would be a false
+// refusal of a document-admissible program that compiled and ran on the base.
+//
+// The §4.4 gate keeps its own chain: widening THAT gate is a separate question
+// (the sort comparator's path for such a record is not exercised anywhere, so
+// admitting it there would be an unmeasured change), and this issue does not
+// claim it. The two gates' disagreement is reported, not silently fixed.
+bool ExprTC::typeSatisfiesSelfComparableForLinq(const TypeRef* elem) {
+    if (typeSatisfiesSelfComparable(elem)) return true;
+    // spec §14.2 *Interface conformance* rule 4 (v0.376): an enum that lists
+    // `IComparable<Self>` "(or any interface extending I)".
+    if (enumSelfComparable(elem)) return true;
+    // The RECORD family's own verdict — the one the §5.1 `Min()` / `Max()` gate
+    // reads (`inheritsBuiltinInterface` for the NAME question, §12.9's
+    // `collectAncestorInstantiationsOf` for the INSTANTIATION question). It is
+    // kind-restricted to records and excludes a nullable record, so the OR
+    // cannot widen any other family.
+    return userRecordComparableAtInstance(elem);
+}
+
 // fix #8331 (stdlib §1 *Block-by-name*, §4.4-§4.19, v0.355): the CONCRETE
 // built-in collection heads' documented surface — ONE row per head — and the
 // gate that reads it.
@@ -22654,6 +22916,91 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     // owning-container `allowedOwningMethod` check, per the
                     // note at the `OwningSet` + `Take` reject below), and
                     // re-adding it would answer a question #5362 did not ask.
+                    // fix #10936 (stdlib §5, spec §14.2 *Interface
+                    // conformance* / §14.1, v0.376): the ORDERING operators'
+                    // `TKey: IComparable<TKey>` bound, decided at the CALL.
+                    //
+                    // stdlib §5 declares all four as
+                    //     public method OrderBy<TKey>(key: (T) -> TKey):
+                    //         IOrderedEnumerable<T> where TKey: IComparable<TKey>;
+                    //     public method OrderByDescending<TKey>(key: (T) -> TKey):
+                    //         IOrderedEnumerable<T> where TKey: IComparable<TKey>;
+                    // and the `IOrderedEnumerable<T>` block's
+                    //     public method ThenBy<TKey>(key: (T) -> TKey):
+                    //         IOrderedEnumerable<T> where TKey: IComparable<TKey>;
+                    //     public method ThenByDescending<TKey>(key: (T) -> TKey):
+                    //         IOrderedEnumerable<T> where TKey: IComparable<TKey>;
+                    // so `TKey` is the KEY FUNCTION'S RETURN TYPE, and the
+                    // bound is the SELF-recurrence `IComparable<TKey>` at
+                    // `TKey`'s own type arguments (spec §14.2 *Interface
+                    // conformance* / §14.1 *Instantiation and its site*).
+                    //
+                    // THE DEFECT THIS CLOSES. The bound was NOT checked at
+                    // the call: the check lived in CODEGEN, in the comparator
+                    // builder, which dispatches a `CompareTo` by NAME. So a
+                    // key class that implements `IComparable<ANOTHER TYPE>`
+                    // — `class K: IComparable<int>` with
+                    // `CompareTo(other: int)` — was admitted, and the
+                    // comparator called that `CompareTo` with an OBJECT
+                    // POINTER where the callee wanted an `int`. MEASURED on
+                    // the base (issue #10936, verbatim): the program SEGFAULTED
+                    // (`heap-buffer-overflow` in `B$CompareTo$spec` under
+                    // `--sanitize=address`), and the sibling whose `CompareTo`
+                    // was `virtual` printed `213` — the WRONG ORDER, and one
+                    // that varies between builds of the same program.
+                    //
+                    // The verdict is `typeSatisfiesSelfComparableForLinq` — THE
+                    // ONE predicate the §5 selector `Min<U>` / `Max<U>` gate
+                    // reads for the same bound, so the two §5 gates cannot
+                    // disagree about what a type is comparable to itself. It is
+                    // the §4.4 / §4.5 `Sort()` / `Sorted()` gate's chain PLUS
+                    // the RECORD family — the §4.4 chain alone has no record
+                    // arm, and §14.2's rule 1 admits a record that reaches
+                    // `IComparable<Self>` through an extending interface (the
+                    // §5.1 `Min()` / `Max()` gate admits it, and the corpus
+                    // case `l2_8_9960` pins it). The §4.4 gate refused this
+                    // very shape on the same array ("`K` does not implement
+                    // `IComparable<K>`"), which is why the two must now answer
+                    // alike.
+                    //
+                    // ⚠ THE KEY TYPE IS READ THROUGH `linqSelectorResultOf`,
+                    // the ONE reader of a §5 callback's return type (a lambda
+                    // literal's inferred return type, or a method reference's
+                    // declared result type, §27.6). A key type that cannot be
+                    // read at all (an unresolved argument, a generic method
+                    // group) is UNDECIDED and the call is KEPT — the sound
+                    // direction, and the same deferral §14.2 makes for a
+                    // constraint that cannot be read.
+                    if (m == "OrderBy" || m == "OrderByDescending" ||
+                        m == "ThenBy" || m == "ThenByDescending") {
+                        if (ce.args.size() == 1 && ce.args[0].value) {
+                            TypeRef* keyTy = linqSelectorResultOf(ce);
+                            // A key at a bare TYPE PARAMETER stays undecided,
+                            // as in the selector gate: the walk reads only
+                            // WRITTEN `where` clauses, and an override or an
+                            // interface implementation may omit the inherited
+                            // ones (spec §14.2 *Constraints on overrides*).
+                            //
+                            // A key whose type FAILED — an Error-kind type, or
+                            // a lambda whose return type could not be inferred
+                            // (§27.3) — stays undecided too: the compiler has
+                            // already said so, and a second "does not
+                            // implement `IComparable`" on top of that error
+                            // would be untrue (the key type is not known).
+                            if (keyTy &&
+                                keyTy->kind != TypeRef::Kind::Error &&
+                                !linqElemIsInScopeTypeParam(keyTy) &&
+                                !divergentReturnLambdas_.count(
+                                    ce.args[0].value.get()) &&
+                                !typeSatisfiesSelfComparableForLinq(keyTy)) {
+                                ctx_.diagnostics().report(
+                                    Severity::Error, ce.span.begin,
+                                    bezel::sema::stdlibLinqOrderKeyNotComparableMessage(
+                                        m));
+                                return false;
+                            }
+                        }
+                    }
                     if (common::isLinqLazyPassthroughOperatorName(m) ||
                         (m == "Take" && colName != "OwningSet")) {
                         auto* lazyTy = makeLazyEnumerable(srcElem);
@@ -26028,344 +26375,17 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             // nullable carrier), and — after the widening above
                             // — would have admitted `Array<uint?>.Sort()` and
                             // its five siblings the same way.
+                            // fix #10936 (stdlib §4.4 / §2.8, spec §14.2
+                            // *Interface conformance*): the element's
+                            // `T: IComparable<T>` verdict is read from
+                            // `typeSatisfiesSelfComparable` — THE ONE
+                            // predicate the §5 ORDERING operators' key gate
+                            // and the §5 selector `Min` / `Max` gate read
+                            // too, so the three gates cannot disagree about
+                            // what a type is comparable to itself.
                             const TypeRef* elemTy472 = recvTy->genericArgs[0];
-                            bool isComparableElem =
-                                (elemTy472 && elemTy472->kind == TypeRef::Kind::Primitive &&
-                                 !elemTy472->nullable &&
-                                 primitiveIsSelfComparable(elemTy472->primitive));
-                            // #1195 / §14.2: also accept a class implementing
-                            // IComparable<T>.
-                            //
-                            // fix #3139 (§2.5, family F1 of #3152): the same
-                            // symbol-side accessor as the Min/Max gate above,
-                            // for the same reason — the `if (td)` guard this
-                            // replaces made the answer "no" for every IMPORTED
-                            // class, so `Array<T>.Sort()` over a
-                            // document-admissible cross-module element was
-                            // rejected while the identical local declaration
-                            // was accepted.
-                            //
-                            // fix #2772 item 2 (spec §14.2, stdlib §4.4, v0.276):
-                            // the class arm must also check the TYPE ARGUMENT of
-                            // IComparable<T> — the conformance requirement is
-                            // T: IComparable<T>, not just T: IComparable<Any>.
-                            // A class `X: IComparable<Other>` is NOT comparable
-                            // by X's own identity; only X: IComparable<X> satisfies
-                            // the self-recurrence.  Iterate over the class's
-                            // baseTypeRefs to find the IComparable entry and
-                            // verify its generic argument equals the element type
-                            // via typeRefEqual.
-                            //
-                            // Note: generic classes (`Box<T>: IComparable<Box<T>>`)
-                            // need the same strict check as non-generic classes,
-                            // but the baseTypeRef contains the UNSUBSTITUTED generic
-                            // form (Box<T>), so we must SUBSTITUTE the element type's
-                            // generic arguments before comparing.  For Box<int>:
-                            //   - build subst {T -> int}
-                            //   - substitute into IComparable<Box<T>> -> IComparable<Box<int>>
-                            //   - check if equals IComparable<Box<int>> -> YES
-                            // For Box<T>: IComparable<Other> with Box<int>:
-                            //   - substitute into IComparable<Other> -> IComparable<Other>
-                            //   - check if equals IComparable<Box<int>> -> NO
-                            auto* icomparableSym =
-                                ctx_.builtinInterfaceSym("IComparable");
-                            // Build substitution: each generic param of the class
-                            // declaration maps to the corresponding type argument
-                            // in the instantiated element type (e.g., T -> int
-                            // for Box<int>).  Empty for non-generic classes.
-                            std::unordered_map<std::string_view, TypeRef*> subst;
-                            if (elemTy472->declaration &&
-                                !elemTy472->declaration->genericParams.empty()) {
-                                for (std::size_t i = 0;
-                                     i < elemTy472->declaration->genericParams.size() &&
-                                     i < elemTy472->genericArgs.size();
-                                     ++i) {
-                                    if (auto* gp = dynamic_cast<GenericParamSymbol*>(
-                                            elemTy472->declaration->genericParams[i])) {
-                                        subst[gp->name] = elemTy472->genericArgs[i];
-                                    }
-                                }
-                            }
-                            // Only check base types if the element has a declaration
-                            // (primitives have no declaration and are handled by the
-                            // primitive check above; they never reach this loop).
-                            bool baseTypeRefsHasIComparableEntry = false;
-                            if (elemTy472->declaration) {
-                                for (const TypeRef* bt :
-                                         elemTy472->declaration->baseTypeRefs) {
-                                    if (!bt || bt->nullable ||
-                                        bt->kind != TypeRef::Kind::Named ||
-                                        bt->declaration != icomparableSym ||
-                                        bt->genericArgs.size() != 1)
-                                        continue;
-                                    baseTypeRefsHasIComparableEntry = true;
-                                    // Substitute the base type's generic arg with the
-                                    // element type's substitution map, then compare
-                                    // against the concrete element type.
-                                    TypeRef* btArgSubst = sema::substituteGenericArgs(
-                                        bt->genericArgs[0],
-                                        sema::SubstArgs{ctx_, subst});
-                                    if (typeRefEqual(btArgSubst, elemTy472)) {
-                                        isComparableElem = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            // fix #3139 (§2.5, family F1 of #3152, v0.276):
-                            // fallback for IMPORTED classes where `baseTypeRefs`
-                            // may not carry the synthesized IComparable entry
-                            // (which lives in `baseTypes` on the symbol, readable
-                            // via `declaresBuiltinInterface`).  This fallback ONLY
-                            // fires when `baseTypeRefs` is genuinely absent of
-                            // IComparable entries — if the loop above ran and found
-                            // IComparable but with a mismatched type argument, the
-                            // class is correctly rejected (the #2772 item 2 strict
-                            // check).  The fallback is the conservative #3139 position
-                            // for the imported-side case where we cannot verify the
-                            // type argument; it is intentionally less precise than
-                            // the local-class strict path.
-                            if (!isComparableElem && elemTy472 &&
-                                elemTy472->kind == TypeRef::Kind::Named &&
-                                elemTy472->declaration &&
-                                !baseTypeRefsHasIComparableEntry &&
-                                declaresBuiltinInterface(elemTy472->declaration,
-                                                        "IComparable")) {
-                                isComparableElem = true;
-                            }
-                            // fix #10020 (spec §14.2 *Interface conformance*
-                            // rule 1 / §14.1 *Instantiation and its site*,
-                            // stdlib §4.4 / §2.8, v0.361): the CLASS family
-                            // is ALSO decided by
-                            // `classOrIfaceComparableAtInstance` — THE ONE
-                            // predicate the §5.1 `Min()`/`Max()` gate reads
-                            // for a class — so the two gates cannot disagree
-                            // about the same element type.
-                            //
-                            // THE DEFECT THIS CLOSES. The chain above reads
-                            // the element's OWN `baseTypeRefs` — its DIRECT
-                            // base list — and the `#3139` fallback reads the
-                            // DIRECT list by NAME. So a class that reaches
-                            // `IComparable<T>` through a GENERIC BASE
-                            // (`class B2<T>: IComparable<T>`, `class Item2:
-                            // B2<Item2>`) was REFUSED with "Item2 does not
-                            // implement IComparable<Item2>", while §14.2 rule 1
-                            // admits an INHERITED implementation ("inherits
-                            // from a class which conforms to I") and the §5.1
-                            // `Min()`/`Max()` gate — which reads the base
-                            // CLOSURE (`inheritsBuiltinInterface`) and then
-                            // §12.9's own instantiation walk
-                            // (`collectAncestorInstantiationsOf`) — admitted
-                            // the very same element. MEASURED on r30-c1:
-                            // `Array<Item2>.Sort()` and `Array<Item2>.Sorted()`
-                            // were refused while `Array<Item2>.Min()` was
-                            // admitted.
-                            //
-                            // The shared predicate answers BOTH questions the
-                            // hand-rolled chain answered separately: the NAME
-                            // question (does the closure reach `IComparable`
-                            // at all?) and the INSTANTIATION question (at the
-                            // element's OWN type arguments, does it reach
-                            // `IComparable<elem>`?). The #2772 item-2 strict
-                            // check — `class X: IComparable<int>` is NOT
-                            // comparable by X's own identity — is the second
-                            // question, asked by §12.9's own walk, so the
-                            // assignment check, the §5.1 gate and this one
-                            // cannot disagree. A class that reaches
-                            // `IComparable` only at OTHER type arguments
-                            // (`class Item3: B2<int>`) stays refused, exactly
-                            // as it is today.
-                            //
-                            // ⚠ A NULLABLE element is REFUSED here: §14.2's
-                            // constraint table reads `where T: IFoo` as
-                            // "NON-NULLABLE types conforming to `IFoo`", so
-                            // `T = Box?` does not satisfy `where T:
-                            // IComparable<T>`. The shared predicate LEAVES the
-                            // nullable case undecided ("not decided here"), so
-                            // the refusal is stated HERE — the same ground the
-                            // corpus case `s14_2_1901` (`Array<Guid?>.Sort()`)
-                            // pins, and the same ground the chain above
-                            // refuses `Array<Box?>.Sort()` on.
-                            //
-                            // ⚠ This arm is ADDITIVE: it can only turn a
-                            // refusal into an admission, and every shape the
-                            // chain above admits is admitted here too (a
-                            // direct `IComparable<elem>` is a closure hit at
-                            // the element's own instantiation). The RECORD
-                            // and ENUM families keep their own arms below —
-                            // the shared predicate is kind-restricted to
-                            // Class and Interface, so it cannot answer for
-                            // them — and the INTERFACE family keeps
-                            // `sema::selfComparableIface`, the predicate
-                            // codegen's interface comparator reads too, so
-                            // the two cannot drift apart.
-                            if (!isComparableElem && elemTy472 &&
-                                elemTy472->kind == TypeRef::Kind::Named &&
-                                elemTy472->declaration &&
-                                elemTy472->declaration->kind ==
-                                    ast::TypeDeclKind::Class)
-                                isComparableElem =
-                                    !elemTy472->nullable &&
-                                    classOrIfaceComparableAtInstance(elemTy472);
-                            // fix #2768 (stdlib §4.4 / §2.8, spec §14.2,
-                            // v0.240): (c) an INTERFACE element that names
-                            // `IComparable<E>` with E the interface ITSELF.
-                            // §14.2's interface-conformance rule 3 admits an
-                            // interface substitution ("T is an interface that
-                            // has I in its extension chain"), and its worked
-                            // example states that `where T: IComparable<int>`
-                            // "admits a mix of primitive, class, record, and
-                            // interface substitutions" — so rejecting
-                            // `Array<IFoo>.Sorted()` for `interface IFoo:
-                            // IComparable<IFoo>` was a FALSE REJECT of a
-                            // document-admissible shape. The self-recurrence is
-                            // required, not just any IComparable base: it is
-                            // what `where T: IComparable<T>` literally asks,
-                            // and it is what keeps `string` (stdlib §9.6:
-                            // `IComparable<string>`, never
-                            // `IComparable<IComparable<string>>`) out of the
-                            // interface arm codegen selects for this shape.
-                            // This predicate is the same test codegen's
-                            // selfComparableIfaceCompareTo applies, with ONE
-                            // difference: codegen additionally requires that a
-                            // non-static one-parameter `CompareTo` actually be
-                            // found among IComparable's members. That is not an
-                            // exact mirror, but it cannot desynchronize the two
-                            // in the dangerous direction — codegen's extra
-                            // conjunct failing is a MISS (the pre-fix
-                            // comparator choice stands), never a fault. So sema
-                            // can never admit an element codegen crashes on.
-                            //
-                            // #1867's convention: the builtin interface is
-                            // matched by IDENTITY, not by name — see
-                            // TypeResolution_Checks.cpp, "Blanket-accepting by
-                            // decl/name was too lenient — it admitted a WRONG
-                            // generic argument".
-                            // #2787: was a hand-rolled copy of the §14.2
-                            // rule-3 self-recurrence scan; now delegates to
-                            // sema::selfComparableIface, THE one definition
-                            // (TypeResolution.hpp). Behaviour is unchanged —
-                            // same identity match on the builtin symbol, same
-                            // typeRefEqual on the argument, same nullable
-                            // exclusion. Do not re-inline it: #2776's pending
-                            // cross-module fix must reach every caller.
-                            //
-                            // fix #8186 (spec §14.2 rule 3, v0.355): the
-                            // shared predicate now walks the EXTENSION CHAIN,
-                            // so an interface whose chain reaches
-                            // `IComparable<Self>` is comparable here too.
-                            if (!isComparableElem &&
-                                selfComparableIface(
-                                    ctx_,
-                                    elemTy472,
-                                    ctx_.builtinInterfaceSym("IComparable")))
-                                isComparableElem = true;
-                            // fix #7766 (stdlib §2.5 / §4.4 / §2.8, spec
-                            // §14.2, v0.355): (d) a BUILT-IN VALUE RECORD.
-                            // stdlib §2.5 declares `DateTime: IComparable<
-                            // DateTime>`, `TimeSpan: IComparable<TimeSpan>`,
-                            // `DateOnly: IComparable<DateOnly>` and `TimeOnly:
-                            // IComparable<TimeOnly>`, and §14.2 admits
-                            // "records ... implementing it". They carry no
-                            // user TypeDecl (no `baseTypeRefs`), so none of
-                            // the arms above saw the conformance. A user type
-                            // of the same name (a real `decl`) keeps the
-                            // arms above, and a NULLABLE element never
-                            // satisfies a type bound (§14.2).
-                            //
-                            // `Guid` (also `IComparable<Guid>`, §2.6) is NOT
-                            // in this arm — it is a 128-bit struct whose
-                            // lowering is not a scalar word, so it needs its
-                            // own arm (the #8237 arm below) and its own
-                            // codegen comparator.
-                            if (!isComparableElem && elemTy472 &&
-                                elemTy472->kind == TypeRef::Kind::Named &&
-                                !elemTy472->nullable &&
-                                !(elemTy472->declaration &&
-                                  elemTy472->declaration->decl)) {
-                                std::string_view bn7766 =
-                                    namedTypeName(elemTy472);
-                                if (bn7766 == "DateTime" ||
-                                    bn7766 == "TimeSpan" ||
-                                    bn7766 == "DateOnly" ||
-                                    bn7766 == "TimeOnly")
-                                    isComparableElem = true;
-                            }
-                            // fix #8237 (stdlib §2.6 / §4.4 / §2.8, spec
-                            // §14.2, v0.355): (e) the BUILT-IN `Guid`.
-                            // stdlib §2.6 declares
-                            //     public record Guid: IComparable<Guid>, IEquatable<Guid>
-                            // with "CompareTo = lexicographic over the 16
-                            // canonical big-endian bytes", so `T = Guid`
-                            // satisfies §4.4's `where T: IComparable<T>` and
-                            // §14.2 admits it ("records ... implementing it").
-                            // `Guid` is a BUILT-IN value record: it carries no
-                            // user TypeDecl, so it has no `baseTypeRefs` and
-                            // the class/record/interface arms above could not
-                            // see its conformance — the same shape #7766
-                            // fixed for §2.5's temporal records. It was
-                            // REFUSED with "Guid does not implement
-                            // IComparable<Guid>" (issue #8237).
-                            //
-                            // ⚠ The predicate is SHARED with codegen
-                            // (`sema::isStdlibGuidType`, sema/
-                            // BuiltinValueTypes.hpp): sema ADMITS the element
-                            // here, and codegen then has to ORDER it by
-                            // §2.6's rule. A codegen that failed to
-                            // recognise an admitted `Guid` would fall through
-                            // to the `bz$intcmp` fallback (an i32 LOAD out of
-                            // a 16-byte value) and sort the array by the low
-                            // half of the Guid's first word — a silent WRONG
-                            // ORDER, worse than the refusal. One definition,
-                            // two sides.
-                            if (!isComparableElem &&
-                                sema::isStdlibGuidType(elemTy472))
-                                isComparableElem = true;
-                            // fix #8262 (stdlib §4.4 / §2.8, spec §14.2
-                            // *Interface conformance* rule 6 / §3.6 rule 2,
-                            // v0.355): (f) a TYPE-PARAMETER element.
-                            //
-                            // Inside a GENERIC body the receiver's element type
-                            // is the body's own parameter (`Array<T>`), and
-                            // EVERY arm above reads the element's
-                            // DECLARATION — its base list — which a type
-                            // parameter has NONE of. So the gate could not
-                            // tell a parameter whose OWN declared constraints
-                            // GUARANTEE the conformance from one that
-                            // guarantees nothing, and it refused BOTH.
-                            //
-                            // §14.2 *Interface conformance* rule 6 is the
-                            // deciding sentence: "T is a type parameter whose
-                            // constraints guarantee conformance to I: a
-                            // type-bound constraint naming I or an interface
-                            // extending I …". The verdict is read through
-                            // `typeParamGuaranteesSelfInterface` — the ONE
-                            // three-valued decision (`Guaranteed` /
-                            // `NotGuaranteed` / `Undecided`) that the §5.1
-                            // `Min()`/`Max()` gate and the §5.1 `Sum()` gate
-                            // read too (§14.1, spec §3.6 rule 2: "A generic
-                            // body type-checks under the weakest assumption
-                            // its constraints establish"), so the gates
-                            // cannot disagree about what a type parameter
-                            // guarantees.
-                            //
-                            // ⚠ ONLY `Guaranteed` ADMITS. `NotGuaranteed`
-                            // keeps the base's refusal (the sound direction),
-                            // and `Undecided` — a constraint set that cannot
-                            // be READ — ALSO keeps it: §14.2's deferral is
-                            // for a constraint that is UNDECIDABLE at the
-                            // declaration, and an undecidable one cannot
-                            // establish the conformance either. (An
-                            // UNCONSTRAINED parameter is `NotGuaranteed`
-                            // here — `forEachConstraintBound` finds no bound
-                            // — so the unconstrained `T` is still refused,
-                            // byte-identically.)
-                            if (!isComparableElem &&
-                                linqElemIsInScopeTypeParam(elemTy472) &&
-                                typeParamGuaranteesSelfInterface(
-                                    elemTy472->headName(), elemTy472,
-                                    ctx_.builtinInterfaceSym("IComparable")) ==
-                                    SelfBoundVerdict::Guaranteed)
-                                isComparableElem = true;
+                            const bool isComparableElem =
+                                typeSatisfiesSelfComparable(elemTy472);
                             if (!isComparableElem) {
                                 // fix #2790: name the form the user actually
                                 // wrote, and point at that form's comparer

@@ -27,6 +27,7 @@
 // the per-TU bloat of an `inline` storage is irrelevant).
 
 #include <cstddef>
+#include <string>
 #include <string_view>
 
 #include "sema/TypeRef.hpp"  // PrimitiveType — fix #7967's §5.1 INumber conformer set
@@ -295,5 +296,86 @@ inline const StdlibLinqCallback* stdlibLinqCallbackLookup(
             return &e;
     return nullptr;
 }
+
+// fix #10936 (stdlib §5, spec §14.2 *Interface conformance*, v0.376): the
+// ORDERING operators' `TKey: IComparable<TKey>` refusal — ONE message.
+//
+// stdlib §5 declares `OrderBy<TKey>` / `OrderByDescending<TKey>` on
+// `IEnumerable<T>` and `ThenBy<TKey>` / `ThenByDescending<TKey>` on
+// `IOrderedEnumerable<T>`, each with the bound `where TKey:
+// IComparable<TKey>`. The bound is decided in SEMA, at the call
+// (`ExprTC::typeSatisfiesSelfComparable`); CODEGEN keeps the same refusal as
+// its BACKSTOP, for the shapes sema cannot read (a key type that cannot be
+// recovered from the key function at all).
+//
+// The two sites therefore share ONE text — a rule with one message — so the
+// diagnostic a reader sees does not depend on which side caught it. The text
+// is the one codegen has always reported, so the rows that pin it (the
+// `expectKeyRejected` rows of `tests/codegen/orderby_key_types_8384_test.cpp`)
+// keep their needle.
+inline std::string stdlibLinqOrderKeyNotComparableMessage(
+    std::string_view member) {
+    return std::string("`.") + std::string(member) +
+           "` (stdlib \xC2\xA7""5) requires its key type to implement "
+           "`IComparable<TKey>` (`where TKey: IComparable<TKey>`); the key this "
+           "function returns does not, so the sequence has no order to be put "
+           "in. A numeric primitive, `char`, `decimal`, `string`, `DateTime`, "
+           "`TimeSpan`, `DateOnly`, `TimeOnly`, `Guid`, and a class, record, "
+           "interface or enum that implements `IComparable<Self>` are orderable; "
+           "`bool`, a nullable type (spec \xC2\xA7""14.2: a type bound implies a "
+           "non-null type argument) and a type that declares no `CompareTo` are "
+           "not. Return an orderable key (for example `int(flag)` for a `bool`, "
+           "or `value ?? fallback` for a nullable).";
+}
+
+// fix #10936 (stdlib §5, spec §14.2 *Interface conformance*, v0.376): the §5
+// SELECTOR `Min<U>` / `Max<U>` refusal — ONE message.
+//
+// stdlib §5 declares
+//
+//     public method Min<U>(selector: (T) -> U): U where U: IComparable<U>;
+//     public method Max<U>(selector: (T) -> U): U where U: IComparable<U>;
+//
+// and the bound is read by TWO layers: SEMA decides it at the call (the §5
+// selector gate, `ExprTC::linqSelectorComparableUnsatisfied`), and CODEGEN
+// keeps the same refusal as its BACKSTOP, for the shapes sema cannot read.
+//
+// The two sites therefore share ONE sentence — a rule with one message — so
+// the diagnostic a reader sees does not depend on which side caught it (the
+// #1463 name-list-skew lesson: two readers of one rule must not disagree
+// about the same element type). Only the trailing clause differs: it names
+// the layer's own reason (why SEMA says the type does not reach the
+// interface, why CODEGEN says the `CompareTo` could not be dispatched),
+// which is the one fact the two layers know differently.
+//
+// `typeName` is the offending result type's spelling, and both callers pass
+// the SAME spelling of it (the head name), so the two layers name the same
+// type the same way.
+inline std::string stdlibLinqSelectorResultNotComparableMessage(
+    std::string_view member, std::string_view typeName,
+    std::string_view reason) {
+    return std::string(member) +
+           "(selector) requires the selector's result type to satisfy "
+           "`U: IComparable<U>`; `" +
+           std::string(typeName) + "` does not conform to `IComparable<" +
+           std::string(typeName) + ">` — " + std::string(reason);
+}
+
+// SEMA's reason: the bound is the SELF-recurrence (§14.2's *Interface
+// conformance* rules 1-3 read `U: IComparable<U>` as "the type reaches
+// `IComparable` AT ITS OWN TYPE ARGUMENTS"; §14.1's substitution is what
+// tells `Box<int>` from `Box<string>`).
+inline constexpr std::string_view
+    kLinqSelectorResultNotComparableReasonConformance =
+        "the bound is the SELF-recurrence (spec \xC2\xA7""14.2 *Interface "
+        "conformance*, \xC2\xA7""14.1): the type must reach `IComparable` at "
+        "its OWN type arguments (stdlib \xC2\xA7""5 / #10936).";
+
+// CODEGEN's reason: the member the bound asks for could not be dispatched —
+// the lowering limitation that belongs to the shapes only CODEGEN can decide.
+inline constexpr std::string_view
+    kLinqSelectorResultNotComparableReasonDispatch =
+        "its `CompareTo` could not be resolved for dispatch (stdlib "
+        "\xC2\xA7""5 / \xC2\xA7""2.8, spec \xC2\xA7""14.2).";
 
 }  // namespace bezel::sema

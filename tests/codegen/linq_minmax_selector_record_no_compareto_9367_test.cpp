@@ -76,6 +76,18 @@ end Program;
 //
 // MEASURED on the base: the program compiled, printed `2` and read out of
 // bounds — the row failed because no rejection happened at all.
+//
+// BEHAVIOUR FLIP (fix #10936, stdlib §5 / spec §14.2, v0.376): the refusal
+// MOVED from CODEGEN to SEMA. The bound `U: IComparable<U>` is a SEMANTIC
+// rule, and the §5 selector gate now reads it in the same place as the §5
+// ORDERING operators' `TKey: IComparable<TKey>` gate — one predicate
+// (`ExprTC::typeSatisfiesSelfComparable`), so the two cannot disagree. The
+// diagnostic is therefore now the SEMANTIC one ("`Pt` does not conform to
+// `IComparable<Pt>` — the bound is the SELF-recurrence"), where it used to
+// be CODEGEN's lowering detail ("its `CompareTo` could not be resolved for
+// dispatch"). The refusal itself, its compile-time nature, its real source
+// location, the bound it names and the offending type it names are all
+// UNCHANGED — only the reason clause moved to the layer that owns the rule.
 BEZEL_TEST(linq_minmax_selector_record_no_compareto_9367,
            a_record_u_without_a_compare_to_is_refused) {
     auto r = runAot(kProgNoCompareTo);
@@ -84,18 +96,19 @@ BEZEL_TEST(linq_minmax_selector_record_no_compareto_9367,
     // location — not crash, not hang, not run.
     BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
 
-    // …and the diagnostic must be the one the #9367 fix reports: the
-    // selector's result type does not satisfy `U: IComparable<U>` …
+    // …and the diagnostic must name the unsatisfied bound: the selector's
+    // result type does not satisfy `U: IComparable<U>` …
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r,
-        "Max() with a selector requires the selector's result type to "
+        "Max(selector) requires the selector's result type to "
         "satisfy `U: IComparable<U>`"));
 
     // … and the diagnostic must name the offending result type …
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "`Pt` does not"));
 
-    // … because the record's own comparison could not be dispatched.
+    // … because the type does not reach `IComparable` at its OWN type
+    // arguments — the SELF-recurrence the bound asks for (§14.2).
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "could not be resolved for dispatch"));
+        r, "the bound is the SELF-recurrence"));
 }

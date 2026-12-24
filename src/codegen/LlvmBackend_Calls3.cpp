@@ -13,6 +13,8 @@
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
 #include "sema/EnumerableElem.hpp"  // fix #9491: sema::userEnumerableElemType — the ONE
+#include "sema/LinqStdlibOverloads.hpp"  // fix #10936: the §5 ORDERING key
+                                        // refusal — ONE message, shared with sema
                                     // "user type implements IEnumerable<T>" recognizer
 #include "common/OwnershipFacts.hpp"  // §30.11: isFreshOwnedClassProducer — the false-path operand gate
 #include "common/AwaitScan.hpp"  // forEachSyncSubExpr — F5 #4694 stored-GroupBy use walk
@@ -6818,18 +6820,7 @@ llvm::Value* Emitter::tryLowerLazyLinqCall(const ast::CallExpr& call) {
             } else {
                 ctx_.diagnostics().report(
                     Severity::Error, call.span.begin,
-                    op + " requires its key "
-                    "type to implement `IComparable<TKey>` (`where TKey: "
-                    "IComparable<TKey>`); the key this function returns does not, "
-                    "so the sequence has no order to be put in. A numeric "
-                    "primitive, `char`, `decimal`, `string`, `DateTime`, "
-                    "`TimeSpan`, `DateOnly`, `TimeOnly`, `Guid`, and a class, "
-                    "record, interface or enum that implements "
-                    "`IComparable<Self>` are orderable; `bool`, a nullable type "
-                    "(spec \xC2\xA7""14.2: a type bound implies a non-null type "
-                    "argument) and a type that declares no `CompareTo` are not. "
-                    "Return an orderable key (for example `int(flag)` for a "
-                    "`bool`, or `value ?? fallback` for a nullable).");
+                    sema::stdlibLinqOrderKeyNotComparableMessage(m));
             }
             return OrderKeyResult::Rejected;
         }
