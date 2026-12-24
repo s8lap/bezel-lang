@@ -409,7 +409,11 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // its getter's own visibility, and the short form `abstract property P: T;` records a
 // setter. An importer compares an override's accessors with both, and from an
 // older artifact it would refuse a valid override.
-inline constexpr std::uint32_t kProducerContentRevision = 13;
+//
+// 13 -> 14 (§14.2, §11.2, §2.8.3 rule 3, v0.377): the itmap keys of the event faces
+// have another name. A `Subscribe` through the interface into a library built
+// before would not find the table of the class.
+inline constexpr std::uint32_t kProducerContentRevision = 14;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 

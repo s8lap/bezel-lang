@@ -162,9 +162,10 @@ const char* kLocalSrc =
 // `MoveNext`, `Current` and `GetEnumerator` in its itmap), and 11 -> 12: the
 // text of a constant carries more (xmod_constant_text). 12 -> 13: a member records
 // its getter's visibility, and the abstract short form a setter (#11266, §12.1).
+// 13 -> 14: the itmap keys of the event faces have another name (#11309).
 // The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 13)";
+const char* kStampMismatchPair = "(got 3, expected 14)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable
