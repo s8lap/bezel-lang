@@ -13,6 +13,7 @@
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/WithFamily.hpp"  // fix #11173: builtinRecordComponents — §9.1/§31.4/stdlib §4.8 the built-in records' DECLARED components
 #include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
 #include "sema/TypeBoundConformance.hpp"  // builtinIfaceMethodWitness
@@ -19121,8 +19122,26 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         };
         auto isRecOrChoice = [&](const ast::Expr* e) {
             auto* t = ctx_.exprType(*e);
-            return t && t->kind == sema::TypeRef::Kind::Named &&
-                   t->declaration &&
+            if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+            // fix #11173 (§9.1 / §31.4 / stdlib §4.8, v0.376): a BUILT-IN
+            // RECORD — `ExceptionInfo` (spec §31.4), `DictionaryEntry<K, V>`
+            // (stdlib §4.8), `JsonOptions` (stdlib §2.15) — carries no
+            // `ast::TypeDecl`, so the `t->declaration` test below never saw
+            // it and the shape fell through to the struct arm with
+            // MISMATCHED operand types — `emitStructEquality` then compared
+            // a `{ptr,ptr,ptr}` struct against an `i32` and the compiler
+            // ABORTED ("Both operands to ICmp instruction are not of the
+            // same type!", issue #11173's sibling defect).
+            //
+            // §25.2 / §8.4: `=` / `<>` between a record and an operand of a
+            // DIFFERENT type has no applicable overload, so it hands to §8.4's
+            // `a.Equals(b)`, which through the Object slot answers "unequal
+            // without the body running" — the same answer the user-record
+            // arm above gives.
+            if (sema::isBuiltinRecordTypeRef(t))
+                return sema::builtinRecordLayoutIsComponents(
+                    sema::builtinRecordName(t));
+            return t->declaration &&
                    (t->declaration->kind == ast::TypeDeclKind::Record ||
                     t->declaration->kind == ast::TypeDeclKind::Choice);
         };
@@ -19184,6 +19203,46 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             RecordSubstGuard choEqSubst(this, choTyRef);
             llvm::Value* eq = emitChoiceEquality(l, r, choTy);
             return op == "=" ? eq : builder_.CreateNot(eq);
+        }
+        // fix #11173 (§9.1 / §31.4 / stdlib §4.8 / stdlib §2.15, v0.376): a
+        // BUILT-IN RECORD operand — `ExceptionInfo` (spec §31.4),
+        // `DictionaryEntry<K, V>` (stdlib §4.8), `JsonOptions` (stdlib §2.15)
+        // — carries no `ast::TypeDecl`, so the record scan above never sees
+        // it and the comparison fell to `emitStructEquality`'s shape-driven
+        // fallback: each component compared at its LLVM SHAPE, a `string`
+        // component by POINTER. Two records with EQUAL CONTENT therefore
+        // compared UNEQUAL (issue #11173): `new ExceptionInfo("T","M","S") =
+        // new ExceptionInfo("T","M","S")` was `False`.
+        //
+        // §9.1: "Value equality (`=`, `<>`) based on all positional fields" —
+        // the built-in record compares over its DECLARED COMPONENTS, each at
+        // its own declared type (a `string` component by §4.6's CONTENT, a
+        // nested record by §9.1's transitivity, a `T?` by §8.4's null-safe
+        // `=`): the SAME per-member dispatch a user record's comparison uses
+        // (`emitRecordEqualityOverMembers`), read from the ONE component
+        // table (`sema::builtinRecordComponents`).
+        //
+        // The member list is the DECLARED COMPONENTS of the record, so it may
+        // be read only when BOTH operands are that same record: a user's own
+        // record can share a built-in record's LLVM layout (three `string`
+        // fields, say), and reading the built-in record's component types out
+        // of it would compare a `string` slot against an `int`.
+        {
+            const sema::TypeRef* lTy = bin.left ? ctx_.exprType(*bin.left)
+                                                : nullptr;
+            const sema::TypeRef* rTy = bin.right ? ctx_.exprType(*bin.right)
+                                                : nullptr;
+            std::vector<RecordMember> members, otherMembers;
+            std::vector<sema::TypeRef> primTypes, otherPrimTypes;
+            if (lTy && rTy && sema::typeRefEqual(lTy, rTy) &&
+                collectBuiltinRecordMembers(lTy, members, primTypes) &&
+                collectBuiltinRecordMembers(rTy, otherMembers, otherPrimTypes) &&
+                otherMembers.size() == members.size()) {
+                llvm::Value* eq = emitStructEquality(
+                    l, r, llvm::cast<llvm::StructType>(l->getType()), nullptr,
+                    &members);
+                return op == "=" ? eq : builder_.CreateNot(eq);
+            }
         }
         // issue #462 / §8.3 / §14.1: for a GENERIC record (`Box<string> =
         // Box<string>`) install the operand's concrete type args so the

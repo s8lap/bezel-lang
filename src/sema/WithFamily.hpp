@@ -367,6 +367,35 @@ inline const BuiltinRecordComponent* builtinRecordComponent(
     return nullptr;
 }
 
+// fix #11173 (§9.1 / §31.4 / stdlib §4.8, v0.376): does the BUILT-IN record
+// `head`'s RUNTIME LAYOUT consist of its declared components — one layout
+// slot per component, in declaration order?
+//
+// §9.1: "Value equality (`=`, `<>`) based on all positional fields". The
+// built-in records the spec / stdlib declare as `public record` —
+// `ExceptionInfo` (spec §31.4), `DictionaryEntry<K, V>` (stdlib §4.8),
+// `JsonOptions` (stdlib §2.15) — carry their components in plain slots, so
+// their equality is the SAME per-member comparison a user record's is, each
+// component read at its DECLARED type.
+//
+// A built-in record whose layout is NOT its components is not one: stdlib
+// §9.8's `Range<T>` declares six components over four slots — the endpoints
+// are `i64` slots with an open-ended FLAG bit beside them, `IsEndInclusive`
+// is a bit of that flags byte, and `IsOpenEnded` / `IsEmpty` are RECOMPUTED
+// (§9.8) — so the components table's `storage` column rules it out, and it
+// keeps its own comparison (the `emitRangeStorageEquals` pair).
+inline bool builtinRecordLayoutIsComponents(std::string_view head) {
+    const auto comps = builtinRecordComponents(head);
+    if (comps.empty()) return false;
+    int expect = 0;
+    for (const auto& c : comps) {
+        if (c.storage != BuiltinRecordComponentStorage::Slot) return false;
+        if (c.slot != expect) return false;
+        ++expect;
+    }
+    return true;
+}
+
 // Does the compiler mint the §9.5 copy of this built-in record's storage?
 // The intrinsic span records (stdlib §3.3 / §4.14 / §4.15 — their copy is
 // minted from the shared `{ptr source, i32 start, i32 length}` struct, see

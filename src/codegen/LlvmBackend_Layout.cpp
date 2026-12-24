@@ -7,6 +7,7 @@
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #10608: the ONE built-in console-stream property-read classifier (the `Object` view)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/WithFamily.hpp"  // fix #11173: builtinRecordComponents — §9.1/§31.4/stdlib §4.8 the built-in records' DECLARED components
 #include "sema/TypeSpelling.hpp"  // fix #10661: the refusal names the argument's and the formal's type
 
 namespace bezel::codegen {
@@ -13350,41 +13351,48 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
         RecordSubstGuard fieldSubst(this, fieldTy);
         return emitChoiceEquality(l, r, fieldTy->declaration, fieldTy);
     }
-    // fix #10168 (stdlib §4.8 / §4.20, spec §9.1 / §8.3 / §9.3, v0.361): the
-    // builtin `DictionaryEntry<K, V>` is a POSITIONAL RECORD (stdlib §4.8:
-    // `public record DictionaryEntry<K, V>(Key: K, Value: V);`), so §9.1's
-    // "value equality based on all positional fields" and §8.3's
-    // "field-by-field value equality" compare its two components — the `Key`
-    // by §4.6's CONTENT when it is a `string`.
+    // fix #11173 (§9.1 / §31.4 / stdlib §4.8 / stdlib §2.15, v0.376): the
+    // BUILT-IN RECORDS — the records the spec / stdlib declare as
+    // `public record` and the compiler models WITHOUT a user TypeDecl:
+    //
+    //   spec §31.4   `public record ExceptionInfo(TypeName: string, Message: string, StackTrace: string);`
+    //   stdlib §4.8  `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+    //   stdlib §2.15 `public record JsonOptions(Indented: bool, IndentWidth: int, AllowTrailingCommas: bool, IgnoreUnknownFields: bool, MaxDepth: int);`
+    //
+    // §9.1: "Value equality (`=`, `<>`) based on all positional fields" and
+    // §8.3: "Field-by-field value equality" — so a field whose declared type
+    // is one of these records compares over its DECLARED COMPONENTS, each at
+    // its own declared type (a `string` component by §4.6's CONTENT, a nested
+    // record by §9.1's transitivity, a `T?` by §8.4's null-safe `=`).
     //
     // The type carries NO TypeSymbol (isDictEntryRecordTy's comment), so the
-    // record arms above never see it and the shape-driven fallback below
-    // compared its components by LLVM SHAPE: the `Key` (a `string`) by
-    // POINTER. That is the defect issue #10168 is about: a
-    // `Dictionary<DictionaryEntry<string, int>, V>` KEY (and a
-    // `Counter<DictionaryEntry<string, int>>` KEY) was found only when the
-    // probe carried the very same string OBJECT — and under ASan, where the
-    // allocator does not hand the freed probe's address back, NO probe was
-    // found at all.
+    // record arms above never see it: the comparison fell to the shape-driven
+    // fallback below, which compares each component by LLVM SHAPE — a
+    // `string` component by POINTER. Two records with EQUAL CONTENT therefore
+    // compared UNEQUAL (issue #11173): `new ExceptionInfo("T","M","S") =
+    // new ExceptionInfo("T","M","S")` was `False`, a
+    // `Set<ExceptionInfo>` never found an equal element, and a
+    // `Dictionary<ExceptionInfo, V>` never found an equal key.
     //
-    // The comparison is driven by the two components' DECLARED types — the
-    // same per-member dispatch `emitStructEquality` performs for a user
-    // record (issue #462's `recordMemberTypeResolved`) — so the entry
-    // compares exactly as the equivalent user `record R(S: string, N: int)`
-    // does. The `Key`/`Value` order is the record's declaration order
-    // (§9.1), which is also the `{K, V}` layout order `lowerTypeRef` gives
-    // the entry.
-    if (isDictEntryRecordTy(fieldTy) && l->getType()->isStructTy() &&
+    // The comparison is driven by the components' DECLARED types — the same
+    // per-member dispatch `emitStructEquality` performs for a user record
+    // (issue #462's `recordMemberTypeResolved`) — so the built-in record
+    // compares exactly as the equivalent user record does. The `Key`/`Value`
+    // order is the record's declaration order (§9.1), which is also the
+    // `{K, V}` layout order `lowerTypeRef` gives the entry.
+    //
+    // fix #11173: this arm REPLACES the `DictionaryEntry`-only arm that
+    // preceded it (#10168) — the general one covers every built-in record
+    // whose layout is its components, so the entry is no longer a SECOND
+    // comparison beside the record path.
+    if (fieldTy && l->getType()->isStructTy() &&
         r->getType()->isStructTy()) {
-        llvm::Value* lk = builder_.CreateExtractValue(l, {0}, "de.k.l");
-        llvm::Value* rk = builder_.CreateExtractValue(r, {0}, "de.k.r");
-        llvm::Value* lv = builder_.CreateExtractValue(l, {1}, "de.v.l");
-        llvm::Value* rv = builder_.CreateExtractValue(r, {1}, "de.v.r");
-        llvm::Value* keyEq =
-            emitValueEquality(lk, rk, fieldTy->genericArgs[0]);
-        llvm::Value* valEq =
-            emitValueEquality(lv, rv, fieldTy->genericArgs[1]);
-        return builder_.CreateAnd(keyEq, valEq);
+        std::vector<RecordMember> members;
+        std::vector<sema::TypeRef> primTypes;
+        if (collectBuiltinRecordMembers(fieldTy, members, primTypes))
+            return emitStructEquality(l, r,
+                                      llvm::cast<llvm::StructType>(l->getType()),
+                                      nullptr, &members);
     }
     // Fallback by LLVM shape (covers null fieldTy and primitives/enums/refs).
     // Nested structs recurse; floats use FCmp; everything else (integers,
@@ -13419,8 +13427,8 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
 
 llvm::Value* Emitter::emitStructEquality(llvm::Value* l, llvm::Value* r,
                                 llvm::StructType* st,
-                                const sema::TypeSymbol* rec) {
-    llvm::Value* acc = builder_.getInt1(true);
+                                const sema::TypeSymbol* rec,
+                                const std::vector<RecordMember>* members) {
     // §9.1/§9.2: when the record type is known, drive comparison off each
     // storage member's declared Bezel type (the same order recordStruct lays
     // out, and the same collectRecordStorage / recordMemberType machinery the
@@ -13434,7 +13442,16 @@ llvm::Value* Emitter::emitStructEquality(llvm::Value* l, llvm::Value* r,
     // the kept members in layout order; we advance `i` once per kept
     // member AND once per skipped member, using the full layout order to
     // keep the extractvalue indices aligned with `recordStruct`.
-    if (rec) {
+    //
+    // fix #11173 (§9.1 / §9.2, v0.376): the member list is the shared shape
+    // — a user record's storage members and a BUILT-IN record's declared
+    // components (§31.4 / stdlib §4.8) both become it, and the per-member
+    // comparison is the ONE dispatch they share. A caller that already holds
+    // the list (the built-in-record path) passes it in `members`; a caller
+    // that holds only the record's declaration passes `rec`, and the list is
+    // built here.
+    std::vector<RecordMember> built;
+    if (!members && rec) {
         std::vector<const sema::Symbol*> storage;
         collectRecordStorage(rec, storage);
         std::vector<const sema::Symbol*> equalityStorage;
@@ -13444,29 +13461,160 @@ llvm::Value* Emitter::emitStructEquality(llvm::Value* l, llvm::Value* r,
         for (const sema::Symbol* m : storage) {
             if (i >= st->getNumElements()) break;
             if (memberHasEqualitySkip(m)) { ++i; continue; }
-            llvm::Value* li = builder_.CreateExtractValue(l, {i});
-            llvm::Value* ri = builder_.CreateExtractValue(r, {i});
             const sema::Symbol* eqM = (eqIdx < equalityStorage.size())
                                           ? equalityStorage[eqIdx++]
                                           : m;
             // issue #462 / §14.1: resolve a generic record's `T`-typed field to
             // its concrete type under the active substitution so a string field
             // compares by CONTENT (not pointer bits) and a record field recurses.
-            acc = builder_.CreateAnd(
-                acc, emitValueEquality(li, ri, recordMemberTypeResolved(eqM)));
+            built.push_back(RecordMember{i, recordMemberTypeResolved(eqM)});
             ++i;
+        }
+        members = &built;
+    }
+    // §9.1 / §9.2: the ONE per-member comparison of a record's value — each
+    // member compared at its DECLARED type, in LAYOUT order.
+    //
+    // §9.1: "Value equality (`=`, `<>`) based on all positional fields …
+    // generated only when every participating positional field is of an
+    // admissible component type (§9.3)". The comparison of a member is the
+    // comparison its DECLARED type has: a `string` member compares by CONTENT
+    // (§4.6), a `decimal` member by its normalized value (§6.4), a nested
+    // RECORD member recurses structurally (§9.1 transitivity), a `T?` member by
+    // the null-safe `=` (§8.4) — which is exactly what `emitValueEquality`
+    // dispatches on the declared type.
+    //
+    // The member list is the shared shape (the `RecordMember` struct): a USER
+    // record's storage symbols become it here, a BUILT-IN record's DECLARED
+    // components (§31.4's `ExceptionInfo`, stdlib §4.8's
+    // `DictionaryEntry<K, V>`, stdlib §2.15's `JsonOptions`) become it in
+    // `collectBuiltinRecordMembers`. ONE comparison, so the two families
+    // cannot drift — and the hash half reads the SAME list, so §8.3's
+    // hash-equality invariant holds by construction.
+    //
+    // §9.2 (v0.376), the `equality skip` clause, "All members skipped":
+    // "A record whose every storage component is equality-skipped has an empty
+    // participating set and takes the zero-auto-property equality and hashing
+    // semantics above …: every pair of values equal, a fixed implementation-
+    // defined hash". §9.2's zero-auto-property paragraph says the same of the
+    // empty record: "The generated `=` returns `true` for every pair of values;
+    // the generated `GetHashCode` returns a fixed implementation-defined
+    // constant". So an EMPTY member list is not "no information" — it is
+    // "always equal": the comparison is over no member, and the hash half
+    // (`emitRecordHashCode`) folds none either, leaving its seed constant.
+    //
+    // ⇒ the test is the list's PRESENCE, not its emptiness: `if (members)`.
+    // Reading emptiness as "unknown" let a record whose fields are ALL skipped
+    // fall through to the shape-driven fallback below, which compares the
+    // SKIPPED members (and a zero-field record's padding slot): two such
+    // records compared UNEQUAL, silently, and a `Set` of them held two
+    // entries (issue #11173, round 2 — MEASURED: `new S1(1) = new S1(2)`
+    // answered `False`).
+    if (members) {
+        llvm::Value* acc = builder_.getInt1(true);
+        for (const RecordMember& m : *members) {
+            if (m.slot >= st->getNumElements()) break;
+            llvm::Value* li = builder_.CreateExtractValue(l, {m.slot});
+            llvm::Value* ri = builder_.CreateExtractValue(r, {m.slot});
+            acc = builder_.CreateAnd(acc, emitValueEquality(li, ri, m.declaredTy));
         }
         return acc;
     }
-    // No record type available: compare by LLVM field shape (per-field
+    // NO member list at all — the record's type is unknown to this call (the
+    // defensive shape-driven path): compare by LLVM field shape (per-field
     // emitValueEquality with a null declared type — recurses into nested
     // structs, content-compares ptr fields). per §8.3
+    llvm::Value* acc = builder_.getInt1(true);
     for (unsigned i = 0; i < st->getNumElements(); ++i) {
         llvm::Value* li = builder_.CreateExtractValue(l, {i});
         llvm::Value* ri = builder_.CreateExtractValue(r, {i});
         acc = builder_.CreateAnd(acc, emitValueEquality(li, ri, nullptr));
     }
     return acc;
+}
+
+// fix #11173 (§9.1 / §31.4 / stdlib §4.8 / stdlib §2.15, v0.376): the storage
+// members of the BUILT-IN record `rt` — the DECLARED components of the
+// records the spec / stdlib declare as `public record` and the compiler
+// models WITHOUT a user TypeDecl:
+//
+//   spec §31.4   `public record ExceptionInfo(TypeName: string, Message: string, StackTrace: string);`
+//   stdlib §4.8  `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+//   stdlib §2.15 `public record JsonOptions(Indented: bool, IndentWidth: int, AllowTrailingCommas: bool, IgnoreUnknownFields: bool, MaxDepth: int);`
+//
+// §9.1: "Value equality (`=`, `<>`) based on all positional fields". These
+// records HAVE positional fields, so their equality compares them, each at
+// its DECLARED type — the same per-member dispatch a user record's equality
+// uses (`emitStructEquality` over a member list). Before this the built-in records
+// had NO path to it: they carry no `ast::TypeDecl`, so the record arms that
+// read a `TypeSymbol` never saw them, and the comparison fell to the LLVM
+// SHAPE fallback — a `string` component compared by POINTER, so two records
+// with equal content compared UNEQUAL (issue #11173).
+//
+// The components come from the ONE table (`sema::builtinRecordComponents`),
+// and the record qualifies only when its runtime layout IS its components
+// (`sema::builtinRecordLayoutIsComponents`) — stdlib §9.8's `Range<T>`, whose
+// layout is not its components, keeps its own comparison.
+//
+// `primTypes` receives a fresh TypeRef for each component whose DECLARED type
+// is a PRIMITIVE (the components table names those by kind); the member list
+// points into it, so the CALLER owns it and must keep it alive for the
+// comparison.
+bool collectBuiltinRecordMembers(const sema::TypeRef* rt,
+                                 std::vector<RecordMember>& out,
+                                 std::vector<sema::TypeRef>& primTypes) {
+    out.clear();
+    if (!rt || rt->nullable) return false;
+    if (rt->kind != sema::TypeRef::Kind::Named) return false;
+    if (!sema::isBuiltinRecordTypeRef(rt)) return false;
+    const std::string_view head = sema::builtinRecordName(rt);
+    if (!sema::builtinRecordLayoutIsComponents(head)) return false;
+    const auto comps = sema::builtinRecordComponents(head);
+    // The member list POINTS INTO `primTypes`, so the vector must not
+    // REALLOCATE while the members are built — a reallocation would leave the
+    // earlier components' declared types dangling. Reserve room for every
+    // component up front (the vector may already carry entries).
+    primTypes.reserve(primTypes.size() + comps.size());
+    for (const sema::BuiltinRecordComponent& c : comps) {
+        const sema::TypeRef* declared = nullptr;
+        switch (c.type) {
+        case sema::BuiltinRecordComponentType::String:
+        case sema::BuiltinRecordComponentType::Bool:
+        case sema::BuiltinRecordComponentType::Int:
+        case sema::BuiltinRecordComponentType::Long: {
+            sema::TypeRef prim;
+            prim.kind = sema::TypeRef::Kind::Primitive;
+            switch (c.type) {
+            case sema::BuiltinRecordComponentType::String:
+                prim.primitive = sema::PrimitiveType::String; break;
+            case sema::BuiltinRecordComponentType::Bool:
+                prim.primitive = sema::PrimitiveType::Bool; break;
+            case sema::BuiltinRecordComponentType::Int:
+                prim.primitive = sema::PrimitiveType::Int; break;
+            default:
+                prim.primitive = sema::PrimitiveType::Long; break;
+            }
+            primTypes.push_back(prim);
+            declared = &primTypes.back();
+            break;
+        }
+        case sema::BuiltinRecordComponentType::Arg0:
+            if (rt->genericArgs.empty()) return false;
+            declared = rt->genericArgs[0];
+            break;
+        case sema::BuiltinRecordComponentType::Arg1:
+            if (rt->genericArgs.size() < 2) return false;
+            declared = rt->genericArgs[1];
+            break;
+        case sema::BuiltinRecordComponentType::Arg0Nullable:
+            // `Range<T>`'s nullable endpoint — not one of the plain-slot
+            // families (its layout is not its components), so unreachable here.
+            return false;
+        }
+        if (!declared) return false;
+        out.push_back(RecordMember{static_cast<unsigned>(c.slot), declared});
+    }
+    return !out.empty();
 }
 
 llvm::Value* Emitter::emitInlineArrayEquality(llvm::Value* l, llvm::Value* r,

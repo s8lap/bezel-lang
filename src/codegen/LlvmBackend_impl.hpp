@@ -1468,6 +1468,42 @@ class RefCounting;
 class TypeInstantiator;
 class WitnessResolver;
 
+// fix #11173 (§9.1 / §9.2 / §31.4 / stdlib §4.8, v0.376): one record's
+// storage MEMBER — the layout slot and the member's DECLARED type.
+//
+// ONE shape for the two record families, so the equality and the hash read
+// the SAME list and cannot drift apart (§8.3: "if `a.Equals(b)` then
+// `a.GetHashCode() = b.GetHashCode()`"): a USER record's storage symbols
+// (read in `Emitter::emitStructEquality`) and a BUILT-IN record's declared
+// components (§31.4's `ExceptionInfo`, stdlib §4.8's `DictionaryEntry<K, V>`,
+// stdlib §2.15's `JsonOptions`, read in `collectBuiltinRecordMembers`)
+// both become it.
+//
+// It is at NAMESPACE scope, not inside `class Emitter`: it is the shape the
+// Emitter's own members read and build, and a member of the class would
+// make every codegen file rebuild for it (see
+// scripts/check_emitter_member_count.py).
+struct RecordMember {
+    unsigned slot;                   // the layout slot
+    const sema::TypeRef* declaredTy; // the member's DECLARED type
+};
+
+// fix #11173 (§9.1 / §31.4 / stdlib §4.8, v0.376): the DECLARED members of
+// the BUILT-IN record `rt` — its declared components, each with the
+// component's DECLARED type — when the record's runtime layout IS its
+// components (`sema::builtinRecordLayoutIsComponents`).
+//
+// A component whose declared type is a PRIMITIVE gets a fresh TypeRef in
+// `primTypes`, which the CALLER owns: the member list points into it, so it
+// must outlive the list.
+//
+// Defined in LlvmBackend_Layout.cpp (the file that owns the record layout);
+// declared here because the Emitter's members, the equality dispatcher and
+// the hash fold, live in different translation units.
+bool collectBuiltinRecordMembers(const sema::TypeRef* rt,
+                                 std::vector<RecordMember>& out,
+                                 std::vector<sema::TypeRef>& primTypes);
+
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
 class Emitter {
@@ -24028,9 +24064,19 @@ private:
     // content (consistent with GetHashCode) rather than by pointer; nested
     // records recurse with their own type. `rec` may be null (e.g. a defensive
     // fallback), in which case comparison falls back to the LLVM field shapes.
+    //
+    // fix #11173 (§9.1 / §9.2 / §31.4 / stdlib §4.8, v0.376): `members` is
+    // the OTHER source of the per-member list — the DECLARED components of a
+    // BUILT-IN record (§31.4's `ExceptionInfo`, stdlib §4.8's
+    // `DictionaryEntry<K, V>`, stdlib §2.15's `JsonOptions`), which carry no
+    // `ast::TypeDecl` and so no `rec`. When it is given, the comparison runs
+    // over IT and `rec` is not consulted: the ONE per-member dispatch, so
+    // the two record families cannot drift.
     llvm::Value* emitStructEquality(llvm::Value* l, llvm::Value* r,
                                     llvm::StructType* st,
-                                    const sema::TypeSymbol* rec = nullptr);
+                                    const sema::TypeSymbol* rec = nullptr,
+                                    const std::vector<RecordMember>* members =
+                                        nullptr);
     // fix #4234 (§9.1, v0.298): a per-INSTANTIATION (keyed on the concrete
     // `llvm::StructType*` `recTy` — see recordToStringHelperFn's comment
     // for why bare `TypeSymbol*` is the WRONG key for a generic record)

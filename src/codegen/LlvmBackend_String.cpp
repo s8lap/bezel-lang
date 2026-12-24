@@ -5416,12 +5416,20 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
         return builder_.CreateCall(helper->getFunctionType(), helper,
                                    {spill});
     }
-    // fix #10168 (stdlib §4.8 / §4.20, spec §9.1 / §8.3 / §9.3, v0.361): the
-    // builtin `DictionaryEntry<K, V>` is a POSITIONAL RECORD (stdlib §4.8:
-    // `public record DictionaryEntry<K, V>(Key: K, Value: V);`), so §8.3's
-    // positional-record row hashes it over BOTH positional fields, in
-    // declaration order, with an ORDER-SENSITIVE combiner ("the combining
-    // function **must be order-sensitive**").
+    // fix #11173 (§9.1 / §31.4 / stdlib §4.8 / stdlib §2.15 / §8.3, v0.376):
+    // the BUILT-IN RECORDS — the records the spec / stdlib declare as
+    // `public record` and the compiler models WITHOUT a user TypeDecl:
+    //
+    //   spec §31.4   `public record ExceptionInfo(TypeName: string, Message: string, StackTrace: string);`
+    //   stdlib §4.8  `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+    //   stdlib §2.15 `public record JsonOptions(Indented: bool, IndentWidth: int, AllowTrailingCommas: bool, IgnoreUnknownFields: bool, MaxDepth: int);`
+    //
+    // §8.3's positional-record row: "Hash of all positional fields", and "The
+    // auto-generated `GetHashCode` for positional records combines per-field
+    // hashes in declaration order; the combining function must be
+    // order-sensitive". So the hash is the record fold `emitRecordHashCode`
+    // performs — seed 17, `h = h * 31 + memberHash` per field — over the
+    // components' DECLARED types, in declaration order.
     //
     // The type carries NO TypeSymbol (isDictEntryRecordTy's comment), so the
     // record arm above never sees it and the shape-driven fold at the end of
@@ -5435,22 +5443,30 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
     // `Counter<DictionaryEntry<string, int>>` KEY) was found only when the
     // probe carried the very same string OBJECT.
     //
-    // The fold is the record fold `emitRecordHashCode` performs — seed 17,
-    // `h = h * 31 + memberHash` per field — over the two components' DECLARED
-    // types, so the entry hashes exactly as the equivalent user
-    // `record R(S: string, N: int)` does. (For the `DictionaryEntry<string,
-    // int>` shape the values are UNCHANGED by this arm: the shape-driven fold
-    // already hashed the `Key` by content and the `Value` by its bits — so
-    // only the equality half moves, and no stored hash needs re-deriving.)
-    if (isDictEntryRecordTy(fieldTy) && val->getType()->isStructTy()) {
-        llvm::Value* kh = emitValueHashCode(
-            builder_.CreateExtractValue(val, {0}, "de.k.h"), fieldTy->genericArgs[0]);
-        llvm::Value* vh = emitValueHashCode(
-            builder_.CreateExtractValue(val, {1}, "de.v.h"), fieldTy->genericArgs[1]);
-        llvm::Value* h = builder_.getInt32(17);   // non-zero seed
-        h = builder_.CreateAdd(builder_.CreateMul(h, builder_.getInt32(31)), kh);
-        h = builder_.CreateAdd(builder_.CreateMul(h, builder_.getInt32(31)), vh);
-        return h;
+    // fix #11173: the fold now runs over the SAME member list the EQUALITY
+    // half reads (`collectBuiltinRecordMembers` — the shared shape), so the
+    // two agree by construction, and this arm REPLACES the
+    // `DictionaryEntry`-only one that preceded it (#10168) — the general one
+    // covers every built-in record whose layout is its components, so the
+    // entry is no longer a SECOND fold beside the record path.
+    //
+    // (For the `DictionaryEntry<string, int>` shape the values are UNCHANGED
+    // by this arm: the shape-driven fold already hashed the `Key` by content
+    // and the `Value` by its bits, and the record fold computes the same
+    // numbers — so no stored hash needs re-deriving.)
+    if (fieldTy && val->getType()->isStructTy()) {
+        std::vector<RecordMember> members;
+        std::vector<sema::TypeRef> primTypes;
+        if (collectBuiltinRecordMembers(fieldTy, members, primTypes)) {
+            llvm::Value* h = builder_.getInt32(17);   // non-zero seed
+            for (const RecordMember& m : members) {
+                llvm::Value* fh = emitValueHashCode(
+                    builder_.CreateExtractValue(val, {m.slot}), m.declaredTy);
+                h = builder_.CreateAdd(
+                    builder_.CreateMul(h, builder_.getInt32(31)), fh);
+            }
+            return h;
+        }
     }
     bool isString = fieldTy && fieldTy->kind == K::Primitive &&
                     fieldTy->primitive == sema::PrimitiveType::String;
