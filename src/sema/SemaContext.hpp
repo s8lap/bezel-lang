@@ -1857,9 +1857,9 @@ private:
     // `externCallBinding` accessors above for the rationale. Keyed on the
     // extern call's `CallExpr` — an AST node the driver's own AST owns, so
     // the key outlives the table (the same lifetime story as the tables
-    // above). Local-only — never copied by ModuleLoader's body-reconstruction
-    // remap: an extern call site lives in the importer's own source, and a
-    // dependency's re-parsed body carries no extern call site of its own.
+    // above). Never copied by ModuleLoader's body-reconstruction remap: an
+    // importer does not see a dependency's `extern` declaration, so it types
+    // no such call in a re-parsed body.
     std::unordered_map<const ast::Expr*, std::vector<int>>
         externCallBindings_;
     // fix #4491 (§22.5 / §22.8 step 0 / §22.10, v0.306): the §22.10
