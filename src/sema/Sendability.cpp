@@ -465,15 +465,51 @@ std::vector<const TypeRef*> componentMentions(const TypeSymbol* decl,
     return out;
 }
 
+// Does `t` name `param` and nothing else (`T`, not `T?` and not `Box<T>`)?
+bool isBareParameter(const TypeRef* t, const Symbol* param) {
+    return t && param && t->kind == TypeRef::Kind::Named && !t->nullable &&
+           !t->declaration && t->genericArgs.empty() &&
+           t->headName() == param->name;
+}
+
+// The classes of this module that name `decl` as their base, each with the
+// base clause as it is written (null when it is not recorded).
+struct DirectSubclass {
+    TypeSymbol* decl;
+    const TypeRef* baseClause;
+};
+std::vector<DirectSubclass> directSubclassesOf(const TypeSymbol* decl,
+                                               SemaContext& ctx) {
+    std::vector<DirectSubclass> out;
+    for (const auto& sym : ctx.symbols()) {
+        auto* sub = dynamic_cast<TypeSymbol*>(sym.get());
+        if (!sub || sub == decl || sub->kind != ast::TypeDeclKind::Class)
+            continue;
+        for (std::size_t i = 0; i < sub->baseTypes.size(); ++i) {
+            if (sub->baseTypes[i] != decl) continue;
+            out.push_back({sub, i < sub->baseTypeRefs.size()
+                                    ? sub->baseTypeRefs[i]
+                                    : nullptr});
+            break;
+        }
+    }
+    return out;
+}
+
 // §14.6 *Bounded instantiation closure*, read over the components of `root`:
 // on a cycle back to `root`, does every mention pass each type argument as a
 // bare type parameter or a closed type? Where it does, the cycle reaches
 // finitely many instantiations. Where it does not (`P<T>` owning a
 // `P<Box<T>>`), §14.6 refuses the declaration.
-bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx) {
+//
+// §30.14 rule 1 also leads from a `closed` class to its subclasses, which
+// §14.6 does not: `throughSubclasses` follows those edges too. The edge itself
+// never grows an argument (`typeInHierarchy` passes them on as they are).
+bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx,
+                              bool throughSubclasses) {
     struct Edge {
         const TypeSymbol* from;
-        const TypeRef* to;
+        const TypeRef* to;  // null for the edge to a subclass
     };
     std::unordered_map<const TypeSymbol*, std::vector<Edge>> edgesInto;
     std::unordered_set<const TypeSymbol*> seen{root};
@@ -486,6 +522,11 @@ bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx) {
             if (seen.insert(to->declaration).second)
                 work.push_back(to->declaration);
         }
+        if (!throughSubclasses || !typeIsClosed(decl)) continue;
+        for (const DirectSubclass& sub : directSubclassesOf(decl, ctx)) {
+            edgesInto[sub.decl].push_back({decl, nullptr});
+            if (seen.insert(sub.decl).second) work.push_back(sub.decl);
+        }
     }
     // Backwards from `root`: every edge met lies on a cycle through it.
     std::unordered_set<const TypeSymbol*> onCycle{root};
@@ -494,13 +535,15 @@ bool instantiationsAreBounded(const TypeSymbol* root, SemaContext& ctx) {
         const TypeSymbol* decl = work.back();
         work.pop_back();
         for (const Edge& e : edgesInto[decl]) {
-            for (const TypeRef* arg : e.to->genericArgs) {
-                const bool bareParameter =
-                    arg && !arg->nullable && !arg->declaration &&
-                    arg->genericArgs.empty() &&
-                    arg->kind == TypeRef::Kind::Named;
-                if (!bareParameter && mentionsTypeParameter(arg, e.from))
-                    return false;
+            if (e.to) {
+                for (const TypeRef* arg : e.to->genericArgs) {
+                    const bool bareParameter =
+                        arg && !arg->nullable && !arg->declaration &&
+                        arg->genericArgs.empty() &&
+                        arg->kind == TypeRef::Kind::Named;
+                    if (!bareParameter && mentionsTypeParameter(arg, e.from))
+                        return false;
+                }
             }
             if (onCycle.insert(e.from).second) work.push_back(e.from);
         }
@@ -549,7 +592,8 @@ public:
                                                        : Step::Assume;
         known.emplace(key, rt);
         if (known.size() == kAskForTheBound &&
-            !instantiationsAreBounded(rt->declaration, ctx_))
+            !instantiationsAreBounded(rt->declaration, ctx_,
+                                      /*throughSubclasses=*/false))
             return Step::Refuse;
         if (rt->declaration->kind == ast::TypeDeclKind::Class) {
             unchecked_.push_back(rt);
@@ -559,6 +603,17 @@ public:
         return Step::CheckRulesNow;
     }
     void checked(const TypeRef* rt) { beingChecked_.erase(rt); }
+
+    // Can a walk through the hierarchy of `closed` class `decl` meet it at ever
+    // new arguments (`S<T>: B<T>` owning a `B<Box<T>>`)? §14.6 admits that:
+    // an instance of `B` does not make one of `S`.
+    bool hierarchyGrows(const TypeSymbol* decl) {
+        const auto [it, isNew] = hierarchyGrows_.emplace(decl, false);
+        if (isNew)
+            it->second = !instantiationsAreBounded(decl, ctx_,
+                                                   /*throughSubclasses=*/true);
+        return it->second;
+    }
 
     // The next class whose rules are still to be checked, or null.
     const TypeRef* takeUnchecked() {
@@ -605,7 +660,41 @@ private:
     std::unordered_map<const TypeSymbol*, Instantiations> byDeclaration_;
     std::vector<const TypeRef*> unchecked_;
     std::unordered_set<const TypeRef*> beingChecked_;  // value types only
+    std::unordered_map<const TypeSymbol*, bool> hierarchyGrows_;
 };
+
+// §30.14 rule 1: the type to weigh for `sub`, a direct subclass of the `closed`
+// class `rt`. Where the base clause passes every type parameter of `sub` on as
+// it is (`S<T>: B<T>`), the arguments of `rt` are the arguments of `sub`.
+// Everywhere else `sub` is weighed as it is declared: a field that mentions a
+// type parameter is then not sendable. That covers a base clause that wraps a
+// parameter (`B<Box<T>>`, `B<T?>`), a parameter it does not pass on, and a
+// hierarchy that grows its own arguments, where no finite walk reads every
+// instantiation.
+//
+// No subclass is left out, not even one whose base clause names another
+// instantiation: a wrong omission would let a borrow cross a domain.
+const TypeRef* typeInHierarchy(const DirectSubclass& sub, const TypeRef* rt,
+                               SemaContext& ctx, TypesUnderTest& underTest) {
+    TypeRef* member = ctx.makeTypeRef();
+    member->kind = TypeRef::Kind::Named;
+    member->declaration = sub.decl;
+    if (sub.decl->genericParams.empty() || !sub.baseClause ||
+        sub.baseClause->genericArgs.size() != rt->genericArgs.size() ||
+        underTest.hierarchyGrows(rt->declaration))
+        return member;
+    std::vector<TypeRef*> args;
+    for (const Symbol* param : sub.decl->genericParams) {
+        TypeRef* arg = nullptr;
+        for (std::size_t i = 0; i < rt->genericArgs.size() && !arg; ++i)
+            if (isBareParameter(sub.baseClause->genericArgs[i], param))
+                arg = rt->genericArgs[i];
+        if (!arg) return member;
+        args.push_back(arg);
+    }
+    member->genericArgs = std::move(args);
+    return member;
+}
 
 bool sendableUnderTest(const TypeRef* rt, SemaContext& ctx,
                        TypesUnderTest& underTest);
@@ -1102,36 +1191,15 @@ bool componentsMeetSendableRules(const TypeRef* rt, SemaContext& ctx,
         if (!isSealed && !isClosed) return false;
 
         if (isClosed || isAbstract) {
-            // `closed`: sendable iff every concrete subclass in the
-            // module is also sendable (coinductive over the closed hierarchy).
-            // Collect subclasses: scan all TypeSymbols in the module whose
-            // base-type chain includes this class.
-            // Implementation: walk all symbols in context and find those that
-            // have `decl` in their baseTypes chain.
-            bool allSendable = true;
-            for (const auto& sym : ctx.symbols()) {
-                auto* sub = dynamic_cast<TypeSymbol*>(sym.get());
-                if (!sub || sub == decl) continue;
-                if (sub->kind != ast::TypeDeclKind::Class) continue;
-                // Check if sub is a direct or indirect subclass of decl.
-                bool isSubclass = false;
-                // Simple: check baseTypes directly (direct subclasses only
-                // for the `closed`-root case, since in Bezel a `closed`
-                // hierarchy is always closed and shallow per §12.5).
-                for (TypeSymbol* base : sub->baseTypes) {
-                    if (base == decl) { isSubclass = true; break; }
-                }
-                if (!isSubclass) continue;
-                // This is a direct subclass: check sendability.
-                auto* subTy = ctx.makeTypeRef();
-                subTy->kind = TypeRef::Kind::Named;
-                subTy->declaration = sub;
-                if (!sendableUnderTest(subTy, ctx, underTest)) {
-                    allSendable = false;
-                    break;
-                }
-            }
-            return allSendable;
+            // Sendable iff every direct subclass is: a subclass that is
+            // `closed` in turn brings its own, and any other must be
+            // `sealed`. The fields declared here are weighed with each
+            // `sealed` class that inherits them.
+            for (const DirectSubclass& sub : directSubclassesOf(decl, ctx))
+                if (!sendableUnderTest(typeInHierarchy(sub, rt, ctx, underTest),
+                                       ctx, underTest))
+                    return false;
+            return true;
         }
 
         // Sealed (non-abstract) class: apply Rule 2 + Rule 3.
