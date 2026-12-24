@@ -29732,6 +29732,23 @@ void MethodOwnership::checkBuiltinMethodReferenceOperand(
                "of its own instead (§27.6, §39.1, #10910)");
 }
 
+// narrow #10910 (§39.1, v0.376): a local that views an object of a built-in
+// class and whose source this pass does not know. Asked of a local of such a
+// class (or of `Object`) only.
+bool MethodOwnership::isUnfollowedBuiltinView(sema::LocalSymbol* ls) {
+    auto it = states_.find(ls);
+    if (it != states_.end()) {
+        // An owner, or a local another diagnostic already speaks for.
+        if (it->second.state != OwnershipState::Borrowed &&
+            it->second.state != OwnershipState::PolyNull)
+            return false;
+        if (it->second.source) return false;  // a view this pass does follow
+    } else if (isOwnedTrackedLocalInEnclosingFrame(ls)) {
+        return false;  // a lambda body reading an owner of the enclosing frame
+    }
+    return !isFreshOwnedArrayMaterializerLocal(ls);
+}
+
 // narrow #10910 (§27.6, §36.1, v0.376): a reference to a built-in type's method
 // whose by-reference receiver is read through a local that does not own it.
 //
@@ -29774,17 +29791,7 @@ void MethodOwnership::checkBuiltinMethodReferenceReceiver(
     if (!objectView && (isBorrowableType(lt) ||
                         !sema::isDeclarationlessBuiltinClassType(lt)))
         return;
-    auto it = states_.find(ls);
-    if (it != states_.end()) {
-        // An owner, or a local another diagnostic already speaks for.
-        if (it->second.state != OwnershipState::Borrowed &&
-            it->second.state != OwnershipState::PolyNull)
-            return;
-        if (it->second.source) return;  // a view this pass does follow
-    } else if (isOwnedTrackedLocalInEnclosingFrame(ls)) {
-        return;  // a lambda body reading an owner of the enclosing frame
-    }
-    if (isFreshOwnedArrayMaterializerLocal(ls)) return;
+    if (!isUnfollowedBuiltinView(ls)) return;
     report(Severity::Error, ref.span.begin,
            std::string("a reference to a built-in type's method through `") +
                std::string(ls->name) +
@@ -38235,6 +38242,7 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
     // when it holds a built-in class too: `isBorrowableType`, which reads the
     // captures of the lambda spelling, answers false for one.
     bool refByReference = false;
+    bool refToBuiltinMethod = false;
     // fix #9293 (§28.14, v0.361): the BARE instance method group — the
     // argument is an `IdentifierExpr` resolving to an instance `MethodSymbol`
     // of the enclosing type — captures the IMPLICIT `this` (§27.6: "the
@@ -38392,6 +38400,9 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             mref->target) {
             scopedCaptureWalkExpr(*mref->target, rawIds);
             refByReference = !methodReferenceReceiverIsValueShaped(arg);
+            refToBuiltinMethod =
+                static_cast<sema::MethodSymbol*>(ctx_.exprSymbol(arg))
+                    ->builtinAdapter != nullptr;
         } else {
             report(Severity::Error, arg.span.begin,
                    "the captures of this function-typed expression cannot be "
@@ -38578,9 +38589,19 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             // closure keeps alive — no lifetime constraint. Only a capture of
             // a class/interface reference can dangle. Null declType stays
             // conservative (treated as a reference).
+            //
+            // §39.1 (*Provenance* 2, 1, v0.376): a reference over a local that
+            // only VIEWS an object contributes the object's source, not the
+            // local, and this pass records no source for a view of a built-in
+            // class. So the local is not order-checked where it is such a view:
+            // a user extension method's reference over a view stays admitted
+            // (`var d := sb; e.Add(d.Xh);` is valid when `sb` precedes `e`),
+            // and a built-in method's was refused where it was formed
+            // (checkBuiltinMethodReferenceReceiver).
             if (ls->declType && !isBorrowableType(ls->declType) &&
                 !(refByReference &&
-                  sema::isDeclarationlessBuiltinClassType(ls->declType)))
+                  sema::isDeclarationlessBuiltinClassType(ls->declType) &&
+                  (refToBuiltinMethod || !isUnfollowedBuiltinView(ls))))
                 continue;
             anyCapture = true;
             nonThisCaptures.push_back(id);  // a local is not `this` (forms 3/4)

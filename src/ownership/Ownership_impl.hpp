@@ -1623,6 +1623,8 @@ public:
     // for such a view, so the reference would carry none. Called for every
     // member read `checkRead` walks.
     void checkBuiltinMethodReferenceReceiver(const ast::Expr& ref);
+    // A local that views an object of a built-in class and has no source here.
+    bool isUnfollowedBuiltinView(sema::LocalSymbol* ls);
     // narrow #10910 (§27.6, §39.1, v0.376): refuses such a reference as the
     // value of an arm of a conditional or `case` expression or as an element
     // of a collection literal (`position` names which), through which no
