@@ -15071,11 +15071,27 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
     };
     // §37.4 (#11137): "the `using var` does not assume a disposal obligation"
     // when its initializer is a borrow. It is never reassigned, so this holds
-    // wherever it is read.
-    // LOCALDECL-ONLY: `using` is a modifier of the `var` declaration
-    if (const auto* pin = dynamic_cast<const ast::LocalDecl*>(
-            recvLocal ? recvLocal->decl : nullptr);
-        pin && pin->isUsing && pin->usingVarSourceIsBorrow) {
+    // wherever it is read. A `var` or `const` bound to an unmarked read is a
+    // borrow too, and no store changes that (§36.3): where no dataflow knows
+    // the local, its initializer says so (#11139). One borrowed arm is enough.
+    const auto lends = [this](const ast::Expr* init) {
+        const ValueOwnership whose =
+            init ? valueOwnership(*init) : ValueOwnership::Unknown;
+        return whose == ValueOwnership::Borrowed ||
+               whose == ValueOwnership::PartlyBorrowed;
+    };
+    const ast::Node* const recvDecl = recvLocal ? recvLocal->decl : nullptr;
+    const auto* const pin = dynamic_cast<const ast::LocalDecl*>(recvDecl);
+    const auto* const constant =
+        dynamic_cast<const ast::LocalConstDecl*>(recvDecl);
+    const bool viewsBorrow =
+        pin && pin->isUsing
+            ? pin->usingVarSourceIsBorrow
+            : localsHaveNoDataflow_ &&
+                  ((pin && !pin->initializerHasOwnedMarker &&
+                    lends(pin->initializer.get())) ||
+                   (constant && lends(constant->value.get())));
+    if (viewsBorrow) {
         if (const auto it = states_.find(recvSym);
             it != states_.end() && it->second.disposeAliasSource)
             reportAliasOf(*it->second.disposeAliasSource);

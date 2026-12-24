@@ -327,3 +327,43 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
               kPin}}),
         "");
 }
+
+// #11139: §36.3 — "`var y := x;`, `y := x;`: a plain alias binding is a borrow
+// of `x`". Only the dataflow knew it, and no dataflow walks these bodies: the
+// base disposed the owner's collection in each, and the owner did so again.
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           an_alias_of_a_borrow_is_a_borrow_without_a_dataflow_spec_36_3) {
+    constexpr char kView[] =
+        "cannot call `Dispose()` on `z`: it is a borrow (an alias) of a value "
+        "this scope does not own";
+    const auto getter = [](const std::string& body) {
+        return program("public class X "
+                       "  public H: C; "
+                       "  public constructor(h: C) this.H := h; "
+                       "  end constructor; "
+                       "  public property P: int get => do " + body +
+                           " return 1; end; end P; "
+                           "end X; ",
+                       "");
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"getter, var", getter("var z := this.H.L; z.Dispose();"), kView},
+             {"getter, const", getter("const z := this.H.L; z.Dispose();"),
+              kView},
+             {"getter, join",
+              getter("var z := (if 1 = 1 then this.H.L else this.H.L); "
+                     "z.Dispose();"),
+              kView},
+             {"block lambda in an expression body",
+              program("public class R "
+                      "  public static method Run(f: () -> ()): int f(); "
+                      "    return 1; end Run; "
+                      "end R; "
+                      "public class X "
+                      "  public static method M(o: OwningArray<I>): int => "
+                      "    R.Run(lambda() => do var z := o; z.Dispose(); end); "
+                      "end X; ", ""),
+              kView}}),
+        "");
+}
