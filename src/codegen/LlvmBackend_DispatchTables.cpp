@@ -5785,9 +5785,10 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
 
     // Phase 1: BFS over the (substituted) super-chain, mirroring
     // collectTypeAndBases so the flat array lists ts and every transitive
-    // base/interface exactly once. Each node records its own concrete args (for
-    // its own genericParams); this phase mints nothing, so it terminates on the
-    // finite (dedup-by-symbol) super set with no reentrancy.
+    // base/interface exactly once, a generic one once for each instantiation
+    // (§12.7, §11.1). Each node records its own concrete args (for its own
+    // genericParams); this phase mints nothing, so there is no reentrancy, and
+    // §14.6 bounds the instantiations.
     struct Node {
         const sema::TypeSymbol* sym;
         std::vector<const sema::TypeRef*> symArgs;  // for sym's own params
@@ -5799,13 +5800,14 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
     };
     std::vector<Node> nodes;
     std::vector<Pending> frontier;
-    std::unordered_set<const sema::TypeSymbol*> seen;
+    // The declarations, and with arguments the instantiations, listed so far.
+    std::unordered_set<const sema::TypeSymbol*> seen{ts};
+    std::unordered_set<std::string> seenInstances;
     {
         std::unordered_map<std::string_view, const sema::TypeRef*> m0;
         for (std::size_t i = 0; i < ts->genericParams.size(); ++i)
             m0[ts->genericParams[i]->name] = args[i];
         frontier.push_back(Pending{ts, std::move(m0)});
-        seen.insert(ts);
     }
     for (std::size_t i = 0; i < frontier.size(); ++i) {
         const sema::TypeSymbol* sym = frontier[i].sym;
@@ -5830,15 +5832,26 @@ llvm::GlobalVariable* Emitter::instanceDescriptorFor(
         nodes.push_back(Node{sym, std::move(symArgs), symConcrete});
         for (std::size_t bi = 0; bi < sym->baseTypes.size(); ++bi) {
             const sema::TypeSymbol* b = sym->baseTypes[bi];
-            if (!b || !seen.insert(b).second) continue;
+            if (!b || b == ts) continue;
             std::unordered_map<std::string_view, const sema::TypeRef*> bm;
+            std::vector<const sema::TypeRef*> bargs;
             const sema::TypeRef* bref =
                 bi < sym->baseTypeRefs.size() ? sym->baseTypeRefs[bi] : nullptr;
             if (bref && b->genericParams.size() == bref->genericArgs.size()) {
-                for (std::size_t gi = 0; gi < b->genericParams.size(); ++gi)
-                    bm[b->genericParams[gi]->name] =
-                        types_->substitute(bref->genericArgs[gi], subst);
+                for (std::size_t gi = 0; gi < b->genericParams.size(); ++gi) {
+                    bargs.push_back(
+                        types_->substitute(bref->genericArgs[gi], subst));
+                    bm[b->genericParams[gi]->name] = bargs.back();
+                }
             }
+            const bool instance =
+                !bargs.empty() && type_identity::descArgsConcrete(bargs);
+            if (instance
+                    ? !seenInstances
+                           .insert(type_identity::descIdentityKey(b, bargs))
+                           .second
+                    : !seen.insert(b).second)
+                continue;
             frontier.push_back(Pending{b, std::move(bm)});
         }
     }
