@@ -13,6 +13,7 @@
 
 #include "ast/Node.hpp"
 #include "sema/FieldSymbolAccessors.hpp"
+#include "sema/IfaceBound.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/Sendability.hpp"  // stdlibValueHolds
 #include "sema/SubstArgs.hpp"
@@ -1079,7 +1080,8 @@ const BuiltinOwnedReturn* builtinOwnedReturnOf(const ast::CallExpr& call,
         return admitted(
             builtinOwnedReturn("IEvent", member, /*isStatic=*/false, result));
 
-    const sema::TypeRef* recv = ctx.exprType(*target);
+    const sema::TypeRef* recv =
+        sema::builtinMemberOwner(*call.callee, ctx.exprType(*target));
     const bool namesType =
         dynamic_cast<const sema::TypeSymbol*>(ctx.exprSymbol(*target)) || !recv;
     if (!namesType)

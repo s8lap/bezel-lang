@@ -1,15 +1,14 @@
-#include "codegen/EventFaceDispatch.hpp"
+#include "codegen/BuiltinFaceDispatch.hpp"
 
 #include <unordered_set>
 
 #include "codegen/TypeIdentity.hpp"
+#include "sema/BuiltinIfaceMembers.hpp"
 #include "sema/TypeBoundConformance.hpp"
 
-namespace bezel::codegen::event_face {
+namespace bezel::codegen::builtin_face {
 
 namespace {
-
-constexpr std::string_view kFaces[] = {"IEvent", "IAsyncEvent", "ISharedEvent"};
 
 // A global whose address is an itmap key. It is linkonce_odr under a fixed
 // name, so every module agrees on it (§2.8.3); its contents are never read.
@@ -28,27 +27,52 @@ std::string tableName(const sema::TypeSymbol* ts, std::string_view face,
            std::string(face) + "$" + std::to_string(index) + suffix;
 }
 
-}  // namespace
-
-bool listsAny(const sema::TypeSymbol* ts) {
-    for (std::string_view face : kFaces)
-        if (sema::inheritsBuiltinInterface(ts, face)) return true;
-    return false;
-}
-
+// The itmap key of the face `head` at any instantiation.
 llvm::GlobalVariable* sharedKey(llvm::Module& module, std::string_view head) {
-    return keyGlobal(module, "td$bz$" + std::string(head));
+    return keyGlobal(module, "face$bz$" + std::string(head));
 }
 
+// The itmap key of the constructed face `face` (`IEvent<int>`), which a class
+// that lists the face at several instantiations needs (§11.1). An argument that
+// is still a type parameter gives a key that no object has, and the lookup falls
+// back to the shared one.
 llvm::GlobalVariable* instanceKey(llvm::Module& module,
                                   const sema::TypeRef* face) {
-    if (!face || face->genericArgs.size() != 1 ||
-        !type_identity::ifaceInstArgsConcrete({face->genericArgs[0]}))
-        return nullptr;
-    return keyGlobal(module, "td$bz$" + std::string(face->headName()) + "<" +
+    if (!face || face->genericArgs.size() != 1) return nullptr;
+    return keyGlobal(module, "face$bz$" + std::string(face->headName()) + "<" +
                                  type_identity::typeIdentitySpelling(
                                      face->genericArgs[0]) +
                                  ">");
+}
+
+}  // namespace
+
+bool listsAny(const sema::TypeSymbol* ts) {
+    for (const sema::BuiltinIfaceMember& m : sema::kBuiltinIfaceMembers)
+        if (m.inItmap && sema::inheritsBuiltinInterface(ts, m.iface))
+            return true;
+    return false;
+}
+
+bool answers(const sema::TypeRef& t, const sema::TypeRef& face) {
+    if (!t.declaration) return true;
+    return (t.declaration->kind == ast::TypeDeclKind::Class ||
+            t.declaration->kind == ast::TypeDeclKind::Interface) &&
+           sema::inheritsBuiltinInterface(t.declaration, face.headName());
+}
+
+llvm::Value* lookUp(llvm::IRBuilder<>& builder, llvm::Module& module,
+                    RuntimeFunctions& runtime, llvm::Value* obj,
+                    const sema::TypeRef& face) {
+    auto* ptr = builder.getPtrTy();
+    llvm::Value* shared = sharedKey(module, face.headName());
+    llvm::Value* instance = instanceKey(module, &face);
+    llvm::Value* vptr = builder.CreateLoad(ptr, obj, "face.vptr");
+    llvm::Value* itmap = builder.CreateLoad(
+        ptr, builder.CreateGEP(ptr, vptr, {builder.getInt32(1)}), "face.itmap");
+    return builder.CreateCall(
+        runtime.declare("bz_itable_lookup_inst", ptr, {ptr, ptr, ptr}),
+        {itmap, instance ? instance : shared, shared}, "face.itab");
 }
 
 void appendItables(llvm::Module& module, sema::SemaContext& ctx,
@@ -58,14 +82,14 @@ void appendItables(llvm::Module& module, sema::SemaContext& ctx,
                    std::vector<llvm::Constant*>& itmap) {
     auto* ptr = llvm::PointerType::getUnqual(module.getContext());
     auto* tableTy = llvm::ArrayType::get(ptr, 1);
-    for (std::string_view face : kFaces) {
-        if (!sema::inheritsBuiltinInterface(ts, face)) continue;
+    for (const sema::BuiltinIfaceMember& m : sema::kBuiltinIfaceMembers) {
+        if (!m.inItmap || !sema::inheritsBuiltinInterface(ts, m.iface)) continue;
         llvm::GlobalVariable* first = nullptr;
         std::unordered_set<llvm::GlobalVariable*> seen;
         std::size_t index = 0;
         for (const sema::BuiltinIfaceWitness& w :
-             sema::builtinIfaceMethodWitnesses(ctx, ts, args, face, "Subscribe",
-                                               1)) {
+             sema::builtinIfaceMethodWitnesses(ctx, ts, args, m.iface, m.member,
+                                               m.arity)) {
             const std::size_t at = index++;
             llvm::Constant* body = bodyOf(w.method);
             if (!body) continue;  // abstract: no object has this class (§12.5)
@@ -73,7 +97,7 @@ void appendItables(llvm::Module& module, sema::SemaContext& ctx,
                 module, tableTy, /*isConstant=*/true,
                 llvm::GlobalValue::InternalLinkage,
                 llvm::ConstantArray::get(tableTy, {body}),
-                tableName(ts, face, at, suffix));
+                tableName(ts, m.iface, at, suffix));
             if (!first) first = table;
             llvm::GlobalVariable* key = instanceKey(module, w.listed);
             if (key && seen.insert(key).second) {
@@ -84,7 +108,7 @@ void appendItables(llvm::Module& module, sema::SemaContext& ctx,
         // Reached by a view at another instantiation, which variance allows
         // (§12.9), and where the instantiation is not known.
         if (first) {
-            itmap.push_back(sharedKey(module, face));
+            itmap.push_back(sharedKey(module, m.iface));
             itmap.push_back(first);
         }
     }
@@ -92,14 +116,14 @@ void appendItables(llvm::Module& module, sema::SemaContext& ctx,
 
 void patchItables(llvm::Module& module, sema::SemaContext& ctx,
                   const sema::TypeSymbol* ts, const BodyOf& bodyOf) {
-    for (std::string_view face : kFaces) {
-        if (!sema::inheritsBuiltinInterface(ts, face)) continue;
+    for (const sema::BuiltinIfaceMember& m : sema::kBuiltinIfaceMembers) {
+        if (!m.inItmap || !sema::inheritsBuiltinInterface(ts, m.iface)) continue;
         std::size_t index = 0;
         for (const sema::BuiltinIfaceWitness& w :
-             sema::builtinIfaceMethodWitnesses(ctx, ts, {}, face, "Subscribe",
-                                               1)) {
+             sema::builtinIfaceMethodWitnesses(ctx, ts, {}, m.iface, m.member,
+                                               m.arity)) {
             llvm::GlobalVariable* table = module.getNamedGlobal(
-                tableName(ts, face, index++, /*suffix=*/""));
+                tableName(ts, m.iface, index++, /*suffix=*/""));
             if (!table) continue;
             if (llvm::Constant* body = bodyOf(w.method))
                 table->setInitializer(llvm::ConstantArray::get(
@@ -109,4 +133,4 @@ void patchItables(llvm::Module& module, sema::SemaContext& ctx,
     }
 }
 
-}  // namespace bezel::codegen::event_face
+}  // namespace bezel::codegen::builtin_face

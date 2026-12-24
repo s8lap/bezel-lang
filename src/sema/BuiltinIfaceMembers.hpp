@@ -182,12 +182,20 @@ struct BuiltinIfaceMember {
     // own body-rules text says so: "`IReadOnlyList<T>`'s indexer is not
     // `pure`-declared"), and `IEnumerator<T>.Current` likewise.
     bool isPure = false;
+    // Every class that lists the interface answers this member from a table in
+    // its itmap (codegen/BuiltinFaceDispatch.hpp). Only such a member can be
+    // called where the static type names no method: on a type parameter bounded
+    // by the interface (§14.2) and on an interface that extends it (§11.2,
+    // v0.376).
+    bool inItmap = false;
 };
 constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     // §2.10 — the disposal family. `Dispose` is the class's IMPLICIT member
     // (§28.2: "every class conforms to `IDisposable` without listing it"), so
     // the reader exempts it for a class.
     {"IDisposable", "Dispose", 0, false, "", "unit"},
+    // Not `inItmap`: a direct `DisposeAsync()` call must also run the cascade
+    // and free the object (§37.9 step 2), which no lowering does yet (#7389).
     {"IAsyncDisposable", "DisposeAsync", 0, false, "", "Task"},
     // §2.14 / §2.15 — the serialization vocabulary. `ISerializable` declares
     // `Serialize(s: ISerializer)`; `IDeserializable` declares NO member (its
@@ -266,9 +274,9 @@ constexpr std::array<BuiltinIfaceMember, 63> kBuiltinIfaceMembers = {{
     // §5 — the LINQ grouping and ordering interfaces.
     {"IGrouping", "Key", 0, true, "", "T0"},
     // §6.5 — the event faces. `(T0)->unit` spells the handler `(T) -> ()`.
-    {"IEvent", "Subscribe", 1, false, "(T0)->unit", "Subscription"},
-    {"IAsyncEvent", "Subscribe", 1, false, "(T0)->Task", "Subscription"},
-    {"ISharedEvent", "Subscribe", 1, false, "(T0)->unit", "Subscription"},
+    {"IEvent", "Subscribe", 1, false, "(T0)->unit", "Subscription", false, false, /*inItmap=*/true},
+    {"IAsyncEvent", "Subscribe", 1, false, "(T0)->Task", "Subscription", false, false, /*inItmap=*/true},
+    {"ISharedEvent", "Subscribe", 1, false, "(T0)->unit", "Subscription", false, false, /*inItmap=*/true},
 }};
 
 // fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 /

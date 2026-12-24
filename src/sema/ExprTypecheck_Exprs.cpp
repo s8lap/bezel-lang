@@ -6,6 +6,7 @@
 #include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
                                    // vocabulary predicate (fix #7333)
+#include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // genericParamCount / genericParamNameAt — #3143
 #include "sema/LinqStdlibOverloads.hpp"  // stdlibLinqLookup — stdlib §5's operator
 #include "sema/QualifiedTypeArity.hpp"   // fix #7578: §2.2's arity selection over the
@@ -18153,8 +18154,8 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // above), so the rule-5 diagnostic text is wrong here —
                 // emit the §6.5 wording keyed on subscribeArgIsSharedEvent
                 // below.
-                else if (const TypeRef* recvTy =
-                            ctx_.exprType(*maCallee->target)) {
+                else if (const TypeRef* recvTy = builtinMemberOwner(
+                             *maCallee, ctx_.exprType(*maCallee->target))) {
                     if (recvTy->kind == TypeRef::Kind::Named &&
                         !recvTy->declaration) {
                         std::string_view hn = recvTy->headName();

@@ -4,7 +4,7 @@
 
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
-#include "codegen/EventFaceDispatch.hpp"
+#include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -2324,8 +2324,9 @@ void Emitter::declareVtables() {
             itmapElems.push_back(
                 llvm::ConstantExpr::getPointerCast(agentItab, ptrTy()));
         }
-        // fix #10938 (§11.2, stdlib §6.5, v0.368): the event faces it lists.
-        event_face::appendItables(
+        // §11.2, stdlib §2.10 / §6.5: the built-in interfaces it lists whose
+        // member it answers itself (BuiltinFaceDispatch.hpp).
+        builtin_face::appendItables(
             *module_, ctx_, ts, /*args=*/{}, /*suffix=*/"",
             [&](sema::MethodSymbol* m) -> llvm::Constant* {
                 auto fit = methodFns_.find(m);
@@ -4113,9 +4114,10 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 llvm::ConstantExpr::getPointerCast(itabGV, ptrTy()));
         }
     }
-    // fix #10938 (§14.1, §2.5, stdlib §6.5, v0.368): the event faces. The
-    // exporter's body serves only an instantiation with its layout.
-    event_face::appendItables(
+    // §14.1, §2.5: the built-in interfaces whose member the class answers
+    // itself (BuiltinFaceDispatch.hpp). The exporter's body serves only an
+    // instantiation with its layout.
+    builtin_face::appendItables(
         *module_, ctx_, ts, typeArgsUnder(ts, genericSubstSemaTy_), suffix,
         [&](sema::MethodSymbol* m) -> llvm::Constant* {
             llvm::FunctionType* fty = methodFnType(m);
@@ -4618,9 +4620,10 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
         }
     }
 
-    // fix #10938 (§14.1, stdlib §6.5): and for a class that lists an event
-    // face, whose `Subscribe` is compiled for the instantiation.
-    if (event_face::listsAny(ts)) needsSpecItable = true;
+    // §14.1: and for a class that answers a member of a built-in interface
+    // itself (BuiltinFaceDispatch.hpp): the member is compiled for the
+    // instantiation.
+    if (builtin_face::listsAny(ts)) needsSpecItable = true;
 
     // fix #2928: (b) is ALSO required when an interface PROPERTY / INDEXER
     // accessor slot holds an accessor compiled against a layout this
@@ -5422,9 +5425,9 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                     llvm::ConstantExpr::getPointerCast(newItabGV, ptrTy()));
             }
         }
-        // fix #10938 (§14.1, stdlib §6.5, v0.368): the event faces, at this
-        // instantiation.
-        event_face::appendItables(
+        // §14.1: the built-in interfaces whose member the class answers itself
+        // (BuiltinFaceDispatch.hpp), at this instantiation.
+        builtin_face::appendItables(
             *module_, ctx_, ts, typeArgsUnder(ts, genericSubstSemaTy_), suffix,
             [&](sema::MethodSymbol* m) -> llvm::Constant* {
                 llvm::FunctionType* fty = methodFnType(m);

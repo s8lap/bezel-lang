@@ -16,6 +16,7 @@
 #include "codegen/LlvmBackend_EnumMembers.hpp"  // fix #3862 (§10.4, v0.357): the ONE enum-member gate (lowering + ownership walk)
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
+#include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 
@@ -34874,7 +34875,8 @@ void Emitter::collectCellFreeEligible(
                                     // Receiver type for form 5.
                                     std::string_view recvName;
                                     const sema::TypeRef* rt =
-                                        ctx.exprType(*ma->target);
+                                        sema::builtinMemberOwner(
+                                            *ma, ctx.exprType(*ma->target));
                                     if (rt && rt->kind ==
                                                   sema::TypeRef::Kind::Named) {
                                         if (rt->declaration)

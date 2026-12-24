@@ -56,6 +56,19 @@ void setIfaceBound(const ast::Expr* callSite, const TypeRef* bound);
 // The §14.2 bound the call at `callSite` had its member read at, or null.
 const TypeRef* ifaceBound(const ast::Expr* callSite);
 
+// The built-in interface whose member the callee `x.M` names, when the type of
+// `x` does not say so: the bound of a type parameter (§14.2), or the interface
+// that the interface of `x` extends (§11.2, v0.376). Null for every other
+// callee. `setIfaceBound` records it at the callee, because the rules about a
+// built-in member read the callee.
+const TypeRef* builtinFace(const ast::Expr& callee);
+
+// The type that declares the built-in member the callee `x.M` names:
+// `builtinFace`, or else `receiver`, the type of `x`. A rule about a built-in
+// member asks this type, so that it holds for both kinds of receiver.
+const TypeRef* builtinMemberOwner(const ast::Expr& callee,
+                                  const TypeRef* receiver);
+
 // Drop every recorded binding.
 //
 // fix #10112 (§14.2 *Type-parameter bounds* / §11.1 / §11.2, v0.361): the

@@ -1,5 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
-#include "codegen/EventFaceDispatch.hpp"
+#include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -2506,20 +2506,20 @@ void Emitter::patchConcreteDerivedGenericBaseItables() {
             gv->setInitializer(llvm::ConstantArray::get(init->getType(), elems));
     }
 
-    // fix #10938 (§14.1, stdlib §6.5, v0.368): the same for an event face the
-    // class lists through a generic base.
+    // §14.1: the same for a built-in interface that the class lists through a
+    // generic base and whose member it answers itself (BuiltinFaceDispatch.hpp).
     std::vector<const sema::TypeSymbol*> faceClasses;
     for (const auto& [ts, gv] : vtables_)
         if (ts && gv && gv->hasInitializer() && ts->genericParams.empty() &&
             ts->kind == ast::TypeDeclKind::Class && !ctx_.isImported(ts) &&
-            event_face::listsAny(ts))
+            builtin_face::listsAny(ts))
             faceClasses.push_back(ts);
     std::sort(faceClasses.begin(), faceClasses.end(),
               [&](const sema::TypeSymbol* a, const sema::TypeSymbol* b) {
                   return vtables_[a]->getName() < vtables_[b]->getName();
               });
     for (const sema::TypeSymbol* ts : faceClasses)
-        event_face::patchItables(
+        builtin_face::patchItables(
             *module_, ctx_, ts,
             [&](sema::MethodSymbol* m) -> llvm::Constant* {
                 if (!installAncestorSubst(ts, m->parent)) return nullptr;

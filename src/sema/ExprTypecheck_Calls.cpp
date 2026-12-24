@@ -21866,6 +21866,10 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get())) {
             if (ma->target) {
                 auto* recvTy = ctx_.exprType(*ma->target);
+                if (const TypeRef* face = builtinFace(*ma)) {
+                    typeBuiltinFaceCall(ce, *face, ma->member);
+                    return;
+                }
                 // §14.2 / fix #1078: method call on an UNCONSTRAINED type parameter.
                 // When the callee is `t.Foo()` where `t: T` (unconstrained), the
                 // call has no calleeSym and the receiver is a bare type-parameter
@@ -47072,14 +47076,16 @@ TypeRef* ExprTC::eventHandlerPayloadType(const ast::Expr* callee) {
     // `T = genericArgs[0]`. `Remove` takes the same `(T) -> ()` shape (call-
     // bounded; the lambda is just compared against the subscriber list) so
     // it seeds the parameter too.
-    const TypeRef* recvTy = ctx_.exprType(*ma->target);
+    const TypeRef* recvTy =
+        builtinMemberOwner(*ma, ctx_.exprType(*ma->target));
     if (recvTy && recvTy->kind == TypeRef::Kind::Named &&
         !recvTy->declaration && recvTy->astNode &&
         recvTy->astNode->name && !recvTy->astNode->name->parts.empty() &&
         !recvTy->genericArgs.empty() && recvTy->genericArgs[0]) {
         const std::string_view hn = recvTy->headName();
         if (hn == "EventSource" || hn == "AsyncEventSource" ||
-            hn == "SharedEventSource" || hn == "ISharedEvent")
+            hn == "SharedEventSource" || hn == "IEvent" ||
+            hn == "IAsyncEvent" || hn == "ISharedEvent")
             return recvTy->genericArgs[0];
     }
     return nullptr;
@@ -47123,7 +47129,8 @@ bool ExprTC::plainEventHandlerSlot(const ast::Expr* callee, TypeRef*& payload,
         asyncKnown = true;
         return true;
     }
-    const TypeRef* recvTy = ctx_.exprType(*ma->target);
+    const TypeRef* recvTy =
+        builtinMemberOwner(*ma, ctx_.exprType(*ma->target));
     if (!recvTy || recvTy->kind != TypeRef::Kind::Named ||
         recvTy->declaration || !recvTy->astNode || !recvTy->astNode->name ||
         recvTy->astNode->name->parts.empty() || recvTy->genericArgs.empty() ||
@@ -55782,9 +55789,18 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                             typeParamHasBuiltinInterfaceBound(
                                 paramName, "ISerializable"))
                             return;
+                        if (bindBuiltinFace(ma, *tt)) return;
                         ctx_.diagnostics().report(
                             Severity::Error, ma.span.begin,
-                            bareTypeParamNoMemberMessage(paramName, ma.member));
+                            builtinFaceOf(*tt, ma.member)
+                                ? "`" + std::string(ma.member) +
+                                      "` of a built-in interface is not "
+                                      "supported in this form through a "
+                                      "type-parameter bound yet; only the call "
+                                      "`x." + std::string(ma.member) +
+                                      "(..)` is (§14.2)"
+                                : bareTypeParamNoMemberMessage(paramName,
+                                                               ma.member));
                         return;
                     }
                 }
@@ -62660,6 +62676,10 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 !isBuiltinExInheritedMember &&
                 !isSerializationSynthesizedMember &&
                 !isStdlibLinqOperatorOnEnumerableUserType) {
+            if (targetType->kind == ast::TypeDeclKind::Interface && ma.target)
+                if (const TypeRef* recv = ctx_.exprType(*ma.target);
+                    recv && bindBuiltinFace(ma, *recv))
+                    return;
             // #1307 / #2496: a degenerate-callee MemberAccessExpr can carry a
             // zero span (the parser synthesizes `Type<args>.Member` without a
             // usable span on the access itself); fall back to the target's span

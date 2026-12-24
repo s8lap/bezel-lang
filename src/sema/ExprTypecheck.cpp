@@ -1,5 +1,7 @@
 #include "sema/ExprTypecheck.hpp"
 #include "sema/ExprTypecheck_impl.hpp"
+#include "sema/BuiltinIfaceMembers.hpp"
+#include "sema/IfaceBound.hpp"
 #include "sema/BuiltinInterfaceAncestors.hpp"  // fix #6828: the §26.5 built-in interface table, shared with codegen's cross-module generic gate
 #include "sema/EnumValues.hpp"  // enumDeclaredValues — §10.2/§17.11 (#3044)
 #include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTopLevelParam — §26.4's head argument
@@ -21563,7 +21565,8 @@ static bool extensionTargetMatchesReceiver(
 // TypeSymbol-declaration-bearing (user) types.
 void ExprTC::collectBuiltinAncestorInstantiationsOf(
     const TypeRef* classTy, std::string_view ifaceName,
-    std::vector<TypeRef*>& out, std::vector<std::unique_ptr<TypeRef>>& owned) {
+    std::vector<TypeRef*>& out, std::vector<std::unique_ptr<TypeRef>>& owned,
+    bool byName) {
     if (!classTy || classTy->kind != TypeRef::Kind::Named ||
         ifaceName.empty())
         return;
@@ -21597,7 +21600,9 @@ void ExprTC::collectBuiltinAncestorInstantiationsOf(
         // instantiation reached twice) from spuriously looking like the
         // spec's "reaches more than one [DISTINCT] instantiation" case.
         for (TypeRef* existing : out)
-            if (typeRefEqual(existing, cand)) return;
+            if (byName ? Resolver::typeRefEqualSameScope(existing, cand)
+                       : typeRefEqual(existing, cand))
+                return;
         out.push_back(cand);
     };
     if (namedTypeSimpleName(classTy) == ifaceName)
@@ -21635,7 +21640,7 @@ void ExprTC::collectBuiltinAncestorInstantiationsOf(
 void ExprTC::collectUserBuiltinInstantiationsOf(
     const TypeRef* from, std::string_view headName,
     std::vector<TypeRef*>& out, std::vector<std::unique_ptr<TypeRef>>& owned,
-    bool* sawUnmodeledBase) {
+    bool* sawUnmodeledBase, bool byName) {
     if (sawUnmodeledBase) *sawUnmodeledBase = false;
     if (!from || from->kind != TypeRef::Kind::Named || !from->declaration ||
         headName.empty())
@@ -21688,7 +21693,11 @@ void ExprTC::collectUserBuiltinInstantiationsOf(
         } else {
             bool dup = false;
             for (TypeRef* s : seenGeneric)
-                if (typeRefEqual(s, cur)) { dup = true; break; }
+                if (byName ? Resolver::typeRefEqualSameScope(s, cur)
+                           : typeRefEqual(s, cur)) {
+                    dup = true;
+                    break;
+                }
             if (dup) continue;
             seenGeneric.push_back(cur);
         }
@@ -21741,7 +21750,8 @@ void ExprTC::collectUserBuiltinInstantiationsOf(
             std::string_view bn = namedTypeSimpleName(b);
             if (bn != headName && !builtinBorrowingCollectionFullyModeled(bn))
                 if (sawUnmodeledBase) *sawUnmodeledBase = true;
-            collectBuiltinAncestorInstantiationsOf(b, headName, out, owned);
+            collectBuiltinAncestorInstantiationsOf(b, headName, out, owned,
+                                                   byName);
         }
     }
 }
@@ -27681,6 +27691,79 @@ bool ExprTC::typeParamHasBuiltinInterfaceBound(std::string_view paramName,
         if (extDecl && scan(extDecl->genericConstraints)) return true;
     }
     return false;
+}
+
+const ast::Type* ExprTC::builtinTypeNode(std::string_view name) {
+    auto* node = new ast::Type;  // lives as long as the TypeRefs that name it
+    node->kind = ast::TypeKind::Named;
+    node->name = std::make_unique<ast::QualifiedName>();
+    node->name->parts.push_back(name);
+    return node;
+}
+
+TypeRef* ExprTC::builtinFaceOf(const TypeRef& recv, std::string_view member) {
+    std::vector<TypeRef*> faces;
+    std::vector<std::unique_ptr<TypeRef>> owned;
+    auto collect = [&](TypeRef* bound) {
+        for (const BuiltinIfaceMember& m : kBuiltinIfaceMembers) {
+            if (!m.inItmap || m.member != member) continue;
+            if (bound->declaration)
+                collectUserBuiltinInstantiationsOf(bound, m.iface, faces, owned,
+                                                   /*sawUnmodeledBase=*/nullptr,
+                                                   /*byName=*/true);
+            else
+                collectBuiltinAncestorInstantiationsOf(bound, m.iface, faces,
+                                                       owned, /*byName=*/true);
+        }
+        return false;  // ask every bound
+    };
+    if (recv.declaration)
+        collect(ctx_.makeTypeRef(recv));
+    else
+        forEachConstraintBound(recv.headName(), collect,
+                               /*includeDeclarationless=*/true);
+    // Two interfaces, or one at two instantiations: nothing selects one.
+    if (faces.size() != 1) return nullptr;
+    TypeRef* face = ctx_.makeTypeRef(*faces.front());
+    // A type read from an imported module has a name but no node, and the rules
+    // about events ask for the node.
+    if (!face->astNode)
+        for (const BuiltinIfaceMember& m : kBuiltinIfaceMembers)
+            if (m.iface == face->headName() && m.member == member)
+                face->astNode = builtinTypeNode(m.iface);
+    return face;
+}
+
+bool ExprTC::bindBuiltinFace(const ast::MemberAccessExpr& ma,
+                             const TypeRef& recv) {
+    if (!currentCallExpr_ || currentCallExpr_->callee.get() != &ma ||
+        !ma.typeArgs.empty())
+        return false;
+    const TypeRef* face = builtinFaceOf(recv, ma.member);
+    if (face) setIfaceBound(&ma, face);
+    return face != nullptr;
+}
+
+void ExprTC::typeBuiltinFaceCall(const ast::CallExpr& ce, const TypeRef& face,
+                                 std::string_view member) {
+    for (const BuiltinIfaceMember& m : kBuiltinIfaceMembers) {
+        if (!m.inItmap || m.iface != face.headName() || m.member != member)
+            continue;
+        if (ce.args.size() != m.arity) {
+            ctx_.diagnostics().report(
+                Severity::Error, ce.span.begin,
+                "`" + std::string(member) + "` of `" + std::string(m.iface) +
+                    "` takes " + std::to_string(m.arity) +
+                    " argument(s), but the call supplies " +
+                    std::to_string(ce.args.size()) + " (§22.5)");
+            return;
+        }
+        TypeRef* result = ctx_.makeTypeRef();
+        result->kind = TypeRef::Kind::Named;
+        result->astNode = builtinTypeNode(m.returnType);
+        ctx_.setExprType(&ce, result);
+        return;
+    }
 }
 
 void ExprTC::checkThrowableType(const ast::Expr& value) {

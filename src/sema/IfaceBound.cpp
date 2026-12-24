@@ -4,6 +4,7 @@
 
 #include "sema/IfaceBound.hpp"
 
+#include "ast/Node.hpp"
 #include "sema/TypeRef.hpp"
 
 namespace bezel {
@@ -34,6 +35,20 @@ const TypeRef* ifaceBound(const ast::Expr* callSite) {
     auto& table = ifaceBoundTable();
     auto it = table.find(callSite);
     return it == table.end() ? nullptr : it->second;
+}
+
+const TypeRef* builtinFace(const ast::Expr& callee) {
+    // The table also holds the bound of a CALL, and a call can itself be a
+    // callee: `e.Get(x)(y)`.
+    return dynamic_cast<const ast::MemberAccessExpr*>(&callee)
+               ? ifaceBound(&callee)
+               : nullptr;
+}
+
+const TypeRef* builtinMemberOwner(const ast::Expr& callee,
+                                  const TypeRef* receiver) {
+    const TypeRef* face = builtinFace(callee);
+    return face ? face : receiver;
 }
 
 void clearIfaceBounds() { ifaceBoundTable().clear(); }

@@ -21,6 +21,7 @@
 #include "common/DisposalKind.hpp"     // #7406: isRuntimeManagedValue
 #include "common/OwnershipFacts.hpp"  // #1801: bare-type-parameter source set
 #include "sema/BuiltinPropertyRead.hpp"  // isPropertyRead (#7146)
+#include "sema/IfaceBound.hpp"
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
@@ -35620,7 +35621,8 @@ bool MethodOwnership::builtinScopedCallbackFormal(const ast::Expr* callee,
         // is producer-side, so a value receiver matches only the EventSource
         // faces — the consumer interfaces (`IEvent`/`IAsyncEvent`) have no
         // `Add`, and the typechecker rejects the access before this runs.
-        return typeRefIsEventSourceLike(ctx_.exprType(*ma->target));
+        return typeRefIsEventSourceLike(
+            sema::builtinMemberOwner(*ma, ctx_.exprType(*ma->target)));
     }
     if (ma->member == "Register")
         return typeRefIsCancellationToken(ctx_.exprType(*ma->target));

@@ -1,6 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
-#include "codegen/EventFaceDispatch.hpp"
+#include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -8342,30 +8342,21 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
     }
     // es == null: the target is not a direct event access. Its static type
     // determines the dispatch.
-    const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+    const sema::TypeRef* recvTy =
+        sema::builtinMemberOwner(*ma, ctx_.exprType(*ma->target));
     // fix #10938 (§11.2, stdlib §6.5, v0.368): `Subscribe` on a value of an
     // event face runs the member of the object the value holds. A user class
     // that lists the face has its own `Subscribe` in its itmap
-    // (EventFaceDispatch.hpp); it borrows the handler, as any `scoped`
+    // (BuiltinFaceDispatch.hpp); it borrows the handler, as any `scoped`
     // parameter does. Otherwise the object is a stdlib source, which keeps the
     // handler and so takes a reference of its own.
     auto subscribeOnFace = [&](llvm::Value* obj, llvm::Value* closure) {
-        const std::string head(recvTy->headName());
-        llvm::Value* key = event_face::sharedKey(*module_, head);
         sema::TypeRef face = *recvTy;
         for (sema::TypeRef*& arg : face.genericArgs)
             arg = const_cast<sema::TypeRef*>(
                 types_->substitute(arg, genericSubstSemaTy_));
-        llvm::Value* instKey = event_face::instanceKey(*module_, &face);
-        if (!instKey) instKey = key;
-        llvm::Value* vptr = builder_.CreateLoad(ptrTy(), obj, "face.vptr");
-        llvm::Value* itmap = builder_.CreateLoad(
-            ptrTy(), builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(1)}),
-            "face.itmap");
-        llvm::Value* itab = builder_.CreateCall(
-            runtime_.declare("bz_itable_lookup_inst", ptrTy(),
-                             {ptrTy(), ptrTy(), ptrTy()}),
-            {itmap, instKey, key}, "face.itab");
+        llvm::Value* itab =
+            builtin_face::lookUp(builder_, *module_, runtime_, obj, face);
         auto* userBB = llvm::BasicBlock::Create(llvm_, "face.user", currentFn_);
         auto* srcBB = llvm::BasicBlock::Create(llvm_, "face.source", currentFn_);
         auto* joinBB = llvm::BasicBlock::Create(llvm_, "face.join", currentFn_);
@@ -12493,6 +12484,35 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // "nothing lowered this" from a nullptr that also means "lowered, unit".
     // See that site for what it is spent on.
     const IrFootprint dispatchEntry = irFootprint();
+    // A call that sema read at a built-in interface (`sema::builtinFace`): the
+    // object answers it from its itmap (BuiltinFaceDispatch.hpp).
+    if (const sema::TypeRef* face =
+            call.callee ? sema::builtinFace(*call.callee) : nullptr) {
+        const auto& ma = static_cast<const ast::MemberAccessExpr&>(*call.callee);
+        const sema::TypeRef* recv =
+            resolveTypeParamRef(ctx_.exprType(*ma.target));
+        llvm::Value* noValue = llvm::ConstantPointerNull::get(ptrTy());
+        // The erased body of a generic declaration never runs, and its `T` is
+        // no object.
+        if (emittingGenericTemplateBody_ && !recv->declaration &&
+            templateGenericParamNames_.count(recv->headName()))
+            return noValue;
+        const std::string head(face->headName());
+        if (!builtin_face::answers(*recv, *face)) {
+            ctx_.diagnostics().report(
+                Severity::Error, call.span.begin,
+                "`" + std::string(ma.member) + "` of `" + head +
+                    "` is not supported on a type argument that is neither a "
+                    "class nor an interface that lists `" + head + "` (§14.2)");
+            return noValue;
+        }
+        if (auto v = tryLowerEventCall(call)) return *v;
+        ctx_.diagnostics().report(
+            Severity::Error, call.span.begin,
+            "this handler is not supported in `Subscribe` of `" + head +
+                "` (stdlib §6.5)");
+        return noValue;
+    }
     // per §24: event method calls — `<event>.Subscribe(h)` (returns an
     // owned Subscription), `.Add`/`.Remove` (the += / -= desugaring targets),
     // and `.Raise(payload)` / `.Raise()`. Checked first so the event member

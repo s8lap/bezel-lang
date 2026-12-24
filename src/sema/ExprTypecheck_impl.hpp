@@ -2963,10 +2963,20 @@ private:
     // counts, mirroring collectAncestorInstantiationsOf's "argTy IS the
     // declaration" case) to `out`; `owned` keeps the synthesised ancestor
     // TypeRefs alive for the caller's use of `out`.
+    //
+    // An instantiation enters `out` once. A type without a declaration (a type
+    // parameter, a built-in class) is compared by its name only if `byName` is
+    // true; otherwise `IEvent<U>` and `IEvent<V>` count as one, and `out` has
+    // the first. A caller that must know that nothing selects one of several
+    // instantiations asks by name. The §5.1 conversion does not: when a class
+    // lists the pair through a user interface, the itmap of an object holds one
+    // table for both, and a view at the second one would call the member of the
+    // first. The §14.5 inference does not ask by name either, although two such
+    // instantiations leave its parameter undecided.
     void collectBuiltinAncestorInstantiationsOf(
         const TypeRef* classTy, std::string_view ifaceName,
         std::vector<TypeRef*>& out,
-        std::vector<std::unique_ptr<TypeRef>>& owned);
+        std::vector<std::unique_ptr<TypeRef>>& owned, bool byName = false);
 
     // fix #4892 (§5.1 reference conversions, §12.9, v0.307): does the
     // user-declared Named type `from` reach an instantiation of the BUILTIN
@@ -3013,7 +3023,8 @@ private:
     // reports that the closure passed through a builtin base whose
     // super-hierarchy the §26.5 table does not model, so the set found may
     // be INCOMPLETE — the §5.1 caller's conservative accept, and a soundness
-    // input for a caller that needs the set to be complete.
+    // input for a caller that needs the set to be complete. `byName` is that of
+    // `collectBuiltinAncestorInstantiationsOf`.
     //
     // fix-forward #8534 (§12, v0.361): the walk CUTS a base that re-enters a
     // declaration already on the PATH it was reached through — the §12
@@ -3029,7 +3040,7 @@ private:
         const TypeRef* from, std::string_view headName,
         std::vector<TypeRef*>& out,
         std::vector<std::unique_ptr<TypeRef>>& owned,
-        bool* sawUnmodeledBase = nullptr);
+        bool* sawUnmodeledBase = nullptr, bool byName = false);
 
     // fix-forward #6227 (§22.6, §12.9, v0.339): how `from` reaches the head of
     // the generic `to` (a built-in interface by name, a user generic by
@@ -5268,6 +5279,30 @@ private:
     // that carry a declaration, so the built-in is found here by name.
     bool typeParamHasBuiltinInterfaceBound(std::string_view paramName,
                                            std::string_view iface);
+
+    // The one built-in interface that bounds the type parameter `recv` (§14.2)
+    // or that the interface `recv` extends (§11.2, v0.376) and that declares
+    // `member` as a member that objects answer from their itmap
+    // (`BuiltinIfaceMember::inItmap`). Null when there is none or more than one.
+    TypeRef* builtinFaceOf(const TypeRef& recv, std::string_view member);
+
+    // `ma` is `x.M`, `recv` the type of `x`, and no declared type has `M`. If
+    // `ma` is the callee of the current call and `builtinFaceOf` finds the
+    // interface of `M`, records it as `sema::builtinFace(ma)` and returns true.
+    // Only the call `x.M(..)` is lowered so: `x?.M(..)` and the method
+    // reference `x.M` stay refused.
+    bool bindBuiltinFace(const ast::MemberAccessExpr& ma, const TypeRef& recv);
+
+    // The syntax node of the built-in type `name`, as an annotation would make
+    // it. `name` must have static storage.
+    static const ast::Type* builtinTypeNode(std::string_view name);
+
+    // Checks and types the call `ce` of `member`, read at the built-in
+    // interface `face` (`sema::builtinFace`), by the member's row (§22.5,
+    // §14.2). The handler of an event is checked where every event handler is
+    // (`plainEventHandlerSlot`).
+    void typeBuiltinFaceCall(const ast::CallExpr& ce, const TypeRef& face,
+                             std::string_view member);
 
     // §5.1 (issue #738): fold `e` to a compile-time integer constant, resolving
     // `const` identifiers through the typecheck scope. Used to decide whether an
