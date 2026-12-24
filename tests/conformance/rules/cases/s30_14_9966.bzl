@@ -1,23 +1,33 @@
 //! case: s30_14_9966
 //! doc: spec
 //! section: 30.14
-//! title: a generic record over a choice with a function payload is not sendable
-//! rule: Function-typed values are never sendable
-//! cites: 30.14, 35.12
-//! expect: reject
-//! diagnostic: sendable
-//! notes: Harvested from the rv-9982 review (probe a06).
+//! title: the fault of a task dropped in a spawned domain does not reach the join
+//! rule: its exception is swallowed, in a spawned domain as in any other (§30.10)
+//! cites: 30.14, 30.10
+//! expect: run
+//! output: entry done
+//!   main done
+//! issue: 11337
 module Conf;
-public record Box<T>(Value: T);
-public choice Fn
-  Some(K: () -> int), None;
-end Fn;
 
-public class C
-  public static method Need<X>(x: X): int where X: sendable => 7;
-  public static method Main(): int
-    var b := new Box<Fn>(Fn.Some(lambda() => 1));
-    Console.WriteLine(Need(b));
-    return 0;
+import System.Threading;
+import System.Threading.Tasks;
+
+public class Program
+  public static async method Fail(): Task
+    await Task.Delay(1);
+    throw new ArgumentException("dropped");
+  end Fail;
+
+  public static method Entry(): string
+    using var t := Program.Fail();
+    return "entry done";
+  end Entry;
+
+  public static async method Main(): Task
+    using var j := Domain.Spawn(Program.Entry);
+    Console.WriteLine(await j);
+    await Task.Delay(20);
+    Console.WriteLine("main done");
   end Main;
-end C;
+end Program;

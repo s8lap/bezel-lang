@@ -72,7 +72,7 @@ spec	8.6	Boxing	5	4	49	0	0	8	0	41	covered
 spec	8.7	Dispose is not on Object	0	2	13	0	0	7	0	6	covered
 spec	9	Records	0	0	4	0	0	0	0	4	covered
 spec	9.1	Positional records	1	0	9	2	0	3	0	4	covered
-spec	9.2	Body records	16	7	48	0	0	17	0	31	covered
+spec	9.2	Body records	17	7	48	0	0	17	0	31	covered
 spec	9.3	Combined form	7	1	14	0	0	5	0	9	covered
 spec	9.4	Mutability	9	4	114	2	0	32	0	80	covered
 spec	9.5	Non-destructive update: with	6	2	39	1	0	12	0	26	covered
@@ -89,21 +89,21 @@ spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	2	0	15	1	0	2	0	12	covered
-spec	11.2	Interface declaration	10	2	157	17	0	61	0	79	covered
+spec	11.2	Interface declaration	12	4	173	17	0	71	0	85	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
-spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
+spec	11.6	Nested types	3	2	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
 spec	12.1	Members are non-virtual by default	13	2	109	5	0	45	0	59	covered
-spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
+spec	12.2	Hiding is not allowed	4	3	17	2	0	8	0	7	covered
 spec	12.3	base.Member	1	1	4	0	0	1	0	3	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
-spec	12.5	Abstract classes and members	3	2	35	7	0	15	0	13	covered
+spec	12.5	Abstract classes and members	3	3	35	7	0	16	0	12	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
-spec	12.7	Type tests: is, is not, as	6	4	48	1	0	8	0	39	covered
+spec	12.7	Type tests: is, is not, as	6	4	54	1	0	8	0	45	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
 spec	12.9	Variance	6	2	33	5	0	21	0	7	covered
 spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
@@ -168,7 +168,7 @@ spec	18.8	Escape sequences (non-verbatim)	1	0	2	0	0	1	0	1	covered
 spec	19	The case Construct	0	0	0	0	0	0	0	0	n/a
 spec	19.1	Forms	0	1	2	0	0	2	0	0	covered
 spec	19.2	Arms	2	0	36	1	0	8	0	27	covered
-spec	19.3	Patterns	27	7	73	0	0	21	0	52	covered
+spec	19.3	Patterns	27	7	74	0	0	21	0	53	covered
 spec	19.4	Guards	0	0	8	0	0	2	0	6	covered
 spec	19.5	Type-pattern matching never matches null	0	0	8	0	0	0	0	8	covered
 spec	19.6	Exhaustiveness	6	4	17	0	4	1	4	8	covered
@@ -260,18 +260,18 @@ spec	30.6	Async lambdas	1	0	8	2	0	1	0	5	covered
 spec	30.7	Async iterators	4	1	13	4	0	5	0	4	covered
 spec	30.8	Cancellation	2	0	7	1	0	0	0	6	covered
 spec	30.9	Exception handling in async methods	8	0	15	1	0	1	0	13	covered
-spec	30.10	Standard library task helpers	11	0	25	1	0	7	0	17	covered
+spec	30.10	Standard library task helpers	13	0	31	1	0	7	0	23	covered
 spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	8	0	26	0	0	14	0	12	covered
 spec	30.12	Thread synchronization	8	1	14	3	0	6	0	5	covered
 spec	30.13	Runtime model	2	0	7	0	0	0	0	7	covered
-spec	30.14	Multiple domains and sendable types	11	1	66	10	0	21	0	35	covered
+spec	30.14	Multiple domains and sendable types	11	1	67	10	0	21	0	36	covered
 spec	30.15	Channels	5	0	27	0	0	1	0	26	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
 spec	31.1	Throwing	8	1	58	1	0	33	0	24	covered
 spec	31.2	try/catch/finally	5	1	31	0	0	4	0	27	covered
-spec	31.2.1	Arm patterns	4	3	20	1	0	7	0	12	covered
+spec	31.2.1	Arm patterns	4	3	21	1	0	7	0	13	covered
 spec	31.2.2	Arm bodies	0	0	9	0	0	3	0	6	covered
-spec	31.2.3	Catch ordering and exhaustiveness	1	0	8	0	4	0	2	2	covered
+spec	31.2.3	Catch ordering and exhaustiveness	1	0	9	0	4	0	3	2	covered
 spec	31.2.4	Bare re-raise	1	0	4	0	0	1	0	3	covered
 spec	31.2.5	Deliberate suppression	1	0	2	0	0	0	0	2	covered
 spec	31.3	No throws clause	0	0	2	0	0	0	0	2	covered
@@ -398,7 +398,7 @@ stdlib	4.15	ArraySpan<T>, ReadOnlyArraySpan<T>	8	0	8	0	0	4	0	4	covered
 stdlib	4.16	IReadOnlySpan<TElement> (retired)	0	0	3	0	0	1	0	2	covered
 stdlib	4.17	SortedDictionary<K, V>	4	0	19	0	0	0	0	19	covered
 stdlib	4.18	SortedSet<T>	1	0	15	0	0	0	0	15	covered
-stdlib	4.19	FrozenArray<T>	3	0	51	1	0	19	0	31	covered
+stdlib	4.19	FrozenArray<T>	3	0	53	1	0	21	0	31	covered
 stdlib	4.20	Counter<K>	0	0	11	1	0	1	0	9	covered
 stdlib	4.21	OwningSlotMap<T> and SlotHandle	3	0	11	0	1	2	0	8	covered
 stdlib	5	System.Collections.Linq (auto-imported)	15	0	263	0	0	28	0	235	covered
@@ -407,7 +407,7 @@ stdlib	6	System.Threading	0	0	0	0	0	0	0	0	n/a
 stdlib	6.1	CancellationToken and CancellationTokenSource	10	0	13	0	0	0	0	13	covered
 stdlib	6.2	Mutex and Lock	2	0	3	0	0	0	0	3	covered
 stdlib	6.3	Semaphore	2	0	8	0	0	0	0	8	covered
-stdlib	6.4	Atomic<T> and AtomicInteger<T>	2	0	3	0	0	0	0	3	covered
+stdlib	6.4	Atomic<T> and AtomicInteger<T>	2	0	4	0	0	1	0	3	covered
 stdlib	6.5	Events: IEvent, EventSource, ISharedEvent, SharedEventSource	18	0	33	2	0	5	0	26	covered
 stdlib	6.6	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	2	0	6	1	0	3	0	2	covered
 stdlib	6.7	Task static helpers	15	0	3	0	0	0	0	3	covered

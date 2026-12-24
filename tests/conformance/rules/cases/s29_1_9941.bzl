@@ -21,19 +21,19 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public virtual method Current(): T => _t;
+  public virtual property Current: T => _t;
 end AbsG;
 public abstract class Mid<U>: AbsG<Pair<U>>
   public constructor(t: Pair<U>)
     base(t);
   end constructor;
-  public override method Current(): Pair<U> => new Pair<U>(_t.A, _t.A);
+  public override property Current: Pair<U> => new Pair<U>(_t.A, _t.A);
 end Mid;
 public class Leaf: Mid<long>
   public constructor(t: Pair<long>)
     base(t);
   end constructor;
-  public override method Current(): Pair<long> => new Pair<long>(_t.B, _t.B);
+  public override property Current: Pair<long> => new Pair<long>(_t.B, _t.B);
 end Leaf;
 public class Src: IEnumerable<Pair<long>>
   public virtual method GetEnumerator(): owned IEnumerator<Pair<long>>

@@ -28,13 +28,13 @@ public abstract class AbsG<T>: IEnumerator<T>
     _b := new Box(_s + _i.ToString());
     return _i <= 2;
   end MoveNext;
-  public abstract method Current(): T;
+  public abstract readonly property Current: T;
 end AbsG;
 public class Leaf: AbsG<Box>
   public constructor(s: string)
     base(s);
   end constructor;
-  public override method Current(): Box => _b;
+  public override property Current: Box => _b;
 end Leaf;
 public class Src: IEnumerable<Box>
   public virtual method GetEnumerator(): owned IEnumerator<Box>

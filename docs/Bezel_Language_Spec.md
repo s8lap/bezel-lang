@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.376 — December 2026**
+**Version 0.377 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -1417,7 +1417,7 @@ record Interval
     _cachedLen := hi - lo;
   end constructor;
 end Interval;
-// new Interval(1, 5) = new Interval(1, 5) is true whatever the cache states.
+// new Interval(1, 5) = new Interval(1, 5) is true; without `equality skip` the field would make `=` a compile error.
 ```
 
 The worked consequences:
@@ -1978,7 +1978,7 @@ If no base class is specified, the implicit base is `Object`.
 A class may declare parameters in parentheses after its name, analogous to a record's positional fields:
 
 ```bezel
-public class BankAccount(name: string, initialBalance: decimal): IBankAccount
+public class BankAccount(name: string, initialBalance: decimal)
   private _name: string := name;
   private _balance: decimal := initialBalance;
 end BankAccount;
@@ -2029,7 +2029,7 @@ An `owned` primary-constructor parameter referenced in a body position is captur
 (A class member implementing a `pure` interface member is declared `pure` — [§22.15](#sec-pure-dispatch). Interface members may carry contract clauses, inherited by implementations and never restated; multi-root contracts combine per [§22.16](#sec-contract-inheritance).)
 
 ```bezel
-interface IBankAccount
+public interface IBankAccount
   method Deposit(amount: decimal);
   method Withdraw(amount: decimal);
   property Balance: decimal;
@@ -2040,7 +2040,27 @@ end IBankAccount;
 
 Interface members are implicitly public, have no body, and end with `;`. A class implements an interface implicitly: by declaring matching public members; an interface member spelled as one of `Object`'s virtual members is matched by the member that fills that `Object` slot, on a class and on a value kind alike ([§14.2](#sec-interface-conformance)). An interface declares no member named `GetType` or `ReferenceEquals` ([§8.1](#sec-definition)), instance or static ([§11.8](#sec-static-interface-members)): neither a class ([§12.2](#sec-hiding-is-not-allowed)) nor a value kind ([§9.2](#sec-record-dispatch-modifiers)) may declare one, so no type could implement it, and the declaration is a compile error. (A value kind — record, choice, or enum — cannot conform to an interface that declares a settable property or indexer member: the conformance is rejected at the declaration, [§9.4](#sec-value-receivers-are-borrows)/[§9.6](#sec-records-and-inheritance).)
 
-A member matches an interface member when it is declared `public`, has the same name, the same arity (parameter count), the same number of type parameters of its own (*Generic members* below), the same parameter modifiers (`ref`, `out`, `owned`, `scoped`), parameter types that are exactly equal under the interface's substitution, and a return type that is exactly equal under the interface's substitution — and, for a generic method, a constraint set equivalent to the interface method's ([§14.2](#sec-constraints-on-overrides)). The sentence that closes the `owned` subsection below, A mismatch in any position is a compile error at the implementing class, closes this whole matching rule, the clauses above, the widening rules and the `owned` bullets alike, and is not limited to `owned`. The match is judged at the implementing type's declaration with its own type parameters abstract, never per instantiation: on `class BoxM<T>: IRecM`, `property Rec: T` does not match `Rec: int`, though the two would coincide at `BoxM<int>` (only a generic value kind's generated witnesses are read per instantiation, [§14.2](#sec-interface-conformance)). One narrow widening is permitted on parameter types:
+**`override` on an implementing member.** On a class, a member that implements an interface member is marked `override` only where it also overrides a virtual member of a base class. An interface is not a base class, so the marker on a member that only implements is an `override` that matches no virtual member, a compile error ([§12.1](#sec-members-are-non-virtual-by-default)).
+
+**An abstract class has every member of the interfaces it lists.** An `abstract` or `closed` class that lists an interface has every member that the interface declares or inherits from an interface it extends, as any other class does. A member that the class neither implements nor inherits in a matching form is declared `public abstract` ([§12.5](#sec-abstract-classes-and-members)), and leaving it out is a compile error at the class:
+
+```bezel
+public interface IShape
+  method Area(): decimal;
+end IShape;
+
+public abstract class Figure: IShape
+  public abstract method Area(): decimal;       // required: `Figure` lists `IShape`
+end Figure;
+
+public class Square(side: decimal): Figure
+  public override method Area(): decimal => side * side;
+end Square;
+```
+
+A static interface member ([§11.8](#sec-static-interface-members)) has no `abstract` form in a class, so the class declares it with a body or inherits one that matches. A member that the compiler supplies, such as `Dispose()` ([§37.1](#sec-the-idisposable-contract)) or a synthesized `Serialize` ([§9.8](#sec-serialization-synthesis)), needs no declaration.
+
+A member matches an interface member when it is declared `public`, has the same name, the same arity (parameter count), the same number of type parameters of its own (*Generic members* below), the same parameter modifiers (`ref`, `out`, `owned`, `scoped`), parameter types that are exactly equal under the interface's substitution, and a return type that is exactly equal under the interface's substitution — and, for a generic method, a constraint set equivalent to the interface method's ([§14.2](#sec-constraints-on-overrides)). The two members are also of the same kind: a method matches a method, a property a property, and an indexer an indexer. So `public method Val(): int` does not implement `readonly property Val: int;`, and a method `Current()` does not implement the `Current` of `IEnumerator<T>` ([§29.1](#sec-iterator-protocol)). The sentence that closes the `owned` subsection below, A mismatch in any position is a compile error at the implementing class, closes this whole matching rule, the clauses above, the widening rules and the `owned` bullets alike, and is not limited to `owned`. The match is judged at the implementing type's declaration with its own type parameters abstract, never per instantiation: on `class BoxM<T>: IRecM`, `property Rec: T` does not match `Rec: int`, though the two would coincide at `BoxM<int>` (only a generic value kind's generated witnesses are read per instantiation, [§14.2](#sec-interface-conformance)). One narrow widening is permitted on parameter types:
 
 1. Nullability widening on parameters. An implementation may declare a parameter as `T?` where the interface requires `T` (the implementation accepts more inputs than the interface promises to pass). The reverse — interface `T?`, implementation `T` — is rejected, because the implementation would refuse a `null` the interface promised to accept. The widening is a by-value parameter's (unmodified, `owned` or `scoped`): a `ref`, `out` or `out owned` parameter's type matches the interface's exactly, because the parameter aliases the caller's location ([§22.3](#sec-ref-and-out-argument-locations)'s *Exact referent type*) and the implementation writes it as well as reads it — `ref x: Dog?` where the interface declares `ref x: Dog` could store `null` into a caller's non-nullable `Dog` variable.
 2. No widening elsewhere. Parameter types other than the nullability case must match exactly. Return types must match exactly (no covariance in this version). Parameter modifiers must match exactly: an interface declaring `out T` requires the implementation to declare `out T`, and the same applies to `ref`, `owned`, and `scoped`.
@@ -2077,10 +2097,11 @@ An interface may extend other interfaces:
 ```bezel
 interface IList<T>: IReadOnlyList<T>, ICollection<T>
   property [i: int]: T;
+  method Insert(index: int, item: T);
 end IList;
 ```
 
-Multiple-interface inheritance is permitted. Diamond resolution: a single implementation in the implementing class satisfies all interface methods with the same signature. A read-write member satisfies a read-only interface member of the same name and type: if `IReadOnlyList<T>` declares `readonly property [i: int]: T` and `IList<T>` declares `property [i: int]: T`, a single read-write indexer in the implementing class satisfies both. `Add`, `Clear`, `Remove`, and the rest of the mutating surface in the example above are inherited from `ICollection<T>`. `Count` reaches `IList<T>` through two inheritance paths — through `IReadOnlyList<T>` via `IReadOnlyCollection<T>`, and through `ICollection<T>` via `IReadOnlyCollection<T>` again — but both paths substitute to the same property declared on `IReadOnlyCollection<T>`, so the implementing class satisfies both inherited declarations with a single property.
+Multiple-interface inheritance is permitted. Diamond resolution: a single implementation in the implementing class satisfies all interface methods with the same signature. A read-write member satisfies a read-only interface member of the same name and type: if `IReadOnlyList<T>` declares `readonly property [i: int]: T` and `IList<T>` declares `property [i: int]: T`, a single read-write indexer in the implementing class satisfies both. The example does not repeat `Add`, `Clear` and `Remove`, which `IList<T>` inherits from `ICollection<T>`. `Count` reaches `IList<T>` through two inheritance paths — through `IReadOnlyList<T>` via `IReadOnlyCollection<T>`, and through `ICollection<T>` via `IReadOnlyCollection<T>` again — but both paths substitute to the same property declared on `IReadOnlyCollection<T>`, so the implementing class satisfies both inherited declarations with a single property.
 
 <a id="sec-member-body"></a>
 ### 11.3 Member body
@@ -2181,7 +2202,7 @@ Because `Shape` is `closed`, no class outside the declaring module may extend it
 An interface member may be declared `static`: a contract the conforming type — not an instance — must satisfy. Static interface members are abstract-only (no default bodies; the same diamond-avoidance posture as the declined default interface methods, rationale §17.4) and may be methods or operators; static constants and properties are deferred (spell a constant as a nullary method: `Zero()`).
 
 ```bezel
-interface INumber<T> where T: INumber<T>
+public interface INumber<T> where T: INumber<T>   // shortened: stdlib §2.19 also declares One, -, / and <
   static method Zero(): owned T;
   static operator +(a: T, b: T): owned T;
   static operator *(a: T, b: T): owned T;
@@ -2257,7 +2278,7 @@ Fields, constructors, destructors, and static members may not be virtual.
 
 Declaring a member in a derived class with the same name as any inherited member visible at the derived class's declaration site is a compile error, unless the declaration is an `override` of a virtual member with a matching signature per [§12.1](#sec-members-are-non-virtual-by-default) — exact, except for the parameter-nullability widening (`T` → `T?`) that §12.1 admits. This holds even when the signatures differ: a derived class cannot add an overload to an inherited method's name, and an inherited overload set does not extend across the inheritance boundary (Appendix C.1). To override a virtual base member, use `override`. To add a new member, choose a different name. `Object`'s three virtual members ([§8.1](#sec-definition): `Equals(other: Object?)`, `GetHashCode()`, `ToString()`) block only a declaration at their own signature — one whose parameter list matches `Object`'s up to the nullability widening above — which `override` reaches and nothing else does: a class may declare a non-`override` instance member named `Equals`, `GetHashCode` or `ToString` at any other parameter list (`Equals(a: K, b: K)` and `GetHashCode(value: K)` for `IEqualityComparer<K>`, `ToString(format: string)` for `IFormattable`, `Equals(other: I)` for an interface `I` the class implements), and the declaration and the inherited member form one overload set at the class and at every class deriving from it, resolved per [§22.6](#sec-overloading): `c.Equals(o)` at `o: Object?` reaches `Object`'s member, overridden or not, and an argument that converts to both parameter types and matches neither exactly — an `RNode` at `Equals(other: IIdent)` on `class RNode: IIdent` — is §22.6's ambiguity, remedied by binding the argument at the intended parameter's type first. `a = b` and `a <> b` ([§8.4](#sec-=-and)) and a use through a type parameter ([§9.2](#sec-equality-through-a-type-parameter)) are such calls. An `Equals` at the class's own type, `C` or `C?` (`Equals(other: Point)` for `IEquatable<Point>`), is not an overload but the `Object` slot's second spelling ([§8.3](#sec-equals-and-gethashcode)): it declares the slot's override, `override` written or not, and a deriving class overrides the slot in either spelling. The admission is `Object`'s alone and covers instance members only: a class's own `Equals(a: K, b: K)` blocks that name in its subclasses as any member does, a static member of the three names stays blocked (in a class that has instances — a `static class` is outside this rule, [§11.7](#sec-static-classes)), and `GetType` and `ReferenceEquals` block as every other inherited member does. A `Serialize` or `Deserialize` synthesized for a derived class's own serialization conformance is not a hiding declaration ([§9.8](#sec-serialization-synthesis) *Inherited components*); one the derived class hand-writes over a base's synthesized member is.
 
-**The blocked-name set.** `public` and `protected` base members always block; an `internal` base member blocks exactly when it is visible at the derived declaration site ([§13.4](#sec-modules-and-internal) — the base class is in the same module); a `private` base member never blocks — two same-named `private` fields in base and derived are distinct members and legal, and a base class adding a `private` member is never a source-breaking change for subclasses that cannot see it — except that a derived class nested inside the base class ([§11.6](#sec-nested-types)) sees the base's `private` members and is blocked by them. The rule's recorded motivation is shadowing a member the author could see (rationale [§8.1](Bezel_Design_Rationale.md#sec-member-hiding-is-forbidden)); an invisible member confuses no reader and no dispatch. When a base member was invisible at the derived declaration site, the derived declaration creates a distinct member: no override relationship and no shared overload family exist between the two. Name lookup — which already filters by visibility — selects a member by the receiver's static type ([§12.1](#sec-members-are-non-virtual-by-default)); the selected member then dispatches per its own §12.1 virtual-ness (an `internal virtual` base member keeps its own override chain). An access through the derived type's surface reaches the derived member; an access through a base-typed receiver reaches the base member — for every caller, including one that can see both. This residual is the deliberate scope of the no-shadow guarantee across module boundaries: a cross-module `internal` name collision is invisible at authoring time, and guarding against it would make a module's non-public member names a compatibility contract.
+**The blocked-name set.** `public` and `protected` base members always block; an `internal` base member blocks exactly when it is visible at the derived declaration site ([§13.4](#sec-modules-and-internal) — the base class is in the same module); a `private` base member blocks exactly where [§11.6](#sec-nested-types) makes it visible at the derived declaration site, which is in a derived class nested in the base class and in a derived class that the base class is nested in, at any depth. Everywhere else it never blocks — two same-named `private` fields in base and derived are distinct members and legal, and a base class adding a `private` member is never a source-breaking change for subclasses that cannot see it. So where a class `N` nested in `O` has a `private method F()`, `class O: O.N` may not declare an `F` of its own. A field generated to capture a primary-constructor parameter ([§22.10](#sec-methods-and-constructors-primary-constructors)) takes no part in this rule. The rule's recorded motivation is shadowing a member the author could see (rationale [§8.1](Bezel_Design_Rationale.md#sec-member-hiding-is-forbidden)); an invisible member confuses no reader and no dispatch. When a base member was invisible at the derived declaration site, the derived declaration creates a distinct member: no override relationship and no shared overload family exist between the two. Name lookup — which already filters by visibility — selects a member by the receiver's static type ([§12.1](#sec-members-are-non-virtual-by-default)); the selected member then dispatches per its own §12.1 virtual-ness (an `internal virtual` base member keeps its own override chain). An access through the derived type's surface reaches the derived member; an access through a base-typed receiver reaches the base member — for every caller, including one that can see both. This residual is the deliberate scope of the no-shadow guarantee across module boundaries: a cross-module `internal` name collision is invisible at authoring time, and guarding against it would make a module's non-public member names a compatibility contract.
 
 The rule is not limited to instance members. A static member's name is likewise unavailable for redeclaration in a derived class — static members cannot be virtual ([§12.1](#sec-members-are-non-virtual-by-default)), so no `override` escape exists for them. Operator declarations are covered per operator token: a derived class may not declare an `operator <op>` overload when any base class declares an overload of the same token, whatever the parameter types. This is what keeps [§25.2](#sec-operator-overloading-restrictions)'s inherited-operator candidate set duplicate-free within a single inheritance chain — a chain contributes at most one declaring type per operator token, so derived-operand resolution never faces a base-vs-derived intra-chain ambiguity.
 
@@ -2303,7 +2324,7 @@ An abstract member ends with `;` and has no `end`. Abstract members are implicit
 
 An abstract property or indexer in the short form declares its accessors as an auto-property does ([§23.1](#sec-auto-properties)): `public abstract property Name: string;` has a `get` and a `set`, and `public abstract readonly property Name: string;` has only a `get`. An override declares the same accessors ([§12.1](#sec-members-are-non-virtual-by-default)), so `public override property Name: string => "circle";` overrides the `readonly` form, and is a compile error over the other one.
 
-A class containing one or more abstract members must itself be `abstract` (or `closed`, [§11.7](#sec-static-classes)). An abstract class need not override every abstract member of its base.
+A class containing one or more abstract members must itself be `abstract` (or `closed`, [§11.7](#sec-static-classes)). An abstract class need not override every abstract member of its base. It has every member of an interface that it lists, at least as an `abstract` declaration ([§11.2](#sec-interface-declaration)).
 
 `new` on an abstract or `closed` class is a compile error.
 
@@ -2320,7 +2341,9 @@ public abstract class DataSource
   public abstract method SaveAsync(data: string): Task;
 end DataSource;
 
-public class FileSource: DataSource
+public class FileSource(path: string): DataSource
+  private _path: string := path;
+
   public async override method LoadAsync(): Task<string>
     return await File.ReadAllTextAsync(_path);
   end LoadAsync;
@@ -2362,7 +2385,20 @@ A write whose store would land in the box is a compile error, in each of the thr
 
 **Value-typed operands.** An operand whose static type is a value type or the nullable form of one — a primitive, record, enum, choice, inline array, or the unit type; for a carrier type-narrowed by this section, its declared type, so a narrowed `Object` or interface carrier stays a boxed reference operand ([§7.4](#sec-member-access-on-nullable-values)'s nullability narrowing changes no operand's value or reference kind) — tested by `is`, `is not`, or `as` against a reference target (a class, an interface — including one the value type implements — `string`, or `Object`) is a compile error, as the [§19.3](#sec-patterns) type pattern is: the test could not discriminate at runtime, and answering it would need an implicit boxing conversion, which a type-test operand never performs. Box explicitly and test the box — `var o: Object := p;` then `o is IShape`, or `(var o: Object := p; o is IShape)` ([§17.15](#sec-the-binding-atom)). A test in which a type parameter stands on either side — a carrier `v: T` or `v: T?`, or a target `T` — is decided per instantiation ([§3.6](#sec-derived-type-properties) rule 2), and the rejection above is not re-applied through a substitution: where the operand's type at the instantiation is a reference type the test is the ordinary runtime test; where it is a value type — a carrier's value substitution, or a concrete value operand — `is` and `is not` against a reference target `R`, written or a target's substitution (a nullable substitution counting as its underlying type), take, allocating nothing, the answer the boxed value would give (for a move-only value, which is never boxed, the answer its type's conformance gives) — `v is R` is true exactly when `v` is non-null and `R` is `Object` or an interface to which the boxed value converts ([§14.2](#sec-interface-conformance) conformance, with [§12.9](#sec-variance) variance) — and `as` against a reference target is rejected at the instantiation site whatever the answer, since a true answer would be the implicit box, the diagnostic naming the explicit box and, for a carrier, `where T: class`: `p is T` with `p: int` is `true` at `T = Object` and `false` at `T = string`, and `p as T` is rejected at both. Against a value type other than its own or its own nullable form that is not a type parameter, a concrete value-typed operand is likewise a compile error, as the [§19.3](#sec-patterns) pattern naming another type is: its runtime type is its static type ([§8.2](#sec-gettype)), so `i is long` over an `int`, `a is [4]int` over a `[3]int` and `p as Q` over a record `Pt` could never succeed — `is` tests the type, never whether the value would convert ([§5.2](#sec-explicit-conversions)). A test naming the operand's own type is admitted: statically true (for `as`, the value wrapped as `T?`), or, over the nullable form, the null test. Where a type parameter stands on either side (above) and at an instantiation both the operand's type and the target are value types, the test is likewise decided per instantiation, allocating nothing and never rejected for its answer: `true` when the substituted types are identical with nullability stripped from both — a nullable substitution of the target counting as its underlying type, and over the operand's nullable form, written or substituted, the null test; for `as`, the value wrapped as `T?` — `false` otherwise (`as`: `null`) — `v is long` with `v: T` is `false` at `T = int`, and `p is T` with `p: int` is `true` at `T = int` and `false` at `T = long`. An inline-array or unit `as` target is rejected at the instantiation site whatever the answer ([§17.4](#sec-the-is-is-not-and-as-operators)).
 
-**Function-typed targets.** A test whose target is a function type ([§27.1](#sec-function-types)) — `o is (Animal) -> ()`, `o as ((int) -> int)` — is decided by identity of the function type, not by [§27.1.1](#sec-function-type-assignability)'s assignability: it succeeds exactly when the operand holds a function value whose own function type is identical to the target's under §27.1's identity (slot types, modifiers and return type; parameter names and the function type's own nullability disregarded). A function value's own type is the type it was formed at — a lambda literal's written parameter types and return type, the target's where inferred ([§27.3](#sec-lambda-expressions), [§27.4](#sec-parameter-type-inference)); a method reference's formed type — the callee's own signature, or the target's where formation synthesized an adapter ([§27.6](#sec-method-references)) — and §27.1.1's assignability, an identity-preserving view, changes it at no retyping: over `f: (Animal) -> ()`, after `var g: (Dog) -> () := f; var o: Object := g;`, `o is (Animal) -> ()` is `true` and `o is (Dog) -> ()` is `false`. Variance is a static conversion, not a run-time relation, so no function value is an instance of a type it reaches only by §27.1.1's retyping. A function value narrowed from `Object` carries the empty source set ([§39.1](#sec-borrow-lifetime-rules) provenance clause 5), every function value at `Object` being capture-free.
+**Interface targets.** A test whose target is an interface follows variance. It succeeds when the value's runtime type conforms to the interface ([§14.2](#sec-interface-conformance)), or conforms to an instantiation of it that [§12.9](#sec-variance) converts to the target. So a test does not fail for an interface type that a non-null operand already has. Over a `class Kennel: IProducer<Dog>`, with `interface IProducer<out T>`:
+
+```bezel
+using var kennel := new Kennel();
+var o: Object := kennel;
+var animals: IProducer<Animal> := kennel;         // converts by variance
+Console.WriteLine(o is IProducer<Dog>);           // prints True
+Console.WriteLine(o is IProducer<Animal>);        // prints True
+Console.WriteLine(animals is IProducer<Animal>);  // prints True
+```
+
+The limits of [§12.9](#sec-variance) hold here too: a class that lists `IProducer<int>` is not an `IProducer<Object>`, and one that lists `IProducer<string?>` is not an `IProducer<string>`. A constraint is stricter than a test, since no variance conversion satisfies it ([§14.2](#sec-interface-conformance)).
+
+**Function-typed targets.** A test whose target is a function type ([§27.1](#sec-function-types)) — `o is (Animal) -> ()`, `o as ((int) -> int)` — is decided by identity of the function type, not by [§27.1.1](#sec-function-type-assignability)'s assignability: it succeeds exactly when the operand holds a function value whose own function type is identical to the target's under §27.1's identity (slot types, modifiers and return type; parameter names and the function type's own nullability disregarded). A function value's own type is the type it was formed at — a lambda literal's written parameter types and return type, the target's where inferred ([§27.3](#sec-lambda-expressions), [§27.4](#sec-parameter-type-inference)); a method reference's formed type — the callee's own signature, or the target's where formation synthesized an adapter ([§27.6](#sec-method-references)) — and §27.1.1's assignability, an identity-preserving view, changes it at no retyping: over `f: (Animal) -> ()`, after `var g: (Dog) -> () := f; var o: Object := g;`, `o is (Animal) -> ()` is `true` and `o is (Dog) -> ()` is `false`. The variance of function types is a static conversion and not a run-time relation, unlike the variance of an interface (*Interface targets* above), so no function value is an instance of a type it reaches only by §27.1.1's retyping. A function value narrowed from `Object` carries the empty source set ([§39.1](#sec-borrow-lifetime-rules) provenance clause 5), every function value at `Object` being capture-free.
 
 **A narrowing converts nothing.** A type narrowing — wherever [§7.4](#sec-narrowing-applies-to-locals-only) establishes one: the controlled block of a successful `is` or typed-pattern test, the `else` branch of `is not T` and the path surviving an exiting `is not T` branch, a type-pattern `case` arm's guard and body, a `while` body, a `when` guard's arm, a conditional atom's branch, the combined branch of an `and` — retypes the carrier and converts no value (a nullability narrowing changes no type kind and hides no conversion), so where a rule reads a value by the type that announces its borrows — [§9.7](#sec-records-and-disposal)'s reading of a value type that holds borrows, with its borrow-erasing position bullet, and [§39.1](#sec-borrow-lifetime-rules)'s source set of a function value, with its Set-erasing positions — a use of a type-narrowed carrier at a position declared `Object`, an interface type or a type parameter (an argument, an assignment or initializer, a `return`, a `yield return`, a pattern binding, a collection-literal element, a `with` assignment, the receiver of an extension call whose head is such a type) is read as the use of `c as T` there, `c` the carrier at its declared type and `T` the narrowed type, and takes that `as`'s verdict. So `if f is Object then sink.Keep(f); end;` over a capture-bearing `f: () -> int` places `f` at a set-erasing position, rejected as `sink.Keep(f as Object)` is, while a capture-free `f` is admitted; and in a generic body, `if v is Object then _o := v; end;` over `v: T` is [§9.7](#sec-records-and-disposal)'s conversion of a bare `T` to `Object`, read at each instantiation at which `T` holds borrows (`Probe<Pair>` over `record Pair(Item: Item)`, rejected wherever named), and, for a function-typed `f` narrowed to `T`, [§39.1](#sec-borrow-lifetime-rules)'s set-erasing `as` at the declaration. The test itself, and every read through the narrowing, are unaffected; [§22.3](#sec-ref-and-out-argument-locations) takes the same posture at a `ref` or `out` argument, which no narrowing retypes.
 
@@ -2440,6 +2476,7 @@ end IReadOnlyList;
 
 public interface IList<T>: IReadOnlyList<T>, ICollection<T>
   property [i: int]: T;
+  method Insert(index: int, item: T);
 end IList;
 ```
 
@@ -2546,10 +2583,10 @@ public class Outer
   
   // ERROR: _x is internal, but NestedPrivate is private — the field's
   //        type is not as visible as the field.
-  internal _x: NestedPrivate;
+  internal _x: NestedPrivate?;
 
   // OK: also private, matches NestedPrivate's visibility.
-  private _y: NestedPrivate;
+  private _y: NestedPrivate?;
 end Outer;
 ```
 
@@ -2561,7 +2598,7 @@ end Outer;
 <a id="sec-generic-declarations"></a>
 ### 14.1 Generic declarations
 
-Classes, interfaces, records, and methods may be generic:
+Classes, interfaces, records, choices ([§35.11](#sec-choice-generics)), and methods may be generic:
 
 ```bezel
 class MyArray<T>
@@ -2723,8 +2760,8 @@ interface IProducer<out T>
   method Make(): T;
 end IProducer;
 
-static method Bounded<T>(x: T): int where T: IProducer<Animal> => 1;
-static method Typed(x: IProducer<Animal>): int => 1;
+public static method Bounded<T>(x: T): int where T: IProducer<Animal> => 1;
+public static method Typed(x: IProducer<Animal>): int => 1;
 
 // `Kennel` lists `IProducer<Dog>`, and `Dog` derives from `Animal`.
 Bounded(kennel);                        // ERROR: `Kennel` does not conform to `IProducer<Animal>`
@@ -2794,7 +2831,7 @@ Generic types that store class-typed values do not, by themselves, become "ownin
 
 **Nullable class types and interfaces are admitted.** The owning-type instantiation rule checks the underlying type, not the nullable-wrapper. `OwningTask<Lock?>` (a Pattern B task whose result is `owned Lock | null`) is admitted because `Lock` is a class type; the nullability of the result is independent of the disposal obligation. This rule, not [§14.2](#sec-constraints)'s `class` row, is the element rule of the owning types the paragraph above lists: the `where T: class` their declarations carry is read by it, nullability stripped, concretely and at a type parameter alike. So `OwningTask<T?>` or `OwningArray<T?>` formed in a generic body is admitted at the declaration exactly where `OwningArray<T>` is — under a constraint set that guarantees `class` ([§14.2](#sec-constraints): `where T: class`, a class bound, a bound naming `IDisposable` or an interface extending it) — and decided at `T`'s substitutions as every instantiation-site rule is ([§3.6](#sec-derived-type-properties) rule 2); under any other constraint set, an unconstrained `T` included, both are rejected at the declaration. The same applies to interface types: `OwningArray<IConnection>` is admitted because `IConnection` may be implemented by class types with real disposal obligations; iteration produces borrows of `IConnection`, and `Add(owned)` takes ownership of an `IConnection` reference whose runtime dispatch resolves to a real class's `Dispose()` at disposal time.
 
-A user-defined generic type that needs to own its elements composes over `OwningArray<T>` (or another `Owned…` collection type):
+A user-defined generic type that needs to own its elements composes over `OwningArray<T>` (or another `Owning…` collection type):
 
 ```bezel
 public class OwningCache<T> where T: class
@@ -3109,7 +3146,7 @@ Inline arrays of class-typed, interface-typed, record-typed, or runtime-managed-
 
 `Array<T>` and `OwningArray<T>` are the heap-allocated array types, documented in standard library [§4.4](Bezel_Standard_Library.md#sec-arrayt) and [§4.5](Bezel_Standard_Library.md#sec-ownedarrayt) respectively. They are class types allocated with `new` and requiring disposal via `using var`, owned field, or explicit `.Dispose()`.
 
-Both support resizing operations. Users who want fixed-size discipline do not call resizing methods; the array's `Count` matches its construction-time capacity throughout its lifetime. The language does not provide a separate "fixed-size heap array" type; the discipline of not resizing is sufficient.
+Both support resizing operations. Users who want fixed-size discipline do not call resizing methods; the array's `Count` keeps its construction-time value throughout its lifetime. The language does not provide a separate "fixed-size heap array" type; the discipline of not resizing is sufficient.
 
 ```bezel
 // General use — resizable
@@ -3377,7 +3414,7 @@ One rule assigns the member name: fixed extent ⇒ `.Length`; resizable ⇒ `.Co
 | `.Length` | `[N]T` (inline), `string`, and the fixed-extent buffer/span family (`OwningBuffer<T>`, `Span<T>`/`ReadOnlySpan<T>`, `ArraySpan<T>`/`ReadOnlyArraySpan<T>`) | Size, compile-time constant for inline arrays |
 | `.Count` | `Array<T>`, `OwningArray<T>`, and other resizable collections | Current size; may change for resizable collections |
 
-Heap arrays expose `.Count`. A heap array used in fixed-size discipline still has `.Count`, equal to its capacity, throughout its lifetime; the language does not enforce immutability of `.Count`, only the user's discipline.
+Heap arrays expose `.Count`. A heap array used in fixed-size discipline still has `.Count`, which keeps its construction-time value throughout its lifetime; the language does not enforce immutability of `.Count`, only the user's discipline.
 
 <a id="sec-slicing"></a>
 ### 15.6 Slicing
@@ -3648,8 +3685,8 @@ using var thing: Animal := Acquire();          // owned
 var maybeDog := thing as Dog;                  // borrow; thing still owned
 if maybeDog <> null then
   // maybeDog is a borrowed Dog reference; thing remains the owner.
-  // To transfer ownership, the standard owned-local rules of §38.1 apply
-  // to `thing`, not to the result of `as`.
+  // A transfer moves `thing` itself, not the result of `as` (§38.1), and needs
+  // `thing` declared with plain `var`: a `using var` is never moved out of (§37.4).
 end;
 ```
 
@@ -3911,11 +3948,10 @@ The bare token `_` is reserved ([§1.3](#sec-identifiers), Appendix [B.1](#sec-r
 **Pattern position.** Inside a `case` arm or destructuring pattern, `_` matches any value without binding.
 
 ```bezel
-case shape of
+var name := (case shape of
   Circle(_) => "circle",
   Rectangle(_, _) => "rectangle",
-  _ => "other"
-end;
+  _ => "other");
 ```
 
 **Out-argument position.** As a positional argument with the `out` modifier, `_` discards the out-parameter result.
@@ -4022,7 +4058,7 @@ The binding atom names a subexpression within expression position (grammar A.7 `
 The parentheses are part of the form: in atom-start position, `(` followed by the reserved `var` — which begins no other expression — commits the reading at the second token, exactly as the `(if …)` and `(case …)` atoms commit ([§20](#sec-the-if-expression)); in call- and index-argument position the atom supplies its own pair. Each clause — `var x := E;` or `var x: T := E;` — introduces one binding and is terminated by `;` (no expression contains a top-level `;`, so the clause's extent is unambiguous); at least one clause is required; clauses chain; the body is one full expression, and the atom's value, type, and ownership classification are the body's. The atom takes no precedence-table entry ([§17.1](#sec-precedence)): it is self-delimited and composes in any operand position, exactly as the other paren atoms do.
 
 ```bezel
-var area := (var w := bounds.Width(); w * w);
+var widthSquared := (var w := bounds.Width(); w * w);
 var label := (var n := items.Count; (if n = 1 then "one item" else $"{n} items"));
 ```
 
@@ -4104,7 +4140,7 @@ A `$` prefix introduces interpolation. Any expression may appear inside `{}`:
 
 ```bezel
 var greeting := $"Hello, {name}!";
-var msg := $"({point.X}, {point.Y}) - area = {point.Area()}";
+var msg := $"({rect.X}, {rect.Y}) - area = {rect.Area()}";
 ```
 
 An interpolation may include alignment and a format specifier:
@@ -4208,12 +4244,11 @@ Surrogate escapes (U+D800–U+DFFF) are compile errors.
 **The `of` delimiter.** The keyword `of` terminates the scrutinee and introduces the arms — the Pascal-heritage spelling (`case x of`). Because the boundary is explicit, the scrutinee is a full Expression with no precedence restriction and no parenthesization rule: `case x - 1 of`, `case flags & mask of`, and `case lo..hi of` are all direct. A first pattern may begin with any pattern token — a negative range bound in particular — with no possibility of the scrutinee absorbing it:
 
 ```bezel
-case delta of
-  -10..-6 => "strongly down",
-  ..<0    => "down",
-  0       => "flat",
-  _       => "up"
-end;
+var trend := (case delta of
+  -5..-1 => "slightly down",
+  ..<0   => "down",
+  0      => "flat",
+  _      => "up");
 ```
 
 A missing `of` is a syntax error at the first arm token; the diagnostic names the delimiter ("expected `of` after the case scrutinee").
@@ -4279,7 +4314,7 @@ Because the alternative separator `|` is distinct from the slot separator `,`, a
 
 **Ordered scrutinee types.** A relational pattern is admitted over a scrutinee whose type has an intrinsic ordering: the integer types, `float`, `double`, `decimal` and `char` ([§3.5](#sec-operators-on-primitive-types) orders every primitive except `bool`), and `string` (ordinal, [§4.6](#sec-string)). A range pattern is admitted over a scrutinee whose type [§16.3](#sec-the-ranget-type) admits as a range's `T` — the integer types and `char` — because its test is that range's membership ([§16.6](#sec-empty-ranges-and-equal-bound-ranges)). Over `float`, `double`, `decimal` and `string`, therefore, `>= lo` is admitted and `lo..` is not, and a test bounded on both sides is written as a guard. Over `float` and `double` the comparison is [§4.3.1](#sec-equality-semantics-for-floating-point-types)'s IEEE one, so a `NaN` scrutinee satisfies no relational pattern. Over every other scrutinee type either pattern is a compile error naming the type: `bool`, the unit type, an inline array, a record, an enum, a choice, a class, an interface, `Object`, a function type, and a type parameter, whatever its constraints, in the generic body. The verdict is keyed on the type, never on whether a declaration supplies ordering operators for it: an `operator <` group ([§25](#sec-operator-overloading)) and the `<` a constraint grants a type parameter ([§25.2](#sec-operator-overloading-restrictions)) are methods that `a < b` resolves to in an expression, not the ordering a pattern reads, and such a test is written as a guard over a binding: `case w of var x when x < limit => …` ([§19.4](#sec-guards)). The rule holds at every position the two patterns take — an arm, an alternative member, and a destructuring slot, whose tested type is the slot's type under the scrutinee's type arguments — and, as with the nullable rule above, a scrutinee [§7.4](#sec-member-access-on-nullable-values) has narrowed non-null is tested at its non-nullable type. Over a `char` scrutinee — nullable or not, read at its underlying type, as an integer one is (*Constants*, above) — every pattern constant is a `char`: a constant pattern's constant, a relational pattern's constant operand and a range pattern's bounds convert to `char` under [§5.1](#sec-implicit-conversions), which converts no integer to `char`, so `case c of 65`, `case c of >= 65` and `case c of 65..90` are compile errors at the pattern — written `'A'`, `>= 'A'` and `'A'..'Z'`, or matched over an explicit `int(c)` — while the expression `c = 65` keeps [§3.5](#sec-operators-on-primitive-types)'s promotion, as `b > 300` does beside the rejected `case b of > 300`.
 
-**Type patterns without binding:** `string`, `int`, `Dog`. Subtypes match: a `Dog` value matches an `Animal` pattern. Subtype matching is a property of reference-typed scrutinees. Over an unboxed value-typed scrutinee (a primitive, record, enum, choice, inline array, or the unit type — [§12.7](#sec-type-tests-is-is-not-as)'s operand kinds; a choice's case patterns, a case name or a case destructuring, are not type patterns, [§35.5](#sec-case-patterns)), a type pattern is a static test — the value's runtime and static type coincide ([§8.2](#sec-gettype)) — so over a non-nullable value scrutinee a type pattern naming its exact type always matches (over a nullable value scrutinee `T?` — one [§7.4](#sec-member-access-on-nullable-values) has not narrowed non-null at the `case` ([§19.1](#sec-forms)) — the `T` pattern remains the null-rejecting refutable test of [§19.5](#sec-type-pattern-matching-never-matches-null)), and a pattern naming any reference type (a class, an interface — including one the value type implements — `string`, or `Object`) is a compile error: the pattern could never discriminate at runtime, and matching it would require an implicit boxing conversion, which pattern position never performs ([§8.6](#sec-boxing) boxing is a conversion at value-use sites; a pattern naming any other type is likewise rejected under this section's pattern/scrutinee compatibility rules). To test a value against an interface it implements, box explicitly via an `Object`-ascribed binding and match the boxed scrutinee: `var o: Object := p;` then `case o of var q: IShape => …` (a move-only value — an owning choice or owning inline array — cannot be boxed, [§8.6](#sec-boxing); its conformance is static and needs no test). The same applies to type patterns with binding (`var q: IShape`). Against a reference type `R` (a class, an interface, `string` or `Object`) — written, or a pattern type parameter's substitution (*Type parameters as pattern types* below), a nullable substitution counting as its underlying type — a type-parameter scrutinee `v: T` or `v: T?`, and a value scrutinee against such a substituted `R`, is decided per instantiation ([§3.6](#sec-derived-type-properties) rule 2), as [§12.7](#sec-type-tests-is-is-not-as) decides `is` and `as` over such a carrier or target: where the scrutinee's type at the instantiation is a reference type it is the ordinary runtime test; where it is a value type — a value substitution, or the scrutinee's own value type — a type pattern without binding, and a named destructuring's class head (its slot bindings are member reads and are not rejected; at a value substitution the head never matches), takes, allocating nothing, the answer [§12.7](#sec-type-tests-is-is-not-as) gives the same `is R` test there, so an arm that can never match is admitted and never selected, while a type pattern with binding is rejected at the instantiation site whatever the static answer, as `as` is; against a value-type pattern, see *Type parameters as pattern types* below. Such an answer neither supplies nor removes a [§19.6](#sec-exhaustiveness) static proof, which is a verdict about the generic body.
+**Type patterns without binding:** `string`, `int`, `Dog`. Subtypes match: a `Dog` value matches an `Animal` pattern, and an interface pattern matches where `is` would succeed, variance included ([§12.7](#sec-type-tests-is-is-not-as)). Subtype matching is a property of reference-typed scrutinees. Over an unboxed value-typed scrutinee (a primitive, record, enum, choice, inline array, or the unit type — [§12.7](#sec-type-tests-is-is-not-as)'s operand kinds; a choice's case patterns, a case name or a case destructuring, are not type patterns, [§35.5](#sec-case-patterns)), a type pattern is a static test — the value's runtime and static type coincide ([§8.2](#sec-gettype)) — so over a non-nullable value scrutinee a type pattern naming its exact type always matches (over a nullable value scrutinee `T?` — one [§7.4](#sec-member-access-on-nullable-values) has not narrowed non-null at the `case` ([§19.1](#sec-forms)) — the `T` pattern remains the null-rejecting refutable test of [§19.5](#sec-type-pattern-matching-never-matches-null)), and a pattern naming any reference type (a class, an interface — including one the value type implements — `string`, or `Object`) is a compile error: the pattern could never discriminate at runtime, and matching it would require an implicit boxing conversion, which pattern position never performs ([§8.6](#sec-boxing) boxing is a conversion at value-use sites; a pattern naming any other type is likewise rejected under this section's pattern/scrutinee compatibility rules). To test a value against an interface it implements, box explicitly via an `Object`-ascribed binding and match the boxed scrutinee: `var o: Object := p;` then `case o of var q: IShape => …` (a move-only value — an owning choice or owning inline array — cannot be boxed, [§8.6](#sec-boxing); its conformance is static and needs no test). The same applies to type patterns with binding (`var q: IShape`). Against a reference type `R` (a class, an interface, `string` or `Object`) — written, or a pattern type parameter's substitution (*Type parameters as pattern types* below), a nullable substitution counting as its underlying type — a type-parameter scrutinee `v: T` or `v: T?`, and a value scrutinee against such a substituted `R`, is decided per instantiation ([§3.6](#sec-derived-type-properties) rule 2), as [§12.7](#sec-type-tests-is-is-not-as) decides `is` and `as` over such a carrier or target: where the scrutinee's type at the instantiation is a reference type it is the ordinary runtime test; where it is a value type — a value substitution, or the scrutinee's own value type — a type pattern without binding, and a named destructuring's class head (its slot bindings are member reads and are not rejected; at a value substitution the head never matches), takes, allocating nothing, the answer [§12.7](#sec-type-tests-is-is-not-as) gives the same `is R` test there, so an arm that can never match is admitted and never selected, while a type pattern with binding is rejected at the instantiation site whatever the static answer, as `as` is; against a value-type pattern, see *Type parameters as pattern types* below. Such an answer neither supplies nor removes a [§19.6](#sec-exhaustiveness) static proof, which is a verdict about the generic body.
 
 **Type patterns with binding:** `var n: int`, `var d: Dog`. The bound name is in scope in that arm's `when` guard and body (matching the `catch`-arm rule, [§31.2](#sec-try-catch-finally)). The binding has the pattern's written type. Where that type is nullable — `var s: string?`, the test the pattern `string` makes ([§19.5](#sec-type-pattern-matching-never-matches-null)) — the binding enters the arm's guard and body narrowed non-null, as a local [§7.4](#sec-member-access-on-nullable-values) narrows after a test it has passed (the pattern binds no `null`), so `s.Length` needs no `!`, and §7.4's invalidating forms apply to it as to any local; it is not retyped, as a binding at a pattern type parameter substituted to a nullable type cannot be (*Type parameters as pattern types*, below), where the body's binding keeps the written `T`.
 
@@ -4900,9 +4935,9 @@ A default-value expression is evaluated at each call site where the default is u
 This rule lets default-value expressions be non-constant:
 
 ```bezel
-public method OpenAsync(path: string, timeout: TimeSpan := TimeSpan.FromSeconds(30))
-public method LogAt(message: string, at: DateTime := DateTime.Now)
-public method NewBuffer(size: int := 4096, fill: byte := 0)
+public method OpenAsync(path: string, timeout: TimeSpan := TimeSpan.FromSeconds(30));
+public method LogAt(message: string, at: DateTime := DateTime.Now);
+public method NewBuffer(size: int := 4096, fill: byte := 0);
 ```
 
 `TimeSpan.FromSeconds(30)` and `DateTime.Now` evaluate per call. The first two examples produce a fresh value each time the default is taken; the third uses an integer literal whose evaluation is observably the same per call. There is no Python-style "default value is constructed once at definition and shared across calls" behavior: each call that omits a parameter materializes the default expression's value fresh, per call — the materialized value belongs to the caller's side of the call (the calling statement's full expression, [§37.6](#sec-unbound-owned-temporaries)), never to the callee's activation frame.
@@ -5748,7 +5783,7 @@ end Account;
 <a id="sec-clause-typing"></a>
 #### Clause typing: `bool`, pure, borrow-only
 
-A contract clause's expression — and each operand of `old` within it — is type-checked in the context of the declaring member: the member's parameters (all modifiers), `this` where the member has one, and the enclosing scopes' static and type members are in scope; the member's body locals are not. A binding atom ([§17.15](#sec-the-binding-atom)) is admitted — its bindings are clause-internal names, letting a clause name a subresult instead of recomputing it (`ensures(var n := result.Count; n >= 0 and n <= _capacity)`); its initializers and body are checked under this section's rules expression-wise; owned productions cannot arise in them (the pure fragment's records-only allocation), so clause atoms never carry disposals; and an atom clause spelled as a marked transfer (`var y := move x;` — a [K3.4](#sec-kernel-k3) consuming position elsewhere, [§17.15](#sec-the-binding-atom)) is rejected in a contract clause, preserving the borrow-only guarantee below. The expression must be of type `bool` ([§4.1](#sec-bool) — no truthiness), and is admitted under the pure-body rules of [§22.15](#sec-pure-body-rules), applied expression-wise, with three clause-specific amendments: `throw` is rejected (a clause states a proposition; the mechanism, message, and blame of a violation belong to this section's machinery — the pure fragment's throw carve-out remains available to callees of the clause); `await` is rejected, on every member including `async` ones (a clause is not part of an async body's statement sequence and has no suspension semantics); `old` and `result` are admitted only as this section defines, and anywhere else each is an ordinary identifier ([Appendix B.2](#sec-contextual-keywords)).
+A contract clause's expression — and each operand of `old` within it — is type-checked in the context of the declaring member: the member's parameters (all modifiers), `this` where the member has one, and the enclosing scopes' static and type members are in scope; the member's body locals are not. A binding atom ([§17.15](#sec-the-binding-atom)) is admitted — its bindings are clause-internal names, letting a clause name a subresult instead of recomputing it (`ensures((var n := result.Count; n >= 0 and n <= _capacity))`); its initializers and body are checked under this section's rules expression-wise; owned productions cannot arise in them (the pure fragment's records-only allocation), so clause atoms never carry disposals; and an atom clause spelled as a marked transfer (`var y := move x;` — a [K3.4](#sec-kernel-k3) consuming position elsewhere, [§17.15](#sec-the-binding-atom)) is rejected in a contract clause, preserving the borrow-only guarantee below. The expression must be of type `bool` ([§4.1](#sec-bool) — no truthiness), and is admitted under the pure-body rules of [§22.15](#sec-pure-body-rules), applied expression-wise, with three clause-specific amendments: `throw` is rejected (a clause states a proposition; the mechanism, message, and blame of a violation belong to this section's machinery — the pure fragment's throw carve-out remains available to callees of the clause); `await` is rejected, on every member including `async` ones (a clause is not part of an async body's statement sequence and has no suspension semantics); `old` and `result` are admitted only as this section defines, and anywhere else each is an ordinary identifier ([Appendix B.2](#sec-contextual-keywords)).
 
 The borrow-only guarantee — a clause may not consume, dispose, move, or reassign — is the sum of existing classifications, not a new checker: assignment, compound assignment, and `++`/`--` are statements and cannot be spelled in an expression; stores reachable through calls are excluded because callees must be pure; no owned-consuming position can arise (pure callees declare no `owned` parameters, `move` is prohibited by purity, the `throw` operand is rejected above, the discard is a statement, the marked-transfer atom is inadmissible in clause position — A.7's positional admission — and `set(owned)` stores are stores) — a read of a named owned binding in a clause is always [§38.1](#sec-move-semantics-for-owned-locals)'s unmarked borrow read; and `Dispose()` is never pure-declared. An `ensures` clause reading an `owned` parameter is checked against §36.3's per-path ownership state at each return edge: on a path where the binding was moved out, the read is a moved-from read and a compile error naming the consuming site — the idiom for contracts over consumed inputs is `old(…)` over a copyable projection of the input — a whole-value `old` of a move-only input is rejected by the capture taxonomy below. Flow narrowing works inside clauses unchanged (`requires(x <> null and x.Count > 0)` narrows per [§7.4](#sec-member-access-on-nullable-values)).
 
@@ -5964,7 +5999,7 @@ Accessor visibility ([§13.6](#sec-accessor-visibility)) may make a getter or se
 ```bezel
 public class OwningArray<T> where T: class
   public property [i: int]: T
-    get;                     // implicit value: T, borrow-returning
+    get;                     // returns a borrow of the slot's element
     set(owned);              // explicit owned: takes owned T;
                              //   disposes previous slot value
   end;
@@ -6003,6 +6038,7 @@ Indexers may be declared in interfaces with the body-less form (write `readonly`
 ```bezel
 interface IList<T>: IReadOnlyList<T>, ICollection<T>
   property [i: int]: T;
+  method Insert(index: int, item: T);
 end IList;
 ```
 
@@ -6287,22 +6323,22 @@ By contrast, two candidates whose substituted heads are identical are equally sp
 
 ```bezel
 extension IEnumerable<T> where T: value
-  public method First(): T
+  public method Head(): T
     for var item in this do return item; end;
     throw new InvalidOperationException("empty sequence");
-  end First;
+  end Head;
 end;
 
 extension IEnumerable<int>
-  public method First(): int
+  public method Head(): int
     // a hand-specialized int form
     for var item in this do return item; end;
     throw new InvalidOperationException("empty sequence");
-  end First;
+  end Head;
 end;
 
 var xs: Array<int> := [1, 2, 3];
-var f := xs.First();     // ERROR: ambiguous — both substituted heads are IEnumerable<int>
+var f := xs.Head();      // ERROR: ambiguous — both substituted heads are IEnumerable<int>
 ```
 
 The diagnostic names both candidates, and the remedies are rule 4's ([§26.5](#sec-resolution)).
@@ -6447,7 +6483,8 @@ Expression-bodied lambdas need no inference rule: the body expression's type is 
 
 For procedure lambdas, the body may also be a single expression whose result is discarded — a target-driven classification: at an overloaded call such a lambda is applicable at a procedure slot (`-> ()`) and ranks converting there ([§22.6](#sec-overloading) *Lambda-literal arguments*); the discarded result is under [§21.9](#sec-statement-form-of-expressions)'s expression-statement regime — a warning for a copyable, `string`, runtime-managed or trivial-dispose result, and for a non-trivial-dispose class, an interface-typed or a `Task`-family result the hard error directing to `_ := …` or `using var _ := …` ([§17.13](#sec-the-discard-_)) in a block body:
 ```bezel
-var log := lambda(msg: string) => Console.WriteLine(msg);
+// seen: Set<string>
+var remember: (string) -> () := lambda(s) => seen.TryAdd(s);   // the `bool` result is discarded, with §21.9's warning
 ```
 
 <a id="sec-parameter-type-inference"></a>
@@ -6541,8 +6578,8 @@ A method reference, bound or unbound, or a property reference formed over a cond
 When the named method (or property) is overloaded, the reference is resolved using the target function type at the use site. The compiler selects the overload whose parameter types and return type unify with the target's parameter and return types under the standard implicit-conversion rules ([§5.1](#sec-implicit-conversions)):
 
 ```bezel
-var sortedByAbs := numbers.OrderBy(Math.Abs);     // double or int? Resolved
-                                                  //   from numbers.ElementType
+var sortedByAbs := numbers.OrderBy(Math.Abs);     // double or int? Resolved from
+                                                  //   the element type of `numbers`
                                                   //   and OrderBy's target type.
 ```
 
@@ -6564,7 +6601,7 @@ var maybeHandler: ((int) -> ())? := null;
 maybeHandler?(42);                      // null-conditional call; no-op when null
 ```
 
-The null-conditional call result is nullable. Both forms are positional: the named-argument form is not admitted at a call through a function-typed value ([§27.1](#sec-function-types)).
+The null-conditional call result is nullable, or `()` for a procedure-typed value ([§7.6](#sec-null-conditional-call-args)). Both forms are positional: the named-argument form is not admitted at a call through a function-typed value ([§27.1](#sec-function-types)).
 
 <a id="sec-equality-of-function-values"></a>
 #### 27.7.1 Equality of function values
@@ -7414,10 +7451,11 @@ end Pool;
 `await` suspends the current async method until a task completes:
 
 ```bezel
-var result := await someTask;
+var result := await someTask;     // `Task<T>`: the result
+await otherTask;                  // `Task`: no result to bind
 ```
 
-The shape above is the simple case — appropriate when `someTask` returns a value type, `string`, or `Task` (no value). When the task's result type is a class, [§30.5](#sec-result-lifetime-and-task-disposal)'s patterns govern which operands an await accepts and where its result may flow.
+The shapes above are the simple case — appropriate when the awaited task is a plain `Task`, or its result is a value type or `string`. When the task's result type is a class, [§30.5](#sec-result-lifetime-and-task-disposal)'s patterns govern which operands an await accepts and where its result may flow.
 
 Behavior:
 
@@ -7444,7 +7482,7 @@ public class Task
                     //   unconsumed `owned` result. Disposing a task
                     //   abandons a running operation, which is why
                     //   `_ := someAsyncCall();` is rejected
-                    //   ([§17.13](#sec-the-discard-_), A6).
+                    //   (§17.13, A6).
 end Task;
 
 public class Task<T>: Task
@@ -7658,7 +7696,7 @@ For class T, use `Task.FromOwnedResult<T>(owned value: T): OwningTask<T>` instea
 
 ```bezel
 class TaskFactoryDemo
-  async method Consume(): Task
+  public async method Consume(): Task
     var i := await Task.FromResult(42);                                // T = int, value-typed
     var s := await Task.FromResult("done");                            // T = string, runtime-managed
     using var m := await Task.FromOwnedResult<MyClass>(new MyClass());  // T = MyClass → OwningTask<MyClass>
@@ -7844,7 +7882,7 @@ Handlers let cancellation propagate (non-normative; the facts are [§31.4](#sec-
 
 **Fault ownership.** A faulted task owns its fault exception when the instance is its own — raised by a `throw` in its body, in the synchronous prefix or after an `await`, or transferred in by an imperative fault path (below); an instance that reached the body from another task and left it stays owned by that task and is retained, as the next paragraph states. Awaiting a faulted task (or reading a faulted `Result`, [§30.3](#sec-the-task-taskt-and-ownedtaskt-types)) re-raises the task-owned instance; the catching arm's binding is a borrow of it, exactly as [§31.1](#sec-throwing-and-catching) frames every caught exception — but the instance is exempt from [§31.1](#sec-throwing-and-catching)'s dispose-after-arm rule (the [§31.4](#sec-standard-exception-types) `TypeInitializationException` pattern): handling completes without disposing it, which is what makes re-raising the same instance to every awaiter of a multi-awaited `Task`/`Task<T>` ([§30.4](#sec-multiple-awaiters)) sound. The exception is disposed exactly once, by the task that owns it, at the later of the task's disposal and its settlement ([§30.5](#sec-disposing-an-unsettled-task): a task disposed before it faults disposes the instance by continuation) — with two timing refinements: a task disposed while its own fault exception is in flight defers that disposal until the exception's handling completes (so a `using var`-bound task unwound by its own fault never destroys the exception mid-dispatch), and an await that consumed its operand task ([§30.5](#sec-result-lifetime-and-task-disposal)) performs the deferred task disposal as its terminal act, after handling completes — unless the instance escapes the body into the awaiting task, which then retains the operand instead (the next paragraph). Imperative fault paths transfer ownership in: `SetException`/`TrySetException` on the task-completion sources and `Task.FromException` take the exception as an `owned` parameter ([§30.11](#sec-taskcompletionsourcet-and-ownedtaskcompletionsourcet), stdlib §6.6/§6.7); a caller holding only a caught borrow constructs a fresh exception chaining the cause (`new Exception(ex.Message, ex)`, [§31.4](#sec-standard-exception-types) snapshot chaining) — consistent with [§31.1](#sec-throwing-and-catching)'s rule that caught instances do not escape their arm.
 
-**A fault that escapes into a task is retained through its operand task.** An instance that an `await` or a `Result` read re-raised from a task — in an `async` body (an async iterator's included, whose fault faults the task its `MoveNextAsync()` returned), or in a synchronous call the body makes — and that then leaves the body — propagating uncaught, or re-raised by a bare `throw;` ([§31.2.4](#sec-bare-re-raise)) — faults the body's task, which does not become its owner: the instance stays owned by the task that owned it, the faulted task carries it as a borrow, and the faulted task retains the operand task whose fault it carries, exactly as the owning `WhenAll` aggregate retains its first non-successful input ([§30.10](#sec-standard-library-task-helpers)). The capture ends the frame's handling of the instance: for a fault that escapes into a task, "the exception's handling completes" at the fault. Retention follows the operand's ownership state. An operand the frame owns — an unbound temporary (`await Inner()`), a plain owned local, an `owned` parameter — moves into the faulted task's state as a kind-2 chained source does ([§30.5](#sec-result-lifetime-and-task-disposal)): the temporary's deferred terminal-act disposal, the local's discharge and the parameter's dispose-at-terminal-state do not run for it, and the faulted task's teardown disposes it — or the continuation does, where the faulted task was disposed earlier ([§30.5](#sec-disposing-an-unsettled-task)). A `using var`/`await using var` operand's disposal is deferred to the faulted task's teardown, as axiom [A12](#sec-axiom-register) defers a chained source's. A borrowed operand — a plain task parameter, a task read from a field or static storage, an owning-collection slot, a borrowing-iteration variable; a Pattern B operand among them, whose award spends it and disposes nothing ([§30.5](#sec-result-lifetime-and-task-disposal)) — is retained by borrow, under [§30.1](#sec-async-methods)'s obligation extended as the borrowing aggregators' is: the operand task must outlive the faulted task's settlement and every await or `Result` read of it, and of every task that in turn retains the faulted task ([K4.3](#sec-kernel-k4); a violation is a deterministic `DisposedAccessException` in checked disposal mode, [§37.1](#sec-checked-disposal)). An operand no binding of the frame holds — a task a synchronous callee disposed in its own unwind while the instance was in flight (the first timing refinement above) — keeps that deferral past the capture: the instance's disposal waits for the faulted task's teardown, not for the fault. The retained task is disposed with the faulted task, and the instance with it, transitively, exactly once; every awaiter of a multi-awaited faulted task ([§30.4](#sec-multiple-awaiters)) re-raises the same live instance. A fresh instance the body constructs over the caught borrow (`new Exception(ex.Message, ex)`, cause chaining by snapshot) is the body's own fault and retains nothing. The aggregation helpers state this same rule for their inputs ([§30.10](#sec-standard-library-task-helpers) aggregation contracts): a non-successful `WhenAll` aggregate — borrowing and owning input forms alike — owns no fault instance of its own — when the first non-successful input is faulted, awaiting the aggregate re-raises, as a borrow, the fault owned by that input task (a cancelled first input raises a fresh `OperationCanceledException`, [§30.3](#sec-the-task-taskt-and-ownedtaskt-types)), which keeps every fault single-owned; the input-lifetime consequences are stated with the contracts.
+**A fault that escapes into a task is retained through its operand task.** An instance that an `await` or a `Result` read re-raised from a task — in an `async` body (an async iterator's included, whose fault faults the task its `MoveNextAsync()` returned), or in a synchronous call the body makes — and that then leaves the body — propagating uncaught, or re-raised by a bare `throw;` ([§31.2.4](#sec-bare-re-raise)) — faults the body's task, which does not become its owner: the instance stays owned by the task that owned it, the faulted task carries it as a borrow, and the faulted task retains the operand task whose fault it carries, exactly as the owning `WhenAll` aggregate retains its first non-successful input ([§30.10](#sec-standard-library-task-helpers)). The capture ends the frame's handling of the instance: for a fault that escapes into a task, "the exception's handling completes" at the fault. Retention follows the operand's ownership state. An operand the frame owns — an unbound temporary (`await Inner()`), a plain owned local, an `owned` parameter — moves into the faulted task's state as a kind-2 chained source does ([§30.5](#sec-result-lifetime-and-task-disposal)): the temporary's deferred terminal-act disposal, the local's discharge and the parameter's dispose-at-terminal-state do not run for it, and the faulted task's teardown disposes it — or the continuation does, where the faulted task was disposed earlier ([§30.5](#sec-disposing-an-unsettled-task)). A `using var`/`await using var` operand's disposal is deferred to the faulted task's teardown, as axiom [A12](#sec-axiom-register) defers a chained source's. A borrowed operand — a plain task parameter, a task read from a field or static storage, an owning-collection slot, a borrowing-iteration variable; a Pattern B operand among them, whose award spends it and disposes nothing ([§30.5](#sec-result-lifetime-and-task-disposal)) — is retained by borrow, under [§30.1](#sec-async-methods)'s obligation extended as the borrowing aggregators' is: the operand task must outlive the faulted task's settlement and every await or `Result` read of it, and of every task that in turn retains the faulted task ([K4.3](#sec-kernel-k4); a violation is a deterministic `DisposedAccessException` in checked disposal mode, [§37.1](#sec-checked-disposal)). An operand no binding of the frame holds — a task a synchronous callee disposed in its own unwind while the instance was in flight (the first timing refinement above) — keeps that deferral past the capture: the instance's disposal waits for the faulted task's teardown, not for the fault. The retained task is disposed with the faulted task, and the instance with it, transitively, exactly once; every awaiter of a multi-awaited faulted task ([§30.4](#sec-multiple-awaiters)) re-raises the same live instance. A fresh instance the body constructs over the caught borrow (`new Exception(ex.Message, ex)`, cause chaining by snapshot) is the body's own fault and retains nothing. The aggregation helpers state this same rule for their inputs ([§30.10](#sec-standard-library-task-helpers) aggregation contracts): a non-successful `WhenAll` aggregate — borrowing and owning input forms alike — owns no fault instance of its own — when the first non-successful input is faulted, awaiting the aggregate re-raises, as a borrow, the fault owned by that input task (a cancelled first input raises a fresh `OperationCanceledException`, [§30.3](#sec-the-task-taskt-and-ownedtaskt-types), and one that was disposed before a borrowing aggregate settled a fresh `InvalidOperationException`), which keeps every fault single-owned; the input-lifetime consequences are stated with the contracts.
 
 `await` has no syntactic restrictions on its placement inside `try`/`catch`/`finally` bodies. The state machine handles suspension across exception-handling boundaries correctly.
 
@@ -7894,7 +7932,7 @@ The standard library provides the following, a subset (stdlib §6.7 declares the
 
 These compose with the rest of the async machinery; awaiting them works like awaiting any other task.
 
-**Aggregation contracts.** `Task.WhenAll` (all input forms, the owning overloads included) completes only after every input has settled — it never abandons laggards. If every input succeeded it completes successfully (for the generic form, with the results in input order); otherwise awaiting it re-raises the exception of the first non-successful input in input order — a cancelled input counting as `OperationCanceledException` — per the first-fault-no-aggregation posture (stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope), rationale §13.5); for the borrowing forms, the other inputs' faults remain observable on those tasks individually. When that first non-successful input is faulted, the re-raise is by borrow of the input task's owned fault instance ([§30.9](#sec-exception-handling-in-async-methods) fault ownership) — an aggregate task owns no fault of its own, so every fault keeps a single owner; when it is cancelled, the runtime raises a fresh `OperationCanceledException`, exactly as awaiting that input directly would ([§30.3](#sec-the-task-taskt-and-ownedtaskt-types)). `WhenAll` of an empty array returns an already-completed task. `Task.WhenAny` completes when the first input settles in any state (success, fault, or cancellation), yielding its index; awaiting `WhenAny` never re-raises an input's fault — the caller inspects the winner. `WhenAny` of an empty array raises `ArgumentException` synchronously at the call site, not as a faulted task (it could never complete, and the misuse is local). The owning overloads (an `OwningArray` input, passed with `move`) own their inputs from the call, and the first sentence holds for them unchanged: the aggregate settles only after every input has settled, and the first non-successful input is chosen in input order at that point, not at the moment it failed — a failure never stops the aggregate early, so no input is disposed unsettled. When every input succeeded, the spent inputs are disposed and the aggregate completes, the Pattern B overload with an owned array of the results and the value-result overload with the results in input order. Otherwise no result reaches the caller: the first non-successful input task is retained by the aggregate and disposed with it, and every other input is disposed, and with it whatever result or fault instance it owns; so the re-raised instance remains owned by the task that owns it, transitively, for the aggregate's lifetime, and its re-raise by the aggregate's first awaiter is the first awaiter's re-raise [§31.2](#sec-try-catch-finally) describes — where the input's own body raised the fault and no raise of it has ended, it continues that raise and a `SupersededChain` the body recorded is delivered whole. The other inputs' faults are not observable: the caller handed those tasks over. A caller that wants each input's outcome uses `Task.WhenEach(move tasks)` (stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers)). An owning overload over an empty array returns an already-completed task — the Pattern B overload's owning an empty array. The borrowing aggregators (`Array<Task>`/`Array<Task<T>>` inputs) hold their inputs as frame borrows across suspension — [§30.1](#sec-async-methods)'s obligation applies, extended through consumption: the input tasks (and the array) must outlive the aggregate task's settlement and every await or `Result` read of the aggregate, and of every task that retains the aggregate ([§30.9](#sec-exception-handling-in-async-methods) *Fault ownership*) — a faulted aggregate's re-raise borrows an instance an input task owns, so disposing an input after the aggregate settles but before it is consumed would dangle the re-raise.
+**Aggregation contracts.** `Task.WhenAll` (all input forms, the owning overloads included) completes only after every input has settled — it never abandons laggards. If every input succeeded it completes successfully (for the generic form, with the results in input order); otherwise awaiting it re-raises the exception of the first non-successful input in input order — a cancelled input counting as `OperationCanceledException` — per the first-fault-no-aggregation posture (stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope), rationale §13.5); for the borrowing forms, the other inputs' faults remain observable on those tasks individually. When that first non-successful input is faulted, the re-raise is by borrow of the input task's owned fault instance ([§30.9](#sec-exception-handling-in-async-methods) fault ownership) — an aggregate task owns no fault of its own, so every fault keeps a single owner; when it is cancelled, the runtime raises a fresh `OperationCanceledException`, exactly as awaiting that input directly would ([§30.3](#sec-the-task-taskt-and-ownedtaskt-types)). `WhenAll` of an empty array returns an already-completed task. `Task.WhenAny` completes when the first input settles in any state (success, fault, or cancellation), yielding its index; awaiting `WhenAny` never re-raises an input's fault — the caller inspects the winner. `WhenAny` of an empty array raises `ArgumentException` synchronously at the call site, not as a faulted task (it could never complete, and the misuse is local). The owning overloads (an `OwningArray` input, passed with `move`) own their inputs from the call, and the first sentence holds for them unchanged: the aggregate settles only after every input has settled, and the first non-successful input is chosen in input order at that point, not at the moment it failed — a failure never stops the aggregate early, so no input is disposed unsettled. When every input succeeded, the spent inputs are disposed and the aggregate completes, the Pattern B overload with an owned array of the results and the value-result overload with the results in input order. Otherwise no result reaches the caller: the first non-successful input task is retained by the aggregate and disposed with it, and every other input is disposed, and with it whatever result or fault instance it owns; so the re-raised instance remains owned by the task that owns it, transitively, for the aggregate's lifetime, and its re-raise by the aggregate's first awaiter is the first awaiter's re-raise [§31.2](#sec-try-catch-finally) describes — where the input's own body raised the fault and no raise of it has ended, it continues that raise and a `SupersededChain` the body recorded is delivered whole. The other inputs' faults are not observable: the caller handed those tasks over. A caller that wants each input's outcome uses `Task.WhenEach(move tasks)` (stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers)). An owning overload over an empty array returns an already-completed task — the Pattern B overload's owning an empty array. The borrowing aggregators (`Array<Task>`/`Array<Task<T>>` inputs) hold their inputs as frame borrows across suspension — [§30.1](#sec-async-methods)'s obligation applies, extended through consumption: the input tasks (and the array) must outlive the aggregate task's settlement and every await or `Result` read of the aggregate, and of every task that retains the aggregate ([§30.9](#sec-exception-handling-in-async-methods) *Fault ownership*) — a faulted aggregate's re-raise borrows an instance an input task owns, so disposing an input after the aggregate settles but before it is consumed would dangle the re-raise. At a borrowing `Task.WhenAll`, an input that is disposed before the aggregate has settled counts as a non-successful input, whether or not it had settled by then. Where it is the first in input order, the runtime raises a fresh `InvalidOperationException`, exactly as awaiting that input directly would ([§30.5](#sec-result-lifetime-and-task-disposal) *Disposing an unsettled task*). The aggregate still settles only after every input has settled. `Task.WhenAny` does not follow this rule: it reports the index of the first input to settle, and awaiting a disposed winner raises the `InvalidOperationException` there. The results of a `Task.WhenAll` aggregate that settled successfully are its own, and disposing an input afterwards does not change them.
 
 **Structured fan-out: `TaskScope`.** The default posture for concurrent fan-out is the structured nursery `TaskScope` (stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope)): children are spawned into a lexically-scoped owner consumed by `await using`; `await Join()` is mandatory on the normal path and is the single re-raise site (first fault wins and cancels siblings via the scope's token; a cancelled scope whose children all return normally joins normally, stdlib [§6.10](Bezel_Standard_Library.md#sec-taskscope)); disposal quiesces — no child outlives the scope — which is what discharges [§30.1](#sec-async-methods)'s source-outlives-settlement obligation structurally. The two discard idioms above are the exceptional escape hatches, not the default: `FireAndForget` severs fault propagation (logged only), and the `using var`-drop severs it silently and leaves the running frame's borrows unsupervised ([§30.1](#sec-async-methods), [§30.5](#sec-result-lifetime-and-task-disposal)); both are appropriate only for genuinely unsupervised work whose inputs the task owns. (Storing a freshly-minted task into a borrowing collection slot is not a third idiom: the slot takes no ownership, so the task would die at the statement's [K8](#sec-kernel-k8) boundary — abandoned unsupervised, the slot dangling besides — and the store is rejected by [§15.4](#sec-collection-literals)'s fresh-store rule; hold each task in a named binding, or, for dynamic fan-in, hold the tasks in an `OwningArray` — `OwningArray<Task>`, `OwningArray<Task<T>>` or `OwningArray<OwningTask<T>>` — and pass it to the owning `Task.WhenAll` overload, stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers).)
 
@@ -7925,6 +7963,8 @@ public class TaskCompletionSource<T>
   public method TrySetResult(result: T): bool;
   public method TrySetException(owned exception: Exception): bool;
   public method TrySetCancelled(): bool;
+  destructor;    // disposes the produced task, faulting it first if the source
+                 //   is disposed before completion (below)
 end TaskCompletionSource;
 ```
 
@@ -7945,6 +7985,8 @@ public class OwningTaskCompletionSource<T> where T: class
   public method TrySetResult(owned result: T): bool;
   public method TrySetException(owned exception: Exception): bool;
   public method TrySetCancelled(): bool;
+  destructor;    // disposes the produced task, faulting it first if the source
+                 //   is disposed before completion (below)
 end OwningTaskCompletionSource;
 ```
 
@@ -7972,7 +8014,7 @@ public async method ReadSectorAsync(dev: BlockDevice, lba: long): Task<int>
   using var tcs := new TaskCompletionSource<int>();
 
   dev.BeginRead(lba, lambda(status) => do        // BeginRead invokes the callback ONCE
-    tcs.TrySetResult(status);
+    _ := tcs.TrySetResult(status);
   end);
 
   return await tcs.Task;
@@ -7988,7 +8030,7 @@ public async method LoadResourceAsync(path: string): OwningTask<Resource>
   using var tcs := new OwningTaskCompletionSource<Resource>();
 
   StartLoadInBackground(path, lambda(owned loaded: Resource) => do
-    tcs.TrySetResult(move loaded);                       // ownership moves into tcs's task
+    _ := tcs.TrySetResult(move loaded);                  // ownership moves into tcs's task
   end);
 
   return await tcs.Task;                            // moves ownership out of tcs's task
@@ -8291,7 +8333,7 @@ The join handle is an ordinary task of the spawning domain. Awaiting an `OwningT
 
 **Faults.** An exception that propagates out of the entry does not cross the boundary as an object (no exception class is sendable: the built-in ones carry no sendability statement, stdlib [§1](Bezel_Standard_Library.md#sec-sendability-statements), and a declared one derives from a compiler-known base, rule 2 above). The join instead raises `DomainFaultedException` (stdlib [§6.8](Bezel_Standard_Library.md#sec-domain)), whose `Message` and `FaultStackTrace` carry copies of the original exception's message and stack-trace text (`string`s — sendable), and whose `CauseChain` ([§31.4](#sec-standard-exception-types)) carries a snapshot of the original: the entries the `(message, cause)` constructor would copy with the original as its cause — first the original's type name, message and stack-trace text, then the original's own `CauseChain`. The snapshot is taken in the spawned domain before the original is disposed, and only its strings cross. The failure marker crosses with them: where the original exception's class implements `IFailure` ([§31.4](#sec-the-failure-marker)), the join raises `DomainFailedException`, which derives from `DomainFaultedException` and implements `IFailure` (stdlib [§6.8](Bezel_Standard_Library.md#sec-domain)). An arm naming `DomainFaultedException` takes both; an arm naming `IFailure` takes an `IFailure`-marked exception raised in another domain as it takes one raised in its own. Every other exception joins as `DomainFaultedException` itself, cancellation included: an `OperationCanceledException` that propagates out of the entry does not cross the join as cancellation, so an arm naming `OperationCanceledException` does not take the join's exception, and an arm naming `DomainFaultedException` does. The snapshot is diagnostic text, which `ToString()` and [§33.3](#sec-exit-code)'s report render; the class the join raises remains the one fact a catch arm's type pattern selects on. Programs that need richer fault data, or need to act on the original's type, return it as a sendable result or send it over a channel.
 
-**Domain completion.** When the entry's task completes — for a synchronous entry, the task wrapping the entry invocation; for an `async` entry, the task the entry returned — the join handle completes (with the result or fault). Tasks started within the spawned domain that are still pending continue to run in that domain; their eventual exceptions are handled as `Task.FireAndForget` handles them (logged, not propagated — stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers)). The domain's resources are reclaimed when its last continuation completes.
+**Domain completion.** When the entry's task completes — for a synchronous entry, the task wrapping the entry invocation; for an `async` entry, the task the entry returned — the join handle completes (with the result or fault). Tasks started within the spawned domain that are still pending continue to run in that domain. The eventual exception of a task that nothing has disposed is handled as `Task.FireAndForget` handles it (logged, not propagated — stdlib [§6.7](Bezel_Standard_Library.md#sec-task-static-helpers)). A task that was disposed earlier, by a `Dispose()` call, a `using var`, a scope end or an overwrite, keeps the rule of its drop: its exception is swallowed, in a spawned domain as in any other ([§30.10](#sec-standard-library-task-helpers)). The domain's resources are reclaimed when its last continuation completes.
 
 <a id="sec-data-parallel-combinators"></a>
 #### Data-parallel combinators
@@ -8412,10 +8454,12 @@ Inside a catch arm, the bound exception variable (`var ex: Exception` in the arm
 **Which closures may outlive the arm.** A closure capturing the binding may outlive the arm exactly when the closure's value can leave the arm — [§39.1](#sec-borrow-lifetime-rules)'s closure-capture rule, read with the arm body as the source's scope: the closure is returned from the enclosing method, or from an enclosing lambda whose own value can leave the arm (the same test, applied to that lambda in turn); it is assigned to a binding declared outside the arm — a local of an enclosing block, an `out` or `ref` parameter — or stored in an instance or static field, or into any collection, one local to the arm included (a function value read from a collection carries the empty set, [§39.1](#sec-borrow-lifetime-rules)'s closure bullet); it is passed to a `scoped` parameter whose bounding object ([§40.1](#sec-scoped-callback-parameters)) outlives the arm — `this`, or a `using var` local declared outside it — or to a deferred-activation callee whose returned frame leaves the arm ([§40.1](#sec-scoped-callback-parameters), Call-bounded × deferred activation: the retention rides the frame, and the frame escapes by these same forms); it is captured by a closure that may itself outlive the arm, by this same test; or it reaches a position another section governs by its own capture rule — [§30.11](#sec-taskcompletionsourcet-and-ownedtaskcompletionsourcet)'s completion-source carve, [§30.14](#sec-multiple-domains)'s capture-free spawn entries, [§32.8](#sec-callbacks)'s `env`-paired extern callbacks — which decide the capture under their own rules. In particular, a closure over the binding is confined to the arm — and admitted, however many lambdas nest inside it — whenever its value stays inside the arm under §39.1's source-set rule, as it does when it is immediately invoked, bound to an arm-local (plain `var` or `using var` alike — [§37.8](#sec-runtime-managed-types): the `using var` adds only non-reassignability), or passed as an argument to a call-bounded parameter ([§40.1](#sec-scoped-callback-parameters)), among other in-arm holders. A lambda built, invoked, and dropped inside the arm outlives nothing, and a `return` inside a lambda leaves only that lambda:
 
 ```bezel
-catch var ex: FormatException => do
-  var mk := lambda(): () -> int => do return lambda() => Use(ex); end;
-  var g := mk();                 // `g` never leaves the arm
-  total := g() + g();            // admitted: every closure over `ex` is bound inside the arm
+catch
+  var ex: FormatException => do
+    var mk := lambda(): () -> int => do return lambda() => Use(ex); end;
+    var g := mk();                 // `g` never leaves the arm
+    total := g() + g();            // admitted: every closure over `ex` is bound inside the arm
+  end
 end;
 ```
 
@@ -8470,7 +8514,7 @@ A catch arm's pattern is one of:
 
 **Arm types are `Exception`-family.** Every class type named in an arm pattern — bare, binding, or listed in a multi-type alternative — must be `Exception` or a class deriving from it (an interface-typed arm remains admissible — no interface derives from `Exception`, but an `Exception`-derived class may implement one, so the arm matches exactly the throwables whose class implements the interface). With every throwable `Exception`-derived ([§31.1](#sec-the-throw-operand)) and inheritance single, an arm naming any other class type is provably dead — every base of a throwable's class other than `Object` lies on its own chain through `Exception`, so no thrown instance can ever match — and is a compile error naming this rule (the same reject-dead-shapes posture as the generic-bound check below); `Object` itself is rejected by the same rule for the opposite reason — as the universal root ([§8.1](#sec-definition)) it matches every throwable, and the spelling for that is the bare `Exception` arm ([§31.2.3](#sec-catch-ordering-and-exhaustiveness)); the remedy is to delete the arm or fix the type.
 
-**Interface arm types.** An interface named in an arm is a filter: the arm takes exactly the throwables whose class implements it. It does not type a binding. Every throwable is an instance of an `Exception`-derived class ([§31.1](#sec-the-throw-operand)), and nothing narrower is known of one matched through an interface, so a binding arm over an interface binds `name` at `Exception`, and an interface listed in a binding alternative counts as `Exception` in the nearest-common-base computation: `var f: IFailure` and `var ex: IOException | IRetryable` each bind an `Exception`. The binding therefore reads `Message`, is an argument where an `Exception` is expected, and chains as a cause ([§31.4](#sec-standard-exception-types)), whatever interface selected it. The interface's own members are reached by a type test inside the arm: `var r := ex as IRetryable;` gives a nullable borrow at the interface type and leaves `ex` an `Exception`. The guard form `var ex: Exception when ex is IRetryable` instead retypes the binding for the arm ([§12.7](#sec-type-tests-is-is-not-as)), which then sees the interface's members and no longer the `Exception` surface. This is a difference from `case`, where a type pattern's binding has the pattern's written type ([§19.3](#sec-patterns)): a `case` scrutinee may be of any type, while a caught value is always an `Exception`, and the arm's binding says so. A type parameter used as an arm type keeps its class bound (below): `where TEx: Exception, IFailure`, never the interface alone. The failure marker `IFailure` ([§31.4](#sec-the-failure-marker)) is the interface this rule is written for.
+**Interface arm types.** An interface named in an arm is a filter: the arm takes exactly the throwables for which an `is` test against that interface succeeds, variance included ([§12.7](#sec-type-tests-is-is-not-as)). It does not type a binding. Every throwable is an instance of an `Exception`-derived class ([§31.1](#sec-the-throw-operand)), and nothing narrower is known of one matched through an interface, so a binding arm over an interface binds `name` at `Exception`, and an interface listed in a binding alternative counts as `Exception` in the nearest-common-base computation: `var f: IFailure` and `var ex: IOException | IRetryable` each bind an `Exception`. The binding therefore reads `Message`, is an argument where an `Exception` is expected, and chains as a cause ([§31.4](#sec-standard-exception-types)), whatever interface selected it. The interface's own members are reached by a type test inside the arm: `var r := ex as IRetryable;` gives a nullable borrow at the interface type and leaves `ex` an `Exception`. The guard form `var ex: Exception when ex is IRetryable` instead retypes the binding for the arm ([§12.7](#sec-type-tests-is-is-not-as)), which then sees the interface's members and no longer the `Exception` surface. This is a difference from `case`, where a type pattern's binding has the pattern's written type ([§19.3](#sec-patterns)): a `case` scrutinee may be of any type, while a caught value is always an `Exception`, and the arm's binding says so. A type parameter used as an arm type keeps its class bound (below): `where TEx: Exception, IFailure`, never the interface alone. The failure marker `IFailure` ([§31.4](#sec-the-failure-marker)) is the interface this rule is written for.
 
 A generic type parameter is admissible as an arm's type: in a generic method or type, `var ex: TEx` (or bare `TEx`) matches exactly as the substituted type argument would — binding is fixed per instantiation, the [§11.8](#sec-static-interface-members) resolution vocabulary — so an `Assert.Throws<TEx>`-style helper matches the concrete exception type, subtypes included. The parameter must carry an `Exception`-derived class bound (`where TEx: Exception`, or a class deriving from it) so that every substitution is a throwable class ([§31.1](#sec-the-throw-operand)); a parameter that is unconstrained, value-constrained, bounded only by `where TEx: class` (which admits `string` and function types), or bounded by a class outside the `Exception` family is a compile error at the arm, checked at the generic declaration — whether the parameter carries such a bound is decidable from the enclosing declaration's constraint set alone, including through `where TEx: U` chains ([§14.2](#sec-constraints)), so the arm's well-formedness never depends on an instantiation; only the matching is per instantiation, against the substituted type.
 
@@ -8523,7 +8567,7 @@ end;
 
 A `catch` block need not be exhaustive. Exceptions not matched by any arm propagate to the enclosing handler. The compiler does not warn on non-exhaustive `catch` blocks — non-exhaustiveness is the normal case for handlers that recover from specific exceptions while letting others propagate. Non-normatively: since an unmatched exception propagates without help ([§31.2](#sec-try-catch-finally)), a final catch-all whose whole body is a re-raise adds nothing, and a catch-all belongs where the program can answer any exception — a boundary such as a request loop, a job runner, `Main` or a supervisor — and there it follows an arm that lets cancellation through ([§31.2.5](#sec-deliberate-suppression)).
 
-**An unreachable arm draws a warning.** An arm is unreachable when an earlier, unguarded arm already matches every exception it could match — each type the later arm names being the earlier arm's type, a class deriving from it, or a class implementing an interface type the earlier arm names ([§31.2.1](#sec-arm-patterns) admits both class and interface arm types) — and an earlier unguarded bare `Exception` arm covers every later arm, interface arms included (`var ex: Exception => …, IFailure => ()` draws the warning at the `IFailure` arm), because every throwable is an `Exception` ([§31.1](#sec-the-throw-operand)) and so is every implementer an arm can ever match; a multi-type alternative is unreachable only when every listed type is so covered. The compiler emits a warning (not an error) at the later arm, naming the earlier arm that covers it and prescribing this section's own ordering remedy: place the more specific arm first, or delete it. Three clauses bound it. A guarded earlier arm covers nothing — its guard may decline, leaving the later arm reachable — while a guard on the later arm does not rescue it, the guard never being reached. Where either arm's type is a generic type parameter ([§31.2.1](#sec-arm-patterns)), coverage is not determined: the substituted types are per-instantiation, and an arm's well-formedness never depends on an instantiation. And non-exhaustiveness still draws nothing (above): the two questions are independent. The diagnostic is a warning, not an error, because the arm is well-formed in isolation and a reordering makes it live — unlike [§31.2.1](#sec-arm-patterns)'s provably dead arm, which names a type no throwable can ever be, is decided from that arm alone, and is a compile error with no reordering that saves it. The rule is keyed to `catch` arms, whose pattern is exactly a type list; it is not extended to `case` type-pattern arms, where coverage is a per-pattern question — guards, slots, and refutable sub-patterns — rather than a per-type one, and [§19.4](#sec-guards)'s first-match order is stated there as ordering advice.
+**An unreachable arm draws a warning.** An arm is unreachable when an earlier, unguarded arm already matches every exception it could match — each type the later arm names being the earlier arm's type, a class deriving from it, or a class implementing an interface type the earlier arm names ([§31.2.1](#sec-arm-patterns) admits both class and interface arm types) — and an earlier unguarded bare `Exception` arm covers every later arm, interface arms included (`var ex: Exception => …, IFailure => ()` draws the warning at the `IFailure` arm), because every throwable is an `Exception` ([§31.1](#sec-the-throw-operand)) and so is every implementer an arm can ever match; a multi-type alternative is unreachable only when every listed type is so covered. A class or an interface that reaches the earlier arm's interface by extension or by variance ([§12.9](#sec-variance)) is covered in the same way. The compiler emits a warning (not an error) at the later arm, naming the earlier arm that covers it and prescribing this section's own ordering remedy: place the more specific arm first, or delete it. Three clauses bound it. A guarded earlier arm covers nothing — its guard may decline, leaving the later arm reachable — while a guard on the later arm does not rescue it, the guard never being reached. Where either arm's type is a generic type parameter ([§31.2.1](#sec-arm-patterns)), coverage is not determined: the substituted types are per-instantiation, and an arm's well-formedness never depends on an instantiation. And non-exhaustiveness still draws nothing (above): the two questions are independent. The diagnostic is a warning, not an error, because the arm is well-formed in isolation and a reordering makes it live — unlike [§31.2.1](#sec-arm-patterns)'s provably dead arm, which names a type no throwable can ever be, is decided from that arm alone, and is a compile error with no reordering that saves it. The rule is keyed to `catch` arms, whose pattern is exactly a type list; it is not extended to `case` type-pattern arms, where coverage is a per-pattern question — guards, slots, and refutable sub-patterns — rather than a per-type one, and [§19.4](#sec-guards)'s first-match order is stated there as ordering advice.
 
 <a id="sec-bare-re-raise"></a>
 #### 31.2.4 Bare re-raise
@@ -8639,11 +8683,11 @@ The following exception types are language-built-in and available without import
 
 ```text
 Exception
-├─ ContractViolationException — a `requires`/`ensures`/`invariant` clause evaluated `false` ([§22.16](#sec-contract-clauses))
+├─ ContractViolationException — a `requires`/`ensures`/`invariant` clause evaluated `false` (§22.16)
 ├─ ArgumentException                — invalid arguments.
 │   └─ ArgumentNullException        — a null argument where non-null was required.
 ├─ ArithmeticException              — base for arithmetic errors.
-│   ├─ OverflowException            — a value outside the destination type's or operation's domain: integer/decimal overflow ([§6.1](#sec-integer-arithmetic)/[§6.4](#sec-decimal-arithmetic)), checked narrowings and enum casts ([§5.2](#sec-explicit-conversions)/[§5.4](#sec-enum-casts)), out-of-domain shift counts ([§6.5](#sec-bitwise-operations)), a zero range step ([§16.4](#sec-stride)).
+│   ├─ OverflowException            — a value outside the destination type's or operation's domain: integer/decimal overflow (§6.1/§6.4), checked narrowings and enum casts (§5.2/§5.4), out-of-domain shift counts (§6.5), a zero range step (§16.4).
 │   └─ DivideByZeroException        — division by zero.
 ├─ InvalidOperationException        — operation not valid in current state.
 │   └─ DisposedAccessException      — member access on a disposed instance (checked disposal mode only).
@@ -8802,7 +8846,7 @@ On extern parameters whose type is an FFI-compatible scalar (integer types, `flo
 - Not admitted, with reasons: `out owned` (ownership transfer through an out-slot has no defined native contract — who allocated, who frees? the `owned CString` return contract of [§32.6](#sec-string-marshalling) covers the owning case; typed handles plus `out h: IntPtr` cover the rest); `owned` parameters (no native contract for consuming a Bezel-owned argument — extern-scoped, like every rule of this section: outside `extern` signatures the FFI-boundary classes are ordinary non-trivial-dispose classes, and an ordinary Bezel method may declare `owned c: CString` per [§36.2](#sec-where-the-owned-modifier-can-appear)); `ref`/`out` on `CString`/`WString`/`RawBytes`/function types (a `char**` out-parameter bundles allocation, ownership, and encoding in one slot — declare `out p: IntPtr` and read/wrap explicitly at the use site); `scoped` (illegal on extern, unchanged).
 
 ```bezel
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_open(filename: CString, out db: IntPtr): int;
   public method sqlite3_close(db: IntPtr): int;
 end;
@@ -8835,7 +8879,7 @@ The `CString` class is for caller-owned strings: those that the Bezel side alloc
 public static class FileOps
   public static method OpenForReading(path: string): int
     using var cpath := CString.From(path);   // owned CString; disposed by using var
-    return open(cpath, O_RDONLY);
+    return Open2(cpath, O_RDONLY);           // open(2), bound as §32.11 shows
   end OpenForReading;
 end FileOps;
 ```
@@ -8943,7 +8987,7 @@ import System.Interop;
 // C: int sqlite3_exec(sqlite3*, const char* sql,
 //                     int (*cb)(void*, int, char**, char**),
 //                     void* user, char** errmsg);
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_exec(db: IntPtr, sql: CString,
       cb: (env, int, Ptr<IntPtr>, Ptr<IntPtr>) -> int,   // env: where C passes user-data INTO the callback
       env,                                               // env: which extern argument carries it
@@ -9111,7 +9155,7 @@ import System.IO;                    // IOException (§31.4; stdlib §7.5)
 
 public static class FileOps
   public static method OpenChecked(path: CString): int
-    var fd := open(path, O_RDONLY);
+    var fd := Open2(path, O_RDONLY);         // open(2), bound as §32.11 shows
     if fd < 0 then
       var e := Interop.LastErrno();          // read FIRST — the interpolation below allocates,
                                              //   and allocation is a runtime operation that may
@@ -9221,7 +9265,7 @@ Worked — the sqlite3 blob read (the gate, `Zero`, and the one-explicit-copy pr
 ```bezel
 import System.Interop;
 
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_column_blob(stmt: IntPtr, col: int): Ptr<byte>;   // borrowed; valid
   public method sqlite3_column_bytes(stmt: IntPtr, col: int): int;        //   until next step
 end;
@@ -9279,7 +9323,7 @@ Worked — typed handles (the type-confusion half of the handle problem):
 public record Sqlite3Db(Raw: IntPtr);
 public record Sqlite3Stmt(Raw: IntPtr);
 
-extern "sqlite3"
+extern "libsqlite3"
   public method sqlite3_open(filename: CString, out db: Sqlite3Db): int;
   public method sqlite3_prepare_v2(db: Sqlite3Db, sql: CString, nByte: int,
       out stmt: Sqlite3Stmt, out tail: IntPtr): int;
@@ -9631,7 +9675,7 @@ If no arm of an owning match selects: in statement position the construct comple
 <a id="sec-case-patterns"></a>
 #### Case patterns
 
-- A payload-free case is matched by its bare name (`NotModified`) — a constant-style pattern resolving through the scrutinee-type prefix-omission rule, extended from enums ([§10.6](#sec-case-matching), [§19.8](#sec-inside-enum-scrutinees)): within a `case` whose scrutinee is a choice, the choice prefix may be omitted. A name resolving to a case is a case pattern, never a type test. At a nested slot of a destructuring pattern the omission is read against the slot's declared type, under the scrutinee's type arguments ([§19.3](#sec-patterns)), whatever the scrutinee's own type: a nested head names a case of the choice that types the slot (`Wrap(W(var a, var b))` over a `Box` whose `Wrap` payload is an `Outer`, `W` being `Outer`'s case; `Got(inner = Fetched(status = 200))` at a named slot), and a named slot's bare identifier names a payload-free case of that choice or a constant of that enum (`Pix(C = Red)`), the slot's type deciding at every depth. A positional slot's naked identifier is a binding ([§19.3](#sec-patterns)), so a nested payload-free case or enum constant at a positional slot keeps its prefix, `Wrap(Outer.X)` and `Val(Color.Green)` — the spelling the omission shortens.
+- A payload-free case is matched by its bare name (`NotModified`) — a constant-style pattern resolving through the scrutinee-type prefix-omission rule, extended from enums ([§10.6](#sec-case-matching), [§19.8](#sec-inside-enum-scrutinees)): within a `case` whose scrutinee is a choice, the choice prefix may be omitted. A name resolving to a case is a case pattern, never a type test. At a nested slot of a destructuring pattern the omission is read against the slot's declared type, under the scrutinee's type arguments ([§19.3](#sec-patterns)), whatever the scrutinee's own type: a nested head names a case of the choice that types the slot (`Wrap(W(var a, var b))` over a `Box` whose `Wrap` payload is an `Outer`, `W` being `Outer`'s case; `Got(inner = Failed(status = 504))` at a named slot), and a named slot's bare identifier names a payload-free case of that choice or a constant of that enum (`Pix(C = Red)`), the slot's type deciding at every depth. A positional slot's naked identifier is a binding ([§19.3](#sec-patterns)), so a nested payload-free case or enum constant at a positional slot keeps its prefix, `Wrap(Outer.X)` and `Val(Color.Green)` — the spelling the omission shortens.
 - A payload case is matched by a positional destructuring pattern `CaseName(slot, …)` with the case's exact payload arity — grammar A.7's existing destructuring production. All [§19.3](#sec-patterns) slot rules carry over: naked identifiers bind, `var x` binds explicitly, `_` discards per slot, per-slot `|` alternatives among binding-free members, nested patterns recurse.
 - A payload case's slots may equivalently be matched by name — `Fetched(response = var r)` — resolving the case's payload field names ([§19.3](#sec-patterns) *Named destructuring*, [§35.1](#sec-choice-declaration)); the slot list is positional or named, never mixed. All the same slot rules carry over. The borrowing match binds payload borrows. A named slot never transfers, in an owning match included: a named-matched owned or move-only value payload is borrowed during the arm and disposed at construct completion ([§19.3](#sec-patterns)). A program wanting the payload transferred writes the positional destructure.
 - A payload case may not be matched bare: `Fetched` without parentheses is a compile error naming the arity — matching a payload while ignoring it is spelled visibly as `Fetched(_)`, the same explicitness §19.3 demands of record destructuring arity.
@@ -10274,10 +10318,10 @@ Console.WriteLine(get().Name + m.Name);
 A field marked `owned` belongs to the containing object exclusively:
 
 ```bezel
-class BankAccount
-  private owned _transactions: Array<Transaction>;       // non-nullable, owned
-  private owned _cache: TransactionCache?;               // nullable, owned
-  private _owner: Customer;                              // back-reference, not owned
+class BankAccount(owner: Customer)
+  private owned _transactions: OwningArray<Transaction> := new OwningArray<Transaction>();   // non-nullable, owned
+  private owned _cache: TransactionCache?;      // nullable, owned
+  private _owner: Customer := owner;            // back-reference, not owned
 end BankAccount;
 ```
 
@@ -10401,7 +10445,7 @@ There is no `disposing` parameter, no manual `_disposed` flag, no `base.Dispose(
 
 Three actions still run after a constructor body's last statement, and each can throw into that unwind: the constructor's `ensures` clauses and the construction-exit invariant check ([§22.16](#sec-contract-clauses)), and the scope-end disposals of the body's `using var` locals. A class that releases a raw resource in its destructor therefore holds exactly that one resource and acquires it as its constructor's final act, declaring no `invariant` member and no constructor `ensures` and arranging its `using var` locals so that their scope-end disposals precede the acquisition.
 
-The `FileStream` example above acquires as its final act and declares neither; its `cpath`, the acquisition's own argument and so live at the `NativeOpen` call, is the one disposal left between acquisition and completion — the residual that the rule below, that destructors should not throw, covers.
+The `NativeFile` example above acquires as its final act and declares neither; its `cpath`, the acquisition's own argument and so live at the `NativeOpen` call, is the one disposal left between acquisition and completion — the residual that the rule below, that destructors should not throw, covers.
 
 A class needing two raw resources — or fallible work after an acquisition — wraps each resource in its own such class and composes the wrappers as `owned` fields ([§36.7](#sec-owned-fields)): owned fields assigned before the throwing statement are disposed on every unwind edge ([§22.9](#sec-owned-fields-and-exception-safety)), and the composite then needs no destructor at all ([§36.7](#sec-owned-fields); rationale [§5.29](Bezel_Design_Rationale.md#sec-destructor-body-not-on-ctor-unwind)).
 
@@ -10712,7 +10756,7 @@ end try;
 
 A retention a declaration announces is rejected instead: the deferred-activation callees ([§39.4](#sec-deferred-activation)), a borrow-bearing record's or choice's construction ([§9.7](#sec-records-and-disposal)), a `scoped` parameter ([§40.1](#sec-scoped-callback-parameters)), and an assignment through an instance property of a class or interface, which is a store, not a call (*Property stores of a borrow-carrying value*, [§39.1](#sec-borrow-lifetime-rules)): `holder.Item := new Item();` is rejected unless `Item`'s setter is declared `set(owned)`.
 
-The rule is uniform across the source of the temporary: a user method declared `owned` and the standard-library materializers — themselves declared `owned`: `ToArray(): owned Array<T>`, `Sorted()`, `Reversed()`, `ToSet(): owned Set<T>`, `ToDictionary(...): owned Dictionary<K, V>` ([§5.11](Bezel_Design_Rationale.md#sec-owning-collections); these own the container, borrowing the elements) — are treated identically, so an unbound materializer result in a chain (`items.Where(p).ToArray().Length`) is reclaimed at end-of-statement by the same rule. The `owned` return qualifier is the single signal that drives the reclaim; there is no special-cased list of method names.
+The rule is uniform across the source of the temporary: a user method declared `owned` and the standard-library materializers — themselves declared `owned`: `ToArray(): owned Array<T>`, `Sorted()`, `Reversed()`, `ToSet(): owned Set<T>`, `ToDictionary(...): owned Dictionary<K, V>` ([§5.11](Bezel_Design_Rationale.md#sec-owning-collections); these own the container, borrowing the elements) — are treated identically, so an unbound materializer result in a chain (`items.Where(p).ToArray().Count`) is reclaimed at end-of-statement by the same rule. The `owned` return qualifier is the single signal that drives the reclaim; there is no special-cased list of method names.
 
 <a id="sec-choosing-a-disposal-form"></a>
 ### 37.7 Choosing a disposal form (recap)
@@ -11038,13 +11082,7 @@ public static method NewBuffer(size: int): owned Array<byte>
 end NewBuffer;
 ```
 
-The owned-field assignment in `TakeOwnership` drop-on-overwrites the displaced value ([§38.3](#sec-reassigning-owned-fields)): a replacement method needs no explicit dispose-first step — the assignment alone suffices:
-
-```bezel
-public method ReplaceResource(owned resource: Stream)
-  _resource := resource;   // previous _resource disposed here, implicitly (§38.3)
-end ReplaceResource;
-```
+The owned-field assignment in `TakeOwnership` drop-on-overwrites the displaced value ([§38.3](#sec-reassigning-owned-fields)): a replacement method needs no explicit dispose-first step — the assignment alone suffices.
 
 Moving an owned field's contents out of the field uses the `move` expression form ([§38.4](#sec-the-move-expression); [K9.1](#sec-kernel-k9)–[K9.2](#sec-kernel-k9): the replacing `move` stores a replacement in the step that takes, so the field is never left empty). The pattern for "atomically take this field's contents and return them as owned" is:
 
@@ -11166,7 +11204,7 @@ The cascade therefore meets live values and nulls only, at every level of the hi
 
 ```bezel
 public method TransferToHelper()
-  TakeOwnership(move _resource with new FileStream(_path, FileMode.Open));   // owned argument; the field is never empty
+  Archive(move _resource with new FileStream(_path, FileMode.Open));   // `Archive` takes an owned `Stream`; the field is never empty
 end TransferToHelper;
 ```
 
@@ -13676,7 +13714,9 @@ This appendix consolidates the invariants the compiler enforces. It is a checkli
 - A type's `Object`-slot `Equals`, in either spelling, requires the slot's `GetHashCode()` beside it — an `Equals` that fills no slot, an `override` of a user base's `Equals(a: K, b: K)` included, obliges nothing — on a value kind either spelling being the slot's, except on a choice owning at every instantiation ([§8.3](#sec-equals-and-gethashcode)). The slot's parameter declares no default value, on a class or a value kind ([§8.3](#sec-equals-and-gethashcode)). A class's `Equals` taking the class's own type, `C` or `C?`, is the `Object` slot's second spelling, virtual, written with or without `override`: a class declares the slot in one spelling, not both, and the own-typed spelling requires `override GetHashCode()` declared by the class itself, as an `Equals` override does ([§8.3](#sec-equals-and-gethashcode), [§12.2](#sec-hiding-is-not-allowed)). A class or interface type at which `a.Equals(b)` over two operands of that type is [§22.6](#sec-overloading)'s ambiguity — as a class declaring `Equals(other: I)` for an interface it implements but no `Equals` at its own type — is not hashable, and a first-kind equality use through a type parameter at it rejects the instantiation ([§3.6](#sec-derived-type-properties), [§9.2](#sec-equality-through-a-type-parameter)). A value kind's `Equals` — a record's, an enum's or a choice's — is the one taking its own type, the one member that fills its `Object` slot; an `Equals` taking `Object?` or `Object` is rejected on every value kind, `override` or plain ([§9.2](#sec-record-dispatch-modifiers), [§10.5](#sec-restrictions), [§35.2](#sec-choice-members)).
 - A class with one or more `abstract` members must itself be `abstract` (or `closed`, [§11.7](#sec-static-classes)).
 - An abstract or `closed` class cannot be instantiated with `new`.
-- Member hiding is forbidden: a derived class cannot reuse the name of an inherited member visible at its declaration site unless overriding a virtual member ([§12.2](#sec-hiding-is-not-allowed) — an invisible base member (`private`, or cross-module `internal`) does not block the name; the two are then distinct members with no override or overload relationship). `Object`'s three virtual members block only their own signature: a class may declare a non-`override` instance `Equals`, `GetHashCode` or `ToString` at another parameter list, which overloads the inherited member within the class ([§12.2](#sec-hiding-is-not-allowed)). `GetType` and `ReferenceEquals` block on a class as every inherited member does, are reserved at every member kind on every value kind ([§9.2](#sec-record-dispatch-modifiers)), and are declared by no interface ([§11.2](#sec-interface-declaration)). A `Serialize` or `Deserialize` synthesized for the derived class's own serialization conformance is exempt; one it hand-writes where a base's member of that name is synthesized is not ([§9.8](#sec-serialization-synthesis)).
+- An `abstract` or `closed` class has every member of each interface it lists: inherited, implemented, supplied by the compiler, or declared `public abstract` ([§11.2](#sec-interface-declaration), [§12.5](#sec-abstract-classes-and-members)).
+- A member implements only an interface member of its own kind, a method a method, a property a property and an indexer an indexer; and on a class it is marked `override` only where it also overrides a virtual member of a base class ([§11.2](#sec-interface-declaration)).
+- Member hiding is forbidden: a derived class cannot reuse the name of an inherited member visible at its declaration site unless overriding a virtual member ([§12.2](#sec-hiding-is-not-allowed) — an invisible base member (a `private` one, except where [§11.6](#sec-nested-types) makes it visible, or a cross-module `internal` one) does not block the name; the two are then distinct members with no override or overload relationship). `Object`'s three virtual members block only their own signature: a class may declare a non-`override` instance `Equals`, `GetHashCode` or `ToString` at another parameter list, which overloads the inherited member within the class ([§12.2](#sec-hiding-is-not-allowed)). `GetType` and `ReferenceEquals` block on a class as every inherited member does, are reserved at every member kind on every value kind ([§9.2](#sec-record-dispatch-modifiers)), and are declared by no interface ([§11.2](#sec-interface-declaration)). A `Serialize` or `Deserialize` synthesized for the derived class's own serialization conformance is exempt; one it hand-writes where a base's member of that name is synthesized is not ([§9.8](#sec-serialization-synthesis)).
 - An override matches exactly one virtual member of the base as substituted at the derived class's base clause — where it matches one exactly and others only by the widening below, the exact one — and must match that member's visibility, return type, parameter types, and parameter modifiers (`ref`, `out`, `owned`, `scoped`) exactly, except that a by-value parameter (not `ref`, `out` or `out owned`) may widen `T` to `T?` ([§12.1](#sec-members-are-non-virtual-by-default) — the same contravariant allowance as interface implementations); the widening is monotone down the override chain. An override, and a member implementing an interface member, declares as many type parameters of its own as the declaration it matches, the two lists corresponding by position, not by name ([§11.2](#sec-interface-declaration), [§12.1](#sec-members-are-non-virtual-by-default)).
 - An override of a property or an indexer declares the accessors of the overridden member that its declaration can see, and no others, each with the same visibility and the same setter form (`set` or `set(owned)`); a short-form `abstract` property or indexer has a `get` and a `set` unless it is `readonly` ([§12.1](#sec-members-are-non-virtual-by-default), [§12.5](#sec-abstract-classes-and-members)). A `base` access to an `abstract` member is a compile error ([§12.3](#sec-base-member)).
 - An inheritance cycle is rejected: no type may, directly or transitively, list itself among its base classes or extended interfaces ([§12.10](#sec-inheritance-cycles)).
@@ -14103,7 +14143,7 @@ Signature and type-level deltas — the facts [§2.8.2](#sec-artifact-interface)
 | a method of a non-sealed class becomes `async` or an iterator method | preserving; breaking where a derived class satisfies with it an interface member whose clauses it may not inherit | The error is at the derived class ([§22.16](#sec-contract-scope)). |
 | default value added to a trailing parameter | widening | New legal call shapes; existing calls unchanged ([§22.6](#sec-overloading)'s tie-break). |
 | default value changed or removed | breaking | Omitting call sites change meaning, or stop compiling ([§22.5](#sec-optional-parameters-and-named-arguments)). |
-| generic constraint removed; variance added (`in`/`out` where invariant) | widening | More instantiations and assignments admitted ([§12.9](#sec-variance)). |
+| generic constraint removed; variance added (`in`/`out` where invariant) | widening | More instantiations and assignments admitted ([§12.9](#sec-variance)). Where variance is added, a type test against the interface can succeed where it failed before ([§12.7](#sec-type-tests-is-is-not-as)). |
 | generic constraint added; variance removed or flipped | breaking | |
 | a member's `abstract`, `virtual` or `sealed override` modifier changed — `virtual` or `abstract` added, `virtual` made `abstract`, `virtual` or `abstract` dropped, `override` made `sealed override` | breaking | `virtual` or `abstract` added: a constructor of a non-sealed derived class in another module that calls the member on `this` stops compiling ([§22.7](#sec-observing-this-during-construction) rule 2), and `abstract` also obliges every concrete derived class to override it and forbids `new` on its class ([§12.5](#sec-abstract-classes-and-members)). Dropped or sealed: every override of it in another module stops compiling ([§12.1](#sec-members-are-non-virtual-by-default)). The reverse moves — `abstract` made `virtual` (a body supplied), `sealed override` made `override` — are widening: overriding becomes optional or open, and no use is lost. |
 | a public generic method becomes a dispatched generic method ([§14.2](#sec-dispatched-generic-methods)) — `virtual`, `abstract` or `override` added to it, or it comes to implement an interface method of its type | breaking, unless every one of its type parameters' constraint sets already admits neither a move-only value type nor an inline array (`where T: class`, a class bound) | A call at such a type argument, conforming before, is rejected wherever §14.2 *No move-only or inline-array substitution* reaches it — for a base-class method made an inherited witness, through the interface and on a receiver typed at the conforming class or a class deriving from it, a call on a receiver typed at the base class staying an ordinary generic call, whichever delta made the method dispatched — an implemented interface added (widening, below) included, the whole-artifact verdict being the maximum. Its requirement summary over its own type parameters becomes its constraint set (*Dispatched generic methods* below): a requirement its body still places on one is a compile error in the edited module, and a constraint added to discharge it is classified by the constraint row. |
