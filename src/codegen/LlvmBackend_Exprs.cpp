@@ -18189,11 +18189,17 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         // nullable decimal operand there is still a `{i8, %bz.decimal}` and
         // #663's skip stands unchanged; a §7.4-narrowed arithmetic operand has
         // been unwrapped and must NOT skip.
+        // fix #11127 (§14.1): a `T?` at T = decimal is that box too, and the
+        // substitution above returns `decimal` without the `?`.
+        auto nullableDecimal = [&](const ast::Expr* e, const sema::TypeRef* ty,
+                                   bool unwrapped) {
+            return ty && ty->kind == sema::TypeRef::Kind::Primitive &&
+                   ty->primitive == P::Decimal && !unwrapped &&
+                   (ty->nullable || ctx_.exprType(*e)->nullable);
+        };
         bool eitherNullableDecimal =
-            (lTy && lTy->kind == sema::TypeRef::Kind::Primitive &&
-             lTy->primitive == P::Decimal && lTy->nullable && !lUnwrapped) ||
-            (rTy && rTy->kind == sema::TypeRef::Kind::Primitive &&
-             rTy->primitive == P::Decimal && rTy->nullable && !rUnwrapped);
+            nullableDecimal(bin.left.get(), lTy, lUnwrapped) ||
+            nullableDecimal(bin.right.get(), rTy, rUnwrapped);
         if (!eitherNullableDecimal && (lDec || rDec || resDec)) {
             llvm::StructType* dst = runtimeTypes_.decimalStructType();
             // Helper: promote value to decimal struct (alloca + runtime call).
