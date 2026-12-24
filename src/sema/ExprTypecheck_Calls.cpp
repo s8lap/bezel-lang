@@ -30,6 +30,9 @@
 #include "sema/OpenTypeBound.hpp"  // fix-forward #10112: the OPEN-bound §14.2 conformance walk
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 overload table (name + arity + where)
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation (shared with Resolver)
+#include "sema/TaskFamilySlot.hpp"  // fix #11099: §36.6's `Task`-family bare-parameter
+                                    // function slot exclusion — the ONE predicate the
+                                    // method-call and the type-instantiation sites share
 #include "sema/TypeResolution.hpp"  // typeRefEqual, overrideParamTypeMatches
 #include "sema/TypeBoundConformance.hpp"  // fix #10125: the §14.2 bound-adherence
                                           // predicates shared with the naming site
@@ -18641,6 +18644,71 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     }
                 }
             };
+        // fix #11099 (§36.6 *`Task`-family substitutions are excluded from
+        // bare-parameter function slots* / §3.6 rule 2, v0.376): the
+        // per-instantiation refusal for a generic METHOD whose type argument
+        // makes a parameter's function type carry a `Task`-family return
+        // slot.
+        //
+        // §36.6: "a member whose declared type or signature contains,
+        // anywhere within a parameter's declared type, a function type whose
+        // return slot is a bare type parameter is inadmissible at an
+        // instantiation substituting a `Task`-family type (`Task`/`Task<T>`/
+        // `OwningTask<T>`) for that parameter — rejected at the
+        // instantiation under §3.6 rules 2/4's per-instantiation pattern,
+        // the diagnostic naming the instantiation and the sound spellings".
+        //
+        // §3.6 rule 2 places a generic METHOD's own parameter's use "at each
+        // instantiation of the method, a call at explicit or inferred type
+        // arguments or a method-reference formation at its type arguments
+        // (§27.6) among them" — so the site is the CALL, and the
+        // substitution is the call's type arguments (explicit OR inferred).
+        // This lambda is the method-call half of that rule; the generic
+        // TYPE half is `Resolver::checkTaskFamilyBareParameterSlots` (the
+        // instantiation site), and the QUESTION is asked by ONE predicate
+        // (`sema::taskFamilyBareParameterSlot`, sema/TaskFamilySlot.hpp) so
+        // the two sites cannot disagree.
+        auto checkTaskFamilyBareParameterSlot =
+            [&](const std::unordered_map<std::string_view,
+                                         TypeRef*>& subst) {
+                if (subst.empty()) return;
+                // fix #4624's both-sources param walk — the SAME accessors
+                // `checkAsyncInstantiationBorrowBearing` above reads: a
+                // LOCAL method's parameter type is its `ast::Type` node
+                // (resolved here), an IMPORTED one carries no AST and its
+                // already-resolved TypeRef rides the loader's side table.
+                std::size_t pCount = formalParamCount(*ms);
+                for (std::size_t pi = 0; pi < pCount; ++pi) {
+                    const ast::Type* pNode = formalParamDeclType(*ms, pi);
+                    const TypeRef* declTyC =
+                        pNode ? ctx_.resolvedType(*pNode)
+                              : formalParamResolvedType(*ms, pi);
+                    if (!declTyC) continue;
+                    TaskFamilySlotVerdict v =
+                        taskFamilyBareParameterSlot(declTyC, subst);
+                    if (!v.rejected) continue;
+                    // The instantiation's own name: the method's name and
+                    // the type argument it was given (§36.6 asks the
+                    // diagnostic to name the instantiation).
+                    std::string instName(ms->name);
+                    instName += "<";
+                    bool first = true;
+                    for (const auto& [pname, parg] : subst) {
+                        if (!parg) continue;
+                        if (!first) instName += ", ";
+                        first = false;
+                        instName += std::string(pname);
+                        instName += "=";
+                        instName += spellTypeRefWithArgs(parg);
+                    }
+                    instName += ">";
+                    ctx_.diagnostics().report(
+                        Severity::Error, ce.span.begin,
+                        taskFamilyBareParameterSlotMessage(
+                            instName, std::string(ms->name),
+                            std::string(formalParamName(*ms, pi)), v));
+                }
+            };
         if (md && md->returnType) {
             if (auto* rt = ctx_.resolvedType(*md->returnType)) {
                 // per §11.8's strategy latitude (this implementation monomorphizes; proposal 0103 records the choice): a method whose
@@ -18855,6 +18923,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // §30.1 / #1595: re-check async borrow-bearing
                         // signature rules against the EXPLICIT type args.
                         checkAsyncInstantiationBorrowBearing(explicitSubst);
+                        // §36.6 (fix #11099): the `Task`-family bare-
+                        // parameter function slot refusal at THIS
+                        // instantiation (the type arguments this call
+                        // binds).
+                        checkTaskFamilyBareParameterSlot(explicitSubst);
                         // Apply substitution: substituteReturnType handles
                         // both bare-param returns (e.g. `T` → concrete T)
                         // and compound returns (e.g. `Array<T>` → `Array<int>`).
@@ -19157,6 +19230,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         // args (only when no explicit type args were given —
                         // the explicit-args check above already ran).
                         checkAsyncInstantiationBorrowBearing(argSubst);
+                        // §36.6 (fix #11099): the `Task`-family bare-
+                        // parameter function slot refusal at THIS
+                        // instantiation (the type arguments this call
+                        // binds).
+                        checkTaskFamilyBareParameterSlot(argSubst);
                     }
                     // Apply substitution to the (possibly compound) return type.
                     if (!argSubst.empty())
@@ -19682,6 +19760,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     }
                     checkMethodGenericConstraints(explicitSubst);
                     checkAsyncInstantiationBorrowBearing(explicitSubst);
+                    // §36.6 (fix #11099): the `Task`-family bare-
+                    // parameter function slot refusal at THIS
+                    // instantiation (the type arguments this call
+                    // binds).
+                    checkTaskFamilyBareParameterSlot(explicitSubst);
                 } else {
                     // fix #5282 (§14.2 / §14.5, v0.313): #5162 above wired
                     // only the EXPLICIT type-argument-list half of the
@@ -19815,6 +19898,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                     if (!argSubst.empty()) {
                         checkMethodGenericConstraints(argSubst, true);
                         checkAsyncInstantiationBorrowBearing(argSubst);
+                        // §36.6 (fix #11099): the `Task`-family bare-
+                        // parameter function slot refusal at THIS
+                        // instantiation (the type arguments this call
+                        // binds).
+                        checkTaskFamilyBareParameterSlot(argSubst);
                     }
                     // fix #9956 (§14.5 phase 1 + §22.6, v0.361): the same
                     // publication the non-void arm makes above — a call to a
@@ -20088,6 +20176,11 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                             callTy = substituteReturnType(rt, argSubst);
                             checkMethodGenericConstraints(argSubst, true);
                             checkAsyncInstantiationBorrowBearing(argSubst);
+                            // §36.6 (fix #11099): the `Task`-family bare-
+                            // parameter function slot refusal at THIS
+                            // instantiation (the type arguments this call
+                            // binds).
+                            checkTaskFamilyBareParameterSlot(argSubst);
                             // fix #10807 (§14.5 phase 1, §22.6 step 3,
                             // §2.8.2 clause 1, v0.363): publish the IMPORTED
                             // channel's INFERRED type-argument binding, the
@@ -20197,6 +20290,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 substituteReturnType(rt, explicitSubstImported);
                             checkMethodGenericConstraints(explicitSubstImported);
                             checkAsyncInstantiationBorrowBearing(
+                                explicitSubstImported);
+                            // §36.6 (fix #11099): the `Task`-family bare-
+                            // parameter function slot refusal at THIS
+                            // instantiation (the type arguments this call
+                            // binds).
+                            checkTaskFamilyBareParameterSlot(
                                 explicitSubstImported);
                         }
                     }

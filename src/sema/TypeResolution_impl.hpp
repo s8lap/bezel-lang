@@ -922,6 +922,17 @@ private:
     // at the instantiation site per §3.6 rule 2.
     void checkOwningElementInstantiations();
 
+    // §36.6 *`Task`-family substitutions are excluded from bare-parameter
+    // function slots* / §3.6 rule 2 (fix #11099): the generic-TYPE half of
+    // the rule, at the INSTANTIATION site.  Walks the recorded instantiations
+    // of every generic type and refuses the one whose member parameter
+    // carries a function type whose return slot is a bare type parameter the
+    // instantiation binds to a `Task`-family type.  The generic-METHOD half
+    // (the call site) asks the SAME predicate — `sema::taskFamilyBare-
+    // ParameterSlot`, sema/TaskFamilySlot.hpp — so the two sites cannot
+    // disagree.
+    void checkTaskFamilyBareParameterSlots();
+
     // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the recorder for the
     // `FrozenArray<T>` element-type restriction.
     //

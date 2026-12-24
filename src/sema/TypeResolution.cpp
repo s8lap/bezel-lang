@@ -819,6 +819,16 @@ void Resolver::run(const ast::SourceFile& src) {
     // each instantiation of the enclosing generic binds (runs after all member
     // types are resolved, so every instantiation has been recorded).
     checkOwningElementInstantiations();
+    // §36.6 *`Task`-family substitutions are excluded from bare-parameter
+    // function slots* / §3.6 rule 2 (fix #11099): the generic-TYPE half of
+    // the rule, at the INSTANTIATION site — a generic type whose member
+    // parameter carries a function type whose return slot is a bare type
+    // parameter is inadmissible at an instantiation binding that parameter to
+    // a `Task`-family type (§3.6 rule 2: "checked at every site that names
+    // it whether or not the program reaches that member").  Runs after
+    // checkOwningElementInstantiations for the same reason: every
+    // instantiation site has been recorded by now.
+    checkTaskFamilyBareParameterSlots();
     // §32.12 clause 1 / §3.6 rule 2 (v0.370): the `Ptr<T>` pointee gate at
     // EVERY `Ptr<T>` instantiation site. The sites are recorded while the
     // types are resolved and DECIDED here, after every member type is

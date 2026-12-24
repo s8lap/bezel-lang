@@ -20,6 +20,9 @@
 #include "sema/Sendability.hpp"  // isSendableType — §30.14 sendability computation
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeSpelling.hpp"  // fix #9052: spellTypeRefWithArgs (§14.2 bound spelling)
+#include "sema/TaskFamilySlot.hpp"  // fix #11099: §36.6's `Task`-family bare-parameter
+                                   // function slot exclusion — the ONE predicate the
+                                   // instantiation site and the method-call site share
 #include "sema/TypeBoundConformance.hpp"  // fix #10125: the §14.2 bound-adherence
                                          // predicates shared with the call site
 #include "sema/TypeResolution.hpp"
@@ -7121,6 +7124,104 @@ void Resolver::checkAtomicElementSites() {
                 continue;
             if (!reportedInstantiations.insert(inst.siteKey).second) continue;
             reportAtomicElementRejected(ctx_, inst.loc, s.family, substituted);
+        }
+    }
+}
+
+// fix #11099 (§36.6 *`Task`-family substitutions are excluded from
+// bare-parameter function slots* / §3.6 rule 2, v0.376) — the generic-TYPE
+// half of the rule, at the INSTANTIATION site.
+//
+// §36.6: "a member whose declared type or signature contains, anywhere
+// within a parameter's declared type, a function type whose return slot is a
+// bare type parameter is inadmissible at an instantiation substituting a
+// `Task`-family type (`Task`/`Task<T>`/`OwningTask<T>`) for that parameter —
+// rejected at the instantiation under §3.6 rules 2/4's per-instantiation
+// pattern, the diagnostic naming the instantiation and the sound spellings".
+//
+// §3.6 rule 2 puts the site HERE for a generic TYPE's own parameter: "A use
+// of a generic type's parameter, in any member body, accessor, constructor,
+// initializer or destructor the program declares for the type, is therefore a
+// requirement of the constructed type, checked at every site that names it
+// whether or not the program reaches that member". So the member is never
+// called in the offending program and the instantiation is still refused —
+// which is why this pass walks the TYPE's member list rather than the
+// call sites.
+//
+// THE PREDICATE IS SHARED with the generic-METHOD half (the call site,
+// ExprTypecheck_Calls.cpp's `checkTaskFamilyBareParameterSlot`):
+// `sema::taskFamilyBareParameterSlot` (sema/TaskFamilySlot.hpp) asks the
+// one question — "does this member parameter's declared type carry a
+// function type whose return slot is a bare type parameter that this
+// instantiation binds to a `Task`-family type?" — so the two sites cannot
+// disagree.
+//
+// MEASURED on the base (r30-c1 @ d74ba724b): `class S<T>` with
+// `method Run(f: () -> T): T` compiled clean at `new S<Task<int>>()`, with
+// no diagnostic at any severity.
+void Resolver::checkTaskFamilyBareParameterSlots() {
+    if (instantiations_.empty()) return;
+    // One diagnostic per (instantiation site, member, parameter) — the same
+    // key shape checkOwningElementInstantiations uses.
+    std::set<std::tuple<const void*, std::string_view, std::string_view>>
+        reported;
+    for (const GenericInstantiation& inst : instantiations_) {
+        if (!inst.type) continue;
+        if (inst.type->genericParams.empty()) continue;
+        // The TYPE's own substitution: its type-parameter names -> the type
+        // arguments this instantiation binds them to.
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        for (std::size_t i = 0; i < inst.type->genericParams.size() &&
+             i < inst.argRefs.size(); ++i) {
+            Symbol* gp = inst.type->genericParams[i];
+            if (!gp || gp->name.empty() || !inst.argRefs[i]) continue;
+            subst[gp->name] = inst.argRefs[i];
+        }
+        if (subst.empty()) continue;
+        for (const Symbol* mem : inst.type->members) {
+            const MethodSymbol* ms = dynamic_cast<const MethodSymbol*>(mem);
+            if (!ms) continue;
+            // A generic METHOD's own type parameter SHADOWS the type's (the
+            // fix #2742 guard): `class C<T>` with `method M<T>(f: () -> T)`
+            // — that `T` is the METHOD's, and the method's bindings are the
+            // CALL site's business (the sibling half of this rule), not the
+            // class instantiation's. So the method's own names leave the
+            // class's substitution.
+            std::unordered_map<std::string_view, TypeRef*> memberSubst = subst;
+            for (const Symbol* gp : ms->genericParams)
+                if (gp && !gp->name.empty()) memberSubst.erase(gp->name);
+            if (memberSubst.empty()) continue;
+            std::size_t pCount = formalParamCount(*ms);
+            for (std::size_t pi = 0; pi < pCount; ++pi) {
+                // Both sources, in the house's order: a LOCAL method's
+                // parameter type is its `ast::Type` node (resolved here); an
+                // IMPORTED one carries no AST and its already-resolved
+                // TypeRef rides the loader's side table.
+                const ast::Type* pNode = formalParamDeclType(*ms, pi);
+                const TypeRef* declTy = pNode ? ctx_.resolvedType(*pNode)
+                                              : formalParamResolvedType(*ms, pi);
+                if (!declTy) continue;
+                TaskFamilySlotVerdict v =
+                    taskFamilyBareParameterSlot(declTy, memberSubst);
+                if (!v.rejected) continue;
+                std::string_view pName = formalParamName(*ms, pi);
+                if (!reported.insert({inst.siteKey, ms->name, pName}).second)
+                    continue;
+                // The instantiation's own name — §36.6 asks the diagnostic
+                // to name it.
+                std::string instName(inst.type->name);
+                instName += "<";
+                for (std::size_t i = 0; i < inst.argRefs.size(); ++i) {
+                    if (i) instName += ", ";
+                    instName += spellTypeRefWithArgs(inst.argRefs[i]);
+                }
+                instName += ">";
+                ctx_.diagnostics().report(
+                    Severity::Error, inst.loc,
+                    taskFamilyBareParameterSlotMessage(
+                        instName, std::string(ms->name), std::string(pName),
+                        v));
+            }
         }
     }
 }
