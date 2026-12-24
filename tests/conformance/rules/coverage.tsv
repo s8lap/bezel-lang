@@ -30,7 +30,7 @@ spec	3.5	Operators on primitive types	4	1	4	2	0	2	0	0	covered
 spec	3.6	Derived type properties	7	16	36	2	0	15	0	19	covered
 spec	4	Built-in Types	0	0	0	0	0	0	0	0	n/a
 spec	4.1	bool	0	0	9	1	0	6	0	2	covered
-spec	4.2	Integer types	3	0	9	1	0	4	0	4	covered
+spec	4.2	Integer types	3	0	13	1	0	6	0	6	covered
 spec	4.3	Floating-point types	2	0	4	1	0	1	0	2	covered
 spec	4.3.1	Equality semantics for floating-point types	0	0	3	0	0	0	0	3	covered
 spec	4.4	decimal	1	0	3	0	0	0	0	3	covered
@@ -39,7 +39,7 @@ spec	4.6	string	4	1	53	2	0	8	0	43	covered
 spec	4.7	The unit type	0	0	1	1	0	0	0	0	covered
 spec	4.8	FFI-only primitive types	0	0	1	1	0	0	0	0	covered
 spec	5	Type Conversions	0	0	0	0	0	0	0	0	n/a
-spec	5.1	Implicit conversions	4	5	221	26	0	118	0	77	covered
+spec	5.1	Implicit conversions	4	5	233	26	0	121	0	86	covered
 spec	5.2	Explicit conversions	9	1	14	0	0	4	0	10	covered
 spec	5.3	Nullable casts	3	1	6	0	0	1	0	5	covered
 spec	5.4	Enum casts	6	3	8	0	0	1	0	7	covered
@@ -72,13 +72,13 @@ spec	8.6	Boxing	5	4	49	0	0	8	0	41	covered
 spec	8.7	Dispose is not on Object	0	2	13	0	0	7	0	6	covered
 spec	9	Records	0	0	4	0	0	0	0	4	covered
 spec	9.1	Positional records	1	0	9	2	0	3	0	4	covered
-spec	9.2	Body records	17	7	48	0	0	17	0	31	covered
+spec	9.2	Body records	17	7	53	0	0	17	0	36	covered
 spec	9.3	Combined form	7	1	14	0	0	5	0	9	covered
 spec	9.4	Mutability	9	4	114	2	0	32	0	80	covered
 spec	9.5	Non-destructive update: with	6	2	39	1	0	12	0	26	covered
 spec	9.6	Records and inheritance	1	1	4	1	0	2	0	1	covered
 spec	9.7	Records and disposal	20	8	125	13	0	33	0	79	covered
-spec	9.8	Serialization synthesis	41	8	65	7	0	19	0	39	covered
+spec	9.8	Serialization synthesis	41	8	75	7	0	26	0	42	covered
 spec	9.9	Constructor-only records	4	3	8	3	0	4	0	1	covered
 spec	10	Enums	0	0	0	0	0	0	0	0	n/a
 spec	10.1	Basic syntax	0	0	1	0	0	0	0	1	covered
@@ -123,13 +123,13 @@ spec	14.4	owned and generic type arguments	2	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	180	0	0	73	0	107	covered
 spec	14.6	Recursive instantiation	4	1	10	1	0	5	0	4	covered
 spec	15	Arrays	0	0	0	0	0	0	0	0	n/a
-spec	15.1	Inline arrays	12	4	30	0	0	20	0	10	covered
+spec	15.1	Inline arrays	12	4	33	0	0	22	0	11	covered
 spec	15.1.1	Owning inline arrays	3	1	8	0	0	2	0	6	covered
 spec	15.1.2	Members and operations	7	3	2	0	0	1	0	1	covered
 spec	15.1.3	FFI	2	0	1	1	0	0	0	0	covered
 spec	15.2	Heap arrays	0	0	2	0	0	0	0	2	covered
 spec	15.3	Move-only value types	21	9	73	2	0	33	0	38	covered
-spec	15.4	Collection literals	12	2	102	1	0	39	0	62	covered
+spec	15.4	Collection literals	12	2	104	1	0	40	0	63	covered
 spec	15.4.1	The user-defined sequence-literal protocol	8	0	11	0	0	3	0	8	covered
 spec	15.5	Length and Count	0	0	1	0	0	0	0	1	covered
 spec	15.6	Slicing	1	0	3	0	0	2	0	1	covered
@@ -144,11 +144,11 @@ spec	17	Expressions and Operators	0	0	0	0	0	0	0	0	n/a
 spec	17.1	Precedence	0	1	5	0	0	0	0	5	covered
 spec	17.2	Notes on operators	7	1	11	4	0	4	0	3	covered
 spec	17.3	The = and <> operators	2	0	3	1	0	1	0	1	covered
-spec	17.4	The is, is not, and as operators	3	0	24	0	0	4	0	20	covered
+spec	17.4	The is, is not, and as operators	3	0	25	0	0	4	0	21	covered
 spec	17.5	The in operator	5	1	53	0	0	19	0	34	covered
 spec	17.6	The increment and decrement operators	6	3	20	0	0	10	0	10	covered
 spec	17.7	The new operator	3	0	18	1	0	15	1	1	covered
-spec	17.8	The null-forgiving operator !	1	0	57	1	0	12	0	44	covered
+spec	17.8	The null-forgiving operator !	1	0	58	1	0	12	0	45	covered
 spec	17.9	The nameof operator	0	0	4	0	0	1	0	3	covered
 spec	17.10	The typeof operator	2	0	4	0	0	3	0	1	covered
 spec	17.11	The default operator	8	7	43	1	0	21	0	21	covered
@@ -192,7 +192,7 @@ spec	22.2	Expression-bodied methods	1	0	21	4	1	5	1	10	covered
 spec	22.3	Parameter modifiers	10	4	156	17	0	27	0	112	covered
 spec	22.4	Inline out declarations	9	3	63	2	0	4	0	57	covered
 spec	22.5	Optional parameters and named arguments	7	1	146	0	0	47	0	99	covered
-spec	22.6	Overloading	13	7	167	2	0	63	0	102	covered
+spec	22.6	Overloading	13	7	169	2	0	64	0	103	covered
 spec	22.7	Constructors	8	4	22	2	0	6	0	14	covered
 spec	22.8	Field initializers	10	2	31	6	0	17	0	8	covered
 spec	22.9	Owned fields and exception safety	0	1	7	0	0	0	0	7	covered
@@ -238,7 +238,7 @@ spec	27.8	Type aliases	1	1	37	0	0	7	0	30	covered
 spec	28	Resource Management	1	0	9	0	1	0	0	8	covered
 spec	29	Iteration	0	0	0	0	0	0	0	0	n/a
 spec	29.1	The protocol	2	1	13	0	0	1	1	11	covered
-spec	29.2	Desugaring of for	8	3	109	0	0	10	1	98	covered
+spec	29.2	Desugaring of for	8	3	110	0	0	10	1	99	covered
 spec	29.3	Iterator methods	2	1	35	1	0	2	0	32	covered
 spec	29.4	Lazy evaluation	2	1	4	1	0	1	0	2	covered
 spec	29.5	return not allowed in iterator methods	0	0	3	1	0	2	0	0	covered
@@ -318,15 +318,15 @@ spec	36	Owned and borrowed values	1	0	0	0	0	0	0	0	covered-elsewhere
 spec	36.1	Local variables, ownership, and borrows	1	0	711	54	22	252	35	348	covered
 spec	36.2	Where the owned modifier can appear	1	2	18	9	0	6	0	3	covered
 spec	36.3	Ownership state of locals	8	3	22	0	0	12	0	10	covered
-spec	36.4	Producers	8	1	4	0	0	2	0	2	covered
+spec	36.4	Producers	8	1	5	0	0	2	0	3	covered
 spec	36.5	The announcement table	12	1	49	2	0	16	0	31	covered
 spec	36.6	Factory methods and sourceless returns	21	4	30	2	0	15	0	13	covered
 spec	36.7	Owned fields	9	1	29	8	0	10	0	11	covered
 spec	37	Disposal	0	0	0	0	0	0	0	0	n/a
 spec	37.1	The IDisposable contract	5	6	120	8	0	49	0	63	covered
 spec	37.2	The destructor	1	1	9	0	0	2	0	7	covered
-spec	37.3	Leak prevention	16	5	130	17	0	82	0	31	covered
-spec	37.4	using var	12	5	89	4	1	28	0	56	covered
+spec	37.3	Leak prevention	16	5	133	17	0	82	0	34	covered
+spec	37.4	using var	12	5	91	4	1	28	0	58	covered
 spec	37.5	Owned-local discharge requirement	1	3	50	0	0	2	0	48	covered
 spec	37.6	Unbound owned temporaries	5	3	86	0	0	6	0	80	covered
 spec	37.7	Choosing a disposal form (recap)	2	0	0	0	0	0	0	0	UNCOVERED
