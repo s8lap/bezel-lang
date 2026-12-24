@@ -8660,8 +8660,30 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
     forEachOwningLiteralSlotBinding(
         cl, targetTy,
         [&](const ast::CollectionLiteralExpr& lit, std::size_t i,
-            const ast::IdentifierExpr& id, sema::Symbol* sym) {
+            const ast::IdentifierExpr* named, sema::Symbol* sym) {
             const ast::Expr* el = lit.elements[i].get();
+            // fix #11263 (§15.4, §37.3, §17.15, v0.376): "For owning targets,
+            // the literal's element expressions must produce owned values".
+            // An element the slot does not consume below and that is a borrow
+            // by its form, a binding atom whose body names an owned binding
+            // included, is a borrow stored into an owning-collection slot.
+            // The position was not examined before, so it asks for a proven
+            // loan.
+            if (!(named && owningLiteralSlotConsumesBinding(sym)) &&
+                isBorrowableOwnedSinkType(ctx_.exprType(*el)) &&
+                ownedLocationSourceIsBorrow(*el, LoanProof::Proven)) {
+                reportOnce(
+                    Severity::Error, el->span.begin,
+                    "a borrow cannot be stored into a slot of an owning "
+                    "collection literal: the collection disposes each element "
+                    "when it is disposed, but a borrow is owned elsewhere and "
+                    "its real owner disposes it too (§15.4, §37.3: store an "
+                    "owned value with `new`, `move`, an owned-returning call, "
+                    "or a named owned binding written as the element)");
+                return;
+            }
+            if (!named) return;
+            const ast::IdentifierExpr& id = *named;
             // fix #9460 (§28.3's consume table K3.1 / §28.11, v0.360): the
             // READ-AFTER-CONSUME error — the consumed binding's post-state
             // is moved-from, so a later read of it is an error until
@@ -8727,11 +8749,22 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
 void MethodOwnership::forEachOwningLiteralSlotBinding(
     const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
     const std::function<void(const ast::CollectionLiteralExpr&, std::size_t,
-                             const ast::IdentifierExpr&, sema::Symbol*)>& fn) {
-    if (!targetTy || targetTy->kind != sema::TypeRef::Kind::Named) return;
-    if (!common::isOwningPrefixedName(targetTy->headName())) return;
-    const sema::TypeRef* elementSlot = nullptr;
-    if (!targetTy->genericArgs.empty()) {
+                             const ast::IdentifierExpr*, sema::Symbol*)>& fn) {
+    if (!targetTy) return;
+    // fix #11263 (§15.1.1, v0.376): the literal of an owning inline array
+    // fills owned slots too. Its elements are handed over without their
+    // bindings: no consume of a named binding is recorded for that literal,
+    // so only the borrow refusal reads them.
+    const bool inlineOwned =
+        targetTy->kind == sema::TypeRef::Kind::InlineArray &&
+        targetTy->arrayOwned;
+    if (!inlineOwned &&
+        (targetTy->kind != sema::TypeRef::Kind::Named ||
+         !common::isOwningPrefixedName(targetTy->headName())))
+        return;
+    const sema::TypeRef* elementSlot =
+        inlineOwned ? targetTy->arrayElement : nullptr;
+    if (!inlineOwned && !targetTy->genericArgs.empty()) {
         if (cl.isDict) {
             if (targetTy->genericArgs.size() != 2) return;
             elementSlot = targetTy->genericArgs[1];
@@ -8748,11 +8781,12 @@ void MethodOwnership::forEachOwningLiteralSlotBinding(
                 forEachOwningLiteralSlotBinding(*nested, elementSlot, fn);
             continue;
         }
-        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(el);
-        if (!id) continue;
-        sema::Symbol* sym = ctx_.exprSymbol(*id);
-        if (!sym) continue;
-        fn(cl, i, *id, sym);
+        const auto* id =
+            inlineOwned ? nullptr
+                        : dynamic_cast<const ast::IdentifierExpr*>(el);
+        sema::Symbol* sym = id ? ctx_.exprSymbol(*id) : nullptr;
+        if (id && !sym) continue;
+        fn(cl, i, id, sym);
     }
 }
 
@@ -8803,8 +8837,8 @@ void MethodOwnership::recordStatementOwningLiteralConsumes(
     forEachOwningLiteralSlotBinding(
         *cl, targetTy,
         [&](const ast::CollectionLiteralExpr&, std::size_t,
-            const ast::IdentifierExpr&, sema::Symbol* sym) {
-            if (owningLiteralSlotConsumesBinding(sym))
+            const ast::IdentifierExpr* id, sema::Symbol* sym) {
+            if (id && owningLiteralSlotConsumesBinding(sym))
                 recordStatementConsumedSymbol(sym);
         });
 }
@@ -9223,7 +9257,11 @@ bool MethodOwnership::isNamedOwnedClassOrInterfaceBinding(
         // the Owned state (moved, disposed) is not a live binding to adopt.
         owned = it == states_.end() ||
                 it->second.state == OwnershipState::Owned;
-    } else if (dynamic_cast<const sema::LocalSymbol*>(sym)) {
+    } else if (const auto* fs = dynamic_cast<const sema::FieldSymbol*>(sym);
+               dynamic_cast<const sema::LocalSymbol*>(sym) ||
+               (fs && fs->posParam && fs->posParamInitRef)) {
+        // In an initializer an `owned` primary-constructor parameter is the
+        // parameter; `checkFieldInitializer` seeds it. // per §22.10, v0.375
         auto it = states_.find(sym);
         owned = it != states_.end() &&
                 it->second.state == OwnershipState::Owned;
@@ -9255,6 +9293,10 @@ const ast::IdentifierExpr* MethodOwnership::usingVarUnmarkedNamedOwnedRead(
         [&](const ast::Expr& e) -> Arm {
         if (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(&e))
             return bang->operand ? classify(*bang->operand) : Arm::Other;
+        // "A binding atom is examined by its body in the same way."
+        // // per §37.4, v0.376 (#11263)
+        if (const ast::Expr* body = common::peelBindAtomToBody(&e); body != &e)
+            return classify(*body);
         if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
             if (!isNamedOwnedClassOrInterfaceBinding(*id, fromLambdaBody))
                 return Arm::Other;
@@ -10336,6 +10378,13 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                                                     lsym->declType);
             if (producedTy)
                 recordOwningLiteralElementConsumes(*cl, producedTy);
+            // An owning inline array is no heap collection, but its literal's
+            // slots are owned as well (§15.1.1, #11263).
+            else if (lsym->declType &&
+                     lsym->declType->kind ==
+                         sema::TypeRef::Kind::InlineArray &&
+                     lsym->declType->arrayOwned)
+                recordOwningLiteralElementConsumes(*cl, lsym->declType);
         }
     }
     LocalOwnership lo;
@@ -10572,6 +10621,10 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                     msg += anon ? "delete the declaration"
                                 : "bind a view with `var` or `const`";
                 } else {
+                    // An atom's body admits no `move`. // per §37.4, v0.376
+                    if (common::peelBindAtomToBody(init) != init)
+                        msg += "put the atom's clauses before the declaration "
+                               "and ";
                     msg += "write `move " + std::string(adopted->name) +
                            "` to adopt";
                     msg += anon ? ", or delete the declaration"
@@ -12142,6 +12195,12 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             return;
         }
         // `??=` arm. Read-checks for target + value already ran above.
+        // fix #11263 (§6.6, §37.3, v0.376): an `owned` field and an owning
+        // inline-array slot refuse a borrow here as they do at `:=`.
+        if (const bool slot = targetIsOwningInlineArraySlot(*as.target);
+            slot || targetIsOwnedField(*as.target))
+            handleOwnedFieldAssignment(as, /*borrowAlreadyFlagged=*/false,
+                                       slot);
         if (const auto* id =
                 dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
             for (auto& [sym, st] : states_) {
@@ -13087,26 +13146,30 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 // half of item 1 (it must be `move`d). A call / member /
                 // indexer RHS that yields a borrow is the same rule through a
                 // different spelling (#4846) and is not widened here.
-                if (!selfRead && !moveOnlyTarget && rid &&
-                    isBorrowableOwnedSinkType(ctx_.exprType(*rid))) {
-                    sema::Symbol* rsym = ctx_.exprSymbol(*rid);
+                // A binding named as the body of a binding atom is the same
+                // unmarked read. // per §17.15, v0.376 (#11263)
+                const auto* bid = dynamic_cast<const ast::IdentifierExpr*>(
+                    lookThroughForceUnwrap(common::peelBindAtomToBody(rhs)));
+                if (!selfRead && !moveOnlyTarget && bid &&
+                    isBorrowableOwnedSinkType(ctx_.exprType(*bid))) {
+                    sema::Symbol* rsym = ctx_.exprSymbol(*bid);
                     const bool isBinding =
                         dynamic_cast<sema::LocalSymbol*>(rsym) ||
                         dynamic_cast<sema::ParameterSymbol*>(rsym);
                     bool rhsOwnedUnmarked = false;
                     if (dynamic_cast<sema::LocalSymbol*>(rsym)) {
-                        if (LocalOwnership* rst = lookupStateFor(*rid))
+                        if (LocalOwnership* rst = lookupStateFor(*bid))
                             rhsOwnedUnmarked =
                                 rst->state == OwnershipState::Owned;
                     }
                     const bool rhsBorrow =
                         isBinding && !rhsOwnedUnmarked &&
-                        ownedArgSourceIsBorrow(*rid);
+                        ownedArgSourceIsBorrow(*bid);
                     if (isBinding && (rhsBorrow || rhsOwnedUnmarked)) {
-                        report(Severity::Error, rid->span.begin,
+                        report(Severity::Error, bid->span.begin,
                                assignBorrowToOwnedLocalMessage(
                                    std::string(id->name),
-                                   std::string(rid->name), rhsOwnedUnmarked));
+                                   std::string(bid->name), rhsOwnedUnmarked));
                         // fix #8328 (§28.3 *State match on reassignment*,
                         // v0.355): the store is REJECTED, so it never happens
                         // — see the flag's own comment.
@@ -20591,12 +20654,23 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
         // (`(TaskScope) -> TaskScope`) is not an owning position, and §6.10
         // leaves borrows unrestricted.
         reportTaskScopeInOwningPosition(re, "an `owned` function-type slot");
+        // fix #11263 (§17.15, v0.376): a class- or interface-typed binding named
+        // as an atom's body is a borrow, whoever owns the binding.
+        const auto* named = dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(&re));
+        const sema::Symbol* namedSym =
+            named && &re != &returned ? ctx_.exprSymbol(*named) : nullptr;
+        const bool atomNamesBinding =
+            (dynamic_cast<const sema::LocalSymbol*>(namedSym) ||
+             dynamic_cast<const sema::ParameterSymbol*>(namedSym)) &&
+            isBorrowableOwnedSinkType(ctx_.exprType(*named));
         if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&re))
             if (un->op == "move") return;  // owned transfer, not a borrow
         if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&re))
             if (sub.isCatchBorrow(ctx_.exprSymbol(*id)))
                 return;  // its own unconditional rejection elsewhere
-        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&re)) {
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&re);
+            pb && !atomNamesBinding) {
             if (auto* pid = pb->operand ? dynamic_cast<const ast::IdentifierExpr*>(
                                               pb->operand.get())
                                         : nullptr) {
@@ -20610,6 +20684,7 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
         // A bare read of an `owned` field is a borrow; the `move` above is
         // the transfer. The holder frees the field again. // per §36.4
         bool isBorrow =
+            atomNamesBinding ||
             sub.exprIsOwnedFieldRead(*lookThroughForceUnwrap(&re)) ||
             sub.ownedArgSourceIsBorrow(re);
         if (!isBorrow) {

@@ -175,7 +175,8 @@ BEZEL_TEST(using_var_producerstate_funnel_2072, var_bind_atom_borrow_body_dispos
 BEZEL_TEST(using_var_producerstate_funnel_2072, using_var_bind_atom_borrow_body_pins_spec_28_10) {
     expectDisposedOnce(
         "class P public static method Main(): int "
-        "  do using var src := new R(); using var x := (var q := 1; src); var p := x.Ping(); end; "
+        // The body names a borrow: §37.4 (v0.376) refuses the owned `src` there (#11263).
+        "  do using var src := new R(); var b := src; using var x := (var q := 1; b); var p := x.Ping(); end; "
         "  return R.live; "                       // 0 — src disposes once, x PINS (no adoption)
         "end Main; end P;");
 }

@@ -5676,13 +5676,14 @@ private:
         const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy);
     // fix #9460 / fix #9687 (§28.3's consume table K3.1 / §15.4 / §28.11,
     // v0.360): the WALK over a literal TREE's owning-family element slots —
-    // each bare-identifier element with a resolved symbol, with its literal
-    // and index. Shared by the consume record above and the same-statement
+    // each element with its literal and index, and for a bare-identifier
+    // element its node and resolved symbol (both null for any other element,
+    // fix #11263). Shared by the consume record above and the same-statement
     // capture scan, so the two cannot disagree. Definition: Ownership.cpp.
     void forEachOwningLiteralSlotBinding(
         const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
         const std::function<void(const ast::CollectionLiteralExpr&,
-                                 std::size_t, const ast::IdentifierExpr&,
+                                 std::size_t, const ast::IdentifierExpr*,
                                  sema::Symbol*)>& fn);
     // fix #9460 / fix #9687 (§28.3's consume table K3.1, v0.360): the
     // ELIGIBILITY half — an `owned` parameter or a plain-`var` tracked owned
@@ -7137,7 +7138,18 @@ private:
     // classify (e.g. `this`, an unresolved symbol, a non-`owned` field) is
     // conservatively treated as NOT a borrow, so it is never falsely rejected.
     // // per §28.8, §28.3, §28.8.1
-    bool ownedArgSourceIsBorrow(const ast::Expr& argValue);
+    //
+    // `proof` says what a Borrowed STATE that nothing proves a loan counts as.
+    // `producerState` answers Borrowed for every producer it cannot classify,
+    // so a local bound from one, and a `??` over two such calls, are in that
+    // state without being borrows. `AsRecorded` takes the state as it stands:
+    // what every position asked before #11263. `Proven` answers true only
+    // where the form itself is a borrow by the producers table; a position
+    // that newly refuses asks this, so it refuses no value that may be owned.
+    // // per §36.4, v0.376
+    enum class LoanProof { AsRecorded, Proven };
+    bool ownedArgSourceIsBorrow(const ast::Expr& argValue,
+                                LoanProof proof = LoanProof::AsRecorded);
 
     // fix #9550 (§28.3.4 *Producers*, the "Any **call**" row; §28.3.5 *The
     // announcement table* row 4; §28.6; v0.360): true when `e` is a CALL whose
@@ -7161,13 +7173,15 @@ private:
     // the issues they name) — this predicate is consulted at the owned-LOCATION
     // stores (`ownedLocationSourceIsBorrow`) and, since fix #9683, at the
     // `owned`-PARAMETER sinks (`checkOwnedArgOtherBorrow`).
-    bool callResultIsAnnouncedBorrow(const ast::Expr& e);
+    bool callResultIsAnnouncedBorrow(const ast::Expr& e,
+                                     LoanProof proof = LoanProof::AsRecorded);
     // §28.6 (v0.360): "A **borrow** stored into an owned location — an
     // `owned` field, an owning-collection slot … — is an **error**". The
     // classifier for a store into an `owned` field (declaration initializer
     // or assignment) or an owning inline-array slot: `ownedArgSourceIsBorrow`
     // plus the call face above (#9550). // per §28.6, §28.3.4
-    bool ownedLocationSourceIsBorrow(const ast::Expr& value);
+    bool ownedLocationSourceIsBorrow(const ast::Expr& value,
+                                     LoanProof proof = LoanProof::AsRecorded);
 
     // fix #4042 / #4057 (§21.1 / §28.3 / §28.5 / §28.11, stdlib §5/§4.4/§9.6):
     // true iff `name` is a tracked local currently Borrowed whose LocalDecl

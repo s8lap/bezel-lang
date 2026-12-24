@@ -798,8 +798,8 @@ void MethodOwnership::reportCapturedOwnedConsumeInLiteralArgs(
         forEachOwningLiteralSlotBinding(
             *cl, boundFormalTypeRef(ctx_, args, pos, formals),
             [&](const ast::CollectionLiteralExpr&, std::size_t,
-                const ast::IdentifierExpr& id, sema::Symbol*) {
-                reportCapturedOwnedUse(id, "transfer");
+                const ast::IdentifierExpr* id, sema::Symbol*) {
+                if (id) reportCapturedOwnedUse(*id, "transfer");
             });
     }
 }
@@ -816,8 +816,8 @@ void MethodOwnership::reportCapturedOwnedConsumeInLiteralAt(
     forEachOwningLiteralSlotBinding(
         *cl, targetTy,
         [&](const ast::CollectionLiteralExpr&, std::size_t,
-            const ast::IdentifierExpr& id, sema::Symbol*) {
-            reportCapturedOwnedUse(id, "transfer");
+            const ast::IdentifierExpr* id, sema::Symbol*) {
+            if (id) reportCapturedOwnedUse(*id, "transfer");
         });
 }
 
@@ -26239,7 +26239,8 @@ bool MethodOwnership::isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id
            common::isBuiltinOwnedStaticFactoryCall(*mce, ctx_);
 }
 
-bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
+bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue,
+                                             LoanProof proof) {
     const ast::Expr* e = &argValue;
     // Unwrap a leading `move`: `move b` of a borrow is no more an owned value
     // than the bare `b`. (`move this.f` / `move coll[i]` unwrap to a member /
@@ -26454,11 +26455,34 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
     //
     // fix #11057 (§17.15, §28.3.4 *Producers*, the binding-atom row, v0.368):
     // "The body's classification, transparently".
-    if (const ast::Expr* body = common::peelBindAtomToBody(e); body != e)
-        return ownedArgSourceIsBorrow(*body);
+    //
+    // fix #11263 (§17.15, §36.4, v0.376): "A named owned binding written as the
+    // body is therefore classified as it is when written as an arm of an `if`
+    // expression": a borrow at a class or interface type.
+    if (const ast::Expr* body = common::peelBindAtomToBody(e); body != e) {
+        const auto* named = dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(body));
+        // A local the state does not show a loan for is as much an owned
+        // binding as an Owned one (`isMaterializerCarveOutBorrow`).
+        return (named && (isNamedOwnedClassOrInterfaceBinding(
+                              *named, /*fromLambdaBody=*/false) ||
+                          isMaterializerCarveOutBorrow(*named))) ||
+               ownedArgSourceIsBorrow(*body, proof);
+    }
+    // Under `Proven` a meet with an owned arm is left alone: it is owned or
+    // mixed, and the mixed meet has its own diagnostic (K7.3).
+    auto provenOwnedArm = [&](const ast::Expr* arm) {
+        return proof == LoanProof::Proven && arm &&
+               producerState(*arm) == OwnershipState::Owned;
+    };
     if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e)) {
-        return (ce->thenValue && ownedArgSourceIsBorrow(*ce->thenValue)) ||
-               (ce->elseValue && ownedArgSourceIsBorrow(*ce->elseValue));
+        if (provenOwnedArm(ce->thenValue.get()) ||
+            provenOwnedArm(ce->elseValue.get()))
+            return false;
+        return (ce->thenValue &&
+                ownedArgSourceIsBorrow(*ce->thenValue, proof)) ||
+               (ce->elseValue &&
+                ownedArgSourceIsBorrow(*ce->elseValue, proof));
     }
     // fix #8373 (§28.3 producers table, the `a ?? b` row; K7.1–K7.3, K7.5;
     // §7.7; §28.3 *Borrow lifetime rules*): a `??` is the K7 MEET of its two
@@ -26489,6 +26513,25 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e);
         be && be->op == "??") {
         if (!be->left || !be->right) return false;
+        if (proof == LoanProof::Proven) {
+            // `producerState` below reads every unclassified call as
+            // Borrowed. Here an arm counts only when its form is a borrow; one
+            // such arm, with no owned arm beside it, makes the meet borrowed
+            // (K7.2), or mixed with an arm nothing classifies (K7.3), and
+            // neither is an owned value. A user-defined `operator ??` is a
+            // call, not a meet. // per §36.4, the `a ?? b` row, v0.376
+            if (auto* ms = dynamic_cast<sema::MethodSymbol*>(
+                    ctx_.exprSymbol(*be));
+                ms && ms->isOperator)
+                return false;
+            bool lent = false;
+            for (const ast::Expr* arm : {be->left.get(), be->right.get()}) {
+                if (isAbsorbingCoalesceArm(*arm)) continue;
+                if (provenOwnedArm(arm)) return false;
+                lent = lent || ownedLocationSourceIsBorrow(*arm, proof);
+            }
+            return lent;
+        }
         const sema::TypeRef* meetType = ctx_.exprType(*be);
         OwnershipState left = producerState(*be->left);
         OwnershipState right = producerState(*be->right);
@@ -26581,7 +26624,8 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
         // never-transferred local of this family keeps its (separately
         // tracked, pre-existing) reclamation gap unchanged.
         if (isMaterializerCarveOutBorrow(*id)) return false;
-        return true;
+        // The state alone does not prove a loan (see `LoanProof`).
+        return proof == LoanProof::AsRecorded;
     }
     // Not a tracked local. Resolve the symbol to classify the two remaining
     // borrow forms a bare identifier can take.
@@ -26726,7 +26770,8 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
 // fix #9550 (§28.3.4 *Producers* — the "Any **call**" row; §28.3.5 *The
 // announcement table* row 4; §28.6; v0.360): see the header. The CALL face
 // of the owned-location borrow-store rule.
-bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
+bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0,
+                                                  LoanProof proof) {
     // A binding atom classifies as its body does (§17.15, #11057).
     const ast::Expr* e = common::peelBindAtomToBody(&e0);
     // `f()!` over a nullable plain-class return is the same borrow (§17.8:
@@ -26747,11 +26792,11 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
         bool sawCallBorrow = false;
         for (const ast::Expr* arm : arms) {
             if (isAbsorbingCoalesceArm(*arm)) continue;
-            if (callResultIsAnnouncedBorrow(*arm)) {
+            if (callResultIsAnnouncedBorrow(*arm, proof)) {
                 sawCallBorrow = true;
                 continue;
             }
-            if (!ownedArgSourceIsBorrow(*arm)) return false;
+            if (!ownedArgSourceIsBorrow(*arm, proof)) return false;
         }
         return sawCallBorrow;
     }
@@ -26771,11 +26816,11 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
                 !arm.exprBody)
                 return false;
             if (isAbsorbingCoalesceArm(*arm.exprBody)) continue;
-            if (callResultIsAnnouncedBorrow(*arm.exprBody)) {
+            if (callResultIsAnnouncedBorrow(*arm.exprBody, proof)) {
                 sawCallBorrow = true;
                 continue;
             }
-            if (!ownedArgSourceIsBorrow(*arm.exprBody)) return false;
+            if (!ownedArgSourceIsBorrow(*arm.exprBody, proof)) return false;
         }
         return sawCallBorrow;
     }
@@ -26837,8 +26882,10 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
     return isBorrowableOwnedSinkType(rt);
 }
 
-bool MethodOwnership::ownedLocationSourceIsBorrow(const ast::Expr& value) {
-    return ownedArgSourceIsBorrow(value) || callResultIsAnnouncedBorrow(value);
+bool MethodOwnership::ownedLocationSourceIsBorrow(const ast::Expr& value,
+                                                  LoanProof proof) {
+    return ownedArgSourceIsBorrow(value, proof) ||
+           callResultIsAnnouncedBorrow(value, proof);
 }
 
 bool MethodOwnership::checkOwnedArgSource(const ast::Expr& argValue,
@@ -27191,6 +27238,18 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
         body != atom) {
         if (!isNamedOwnedBinding(*body) && !ownedArgSourceIsBorrow(*body))
             return false;
+        reportBorrowAtOwnedSink(argValue.span.begin);
+        return true;
+    }
+    // fix #11263 (§36.4, the `a ?? b` row, §17.15, v0.376): the built-in `??`
+    // is the meet of its arms, and this sink did not look at it. An arm that
+    // is a borrow, a binding atom whose body names an owned binding included,
+    // makes the meet a borrow. A meet with an owned arm stays with
+    // `checkCoalesceMeetMixed`.
+    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e);
+        be && be->op == "??" &&
+        isBorrowableOwnedSinkType(ctx_.exprType(*be))) {
+        if (!ownedArgSourceIsBorrow(*be, LoanProof::Proven)) return false;
         reportBorrowAtOwnedSink(argValue.span.begin);
         return true;
     }
@@ -30210,7 +30269,12 @@ void MethodOwnership::handleOwnedFieldAssignment(const ast::AssignmentStmt& as,
     // return is a plain class or interface type is a borrow too
     // (`ownedLocationSourceIsBorrow`'s call face) — `r := m.Get();` stores the
     // receiver's value, which the receiver still owns.
-    if (ownedLocationSourceIsBorrow(*as.value)) {
+    // fix #11263 (§6.6, §37.3, v0.376): `x ??= e` stores `e` when `x` is
+    // null. That store was not examined before, so it asks for a proven loan.
+    const bool coalesceStore = as.op == "??=";
+    if (ownedLocationSourceIsBorrow(*as.value,
+                                    coalesceStore ? LoanProof::Proven
+                                                  : LoanProof::AsRecorded)) {
         if (!borrowAlreadyFlagged) {
             report(
                 Severity::Error, as.value->span.begin,
@@ -30225,6 +30289,9 @@ void MethodOwnership::handleOwnedFieldAssignment(const ast::AssignmentStmt& as,
         }
         return;
     }
+    // The transfer of a named binding by `??=` happens on one path only
+    // (§6.6) and is not recorded here.
+    if (coalesceStore) return;
     // The RHS is a legal owned value — record the ownership transfer INTO the
     // field. `move x` / `move obj.f` / `f(owned z)` / `new T(owned z)` side-
     // effects were already recorded by recordMovesIn in handleAssignment; here
