@@ -2622,6 +2622,40 @@ private:
     // the self bound, which this check does not decide.
     bool inOpenParamTypeBound_ = false;
 
+    // fix #11370 (§14.2, v0.376): the RE-ENTRANCY guard for resolving a
+    // constraint's BOUND AST — the sibling of `inOpenParamTypeBound_` above,
+    // on the OTHER reader of the same bound.
+    //
+    // THE CAUSE. §14.2 reads a type bound "at the instantiation, under the
+    // arguments that instantiation supplies". A bound that NAMES the very
+    // generic that declares it — `class A<T> where T: IA<A<A<T>>>` — makes
+    // reading the bound expand the bound: resolving `IA<A<A<T>>>` resolves
+    // its type argument `A<A<T>>`, and resolving THAT instantiation runs
+    // the constraint check for A's own parameter again, which resolves the
+    // bound again. The expansion is a FIXED POINT (the bound's shape does
+    // not grow), so the recursion never ends: the compiler dies with a
+    // SIGSEGV while resolving the DECLARATION — the bound is never even
+    // read at an instantiation.
+    //
+    // THE GUARD. Resolving a bound is guarded PER BOUND (keyed by the
+    // bound's own AST node): a re-entrant resolution of the SAME bound
+    // answers "not decidable here" (no diagnostic), exactly as
+    // `decideOpenParamTypeBound`'s own guard answers for the open-parameter
+    // reader. Keying it per bound — not with one global flag — keeps a
+    // DIFFERENT bound readable while this one is being read: the guard
+    // answers "this bound is already being read", not "some bound is".
+    //
+    // This is a CYCLE guard, not a depth limit: it fires only when the SAME
+    // bound is being resolved higher up the stack, so a program that nests a
+    // bound DEEPLY but FINITELY (`A<A<A<int>>>`) is still resolved in full.
+    std::unordered_set<const ast::Type*> resolvingConstraintBounds_;
+
+    // fix #11370 (§14.2, v0.376): resolve a constraint's bound AST under the
+    // re-entrancy guard above. Returns nullptr when the bound cannot be
+    // resolved HERE — either because it is already being resolved higher up
+    // the stack (the re-entrant case) or because the AST node names nothing.
+    TypeRef* resolveConstraintBound(const ast::Type& ast, Scope* scope);
+
     // fix #9209 (§14.2 *Interface conformance* rule 6, v0.361): does the type
     // parameter `p`'s OWN declared constraint set GUARANTEE the type bound
     // `required`? Rule 6: "T is a type parameter whose constraints guarantee

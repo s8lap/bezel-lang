@@ -20353,6 +20353,33 @@ static std::string_view constraintBoundBareName(
     return n;
 }
 
+// fix #11370 (§14.2, v0.376): resolve a constraint's bound AST under the
+// re-entrancy guard `resolvingConstraintBounds_` (see its own comment in
+// TypeResolution_impl.hpp for the cause).
+//
+// The cached resolution wins when there is one — the bound's AST node is
+// resolved ONCE, and every later reader takes the cache. The guard covers
+// the window in which the resolution is IN PROGRESS and the cache does not
+// hold it yet: that window is where a self-referential bound re-enters.
+//
+// A re-entrant call answers nullptr — "not decidable here" — which every
+// caller already reads as "defer" (no diagnostic). The OUTER resolution
+// completes normally and its result is cached, so the bound is read in full
+// at the first site that asks for it.
+//
+// The guard is keyed by the bound's OWN AST node, so a DIFFERENT bound stays
+// readable while this one is being read.
+TypeRef* Resolver::resolveConstraintBound(const ast::Type& ast, Scope* scope) {
+    if (TypeRef* cached = ctx_.resolvedType(ast)) return cached;
+    if (!resolvingConstraintBounds_.insert(&ast).second) return nullptr;
+    struct Guard {
+        std::unordered_set<const ast::Type*>& set;
+        const ast::Type* key;
+        ~Guard() { set.erase(key); }
+    } guard{resolvingConstraintBounds_, &ast};
+    return resolveType(ast, scope);
+}
+
 void Resolver::checkOneConstraint(SourceLocation useSite,
                                   std::string_view paramName,
                                   const GenericParamConstraint& item,
@@ -20506,8 +20533,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
         TypeRef* bound = item.importedBound;
         if (!bound) {
             if (!item.astBound) return;
-            bound = ctx_.resolvedType(*item.astBound);
-            if (!bound) bound = resolveType(*item.astBound, boundScope);
+            bound = resolveConstraintBound(*item.astBound, boundScope);
         }
         if (!bound || bound->kind == TypeRef::Kind::Error) return;  // defer
         //
@@ -21542,8 +21568,7 @@ bool Resolver::outerParamGuaranteesTypeBound(const GenericParamSymbol& p,
         TypeRef* declared = c.importedBound;
         if (!declared) {
             if (!c.astBound) continue;
-            declared = ctx_.resolvedType(*c.astBound);
-            if (!declared) declared = resolveType(*c.astBound, scope);
+            declared = resolveConstraintBound(*c.astBound, scope);
         }
         if (!declared || declared->kind == TypeRef::Kind::Error) continue;
         // A nullable bound admits nothing (§14.2: "A type-bound constraint —
@@ -21792,8 +21817,8 @@ bool Resolver::decideOpenParamTypeBound(const ast::Type& t, TypeSymbol* tsym,
         TypeRef* bound = item.importedBound;
         if (!bound) {
             if (!item.astBound) { decided = false; continue; }
-            bound = ctx_.resolvedType(*item.astBound);
-            if (!bound) bound = resolveType(*item.astBound, &siteScope);
+            bound = resolveConstraintBound(*item.astBound, &siteScope);
+            if (!bound) { decided = false; continue; }
         }
         if (!bound || bound->kind == TypeRef::Kind::Error) {
             decided = false;
