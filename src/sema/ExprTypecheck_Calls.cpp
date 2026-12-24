@@ -18275,8 +18275,55 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                             "`inline array`)");
                                     }
                                     if (concrete && concrete != resolved &&
-                                        !containsMethodTypeParam(concrete, gpNames))
+                                        !containsMethodTypeParam(concrete, gpNames)) {
                                         loc->declType = concrete;
+                                        // fix #11053 (§22.4 / §7.9, v0.376):
+                                        // the DEFINITE-ASSIGNMENT obligation
+                                        // follows the SUBSTITUTED type, not the
+                                        // bare one. §22.4: "`out var name`
+                                        // declares a new variable inline. Its
+                                        // type is inferred from the method's
+                                        // `out` parameter declaration" — at a
+                                        // generic callee that declaration is
+                                        // read at THIS instantiation (§14.1 /
+                                        // §14.5), so the type is the
+                                        // SUBSTITUTED one.
+                                        //
+                                        // §22.4's *Scope is not definite
+                                        // assignment* paragraph then splits the
+                                        // recipients by that type: "value-typed
+                                        // and nullable out variables follow
+                                        // §7.9's default-initialization rules
+                                        // (the default value or `null` is what
+                                        // such a path observes)", while "a read
+                                        // of a non-nullable-reference-typed out
+                                        // variable is a compile error, exactly as
+                                        // for any other unassigned non-nullable
+                                        // local".
+                                        //
+                                        // The flag was set at the inline
+                                        // declaration (ExprTypecheck_Exprs.cpp's
+                                        // `out var` registration) from the
+                                        // UNSUBSTITUTED formal — the bare `T`,
+                                        // which `isNonNullableReferenceType`
+                                        // reads as a non-nullable reference type
+                                        // (§7.10's own rule for an unconstrained
+                                        // `T`). So EVERY generic `out var` was
+                                        // definite-assignment-tracked, and a
+                                        // VALUE-TYPED one was refused where
+                                        // §22.4 promises its default.
+                                        //
+                                        // The flag is updated here, together
+                                        // with the type it describes — the same
+                                        // pairing the constructor path makes
+                                        // (`typeInlineOutArguments`, below). A
+                                        // substitution that leaves the type
+                                        // alone leaves the flag alone too: the
+                                        // flag then already describes the type
+                                        // that was registered.
+                                        loc->outVarNeedsDefiniteAssignment =
+                                            isNonNullableReferenceType(concrete);
+                                    }
                                 }
                             }
                         }
