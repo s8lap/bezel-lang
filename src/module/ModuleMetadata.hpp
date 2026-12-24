@@ -404,7 +404,12 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // constant at its own type. An older writer renders `const F: float := 16777217`
 // referenced at a `double` as `16777217`, and a reader cannot see the rounding
 // that is missing.
-inline constexpr std::uint32_t kProducerContentRevision = 12;
+//
+// 12 -> 13 (§12.1, §12.5, §2.8.3 rule 3, v0.376): a property or an indexer records
+// its getter's own visibility, and the short form `abstract property P: T;` records a
+// setter. An importer compares an override's accessors with both, and from an
+// older artifact it would refuse a valid override.
+inline constexpr std::uint32_t kProducerContentRevision = 13;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 

@@ -160,10 +160,11 @@ const char* kLocalSrc =
 //
 // #10009 (§29.2, §2.8.3 rule 3) bumped the stamp 10 -> 11 (a class names its
 // `MoveNext`, `Current` and `GetEnumerator` in its itmap), and 11 -> 12: the
-// text of a constant carries more (xmod_constant_text). The forged
-// artifact still says 3.
+// text of a constant carries more (xmod_constant_text). 12 -> 13: a member records
+// its getter's visibility, and the abstract short form a setter (#11266, §12.1).
+// The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 12)";
+const char* kStampMismatchPair = "(got 3, expected 13)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable
