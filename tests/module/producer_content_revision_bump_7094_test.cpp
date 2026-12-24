@@ -157,8 +157,12 @@ const char* kLocalSrc =
 // uses of the type parameter and of the object's storage, a new metadata
 // record that an importer reads before it calls that body), so the loader's
 // "expected" side moved once more. The forged artifact still says 3.
+//
+// #10009 (§29.2, §2.8.3 rule 3) bumped the stamp 10 -> 11 (a class names its
+// `MoveNext`, `Current` and `GetEnumerator` in its itmap). The forged
+// artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 10)";
+const char* kStampMismatchPair = "(got 3, expected 11)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

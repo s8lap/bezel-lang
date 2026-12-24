@@ -391,7 +391,14 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // compiled body uses of the instantiation (`MetaMember::erasedBodyUse`). An
 // importer calls such a body only on the strength of that record, so an
 // artifact written before it could not be used at all.
-inline constexpr std::uint32_t kProducerContentRevision = 10;
+//
+// fix #10009 (§29.2 / §2.8.3 rule 3, v0.366) bumped 10 -> 11: the itmap of a
+// class now names its `MoveNext` and `Current` when it is an enumerator and
+// its `GetEnumerator` when it is a source, and an importer drives the
+// library's enumerators and sources through those entries. A library built
+// before #10009 has neither, so without the bump the program links and stops
+// at its first `for` over a source of the library.
+inline constexpr std::uint32_t kProducerContentRevision = 11;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
