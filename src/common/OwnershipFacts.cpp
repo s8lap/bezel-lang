@@ -3756,9 +3756,8 @@ bool stateMachineOwnedParamIsFrameNullable(
 //
 // The class/interface gate is on the READ'S result type, so it is exactly the
 // question codegen's dynamic scope-end disposal asks.
-bool owningTaskResultReadOwnsClassResult(
-    const ast::Expr* e, const sema::SemaContext& ctx,
-    const TypeParamResolver& resolveParam) {
+bool isOwningTaskResultRead(const ast::Expr* e,
+                             const sema::SemaContext& ctx) {
     if (!e) return false;
     const ast::Expr* recv = nullptr;
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
@@ -3775,7 +3774,13 @@ bool owningTaskResultReadOwnsClassResult(
         return false;
     if (!rt->astNode || !rt->astNode->name || rt->astNode->name->parts.empty())
         return false;
-    if (rt->headName() != "OwningTask") return false;
+    return rt->headName() == "OwningTask";
+}
+
+bool owningTaskResultReadOwnsClassResult(
+    const ast::Expr* e, const sema::SemaContext& ctx,
+    const TypeParamResolver& resolveParam) {
+    if (!isOwningTaskResultRead(e, ctx)) return false;
     const sema::TypeRef* resTy = ctx.exprType(*e);
     if (!resTy) return false;
     if (resolveParam) resTy = resolveParam(resTy);
@@ -3837,6 +3842,122 @@ bool isDrainedEntryClassType(const sema::TypeRef* t) {
     // NOT the by-value `{K, V}` struct this predicate's consumers read.
     if (t->nullable) return false;
     return true;
+}
+
+namespace {
+
+// Does this expression, which is no join, lend its object? The producers are
+// `producesFreshOwnedValue`'s to name: `new`, `move`, a call or an operator
+// that announces `owned` (by its declaration, its function type or the stdlib
+// table). What follows them is special to a source. The answer before this
+// function was "a producer" for all that named no local, parameter, field or
+// property, and it stays that for a form with no line here: only what is
+// KNOWN to lend says yes.
+bool sourceLeafLends(const ast::Expr* e, const sema::SemaContext& ctx,
+                     const TypeParamResolver& resolveParam) {
+    if (producesFreshOwnedValue(*e, ctx)) return false;
+    // A member read lends what its place holds, a declared member and a
+    // built-in one (`node.Value`, an entry's `Value`, `en.Current`, the
+    // `Result` of a `Task<T>`). One hands its object over: the `Result` of an
+    // `OwningTask<T>` (§30.3), a producer above where `T` is a class as
+    // written; at an instantiation the resolver says what `T` is.
+    if (dynamic_cast<const ast::MemberAccessExpr*>(e) ||
+        dynamic_cast<const ast::NullCondMemberExpr*>(e))
+        return !owningTaskResultReadOwnsClassResult(e, ctx, resolveParam);
+    if (dynamic_cast<const ast::IdentifierExpr*>(e)) {
+        const sema::Symbol* sym = ctx.exprSymbol(*e);
+        if (dynamic_cast<const sema::LocalSymbol*>(sym) ||
+            dynamic_cast<const sema::ParameterSymbol*>(sym) ||
+            dynamic_cast<const sema::FieldSymbol*>(sym) ||
+            dynamic_cast<const sema::PropertySymbol*>(sym))
+            return true;
+    }
+    // An element of a collection (`coll[i]`) is lent by the collection.
+    if (dynamic_cast<const ast::IndexExpr*>(e)) return true;
+    // `await` of a `Task<T>` lends the result that the task keeps.
+    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e);
+        ue && ue->op == "await" && ue->operand) {
+        const sema::TypeRef* taskTy = ctx.exprType(*ue->operand);
+        if (taskTy && taskTy->headName() == "Task") return true;
+    }
+    // A call that is no producer announces no `owned` (§36.5 rows 4 and 5):
+    // a declared method, a function value (`f(x)`, `f?(x)`), and a built-in
+    // member (`recv.M(..)`, `recv?.M(..)`: the stdlib table has no `owned`
+    // for it). They lend.
+    const ast::Expr* callee = nullptr;
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(e))
+        callee = call->callee.get();
+    else if (auto* ncall = dynamic_cast<const ast::NullCondCallExpr*>(e))
+        callee = ncall->callee.get();
+    if (callee) {
+        if (dynamic_cast<const sema::MethodSymbol*>(ctx.exprSymbol(*callee)))
+            return true;
+        const sema::TypeRef* calleeTy = ctx.exprType(*callee);
+        // Not so a function value whose inferred return slot sema could not
+        // decide (`TypeRef::inferredReturnNotDecided`, #11323).
+        if (calleeTy && calleeTy->kind == sema::TypeRef::Kind::Function)
+            return !calleeTy->returnSlotNotDecided();
+        if (dynamic_cast<const ast::MemberAccessExpr*>(callee) ||
+            dynamic_cast<const ast::NullCondMemberExpr*>(callee))
+            return true;
+    }
+    // No line: not decided here, and as before.
+    return false;
+}
+
+}  // namespace
+
+// See the header. An arm that gives no value (`null`, `throw`) says nothing
+// (K7.5).
+void forEachValueLeaf(const ast::Expr* e, const sema::SemaContext& ctx,
+                      const std::function<void(const ast::Expr&)>& fn) {
+    for (;;) {
+        if (auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            e = bang->operand.get();
+        else if (auto* as = dynamic_cast<const ast::TypeTestExpr*>(e);
+                 as && as->op == "as")
+            e = as->operand.get();
+        else if (auto* atom = dynamic_cast<const ast::BindExpr*>(e))
+            e = atom->body.get();
+        else
+            break;
+    }
+    if (!e || dynamic_cast<const ast::NullLiteralExpr*>(e) ||
+        dynamic_cast<const ast::ThrowExpr*>(e))
+        return;
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(e)) {
+        forEachValueLeaf(c->thenValue.get(), ctx, fn);
+        forEachValueLeaf(c->elseValue.get(), ctx, fn);
+        return;
+    }
+    if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
+        for (const ast::CaseArm& arm : ce->arms)
+            if (arm.bodyKind == ast::CaseArmBodyKind::Expression)
+                forEachValueLeaf(arm.exprBody.get(), ctx, fn);
+        return;
+    }
+    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e);
+        be && be->op == "??") {
+        auto* op = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*be));
+        if (!op || !op->isOperator) {
+            forEachValueLeaf(be->left.get(), ctx, fn);
+            forEachValueLeaf(be->right.get(), ctx, fn);
+            return;
+        }
+    }
+    fn(*e);
+}
+
+// See the header. Sema refuses a join of an owned arm with a borrowed one, so
+// one arm that lends decides.
+bool sourceExprProducesItsObject(const ast::Expr* e,
+                                 const sema::SemaContext& ctx,
+                                 const TypeParamResolver& resolveParam) {
+    bool lends = false;
+    forEachValueLeaf(e, ctx, [&](const ast::Expr& leaf) {
+        if (sourceLeafLends(&leaf, ctx, resolveParam)) lends = true;
+    });
+    return !lends;
 }
 
 }  // namespace bezel::common

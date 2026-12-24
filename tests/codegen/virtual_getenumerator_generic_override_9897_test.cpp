@@ -241,10 +241,10 @@ BEZEL_TEST(virtual_getenumerator_generic_override_9897, every_terminal_and_two_l
 // (destructor counters). Base printed 3000 800 800 True: the base's
 // enumerator (`EnA`) was driven everywhere (1+2+3 = 6 per terminal, 15 per
 // iteration) where the override's enumerator gives 10+20 = 30 per terminal
-// (62 per iteration). The counts (800 made, 800 freed -- four enumerators
-// per iteration: the `IEnumerable<int>` view's eager fetch, `Sum`, `Count`
-// and the `for`-in) are the same on both arms: the enumerators were always
-// the override's OBJECTS, only driven as the base's class.
+// (62 per iteration). Per §29.2 (v0.366) an enumeration calls `GetEnumerator`
+// once: `Sum`, `Count` and the `for`-in make three enumerators per iteration,
+// and the conversion to `IEnumerable<int>` makes none. (It made one until
+// #10009, so the counts were 800.)
 BEZEL_TEST(virtual_getenumerator_generic_override_9897, override_enumerator_disposed_exactly_once_200x) {
     const std::string p =
         "module Conf;\n"
@@ -312,5 +312,5 @@ BEZEL_TEST(virtual_getenumerator_generic_override_9897, override_enumerator_disp
         "    Console.WriteLine(Counts.made = Counts.freed);\n"
         "  end Main;\n"
         "end Program;\n";
-    expectClean(p, "12400\n800\n800\nTrue\n");
+    expectClean(p, "12400\n600\n600\nTrue\n");
 }

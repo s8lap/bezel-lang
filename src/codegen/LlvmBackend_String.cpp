@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 
 namespace bezel::codegen {
@@ -4374,10 +4375,6 @@ llvm::Value* Emitter::lowerFnValObjectMemberCall(const ast::CallExpr& call) {
     return r;
 }
 
-// fix #10862: defined beside `wrapUserClassAsIEnumerable`
-// (LlvmBackend_Assign.cpp), which registers each view vtable it mints.
-llvm::Function* userEnumViewVtablePredicate(llvm::Module& m);
-
 llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
     if (!recv || !recv->getType()->isPointerTy()) return nullptr;
 
@@ -4408,7 +4405,8 @@ llvm::Value* Emitter::lowerObjectToString(llvm::Value* recv) {
     // every receiver (the runtime's own string test reads the same word).
     llvm::Value* word0 = builder_.CreateLoad(ptrTy(), recv, "ts.obj.w0");
     llvm::Value* isView = builder_.CreateCall(
-        userEnumViewVtablePredicate(*module_), {word0}, "ts.obj.isview");
+        EnumeratorDispatch::viewVtablePredicate(*module_), {word0},
+        "ts.obj.isview");
     auto* viewBB = llvm::BasicBlock::Create(llvm_, "ts.obj.view", currentFn_);
     auto* chkBB = llvm::BasicBlock::Create(llvm_, "ts.obj.chk", currentFn_);
     builder_.CreateCondBr(isView, viewBB, chkBB);

@@ -35,8 +35,9 @@ using bezel::test::runAotChecked;
 
 namespace {
 
-// `throwOn`: the `_calls` value at which `GetEnumerator` throws (1 = the
-// wrapper's eager call at the binding, 2 = the terminal's own slot-4 call).
+// `throwOn`: the `_calls` value at which `GetEnumerator` throws. Per §29.2
+// (v0.366) each enumeration calls it once, and the binding does not call it.
+// (The binding did until #10009.)
 std::string source(const std::string& cls, int throwOn) {
     return "module Conf;\n"
            "public class TEnum: IEnumerator<int>\n"
@@ -118,11 +119,14 @@ BEZEL_TEST(materialize_getenumerator_throw_9828, every_terminal_over_interface_l
                 "2000\n0\n");
 }
 
-// The throw is the terminal's own slot-4 call (the wrapper's eager call
-// succeeded): the named source belongs to `v`'s scope and must not be freed
+// The throw is the terminal's own slot-4 call, after an enumeration that
+// succeeded: the named source belongs to `v`'s scope and must not be freed
 // twice, and no snapshot / enumerator exists to give back.
 BEZEL_TEST(materialize_getenumerator_throw_9828, terminal_slot4_call_throws_named_source) {
-    expectClean(prog(source("TSource", 2), "IEnumerable<int>", kAllTerminals),
+    std::vector<std::string> uses;
+    for (const std::string& terminal : kAllTerminals)
+        uses.push_back("total := total + v.Count() - 4; " + terminal);
+    expectClean(prog(source("TSource", 2), "IEnumerable<int>", uses),
                 "2000\n0\n");
 }
 

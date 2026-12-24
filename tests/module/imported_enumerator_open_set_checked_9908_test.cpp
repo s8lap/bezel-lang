@@ -21,7 +21,9 @@
 // `Current` override through the vtable), and an object of none traps with a
 // fatal naming #9908 (`narrow #9908`: an unrelated `IEnumerator<T>`
 // implementation needs the class-implemented `IEnumerator` dispatch of #8474
-// to be driven). Every row is RED on the base (r30-c1 @ 0a04ac3bb, re-proved @ 8f32cd0fb).
+// to be driven). SINCE #10009 the object names its own `MoveNext` and
+// `Current`, so there is no candidate set and no such fatal.
+// Every row is RED on the base (r30-c1 @ 0a04ac3bb, re-proved @ 8f32cd0fb).
 
 #include "support/aot_support.hpp"
 #include "support/aot_result_asserts.hpp"
@@ -120,10 +122,10 @@ BEZEL_TEST(imported_enumerator_open_set_checked_9908, one_member_set_downstream_
     expectClean(lib, kAppConc, "1000 4 1000 1000\n");
 }
 
-// An importer's `AppEn` that implements `IEnumerator<int>` afresh: no class
-// the library lists or roots can drive it, so the program stops rather than
-// running `LibEn`'s members over it. Base: `42 3 42 42` printed, exit 0.
-BEZEL_TEST(imported_enumerator_open_set_checked_9908, unrelated_downstream_enumerator_traps) {
+// An importer's `AppEn` that implements `IEnumerator<int>` afresh: the library
+// drives the members of `AppEn`, not those of `LibEn`. Base: `42 3 42 42`.
+// Between #9908 and #10009 this program stopped with a fatal.
+BEZEL_TEST(imported_enumerator_open_set_checked_9908, unrelated_downstream_enumerator) {
     const std::string lib = std::string("module XLib;\n") +
         "public class LibEn: IEnumerator<int>\n"
         "  private _i: int := 0;\n"
@@ -158,13 +160,5 @@ BEZEL_TEST(imported_enumerator_open_set_checked_9908, unrelated_downstream_enume
         "    Console.WriteLine(Tools.Total(new S()));\n"
         "  end Main;\n"
         "end Program;\n";
-    auto r = runAotModulesChecked(
-        {ModuleSource{"XLib", lib}, ModuleSource{"XApp", app}}, "XApp");
-    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
-    BEZEL_EXPECT_FALSE(r.ran);  // the #9908 fatal, not an exit
-    BEZEL_EXPECT_EQ(r.stdoutText, "");
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "terminated by signal 6"));
-    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
-        r, "IEnumerable<T> view or for-in was not compiled to drive"));
+    expectClean(lib, app, "1000 4 1000 1000\n");
 }

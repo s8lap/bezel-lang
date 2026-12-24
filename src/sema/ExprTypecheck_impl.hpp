@@ -1705,6 +1705,20 @@ private:
     // an `owned` return slot (#4027).
     bool lambdaReturnIsFreshOwned(const ast::LambdaExpr& lam,
                                   const ast::Expr& retVal) const;
+    // #11323: is this value, which is no fresh one, KNOWN to lend its object:
+    // a form that `common::sourceExprProducesItsObject` calls a lend, and
+    // where it names a local, one whose record below says so (no
+    // `kHoldsUndecided`, and a record at all: the binding of a pattern has
+    // none)? `returnedFrom`: the value is returned from this lambda, where a
+    // local of its own body that holds a fresh value is no lend either. A
+    // return that is neither fresh nor a known lend leaves the inferred slot
+    // of the lambda not decided (`TypeRef::inferredReturnNotDecided`).
+    bool valueIsKnownLend(const ast::Expr& value,
+                          const ast::LambdaExpr* returnedFrom) const;
+    // The cell of the member body being checked
+    // (`TypeRef::inferredReturnNotDecided`), made with its first inferred
+    // lambda type. // per #11323
+    std::shared_ptr<bool> inferredReturnCell_;
 
     // What the values written so far to each local are: freshly produced ones,
     // others, or both. A `null` has no value to own and counts as neither, and
@@ -1719,6 +1733,10 @@ private:
     // path and lending on another, so neither kind of return is right for it.
     static constexpr unsigned kStateFixed = 4;
     static constexpr unsigned kMismatch = 8;
+    // Some value written to the local was neither fresh nor a known lend
+    // (`valueIsKnownLend`). It stays set, and is no part of the state that the
+    // three constants above describe. // per #11323
+    static constexpr unsigned kHoldsUndecided = 16;
     std::unordered_map<const Symbol*, unsigned> localHolds_;
     void noteLocalWrite(const Symbol* local, const ast::Expr& value,
                         bool replaces);
@@ -1727,11 +1745,13 @@ private:
     // argument, the variable of a `for`. `kind` is `kHoldsFresh` or
     // `kHoldsOther`. // per #11323
     void noteLocalHolds(const Symbol* local, unsigned kind, bool replaces);
-    // Each `out` argument of this call that names a local: the local holds a
-    // fresh value after an `out owned` slot (a declared formal, or a built-in
-    // member's, `common::builtinOutOwnedArg`), and another one after a plain
-    // `out` slot of a declared callee. // per §22.4, §37.4, #11323
-    void noteOutArgumentWrites(const ast::CallExpr& ce);
+    // Each `out` argument of this call (`f(..)`, `f?(..)`, `new T(..)`) that
+    // names a local: the local holds a fresh value after an `out owned` slot
+    // (a declared formal, a built-in member's, `common::builtinOutOwnedArg`,
+    // a function value's parameter), another one after a plain `out` slot,
+    // and what it holds is not decided (`kHoldsUndecided`) where the slot
+    // cannot be read. // per §22.4, §37.4, #11323
+    void noteOutArgumentWrites(const ast::Expr& e);
 
     // fix #1820 (§28.3): walk a lambda body and call `fn` for every value-
     // carrying return statement and the expression body (if present). The
@@ -4173,6 +4193,13 @@ private:
     // Error-kind input yields the other operand (don't cascade), and an
     // `Object` operand is the universal common supertype.
     TypeRef* commonTypeOf(TypeRef* a, TypeRef* b);
+    TypeRef* commonTypeOfArms(TypeRef* a, TypeRef* b);
+    // #11323: the type of a join (`if`, `case`, `??`) of function values is
+    // the type of one arm. Where that is a written type and another arm is
+    // an inferred one, the join is inferred too, and keeps the cell of the
+    // inferred arm (`TypeRef::inferredReturnNotDecided`).
+    TypeRef* joinedFunctionType(TypeRef* joined, const TypeRef* a,
+                                const TypeRef* b);
 
     // §20 *Bare `null`* (v0.360): the join a bare-`null` branch/arm takes
     // part in. A bare `null` "imposes no constraint of its own: it

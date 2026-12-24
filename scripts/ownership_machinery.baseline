@@ -33,11 +33,11 @@
 
 predicates = 70
 walkers = 11
-raw_sites = 35
-wrapper_sites = 495
+raw_sites = 33
+wrapper_sites = 494
 disposal_rc_registrations = 83
 eligible_sets = 26
-legacy_guards = 90
+legacy_guards = 88
 
 [predicate_names]
 collectBoxReleaseEligible = 4
@@ -103,7 +103,7 @@ isOrderedBorrowCallResult = 3
 isPlusOneBoxProducer = 7
 isPlusOneClosureProducer = 35
 isPlusOneClosureProducerPeelingBang = 2
-isPlusOneStringProducer = 192
+isPlusOneStringProducer = 190
 isPlusOneStringProducerUnder = 5
 isProducer = 12
 isProvablyFreshImportedRecordFactoryMethod_ = 3
@@ -153,7 +153,7 @@ valueLikeChoiceClosureReleaseEligible_ = 4
 valueLikeChoiceStrReleaseEligible_ = 23
 
 [raw_site_files]
-src/codegen/LlvmBackend_Assign.cpp = 4
+src/codegen/LlvmBackend_Assign.cpp = 2
 src/codegen/LlvmBackend_Async.cpp = 1
 src/codegen/LlvmBackend_Calls.cpp = 3
 src/codegen/LlvmBackend_Calls2.cpp = 2
@@ -172,7 +172,7 @@ src/codegen/LlvmBackend_Stmts.cpp = 1
 src/codegen/LlvmBackend_Assign.cpp = 49
 src/codegen/LlvmBackend_Async.cpp = 8
 src/codegen/LlvmBackend_Calls.cpp = 89
-src/codegen/LlvmBackend_Calls2.cpp = 48
+src/codegen/LlvmBackend_Calls2.cpp = 47
 src/codegen/LlvmBackend_Calls3.cpp = 16
 src/codegen/LlvmBackend_DispatchTables.cpp = 1
 src/codegen/LlvmBackend_Disposal.cpp = 42

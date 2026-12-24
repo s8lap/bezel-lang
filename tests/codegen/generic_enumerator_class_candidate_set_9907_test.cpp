@@ -70,6 +70,9 @@ const char* const kHeader =
 // A `virtual` `GetEnumerator` returning the class under test for k = 1 and
 // `EnA` for k = 2; each round prints `Sum Count First ToArray.Count
 // view-for-in direct-for-in`, then the total and the made/freed tally.
+// Per §29.2 (v0.366) an enumeration calls `GetEnumerator` once, so a round makes
+// six enumerators; the conversion to `IEnumerable<int>` makes none. (It made one
+// until #10009.)
 std::string withSrc(const std::string& classes, const std::string& k1) {
     return std::string(kHeader) + classes +
         "public class Src: IEnumerable<int>\n"
@@ -140,7 +143,7 @@ BEZEL_TEST(generic_enumerator_class_candidate_set_9907, generic_base_concrete_le
         "  public constructor() end constructor;\n"
         "  public override property Current: int => _i * 100;\n"
         "end ConcG;\n";
-    expectClean(withSrc(classes, "new ConcG()"), "1000 4 100 4 1000 1000\n6 3 1 3 6 6\n201200\n2800 2800 True\n");
+    expectClean(withSrc(classes, "new ConcG()"), "1000 4 100 4 1000 1000\n6 3 1 3 6 6\n201200\n2400 2400 True\n");
 }
 
 // The issue's second repro: a generic subclass `GEn<T>: AbsEn` returned as
@@ -151,7 +154,7 @@ BEZEL_TEST(generic_enumerator_class_candidate_set_9907, generic_subclass_of_abst
         "  public constructor() end constructor;\n"
         "  public override property Current: int => _i * 100;\n"
         "end GEn;\n";
-    expectClean(withSrc(classes, "new GEn<string>()"), "1000 4 100 4 1000 1000\n6 3 1 3 6 6\n201200\n2800 2800 True\n");
+    expectClean(withSrc(classes, "new GEn<string>()"), "1000 4 100 4 1000 1000\n6 3 1 3 6 6\n201200\n2400 2400 True\n");
 }
 
 // A generic enumerator `En<T>` returned at TWO instantiations, `En<int>` by an

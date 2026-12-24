@@ -513,6 +513,7 @@ add_library(bezel_core STATIC
     src/ownership/TerminalAccessorProvenance.cpp
     src/codegen/CodeGen.cpp
     src/codegen/LlvmBackend.cpp
+    src/codegen/EnumeratorDispatch.cpp
     src/codegen/EventFaceDispatch.cpp
     src/codegen/ExprQueries.cpp
     src/codegen/FrameReferences.cpp

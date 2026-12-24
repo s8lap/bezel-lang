@@ -1,5 +1,6 @@
 #include "codegen/WitnessResolver.hpp"
 
+#include <algorithm>
 #include <memory>
 
 #include "codegen/SymbolQueries.hpp"
@@ -44,6 +45,34 @@ sema::MethodSymbol* WitnessResolver::findMethodByName(
         t = symbol_queries::baseClassOf(t);
     }
     return nullptr;
+}
+
+sema::MemberSymbol* WitnessResolver::findParameterlessWitness(
+    const sema::TypeSymbol* cls, std::string_view name, bool orAbstract) const {
+    for (const sema::TypeSymbol* t = cls; t; t = symbol_queries::baseClassOf(t))
+        for (sema::Symbol* m : t->members) {
+            auto* member = dynamic_cast<sema::MemberSymbol*>(m);
+            if (!member || member->name != name ||
+                (member->visibility != ast::Visibility::Public &&
+                 member->visibility != ast::Visibility::None) ||
+                std::find(member->modifiers.begin(), member->modifiers.end(),
+                          "static") != member->modifiers.end())
+                continue;
+            if (auto* ms = dynamic_cast<sema::MethodSymbol*>(m)) {
+                if (ms->params.empty() && ms->genericParams.empty() &&
+                    (isLowered_(ms) || (orAbstract && hasVtableSlot_(ms))))
+                    return ms;
+            } else if (auto* ps = dynamic_cast<sema::PropertySymbol*>(m)) {
+                if (!ps->isIndexer) return ps;
+            }
+        }
+    return nullptr;
+}
+
+sema::MethodSymbol* WitnessResolver::getEnumeratorOf(const sema::TypeSymbol* cls,
+                                                     bool orAbstract) const {
+    return dynamic_cast<sema::MethodSymbol*>(
+        findParameterlessWitness(cls, "GetEnumerator", orAbstract));
 }
 
 sema::MethodSymbol* WitnessResolver::findMethodBySignature(

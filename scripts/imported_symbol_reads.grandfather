@@ -37,7 +37,7 @@
 # class3: dynamic_cast<const ast::{Method,Property,Field,Constructor,
 #         Event,Const}Decl*>(<sym>->decl) - the MEMBER half of the seam
 #         (#3149).
-20   src/codegen/LlvmBackend_Assign.cpp
+16   src/codegen/LlvmBackend_Assign.cpp
 28   src/codegen/LlvmBackend_Calls2.cpp
 5    src/codegen/LlvmBackend_DispatchTables.cpp
 9    src/codegen/LlvmBackend_Disposal.cpp
@@ -47,7 +47,7 @@
 1    src/codegen/LlvmBackend_LocalDisposal.cpp
 8    src/codegen/LlvmBackend_Serialization.cpp
 14   src/codegen/LlvmBackend_Setup.cpp
-4    src/codegen/LlvmBackend_Stmts.cpp
+1    src/codegen/LlvmBackend_Stmts.cpp
 4    src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp
 4    src/module/ModuleLoader.cpp

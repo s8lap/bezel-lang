@@ -2629,7 +2629,11 @@ bool Emitter::installAncestorGenericSubstFor(const sema::TypeSymbol* ts,
 // Runs next to #4933's pass, for the same reason: a specialization is a full
 // body emission, and #2759 records why no body may be lowered before Pass D has
 // created every vtable global.
-void Emitter::patchConcreteDerivedGenericBaseVtableAccessors() {
+//
+// A METHOD slot that holds the erased template gets the same treatment when its
+// signature does not mention the parameters (`GetEnumerator` of a class over
+// `GSrc<string>`): the call site types the slot by the erased signature.
+void Emitter::patchConcreteDerivedGenericBaseVtables() {
     // Deterministic order (#3020): vtables_ is keyed by pointers.
     std::vector<std::pair<const sema::TypeSymbol*, llvm::GlobalVariable*>>
         work;
@@ -2664,9 +2668,28 @@ void Emitter::patchConcreteDerivedGenericBaseVtableAccessors() {
 
         for (std::size_t i = 0; i < vmIt->second.size(); ++i) {
             const VSlot& vs = vmIt->second[i];
-            if (vs.method || !vs.prop) continue;
             unsigned slot = kVirtualMethodsBase + static_cast<unsigned>(i);
             if (slot >= nElems) continue;
+            if (vs.method) {
+                auto mit = methodFns_.find(vs.method);
+                if (mit == methodFns_.end() || elems[slot] != mit->second)
+                    continue;
+                llvm::FunctionType* fnTy = mit->second->getFunctionType();
+                CallableInfo ci;
+                if (!callableInfo(vs.method, ci) ||
+                    !installAncestorGenericSubstFor(ts, vs.method->parent))
+                    continue;
+                llvm::Function* specFn =
+                    methodFnType(vs.method) == fnTy
+                        ? buildSpecializedMethodFn(vs.method, ci, fnTy->params())
+                        : nullptr;
+                restore();
+                if (!specFn) continue;
+                elems[slot] = specFn;
+                changed = true;
+                continue;
+            }
+            if (!vs.prop) continue;
             // Resolve the most-derived implementation exactly as buildVtable
             // does, so this asks about the accessor that IS in the slot.
             sema::PropertySymbol* impl =

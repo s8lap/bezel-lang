@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -3571,7 +3572,8 @@ sema::MethodSymbol* Emitter::uniqueEnumerableImplementer(
         bool implementsIface = false;
         for (auto* s : supers) if (s == iface) { implementsIface = true; break; }
         if (!implementsIface) return;
-        sema::MethodSymbol* ge = witnesses_->findMethodByName(cand, "GetEnumerator");
+        sema::MethodSymbol* ge =
+            witnesses_->getEnumeratorOf(cand, /*orAbstract=*/false);
         if (!ge) return;  // abstract implementer with no compiled body
         if (!uniqueGetEnum) uniqueGetEnum = ge;
         else if (uniqueGetEnum != ge) { ambiguous = true; }
@@ -3675,7 +3677,8 @@ sema::MethodSymbol* Emitter::closedEnumerableImplementer(
                       " and is `public` in a library build (§13.7)";
             return;
         }
-        if (sema::MethodSymbol* ge = witnesses_->findMethodByName(cand, "GetEnumerator"))
+        if (sema::MethodSymbol* ge =
+                witnesses_->getEnumeratorOf(cand, /*orAbstract=*/false))
             if (ge->parent && !ge->parent->genericParams.empty())
                 openWhy = cName + " implements " + ifName +
                           " through the `GetEnumerator` of the generic class `" +
@@ -3704,20 +3707,8 @@ sema::MethodSymbol* Emitter::closedEnumerableImplementer(
 // the compiler's own `for`-in path already enumerated it — so this is the ONE
 // place the two layers disagreed.
 //
-// THE MECHANISM IS THE COMPILER'S OWN. `wrapUserClassAsIEnumerable` is the
-// wrapper the compiler already builds for a user class that implements
-// `IEnumerable<T>` (the `for`-in path's `lowerIEnumerableFor`, the
-// `IEnumerable<T>`-typed local path's `lowerLocalDecl`, and the
-// property-read path's `wrapPropertyArrayAsIEnumerable` all use it): a
-// type-specific vtable-backed adapter
-//     struct { ptr vtable, ptr enumerator, ptr source, i1 ownsSrc }
-// whose vtable is §29.11's five slots
-//     [0]=td, [1]=Dispose, [2]=MoveNext, [3]=Current, [4]=GetEnumerator
-// and which calls the user's own `GetEnumerator` (or, for a `yield`-bearing
-// one, drives the compiler-generated state machine through the `$ad` family —
-// the wrapper picks the family PER INSTANCE at run time). So driving THAT
-// vtable here is the same protocol the `for`-in path drives, and the
-// enumerator class is found by the SAME structural scan.
+// The source is driven through its view (`EnumeratorDispatch`), an object in
+// iterator format (§29.11), as in a `for` (`lowerIEnumerableFor`).
 //
 // The drain below is the `materializeVtableIEnumerableToArray` drain with two
 // differences: it starts at the wrapper's OWN enumerator (slot 2 / slot 3 —
@@ -3758,13 +3749,6 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // vtable-backed drain records).
     llvm::Type* elemTy = lowerTypeRef(resolveTypeParamRef(elem));
     if (!elemTy) return nullptr;
-
-    // The `IEnumerable<T>` view the wrapper needs: only its element argument
-    // is read (the wrapper's `elemTy`).
-    auto* iEnumTy = ctx_.makeTypeRef();
-    iEnumTy->kind = sema::TypeRef::Kind::Named;
-    iEnumTy->declaration = nullptr;
-    iEnumTy->genericArgs.push_back(elem);
 
     // THE SOURCE'S OWNERSHIP — fix-forward #9491 (stdlib §5 / §28.3 / §28.9,
     // v0.360). The wrapper DISPOSES the source when it owns it, so the
@@ -3867,6 +3851,14 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // a (non-generic, closed-set) implementing class has none to name.
     const sema::TypeRef* wrapSrcTy =
         (recvTy->declaration == wrapTs) ? recvTy : nullptr;
+    const std::optional<UserEnumerable> user = userEnumerable(wrapTs, wrapSrcTy);
+    if (!user) return nullptr;
+    // A source of `()` elements (§4.7) is not drained into an array here, as
+    // before: the snapshot has no element to store.
+    if (const sema::TypeRef* declared =
+            sema::userEnumerableElemType(recvTy, &ctx_);
+        declared && declared->kind == sema::TypeRef::Kind::Unit)
+        return nullptr;
     // fix #9851 (spec §28.3.11 *Unbound owned temporaries*, §28.2; stdlib §5
     // element-result table, v0.360): a temporary source is disposed "at the
     // end of the full expression in which it is produced, after every use of
@@ -3888,43 +3880,18 @@ llvm::Value* Emitter::materializeUserEnumerableToArray(
     // walk) and the wrapper is built NOT owning it. Where the queue cannot
     // take it (no scope, a disposer body) the wrapper keeps the ownership —
     // the pre-fix behaviour.
-    llvm::AllocaInst* k8SrcSlot = nullptr;
     if (ownsSrc && !disposeStack_.empty() && !emittingDisposerBody_ &&
         currentFn_ && src->getType()->isPointerTy() &&
         !llvm::isa<llvm::ConstantPointerNull>(src)) {
-        // fix #9864 (§28.3.11, K8, v0.360; no behaviour change): the entry
-        // is this call's only when the queue GREW — an early return in
-        // queueFreshReceiverTempK8 leaves `back()` naming an older entry of
-        // this function, which the declined-wrap branch below would then pop.
+        // The queue took it only when it GREW: queueFreshReceiverTempK8 may
+        // return early.
         const std::size_t k8Before = k8RecvTemps_.size();
         queueFreshReceiverTempK8(src);
         if (k8RecvTemps_.size() == k8Before + 1 &&
-            k8RecvTemps_.back().fn == currentFn_) {
-            k8SrcSlot = k8RecvTemps_.back().slot;
+            k8RecvTemps_.back().fn == currentFn_)
             ownsSrc = false;
-        }
     }
-    llvm::Value* wrapped =
-        wrapUserClassAsIEnumerable(src, wrapTs, iEnumTy, ownsSrc, wrapSrcTy);
-    // The wrapper DECLINES by returning its input unchanged (no
-    // `GetEnumerator`, no concrete enumerator class, no vtable) — the same
-    // signal `wrapPropertyArrayAsIEnumerable`'s caller reads.
-    if (!wrapped || wrapped == src) {
-        // #9851: a declined wrap consumed nothing, so the K8 queueing above is
-        // withdrawn (the receiver keeps exactly the disposal it had pre-fix);
-        // the slot store left behind is dead.
-        if (k8SrcSlot) {
-            if (!k8RecvTemps_.empty() && k8RecvTemps_.back().slot == k8SrcSlot)
-                k8RecvTemps_.pop_back();
-            for (auto& scope : disposeStack_)
-                scope.erase(std::remove_if(scope.begin(), scope.end(),
-                                           [&](const Disposal& d) {
-                                               return d.slot == k8SrcSlot;
-                                           }),
-                            scope.end());
-        }
-        return nullptr;
-    }
+    llvm::Value* wrapped = emitUserView(src, *user, ownsSrc, /*enumerate=*/true);
 
     // The wrapper's §29.11 vtable slots.
     llvm::Value* vt = builder_.CreateLoad(ptrTy(), wrapped);

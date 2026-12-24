@@ -3,6 +3,7 @@
 // contract clauses, generic member functions, static fields and their initialisation.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -15215,7 +15216,13 @@ Emitter::Emitter(sema::SemaContext& ctx, llvm::LLVMContext& llvmCtx,
         runtime_, ctx_.diagnostics());
     types_ = std::make_unique<TypeInstantiator>();
     witnesses_ = std::make_unique<WitnessResolver>(
-        ctx_, *types_, [this](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; });
+        ctx_, *types_, [this](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
+        [this](const sema::MethodSymbol* m) { return vtableSlot_.count(m) != 0; });
+    enumerators_ = std::make_unique<EnumeratorDispatch>(
+        IrContext{llvm_, *module_, builder_, module_->getDataLayout()}, runtime_,
+        *refs_, [this](const std::string& text) {
+            return lowerStringLiteralConst("\"" + text + "\"", /*verbatim=*/false);
+        });
 }
 
 Emitter::~Emitter() = default;
@@ -15472,7 +15479,8 @@ std::unique_ptr<llvm::Module> Emitter::run() {
     // reach through an interface; a virtual member inherited from a
     // generic base also dispatches through the class's OWN vtable, and
     // that slot was left on the erased template.
-    patchConcreteDerivedGenericBaseVtableAccessors();
+    patchConcreteDerivedGenericBaseVtables();
+    publishEnumeratorMembers();
     {
         std::vector<std::pair<sema::ConstructorSymbol*, llvm::Function*>>
             sorted(ctorFns_.begin(), ctorFns_.end());

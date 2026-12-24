@@ -6169,55 +6169,79 @@ static const ast::Expr& peelBang(const ast::Expr& e) {
 // See the header. // per §36.3 (v0.371), #8193
 void ExprTC::noteLocalHolds(const Symbol* local, unsigned kind,
                             bool replaces) {
-    unsigned& held = localHolds_[local];
+    unsigned& slot = localHolds_[local];
+    const unsigned undecided = (slot | kind) & kHoldsUndecided;
+    unsigned held = slot & ~kHoldsUndecided;
+    kind &= ~kHoldsUndecided;
     if (replaces)
         held = kStateFixed | kind;
     else if ((held & kStateFixed) && (kind & ~held))
         held |= kind | kMismatch;
     else
         held |= kind;
+    slot = held | undecided;
 }
 
 void ExprTC::noteLocalWrite(const Symbol* local, const ast::Expr& value,
                             bool replaces) {
     if (dynamic_cast<const ast::NullLiteralExpr*>(&value)) {
-        if (replaces) localHolds_[local] = 0;
+        if (replaces) localHolds_[local] &= kHoldsUndecided;
         return;
     }
     const bool fresh = common::producesFreshOwnedValue(value, ctx_);
     // An `await` hands over what its task type says, which is not read here.
     const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&peelBang(value));
-    noteLocalHolds(local,
-                   fresh                             ? kHoldsFresh
-                   : unary && unary->op == "await" ? 0
-                                                     : kHoldsOther,
-                   replaces);
+    unsigned kind = fresh                             ? kHoldsFresh
+                    : unary && unary->op == "await" ? 0
+                                                      : kHoldsOther;
+    if (!fresh && !valueIsKnownLend(value, /*returnedFrom=*/nullptr))
+        kind |= kHoldsUndecided;
+    noteLocalHolds(local, kind, replaces);
 }
 
-// See the header. A named argument is bound by its name, which this does not
-// read; its recipient keeps what the record says. // per §22.4, §37.4
-void ExprTC::noteOutArgumentWrites(const ast::CallExpr& ce) {
-    if (!ce.callee) return;
+// See the header. // per §22.4, §37.4
+void ExprTC::noteOutArgumentWrites(const ast::Expr& e) {
+    const ast::Expr* target = nullptr;  // stays null for a `new`
+    const std::vector<ast::CallArgument>* args = nullptr;
+    if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
+        target = c->callee.get();
+        args = &c->args;
+    } else if (auto* n = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
+        target = n->callee.get();
+        args = &n->args;
+    } else if (auto* n = dynamic_cast<const ast::NewExpr*>(&e)) {
+        args = &n->args;
+    }
+    if (!args) return;
     const auto* callee =
-        dynamic_cast<const MethodSymbol*>(ctx_.exprSymbol(*ce.callee));
-    for (std::size_t pos = 0; pos < ce.args.size(); ++pos) {
-        const ast::CallArgument& a = ce.args[pos];
-        if (!a.value || !a.name.empty()) continue;
+        target ? dynamic_cast<const MethodSymbol*>(ctx_.exprSymbol(*target))
+               : nullptr;
+    const TypeRef* fn = target && !callee ? ctx_.exprType(*target) : nullptr;
+    if (fn && fn->kind != TypeRef::Kind::Function) fn = nullptr;
+    for (std::size_t pos = 0; pos < args->size(); ++pos) {
+        const ast::CallArgument& a = (*args)[pos];
+        if (!a.value) continue;
         if (a.modifier != "out" && a.modifier != "out var") continue;
         auto* local = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(*a.value));
         if (!local) continue;
-        unsigned kind = 0;
-        if (callee) {
-            const std::string_view formal =
-                sema::formalParamModifier(*callee, pos);
-            if (formal == "out owned") kind = kHoldsFresh;
-            else if (formal == "out") kind = kHoldsOther;
-            else continue;
-        } else if (common::builtinOutOwnedArg(ce.callee.get(), pos, ctx_)) {
-            kind = kHoldsFresh;
-        } else {
-            continue;
+        // The slot's modifier, from the one place that states it: the formal
+        // of a declared callee, the list of built-in `out owned` slots, the
+        // parameter of a function value's type. A slot that is read from
+        // none of them (a constructor's, a built-in member reached through
+        // `?.`, an argument bound by name) leaves the recipient NOT DECIDED:
+        // to keep its old record would call what the call put there a lend.
+        std::string_view formal;
+        if (a.name.empty()) {
+            if (callee)
+                formal = sema::formalParamModifier(*callee, pos);
+            else if (target && common::builtinOutOwnedArg(target, pos, ctx_))
+                formal = "out owned";
+            else if (fn && pos < fn->funcParams.size())
+                formal = fn->funcParams[pos].modifier;
         }
+        const unsigned kind = formal == "out owned" ? kHoldsFresh
+                              : formal == "out"     ? kHoldsOther
+                                                    : kHoldsUndecided;
         // An inline `out var` declares the local here; a pre-declared one is
         // replaced when the call stands in its declaring block.
         bool replaces = a.modifier == "out var";
@@ -6251,6 +6275,47 @@ bool ExprTC::lambdaReturnIsFreshOwned(const ast::LambdaExpr& lam,
                local->decl->span.end.offset <= lam.span.end.offset;
     }
     return common::producesFreshOwnedValue(retVal, ctx_);
+}
+
+// See the header. // per §36.4, §37.4, #11323
+bool ExprTC::valueIsKnownLend(const ast::Expr& value,
+                              const ast::LambdaExpr* returnedFrom) const {
+    bool known = true;
+    common::forEachValueLeaf(&value, ctx_, [&](const ast::Expr& leaf) {
+        // The `Result` of an `OwningTask<T>` is handed over (§30.3) also
+        // where the classification does not say so (a built-in class `T`).
+        if (common::isOwningTaskResultRead(&leaf, ctx_)) {
+            known = false;
+            return;
+        }
+        if (!dynamic_cast<const ast::IdentifierExpr*>(&leaf)) return;
+        // The body's own `owned` parameter is its to hand on.
+        if (auto* param =
+                dynamic_cast<ParameterSymbol*>(ctx_.exprSymbol(leaf))) {
+            bool own = !returnedFrom;
+            if (returnedFrom)
+                for (const ast::Param& p : returnedFrom->params)
+                    own = own || p.name == param->name;
+            if (own && param->modifier == "owned") known = false;
+            return;
+        }
+        auto* local = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(leaf));
+        if (!local) return;
+        auto it = localHolds_.find(local);
+        if (it == localHolds_.end() || (it->second & kHoldsUndecided)) {
+            known = false;
+            return;
+        }
+        // A capture is lent by the scope that owns it; the body's own local
+        // that holds a fresh value would hand that value over.
+        const bool ownLocal =
+            returnedFrom && local->decl &&
+            local->decl->span.begin.offset >= returnedFrom->span.begin.offset &&
+            local->decl->span.end.offset <= returnedFrom->span.end.offset;
+        if (ownLocal && (it->second & kHoldsFresh)) known = false;
+    });
+    return known && !common::sourceExprProducesItsObject(
+                        &value, ctx_, [](const TypeRef* t) { return t; });
 }
 
 // fix #1820 (§28.3): walk a lambda body and invoke `fn` on every value-
@@ -16042,7 +16107,28 @@ bool ExprTC::hasNamedAncestor(TypeRef* ty, std::string_view ancestorName) {
     return false;
 }
 
+// See the header. // per #11323
+TypeRef* ExprTC::joinedFunctionType(TypeRef* joined, const TypeRef* a,
+                                    const TypeRef* b) {
+    if (!joined || joined->kind != TypeRef::Kind::Function ||
+        joined->inferredReturnNotDecided)
+        return joined;
+    for (const TypeRef* arm : {a, b}) {
+        if (!arm || arm->kind != TypeRef::Kind::Function ||
+            !arm->inferredReturnNotDecided)
+            continue;
+        joined = ctx_.makeTypeRef(*joined);
+        joined->inferredReturnNotDecided = arm->inferredReturnNotDecided;
+        break;
+    }
+    return joined;
+}
+
 TypeRef* ExprTC::commonTypeOf(TypeRef* a, TypeRef* b) {
+    return joinedFunctionType(commonTypeOfArms(a, b), a, b);
+}
+
+TypeRef* ExprTC::commonTypeOfArms(TypeRef* a, TypeRef* b) {
     if (!a) return b;
     if (!b) return a;
     if (a->kind == TypeRef::Kind::Error) return b;
@@ -33381,6 +33467,8 @@ static std::string nonClassElementName(const TypeRef* ta) {
 }
 
 void ExprTC::visitMember(const ast::Member& m) {
+    // One answer per member body (`TypeRef::inferredReturnNotDecided`).
+    inferredReturnCell_.reset();
     // fix #5266 (§12.7 v0.313, §3.6 rule 2): every annotation position that
     // names a class-level generic instantiation is an instantiation site —
     // fields, properties, parameters and return types, not only locals and

@@ -36,7 +36,7 @@
 #         (#3149). MemberSymbol::decl is null for a non-generic import and
 #         PropertySymbol::decl is never set at all, so these answer the same
 #         silent "no" across a module boundary.
-20   src/codegen/LlvmBackend_Assign.cpp
+16   src/codegen/LlvmBackend_Assign.cpp
 1    src/codegen/LlvmBackend_Async.cpp
 29   src/codegen/LlvmBackend_Calls2.cpp
 6    src/codegen/LlvmBackend_DispatchTables.cpp
@@ -50,7 +50,7 @@
 2    src/codegen/LlvmBackend_OwnedValues.cpp
 8    src/codegen/LlvmBackend_Serialization.cpp
 15   src/codegen/LlvmBackend_Setup.cpp
-5    src/codegen/LlvmBackend_Stmts.cpp
+1    src/codegen/LlvmBackend_Stmts.cpp
 4    src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp
 4    src/module/ModuleLoader.cpp

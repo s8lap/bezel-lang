@@ -1,4 +1,5 @@
 #include <llvm/ADT/ScopeExit.h>
+#include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/RefCounting.hpp"
@@ -4071,12 +4072,7 @@ bool Emitter::isIteratorFrameStringPinCapture(const sema::MethodSymbol* ms,
 // a separate branch that its own basic-block graph depends on.
 llvm::Value* Emitter::isIterVtableSelfReferenced(llvm::Value* obj,
                                                  const char* name) {
-    // `obj` IS word 0, so the first load is already the vtable and the
-    // second load is that vtable's slot-0 self-reference — `obj` is never
-    // dereferenced twice.
-    llvm::Value* vt = builder_.CreateLoad(ptrTy(), obj);
-    llvm::Value* selfRef = builder_.CreateLoad(ptrTy(), vt);
-    return builder_.CreateICmpEQ(selfRef, vt, name);
+    return EnumeratorDispatch::emitHasIteratorFormat(builder_, obj, name);
 }
 
 // fix #2623 / §28.5 / §29.7 / §30.7 (v0.345): the ASYNC sibling of the

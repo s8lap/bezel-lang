@@ -531,6 +531,48 @@ bool builtinOutOwnedArg(const ast::Expr* callee, std::size_t argPos,
 bool iterableIsOwningEnumerable(const ast::ForStmt& fs,
                                 const sema::SemaContext& ctx);
 
+// Does the source expression `e` PRODUCE the object that it gives, so that
+// nothing else owns that object (§36.4 *Producers*)? The consumer of a source
+// asks this to know whether it disposes the source when it is done with it:
+// a `for` (§29.2), a conversion to `IEnumerable<T>` (§5.1).
+//
+// WHICH expressions produce is `producesFreshOwnedValue`'s answer, and this
+// function asks it first. What it adds is special to a source: a form that
+// is no known producer is NOT thereby a lend. Before this function every
+// consumer took for a producer all that named no local, parameter, field or
+// property, and a form without a line below keeps that answer. NO is said
+// only where the form is known to lend:
+//   * a read of a declared local, parameter, field or property, and of a
+//     member of a built-in type (`node.Value`, `en.Current`, the `Result` of
+//     a `Task<T>`);
+//   * an element of a collection, `coll[i]`;
+//   * a call that is no producer: a declared method (instance, static,
+//     extension, generic), a function value (`f(x)`, `f?(x)`), a built-in
+//     member (`recv.M(..)`, `recv?.M(..)`), §36.5 rows 4 and 5. Not so the
+//     call of a function value whose inferred return slot sema could not
+//     decide (`TypeRef::inferredReturnNotDecided`, #11323);
+//   * `await` of a `Task<T>`: the task keeps its result;
+//   * an `if`, a `case` or a `??` with an arm that lends;
+//   * `as`, `!` and the binding atom over one of these.
+// The `Result` of an `OwningTask<T>` produces (§30.3), also where only the
+// instantiation of a generic body says that `T` is a class: `resolveParam`.
+// Not decided, and therefore as before: `this`, an `await` of anything but a
+// `Task<T>`, an operator that announces nothing, and each node kind without
+// a line.
+//
+// A consumer that has a finer answer for a place (a property read that
+// mints a frame) keeps it beside this one.
+bool sourceExprProducesItsObject(const ast::Expr* e,
+                                 const sema::SemaContext& ctx,
+                                 const TypeParamResolver& resolveParam);
+
+// The expressions whose object `e` gives: `e` itself when it is no join,
+// else, through `as`, `!` and the binding atom, each arm of the `if`, `case`
+// or `??` that has a value. `sourceExprProducesItsObject` judges these, and
+// sema's record of what a local holds reads the same ones.
+void forEachValueLeaf(const ast::Expr* e, const sema::SemaContext& ctx,
+                      const std::function<void(const ast::Expr&)>& fn);
+
 // §28.10 / §28.11 / stdlib §4.5 (v0.195) (#2146): a builtin owning-collection
 // `recv.Drain()` call whose receiver is a STABLE NAMED source. Stdlib §4.5:
 // "`Drain()` on `OwningArray<T>` returns the array itself at that static type
@@ -1352,6 +1394,10 @@ bool stateMachineOwnedParamIsFrameNullable(
 // §28.11 collection disposal path, and codegen's per-T result disposer (the
 // `bz_task_take_result` drain that makes the transfer observable) is attached
 // for the class/interface family only.
+// The receiver gate of the two forms below alone: a `Result` read (`.` or
+// `?.`) of a receiver whose head is the built-in `OwningTask`, whatever the
+// result type. // per §30.3
+bool isOwningTaskResultRead(const ast::Expr* e, const sema::SemaContext& ctx);
 bool owningTaskResultReadOwnsClassResult(
     const ast::Expr* e, const sema::SemaContext& ctx,
     const TypeParamResolver& resolveParam);

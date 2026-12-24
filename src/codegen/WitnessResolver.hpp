@@ -28,10 +28,14 @@ public:
     // Does the method have an LLVM function in this module? Only such a method
     // can be a witness.
     using IsLowered = std::function<bool(sema::MethodSymbol*)>;
+    // Does the method have a vtable slot? An abstract method (§12.1) has one
+    // and no function.
+    using HasVtableSlot = std::function<bool(const sema::MethodSymbol*)>;
 
     WitnessResolver(const sema::SemaContext& ctx, TypeInstantiator& types,
-                    IsLowered isLowered)
-        : ctx_(ctx), types_(types), isLowered_(std::move(isLowered)) {}
+                    IsLowered isLowered, HasVtableSlot hasVtableSlot)
+        : ctx_(ctx), types_(types), isLowered_(std::move(isLowered)),
+          hasVtableSlot_(std::move(hasVtableSlot)) {}
 
     // One class of a base chain, with the substitution that reads its members'
     // types in the scope of the class the chain starts at.
@@ -47,6 +51,25 @@ public:
     // `cls`, whatever its signature.
     sema::MethodSymbol* findMethodByName(const sema::TypeSymbol* cls,
                                          std::string_view name) const;
+
+    // The member of `cls` that implements an interface member which takes no
+    // parameters: `GetEnumerator`, `MoveNext`, the property `Current`. It is
+    // chosen by §11.2, not by its name alone: it is public, not static, has no
+    // parameters and no type parameters of its own. An overload with a
+    // parameter, and a base class's private member of that name (§12.2), are
+    // other members. The most derived class of the chain wins. A method counts
+    // when it has a function in this module; with `orAbstract` also when it
+    // has only a vtable slot, as an abstract method does (§12.1).
+    sema::MemberSymbol* findParameterlessWitness(const sema::TypeSymbol* cls,
+                                                 std::string_view name,
+                                                 bool orAbstract = false) const;
+
+    // The `GetEnumerator` of `cls` that implements `IEnumerable<T>` (§11.2,
+    // §29.2): the one without parameters, whatever is declared before it.
+    // `orAbstract` also takes an `abstract` one (fix #9868; §12.1, §29.11): a
+    // call through its vtable slot runs the override of the object's class.
+    sema::MethodSymbol* getEnumeratorOf(const sema::TypeSymbol* cls,
+                                        bool orAbstract) const;
 
     // The method that a call of `ms` runs on an instance of `cls`: the most
     // derived one with the same name, type-parameter count and parameter types
@@ -137,6 +160,7 @@ private:
     const sema::SemaContext& ctx_;
     TypeInstantiator& types_;
     IsLowered isLowered_;
+    HasVtableSlot hasVtableSlot_;
 };
 
 }  // namespace bezel::codegen

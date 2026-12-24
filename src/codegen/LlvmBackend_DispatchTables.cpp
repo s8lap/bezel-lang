@@ -3,11 +3,13 @@
 // descriptors and thunks of boxed values.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/EventFaceDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
+#include "sema/EnumerableElem.hpp"  // sema::userEnumerableElemType: is a boxed value a source (§29.2)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 #include "sema/TypeResolution.hpp"  // #2069: sema::typeArgRuntimeReified (strict oracle)
@@ -1758,40 +1760,6 @@ void Emitter::declareVtables() {
                 : (exportedDesc ? llvm::GlobalValue::ExternalLinkage
                                 : llvm::GlobalValue::InternalLinkage),
             nullptr, "td$" + type_identity::mangledTypeName(ts));
-        // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): a PUBLIC
-        // GENERIC CLASS publishes its PER-CLASS identity, so an importer can
-        // tell an instance of it from an instance of another class at RUN
-        // TIME. §14.2 makes a generic class's identity PER-INSTANTIATION, and
-        // the exporter keeps those descriptors module-local (#1843/#10811),
-        // so the §29.2 enumerator driver in the importing module cannot name
-        // the class of an imported generic instance — it drove every
-        // enumerator as ONE guessed class, reading another class's fields out
-        // of bounds (issue #10055's cross-module shape: an ASan
-        // heap-buffer-overflow, and a wrong sum).
-        //
-        // The published symbol holds the exporter's OWN erased descriptor —
-        // the descriptor the exporter's erased instances actually carry (the
-        // importing module drives the exporter's erased `GetEnumerator`, so
-        // the instance it gets IS an erased one). It is a POINTER, not the
-        // descriptor array itself, so the importer's declaration needs no
-        // size agreement with the exporter's array (the #3302 requirement).
-        //
-        // It is deliberately NOT the descriptor global itself: the erased
-        // descriptor is not an instantiation's identity (§14.2), so it must
-        // not answer `is` / `as` (which reason over instantiations) nor join
-        // the dispatched-member scan (#10811). It is read ONLY by the §29.2
-        // enumerator class switch.
-        if (!synthesizedBuiltinIface &&
-            ts->visibility == ast::Visibility::Public &&
-            !ts->genericParams.empty() &&
-            ts->kind == ast::TypeDeclKind::Class) {
-            auto* idGV = new llvm::GlobalVariable(
-                *module_, ptrTy(), /*isConstant=*/true,
-                llvm::GlobalValue::ExternalLinkage, nullptr,
-                "bz$enumid$" + type_identity::mangledTypeName(ts));
-            idGV->setInitializer(llvm::ConstantExpr::getPointerCast(
-                descArray_[ts], ptrTy()));
-        }
     }
     // §2.5 / §2.6 / §12 (issue #328 / #103): declare EXTERNAL descriptor globals
     // for IMPORTED public, non-generic classes/interfaces that a local type's
@@ -1837,19 +1805,6 @@ void Emitter::declareVtables() {
                 "td$" + type_identity::mangledTypeName(ts));
         }
     }
-    // fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the DECLARATION
-    // of an imported public generic class's PUBLISHED identity is made ON
-    // DEMAND (`importedGenericIdFor`), not here: only a class that is
-    // actually an arm of the §29.2 enumerator class switch needs it, and a
-    // declaration the exporter does not define is a link error.
-    //
-    // The importer drives the EXPORTER's ERASED `GetEnumerator` (an imported
-    // source's specialization is not built here), so the enumerator it gets is
-    // an ERASED instance, and the exporter publishes the erased descriptor
-    // that instance carries (§14.2). It is a POINTER, so the declaration needs
-    // no size agreement with the exporter's descriptor array (the #3302
-    // requirement) — only the symbol NAME must agree, and `mangledTypeName`
-    // computes the same name on both sides (§2.8.3 rule 3).
     // Pass C: fill each descriptor with [self + transitive bases, null]. A base
     // that is imported is in descArray_ as an EXTERNAL declaration from the loop
     // above; guard with .find so a not-yet-reconstructed base does not
@@ -2622,38 +2577,6 @@ void Emitter::collectTypeAndBases(const sema::TypeSymbol* ts,
             if (b && seen.insert(b).second) frontier.push_back(b);
         }
     }
-}
-
-
-// fix #10055 (spec §14.2 / §29.2 / §2.8.3 rule 4, v0.363): the PUBLISHED
-// per-class identity of an IMPORTED PUBLIC GENERIC class — the exporter's own
-// erased descriptor, the descriptor its ERASED instances carry.
-//
-// §14.2 makes a generic class's identity PER-INSTANTIATION, and the exporter
-// keeps those descriptors module-local, so the importer cannot name the class
-// of an imported generic instance by descriptor. The exporter publishes the
-// erased one under `bz$enumid$<qualified name>` (the exporter-side
-// publication), and the §29.2 enumerator class switch compares it with the
-// object's own descriptor (vtable slot 0).
-//
-// The declaration is made on demand, so a class that is never an arm of the
-// switch costs no symbol. Returns null for anything that is not an imported
-// PUBLIC GENERIC class — the exporter publishes no identity for those, and a
-// declaration it does not define is a link error.
-llvm::GlobalVariable* Emitter::importedGenericIdFor(const sema::TypeSymbol* ts) {
-    if (!ts) return nullptr;
-    if (!ctx_.isImported(ts)) return nullptr;
-    if (ts->kind != ast::TypeDeclKind::Class) return nullptr;
-    if (ts->genericParams.empty()) return nullptr;
-    if (ts->visibility != ast::Visibility::Public) return nullptr;
-    auto it = importedGenericIds_.find(ts);
-    if (it != importedGenericIds_.end()) return it->second;
-    auto* gv = new llvm::GlobalVariable(
-        *module_, ptrTy(), /*isConstant=*/true,
-        llvm::GlobalValue::ExternalLinkage, /*init=*/nullptr,
-        "bz$enumid$" + type_identity::mangledTypeName(ts));
-    importedGenericIds_[ts] = gv;
-    return gv;
 }
 
 
@@ -4208,6 +4131,8 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         llvm::ConstantArray::get(itmapArrTy, itmapElems),
         "itmap$" + type_identity::mangledTypeName(ts) + suffix);
 
+    itmapGV = itmapWithEnumerator(ts, itmapGV);
+
     // --- (c) Specialized disposer ---
     // emitSpecializedDisposer builds BOTH the public Dispose (run-once flag
     // guard) AND the DisposeCore (destructor body + owned-field disposal +
@@ -5047,8 +4972,18 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     }
     const bool needsSpecObjectSlots = !objectSlotsToSpec.empty();
 
+    // Per §29.2 / §14.1: an enumerator's `MoveNext` and `Current` run at the
+    // instantiation, and the itmap names them. Per §29.1 it names a source's
+    // `GetEnumerator` too.
+    const auto [moveNext, current] = enumeratorMembers(ts);
+    const bool enumerates = (moveNext && current) ||
+                            witnesses_->getEnumeratorOf(ts, /*orAbstract=*/true);
+    const bool needsSpecEnumerator = !ts->genericParams.empty() && enumerates &&
+                                     bindsTypeParamsOf(ts);
+
     if (!needsSpecDispose && !needsSpecItable && !needsSpecDescriptor &&
-        !needsSpecVirtuals && !needsSpecAccessors && !needsSpecObjectSlots)
+        !needsSpecVirtuals && !needsSpecAccessors && !needsSpecObjectSlots &&
+        !needsSpecEnumerator)
         return shared;
 
     // #1843: when the instantiation needs a per-monomorphization descriptor,
@@ -5672,8 +5607,9 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     // registered above (fix #2906 — see there for why it is created early).
     if (specDispose)
         elems[2] = llvm::cast<llvm::Constant>(specDispose);  // slot 2 = Dispose
-    if (specItmapGV)
-        elems[1] = llvm::ConstantExpr::getPointerCast(specItmapGV, ptrTy());  // slot 1 = itmap
+    if (specItmapGV || needsSpecEnumerator)  // slot 1 = itmap
+        elems[1] = itmapWithEnumerator(ts, specItmapGV ? specItmapGV
+                                                       : itmaps_.at(ts));
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
     return gv;
 }
@@ -7109,6 +7045,54 @@ void Emitter::setupBoxDescriptors() {
                     llvm::cast<llvm::Constant>(dit2->second));
                 itmapElems.push_back(
                     llvm::ConstantExpr::getPointerCast(itabGV, ptrTy()));
+            }
+        }
+        // Per §29.1: a boxed value that is a source names its `GetEnumerator`
+        // as an instance of a class does (`itmapWithEnumerator`). Only a
+        // type that IS a source gets the entry: a member called
+        // `GetEnumerator` on a type that implements nothing is no reason.
+        // `userEnumerable` does not take a value type, so the member is asked
+        // for here.
+        sema::TypeRef boxed;
+        boxed.kind = sema::TypeRef::Kind::Named;
+        boxed.declaration = const_cast<sema::TypeSymbol*>(ts);
+        if (sema::userEnumerableElemType(&boxed, &ctx_)) {
+            sema::MethodSymbol* get =
+                witnesses_->getEnumeratorOf(ts, /*orAbstract=*/false);
+            llvm::Function* getFn = nullptr;
+            if (get && !isAsyncMethod(get)) {
+                GenericRecvSubstGuard bindings(this, &boxed, get->parent);
+                getFn = instanceMemberFn(get);
+            }
+            if (!ts->genericParams.empty()) {
+                // The box of a generic record or choice has a wrong layout
+                // (#6096, #6188), which its `GetEnumerator` would read. Its
+                // entry stops the program and names the type; a consumer
+                // that sees no other implementer is refused at compile time
+                // (`userEnumerable`).
+                auto [key, sourceTable] = enumerators_->refusedSource(
+                    "itmap$box$" + std::string(ts->name),
+                    "not yet implemented: a boxed `" + std::string(ts->name) +
+                        "` cannot be enumerated through an interface, because "
+                        "the box of a generic record or choice has a wrong "
+                        "layout (#6096, #6188)");
+                itmapElems.push_back(key);
+                itmapElems.push_back(sourceTable);
+            } else if (getFn && getFn->arg_size() == 1 &&
+                       getFn->getReturnType()->isPointerTy()) {
+                auto [key, sourceTable] = enumerators_->boxedSource(
+                    "itmap$box$" + std::string(ts->name), getFn, 2);
+                itmapElems.push_back(key);
+                itmapElems.push_back(sourceTable);
+            } else {
+                // As for a class (`itmapWithEnumerator`): refused here, not
+                // at run time.
+                ctx_.diagnostics().report(
+                    Severity::Error, ts->declLoc,
+                    "not yet implemented: `" + std::string(ts->name) +
+                        "` implements `IEnumerable<T>` and the compiler "
+                        "cannot name its `GetEnumerator` for a value of an "
+                        "interface type (§29.2)");
             }
         }
         // Null terminator.
@@ -11655,19 +11639,6 @@ bool Emitter::isSynthesizedIEquatableEquals(const sema::MethodSymbol* ms,
         ctx_.builtinInterfaceSymIfCached("IEquatable");
     if (!ieq || ms->parent != ieq) return false;
     return recordIsAutoBearing(rec) && !witnesses_->findInterfaceImpl(rec, ms);
-}
-
-sema::MethodSymbol* Emitter::findDispatchableMethodByName(
-    const sema::TypeSymbol* cls, std::string_view name) const {
-    if (sema::MethodSymbol* ms = witnesses_->findMethodByName(cls, name)) return ms;
-    for (const sema::TypeSymbol* t = cls; t; t = symbol_queries::baseClassOf(t))
-        for (sema::Symbol* m : t->members) {
-            auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-            if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == name &&
-                vtableSlot_.count(ms))
-                return ms;
-        }
-    return nullptr;
 }
 
 llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,

@@ -6164,9 +6164,13 @@ void ExprTC::visitExpr(const ast::Expr& e) {
     // #11323 (§22.4, §37.4): what the `out` arguments of a call leave in
     // their recipients is recorded on exit, once the callee is resolved.
     struct OutArgumentNote {
-        ExprTC* tc; const ast::CallExpr* call;
+        ExprTC* tc; const ast::Expr* call;
         ~OutArgumentNote() { if (call) tc->noteOutArgumentWrites(*call); }
-    } outArgumentNote{this, dynamic_cast<const ast::CallExpr*>(&e)};
+    } outArgumentNote{this, dynamic_cast<const ast::CallExpr*>(&e) ||
+                                    dynamic_cast<const ast::NullCondCallExpr*>(&e) ||
+                                    dynamic_cast<const ast::NewExpr*>(&e)
+                                ? &e
+                                : nullptr};
     // fix #4698 (§2.2, v0.313): normalize `Alias.Builtin.…` heads to the bare
     // built-in before any consumer classifies the expression.
     if (auto* nma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
@@ -15943,6 +15947,12 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
             if (TypeRef* rt = ctx_.exprType(*be.right))
                 ctx_.setExprType(&be, rt);
         }
+        // #11323: a join of function values keeps the cell of an inferred arm.
+        if (TypeRef* joined = ctx_.exprType(be)) {
+            TypeRef* kept = joinedFunctionType(
+                joined, lt, be.right ? ctx_.exprType(*be.right) : nullptr);
+            if (kept != joined) ctx_.setExprType(&be, kept);
+        }
         return;
     }
     // Range ops, etc.: leave un-typed (later slices handle).
@@ -23670,22 +23680,43 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 isConcreteSlotReturnType(inferredReturn)) {
                 bool sawFresh = false;
                 bool allFresh = true;
+                bool allKnown = true;
                 forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
                     // A `null` path has no value to own (K7.5).
                     if (dynamic_cast<const ast::NullLiteralExpr*>(retVal))
                         return;
-                    if (lambdaReturnIsFreshOwned(*lam, *retVal))
+                    if (lambdaReturnIsFreshOwned(*lam, *retVal)) {
                         sawFresh = true;
-                    else
+                    } else {
                         allFresh = false;
+                        if (!valueIsKnownLend(*retVal, lam))
+                            allKnown = false;
+                    }
                 });
                 lamTy->funcReturnOwned = sawFresh && allFresh;
+                // #11323: a path that is neither a known producer nor a known
+                // lend leaves the slot plain and, for the inferred function
+                // types of this member, the call not decided.
+                if (!inferredReturnCell_)
+                    inferredReturnCell_ = std::make_shared<bool>(false);
+                lamTy->inferredReturnNotDecided = inferredReturnCell_;
+                if (!lamTy->funcReturnOwned && !allKnown)
+                    *inferredReturnCell_ = true;
                 // One path lends, so the slot is plain and a fresh value on
                 // another path would have no owner. // per §36.5 row 4 (v0.371)
                 if (sawFresh && !allFresh)
                     checkConcreteSlotLambdaBody(*lam, inferredReturn,
                                                 /*targetOwnedMarker=*/false,
                                                 /*savedCurrentReturnType=*/nullptr);
+            } else if (!lamTargetRetOwned && inferredReturnCell_ &&
+                       isConcreteSlotReturnType(inferredReturn)) {
+                // A literal at a plain slot whose type may be an inferred one.
+                forEachLambdaReturnValue(*lam, [&](const ast::Expr* retVal) {
+                    if (!dynamic_cast<const ast::NullLiteralExpr*>(retVal) &&
+                        !lambdaReturnIsFreshOwned(*lam, *retVal) &&
+                        !valueIsKnownLend(*retVal, lam))
+                        *inferredReturnCell_ = true;
+                });
             }
             ctx_.setExprType(lam, lamTy);
         }

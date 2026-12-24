@@ -11,6 +11,7 @@
 // `SemaContext::resolvedType(const ast::Type&)`.
 
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -207,6 +208,26 @@ struct TypeRef {
     };
     std::vector<FuncParam> funcParams;
     bool funcReturnOwned = false;
+    // #11323 (§27.3, §36.5 rows 1 and 4): ONE cell for all function types whose
+    // return slot ExprTC infers in one member body (its LambdaExpr arm sets
+    // it; copies and `ExprTC::joinedFunctionType` carry it); it is true when
+    // some lambda of that member returns a value that is neither a known
+    // producer nor a known lend, and then
+    // `common::sourceExprProducesItsObject`, its only reader, keeps for a call
+    // through any of these types the answer it had before slots were inferred
+    // (the `for` disposes its source). It is shared, and must not become a
+    // bool of the one type, because the function values of one member reach
+    // each other's types (a reassignment, a `??`, a local of another lambda),
+    // and a mark that sits on the wrong type reads as "lends" and leaks
+    // (measured: 5 of 15 paths). It is no part of the type (no comparison,
+    // conversion, overload, instantiation, spelling, mangled name or metadata
+    // record reads it, and a written function type never has it), and it goes
+    // when sema's record of what a local holds knows every form that the
+    // ownership pass knows (#11323, #9228).
+    std::shared_ptr<bool> inferredReturnNotDecided;
+    bool returnSlotNotDecided() const {
+        return inferredReturnNotDecided && *inferredReturnNotDecided;
+    }
     TypeRef* funcReturn = nullptr;
 };
 
