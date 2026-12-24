@@ -134,4 +134,88 @@ inline std::string spellTypeArgsSuffix(const TypeRef* t) {
     return s;
 }
 
+// The offending TYPE ARGUMENT's own spelling, for the §14.2 constraint
+// refusal that names it — the `where T: class`, `where T: sendable` and
+// self-referential `where T: IComparable<T>` arms of
+// `Resolver::resolveNamed` (src/sema/TypeResolution_Names.cpp).
+//
+// fix #10633 (§14.2 *Constraints* / §14.1 *Instantiation and its site*,
+// v0.376): the argument is named by the type it IS — its own name with its
+// type arguments — because the type arguments are part of its identity
+// (§14.1) and because a HEAD alone can name a type that is not the argument
+// at all: the first written part of an IMPORTED name is the MODULE
+// (`Other2.Box` is a type; `Other2` is not), so a head read off the written
+// name can spell a generic instantiation of a module.
+//
+// The NAME is the WRITTEN path (so an imported or nested type keeps the
+// qualifier that says which type it is), and an ALIAS is spelled by its
+// EXPANSION (§27.8: "a type alias is a pure synonym — it does not create a
+// new type": the alias's own name would say nothing of the type the
+// constraint is about). The type-argument LIST is the tree's ONE list
+// speller above, read from the RESOLVED reference — which carries the
+// expansion's arguments for an alias and the written ones otherwise.
+//
+// `written` is the argument as written (null when the reference was
+// reconstructed from module metadata); `resolved` is the resolved reference.
+inline std::string spellConstraintTypeArgument(const ast::Type* written,
+                                               const TypeRef* resolved) {
+    if (!resolved || resolved->kind != TypeRef::Kind::Named) return "<type>";
+    std::string head;
+    if (!resolved->aliasResolvedHead.empty()) {
+        // An ALIAS: the expansion is the type the constraint is about, and
+        // the expansion is read off the RESOLVED reference's own DECLARATION
+        // — its qualified type name, plus the declaring module when the
+        // expansion is an IMPORTED one.
+        //
+        // WHY NOT `aliasResolvedHead`: that field carries the expansion's
+        // FIRST WRITTEN PART (§27.8 / #1462 — it is the head every builtin
+        // identity check reads), and for an IMPORTED expansion the first
+        // written part is the MODULE: the expansion of
+        // `type LocalAlias := R2B.Box<int>` spelled `R2B` with the
+        // expansion's argument list glued on — `R2B<int>`, a generic
+        // instantiation of a module, a type that does not exist in the
+        // program. The DECLARATION names the type itself (`Box`), and the
+        // declaring module (`R2B`) says which one it is.
+        //
+        // A LOCAL expansion keeps its bare qualified type name (`Box`, and
+        // `Outer.Inner` for a nested one — the first written part would stop
+        // at `Outer`), and a BUILT-IN expansion keeps its own name: a
+        // built-in declares no module, and one materialized on demand has no
+        // AST at all.
+        const TypeSymbol* decl = resolved->declaration;
+        if (decl) {
+            head = decl->qualifiedTypeName();
+            if (decl->decl == nullptr && !decl->moduleName.empty()) {
+                // An IMPORTED type: keep the module qualifier that says
+                // which type it is (§2.2 — a qualified name names the type
+                // it qualifies).
+                head = decl->moduleName + "." + head;
+            }
+        } else {
+            head = std::string(resolved->aliasResolvedHead);
+        }
+    } else if (written && written->kind == ast::TypeKind::Named &&
+               written->name && !written->name->parts.empty()) {
+        // The WRITTEN path: an imported or nested type's own name keeps
+        // its qualifier (`Other2.Box`).
+        for (std::size_t i = 0; i < written->name->parts.size(); ++i) {
+            if (i) head += '.';
+            head += std::string(written->name->parts[i]);
+        }
+    } else if (resolved->declaration) {
+        head = std::string(resolved->declaration->name);
+    } else {
+        head = std::string(resolved->headName());
+    }
+    if (!resolved->genericArgs.empty()) head += spellTypeArgsSuffix(resolved);
+    // The argument's NULLABILITY is part of its type — §3.2: a nullable
+    // form is a DIFFERENT type from its non-nullable form — so the
+    // spelling keeps the marker the argument was written with. The
+    // WRITTEN form wins where there is one (the refusal names the type
+    // the reader wrote); the resolved reference answers when the
+    // reference was reconstructed from module metadata.
+    if (written ? written->nullable : resolved->nullable) head += '?';
+    return head;
+}
+
 }  // namespace bezel::sema

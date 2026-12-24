@@ -254,7 +254,10 @@ BEZEL_TEST(sorted_set_class_element_3428, nullable_class_element_diagnoses_nulla
     bool foundConstraintNeedle = false;
     bool foundFalseNoCompareToClaim = false;
     for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.message.find(constraintNeedle("Ord")) != std::string::npos)
+        // The `?` is part of the type (§3.2: a nullable form is a DIFFERENT
+        // type from its non-nullable form), so the refusal names the type
+        // that was written — `Ord?`, not `Ord`.
+        if (d.message.find(constraintNeedle("Ord?")) != std::string::npos)
             foundConstraintNeedle = true;
         if (d.message.find("`Ord` declares no") != std::string::npos)
             foundFalseNoCompareToClaim = true;
@@ -280,7 +283,9 @@ BEZEL_TEST(sorted_set_class_element_3428, nullable_interface_element_diagnoses_n
     bool foundConstraintNeedle = false;
     bool foundFalseNotSelfComparableClaim = false;
     for (const auto& d : r.diagnostics.diagnostics()) {
-        if (d.message.find(constraintNeedle("IOrd")) != std::string::npos)
+        // The `?` is part of the type (§3.2), so the refusal names the type
+        // that was written — `IOrd?`, not `IOrd`.
+        if (d.message.find(constraintNeedle("IOrd?")) != std::string::npos)
             foundConstraintNeedle = true;
         if (d.message.find("does not declare a SELF-comparable") !=
             std::string::npos)
@@ -298,33 +303,49 @@ BEZEL_TEST(sorted_set_class_element_3428, nullable_interface_element_diagnoses_n
 // SELF-comparable interface" (the actual §4.18 constraint).
 //
 // THE TWO HALVES OF THE MESSAGE, AND WHY THE OFFENDING ARGUMENT IS SPELLED
-// `IComparable` AND NOT `IComparable<Ord>` (fix-forward of #5423). The
-// diagnostic is built in two independent pieces, and they are spelled by two
-// different helpers that were never the same helper:
+// `IComparable<Ord>` (fix-forward of #5423; fix #10633, §14.2 / §14.1,
+// v0.376). The diagnostic is built in two independent pieces, and they are
+// spelled by two different helpers that were never the same helper:
 //
-//   * the OFFENDING ARGUMENT comes from `arg->headName()`
-//     (TypeResolution_Names.cpp:3435, the kNullDeclSelfRefConstraints arm),
-//     and `TypeRef::headName()` returns `astNode->name->parts[0]` — the HEAD
-//     NAME ONLY, generic arguments dropped. The same is true of the general
-//     `where`-constraint emitter `argSpelling` (TypeResolution_Checks.cpp:
-//     10921), which joins `name->parts` and appends `?` for nullability and
-//     likewise never renders `genericArgs`. MEASURED on a second shape
-//     (`SortedSet<IOther<IOther>>`) the argument is likewise named `IOther`.
+//   * the OFFENDING ARGUMENT comes from the kNullDeclSelfRefConstraints arm
+//     (TypeResolution_Names.cpp), and it is spelled by `arg->headName()` —
+//     the HEAD NAME — plus, since fix #10633, the argument's own type-
+//     argument LIST (`spellTypeArgsSuffix`, src/sema/TypeSpelling.hpp):
+//     `TypeRef::headName()` returns `astNode->name->parts[0]` — the HEAD
+//     NAME ONLY, generic arguments dropped — so the argument used to be named
+//     `IComparable` and is now named `IComparable<Ord>`, the instantiation
+//     that actually failed (§14.1: an instantiation is the constructed type
+//     obtained by substituting type arguments for its type parameters, so
+//     `IComparable<Ord>` and `IComparable<string>` are two DIFFERENT types).
+//     The general `where`-constraint emitter `argSpelling`
+//     (TypeResolution_Checks.cpp) joins `name->parts`, appends `?` for
+//     nullability and likewise never renders `genericArgs` — that emitter is
+//     NOT touched by fix #10633 (it is a different site, and the issue names
+//     the three null-declaration arms). MEASURED on a second shape
+//     (`SortedSet<IOther<IOther>>`) the argument is likewise named
+//     `IOther<IOther>`.
 //   * the CONSTRAINT comes from `d.boundName`, which #5423 correctly changed
 //     from the bare `IComparable` to `IComparable<T>` — matching stdlib
 //     §4.18's declared `where T: IComparable<T>`.
 //
 // So the complete message on this revision is, verbatim:
 //
-//   type argument `IComparable` does not satisfy the constraint
+//   type argument `IComparable<Ord>` does not satisfy the constraint
 //   `where T: IComparable<T>` (§14.2)
 //
-// and this row now pins that WHOLE message. That is STRICTLY STRONGER than
+// and this row pins that WHOLE message. That is STRICTLY STRONGER than
 // `constraintNeedle("IComparable<Ord>")`: the earlier form asserted a
 // substring the compiler never emits on any input (it asked for the head name
 // to be followed by `<Ord>`), so it could only ever fail; it pinned neither
 // half. `constraintNeedle` above deliberately stops before the `where ` text,
 // which is why it cannot express the constraint half — hence the full needle.
+//
+// ⚠ WHAT CHANGED, AND WHAT THIS ROW NOW PINS (fix #10633, §14.2 / §14.1,
+// v0.376): the offending ARGUMENT is now spelled with its type arguments, so
+// the needle's `type argument `IComparable`` became
+// `type argument `IComparable<Ord>``. The row's VERDICT is unchanged — the
+// program is still REJECTED, and it is rejected by the same rule (§14.2's
+// self-referential `IComparable` bound).
 //
 // This is NOT a rejection→acceptance flip: `rejectsWith` still requires
 // `!r.ran`, so the program must still be REJECTED, and it is (MEASURED, the
@@ -338,7 +359,7 @@ BEZEL_TEST(sorted_set_class_element_3428, non_self_comparable_interface_still_di
     BEZEL_EXPECT_TRUE(rejectsWith(prog(
         "  using var b := new SortedSet<IComparable<Ord>>(); "
         "  return b.Count; "),
-        "type argument `IComparable` does not satisfy the constraint "
+        "type argument `IComparable<Ord>` does not satisfy the constraint "
         "`where T: IComparable<T>` (§14.2)"));
 }
 

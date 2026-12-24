@@ -143,7 +143,7 @@ BEZEL_TEST(inherited_conformance_nullability_5424,
            direct_listing_nullable_type_argument_rejected_spec_14_2) {
     BEZEL_EXPECT_TRUE(rejectsWithUnsatisfiedConstraint(
         prog("  using var b := new SortedSet<Ord?>(); return b.Count; "),
-        "Ord", "IComparable"));
+        "Ord?", "IComparable"));
 }
 
 // The INHERITED + NULLABLE shape, which distinguishes guard (a) from the
@@ -158,7 +158,7 @@ BEZEL_TEST(inherited_conformance_nullability_5424,
            inherited_nullable_type_argument_rejected_spec_14_2_rule_1) {
     BEZEL_EXPECT_TRUE(rejectsWithUnsatisfiedConstraint(
         prog("  using var b := new SortedSet<Derived?>(); return b.Count; "),
-        "Derived", "IComparable"));
+        "Derived?", "IComparable"));
 }
 
 // The same guard through the OTHER reachable spelling of the same
@@ -169,7 +169,7 @@ BEZEL_TEST(inherited_conformance_nullability_5424,
     BEZEL_EXPECT_TRUE(rejectsWithUnsatisfiedConstraint(
         prog("  using var d := new SortedDictionary<Derived?, int>(); "
              "  return d.Count;"),
-        "Derived", "IComparable"));
+        "Derived?", "IComparable"));
 }
 
 // ===========================================================================

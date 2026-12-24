@@ -6264,6 +6264,28 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                         argName += std::string(
                                             argAst->name->parts[i]);
                                     }
+                                    // fix #10633 (§14.2 *Constraints* / §14.1
+                                    // *Instantiation and its site*, v0.376):
+                                    // the offending TYPE ARGUMENT is named
+                                    // WITH its own type arguments — the
+                                    // argument's type arguments are part of
+                                    // its identity (§14.1), so `MyRec` cannot
+                                    // tell the reader which instantiation
+                                    // failed (`MyRec<int>` and `MyRec<string>`
+                                    // are two DIFFERENT types). The head is
+                                    // spelled as WRITTEN (so an imported
+                                    // argument keeps its module), and the type
+                                    // argument LIST comes from the tree's ONE
+                                    // list speller (`spellTypeArgsSuffix`,
+                                    // src/sema/TypeSpelling.hpp) — so the
+                                    // argument's own nullability and its
+                                    // other spellings are untouched, and only
+                                    // the DROPPED type arguments are added
+                                    // back.
+                                    if (!argAst->genericArgs.empty() && carg &&
+                                        carg->kind == TypeRef::Kind::Named) {
+                                        argName += spellTypeArgsSuffix(carg);
+                                    }
                                     if (argAst->nullable) argName += '?';
                                 }
                                 ctx_.diagnostics().report(
@@ -6369,10 +6391,31 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                             // message. argSpelling (TypeResolution_Checks.cpp) also
                             // returns "<type>" for a resolved TypeRef with no AST
                             // node, so use that for consistency.
-                            std::string argName = "<type>";
-                            if (arg && arg->kind == TypeRef::Kind::Named) {
-                                argName = std::string(arg->headName());
-                            }
+                            //
+                            // fix #10633 (§14.2 *Constraints* / §14.1
+                            // *Instantiation and its site*, v0.376): the
+                            // offending TYPE ARGUMENT is named by the type
+                            // it IS — its own name with its type arguments
+                            // — because the type arguments are part of its
+                            // identity (§14.1: `Holder<int>` and
+                            // `Holder<string>` are two DIFFERENT types) and
+                            // because a HEAD alone can name a type that is
+                            // not the argument at all: the first written
+                            // part of an IMPORTED name is the MODULE
+                            // (`Other2.Box` is a type; `Other2` is not).
+                            //
+                            // The NAME is the WRITTEN path (an imported or
+                            // nested type keeps the qualifier that says
+                            // which type it is) and an ALIAS is spelled by
+                            // its EXPANSION (§27.8); the type-argument LIST
+                            // is the tree's ONE list speller
+                            // (`spellTypeArgsSuffix`, src/sema/TypeSpelling.hpp)
+                            // read from the resolved reference. The speller
+                            // is the tree's ONE for this spelling
+                            // (`spellConstraintTypeArgument`, same header),
+                            // so the three §14.2 arms cannot drift.
+                            const std::string argName =
+                                spellConstraintTypeArgument(argAst, arg);
                             // fix #5998 item 4 (§14.2 "A type parameter as
                             // the type argument", case 1, v0.355): the
                             // argument is a TYPE PARAMETER, so the constraint
@@ -6472,10 +6515,32 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                 ctx_.builtinInterfaceSym("IComparable");
                             iComparableBound->genericArgs.push_back(
                                 bareMarker);
-                            std::string argName = "<type>";
-                            if (arg && arg->kind == TypeRef::Kind::Named) {
-                                argName = std::string(arg->headName());
-                            }
+                            // fix #10633 (§14.2 *Constraints* / §14.1
+                            // *Instantiation and its site*, v0.376): the
+                            // offending TYPE ARGUMENT is named by the type
+                            // it IS — `IComparable<Ord>`, not `IComparable`
+                            // — because the type arguments are part of its
+                            // identity (§14.1: an instantiation is the
+                            // constructed type obtained by substituting type
+                            // arguments for its type parameters):
+                            // `IComparable<Ord>` and `IComparable<string>`
+                            // are two DIFFERENT instantiations, and the head
+                            // name alone cannot tell the reader which one
+                            // failed.
+                            //
+                            // The NAME is the WRITTEN path (an imported or
+                            // nested type keeps the qualifier that says
+                            // which type it is) and an ALIAS is spelled by
+                            // its EXPANSION (§27.8); the type-argument LIST
+                            // is the tree's ONE list speller
+                            // (`spellTypeArgsSuffix`, src/sema/TypeSpelling.hpp)
+                            // read from the resolved reference. The speller
+                            // is the tree's ONE for this spelling
+                            // (`spellConstraintTypeArgument`, same header),
+                            // so the three §14.2 arms cannot drift.
+                            const std::string argName =
+                                spellConstraintTypeArgument(
+                                    t.genericArgs[c.slot].get(), arg);
                             // For primitives: use the same authority as
                             // checkOneConstraint's type arm
                             // (primitiveConformsToBuiltinInstanceIface).
