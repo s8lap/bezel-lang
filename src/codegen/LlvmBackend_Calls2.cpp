@@ -28694,6 +28694,18 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         std::unordered_map<std::string_view, const sema::TypeRef*> semaTy;
         if (receiverInstantiationSubst(memberSurfaceType(ifaceRecvTy),
                                        ms->parent, subst, semaTy)) {
+            // An argument that is itself an open parameter of this template
+            // (`where X: IP<A>`) says no more than an unbound one: binding it
+            // to the placeholder type would give the virtual call a signature
+            // that no override has.
+            for (auto it = semaTy.begin(); it != semaTy.end();) {
+                if (isBareTypeParamRef(it->second)) {
+                    subst.erase(it->first);
+                    it = semaTy.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             genericSubst_.insert(subst.begin(), subst.end());
             genericSubstSemaTy_.insert(semaTy.begin(), semaTy.end());
         }

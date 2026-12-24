@@ -408,3 +408,45 @@ BEZEL_TEST(class_bound_member_spec_14_2_10907,
     BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
         r, "reading the function-valued property"));
 }
+
+// ── A bound that names a type parameter ──────────────────────────────────────
+
+// §14.2: "the bound is read at the instantiation". The bound's argument is the
+// template's own parameter here, so it tells the erased template nothing. The
+// first form of #10907 bound it to the placeholder type, and these valid
+// programs stopped in IR verification.
+BEZEL_TEST(class_bound_member_spec_14_2_10907,
+           bound_that_names_a_type_parameter_spec_14_2) {
+    const JitResult r = runAotChecked(
+        "module P;\n"
+        "public class IP<A>\n"
+        "  public virtual method G(b: A): string => \"base\";\n"
+        "end IP;\n"
+        "public class S: IP<string>\n"
+        "  public override method G(b: string): string => b;\n"
+        "end S;\n"
+        "public class L: IP<long>\n"
+        "  public override method G(b: long): string => b.ToString();\n"
+        "end L;\n"
+        "public class M\n"
+        "  public static method H<X, Z>(x: X, b: Z): string\n"
+        "    where X: IP<Z> => x.G(b);\n"
+        "end M;\n"
+        "public class C<X, Z> where X: IP<Z>\n"
+        "  public static method H(x: X, b: Z): string => x.G(b);\n"
+        "end C;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    using var s := new S();\n"
+        "    using var l := new L();\n"
+        "    Console.WriteLine(M.H<S, string>(s, \"s\" + 1.ToString()));\n"
+        "    Console.WriteLine(M.H<L, long>(l, 5000000000L));\n"
+        "    Console.WriteLine(C<S, string>.H(s, \"c\" + 2.ToString()));\n"
+        "    Console.WriteLine(C<L, long>.H(l, 6000000000L));\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "s1\n5000000000\nc2\n6000000000\n");
+    BEZEL_EXPECT_FALSE(bezel::test::diagnosticMessageContains(r, "Sanitizer"));
+}
