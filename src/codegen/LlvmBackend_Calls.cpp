@@ -14,7 +14,6 @@
 #include "codegen/LlvmBackend_CompareTo.hpp"  // fix #9444 / #9976: the ONE `CompareTo`
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
-#include "codegen/LlvmBackend_CompareToOverload.hpp"  // fix #9974: bezel::codegen::classCompareToOverload
                                                         // — the CLASS element's self-typed `CompareTo`
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
                                        // value record (fix #8237; the SAME
@@ -4555,18 +4554,15 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
     // selected in its place by the class arms below; the `int` overload's
     // ABI is `int CompareTo(ptr, i32)`, so the ordering call passed the
     // ELEMENT POINTER where the callee wanted an `i32` and the IR verifier
-    // ABORTED the compiler. The lookup itself lives in
-    // LlvmBackend_CompareToOverload.hpp — ONE spelling, shared with the
-    // comparator thunk (LlvmBackend_Calls3.cpp), so an arm and the thunk
-    // cannot disagree about which member orders the element.
+    // ABORTED the compiler.
+    //
+    // fix #11045 (§14.2 rule 1 / §11.1, v0.368): the member is the witness the
+    // comparator thunk and `Math.Min` ask for (`compareToWitness`,
+    // LlvmBackend_CompareTo.hpp), so it is also found where a base class
+    // declares the overloads.
     auto classCompareTo =
         [&](const sema::TypeSymbol* d) -> sema::MethodSymbol* {
-        return classCompareToOverload(
-            ctx_, d,
-            [&](sema::MethodSymbol* m) { return methodFns_.count(m) != 0; },
-            [&](const sema::TypeSymbol* dd) {
-                return witnesses_->findMethodByName(dd, "CompareTo");
-            });
+        return classCompareToMember(ctx_, *witnesses_, d);
     };
 
     // The materialized-array temp to free before the terminal returns its
@@ -7622,7 +7618,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (sema::MethodSymbol* ifm =
                             selfComparableIfaceCompareTo(elemResolved))
                         ifaceCmpFn = ensureIfaceCmpThunk(
-                            elemResolved->declaration, ifm);
+                            *elemResolved, ifm);
                 }
                 if (isStrElem || cmpMs || ifaceCmpFn) {
                     // Element is a pointer (string object / class or interface
@@ -8424,7 +8420,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                     if (sema::MethodSymbol* ifm =
                             selfComparableIfaceCompareTo(uRef))
                         uIfaceCmpFn =
-                            ensureIfaceCmpThunk(uRef->declaration, ifm);
+                            ensureIfaceCmpThunk(*uRef, ifm);
                 }
                 if (uIsStr || uCmpMs || uIfaceCmpFn) {
                     llvm::Value* closureP =
@@ -9282,7 +9278,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                             selfComparableIfaceCompareTo(elemTypeRef))
                         ifaceCmpFn =
                             ensureIfaceCmpThunk(
-                                elemTypeRef->declaration, ifm);
+                                *elemTypeRef, ifm);
                 }
             }
             // fix #8272: an INHERITED `CompareTo` from a GENERIC base orders
@@ -10683,7 +10679,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
             // the pre-fix comparator choice then stands unchanged.
             llvm::Function* ifaceCmpFn =
                 ifaceCompareMs
-                    ? ensureIfaceCmpThunk(elemTRResolved->declaration,
+                    ? ensureIfaceCmpThunk(*elemTRResolved,
                                            ifaceCompareMs)
                     : nullptr;
             // Choose comparator: class IComparable → bz$classcmp$<M.Name>,
@@ -11143,7 +11139,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                 : selfComparableIfaceCompareTo(elemTR2Resolved);
             llvm::Function* ifaceCmpFn2 =
                 ifaceCompareMs2
-                    ? ensureIfaceCmpThunk(elemTR2Resolved->declaration,
+                    ? ensureIfaceCmpThunk(*elemTR2Resolved,
                                            ifaceCompareMs2)
                     : nullptr;
             // fix #7766 (stdlib §2.5 / §4.4 / §2.8, spec §14.2, v0.355): a
@@ -21610,7 +21606,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (!a->getType()->isPointerTy() || !b->getType()->isPointerTy())
                     return nullptr;
                 llvm::Function* thunk =
-                    ensureIfaceCmpThunk(order.type->declaration, cmpMs);
+                    ensureIfaceCmpThunk(*order.type, cmpMs);
                 if (!thunk) return nullptr;
                 llvm::Value* aSlot = entryAlloca(ptrTy());
                 llvm::Value* bSlot = entryAlloca(ptrTy());

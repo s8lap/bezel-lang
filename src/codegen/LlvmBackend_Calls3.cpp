@@ -1111,7 +1111,7 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         // #2768's thunk, selected by the exact §14.2 rule-3 constraint
         // (selfComparableIfaceCompareTo) and dispatched through the §13 itable.
         if (sema::MethodSymbol* ifm = selfComparableIfaceCompareTo(ty))
-            return ensureIfaceCmpThunk(ty->declaration, ifm);
+            return ensureIfaceCmpThunk(*ty, ifm);
         return nullptr;
     }
 

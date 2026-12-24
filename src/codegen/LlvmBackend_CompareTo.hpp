@@ -38,6 +38,7 @@
 #include "ast/Node.hpp"
 #include "codegen/SymbolQueries.hpp"
 #include "codegen/WitnessResolver.hpp"
+#include "sema/GenericParams.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeResolution.hpp"
@@ -89,6 +90,38 @@ inline WitnessResolver::BoundWitness compareToWitness(
         return witnesses.witnessAt(type, compareTo, {type});
     if (!sema::selfComparableIface(ctx, type, icomparable)) return {};
     return {compareTo, {}};
+}
+
+// `compareToWitness` for a caller that holds only the declaration of the
+// element (the class arms of the collection `Min` / `Max` / `Sort` /
+// `Sorted` family): the witness of `IComparable<decl>` at `decl`'s own type
+// parameters, declared or inherited (§14.2 *Interface conformance* rule 1).
+// Among overloads (§22.6) it is the one that takes `decl`, also where a generic
+// base writes it as its own type parameter (§11.2). Only the member is given:
+// such a caller derives the type arguments of a generic base from the element
+// type it holds. A class that is ordered only by its base's
+// `CompareTo(other: Base)` has no witness and keeps the member of that name,
+// as in the comparator thunk; so does an interface, whose callers dispatch
+// through the itable themselves.
+inline sema::MethodSymbol* classCompareToMember(
+        sema::SemaContext& ctx, const WitnessResolver& witnesses,
+        const sema::TypeSymbol* decl) {
+    if (!decl) return nullptr;
+    if (decl->kind == ast::TypeDeclKind::Class) {
+        sema::TypeRef* self = ctx.makeTypeRef();
+        self->kind = sema::TypeRef::Kind::Named;
+        self->declaration = const_cast<sema::TypeSymbol*>(decl);
+        for (std::string_view name : sema::genericParamNames(decl)) {
+            sema::TypeRef* param = ctx.makeTypeRef();
+            param->kind = sema::TypeRef::Kind::Named;
+            param->importedName = name;
+            self->genericArgs.push_back(param);
+        }
+        if (sema::MethodSymbol* witness =
+                compareToWitness(ctx, witnesses, self).method)
+            return witness;
+    }
+    return witnesses.findMethodByName(decl, "CompareTo");
 }
 
 }  // namespace bezel::codegen

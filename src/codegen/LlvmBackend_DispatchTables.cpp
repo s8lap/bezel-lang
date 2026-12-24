@@ -11720,15 +11720,39 @@ bool Emitter::isSynthesizedIEquatableEquals(const sema::MethodSymbol* ms,
     return recordIsAutoBearing(rec) && !witnesses_->findInterfaceImpl(rec, ms);
 }
 
-llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
+llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeRef& elemTy,
                                              sema::MethodSymbol* cmpMs) {
+    const sema::TypeSymbol* elemIface = elemTy.declaration;
     if (!elemIface || !cmpMs) return nullptr;
     auto descIt = descArray_.find(cmpMs->parent);
     auto idxIt = ifaceMethodIndex_.find(cmpMs);
     if (descIt == descArray_.end() || idxIt == ifaceMethodIndex_.end())
         return nullptr;
+    // fix #11045 (§14.2 *Interface conformance* rule 3 / §11.1, v0.368): the
+    // element is ordered by its witness of `IComparable<element>`. The
+    // implementing class may list `IComparable` at other types too, and the
+    // shared entry is the first of them, so the table is selected by the key
+    // of this instantiation (the lookup falls back to the shared entry for a
+    // class that has one instantiation). The element type is read at the
+    // instantiation being emitted, and a generic element interface has one
+    // thunk for each of its instantiations: `J<int>` and `J<string>` read
+    // different tables.
+    sema::TypeRef self;
+    self.kind = sema::TypeRef::Kind::Named;
+    self.declaration = const_cast<sema::TypeSymbol*>(elemIface);
+    if (!elemIface->genericParams.empty())
+        if (const sema::TypeRef* at =
+                types_->substitute(&elemTy, genericSubstSemaTy_);
+            at && at->declaration == elemIface)
+            self.genericArgs = at->genericArgs;
+    // Null when the element's type arguments are not concrete (an erased
+    // body): no instantiation is named there, and the shared entry is read.
+    llvm::GlobalVariable* instKey = ifaceInstItabKey(cmpMs->parent, {&self});
     std::string thunkName =
-        std::string("bz$ifacecmp$") + type_identity::mangledTypeName(elemIface);
+        std::string("bz$ifacecmp$") +
+        (elemIface->genericParams.empty()
+             ? type_identity::mangledTypeName(elemIface)
+             : type_identity::typeIdentitySpelling(&self));
     if (llvm::Function* existing = module_->getFunction(thunkName))
         return existing;
     auto* thunkTy =
@@ -11747,11 +11771,21 @@ llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
     llvm::Value* vptr = tb.CreateLoad(ptrTy(), aPtr);
     llvm::Value* itmap = tb.CreateLoad(
         ptrTy(), tb.CreateGEP(ptrTy(), vptr, {tb.getInt32(1)}));
-    auto* lookupFn =
-        runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
-    llvm::Value* itab = tb.CreateCall(
-        llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
-        lookupFn, {itmap, descIt->second}, "itab");
+    llvm::Value* itab = nullptr;
+    if (instKey) {
+        auto* instLookupFn = runtime_.declare(
+            "bz_itable_lookup_inst", ptrTy(), {ptrTy(), ptrTy(), ptrTy()});
+        itab = tb.CreateCall(
+            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy(), ptrTy()},
+                                    false),
+            instLookupFn, {itmap, instKey, descIt->second}, "itab");
+    } else {
+        auto* lookupFn =
+            runtime_.declare("bz_itable_lookup", ptrTy(), {ptrTy(), ptrTy()});
+        itab = tb.CreateCall(
+            llvm::FunctionType::get(ptrTy(), {ptrTy(), ptrTy()}, false),
+            lookupFn, {itmap, descIt->second}, "itab");
+    }
     llvm::Value* fnPtr = tb.CreateLoad(
         ptrTy(),
         tb.CreateGEP(ptrTy(), itab, {tb.getInt32(idxIt->second)}), "ifn");

@@ -9697,7 +9697,10 @@ private:
     // word: the arm is selected from the STATIC element type, by the exact
     // stdlib §4.4 constraint, and the dispatch performed is the ordinary one
     // every other interface call already uses.
-    llvm::Function* ensureIfaceCmpThunk(const sema::TypeSymbol* elemIface,
+    //
+    // `elemTy` is the element type, an interface, as the caller holds it. Its
+    // type arguments select the table: that of `IComparable<elemTy>` (#11045).
+    llvm::Function* ensureIfaceCmpThunk(const sema::TypeRef& elemTy,
                                         sema::MethodSymbol* cmpMs);
 
     // #481 / §13 / §23: the (non-static, non-indexer) PropertySymbol named
