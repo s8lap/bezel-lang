@@ -25145,51 +25145,7 @@ bool MethodOwnership::builtinOwnedSinkArg(const ast::Expr* callee,
 // builtinOwnedSinkArg's MemberAccessExpr/receiver-type-name-head dispatch.
 bool MethodOwnership::builtinOutOwnedArg(const ast::Expr* callee,
                                          std::size_t argPos) {
-    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
-    if (!ma || !ma->target) return false;
-    const sema::TypeRef* tt = ctx_.exprType(*ma->target);
-    // Built-in collections / handles resolve to a Named TypeRef with a null
-    // declaration and carry the type name on the AST node. A user type (non-
-    // null declaration) is handled by the declaration-based path instead.
-    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
-        return false;
-    if (!tt->astNode || !tt->astNode->name ||
-        tt->astNode->name->parts.empty())
-        return false;
-    const std::string_view cn = tt->headName();
-    const std::string_view m = ma->member;
-    // Owning collections — `where T: class`, so the moved-out element is
-    // always a disposable reference type (stdlib §4.5 / §4.7 / §4.9).
-    if (cn == "OwningStack"  && m == "TryPop")      return argPos == 0;
-    if (cn == "OwningQueue"  && m == "TryDequeue")  return argPos == 0;
-    // stdlib §4.5 / §4.7 (v0.171 #1336): OwningArray<T> and OwningLinkedList<T>
-    // both declare TryPopFirst/TryPopLast(out owned item: T?) — out-owned at
-    // arg 0. Fix #1466: OwningArray was missing here, so a PRE-DECLARED recipient
-    // (`arr.TryPopLast(out item)`) was never marked Owned by markOutOwnedArgs
-    // below — no scope-end reclaim armed for it, and an explicit `item?.Dispose()`
-    // dispatched the destructor without reclaiming the heap block (a leak).
-    if ((cn == "OwningLinkedList" || cn == "OwningArray") &&
-        (m == "TryPopFirst" || m == "TryPopLast")) return argPos == 0;
-    // NOTE: OwningSet<T>.TryTake and TryPop are NOT in builtinOutOwnedArg.
-    // Their formal parameter is `out owned`, so `userOutOwned` in markOutOwnedArgsCore
-    // handles them via the formal parameter check — builtinOutOwnedArg is redundant
-    // and causes a spurious §28.3 auto-drop warning on pre-declared out recipients.
-    // OwningDictionary<K,V>.TryPopValue(key, out owned value: V) — arg 1.
-    if (cn == "OwningDictionary" && m == "TryPopValue") return argPos == 1;
-    // Weak<T>.TryUpgrade has NO out parameter any more: fix #7508 (spec
-    // §28.13, stdlib §2.16, v0.355) re-typed it as the Try shape-(b)
-    // NULLABLE RETURN, `TryUpgrade(): owned Shared<T>?`, so the handle is
-    // produced by the call's RESULT and the caller's binding owns it. The
-    // old `out owned s: Shared<T>?` parameter (shape (a)) is not a member of
-    // `Weak<T>` any more and sema rejects it, so there is nothing to model
-    // here.
-    // Channel<T>.TryReceive(out owned item: T?) — arg 0, but only when T is a
-    // class/interface: for value-typed T and string the ownership modifiers
-    // drop out (stdlib §6.9), so there is no owned-out transfer to model.
-    if (cn == "Channel" && m == "TryReceive" && argPos == 0)
-        return !tt->genericArgs.empty() &&
-               isClassOrInterfaceResult(tt->genericArgs[0]);
-    return false;
+    return common::builtinOutOwnedArg(callee, argPos, ctx_);
 }
 
 // fix #9734 (§28.3.7, §28.3.4 *Producers* "Any call", §28.8, v0.360): the

@@ -6161,6 +6161,12 @@ void ExprTC::visitExpr(const ast::Expr& e) {
     } ctorLambdaThisNote{this, ctorLambdaRoot_
                                    ? dynamic_cast<const ast::IdentifierExpr*>(&e)
                                    : nullptr};
+    // #11323 (§22.4, §37.4): what the `out` arguments of a call leave in
+    // their recipients is recorded on exit, once the callee is resolved.
+    struct OutArgumentNote {
+        ExprTC* tc; const ast::CallExpr* call;
+        ~OutArgumentNote() { if (call) tc->noteOutArgumentWrites(*call); }
+    } outArgumentNote{this, dynamic_cast<const ast::CallExpr*>(&e)};
     // fix #4698 (§2.2, v0.313): normalize `Alias.Builtin.…` heads to the bare
     // built-in before any consumer classifies the expression.
     if (auto* nma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {

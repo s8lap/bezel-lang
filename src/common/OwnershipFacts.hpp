@@ -55,6 +55,7 @@
 namespace bezel::ast {
 struct Expr;
 struct Stmt;
+struct ForStmt;
 struct CallExpr;
 struct IndexExpr;
 struct MethodDecl;
@@ -511,6 +512,23 @@ const BuiltinOwnedReturn* builtinOwnedReturnOf(const ast::CallExpr& call,
 // These have no MethodSymbol, so recognition keys on the callee name plus — for
 // the names with a borrowing counterpart — an OWNING receiver type.
 bool isBuiltinOwnedTransferCall(const ast::CallExpr& call,
+                                const sema::SemaContext& ctx);
+
+// §36.4, §22.4, stdlib §4.5 / §4.7 / §4.9 (#860): is argument `argPos` of this
+// built-in member call an `out owned` slot (`OwningStack.TryPop`,
+// `OwningQueue.TryDequeue`, `TryPopFirst` / `TryPopLast`,
+// `OwningDictionary.TryPopValue`, `Channel<T>.TryReceive` over a class)? Its
+// recipient owns what the call puts there. The ownership pass marks the
+// recipient by it, and sema's record of what a local holds reads it too. A
+// member that declares the slot through a symbol (`OwningSet.TryPop`) is
+// read from its formal, not here.
+bool builtinOutOwnedArg(const ast::Expr* callee, std::size_t argPos,
+                        const sema::SemaContext& ctx);
+
+// §29.2, §37.4: is the source of this `for` an owning iterable
+// (`IOwningEnumerable<T>`, as `s.Drain()` gives)? Its iteration variable is
+// owned; that of every other source lends.
+bool iterableIsOwningEnumerable(const ast::ForStmt& fs,
                                 const sema::SemaContext& ctx);
 
 // §28.10 / §28.11 / stdlib §4.5 (v0.195) (#2146): a builtin owning-collection

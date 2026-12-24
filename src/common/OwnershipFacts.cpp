@@ -804,6 +804,18 @@ bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx) {
     // there is a read of that binding, a borrow.
     if (auto* atom = dynamic_cast<const ast::BindExpr*>(&e))
         return atom->body && producesFreshOwnedValue(*atom->body, ctx);
+    // A cast names the object of its operand (§17.4). Over a fresh value no
+    // other owner exists, so the cast hands that value on; over a named one
+    // the operand is no producer and neither is the cast.
+    if (auto* cast = dynamic_cast<const ast::TypeTestExpr*>(&e);
+        cast && cast->op == "as")
+        return cast->operand && producesFreshOwnedValue(*cast->operand, ctx);
+    // The `Result` of an `OwningTask<T>` hands the result over to its reader
+    // (§30.3), in the `.` and the `?.` spelling.
+    if ((dynamic_cast<const ast::MemberAccessExpr*>(&e) ||
+         dynamic_cast<const ast::NullCondMemberExpr*>(&e)) &&
+        owningTaskResultReadClassifiesOwned(&e, ctx))
+        return true;
     if (const ast::Expr& root = builderFluentRoot(e, ctx); &root != &e)
         return producesFreshOwnedValue(root, ctx);
     // A record or value builtin is a value: its `new` owes no disposal.
@@ -864,18 +876,90 @@ bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx) {
     if (!call || !call->callee) return false;
     if (calleeReturnsOwned(*call, ctx) || builtinOwnedReturnOf(*call, ctx))
         return true;
-    // §36.5 rows 2-3: a `Task`-family call mints its frame.
+    // §36.5 rows 2-3: a call of a mint-announcing declared type mints its
+    // frame, the `Task` family and the eight iterable heads alike.
     if (const ast::MethodDecl* md = calleeMethodDecl(*call, ctx)) {
         const sema::TypeRef* declared =
             md->returnType ? ctx.resolvedType(*md->returnType) : nullptr;
         return declared && declared->kind == sema::TypeRef::Kind::Named &&
-               isTaskFamilyHead(declared->headName());
+               (isTaskFamilyHead(declared->headName()) ||
+                isIterableInterfaceHead(declared->headName()));
     }
     // `T.Deserialize(d)` is declared by the user's type, not by a built-in.
     if (!dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*call->callee)) &&
         isBuiltinOwnedTransferCall(*call, ctx))
         return isClassLikeResult(ctx.exprType(e));
     return functionValueReturnsOwned(*call->callee);
+}
+
+// §36.4, stdlib §4.5 / §4.7 / §4.9 (#860): the built-in members with an
+// `out owned` slot, and the slot's position. See the header.
+bool builtinOutOwnedArg(const ast::Expr* callee, std::size_t argPos,
+                        const sema::SemaContext& ctx) {
+    const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    if (!ma || !ma->target) return false;
+    const sema::TypeRef* tt = ctx.exprType(*ma->target);
+    // Built-in collections / handles resolve to a Named TypeRef with a null
+    // declaration and carry the type name on the AST node. A user type (non-
+    // null declaration) is handled by the declaration-based path instead.
+    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
+        return false;
+    if (!tt->astNode || !tt->astNode->name ||
+        tt->astNode->name->parts.empty())
+        return false;
+    const std::string_view cn = tt->headName();
+    const std::string_view m = ma->member;
+    // Owning collections — `where T: class`, so the moved-out element is
+    // always a disposable reference type (stdlib §4.5 / §4.7 / §4.9).
+    if (cn == "OwningStack"  && m == "TryPop")      return argPos == 0;
+    if (cn == "OwningQueue"  && m == "TryDequeue")  return argPos == 0;
+    // stdlib §4.5 / §4.7 (v0.171 #1336): OwningArray<T> and OwningLinkedList<T>
+    // both declare TryPopFirst/TryPopLast(out owned item: T?) — out-owned at
+    // arg 0. Fix #1466: OwningArray was missing here, so a PRE-DECLARED recipient
+    // (`arr.TryPopLast(out item)`) was never marked Owned by markOutOwnedArgs
+    // below — no scope-end reclaim armed for it, and an explicit `item?.Dispose()`
+    // dispatched the destructor without reclaiming the heap block (a leak).
+    if ((cn == "OwningLinkedList" || cn == "OwningArray") &&
+        (m == "TryPopFirst" || m == "TryPopLast")) return argPos == 0;
+    // NOTE: OwningSet<T>.TryTake and TryPop are NOT in builtinOutOwnedArg.
+    // Their formal parameter is `out owned`, so `userOutOwned` in markOutOwnedArgsCore
+    // handles them via the formal parameter check — builtinOutOwnedArg is redundant
+    // and causes a spurious §28.3 auto-drop warning on pre-declared out recipients.
+    // OwningDictionary<K,V>.TryPopValue(key, out owned value: V) — arg 1.
+    if (cn == "OwningDictionary" && m == "TryPopValue") return argPos == 1;
+    // Weak<T>.TryUpgrade has NO out parameter any more: fix #7508 (spec
+    // §28.13, stdlib §2.16, v0.355) re-typed it as the Try shape-(b)
+    // NULLABLE RETURN, `TryUpgrade(): owned Shared<T>?`, so the handle is
+    // produced by the call's RESULT and the caller's binding owns it. The
+    // old `out owned s: Shared<T>?` parameter (shape (a)) is not a member of
+    // `Weak<T>` any more and sema rejects it, so there is nothing to model
+    // here.
+    // Channel<T>.TryReceive(out owned item: T?) — arg 0, but only when T is a
+    // class/interface: for value-typed T and string the ownership modifiers
+    // drop out (stdlib §6.9), so there is no owned-out transfer to model.
+    if (cn == "Channel" && m == "TryReceive" && argPos == 0)
+        return !tt->genericArgs.empty() && tt->genericArgs[0] &&
+               tt->genericArgs[0]->declaration &&
+               isClassLikeResult(tt->genericArgs[0]);
+    return false;
+}
+
+// §29.2, §37.4: is the source of this `for` an owning iterable
+// (`IOwningEnumerable<T>`: `s.Drain()`), whose iteration variable is owned?
+// The owning half of the iterator-format enumerable heads, the intersection
+// of two registry predicates. // per #3419
+bool iterableIsOwningEnumerable(const ast::ForStmt& fs,
+                                const sema::SemaContext& ctx) {
+    if (!fs.iterable) return false;
+    const sema::TypeRef* tt = ctx.exprType(*fs.iterable);
+    if (!tt || tt->kind != sema::TypeRef::Kind::Named) return false;
+    std::string_view head;
+    if (tt->astNode && tt->astNode->name && !tt->astNode->name->parts.empty())
+        head = tt->headName();
+    else if (!tt->importedName.empty())
+        head = tt->importedName;
+    return isIterFormatEnumerableHead(head) &&
+           isOwningIterableInterfaceHead(head);
 }
 
 bool isBuiltinOwnedTransferCall(const ast::CallExpr& call,

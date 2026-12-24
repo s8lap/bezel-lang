@@ -6167,23 +6167,67 @@ static const ast::Expr& peelBang(const ast::Expr& e) {
 }
 
 // See the header. // per §36.3 (v0.371), #8193
-void ExprTC::noteLocalWrite(const Symbol* local, const ast::Expr& value,
+void ExprTC::noteLocalHolds(const Symbol* local, unsigned kind,
                             bool replaces) {
     unsigned& held = localHolds_[local];
-    if (replaces) held = 0;
-    if (dynamic_cast<const ast::NullLiteralExpr*>(&value)) return;
-    const bool fresh = common::producesFreshOwnedValue(value, ctx_);
-    // An `await` hands over what its task type says, which is not read here.
-    const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&peelBang(value));
-    const unsigned kind = fresh                             ? kHoldsFresh
-                          : unary && unary->op == "await" ? 0
-                                                            : kHoldsOther;
     if (replaces)
         held = kStateFixed | kind;
     else if ((held & kStateFixed) && (kind & ~held))
         held |= kind | kMismatch;
     else
         held |= kind;
+}
+
+void ExprTC::noteLocalWrite(const Symbol* local, const ast::Expr& value,
+                            bool replaces) {
+    if (dynamic_cast<const ast::NullLiteralExpr*>(&value)) {
+        if (replaces) localHolds_[local] = 0;
+        return;
+    }
+    const bool fresh = common::producesFreshOwnedValue(value, ctx_);
+    // An `await` hands over what its task type says, which is not read here.
+    const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&peelBang(value));
+    noteLocalHolds(local,
+                   fresh                             ? kHoldsFresh
+                   : unary && unary->op == "await" ? 0
+                                                     : kHoldsOther,
+                   replaces);
+}
+
+// See the header. A named argument is bound by its name, which this does not
+// read; its recipient keeps what the record says. // per §22.4, §37.4
+void ExprTC::noteOutArgumentWrites(const ast::CallExpr& ce) {
+    if (!ce.callee) return;
+    const auto* callee =
+        dynamic_cast<const MethodSymbol*>(ctx_.exprSymbol(*ce.callee));
+    for (std::size_t pos = 0; pos < ce.args.size(); ++pos) {
+        const ast::CallArgument& a = ce.args[pos];
+        if (!a.value || !a.name.empty()) continue;
+        if (a.modifier != "out" && a.modifier != "out var") continue;
+        auto* local = dynamic_cast<LocalSymbol*>(ctx_.exprSymbol(*a.value));
+        if (!local) continue;
+        unsigned kind = 0;
+        if (callee) {
+            const std::string_view formal =
+                sema::formalParamModifier(*callee, pos);
+            if (formal == "out owned") kind = kHoldsFresh;
+            else if (formal == "out") kind = kHoldsOther;
+            else continue;
+        } else if (common::builtinOutOwnedArg(ce.callee.get(), pos, ctx_)) {
+            kind = kHoldsFresh;
+        } else {
+            continue;
+        }
+        // An inline `out var` declares the local here; a pre-declared one is
+        // replaced when the call stands in its declaring block.
+        bool replaces = a.modifier == "out var";
+        if (!replaces && currentScope_) {
+            auto here = currentScope_->names.find(local->name);
+            replaces = here != currentScope_->names.end() &&
+                       here->second == local;
+        }
+        noteLocalHolds(local, kind, replaces);
+    }
 }
 
 // See the header. A local is judged by what it holds at the return, and only a
@@ -36190,6 +36234,8 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             // dispatch, and codegen's slot layout see the right type.
             if (lcTy) lsym->declType = lcTy;
             currentScope_->names[lc->name] = lsym;
+            // A `const` is written once, here. // per #11323
+            if (lc->value) noteLocalWrite(lsym, *lc->value, /*replaces=*/true);
             // §7.4 (issue #418, v0.201 #2049): a nullable-typed const
             // local initialized with a non-null value is known non-null
             // for the rest of its scope — its narrowing is never
@@ -40157,6 +40203,13 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 lsym->declType = forAnnot;
             }
             forScope.names[fs->varName] = lsym;
+            // §37.4: the variable of a loop over an owning iterable is owned;
+            // that of any other source lends. // per #11323
+            noteLocalHolds(lsym,
+                           common::iterableIsOwningEnumerable(*fs, ctx_)
+                               ? kHoldsFresh
+                               : kHoldsOther,
+                           /*replaces=*/true);
         }
         Scope* saveScope = currentScope_;
         currentScope_ = &forScope;

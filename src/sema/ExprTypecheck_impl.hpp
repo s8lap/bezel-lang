@@ -1722,6 +1722,16 @@ private:
     std::unordered_map<const Symbol*, unsigned> localHolds_;
     void noteLocalWrite(const Symbol* local, const ast::Expr& value,
                         bool replaces);
+    // The same record for a local that gets its value by another way than an
+    // initializer or an assignment (§37.4): the recipient of an `out`
+    // argument, the variable of a `for`. `kind` is `kHoldsFresh` or
+    // `kHoldsOther`. // per #11323
+    void noteLocalHolds(const Symbol* local, unsigned kind, bool replaces);
+    // Each `out` argument of this call that names a local: the local holds a
+    // fresh value after an `out owned` slot (a declared formal, or a built-in
+    // member's, `common::builtinOutOwnedArg`), and another one after a plain
+    // `out` slot of a declared callee. // per §22.4, §37.4, #11323
+    void noteOutArgumentWrites(const ast::CallExpr& ce);
 
     // fix #1820 (§28.3): walk a lambda body and call `fn` for every value-
     // carrying return statement and the expression body (if present). The

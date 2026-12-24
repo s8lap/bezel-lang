@@ -4366,16 +4366,7 @@ void MethodOwnership::seedOwningMatchArmBindings(const ast::CaseArm& arm,
 // iterator-format ENUMERABLE heads -- the intersection of two existing
 // BuiltinRegistry authorities, no new table. // per §29.2, #3419
 bool MethodOwnership::iterableIsOwningEnumerable(const ast::ForStmt& fs) {
-    if (!fs.iterable) return false;
-    const sema::TypeRef* tt = ctx_.exprType(*fs.iterable);
-    if (!tt || tt->kind != sema::TypeRef::Kind::Named) return false;
-    std::string_view head;
-    if (tt->astNode && tt->astNode->name && !tt->astNode->name->parts.empty())
-        head = tt->headName();
-    else if (!tt->importedName.empty())
-        head = tt->importedName;
-    return common::isIterFormatEnumerableHead(head) &&
-           common::isOwningIterableInterfaceHead(head);
+    return common::iterableIsOwningEnumerable(fs, ctx_);
 }
 
 // fix #7073 (§28.3 "Ownership state of locals" / §15.4 "Collection literals",
@@ -21143,6 +21134,21 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
                         return;  // bare force-unwrap of a named OWNED param
                 }
             }
+        }
+        // A local of this lambda's own body that holds a fresh value at this
+        // return by sema's record, and got it by no initializer (the
+        // recipient of an `out owned` slot, the variable of a loop over an
+        // owning iterable), hands it on. // per §37.4, #11323
+        if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(
+                lookThroughForceUnwrap(&re))) {
+            const auto held = ctx_.localReturn(*rid);
+            auto* own = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*rid));
+            if (held.fresh && !held.lends && own && own->decl &&
+                !dynamic_cast<const ast::LocalDecl*>(own->decl) &&
+                !dynamic_cast<const ast::LocalConstDecl*>(own->decl) &&
+                own->decl->span.begin.offset >= lam.span.begin.offset &&
+                own->decl->span.end.offset <= lam.span.end.offset)
+                return;
         }
         // A bare read of an `owned` field is a borrow; the `move` above is
         // the transfer. The holder frees the field again. // per §36.4
