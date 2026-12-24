@@ -9409,9 +9409,11 @@ llvm::Value* Emitter::explicitDisposeOwnedReceiverSlot(
 // false when nothing was emitted (matching the original chain's silent
 // no-op for a non-pointer/null `recv`), true when the whole receiver was
 // disposed and the caller should treat the call as a lowered void result.
-bool Emitter::emitExplicitDisposeChain(const ast::Expr& target,
+bool Emitter::emitExplicitDisposeChain(const ast::Expr& spelled,
                                         llvm::Value* recv) {
     if (!recv || !recv->getType()->isPointerTy()) return false;
+    // `x!` is the place `x` (§17.8): the slot to clear is that of `x`.
+    const ast::Expr& target = *peelForInSourceBang(&spelled);
     // fix #2967 (spec §28.2 / §28.3, v0.240): every branch of
     // the chain below EXCEPT the final `else` performs a
     // BUILT-IN's release right here, and therefore owes the

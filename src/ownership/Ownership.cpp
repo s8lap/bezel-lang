@@ -8104,6 +8104,102 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
     return OwnershipState::Borrowed;
 }
 
+// §36.4, the `??`, `if` and `case` rows (K7): the meet of the arms. A `null` or
+// `throw` arm absorbs (K7.5); an arm that is not an expression is null here.
+ValueOwnership MethodOwnership::joinOwnership(
+    const std::vector<const ast::Expr*>& arms) {
+    std::optional<ValueOwnership> meet;
+    for (const ast::Expr* arm : arms) {
+        if (arm && (dynamic_cast<const ast::NullLiteralExpr*>(arm) ||
+                    dynamic_cast<const ast::ThrowExpr*>(arm)))
+            continue;
+        const ValueOwnership state =
+            arm ? valueOwnership(*arm) : ValueOwnership::Unknown;
+        const auto lends = [](ValueOwnership s) {
+            return s == ValueOwnership::Borrowed ||
+                   s == ValueOwnership::PartlyBorrowed;
+        };
+        if (!meet || *meet == state)
+            meet = state;
+        else
+            meet = lends(*meet) || lends(state) ? ValueOwnership::PartlyBorrowed
+                                                : ValueOwnership::Unknown;
+    }
+    return meet.value_or(ValueOwnership::Unknown);
+}
+
+// See the header. Every Borrowed answer below rests on a row of §36.4; a form
+// without one is Unknown, never a borrow.
+ValueOwnership MethodOwnership::valueOwnership(const ast::Expr& e) {
+    const ast::Expr& value = *lookThroughForceUnwrap(&e);
+    if (const auto* atom = dynamic_cast<const ast::BindExpr*>(&value))
+        return atom->body ? valueOwnership(*atom->body)
+                          : ValueOwnership::Unknown;
+
+    sema::Symbol* const symbol = ctx_.exprSymbol(value);
+    const auto producer = [&] {
+        return producerState(value) == OwnershipState::Owned
+                   ? ValueOwnership::Owned
+                   : ValueOwnership::Unknown;
+    };
+    std::vector<const ast::Expr*> arms;
+    if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&value)) {
+        arms = {cond->thenValue.get(), cond->elseValue.get()};
+    } else if (const auto* sel = dynamic_cast<const ast::CaseExpr*>(&value)) {
+        for (const ast::CaseArm& arm : sel->arms)
+            arms.push_back(arm.bodyKind == ast::CaseArmBodyKind::Expression
+                               ? arm.exprBody.get()
+                               : nullptr);
+    } else if (const auto* bin = dynamic_cast<const ast::BinaryExpr*>(&value);
+               bin && bin->op == "??" && !symbol) {
+        // With a symbol it is a user-defined `operator ??`, a call.
+        arms = {bin->left.get(), bin->right.get()};
+    }
+    if (!arms.empty()) {
+        const ValueOwnership meet = joinOwnership(arms);
+        return meet == ValueOwnership::Unknown ? producer() : meet;
+    }
+
+    const sema::TypeRef* const type = ctx_.exprType(value);
+    const auto* const name = dynamic_cast<const ast::IdentifierExpr*>(&value);
+    if (name && (dynamic_cast<sema::LocalSymbol*>(symbol) ||
+                 dynamic_cast<sema::ParameterSymbol*>(symbol))) {
+        const char* moveOnlyKind = nullptr;  // §15.3: its unmarked read moves
+        return common::isMoveOnlyValueType(type, ctx_, moveOnlyKind)
+                   ? ValueOwnership::Unknown
+                   : ValueOwnership::Borrowed;
+    }
+    // Before producerState, which answers Owned for some calls that the
+    // standard library declares a borrow (`xs.First()` over nested collections).
+    const auto* const call = dynamic_cast<const ast::CallExpr*>(&value);
+    if (usingVarInitIsRecognizedBorrow(value) ||
+        (call && builtinCallResultIsStdlibBorrow(*call)))
+        return ValueOwnership::Borrowed;
+    if (const ValueOwnership state = producer();
+        state == ValueOwnership::Owned)
+        return state;
+
+    const bool isCollection = type &&
+                              type->kind == sema::TypeRef::Kind::Named &&
+                              isOwningCollectionNameHead(type->headName());
+    if (!isCollection && !isClassOrInterfaceResult(type))
+        return ValueOwnership::Unknown;
+    if (name && name->name == "this") return ValueOwnership::Borrowed;
+    if (const auto* cast = dynamic_cast<const ast::TypeTestExpr*>(&value);
+        cast && cast->op == "as")
+        return ValueOwnership::Borrowed;
+    // A getter "may not return a fresh owned value", an imported one included.
+    if (dynamic_cast<sema::PropertySymbol*>(symbol))
+        return ValueOwnership::Borrowed;
+    // §36.5 row 4. callResultIsAnnouncedBorrow does not know an imported
+    // method; one that returns an owning collection is classified here.
+    if (callResultIsAnnouncedBorrow(value)) return ValueOwnership::Borrowed;
+    if (call && call->callee && isCollection &&
+        dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee)))
+        return ValueOwnership::Borrowed;
+    return ValueOwnership::Unknown;
+}
+
 // fix #10750 (§28.3 *Captured owned bindings*, v0.365): does storing
 // `value` at a location of type `target` give that location an OWNED value?
 // `frame` is the lambda whose body the store is in (null: the method body); an
@@ -14850,6 +14946,47 @@ bool MethodOwnership::disposeReceiverIsBorrowingCollectionElement(
     return false;
 }
 
+// Whether `e` is a `move`, or a binding atom or a join whose every value is
+// one. A `null` or `throw` arm has no value (§36.4). `moves` gets the name each
+// `move` takes, true if one of them is reached through no `case` and no atom
+// (`plain`): the dataflow of a lambda records only such a `move`.
+static bool everyValueIsMoved(const ast::Expr& e, bool plain,
+                              std::unordered_map<std::string, bool>& moves) {
+    const ast::Expr& value = *peelForceUnwraps(&e);
+    const auto moved = [&](const std::unique_ptr<ast::Expr>& arm, bool seen) {
+        return arm && (dynamic_cast<const ast::NullLiteralExpr*>(arm.get()) ||
+                       dynamic_cast<const ast::ThrowExpr*>(arm.get()) ||
+                       everyValueIsMoved(*arm, seen, moves));
+    };
+    if (const auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&value))
+        return moved(cond->thenValue, plain) && moved(cond->elseValue, plain);
+    if (const auto* sel = dynamic_cast<const ast::CaseExpr*>(&value))
+        return std::all_of(sel->arms.begin(), sel->arms.end(),
+                           [&](const ast::CaseArm& arm) {
+                               return arm.bodyKind ==
+                                          ast::CaseArmBodyKind::Expression &&
+                                      moved(arm.exprBody, false);
+                           });
+    if (const auto* atom = dynamic_cast<const ast::BindExpr*>(&value))
+        return moved(atom->body, false);
+    // An operand of `??` may be a join of moves, but not itself a `move` (A7).
+    if (const auto* bin = dynamic_cast<const ast::BinaryExpr*>(&value);
+        bin && bin->op == "??") {
+        const auto joined = [&](const std::unique_ptr<ast::Expr>& operand) {
+            const auto* mark = dynamic_cast<const ast::UnaryExpr*>(
+                operand ? peelForceUnwraps(operand.get()) : nullptr);
+            return !(mark && mark->op == "move") && moved(operand, plain);
+        };
+        return joined(bin->left) && joined(bin->right);
+    }
+    const auto* un = dynamic_cast<const ast::UnaryExpr*>(&value);
+    if (!un || un->op != "move" || !un->operand) return false;
+    const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
+        peelForceUnwraps(un->operand.get()));
+    moves[name ? std::string(name->name) : std::string()] |= plain;
+    return true;
+}
+
 // §28.6 "Who may call Dispose()" (v0.184, #1653): explicit disposal requires
 // a receiver the disposer OWNS. See spec §28.6's "Who may call Dispose()"
 // (anchor sec-who-may-dispose). This check rejects only the GENUINE-borrow
@@ -14902,18 +15039,120 @@ bool MethodOwnership::disposeReceiverIsBorrowingCollectionElement(
 //       holder owns — e.g. a `[1]Subscription`) is admitted (not a heap owning
 //       collection).
 //
-// Skips entirely when the receiver's OWN static type is an owning COLLECTION:
-// checkBorrowedOwningCollectionCapability (called earlier in the same CallExpr
-// handler, Ownership_Checks.cpp) already fully enforces the CONTAINER's own
-// Dispose — a different question from an ELEMENT's — so running both here would
-// double-report the same call.
-void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& recv,
-                                                     SourceLocation loc) {
+// An owning COLLECTION is judged by its own leg: there a borrowed local or a
+// plain call result IS known to be a borrow, so what the class receivers leave
+// unenforced above is refused.
+void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
+                                                     bool nullConditional) {
+    // `x!` is classified as `x` is (§17.8), and so is `x!!`: every leg below
+    // reads `recv`.
+    const ast::Expr& recv = *peelForceUnwraps(&spelled);
+    // The receiver's own span: the parser does not fill in the callee's.
+    const SourceLocation loc = recv.span.begin;
+    // Two walks, and two arms of the dataflow, can meet one receiver.
+    if (disposalRefusedAt(loc)) return;
     // §28.6 / §28.8.1 (#11055): a property read is not a place, so `move` does
     // not make it owned.
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&recv);
         un && un->op == "move" && rejectMoveOfPropertyRead(*un))
         return;
+    sema::Symbol* const recvSym = ctx_.exprSymbol(recv);
+    const auto* const recvLocal = dynamic_cast<sema::LocalSymbol*>(recvSym);
+    // §23.3 (#11139): the parameter of a `set` accessor "takes a borrow", that
+    // of a `set(owned)` owns. Sema records either as a local of the property.
+    if (const auto* prop = dynamic_cast<const ast::PropertyDecl*>(
+            recvLocal ? recvLocal->decl : nullptr)) {
+        const auto takesOwned = [](const ast::PropertyAccessor& acc) {
+            return acc.isSet && acc.setterParamMod == "owned";
+        };
+        if (std::none_of(prop->accessors.begin(), prop->accessors.end(),
+                         takesOwned))
+            report(Severity::Error, loc,
+                   "cannot call `Dispose()` on `" +
+                       std::string(recvLocal->name) +
+                       "`: the parameter of a `set` accessor is a borrow "
+                       "(§23.3, §37.3 \"Who may call Dispose()\") — the "
+                       "assigned value's owner disposes it; declare "
+                       "`set(owned)` to take ownership");
+        return;
+    }
+    // Whether any other local owns its value is a fact of the dataflow
+    // (§35.5's owning-match bindings included), so the structural walk leaves
+    // it to the walk that has one. A catch binding never does (§31.1).
+    if (disposalWalkIsStructural_ && recvLocal && !isCatchBorrow(recvSym))
+        return;
+
+    // §37.3 *Borrowed owning collections*: `Dispose()` frees the container and
+    // cascades to its elements, which the owner disposes again. (The mutating
+    // operations keep dispose-exactly-once and stay available on a borrow.)
+    if (const sema::TypeRef* rt = ctx_.exprType(recv);
+        rt && rt->kind == sema::TypeRef::Kind::Named &&
+        isOwningCollectionNameHead(rt->headName())) {
+        if (!rt->astNode) return;
+        if (exprIsFieldDisposableHere(recv)) {
+            // The lowering does not clear the slot behind `?.`, so the object
+            // that holds the field would dispose the collection again.
+            if (dynamic_cast<const ast::NullCondMemberExpr*>(&recv))
+                report(Severity::Error, loc,
+                       "cannot call `Dispose` on an owning collection read "
+                       "through `?.`: §37.3 admits it, but the compiler does "
+                       "not support it yet; test the object for `null` and "
+                       "dispose the field through `.`");
+            return;
+        }
+        if (const auto* ps = dynamic_cast<sema::ParameterSymbol*>(recvSym);
+            ps && (ps->modifier == "owned" || ps->modifier == "out owned"))
+            return;
+        // A borrowed local (`var items := h.GetItems()`) is Borrowed in
+        // `states_`. An owned one is not, and stays so after its disposal
+        // (§37.1: a second call does nothing) or while it holds `null`.
+        if (const auto it = states_.find(recvSym);
+            recvSym && it != states_.end() &&
+            it->second.state != OwnershipState::Borrowed)
+            return;
+        // §37.3 admits an unbound owned temporary and a `move` result. Only
+        // `?.`, and a `move` where no dataflow records it, have a lowering
+        // that neither leaks nor disposes twice. A lambda in a block body needs
+        // a plain `move` of each name for that: the dataflow does not record
+        // one in a `case` or an atom, and the lambda disposes its parameter
+        // again.
+        const ValueOwnership whose = valueOwnership(recv);
+        const bool temporary = whose == ValueOwnership::Owned;
+        std::unordered_map<std::string, bool> moves;
+        if (temporary &&
+            (nullConditional ||
+             (disposalWalkIsStructural_ &&
+              everyValueIsMoved(recv, true, moves) &&
+              (localsHaveNoDataflow_ ||
+               std::all_of(moves.begin(), moves.end(),
+                           [](const auto& move) { return move.second; })))))
+            return;
+        if (whose == ValueOwnership::Unknown) {
+            if (disposalWalkIsStructural_) return;
+            report(Severity::Error, loc,
+                   "cannot call `Dispose` on this form of an owning collection: "
+                   "the compiler cannot tell whether the value is owned (§37.3); "
+                   "bind it with `using var`, or dispose the variable itself");
+            return;
+        }
+        if (temporary) {
+            report(Severity::Error, loc,
+                   "cannot call `Dispose` on this form of an owning collection: "
+                   "§37.3 admits it, but the compiler does not support it yet; "
+                   "bind the value with `using var`, or dispose the variable "
+                   "itself");
+            return;
+        }
+        report(
+            Severity::Error, loc,
+            "cannot call `Dispose` on a borrowed owning collection — its "
+            "owner disposes the container and its elements; disposing it here "
+            "would double-free. The owner (a `using var`, an owned local, or "
+            "the object whose field this is) disposes it (§28.6 Borrowed "
+            "owning collections).");
+        return;
+    }
+
     // §28.3 (#11055): a join of borrows is a borrow, so each arm of an `(if …)`
     // or a `??` must itself be disposable. A join of an owned arm with a borrow
     // is the ownership meet's to report.
@@ -14930,15 +15169,9 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& recv,
         if ((producerState(*arms[0]) == OwnershipState::Owned) ==
             (producerState(*arms[1]) == OwnershipState::Owned))
             for (const ast::Expr* arm : arms)
-                checkDisposeReceiverOwnership(*lookThroughForceUnwrap(arm),
-                                              arm->span.begin);
+                checkDisposeReceiverOwnership(*arm, nullConditional);
         return;
     }
-
-    if (const sema::TypeRef* rt = ctx_.exprType(recv))
-        if (rt->kind == sema::TypeRef::Kind::Named &&
-            isOwningCollectionNameHead(rt->headName()))
-            return;
 
     if (exprIsFieldDisposableHere(recv)) return;
 
@@ -21443,72 +21676,6 @@ bool MethodOwnership::exprIsStaticMemberRead(const ast::Expr& e) const {
     return false;
 }
 
-// §28.6 *Borrowed owning collections* (#1008 Part C). A BORROW of an owning
-// collection grants read access only: the ownership-transferring and disposing
-// operations are unavailable, because the borrower is not the container's owner
-// and must not dispose it (a double-free of the owner's container) nor change
-// which elements the owner will dispose. The current scope's OWNED owning
-// collections keep their full API — an `owned` field in its declaring type's
-// code, or a local / parameter currently in the Owned state. // per §28.6
-void MethodOwnership::checkBorrowedOwningCollectionCapability(
-    const ast::CallExpr& call) {
-    // The one MEMORY-unsafe operation on a borrowed owning collection is
-    // `Dispose`: it frees the container and cascades to its elements, which the
-    // actual owner ALSO frees at scope/destructor end — a double-free. The
-    // mutation / transfer operations (`Add`, `Drain`, `Pop*`, `Remove*`,
-    // `Clear`, indexer-set) are memory-safe on a borrow — they preserve
-    // dispose-exactly-once (a transferred element is owned by its new holder;
-    // the owner then disposes a smaller/empty container) — and Bezel already
-    // admits them on a borrowed collection (the pass-and-fill `a.Add(...)`
-    // pattern where `a` is a borrowed `OwningArray<T>` parameter, §28.8). So only
-    // `Dispose` is restricted here; the rest follow normal borrowed-collection
-    // semantics. // per §28.6
-    const ast::Expr* recv = nullptr;
-    auto* nullCond = dynamic_cast<const ast::NullCondMemberExpr*>(
-        call.callee.get());  // `x?.Dispose()` (#8503)
-    if (nullCond && nullCond->member == "Dispose")
-        recv = nullCond->target.get();
-    else if (auto* ma =
-                 dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
-             ma && ma->member == "Dispose")
-        recv = ma->target.get();
-    if (!recv) return;
-    // The receiver must statically be an owning-collection type (OwningArray, …);
-    // the same operations on a plain Array<T>/List<T> or a borrowed plain class
-    // are unaffected.
-    const sema::TypeRef* rt = ctx_.exprType(*recv);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->astNode ||
-        !rt->astNode->name || rt->astNode->name->parts.empty())
-        return;
-    if (!isOwningCollectionNameHead(rt->headName())) return;
-    // Owned by the current scope → full API.
-    sema::Symbol* rsym = ctx_.exprSymbol(*recv);
-    if (dynamic_cast<sema::FieldSymbol*>(rsym)) {
-        // §28.6 admits the declaring type's code, whichever object it reads
-        // the field from; for everyone else the field is a borrow → reject.
-        if (exprIsFieldDisposableHere(*recv)) return;
-    } else if (rsym) {
-        // A borrowed local/param (e.g. `var items := h.GetItems()`) is in the
-        // Borrowed state in `states_` → reject. An owned one is not, and stays
-        // so after its disposal (§28.2: a second call does nothing) or while it
-        // holds `null`.
-        auto it = states_.find(rsym);
-        if (it != states_.end() && it->second.state != OwnershipState::Borrowed)
-            return;
-    }
-    // An unbound owned temporary or a `move` result (§28.6's receiver list).
-    // The `.` spelling stays refused: its lowering leaks the temporary.
-    if (nullCond && producerState(*recv) == OwnershipState::Owned) return;
-    // else: a call result (`h.GetItems().Drain()`) or other expression — a
-    // borrow with no owner in this scope → reject.
-    report(
-        Severity::Error, call.callee->span.begin,
-        "cannot call `Dispose` on a borrowed owning collection — its owner "
-        "disposes the container and its elements; disposing it here would "
-        "double-free. The owner (a `using var`, an owned local, or the object "
-        "whose field this is) disposes it (§28.6 Borrowed owning collections).");
-}
-
 // §28.6 (#1005): "An owned field's value may not be returned from a method
 // unless the return type is also declared `owned`" (Bezel_Language_Spec.md
 // L5066; canonical error at L5071, `return _transactions; // ERROR: cannot
@@ -23752,6 +23919,8 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             for (const auto& innerM : nt->decl->members) {
                 if (innerM) checkMember(*innerM, ctx, nt->decl.get());
             }
+            MethodOwnership(ctx, nt->decl.get())
+                .scanBaseArgsForFieldReadArgs(*nt->decl);
             // fix #8031 (§28.3 K8, v0.353): the nested type's PRIMARY-
             // CONSTRUCTOR parameter list is a declaration-site position, exactly
             // as at the top level — mark the K8 boundary for every `case`
@@ -24526,6 +24695,7 @@ void checkTopDecl(const ast::TopDecl& d, sema::SemaContext& ctx) {
         for (const auto& m : td->members) {
             if (m) checkMember(*m, ctx, td);
         }
+        MethodOwnership(ctx, td).scanBaseArgsForFieldReadArgs(*td);
         // fix #8031 (§28.3 K8, v0.353): the type's PRIMARY-CONSTRUCTOR
         // parameter list is a DECLARATION-SITE position — the parameters and
         // their default values belong to the TYPE, not to any method body — so

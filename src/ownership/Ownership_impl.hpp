@@ -1027,6 +1027,9 @@ public:
     // dataflow, so a diagnostic it already reported is not repeated
     // (`reportOnce`). // per §15.3, §28.8.1
     void scanMemberForFieldReadArgs(const ast::Member& m);
+    // The same for the arguments a primary constructor's base clause passes
+    // (`class D(o: C): B(…)`, §11.1), which belong to no member.
+    void scanBaseArgsForFieldReadArgs(const ast::TypeDecl& td);
 
     // §28.3 SB01-B (v0.190, #1919/#1926): the callee-side borrow-return
     // prohibition on a plain (non-`async`) `Task`-family return applies to
@@ -2499,6 +2502,13 @@ private:
     // initial ownership state (slice O1 producer table — minimal).
     OwnershipState producerState(const ast::Expr& e);
 
+    // §36.4: whether the value of `e` is owned or a borrow, or that the
+    // compiler cannot tell. A binding named by `e`, by an arm or by the body of
+    // a binding atom is an unmarked read, so a borrow. Whether a NAMED binding
+    // itself owns its value is `states_`' answer, not this one's.
+    ValueOwnership valueOwnership(const ast::Expr& e);
+    ValueOwnership joinOwnership(const std::vector<const ast::Expr*>& arms);
+
     // §21.1 (v0.201), fix #2709: THE authority for "would §21.1 reject this as
     // a `const` local's initializer?". Exactly two callers, and they are the
     // whole point of it existing:
@@ -3580,16 +3590,6 @@ private:
     // selection.)
     bool exprIsStaticMemberRead(const ast::Expr& e) const;
 
-    // §28.6 *Borrowed owning collections* (#1008 Part C): reject an ownership-
-    // transferring / disposing operation (Dispose / Drain / Pop* / Dequeue /
-    // owning Add / Insert / Remove* / Clear) on a BORROW of an owning collection.
-    // A borrow grants read access only; the owner disposes the container and its
-    // elements, so a borrower's Dispose would double-free it. The current
-    // scope's OWNED owning collections — an `owned` field its declaring type's
-    // code reads (exprIsFieldDisposableHere), or a local/param with Owned
-    // state — keep their full API.
-    void checkBorrowedOwningCollectionCapability(const ast::CallExpr& call);
-
     // fix #4603 (§28.11, v0.330): element-borrow use-after-removal lint B.
     // A call on the same collection binding that DISPOSES THE BORROWED ELEMENT
     // marks every local holding an element borrow of that collection as killed.
@@ -3750,12 +3750,27 @@ private:
     // rejecting on it over-rejects — those genuine-borrow shapes are left
     // unenforced (the recorded gap). `loc` is the diagnostic anchor (the receiver's own span —
     // the enclosing MemberAccessExpr's span is not reliably populated by the
-    // parser). A no-op when the receiver's own static type is an owning
-    // COLLECTION — that axis is fully owned by the sibling
-    // checkBorrowedOwningCollectionCapability, called earlier in the same
-    // CallExpr handler; running both would double-report the same call.
-    void checkDisposeReceiverOwnership(const ast::Expr& recv,
-                                        SourceLocation loc);
+    // parser). An owning COLLECTION is the exception (§37.3 *Borrowed owning
+    // collections*): a borrowed local or a plain call result is refused there.
+    void checkDisposeReceiverOwnership(const ast::Expr& spelled,
+                                        bool nullConditional);
+    // The check above for a call `x.Dispose()`, `x!.Dispose()`, `x?.Dispose()`
+    // or the same with `DisposeAsync`, awaited or not; a no-op for any other
+    // call. Two walks ask: the dataflow, which alone knows what a local owns,
+    // and the member-wide structural walk (`scanMemberForFieldReadArgs`), which
+    // reaches every body form: §37.3's "check is structural and decidable".
+    void checkDisposalCall(const ast::CallExpr& call);
+    // The step the call and the method-group formation (§27.6) share.
+    void checkDisposalOf(std::string_view member, const ast::Expr* target,
+                         bool nullConditional);
+    // True on the object that runs the structural walk: `states_` is empty, so
+    // a local's ownership is left to the dataflow.
+    bool disposalWalkIsStructural_ = false;
+    // True while that walk is in a body no dataflow judges: an expression body,
+    // an initializer or a getter, with the lambdas they contain.
+    bool localsHaveNoDataflow_ = false;
+    // Whether the engine already holds a refusal of the receiver at `loc`.
+    bool disposalRefusedAt(SourceLocation loc) const;
 
     // A returned value is only a *borrow* of its local root when it has
     // reference type; a value-typed projection (e.g. `r.V` where V is an

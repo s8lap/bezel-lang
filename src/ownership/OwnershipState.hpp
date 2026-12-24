@@ -35,6 +35,16 @@ enum class OwnershipState {
     Poisoned,        // a prior error referenced this local; suppress cascades
 };
 
+// What §36.4's producers table says of an expression's value.
+// `MethodOwnership::producerState` answers Borrowed for every form it does not
+// know; a rule that acts on a borrow asks `valueOwnership`, which says so.
+enum class ValueOwnership {
+    Owned,
+    Borrowed,
+    PartlyBorrowed,  // a join with a borrowed arm and one that is not
+    Unknown,         // no row was recognized: no ground to act on
+};
+
 // Where a borrowed value's source is, expressed structurally enough to
 // answer "is the borrow's lifetime <= the source's lifetime?". For slice
 // O0 we just hold the source Symbol*; sema's ScopeId on that symbol is

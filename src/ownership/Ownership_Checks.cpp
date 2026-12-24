@@ -2028,6 +2028,8 @@ void MethodOwnership::recordMovesIn(const ast::Expr& e) {
         return;
     }
     if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+        // §37.3 (#11139): `var t := b.DisposeAsync();` and an argument.
+        checkDisposalCall(*call);
         // fix #8993 (§7.5, §28.3 K7.4, v0.359): a `recv?.M(args)` call over
         // a `null` receiver evaluates none of its argument expressions.
         if (dynamic_cast<const ast::NullCondMemberExpr*>(call->callee.get())) {
@@ -3309,12 +3311,9 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         return;
     }
     if (auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
-        // §28.6 *Borrowed owning collections* (#1008 Part C): reject an
-        // ownership-transferring / disposing op (Dispose/Drain/Pop*/Add/…) on a
-        // BORROW of an owning collection (the owner disposes it — a borrower's
-        // call would double-free or steal). The owner's own field / owned local
-        // keeps the full API.
-        checkBorrowedOwningCollectionCapability(*call);
+        // §37.3 *Who may call `Dispose()`*, before the by-name discharge below:
+        // a refused receiver must not change a tracked local's state.
+        checkDisposalCall(*call);
         // §28.11 "Storing a borrow" (v0.180, #1539): a borrow of a
         // scope-bound owned local stored (via Add/Insert/…) into a
         // BORROWING collection that provably outlives that scope is
@@ -3992,24 +3991,6 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
                 call->callee.get())) {
             if (ma->member == "Dispose" || ma->member == "DisposeAsync") {
-                // §28.6 "Who may call Dispose()" (v0.184, #1653): the
-                // receiver must be owned (or transit-eligible) — checked
-                // BEFORE the by-name discharge below so a rejected borrow
-                // receiver is diagnosed once, at the general rule, rather
-                // than ALSO silently transitioning a tracked local's state.
-                // Runs for both the bare `x.Dispose()` and the null-forgiving
-                // `x!.Dispose()` spellings (lookThroughForceUnwrap). Anchored
-                // at the receiver's OWN span (not the enclosing MemberAccess-
-                // Expr's, which the parser does not populate) so the
-                // diagnostic points at the borrow expression. // per §28.6
-                // For `await x.DisposeAsync()` the callee MemberAccessExpr's target
-                // is the await expression. Unwrap it to get the real receiver.
-                const ast::Expr* recv = lookThroughForceUnwrap(ma->target.get());
-                if (auto* awaitExpr = dynamic_cast<const ast::UnaryExpr*>(recv))
-                    if (awaitExpr->op == "await" && awaitExpr->operand)
-                        recv = awaitExpr->operand.get();
-                if (recv)
-                    checkDisposeReceiverOwnership(*recv, recv->span.begin);
                 // §28.3 (#1500): the null-forgiving receiver spelling
                 // `x!.Dispose()` — required to discharge a NULLABLE owned
                 // local (e.g. the result of `move` on a `[N owned]T?` slot,
@@ -4055,17 +4036,6 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(
                 call->callee.get())) {
             if (nm->member == "Dispose" || nm->member == "DisposeAsync") {
-                // §28.6 "Who may call Dispose()" (v0.184, #1653): same
-                // receiver-ownership rule as the `.Dispose()` / `!.Dispose()`
-                // forms above, applied to the `?.Dispose()` / `?.DisposeAsync()`
-                // spellings. // per §28.6
-                const ast::Expr* nmRecv = nm->target.get();
-                if (auto* awaitExpr =
-                        dynamic_cast<const ast::UnaryExpr*>(nmRecv))
-                    if (awaitExpr->op == "await" && awaitExpr->operand)
-                        nmRecv = awaitExpr->operand.get();
-                if (nmRecv)
-                    checkDisposeReceiverOwnership(*nmRecv, nmRecv->span.begin);
                 if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
                         nm->target.get())) {
                     markExplicitDisposeReclaimIfReassignedBorrow(*id);
@@ -7032,16 +7002,25 @@ void MethodOwnership::noteMethodGroupBorrow(const ast::Expr& e) {
 // to the FORMATION sites only, and no program is diagnosed twice.
 void MethodOwnership::checkDisposeReceiverOwnershipAtFormation(
         const ast::MemberAccessExpr& ma) {
-    if (ma.member != "Dispose" && ma.member != "DisposeAsync") return;
-    if (!ma.target) return;
-    // The same receiver unwrapping the call spelling does (§28.2's
-    // `x!.Dispose()` and `await x.DisposeAsync()` spellings).
-    const ast::Expr* recv = lookThroughForceUnwrap(ma.target.get());
-    if (auto* awaitExpr = dynamic_cast<const ast::UnaryExpr*>(recv))
-        if (awaitExpr->op == "await" && awaitExpr->operand)
-            recv = awaitExpr->operand.get();
-    if (!recv) return;
-    checkDisposeReceiverOwnership(*recv, recv->span.begin);
+    checkDisposalOf(ma.member, ma.target.get(), /*nullConditional=*/false);
+}
+
+void MethodOwnership::checkDisposalCall(const ast::CallExpr& call) {
+    if (const auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get()))
+        checkDisposalOf(ma->member, ma->target.get(),
+                        /*nullConditional=*/false);
+    else if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(
+                 call.callee.get()))
+        checkDisposalOf(nm->member, nm->target.get(), /*nullConditional=*/true);
+}
+
+void MethodOwnership::checkDisposalOf(std::string_view member,
+                                      const ast::Expr* target,
+                                      bool nullConditional) {
+    if (member != "Dispose" && member != "DisposeAsync") return;
+    if (!target) return;
+    checkDisposeReceiverOwnership(*target, nullConditional);
 }
 
 void MethodOwnership::checkGeneratedDisposeReceiverDisposed(
@@ -15978,6 +15957,15 @@ void MethodOwnership::reportOnce(Severity sev, SourceLocation loc,
     report(sev, loc, msg);
 }
 
+bool MethodOwnership::disposalRefusedAt(SourceLocation loc) const {
+    for (const auto& d : ctx_.diagnostics().diagnostics())
+        if (d.severity == Severity::Error && d.location.offset == loc.offset &&
+            d.location.line == loc.line && d.location.column == loc.column &&
+            d.message.starts_with("cannot call `Dispose"))
+            return true;
+    return false;
+}
+
 // issue #7693 (see #6233, #7541): the type of a FUNCTION-TYPED VALUE callee —
 // a local, parameter, field or property of function type, a lambda literal, or
 // the function-typed result of a call / index — whose parameter list is the
@@ -16150,6 +16138,9 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
         sub(call->callee);
         scanFieldReadArgsInArgs(call->args);
         scanFieldReadArgsInCall(call->callee.get(), call->args, nullptr);
+        // §37.3 (#11139, #11138): the dataflow judges a disposal only where it
+        // is a statement of a block body or an `await` in one.
+        if (disposalWalkIsStructural_) checkDisposalCall(*call);
         return;
     }
     if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
@@ -16357,15 +16348,23 @@ void MethodOwnership::scanFieldReadArgsInStmt(const ast::Stmt& s) {
     // Break / Continue / LocalTypeDecl: no expressions.
 }
 
+void MethodOwnership::scanBaseArgsForFieldReadArgs(const ast::TypeDecl& td) {
+    disposalWalkIsStructural_ = localsHaveNoDataflow_ = true;
+    for (const auto& arg : td.primaryBaseCtorArgs)
+        if (arg.value) scanFieldReadArgsInExpr(*arg.value);
+}
+
 // issue #7693: the member-level driver — every executable expression position
 // a member carries. Called once per member by `checkMember`, after the
 // dataflow, so the in-flow diagnostics are already in the engine and
 // `reportOnce` folds the repeats.
 void MethodOwnership::scanMemberForFieldReadArgs(const ast::Member& m) {
+    disposalWalkIsStructural_ = true;  // for good: this object has no dataflow
     auto ex = [this](const std::unique_ptr<ast::Expr>& p) {
         if (p) scanFieldReadArgsInExpr(*p);
     };
     if (auto* md = dynamic_cast<const ast::MethodDecl*>(&m)) {
+        localsHaveNoDataflow_ = md->exprBody != nullptr;
         ex(md->exprBody);
         scanFieldReadArgsInStmts(md->stmts);
         return;
@@ -16379,10 +16378,12 @@ void MethodOwnership::scanMemberForFieldReadArgs(const ast::Member& m) {
         return;
     }
     if (auto* od = dynamic_cast<const ast::OperatorDecl*>(&m)) {
+        localsHaveNoDataflow_ = od->exprBody != nullptr;
         ex(od->exprBody);
         scanFieldReadArgsInStmts(od->stmts);
         return;
     }
+    localsHaveNoDataflow_ = true;  // but for the block of a setter
     if (auto* fd = dynamic_cast<const ast::FieldDecl*>(&m)) {
         ex(fd->initializer);
         return;
@@ -16391,6 +16392,7 @@ void MethodOwnership::scanMemberForFieldReadArgs(const ast::Member& m) {
         ex(pd->exprBody);
         ex(pd->autoInitializer);
         for (const auto& acc : pd->accessors) {
+            localsHaveNoDataflow_ = !acc.isSet || acc.exprBody;
             ex(acc.exprBody);
             scanFieldReadArgsInStmts(acc.stmts);
         }
