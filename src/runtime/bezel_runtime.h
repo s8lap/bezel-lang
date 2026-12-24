@@ -1388,11 +1388,16 @@ void* bz_task_when_any(void* task_arr);
 // all input tasks are freed. Returns an OwningTask<OwningArray<T>>.
 void* bz_task_when_all_owned(void* task_arr);
 
-// stdlib §6.7 / §30.10: Task.FireAndForget(owned task). Registers a
-// continuation on `task` that frees it when done (after discarding any
-// result or logging any error). Ownership of `task` transfers; the
-// caller must not use or free the pointer again.
+// §30.5 / §30.10: the drop of a task nobody awaited (a `using var t := call();`
+// at scope end). Frees `task` when it is done, after discarding any result and,
+// silently, any fault. Ownership of `task` transfers; the caller must not use
+// or free the pointer again.
 void  bz_task_fire_and_forget(void* task);
+
+// stdlib §6.7 / §30.10: the explicit Task.FireAndForget(owned task). The same,
+// but a fault is first logged on stderr, the implementation-defined diagnostic
+// channel.
+void  bz_task_fire_and_forget_supervised(void* task);
 
 // §30.10 (v0.179 / #1520): checked-disposal-mode entry point for the `using
 // var t := call();` scope-end drop of an unconsumed Task (the "unsupervised"
@@ -2144,6 +2149,9 @@ void bz_sb_append_format(void* parts_arr, const void* format_ptr,
 // native code. Returns a malloc'd buffer the caller may free(); never returns
 // NULL for a non-NULL input (an empty/allocation-failure case yields "").
 char* bz_string_to_utf8z(const void* str);
+// The same buffer, with the number of bytes before the terminator in *out_len
+// (a string may hold a U+0000 of its own).
+char* bz_string_encode_utf8(const void* str, size_t* out_len);
 
 // stdlib §10.1 / fix #977: CString.FromBytes(bytes: Array<byte>) — copies the
 // byte array into a fresh malloc'd null-terminated buffer. Caller frees.

@@ -1030,8 +1030,13 @@ int8_t bz_task_fault_borrowed(void* tp) {
 //     bz_defer_exc_dispose).
 // An instance with no entry is handler-owned (§31.1): one handling, which
 // disposes it when it ends.
+//
+// The tables of this file's exception records are never destroyed: when a
+// synchronous Main returns, exit() runs the C++ static destructors while a
+// worker can still be in the teardown of a task that carries a hold.
 static std::mutex g_exc_marks_mtx;
-static std::unordered_map<void*, uint32_t> g_exc_holds;
+static std::unordered_map<void*, uint32_t>& g_exc_holds =
+    *new std::unordered_map<void*, uint32_t>();
 
 // Take one hold: `obj` was re-raised from a task that still owns or carries it.
 extern "C" void bz_mark_exc_borrowed(void* obj) {
@@ -1064,7 +1069,8 @@ extern "C" int8_t bz_is_exc_borrowed(void* obj) {
 // (bz_exc_end_handling). Process-wide like g_exc_holds, for the same reason
 // (fix #7795 / #7705): the recording scope end and the draining release may
 // run on different workers.
-static std::unordered_set<void*> g_deferred_exc_dispose;
+static std::unordered_set<void*>& g_deferred_exc_dispose =
+    *new std::unordered_set<void*>();  // never destroyed, as g_exc_holds
 
 extern "C" void bz_dispose_class_obj(void* obj);
 
@@ -1954,6 +1960,20 @@ struct BzWhenAllCtx {
                                       // immutable snapshot — no data race.
 };
 
+// §30.10 *Aggregation contracts* / §30.9 (v0.376): a borrowing aggregate adopts
+// the fault of its first non-successful input as a borrow; the input task stays
+// the owner. The aggregate carries a hold on the instance (#7954), so an owner
+// that is disposed first defers to the last hold, and whoever reads the
+// aggregate's fault later reads a live instance (#11181: the report of a
+// fire-and-forgotten aggregate). bz_task_destroy releases the hold. The flags
+// are set before the completion, which hands the aggregate to its readers.
+static void when_all_adopt_fault(bz_task_t* aggregate, void* errObj) {
+    bz_mark_exc_borrowed(errObj);
+    aggregate->fault_borrowed = true;
+    aggregate->fault_hold = true;
+    bz_task_complete_error_obj(aggregate, errObj);
+}
+
 void* bz_task_when_all(void* task_arr) {
     bz_main_domain_get();  // per fix #632: lazy-init with permanent ref
     auto* arr = (bz_array_t*)task_arr;
@@ -1976,6 +1996,7 @@ void* bz_task_when_all(void* task_arr) {
         void* t = nullptr;
         bz_array_get(arr, i, &t, sizeof(void*));
         ctx->tasks.push_back(t);
+        task_pin((bz_task_t*)t);  // the scan below reads every input
     }
     for (int64_t i = 0; i < n; ++i) {
         bz_task_then(ctx->tasks[i],
@@ -1994,8 +2015,7 @@ void* bz_task_when_all(void* task_arr) {
                             faulted = true;
                             void* errObj = bz_task_error_obj(tj);
                             if (errObj) {
-                                bz_task_complete_error_obj(c->aggregate, errObj);
-                                c->aggregate->fault_borrowed = true;
+                                when_all_adopt_fault(c->aggregate, errObj);
                             } else {
                                 auto* tjt = (bz_task_t*)tj;
                                 bz_task_complete_error(
@@ -2006,6 +2026,7 @@ void* bz_task_when_all(void* task_arr) {
                         }
                     }
                     if (!faulted) bz_task_complete(c->aggregate, nullptr, 0);
+                    for (void* t : c->tasks) task_unpin((bz_task_t*)t);
                 }
                 if (c->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     delete c;
@@ -2153,8 +2174,7 @@ void* bz_task_when_all_results(void* task_arr, int64_t elem_size) {
                             free(c->result_bufs);
                             void* errObj = bz_task_error_obj(tj);
                             if (errObj) {
-                                bz_task_complete_error_obj(c->aggregate, errObj);
-                                c->aggregate->fault_borrowed = true;
+                                when_all_adopt_fault(c->aggregate, errObj);
                             } else {
                                 auto* tjt = (bz_task_t*)tj;
                                 bz_task_complete_error(
@@ -2232,7 +2252,8 @@ static void bz_dispose_class_obj_impl(void* obj) {
 // ran the failing initializer has to be visible to every other domain that
 // later catches it. Mutex-guarded (a cross-domain insert/read).
 static std::mutex g_runtime_owned_exc_mtx;
-static std::unordered_set<void*> g_runtime_owned_exc;
+static std::unordered_set<void*>& g_runtime_owned_exc =
+    *new std::unordered_set<void*>();  // never destroyed, as g_exc_holds
 // Non-zero once any runtime-owned instance exists. Every reclaim in the
 // program reads this first, so the overwhelming common case (no failed
 // static initializer anywhere) costs ONE relaxed atomic load and takes no
@@ -2499,15 +2520,58 @@ void* bz_task_when_any(void* task_arr) {
     return aggregate;
 }
 
-// stdlib §6.7 / §30.10: Task.FireAndForget(owned task). Ownership of `task`
-// transfers; the caller must not free or reference it again. For already-
-// complete tasks, free them immediately (inline) without going through the
-// scheduler — this avoids a race where the scheduler is shut down before the
-// continuation runs. For incomplete tasks (still running on a worker), register
-// a continuation via bz_task_then so the memory is freed when the task completes
-// (safe: the continuation runs on the pool before or after shutdown drains the
-// queue, and the task struct remains live until then).
-void  bz_task_fire_and_forget(void* tp) {
+// The report of a supervised fire-and-forget task's fault (§30.10, stdlib §6.7),
+// on stderr, the implementation-defined diagnostic channel: the exception's
+// §31.4 rendering, with the note on the exception's own line and the chain
+// lines after it. A fault without an exception object (bz_task_complete_error)
+// reports its message. One write per report, so that the reports of two
+// threads do not mix within a line.
+static void bz_task_faf_report_fault(const bz_task_t* task) {
+    std::string report;
+    if (task->error_obj) {
+        void* text = bz_exc_tostring(task->error_obj);
+        size_t len = 0;
+        char* utf8 = bz_string_encode_utf8(text, &len);
+        if (utf8) report.assign(utf8, len);
+        free(utf8);
+        bz_string_release(text);
+    } else if (task->error_msg) {
+        report = task->error_msg;
+    }
+    report.insert(std::min(report.find('\n'), report.size()),
+                  " (fire-and-forget task, spec §30.10)");
+    report += '\n';
+    fwrite(report.data(), 1, report.size(), stderr);
+    fflush(stderr);
+}
+
+// The end of a settled task that nobody awaits: report its fault (supervised
+// only), dispose the fault it owns, free the task.
+//
+// §30.9 (v0.240) / #3030 / #1601: the task owns its fault exception and
+// disposes it exactly once; bz_task_free reclaims the struct and error_msg, not
+// the exception. A scope-end drop (emitTaskDisposal) has disposed a settled
+// task's fault before it calls the runtime and arrives with error_obj null; an
+// explicit `Task.FireAndForget(owned t)` has not. A borrowed fault
+// (`fault_borrowed`: a WhenAll aggregate, §30.10 / #1529, or an escaped fault,
+// #7943) is reported but left to its owner; the hold the task carries keeps it
+// alive until bz_task_destroy. fix #7954: the owner's disposal defers while the
+// instance is held, e.g. `Task.FireAndForget(move t)` inside the arm that is
+// handling t's fault.
+// No-lock reads: the task has settled, the invariant bz_task_free relies on.
+static void bz_task_faf_settle(bz_task_t* task, bool supervised) {
+    if (supervised && task->is_error) bz_task_faf_report_fault(task);
+    if (task->error_obj && !task->fault_borrowed) {
+        bz_defer_exc_dispose(task->error_obj);
+        task->error_obj = nullptr;
+    }
+    bz_task_free(task);
+}
+
+// Take ownership of `tp` and settle it: at once when it is done (this avoids a
+// race where the scheduler is shut down before a continuation runs), else in a
+// continuation. The continuation's state is the mode: null is unsupervised.
+static void bz_task_faf(void* tp, bool supervised) {
     if (!tp) return;
     auto* task = (bz_task_t*)tp;
     if (receive_task_deregister(task)) { bz_task_free(tp); return; }  // §30.15
@@ -2515,68 +2579,23 @@ void  bz_task_fire_and_forget(void* tp) {
     bool already_done;
     { std::lock_guard<std::mutex> lk(task->mtx); already_done = task->done; }
     if (already_done) {
-        // Fast path: task is complete; free immediately without the scheduler.
-        // §30.9 (v0.240) / #3030: the task owns its fault exception and must
-        // dispose it exactly once, regardless of which path settled it. The
-        // emitTaskDisposal scope-end path (LlvmBackend_Disposal.cpp) runs an
-        // `bz_task_is_error` → `bz_task_error_obj` → `bz_dispose_class_obj`
-        // preamble BEFORE this call, so arrives here with error_obj already
-        // null. The explicit `Task.FireAndForget(owned t)` user-facing call
-        // (LlvmBackend_Calls.cpp §6.7 arm) calls bz_task_fire_and_forget
-        // directly with NO preamble — a synchronous-throw task reaches this
-        // arm with error_obj set, and pre-#3030 the `bz_task_free` reclaim
-        // reclaims the task struct + error_msg but NOT the exception object,
-        // leaking the entire Bezel exception (and, with it, anything the
-        // exception owns — including the §31.4 CauseChain snapshot). Mirror
-        // the slow path's guarded disposal before bz_task_free runs. The same
-        // `!fault_borrowed` guard skips a WhenAll/WhenAll<T> aggregate that
-        // BORROWED its fault from an input task (§30.10 / #1529 — the input
-        // remains the sole owner). No-lock read: by the time this runs the
-        // task has settled — the same invariant bz_task_free's lock-free
-        // reads below already rely on.
-        // fix #7954 (§30.9, v0.357): the owner's disposal defers while the
-        // instance is held — an explicit `Task.FireAndForget(move t)` inside
-        // the arm that is handling t's fault is "a task disposed while its
-        // own fault exception is in flight" (bz_defer_exc_dispose disposes
-        // now when nothing holds it).
-        if (task->error_obj && !task->fault_borrowed) {
-            bz_defer_exc_dispose(task->error_obj);
-            task->error_obj = nullptr;
-        }
-        bz_task_free(tp);
-    } else {
-        // Slow path: task still running at scope end (the "still-running"
-        // arm of #1601 item 4 / #1021); register a continuation that
-        // disposes the task's OWNED fault exception (if the abandoned task
-        // later settles faulted) AND frees the task struct. Pre-fix the
-        // continuation only called bz_task_free, which reclaims the task
-        // struct + error_msg but NOT the Bezel exception object — every
-        // abandoned-then-faulted task leaked its error_obj (the 16-byte
-        // calloc'd exception visible in LSan). Spec §30.9 (v0.179): "a task
-        // owns its fault exception and disposes it exactly once, by the
-        // task that owns it, when the task is disposed" — an abandoned task
-        // (no awaiter) satisfies "disposed when the task is disposed" here
-        // via the slow-path fire-and-forget continuation.
-        bz_task_then(tp,
-            [](void* completedTask, void* /*state*/) {
-                auto* t = (bz_task_t*)completedTask;
-                // Dispose the OWNED fault exception unless (a) the task
-                // succeeded (no error_obj), (b) the error_obj was already
-                // reclaimed by the fast-path scope-end disposal (won't
-                // happen here — slow path means task was not done at scope
-                // end, so codegen's `bz_task_is_error(t)` branch was
-                // skipped), or (c) the task is a WhenAll/WhenAll<T>
-                // aggregate that BORROWED its fault from an input task
-                // (§30.10 / #1529: the input remains the sole owner).
-                if (t->error_obj && !t->fault_borrowed) {
-                    bz_defer_exc_dispose(t->error_obj);   // fix #7954
-                    t->error_obj = nullptr;
-                }
-                bz_task_free(completedTask);
-            },
-            nullptr);
+        bz_task_faf_settle(task, supervised);
+        return;
     }
+    bz_task_then(tp,
+        [](void* completedTask, void* state) {
+            bz_task_faf_settle((bz_task_t*)completedTask, state != nullptr);
+        },
+        supervised ? tp : nullptr);
 }
+
+// §30.5 / §30.10: the drop of a task nobody awaited. Its exceptions are
+// "silently swallowed".
+void  bz_task_fire_and_forget(void* tp) { bz_task_faf(tp, false); }
+
+// stdlib §6.7 / §30.10: the explicit Task.FireAndForget(owned task).
+// "Supervised: exceptions thrown by the task are logged."
+void  bz_task_fire_and_forget_supervised(void* tp) { bz_task_faf(tp, true); }
 
 // §30.10 (v0.179 / #1520): report+dispose a DisposedAccessException fault
 // raised in an ABANDONED continuation — the checked-disposal-mode backstop for
@@ -2659,20 +2678,14 @@ void  bz_task_fire_and_forget_checked(void* tp, void* disposedAccessVtable) {
         //
         // Two-stage disposal: bz_task_faf_report_disposed_access inspects
         // error_obj for the DisposedAccessException vtable and (if matched)
-        // reports + disposes + nulls error_obj. The new block below then
-        // disposes any NON-DisposedAccessException fault still present
-        // (error_obj != null after the report step). The fault_borrowed
-        // guard skips WhenAll/WhenAll<T> aggregates that borrowed their
-        // fault from an input task (§30.10 / #1529).
+        // reports + disposes + nulls error_obj. bz_task_faf_settle then
+        // disposes any other fault the task owns; it runs unsupervised, for
+        // this is still the silent drop.
         bz_task_then(tp,
             [](void* completedTask, void* state) {
                 auto* t = (bz_task_t*)completedTask;
                 bz_task_faf_report_disposed_access(t, state);
-                if (t->error_obj && !t->fault_borrowed) {
-                    bz_defer_exc_dispose(t->error_obj);   // fix #7954
-                    t->error_obj = nullptr;
-                }
-                bz_task_free(completedTask);
+                bz_task_faf_settle(t, false);
             },
             disposedAccessVtable);
     }

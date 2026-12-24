@@ -23641,12 +23641,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                                        "task.when_each_owned");
         }
         // stdlib §6.7 (`FireAndForget`): Task.FireAndForget(owned task: Task): void.
-        // Registers a continuation that frees the task on completion; ownership
-        // transfers. Returns unit (nullptr from codegen → discarded).
+        // Registers a continuation that logs the task's fault and frees the task
+        // on completion; ownership transfers. Returns unit (nullptr from
+        // codegen → discarded).
         if (m == "FireAndForget" && !call.args.empty() && call.args[0].value) {
             llvm::Value* task = lowerExpr(*call.args[0].value);
             if (!task) return nullptr;
-            auto* fafFn = runtime_.declare("bz_task_fire_and_forget",
+            auto* fafFn = runtime_.declare("bz_task_fire_and_forget_supervised",
                                             llvm::Type::getVoidTy(llvm_), {ptrTy()});
             builder_.CreateCall(fafFn, {task});
             // §30.10 / §28.3 (#1890): the `owned` parameter transfers ownership

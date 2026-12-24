@@ -1936,6 +1936,14 @@ void bz_sb_append_format(void* parts_arr, const void* format_ptr,
 // width-1 marshalling fast path in codegen) may still pass the raw data
 // pointer for pure-ASCII strings; this helper handles the general case.
 extern "C" char* bz_string_to_utf8z(const void* strp) {
+    size_t len = 0;
+    return bz_string_encode_utf8(strp, &len);
+}
+
+// The same bytes with their count, for a reader that must not stop at a U+0000
+// inside the string.
+extern "C" char* bz_string_encode_utf8(const void* strp, size_t* out_len) {
+    *out_len = 0;
     if (!strp) {
         char* empty = (char*)malloc(1);
         if (empty) empty[0] = '\0';
@@ -1972,6 +1980,7 @@ extern "C" char* bz_string_to_utf8z(const void* strp) {
         }
     }
     out[off] = '\0';
+    *out_len = off;
     return out;
 }
 
