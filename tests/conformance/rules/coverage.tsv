@@ -16,7 +16,7 @@ spec	2.6	Build phases	0	0	0	0	0	0	0	0	n/a
 spec	2.7	Name resolution for dotted names	8	0	84	0	1	18	3	62	covered
 spec	2.8	Module identity, artifact interface, and program assembly	0	0	1	0	0	0	0	1	covered
 spec	2.8.1	Module identity and closure	2	3	7	2	0	4	0	1	covered
-spec	2.8.2	The artifact interface is a semantic requirement	2	3	40	1	0	2	0	37	covered
+spec	2.8.2	The artifact interface is a semantic requirement	2	3	41	1	0	2	0	38	covered
 spec	2.8.3	Transitive dependencies and cross-artifact type identity	0	4	38	0	0	10	0	28	covered
 spec	2.8.4	Program assembly: artifact kind, entry point, one copy per process	2	2	3	0	0	0	0	3	covered
 spec	2.8.5	Non-goals of this section	0	0	0	0	0	0	0	0	n/a
@@ -55,7 +55,7 @@ spec	7.1	Non-nullable and nullable types	0	0	21	0	0	14	0	7	covered
 spec	7.2	Nullable value types	0	0	14	0	0	0	0	14	covered
 spec	7.3	Assigning null	1	0	9	0	0	6	0	3	covered
 spec	7.4	Member access on nullable values	9	4	198	0	0	98	0	100	covered
-spec	7.5	Null-conditional access (?.)	0	0	199	0	0	11	0	188	covered
+spec	7.5	Null-conditional access (?.)	0	0	201	0	0	12	0	189	covered
 spec	7.6	Null-conditional call (?(args))	0	0	9	0	0	0	0	9	covered
 spec	7.7	Null-coalescing (?? and ??=)	3	0	74	0	2	12	3	57	covered
 spec	7.8	Null-forgiving (!)	0	0	10	0	0	0	0	10	covered
@@ -89,7 +89,7 @@ spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	2	0	15	1	0	2	0	12	covered
-spec	11.2	Interface declaration	10	2	149	16	0	57	0	76	covered
+spec	11.2	Interface declaration	10	2	151	17	0	58	0	76	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
@@ -97,7 +97,7 @@ spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
-spec	12.1	Members are non-virtual by default	13	2	90	5	0	31	0	54	covered
+spec	12.1	Members are non-virtual by default	13	2	92	5	0	32	0	55	covered
 spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
 spec	12.3	base.Member	1	1	4	0	0	1	0	3	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
@@ -120,7 +120,7 @@ spec	14.1	Generic declarations	5	6	107	1	0	19	0	87	covered
 spec	14.2	Constraints	20	15	532	44	0	237	0	251	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	2	2	10	4	0	6	0	0	covered
-spec	14.5	Type-argument inference for generic methods	11	2	178	0	0	72	0	106	covered
+spec	14.5	Type-argument inference for generic methods	11	2	180	0	0	73	0	107	covered
 spec	14.6	Recursive instantiation	4	1	10	1	0	5	0	4	covered
 spec	15	Arrays	0	0	0	0	0	0	0	0	n/a
 spec	15.1	Inline arrays	12	4	30	0	0	20	0	10	covered
@@ -144,7 +144,7 @@ spec	17	Expressions and Operators	0	0	0	0	0	0	0	0	n/a
 spec	17.1	Precedence	0	1	5	0	0	0	0	5	covered
 spec	17.2	Notes on operators	7	1	11	4	0	4	0	3	covered
 spec	17.3	The = and <> operators	2	0	3	1	0	1	0	1	covered
-spec	17.4	The is, is not, and as operators	3	0	22	0	0	4	0	18	covered
+spec	17.4	The is, is not, and as operators	3	0	24	0	0	4	0	20	covered
 spec	17.5	The in operator	5	1	53	0	0	19	0	34	covered
 spec	17.6	The increment and decrement operators	6	3	20	0	0	10	0	10	covered
 spec	17.7	The new operator	3	0	18	1	0	15	1	1	covered
@@ -305,7 +305,7 @@ spec	35.1	Declaration	5	1	16	2	0	13	0	1	covered
 spec	35.2	Members	4	1	12	3	0	6	0	3	covered
 spec	35.3	Construction and payload ownership	2	0	50	3	0	24	0	23	covered
 spec	35.4	The classification	8	5	31	2	1	7	0	21	covered
-spec	35.5	Matching	6	4	57	7	2	12	1	35	covered
+spec	35.5	Matching	6	4	59	7	2	12	1	37	covered
 spec	35.6	Exhaustiveness	0	0	2	0	0	0	1	1	covered
 spec	35.7	Equality, hashing, ToString	5	2	11	0	0	5	0	6	covered
 spec	35.8	Boxing and interfaces	3	1	23	1	0	16	0	6	covered
