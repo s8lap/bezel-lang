@@ -398,7 +398,13 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // library's enumerators and sources through those entries. A library built
 // before #10009 has neither, so without the bump the program links and stops
 // at its first `for` over a source of the library.
-inline constexpr std::uint32_t kProducerContentRevision = 11;
+//
+// 11 -> 12 (§5.1, §22.5, §22.12, v0.370): the text of a constant carries the sign
+// of a `float`, `double` or `decimal`, enum constants, and a referenced
+// constant at its own type. An older writer renders `const F: float := 16777217`
+// referenced at a `double` as `16777217`, and a reader cannot see the rounding
+// that is missing.
+inline constexpr std::uint32_t kProducerContentRevision = 12;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
