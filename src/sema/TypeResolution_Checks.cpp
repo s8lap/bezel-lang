@@ -7619,6 +7619,28 @@ static bool isByRefParamModifier(std::string_view mod) {
 // modifier, so no aliasing hazard exists for them.
 static bool overrideWideningIsAbiSafe(const TypeRef* t, bool isByRefParam) {
     if (!t) return false;
+    // fix #11245 (§12.1, v0.376): a bare TYPE PARAMETER is ABI-safe to widen.
+    // §12.1 admits "an override may declare a parameter as `T?` where the
+    // overridden member declares `T`", and the base member's `T` is the
+    // class's OWN type parameter in the shape this predicate used to decline
+    // (`class Mid<T>: VB<T>` with `override method M(x: T?)` over
+    // `virtual method M(x: T)`). The parameter's type is settled per
+    // INSTANTIATION (§14.1) and the compiler MONOMORPHISES each
+    // instantiation, so the widened slot's ABI is decided together with the
+    // substituted value's — at `T = int` the `int` -> `int?` representation
+    // change is handled where the value's representation is known, not at the
+    // declaration, where nothing is known yet. The same reasoning the
+    // §11.2 INTERFACE twin already uses: an interface implementation may
+    // widen a bare type parameter (`method M(x: T?)` implementing
+    // `method M(x: T)`), and §12.1 grants the override "the same
+    // contravariant nullability widening §11.2 grants interface
+    // implementations ... the reasoning applies verbatim".
+    //
+    // A `ref`/`out` parameter is still declined: it aliases the CALLER's own
+    // storage, whose size the base's declaration fixed, and there is no
+    // per-instantiation slot to grow it into (§11.2's limit, §12.1's "limited
+    // as §11.2 limits it, to a by-value parameter").
+    if (t->isResolvedTypeParam()) return !isByRefParam;
     if (t->kind == TypeRef::Kind::Primitive) {
         if (t->primitive == PrimitiveType::Object ||
             t->primitive == PrimitiveType::String)
@@ -7639,15 +7661,16 @@ static bool overrideWideningIsAbiSafe(const TypeRef* t, bool isByRefParam) {
     // reference type: a heap-pointer builtin lowered to `ptr` (its `T?` is the
     // same pointer slot, null = absent), so the widening is ABI-safe exactly as
     // for a user class above. Keyed on the head name via the shared registries;
-    // a bare type parameter is not a registered name and stays declined below.
+    // a bare type parameter is not a registered name and is handled by the
+    // `isResolvedTypeParam` arm above.
     if (t->kind == TypeRef::Kind::Named && !t->declaration &&
         (common::isBuiltinExceptionName(t->headName()) ||
          common::isHeapPointerReferenceBuiltin(t->headName())))
         return true;
-    // Unresolved / declaration-less Named type (a generic type parameter, or
-    // a builtin whose concrete shape isn't visible here): the concrete
-    // instantiation could be a value type behind a ref/out parameter, so
-    // conservatively decline rather than risk the ABI corruption above.
+    // Unresolved / declaration-less Named type (a builtin whose concrete shape
+    // isn't visible here): the concrete instantiation could be a value type
+    // behind a ref/out parameter, so conservatively decline rather than risk
+    // the ABI corruption above.
     return false;
 }
 
