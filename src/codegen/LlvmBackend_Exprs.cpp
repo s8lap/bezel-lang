@@ -18565,17 +18565,33 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             llvm::Value* structSide = nullptr;
             llvm::Value* plainSide = nullptr;
             const sema::TypeRef* nvTy = nullptr;
+            // A `T?` is read at the active instantiation (§14.1); the
+            // unspecialized template body has none, and its placeholder
+            // carrier is compared as it is.
+            sema::TypeRef nvBuf;
+            auto nullableSide = [&](const ast::Expr* e, llvm::Value* v)
+                -> const sema::TypeRef* {
+                const sema::TypeRef* t = ctx_.exprType(*e);
+                auto* st = llvm::dyn_cast<llvm::StructType>(v->getType());
+                if (!t || !st) return nullptr;
+                if (auto* nv = nullableElemValueType(t, nvBuf)) return nv;
+                return t->nullable && !t->declaration &&
+                               t->kind == sema::TypeRef::Kind::Named &&
+                               genericSubstSemaTy_.empty() &&
+                               st->getNumElements() == 2 &&
+                               st->getElementType(0) == nullablePrimHasValTy()
+                           ? t
+                           : nullptr;
+            };
             if (bin.left) {
-                if (auto* rt = ctx_.exprType(*bin.left))
-                    if (isNullableValueTy(rt) && l->getType()->isStructTy()) {
-                        structSide = l; plainSide = r; nvTy = rt;
-                    }
+                if (auto* rt = nullableSide(bin.left.get(), l)) {
+                    structSide = l; plainSide = r; nvTy = rt;
+                }
             }
             if (!structSide && bin.right) {
-                if (auto* rt = ctx_.exprType(*bin.right))
-                    if (isNullableValueTy(rt) && r->getType()->isStructTy()) {
-                        structSide = r; plainSide = l; nvTy = rt;
-                    }
+                if (auto* rt = nullableSide(bin.right.get(), r)) {
+                    structSide = r; plainSide = l; nvTy = rt;
+                }
             }
             // #1113: a narrow nullable payload (`byte?`/`short?` → i8/i16)
             // compared to an int LITERAL (which lowers at i32) arrives here with a

@@ -37,3 +37,32 @@ BEZEL_TEST(generic_null_test_11127, null_test_of_an_optional_decimal_spec_14_1) 
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, "2 1\n1 2\nTrue False True\nFalse\nTrue\n");
 }
+
+// §8.4 / §7.2 / §14.1 (v0.376): `a = b` with `a: T?` and `b: T` was malformed IR
+// at every T, and a compiler crash at decimal.
+BEZEL_TEST(generic_null_test_11127, optional_against_plain_equality_spec_8_4) {
+    const auto r = runAotChecked(
+        "module M; "
+        "import System; "
+        "public class C "
+        "public static method E<T>(a: T?, b: T): bool where T: IEquatable<T> => a = b; "
+        "public static method N<T>(a: T, b: T?): bool where T: IEquatable<T> => a <> b; "
+        "end C; "
+        "public class Program "
+        "public static method Main(): int "
+        "Console.WriteLine($\"{C.E<decimal>(1.5m, 1.50m)} {C.E<decimal>(1.5m, 2m)} \" + "
+        "$\"{C.E<decimal>(null, 0m)} {C.N<decimal>(0m, null)}\"); "
+        "Console.WriteLine($\"{C.E<int>(7, 7)} {C.E<int>(7, 8)} \" + "
+        "$\"{C.E<int>(null, 0)} {C.N<int>(0, null)}\"); "
+        "Console.WriteLine($\"{C.E<string>(\"a\", \"a\")} {C.E<string>(\"a\", \"b\")} \" + "
+        "$\"{C.E<string>(null, \"\")} {C.N<string>(\"\", null)}\"); "
+        "return 0; "
+        "end Main; "
+        "end Program; ");
+    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText,
+                    "True False False True\nTrue False False True\n"
+                    "True False False True\n");
+}
