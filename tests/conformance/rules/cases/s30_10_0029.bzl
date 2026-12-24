@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 30.10
 //! title: an input disposed after the aggregate settled does not change its results
-//! rule: The results of an aggregate that settled successfully are its own, and disposing an
-//!   input afterwards does not change them.
+//! rule: The results of a `Task.WhenAll` aggregate that settled successfully are its own, and
+//!   disposing an input afterwards does not change them.
 //! cites: 30.10
 //! expect: run
 //! output: late 1
@@ -34,7 +34,7 @@ public class Program
     ts.Add(a);
     ts.Add(b);
     using var all := Task.WhenAll(ts);
-    await all;
+    var first := await all;
     a.Dispose();
     var rs := await all;
     Console.WriteLine(rs[0]);

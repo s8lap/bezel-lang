@@ -2,8 +2,8 @@
 //! doc: spec
 //! section: 30.10
 //! title: WhenAll raises InvalidOperationException for an input disposed while it is pending
-//! rule: An input that is disposed before the aggregate has settled counts as a non-successful
-//!   input, whether or not it had settled by then.
+//! rule: At a borrowing `Task.WhenAll`, an input that is disposed before the aggregate has
+//!   settled counts as a non-successful input, whether or not it had settled by then.
 //! cites: 30.10, 30.5
 //! expect: run
 //! output: disposed input

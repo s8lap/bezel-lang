@@ -1456,7 +1456,7 @@ The short form of an `abstract` property reads as an auto-property and an interf
 <a id="sec-implementing-an-interface-member"></a>
 ### 8.5 What a class writes for the interfaces it lists
 
-([#10934](https://github.com/s8lap/bezel-lang/issues/10934)) `override` is not written on a member that only implements an interface member (spec [§11.2](Bezel_Language_Spec.md#sec-interface-declaration)). The word then has one meaning, that a base class member is replaced, and the compiler can report an `override` that replaces nothing. Admitting it as an optional marker would also make its legality depend on a base class's `private` members, which the author of the derived class cannot see.
+([#10934](https://github.com/s8lap/bezel-lang/issues/10934)) `override` is not written on a member that only implements an interface member (spec [§11.2](Bezel_Language_Spec.md#sec-interface-declaration)). The word then has one meaning, that a base class member is replaced, and the compiler can report an `override` that replaces nothing.
 
 ([#11330](https://github.com/s8lap/bezel-lang/issues/11330)) An abstract class declares the interface members that it leaves open. The alternative treats a missing member as abstract without a declaration. It saves a line for each member, and it costs the reader the list of what is open, turns a misspelled implementation into an error at some later subclass, and leaves a type that conforms to an interface without having its members.
 

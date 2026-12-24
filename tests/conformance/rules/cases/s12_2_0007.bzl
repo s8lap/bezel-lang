@@ -7,7 +7,7 @@
 //!   class that the base class is nested in, at any depth.
 //! cites: 12.2, 11.6
 //! expect: reject
-//! diagnostic: F
+//! diagnostic: `F`
 //! issue: 10921
 module Conf;
 
