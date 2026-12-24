@@ -3,6 +3,7 @@
 // contract clauses, generic member functions, static fields and their initialisation.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -10136,7 +10137,7 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs, llvm::Function* f
 // ctor, was the pre-v0.73 ordering bug (#930). The vtable install stays here so
 // virtual dispatch during construction resolves to the most-derived class.
 void Emitter::emitInstanceInit(const sema::TypeSymbol* t, llvm::Value* obj,
-                               llvm::StructType* st) {
+                               llvm::StructType* st, bool objectIsOfThisClass) {
     // fix s22_7_0011 (§22.7, v0.334): a `static constructor` runs before the
     // type's first USE — and a `new T()` is a use of T. Without this call,
     // the vtable store below runs without triggering lazy static init, so a type
@@ -10180,7 +10181,8 @@ void Emitter::emitInstanceInit(const sema::TypeSymbol* t, llvm::Value* obj,
         // own shared vtable (`vt$<T>`) at the same point, so the imported arm
         // must install one too — `buildImportedGenericVtable` mints it from
         // the exporter's metadata (§2.8.2 clause 1/3).
-        if (llvm::GlobalVariable* vt = buildImportedGenericVtable(t))
+        if (llvm::GlobalVariable* vt =
+                buildImportedGenericVtable(t, objectIsOfThisClass))
             builder_.CreateStore(vt, builder_.CreateStructGEP(st, obj, 0));
         // Imported generic fields have no AST initializers — calloc already
         // zeroed them.  No field-init loop is needed.
@@ -13462,7 +13464,8 @@ bool Emitter::emitImportedBaseFieldInit(const sema::TypeSymbol* base,
         llvm::StructType* bst = classStruct(base);
         llvm::Value* vtSlot = builder_.CreateStructGEP(bst, obj, 0, "b.vt.slot");
         llvm::Value* savedVt = builder_.CreateLoad(ptrTy(), vtSlot, "b.vt.save");
-        emitInstanceInit(base, obj, bst);
+        // The base's table is in the object only until `savedVt` is put back.
+        emitInstanceInit(base, obj, bst, /*objectIsOfThisClass=*/false);
         // fix #2908: `derived` is the most-derived class this construction
         // reached `base` from; carry it further up the chain as the root rather
         // than letting the recursion narrow to `base`.
@@ -15585,6 +15588,45 @@ std::unique_ptr<llvm::Module> Emitter::run() {
     fixupCapturedCellHolderReads();
     // fix #8743: after every fixup that can add a use of an await result.
     retargetUnobservedObjectAwaitReads();
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): every body is complete, so
+    // record what the one body of each member of a generic class needs of the
+    // instantiation. The metadata carries it to the importers, which ask it
+    // before they call that body (exportedBodyFit).
+    if (module_)
+        erased_body::recordUses(
+            ctx_, *module_,
+            // No substitution is active here: a type parameter is one that
+            // every body of the module was compiled without a binding for.
+            [&](const sema::TypeRef& t) {
+                return isBareTypeParamRef(&t) &&
+                       substLlFind(&t) == genericSubst_.end();
+            },
+            [&](const sema::TypeSymbol& t) -> llvm::StructType* {
+                auto it = structs_.find(&t);
+                return it == structs_.end() ? nullptr : it->second;
+            },
+            [&](const sema::Symbol& member,
+                llvm::SmallVectorImpl<llvm::Function*>& bodies) {
+                if (auto* ps = dynamic_cast<const sema::PropertySymbol*>(&member)) {
+                    // Tag 0: the accessor under no binding (accessorSpecTag_).
+                    for (bool isSet : {false, true}) {
+                        auto it = propAccessorFns_.find({ps, isSet, 0u});
+                        if (it != propAccessorFns_.end())
+                            bodies.push_back(it->second);
+                    }
+                    if (auto it = indexerGetterFns_.find({ps, 0u});
+                        it != indexerGetterFns_.end())
+                        bodies.push_back(it->second);
+                    if (auto it = indexerSetterFns_.find({ps, 0u});
+                        it != indexerSetterFns_.end())
+                        bodies.push_back(it->second);
+                } else if (auto* ms =
+                               dynamic_cast<const sema::MethodSymbol*>(&member)) {
+                    auto it = methodFns_.find(const_cast<sema::MethodSymbol*>(ms));
+                    if (ms->genericParams.empty() && it != methodFns_.end())
+                        bodies.push_back(it->second);
+                }
+            });
 #ifndef NDEBUG
     bool wantVerify = true;
 #else

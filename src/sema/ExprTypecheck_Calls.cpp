@@ -49016,8 +49016,8 @@ void ExprTC::declineUnsupportedImportedPropertyAccess(PropertySymbol* ips,
     // What still has no working path:
     //   * VIRTUAL / OVERRIDE / ABSTRACT on an imported generic base —
     //     the exporter skips the accessor stub for the virtual case
-    //     (the vtable slot for the generic base is NULL by #2894's
-    //     refusal, kept by #2943's codegen-side partial fix). The
+    //     (and the vtable slot of an instantiation is null when the
+    //     loader could not rebuild the accessor's body, #11040). The
     //     interface-typed shape that reaches a virtual on the generic
     //     base via the itable is the #2943 / #3170 arm below; this arm
     //     fires for the direct (non-interface) case.
@@ -49028,9 +49028,9 @@ void ExprTC::declineUnsupportedImportedPropertyAccess(PropertySymbol* ips,
     //
     // The decline now fires for THREE shapes:
     //   (1) VIRTUAL / OVERRIDE / ABSTRACT on an imported generic base —
-    //     the exporter skips the accessor stub (the vtable slot for the
-    //     generic base is NULL by #2894's refusal, kept by #2943's
-    //     codegen-side partial fix).
+    //     the exporter skips the accessor stub (and the vtable slot of
+    //     an instantiation is null when the loader could not rebuild
+    //     the accessor's body, #11040).
     //   (2) STATIC on an imported generic class — the exporter skips
     //     static properties (`mod == "static"` gate at
     //     LlvmBackend_Setup.cpp ~2459), so the `$propget`/`$propset`

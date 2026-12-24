@@ -206,6 +206,17 @@ enum RecordCode : unsigned {
     // reads as `false` = "participates in equality", exactly what every
     // dependency's own compiler produced.
     REC_CHOICE_EQ_CLAUSE = 18,
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): MEMBER_BLOCK — a property's or
+    // a method's `erasedBodyUse`: [bits (1 usesTypeParameter, 2
+    // testsNullOfTypeParameter, 4 dependsOnTypeIdentity, 8 onlyMovesValues),
+    // gap, the number of
+    // storage slots, (index, offset) for each, then for each slotted member
+    // (1 for a method, its parameter count, the length of its name, the
+    // name's bytes)]. Emitted only for a member that has the fact, so a module
+    // with no generic class is byte-identical to before. Absent, malformed, or
+    // with a gap that this compiler does not know, it reads as "not scanned":
+    // the body is then called by no importer.
+    REC_ERASED_BODY_USE = 21,
     // fix #10560 (§22.10 / §22.5 / §2.8.2, v0.361): MEMBER_BLOCK — the §22.10
     // primary-constructor parameter's default-value expression SOURCE TEXT,
     // as a string payload under its OWN code. Emitted only when non-empty AND
@@ -487,6 +498,27 @@ void hashMember(std::uint64_t& h, const MetaMember& m) {
     // fix #5868 (§23.4): the indexer's `end` label — part of the indexer's
     // signature identity (an `end foo;` vs `end bar;` is a different indexer).
     hashStr(h, m.blockEndLabel);
+    // fix #11040: an importer's code depends on the fact (it decides whether the
+    // exported body is called), so a change must mark dependents stale. Guarded,
+    // so a member without the fact hashes as before.
+    if (m.erasedBodyUse) {
+        hashBool(h, m.erasedBodyUse->usesTypeParameter);
+        hashBool(h, m.erasedBodyUse->testsNullOfTypeParameter);
+        hashBool(h, m.erasedBodyUse->dependsOnTypeIdentity);
+        hashBool(h, m.erasedBodyUse->onlyMovesValues);
+        hashU64(h, static_cast<std::uint64_t>(m.erasedBodyUse->gap));
+        hashU64(h, m.erasedBodyUse->storage.size());
+        for (const auto& slot : m.erasedBodyUse->storage) {
+            hashU64(h, slot.index);
+            hashU64(h, slot.offset);
+        }
+        hashU64(h, m.erasedBodyUse->slotted.size());
+        for (const auto& slotted : m.erasedBodyUse->slotted) {
+            hashStr(h, slotted.name);
+            hashBool(h, slotted.method);
+            hashU64(h, slotted.parameters);
+        }
+    }
     // §11.3 (issue #502): hash nested type when present.
     hashBool(h, m.nestedType != nullptr);
     if (m.nestedType) hashTypeDecl(h, *m.nestedType);
@@ -822,6 +854,7 @@ MetaMember::MetaMember(const MetaMember& o)
       // indexer body source text — additive to the existing body-text
       // trio (ctor/method/fieldInit), same staleness role.
       propertyBodyText(o.propertyBodyText),
+      erasedBodyUse(o.erasedBodyUse),  // fix #11040
       isPure(o.isPure), hasSetter(o.hasSetter),
       setterVisibility(o.setterVisibility), isAutoProperty(o.isAutoProperty),
       hasGetter(o.hasGetter), isEventStatic(o.isEventStatic),
@@ -860,6 +893,7 @@ MetaMember& MetaMember::operator=(const MetaMember& o) {
         // / indexer body source text — additive to the existing
         // body-text trio, same staleness role.
         propertyBodyText = o.propertyBodyText;
+        erasedBodyUse = o.erasedBodyUse;  // fix #11040
         isPure = o.isPure; hasSetter = o.hasSetter;
         setterVisibility = o.setterVisibility;
         isAutoProperty = o.isAutoProperty; hasGetter = o.hasGetter;
@@ -967,6 +1001,7 @@ bool MetaMember::operator==(const MetaMember& o) const {
            // mark dependents stale, since the importer monomorphizes
            // the body per instantiation).
            propertyBodyText == o.propertyBodyText &&
+           erasedBodyUse == o.erasedBodyUse &&  // fix #11040
            // fix #5868 (§23.4): the indexer's `end` label is part of the
            // indexer's signature identity.
            blockEndLabel == o.blockEndLabel &&
@@ -1360,6 +1395,27 @@ void emitMember(llvm::BitstreamWriter& w, const MetaMember& m) {
     // use no `end` label is byte-identical to before this fix.
     if (m.kind == MetaMemberKind::Indexer && !m.blockEndLabel.empty())
         emitStringAs(w, REC_BLOCK_END_LABEL, m.blockEndLabel);
+    // fix #11040 (§2.8.3 rule 4): see REC_ERASED_BODY_USE.
+    if (m.erasedBodyUse) {
+        llvm::SmallVector<std::uint64_t, 16> vals;
+        vals.push_back((m.erasedBodyUse->usesTypeParameter ? 1u : 0u) |
+                       (m.erasedBodyUse->testsNullOfTypeParameter ? 2u : 0u) |
+                       (m.erasedBodyUse->dependsOnTypeIdentity ? 4u : 0u) |
+                       (m.erasedBodyUse->onlyMovesValues ? 8u : 0u));
+        vals.push_back(static_cast<std::uint64_t>(m.erasedBodyUse->gap));
+        vals.push_back(m.erasedBodyUse->storage.size());
+        for (const auto& slot : m.erasedBodyUse->storage) {
+            vals.push_back(slot.index);
+            vals.push_back(slot.offset);
+        }
+        for (const auto& slotted : m.erasedBodyUse->slotted) {
+            vals.push_back(slotted.method ? 1u : 0u);
+            vals.push_back(slotted.parameters);
+            vals.push_back(slotted.name.size());
+            for (unsigned char c : slotted.name) vals.push_back(c);
+        }
+        w.EmitRecord(REC_ERASED_BODY_USE, vals);
+    }
     // fix #3140 (§9.8 / §10, schema v7 additive): for an EnumConstant member
     // carrying a `serialized "<name>"` rename, a second trailing REC_STRING
     // holds the wire name. Emitted ONLY when non-empty, exactly as
@@ -2506,6 +2562,48 @@ bool readMemberBody(Reader& r, MetaMember& m) {
                 // position relative to that record. Absent on a pre-#10560 blob
                 // leaves it empty — the pre-fix reading, the "no default" false
                 // reject a stale not-yet-recompiled dependency already exhibits.
+                // fix #11040 (§2.8.3 rule 4): see REC_ERASED_BODY_USE. A record
+                // of another shape leaves the fact "not scanned", and so does
+                // a gap from a later compiler.
+                if (got.get() == REC_ERASED_BODY_USE) {
+                    using Gap = common::ErasedBodyUse::Gap;
+                    common::ErasedBodyUse use;
+                    std::size_t at = 3;
+                    bool wellFormed = vals.size() >= 3 &&
+                                      vals[2] <= (vals.size() - 3) / 2;
+                    if (wellFormed) {
+                        use.usesTypeParameter = (vals[0] & 1u) != 0;
+                        use.testsNullOfTypeParameter = (vals[0] & 2u) != 0;
+                        use.dependsOnTypeIdentity = (vals[0] & 4u) != 0;
+                        use.onlyMovesValues = (vals[0] & 8u) != 0;
+                        for (std::uint64_t n = vals[2]; n > 0; --n, at += 2)
+                            use.storage.push_back(
+                                {static_cast<std::uint32_t>(vals[at]),
+                                 vals[at + 1]});
+                    }
+                    while (wellFormed && at < vals.size()) {
+                        wellFormed = vals.size() - at >= 3 &&
+                                     vals[at + 2] <= vals.size() - at - 3;
+                        if (!wellFormed) break;
+                        common::ErasedBodyUse::Slotted slotted;
+                        slotted.method = vals[at] != 0;
+                        slotted.parameters =
+                            static_cast<std::uint32_t>(vals[at + 1]);
+                        const std::size_t length = vals[at + 2];
+                        for (std::size_t c = 0; c < length; ++c)
+                            slotted.name.push_back(
+                                static_cast<char>(vals[at + 3 + c] & 0xFF));
+                        use.slotted.push_back(std::move(slotted));
+                        at += 3 + length;
+                    }
+                    if (wellFormed &&
+                        vals[1] <= static_cast<std::uint64_t>(Gap::Last))
+                        use.gap = static_cast<Gap>(vals[1]);
+                    else
+                        use = common::ErasedBodyUse{};
+                    m.erasedBodyUse = std::move(use);
+                    continue;
+                }
                 if (got.get() == REC_POSPARAM_DEFAULT_SRC) {
                     m.posParamDefaultSourceText.clear();
                     m.posParamDefaultSourceText.reserve(vals.size());

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "ast/Node.hpp"
+#include "common/ErasedBodyUse.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 #include "support/Diagnostic.hpp"
@@ -1183,6 +1184,20 @@ public:
         return constraintRouteBodies_.count(ms) != 0;
     }
 
+    // fix #11040 (§2.8.3 rule 4, v0.366): what the one body that the defining
+    // module compiled for a member of a generic class uses of the instantiation
+    // (common/ErasedBodyUse.hpp). The code generator records it for a member of
+    // this module, and the metadata carries it; ModuleLoader records it for an
+    // imported member. Null when it is unknown: the member has no compiled body,
+    // or the artifact was written before the fact existed.
+    void setErasedBodyUse(const Symbol* member, common::ErasedBodyUse use) {
+        erasedBodyUse_[member] = std::move(use);
+    }
+    const common::ErasedBodyUse* erasedBodyUse(const Symbol* member) const {
+        auto it = erasedBodyUse_.find(member);
+        return it == erasedBodyUse_.end() ? nullptr : &it->second;
+    }
+
     // fix #6947 (§17.11 / §2.8.2 clause 1, v0.340): the type parameters whose
     // UNCONSTRAINED `default(T)` the body of a method takes. The ExprTC pass
     // that checks a method body records them per owner decl (owner = the
@@ -1819,6 +1834,7 @@ private:
         importedExtensionsByDecl_;
     std::unordered_set<Symbol*> imported_;
     std::unordered_set<const Symbol*> constraintRouteBodies_;  // fix #5009
+    std::unordered_map<const Symbol*, common::ErasedBodyUse> erasedBodyUse_;
     // fix #6947
     std::unordered_map<const void*, std::vector<std::string>>
         unconstrainedDefaultParamsByOwner_;

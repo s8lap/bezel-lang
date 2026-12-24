@@ -9085,6 +9085,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     if (!sema::isAutoPropertyStorageSymbol(ncPropSym, ctx_)) {
                         auto ncIgit = importedPropGetterFns_.find(ncPropSym);
                         if (ncIgit != importedPropGetterFns_.end()) {
+                            // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): the
+                            // read below calls the exporter's one getter, as
+                            // the `.` form does (§7.5 rule 2).
+                            if (rejectUnfitExportedBody(
+                                    nm->span.begin, nm->target.get(), ncPropSym))
+                                return nullptr;
                             llvm::Value* obj = lowerExpr(*nm->target);
                             if (!obj || !obj->getType()->isPointerTy())
                                 return nullptr;
@@ -14178,6 +14184,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             genericSubstSemaTy_ = std::move(savedSemaTy);
                         }
                     }
+                    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): from here on
+                    // the read calls the exporter's one getter. The read in
+                    // place above (#5317) does not, so it is not asked.
+                    if (rejectUnfitExportedBody(ma->span.begin,
+                                                ma->target.get(), ps))
+                        return nullptr;
                     // fix #2816 / §28.3 (v0.240): establish the temporary's
                     // disposal at its production, so the imported getter's
                     // throw edge (emitPendingCheck below) unwinds through it.

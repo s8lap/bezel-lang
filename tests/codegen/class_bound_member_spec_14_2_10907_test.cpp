@@ -372,6 +372,16 @@ BEZEL_TEST(class_bound_member_spec_14_2_10907, stored_string_parameter) {
     expectStoredOnce(runAotChecked(std::string(kClasses) + kStore + kStoreMain));
 }
 
+BEZEL_TEST(class_bound_member_spec_14_2_10907,
+           stored_string_parameter_in_an_imported_body) {
+    std::string lib = std::string(kClasses) + kStore;
+    lib.replace(0, std::string("module P;").size(), "module Lib;");
+    expectStoredOnce(runAotModulesChecked(
+        {{"Lib", lib},
+         {"App", "module App;\nimport Lib;\n" + std::string(kStoreMain)}},
+        "App"));
+}
+
 // ── A property that holds a function ─────────────────────────────────────────
 
 // The read was lowered as a reference to the property (§27.6), so the call

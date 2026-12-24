@@ -6,6 +6,7 @@
 #include "codegen/LlvmBackend_IndexerParams.hpp"  // fix #9102: the ONE indexer index-parameter shape (lowering + escape walk)
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #4901)
+#include "sema/TypeSpelling.hpp"  // fix #11040: the refusal names the instantiation
 #include "sema/RefParamStoreSummary.hpp"  // fix #9589: the library's recorded by-value parameter non-escape verdict for an imported callee
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "sema/BuiltinInterfaceAncestors.hpp"  // fix #9810: namedTypeSimpleName (the enumerator class's `IEnumerator<X>` base)
@@ -3690,6 +3691,335 @@ bool Emitter::rejectImportedVirtualBaseProperty(
     return false;
 }
 
+// fix #11040 (§2.8.3 rule 4 / §14.1, v0.366). See the declaration.
+erased_body::Fit Emitter::exportedBodyFit(const sema::MemberSymbol& member,
+                                          const sema::MemberSymbol** unfit,
+                                          bool throughASlot) {
+    const sema::TypeSymbol* owner = member.parent;
+    // The body was compiled for `int`. A type parameter that has no binding
+    // here, or one that is still open, is that same placeholder.
+    auto everyArgument = [&](auto&& test) {
+        return std::all_of(
+            owner->genericParams.begin(), owner->genericParams.end(),
+            [&](const sema::Symbol* gp) {
+                auto it = genericSubstSemaTy_.find(gp->name);
+                return it == genericSubstSemaTy_.end() || !it->second ||
+                       isBareTypeParamRef(it->second) || test(*it->second);
+            });
+    };
+    using Kind = sema::TypeRef::Kind;
+    const bool argumentsAreInt = everyArgument([&](const sema::TypeRef& a) {
+        return a.kind == Kind::Primitive &&
+               a.primitive == sema::PrimitiveType::Int && !a.nullable;
+    });
+    // Stored as the placeholder is: `uint`, `char`, an enum.
+    const bool argumentsAreStoredAsInt =
+        everyArgument([&](const sema::TypeRef& a) {
+            return !a.nullable && lowerTypeRef(&a) == builder_.getInt32Ty();
+        });
+    // Whether a value that the body leaves alone arrives where the body's
+    // signature has it: both forms are one integer register (an integer of
+    // up to 64 bits, a reference), or they are the same type. `W?` is a tag
+    // and a value for `int` and one pointer for a reference, so the test is
+    // on each value that crosses the call, not on the type argument.
+    // A struct is passed member by member, so `int?` and `long?` are alike
+    // (a tag and one integer register), a record of one `int` is like an
+    // `int`, and `int?` and `string?` are not alike.
+    auto passedAlike = [](llvm::Type* here, llvm::Type* compiled) {
+        auto oneIntegerRegister = [](llvm::Type* t) {
+            return t && (t->isPointerTy() ||
+                         (t->isIntegerTy() && t->getIntegerBitWidth() <= 64));
+        };
+        std::function<void(llvm::Type*, std::vector<llvm::Type*>&)> members =
+            [&](llvm::Type* t, std::vector<llvm::Type*>& into) {
+                auto* s = llvm::dyn_cast_or_null<llvm::StructType>(t);
+                if (!s || s->isOpaque()) return into.push_back(t);
+                for (llvm::Type* e : s->elements()) members(e, into);
+            };
+        std::vector<llvm::Type*> h, c;
+        members(here, h);
+        members(compiled, c);
+        return std::equal(h.begin(), h.end(), c.begin(), c.end(),
+                          [&](llvm::Type* x, llvm::Type* y) {
+                              return x == y || (oneIntegerRegister(x) &&
+                                                oneIntegerRegister(y));
+                          });
+    };
+    // §7.2: the nullable form of a value type is a tag and the value.
+    const bool argumentsAreValues = everyArgument([&](const sema::TypeRef& a) {
+        if (a.kind == Kind::Primitive)
+            return a.primitive != sema::PrimitiveType::String &&
+                   a.primitive != sema::PrimitiveType::Object;
+        return a.kind == Kind::Named && a.declaration &&
+               (a.declaration->kind == ast::TypeDeclKind::Enum ||
+                a.declaration->kind == ast::TypeDeclKind::Record);
+    });
+    llvm::StructType* object = owner->kind == ast::TypeDeclKind::Record
+                                   ? recordStruct(owner)
+                                   : classStruct(owner);
+    // The body of one member of `owner`, by itself. `viaSlot`: it is called
+    // through a slot of the object, with the signature of the defining module.
+    auto bodyFit = [&](const sema::MemberSymbol& m, bool viaSlot) {
+        // The types that cross the call: the member's value and its
+        // parameters.
+        // A `ref` or `out` parameter is an address at every argument.
+        std::vector<const sema::TypeRef*> signature;
+        std::vector<bool> byAddress;
+        if (auto* ms = dynamic_cast<const sema::MethodSymbol*>(&m)) {
+            signature.push_back(ctx_.importedReturnType(ms));
+            byAddress.push_back(false);
+            for (const sema::Symbol* p : ms->params)
+                if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p)) {
+                    signature.push_back(ps->declType
+                                            ? ctx_.resolvedType(*ps->declType)
+                                            : ps->resolvedDeclType);
+                    byAddress.push_back(ps->modifier.starts_with("ref") ||
+                                        ps->modifier.starts_with("out"));
+                }
+        } else {
+            signature.push_back(ctx_.importedMemberType(&m));
+            byAddress.push_back(false);
+        }
+        auto lowered = [&] {
+            std::vector<llvm::Type*> types;
+            for (std::size_t i = 0; i < signature.size(); ++i)
+                types.push_back(byAddress[i] ? ptrTy()
+                                : signature[i] ? lowerTypeRef(signature[i])
+                                               : nullptr);
+            return types;
+        };
+        const auto here = lowered();
+        auto savedSubst = std::exchange(genericSubst_, {});
+        auto savedSema = std::exchange(genericSubstSemaTy_, {});
+        const auto compiled = lowered();
+        genericSubst_ = std::move(savedSubst);
+        genericSubstSemaTy_ = std::move(savedSema);
+        const erased_body::Fit fit = erased_body::fit(
+            ctx_.erasedBodyUse(&m), argumentsAreInt, argumentsAreStoredAsInt,
+            argumentsAreValues, here == compiled, object,
+            module_->getDataLayout());
+        // The body leaves the parameter alone, and the caller passes it in
+        // the register that the body expects it in.
+        if (fit == erased_body::Fit::SignatureDiffers && viaSlot &&
+            std::equal(here.begin(), here.end(), compiled.begin(),
+                       compiled.end(), passedAlike))
+            return erased_body::Fit::Fits;
+        return fit;
+    };
+    // A body may call members of the object through their slots. For this
+    // instantiation a slot holds a body that is rebuilt here, or else the
+    // exporter's body of that member, which is asked in its turn.
+    std::vector<const sema::MemberSymbol*> asked{&member};
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        const sema::MemberSymbol& m = *asked[i];
+        auto stop = [&](erased_body::Fit fit, const sema::MemberSymbol* at) {
+            if (unfit) *unfit = at;
+            return fit;
+        };
+        if (erased_body::Fit fit = bodyFit(m, throughASlot || i > 0);
+            fit != erased_body::Fit::Fits)
+            return stop(fit, &m);
+        for (const auto& slot : ctx_.erasedBodyUse(&m)->slotted) {
+            bool found = false;
+            for (const sema::TypeSymbol* t = owner; t;
+                 t = symbol_queries::baseClassOf(t))
+                for (const sema::Symbol* s : t->members) {
+                    auto* held = dynamic_cast<const sema::MemberSymbol*>(s);
+                    auto* method = dynamic_cast<const sema::MethodSymbol*>(s);
+                    if (!held || held->name != slot.name ||
+                        slot.method != (method != nullptr) ||
+                        (!method &&
+                         !dynamic_cast<const sema::PropertySymbol*>(s)) ||
+                        (method && method->params.size() != slot.parameters))
+                        continue;
+                    found = true;
+                    // Not a body compiled for the placeholder: one that is
+                    // rebuilt here, one of a class that is not generic, and a
+                    // member without a body.
+                    if (held->decl || !ctx_.isImported(held) ||
+                        t->genericParams.empty() ||
+                        std::find(held->modifiers.begin(),
+                                  held->modifiers.end(),
+                                  "abstract") != held->modifiers.end())
+                        continue;
+                    // The arguments of an ancestor are not the ones in force.
+                    if (t != owner) return stop(erased_body::Fit::Unknown, held);
+                    if (std::find(asked.begin(), asked.end(), held) ==
+                        asked.end())
+                        asked.push_back(held);
+                }
+            if (!found) return stop(erased_body::Fit::Unknown, &m);
+        }
+    }
+    return erased_body::Fit::Fits;
+}
+
+bool Emitter::rejectUnfitExportedBody(SourceLocation at,
+                                      const ast::Expr* target,
+                                      const sema::MemberSymbol* member,
+                                      const sema::TypeRef* objectType,
+                                      bool substitutionIsActive,
+                                      bool forSlot) {
+    // A member whose body was rebuilt here has a declaration, and is lowered
+    // from that body.
+    if (!member || member->decl) return false;
+    const sema::TypeSymbol* owner = member->parent;
+    auto* ps = dynamic_cast<const sema::PropertySymbol*>(member);
+    if (!owner || !ctx_.isImported(owner) || owner->genericParams.empty() ||
+        (owner->kind != ast::TypeDeclKind::Class &&
+         owner->kind != ast::TypeDeclKind::Record) ||
+        // A virtual accessor is reached through a slot, which is asked where
+        // it is filled (buildImportedGenericVtable, with `forSlot`).
+        (!forSlot && ps &&
+         (ps->isIndexer ? isVirtualIndexer(ps) : isVirtualProperty(ps))))
+        return false;
+    const sema::TypeRef* receiver = target ? ctx_.exprType(*target) : objectType;
+    const sema::TypeRef* surface = memberSurfaceType(receiver);
+    std::unordered_map<std::string_view, llvm::Type*> subst;
+    std::unordered_map<std::string_view, const sema::TypeRef*> substSema;
+    erased_body::Fit fit = erased_body::Fit::Fits;
+    // The member whose body does not fit: `member`, or one that its body
+    // calls through a slot of the object.
+    const sema::MemberSymbol* unfit = member;
+    bool inRebuiltClassBody = false;
+    // The instantiation that is asked about, as the diagnostic names it.
+    std::string instantiation;
+    auto spell = [&](const std::unordered_map<std::string_view,
+                                              const sema::TypeRef*>& bound) {
+        std::string s(owner->name);
+        s += '<';
+        bool first = true;
+        for (const sema::Symbol* gp : owner->genericParams) {
+            auto it = bound.find(gp->name);
+            if (!first) s += ", ";
+            first = false;
+            s += it != bound.end() && it->second
+                     ? sema::spellTypeRefWithArgs(it->second)
+                     : std::string(gp->name);
+        }
+        return s + '>';
+    };
+    // The question, with the arguments of `owner` in `subst`.
+    auto askAtSubst = [&] {
+        instantiation = spell(substSema);
+        auto savedSubst = std::exchange(genericSubst_, std::move(subst));
+        auto savedSema =
+            std::exchange(genericSubstSemaTy_, std::move(substSema));
+        fit = exportedBodyFit(*member, &unfit);
+        genericSubst_ = std::move(savedSubst);
+        genericSubstSemaTy_ = std::move(savedSema);
+    };
+    const bool everyParameterBound = std::all_of(
+        owner->genericParams.begin(), owner->genericParams.end(),
+        [&](const sema::Symbol* gp) {
+            return genericSubstSemaTy_.count(gp->name) != 0;
+        });
+    if (substitutionIsActive) {
+        // Without the bindings nothing says which instantiation this is.
+        if (!everyParameterBound) return false;
+        instantiation = spell(genericSubstSemaTy_);
+        fit = exportedBodyFit(*member, &unfit, forSlot);
+    } else if (receiverInstantiationSubst(surface, owner, subst, substSema)) {
+        askAtSubst();
+    } else if (target && isThisOrBaseExpr(*target)) {
+        // `this.P` and `base.P`: the keyword carries no arguments
+        // (memberReadReceiverType), so they come from the class whose body
+        // this is.
+        const sema::TypeSymbol* reader = thisReceiverOwner().type;
+        if (!reader) return false;
+        inRebuiltClassBody = ctx_.isImported(reader);
+        if (reader == owner) {
+            // A body of the class itself, rebuilt here for one instantiation:
+            // the active substitution is that instantiation.
+            if (!everyParameterBound) return false;
+            instantiation = spell(genericSubstSemaTy_);
+            fit = exportedBodyFit(*member, &unfit);
+        } else {
+            // A class derived from it: its inheritance clauses bind the
+            // parameters (§14.1), read at the class's current instantiation.
+            sema::TypeRef current;
+            current.kind = sema::TypeRef::Kind::Named;
+            current.declaration = const_cast<sema::TypeSymbol*>(reader);
+            if (!computeAncestorGenericSubst(&current, owner, subst, substSema))
+                return false;
+            askAtSubst();
+        }
+    } else {
+        return false;
+    }
+    if (fit == erased_body::Fit::Fits) return false;
+    const std::string name(member->name);
+    const std::string ownerName(owner->name);
+    const char* ownerKind =
+        owner->kind == ast::TypeDeclKind::Record ? "record" : "class";
+    // The member, and the code of it that would be called.
+    std::string the, code;
+    if (ps && ps->isIndexer) {
+        the = "the indexer";
+        code = "its accessor";
+    } else if (ps) {
+        the = "the property `" + name + "`";
+        code = "the accessor of `" + name + "`";
+    } else {
+        the = "the method `" + name + "`";
+        code = "the body of `" + name + "`";
+    }
+    const std::string rebuilt =
+        "keep " + code + " to members of `" + ownerName +
+        "`, so that it is rebuilt here";
+    std::string remedy;
+    switch (fit) {
+        case erased_body::Fit::StorageMoved:
+            remedy = "Declare what it stores or reads before the members of `" +
+                     ownerName + "` whose size follows the type parameter, or " +
+                     rebuilt;
+            break;
+        default:
+            remedy = "Use it within the module that defines `" + ownerName +
+                     "`, or " + rebuilt;
+            break;
+    }
+    // A use in a body rebuilt from another module has no place in this
+    // module's source: it is reported at the call that reached the body.
+    const bool inImportedBody =
+        (currentSpecMethodSymbol_ && ctx_.isImported(currentSpecMethodSymbol_)) ||
+        (currentAccessorPropSym_ && ctx_.isImported(currentAccessorPropSym_)) ||
+        (currentMethod_ && ctx_.isImported(currentMethod_));
+    // A constructor of the class is rebuilt in place at the `new` (#2874).
+    const bool inConstructor = !inImportedBody && inRebuiltClassBody &&
+                               importedFieldInitDiagLoc_.line != 0;
+    const std::string what =
+        forSlot
+            ? "the object made here needs " + the + " of the imported generic " +
+                  ownerKind + " `" + ownerName + "` in its vtable"
+        : inImportedBody
+            ? "the body of the imported method called here uses " + the +
+                  " of the generic " + ownerKind + " `" + ownerName + "`" +
+                  (surface != receiver ? " through a bound" : "")
+            : inConstructor
+                  ? "the constructor run here uses " + the +
+                        " of the imported generic " + ownerKind + " `" +
+                        ownerName + "`"
+                  : "this is " + the + " of the imported generic " + ownerKind +
+                        " `" + ownerName + "`";
+    ctx_.diagnostics().report(
+        Severity::Error,
+        forSlot ? at
+                : inImportedBody ? callSiteLoc_
+                                 : inConstructor ? importedFieldInitDiagLoc_ : at,
+        what + ", and " + code + " is not rebuilt for `" + instantiation +
+            "` (\xC2\xA7""14.1 / \xC2\xA7""2.8.3): the defining module compiled "
+            "it once, for an `int` argument, and " +
+            (unfit == member
+                 ? std::string()
+                 : "it calls `" + std::string(unfit->name) +
+                       "` through the object, whose body is not rebuilt here "
+                       "either, and ") +
+            erased_body::reason(fit, ctx_.erasedBodyUse(unfit), ownerName) +
+            ". " + remedy);
+    return true;
+}
+
 llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return nullptr;
@@ -3845,6 +4175,11 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
                                                            /*isSet=*/false))
                 inhWrapper = vsubst;
         }
+        // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): without a wrapper the
+        // call below runs the exporter's one accessor.
+        if (!inhWrapper &&
+            rejectUnfitExportedBody(ix.span.begin, ix.target.get(), ps))
+            return nullptr;
         if (inhWrapper) fn = inhWrapper;
         // CRITICAL: fetch fnTy AFTER the wrapper swap. The wrapper has a
         // DIFFERENT return type (the substituted T, e.g. %record.Pt, not
@@ -4838,6 +5173,10 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                                                            /*isSet=*/true))
                 inhWrapper = vsubst;
         }
+        // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): as in lowerIndexerGet.
+        if (!inhWrapper &&
+            rejectUnfitExportedBody(ix.span.begin, ix.target.get(), ps))
+            return false;
         if (inhWrapper) fn = inhWrapper;
         auto* fnTy = fn->getFunctionType();
         std::vector<llvm::Value*> callArgs;
@@ -5730,6 +6069,10 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             if (llvm::Function* s = emitImportedVirtualIndexerSubstWrapper(
                     ps, recvTy, /*isSet=*/true)) setFn = s;
         }
+        // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): as in lowerIndexerGet.
+        if ((getFn == git->second || setFn == sit->second) &&
+            rejectUnfitExportedBody(ix->span.begin, ix->target.get(), ps))
+            return false;
 
         // --- Resolve receiver storage ONCE. ---
         llvm::Value* obj = nullptr;
@@ -9118,6 +9461,15 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
         // to it the same way the getter branch does.
         auto& importedFns = isSet ? importedPropSetterFns_ : importedPropGetterFns_;
         if (auto git = importedFns.find(ps); git != importedFns.end()) {
+            // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): a slot of `cls` would
+            // hold the exporter's one accessor, which must be right for the
+            // instantiation that `cls` derives from.
+            sema::TypeRef holder;
+            holder.kind = sema::TypeRef::Kind::Named;
+            holder.declaration = const_cast<sema::TypeSymbol*>(cls);
+            if (cls &&
+                rejectUnfitExportedBody(cls->declLoc, nullptr, ps, &holder))
+                return nullptr;
             propAccessorFns_[key] = git->second;
             return git->second;
         }
@@ -11799,6 +12151,11 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
     auto stIt = importedStaticPropSetterFns_.find(ps);
     const bool isStaticProp = stIt != importedStaticPropSetterFns_.end();
     if (!isStaticProp && sit == importedPropSetterFns_.end()) return false;
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): every write that calls the
+    // exporter's one setter passes here: `:=`, `??=`, an `out` argument.
+    if (!isStaticProp &&
+        rejectUnfitExportedBody(ma->span.begin, ma->target.get(), ps))
+        return false;
     bool isEnumReceiver = ps->parent &&
                           ps->parent->kind == ast::TypeDeclKind::Enum;
     llvm::Value* recv = nullptr;
@@ -12016,6 +12373,11 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
     // `value` is lowered, so a non-matching target never double-evaluates it).
     if (!importedPropSetterFns_.count(ps) &&
         !importedStaticPropSetterFns_.count(ps)) return false;
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): the write below calls the
+    // exporter's one setter.
+    if (importedPropSetterFns_.count(ps) &&
+        rejectUnfitExportedBody(ma->span.begin, ma->target.get(), ps))
+        return false;
     llvm::Value* v = nullptr;
     // fix #4345 imported-property-setter twin (§5.1/§11.2/§15.4, v0.298):
     // mirrors the lowerPropertySet fix above. An imported property setter's
@@ -12191,6 +12553,14 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
     // fix #3231: after the direct-entry check above, this rejection now
     // only fires when no direct entry exists (the ABSTRACT virtual shape).
     if (rejectImportedVirtualBaseProperty(*ma, ps)) return false;
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): a property without storage
+    // is read and written only through the exporter's accessors. An
+    // auto-property is storage of the object, and the callers of this
+    // function read and write it in place, in the layout of the receiver's
+    // class at its arguments.
+    if (!sema::isAutoPropertyStorageSymbol(ps, ctx_) &&
+        rejectUnfitExportedBody(ma->span.begin, ma->target.get(), ps))
+        return false;
     // An imported VIRTUAL / INTERFACE property dispatches through its vtable
     // or itable slot (#2858 for the increment spelling, #481 for the compound
     // one) and must not be bound statically here. Both callers try those
@@ -12240,12 +12610,11 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
     // exactly the over-broad first draft #2474's own review caught on the
     // sibling getter path. Declining leaves those shapes precisely as they are
     // today; they are separate gaps, FILED rather than silently absorbed:
-    //   * generic parent — #2884: the PLAIN `:=` on an imported generic
-    //     class's property is ALREADY a hard link error today (measured:
-    //     `undefined reference to bz$HLib.HG$P$propset`), because
-    //     declareImportedPropertySetters has no generic gate while the
-    //     exporter does. Resolving it needs the per-instantiation stub naming
-    //     of §2.8.3 rule 4 — not this fix's to invent.
+    //   * generic parent — no longer declined. #2894 made the exporter define
+    //     the accessors of a generic class, and fix #11040 (§2.8.3 rule 4,
+    //     v0.366) asks above whether they are right for this instantiation
+    //     (rejectUnfitExportedBody). Declining here dropped the write at every
+    //     argument, at `int` too: `x.Q += 78` left `Q` as it was.
     //   * static — CLOSED by #2885, which gave the static case its own
     //     no-`this` accessor ABI (`$spropget`/`$spropset`) plus §22.13's lazy
     //     init at the access site; the `isStaticProp` branch above now takes
@@ -12268,7 +12637,6 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
     if (!ps->parent) return false;
     if (ps->parent->kind != ast::TypeDeclKind::Class &&
         ps->parent->kind != ast::TypeDeclKind::Record) return false;
-    if (!ps->parent->genericParams.empty()) return false;
     if (ps->parent->visibility != ast::Visibility::Public) return false;
     if (ps->visibility != ast::Visibility::Public) return false;
     // fix #2885: a static property with no stub pair (a static AUTO-property)

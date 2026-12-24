@@ -29,6 +29,7 @@
 #include <functional>
 
 #include "ast/Node.hpp"
+#include "codegen/ErasedBodyUse.hpp"
 #include "codegen/LlvmBackend.hpp"
 #include "codegen/FrameReferences.hpp"
 #include "codegen/RuntimeFunctions.hpp"
@@ -8132,6 +8133,48 @@ private:
     bool rejectImportedVirtualBaseProperty(
         const ast::MemberAccessExpr& ma, const sema::PropertySymbol* ps);
 
+    // fix #11040 (§14.1 / §14.2 / §2.8.3 rule 4, v0.366): the one question for
+    // every place that is about to call the body that the defining module
+    // compiled for `member`, a property, an indexer or a method of an imported
+    // generic class or record, instead of a body rebuilt here. Reports at `at`
+    // and returns true when that body is not right for the type at the
+    // arguments of the object it would run on (exportedBodyFit). The object is
+    // one of:
+    //   * the value of `target`: of the type itself, of a type derived from it
+    //     or of a type parameter bounded by one; or `this` / `base`, which
+    //     carry no arguments (memberReadReceiverType);
+    //   * with no `target`, an object of the type `objectType`;
+    //   * with `substitutionIsActive`, an object of the instantiation that the
+    //     active substitution describes.
+    // A member that has a body here is not asked; an auto-property that is
+    // read or written in place, in the receiver's own layout (#5317, #2478),
+    // never comes here.
+    // `forSlot`: the body would go into a slot of the vtable of the object
+    // that is made at `at` (buildImportedGenericVtable). A slot is not left
+    // null without this refusal: a call through a null slot stops the program.
+    bool rejectUnfitExportedBody(SourceLocation at, const ast::Expr* target,
+                                 const sema::MemberSymbol* member,
+                                 const sema::TypeRef* objectType = nullptr,
+                                 bool substitutionIsActive = false,
+                                 bool forSlot = false);
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): whether the one body that the
+    // defining module compiled for `member` is right for the instantiation of
+    // its type which the active substitution describes. The answer comes from
+    // what the defining module recorded about the body (codegen/
+    // ErasedBodyUse.hpp), not from this module's reading of the type; without
+    // a complete record the answer is "unknown", which fits nothing. A body
+    // fits only if the members that it calls through slots of the object are
+    // rebuilt here or fit in their turn; `unfit` receives the member whose
+    // body does not. Asked by rejectUnfitExportedBody, and directly where a
+    // slot of a dispatch table is filled under the substitution of its
+    // instantiation.
+    // `throughASlot`: the caller is a slot of the vtable, which passes values
+    // as the defining module's signature has them (erased_body::Fit::
+    // SignatureDiffers).
+    erased_body::Fit exportedBodyFit(const sema::MemberSymbol& member,
+                                     const sema::MemberSymbol** unfit = nullptr,
+                                     bool throughASlot = false);
+
     // §22.10: emit the getter of an indexer property via inline body.
     // Returns the loaded value, or null if no indexer applies.
     llvm::Value* lowerIndexerGet(const ast::IndexExpr& ix);
@@ -12768,7 +12811,19 @@ private:
     // disposerCoreFns_[ts] is also populated (blocker-4 residue from B).
     // Cached in specializedVtables_[ts][specFieldTys].  Returns null if
     // something critical is missing (ts not a class, no active subst).
-    llvm::GlobalVariable* buildImportedGenericVtable(const sema::TypeSymbol* ts);
+    // `objectIsOfThisClass`: the table is for an object of this very class,
+    // not for the base part of an object of a derived class
+    // (importedVtableSlotsWithoutBody_).
+    llvm::GlobalVariable* buildImportedGenericVtable(
+        const sema::TypeSymbol* ts, bool objectIsOfThisClass = true);
+    // fix #11040 (§2.8.2 clause 2, v0.366): for a vtable that
+    // buildImportedGenericVtable made, the members whose slots are null because
+    // there is no body that is right for the instantiation. Kept beside the
+    // table, which is built once and installed at many places: each place that
+    // makes an object of the class itself refuses it.
+    std::unordered_map<const llvm::GlobalVariable*,
+                       std::vector<const sema::MemberSymbol*>>
+        importedVtableSlotsWithoutBody_;
 
     // specializedVtables_[ts][substituted field types] = cached per-
     // instantiation vtable global (slot 1 = specialized Dispose). Keyed by the
@@ -17808,7 +17863,8 @@ private:
     // when called from `lowerNew`; the standalone init function is emitted only
     // for non-generic public types (the importable construction surface).
     void emitInstanceInit(const sema::TypeSymbol* t, llvm::Value* obj,
-                          llvm::StructType* st);
+                          llvm::StructType* st,
+                          bool objectIsOfThisClass = true);
 
     // §22.8 step 2 (#929/#930): run class `t`'s OWN (non-inherited) field
     // initializers + own EventSource allocations. Called from a constructor

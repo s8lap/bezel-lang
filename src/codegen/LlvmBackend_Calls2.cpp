@@ -10965,7 +10965,13 @@ llvm::Value* Emitter::lowerCall(const ast::CallExpr& call) {
         CallSiteLocScope(SourceLocation& s, SourceLocation v)
             : slot(s), saved(s) { slot = v; }
         ~CallSiteLocScope() { slot = saved; }
-    } callSiteLocScope(callSiteLoc_, call.span.begin);
+    } callSiteLocScope(
+        // A call inside a re-parsed imported body has no place in the importer's
+        // source: keep the location of the call that reached the body.
+        callSiteLoc_, currentSpecMethodSymbol_ &&
+                              ctx_.isImported(currentSpecMethodSymbol_)
+                          ? callSiteLoc_
+                          : call.span.begin);
     // fix #10612 (§14.2 / §11.1 / §11.2, v0.361): this call's own member is
     // read at the §14.2 BOUND sema recorded for it, and that bound names the
     // INSTANTIATION a value receiver's witness is read at (`boundInterface
@@ -30459,6 +30465,18 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     if (importedGenericLacksConstraintBody5009(ctx_, ms)) {
         ctx_.diagnostics().report(Severity::Error, callLoc,
                                   boundBodyReject5009(ms->name, false));
+        return llvm::PoisonValue::get(callee->getReturnType());
+    }
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): the gates above read the
+    // layout, the widths and the bounds. What the code compiled for the
+    // placeholder does at these arguments is what the defining module
+    // recorded about it: it may read the elements of an `Array<T>`, run a
+    // sibling body that uses `T`, or test a type. A method with type
+    // parameters of its own has no record and keeps the gates above.
+    if (ms->genericParams.empty() &&
+        rejectUnfitExportedBody(callLoc, nullptr, ms, nullptr,
+                                /*substitutionIsActive=*/true)) {
+        if (callee->getReturnType()->isVoidTy()) return nullptr;
         return llvm::PoisonValue::get(callee->getReturnType());
     }
     llvm::Value* r = builder_.CreateCall(callee, args);

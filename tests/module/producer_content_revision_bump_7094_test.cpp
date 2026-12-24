@@ -151,8 +151,14 @@ const char* kLocalSrc =
 // #10047 (§37.8, v0.376) bumped the stamp 8 -> 9 (a box vtable has one more
 // slot, which the runtime reads at every box's last release). The forged
 // artifact still says 3.
+//
+// fix #11040 (§2.8.3 rule 4 / §14.1, v0.366) bumped the stamp 9 -> 10 (a
+// member of an exported generic class now carries what its one compiled body
+// uses of the type parameter and of the object's storage, a new metadata
+// record that an importer reads before it calls that body), so the loader's
+// "expected" side moved once more. The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 9)";
+const char* kStampMismatchPair = "(got 3, expected 10)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

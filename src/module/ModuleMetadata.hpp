@@ -33,6 +33,8 @@
 #include <string>
 #include <vector>
 
+#include "common/ErasedBodyUse.hpp"
+
 namespace bezel::module {
 
 // --- Header / versioning (issue #328: schema-version + semantic-hash) -------
@@ -383,7 +385,13 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // slot after its six fixed ones, and `bz_box_release` reads it on every box's
 // last release. An artifact built before it exports six-slot box vtables, and
 // that read would run past their end.
-inline constexpr std::uint32_t kProducerContentRevision = 9;
+//
+// fix #11040 (§2.8.3 rule 4 / §14.1, v0.366) bumped 9 -> 10: the exporting module
+// now ships, for each property and method of a generic class, what its one
+// compiled body uses of the instantiation (`MetaMember::erasedBodyUse`). An
+// importer calls such a body only on the strength of that record, so an
+// artifact written before it could not be used at all.
+inline constexpr std::uint32_t kProducerContentRevision = 10;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
@@ -781,6 +789,15 @@ struct MetaMember {
     // returning 100/8 for `Off<string>` where 108/21 are correct
     // (a SILENT wrong value replacing a loud link error).
     std::string propertyBodyText;     // §14.1/#2893: property/indexer source for generics
+
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): for a property or a method of
+    // a generic class, what the one body compiled in this module uses of the
+    // instantiation (common/ErasedBodyUse.hpp). An importer that calls that
+    // body, because it could not rebuild the member from the text above, asks
+    // this whether the body is right for its instantiation. Absent for every
+    // other member; the importer then calls that body for no instantiation.
+    // Its own coded record, REC_ERASED_BODY_USE.
+    std::optional<common::ErasedBodyUse> erasedBodyUse;
 
     // §22.15 / §2.8.2: whether this member is declared pure. It is kept as
     // an explicit bit in addition to the general modifier list so consumers

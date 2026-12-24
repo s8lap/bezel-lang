@@ -1047,6 +1047,12 @@ struct Loader {
             if (!member) return;
             member->isPure = mm.isPure;
             member->contractRecords = toContractRecords(mm.contracts);
+            // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): what the defining
+            // module's one compiled body of this member uses of the
+            // instantiation; the code generator asks it before it calls that
+            // body (Emitter::exportedBodyFit).
+            if (mm.erasedBodyUse)
+                ctx.setErasedBodyUse(member, *mm.erasedBodyUse);
             // fix #3140 (§9.8, family F2 of umbrella #3152): the §9.8
             // `serialized` clause. It had NO channel at all, so every §9.8
             // emitter recovered it by casting `Symbol::decl` — null for every
@@ -4243,6 +4249,11 @@ static void astTypeMentionsNames5009(
 // was rejected by the #5009 backstop across modules (single-module twin 57).
 // Carried BY IDENTITY, like #3748's field-initializer carry: the TypeRefs are
 // the ones mainCtx's own sema consumed.
+//
+// fix #11040 (§14.2 / §2.8.2 clause 2, v0.366): the members are marked imported
+// in the fresh context too, as `registerForFreshCtx` below does (#3748). A field
+// or a property without a declaration is typed only by sema's imported arm, so
+// `x.V` over `where T: Base<string>` had no type in the re-parsed body.
 static void carrySiblingSignatureTypes5160(const sema::SemaContext& mainCtx,
                                            sema::SemaContext& freshCtx,
                                            const sema::TypeSymbol* sib) {
@@ -4254,6 +4265,7 @@ static void carrySiblingSignatureTypes5160(const sema::SemaContext& mainCtx,
     };
     for (sema::Symbol* mem : sib->members) {
         if (!mem) continue;
+        freshCtx.markImported(mem);
         if (auto* ms = dynamic_cast<sema::MethodSymbol*>(mem)) {
             if (sema::TypeRef* rt = mainCtx.importedReturnType(ms))
                 freshCtx.setImportedReturnType(ms, rt,
@@ -5087,40 +5099,34 @@ static std::string buildSyntheticPropertySource(const MetaTypeDecl& td,
         std::string stub = buildMethodStub(mm, td, /*importsModule=*/false);
         if (!stub.empty()) src += stub + "\n";
     }
-    // Properties / Indexers: the TARGET carries its real body; every other
-    // property/indexer is a signature-only stub so a body that references
-    // a sibling property resolves the lookup.
+    // Properties: the TARGET carries its real body; every other property is a
+    // signature-only stub so a body that references a sibling property
+    // resolves the lookup.
+    //
+    // fix #11040 (§2.8.2 clause 2 / §23.4 / §12.5, v0.366): a sibling INDEXER
+    // and an `abstract` sibling get no stub, as an abstract method gets none. An
+    // indexer without a body is an error, and so is an abstract member of this
+    // class, which is not abstract, and one error drops the bodies of every
+    // property of the class. A body that uses the missing member does not
+    // typecheck and stays unattached, as before.
     for (const MetaMember& mm : td.members) {
-        if (mm.kind != MetaMemberKind::Property &&
-            mm.kind != MetaMemberKind::Indexer) continue;
+        if (mm.kind != MetaMemberKind::Property) continue;
         if (&mm == &target) {
             src += "  " + target.propertyBodyText + "\n";
-        } else {
-            // Inline property/indexer stub — mirrors
-            // `buildSyntheticClassSource`'s sibling-property arm (line
-            // 1589-1598): `public [readonly] property NAME: TYPE;` (auto
-            // form, no body) for a Property, or `public property [params]:
-            // TYPE;` for an Indexer. The body of a sibling property is
+        } else if (std::find(mm.modifiers.begin(), mm.modifiers.end(),
+                             "abstract") == mm.modifiers.end()) {
+            // Inline property stub — mirrors `buildSyntheticClassSource`'s
+            // sibling-property arm: `public [readonly] property NAME: TYPE;`
+            // (auto form, no body). The body of a sibling property is
             // NOT re-parsed — only the target's body needs to lower.
             // Sibling reads dispatch through the existing
             // `importedPropGetterFns_` / `-Setters` path; writes are
             // rejected by the read-only modifier upstream.
             src += "  " + metaVisibilityToKeyword(mm.visibility);
             for (const std::string& mod : mm.modifiers) src += " " + mod;
-            if (mm.kind == MetaMemberKind::Indexer) {
-                src += " property [";
-                for (std::size_t i = 0; i < mm.params.size(); ++i) {
-                    if (i) src += ", ";
-                    src += mm.params[i].name + ": " +
-                           metaTypeToSourceText(mm.params[i].type);
-                }
-                src += "]: " + metaTypeToSourceText(mm.type);
-                if (!mm.valueText.empty()) src += " := " + mm.valueText;
-            } else {
-                src += " property " + mm.name + " : " +
-                       metaTypeToSourceText(mm.type);
-                if (!mm.valueText.empty()) src += " := " + mm.valueText;
-            }
+            src += " property " + mm.name + " : " +
+                   metaTypeToSourceText(mm.type);
+            if (!mm.valueText.empty()) src += " := " + mm.valueText;
             src += ";\n";
         }
     }

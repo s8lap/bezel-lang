@@ -3189,6 +3189,11 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             continue;
         MetaMember mm;
         if (convertMember(*member, inInterface, ctx, mm, isGenericMonomorphized, source)) {
+            // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): what the body that
+            // the code generator compiled for this member uses of the
+            // instantiation; see common/ErasedBodyUse.hpp.
+            if (const common::ErasedBodyUse* use = ctx.erasedBodyUse(member))
+                mm.erasedBodyUse = *use;
             // fix #10610: a stub carried ONLY as a §22.10 default helper whose
             // signature names a NON-EXPORTED type cannot be re-declared by the
             // importer (the synthetic re-parse would not resolve the type and

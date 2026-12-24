@@ -3412,8 +3412,70 @@ llvm::GlobalVariable* Emitter::descriptorForPatternName(
 // Cached by the per-instantiation DESCRIPTOR when there is one, else by the
 // spec-field-types vector (see the two-key note at the cache lookup below).
 llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
-    const sema::TypeSymbol* ts) {
+    const sema::TypeSymbol* ts, bool objectIsOfThisClass) {
     if (!ts || ts->kind != ast::TypeDeclKind::Class) return nullptr;
+
+    // Runs `ask` with the arguments of `member`'s class in force: those of
+    // this instantiation, or, for a member of an ancestor, the ones that the
+    // inheritance clauses bind. False if they cannot be told.
+    auto withOwnerArguments = [&](const sema::MemberSymbol* member,
+                                  llvm::function_ref<bool()> ask) {
+        if (member->parent == ts) return ask();
+        sema::TypeRef current;
+        current.kind = sema::TypeRef::Kind::Named;
+        current.declaration = const_cast<sema::TypeSymbol*>(ts);
+        std::unordered_map<std::string_view, llvm::Type*> subst;
+        std::unordered_map<std::string_view, const sema::TypeRef*> substSema;
+        if (!computeAncestorGenericSubst(&current, member->parent, subst,
+                                         substSema))
+            return false;
+        auto savedSubst = std::exchange(genericSubst_, std::move(subst));
+        auto savedSema =
+            std::exchange(genericSubstSemaTy_, std::move(substSema));
+        const bool answer = ask();
+        genericSubst_ = std::move(savedSubst);
+        genericSubstSemaTy_ = std::move(savedSema);
+        return answer;
+    };
+    // fix #11040 (§2.8.2 clause 2, v0.366): the table `vt` has slots that are
+    // null for want of a body that is right for this instantiation
+    // (importedVtableSlotsWithoutBody_). A call through one stops the program,
+    // so an object that keeps this table is refused where it is made, with one
+    // error for each such member. An object of a derived class carries the
+    // table only while its base part is set up (emitChainCall) and is not
+    // refused: its own class may override the member.
+    auto refuseSlotsWithoutBody =
+        [&](llvm::GlobalVariable* vt) -> llvm::GlobalVariable* {
+        auto without = importedVtableSlotsWithoutBody_.find(vt);
+        if (!objectIsOfThisClass ||
+            without == importedVtableSlotsWithoutBody_.end())
+            return vt;
+        const SourceLocation at = importedFieldInitDiagLoc_.line != 0
+                                      ? importedFieldInitDiagLoc_
+                                      : callSiteLoc_;
+        for (const sema::MemberSymbol* member : without->second) {
+            if (withOwnerArguments(member, [&] {
+                    return rejectUnfitExportedBody(
+                        at, nullptr, member, nullptr,
+                        /*substitutionIsActive=*/true, /*forSlot=*/true);
+                }))
+                continue;
+            auto* indexer = dynamic_cast<const sema::PropertySymbol*>(member);
+            ctx_.diagnostics().report(
+                Severity::Error, at,
+                "the object made here needs " +
+                    (indexer && indexer->isIndexer
+                         ? std::string("the indexer")
+                         : "`" + std::string(member->name) + "`") +
+                    " of the imported generic class `" +
+                    std::string(member->parent ? member->parent->name
+                                               : ts->name) +
+                    "` in its vtable, and the compiler has no body to put "
+                    "there for this instantiation (\xC2\xA7""14.1 / "
+                    "\xC2\xA7""2.8.3)");
+        }
+        return vt;
+    };
     // fix #10507 (§14.1 / §2.8.2 clause 2 / §22.8 / §28.4, v0.361): an EMPTY
     // substitution is NOT a reason to build no vtable. It is what an imported
     // generic class constructed at an OPEN type parameter looks like — the
@@ -3495,10 +3557,10 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     auto& descMap = specVtablesByDesc_[ts];
     if (instDesc) {
         auto dvit = descMap.find(instDesc);
-        if (dvit != descMap.end()) return dvit->second;
+        if (dvit != descMap.end()) return refuseSlotsWithoutBody(dvit->second);
     } else {
         auto sit = specMap.find(specFieldTys);
-        if (sit != specMap.end()) return sit->second;
+        if (sit != specMap.end()) return refuseSlotsWithoutBody(sit->second);
     }
 
     // Suffix for de-duplicating names (Box$spec0, Box$spec1, …). Counts BOTH
@@ -4248,10 +4310,49 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // stable. Shared by the fixed Object slots below and, per #2978, the
     // ordinary virtual-method slots: both need the same two gates (#2943's
     // reconstructed-body gate and #2906's signature gate).
+    // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): whether the body that the
+    // defining module compiled for `user`, for an `int` argument, may stand in
+    // a slot of this instantiation. A method of a class that is not generic is
+    // not such a body, and one with type parameters of its own has no record:
+    // both keep what the slot had before.
+    // Whether the body that the defining module compiled for `member` is one
+    // compiled for the placeholder at all.
+    auto compiledForPlaceholder = [&](const sema::MemberSymbol* member) {
+        auto* method = dynamic_cast<const sema::MethodSymbol*>(member);
+        return member && member->parent &&
+               (!method || method->genericParams.empty()) &&
+               ctx_.isImported(member->parent) &&
+               !member->parent->genericParams.empty();
+    };
+    auto exportedBodyFitsSlot = [&](const sema::MemberSymbol* user) {
+        if (!compiledForPlaceholder(user)) return true;
+        return withOwnerArguments(user, [&] {
+            return exportedBodyFit(*user, nullptr, /*throughASlot=*/true) ==
+                   erased_body::Fit::Fits;
+        });
+    };
+    // fix #11040 (§2.8.2 clause 2, v0.366): a slot for which there is neither
+    // a body rebuilt here nor a body of the defining module that is right for
+    // this instantiation. It stays null in the table and is noted, and an
+    // object whose own class this is is refused where it is made
+    // (refuseSlotsWithoutBody).
+    std::vector<const sema::MemberSymbol*> slotsWithoutBody;
+    auto refuseSlot = [&](const sema::MemberSymbol* member) {
+        if (member && std::find(slotsWithoutBody.begin(), slotsWithoutBody.end(),
+                                member) == slotsWithoutBody.end())
+            slotsWithoutBody.push_back(member);
+    };
+    // `rebuiltWithAnotherSignature`: the importer has rebuilt the body, and
+    // the slot cannot take it only because its signature follows the type
+    // argument.
     auto layoutSpecializedSlotTarget =
-        [&](sema::MethodSymbol* user) -> llvm::Function* {
+        [&](sema::MethodSymbol* user,
+            bool* rebuiltWithAnotherSignature = nullptr) -> llvm::Function* {
         if (!user || !user->parent) return nullptr;
-        if (!instanceLayoutDiffersFromErasedTemplate(user->parent))
+        // The exporter's body serves where the layout is the placeholder's and
+        // the body is right for these arguments.
+        if (!instanceLayoutDiffersFromErasedTemplate(user->parent) &&
+            exportedBodyFitsSlot(user))
             return nullptr;
         // SEAM-ACCESSOR: deliberate decl-PRESENCE test ("did the loader
         // reconstruct a body"), documented at :7229 above -- not a field
@@ -4268,6 +4369,9 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         std::vector<llvm::Type*> paramTys(concFnTy->param_begin(),
                                           concFnTy->param_end());
         llvm::Function* specFn = buildSpecializedMethodFn(user, ci, paramTys);
+        if (specFn && specFn != mit->second &&
+            specFn->getFunctionType() != concFnTy && rebuiltWithAnotherSignature)
+            *rebuiltWithAnotherSignature = true;
         if (!specFn || specFn == mit->second ||
             specFn->getFunctionType() != concFnTy)
             return nullptr;
@@ -4290,9 +4394,15 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
             module_.get());
         emitClassToStringThunkBody(ts, thunk, t3);
         elems[kToStringSlot] = llvm::cast<llvm::Constant>(thunk);
-    } else {
+    } else if (exportedBodyFitsSlot(classSlotToStringImpl(ts))) {
         elems[kToStringSlot] = classToStringThunk(ts);
+    } else {
+        refuseSlot(classSlotToStringImpl(ts));
     }
+    // fix #11040 (§2.8.3 rule 4, v0.366): a slot whose body is not rebuilt and
+    // whose exported body is not right for this instantiation is refused
+    // (refuseSlot), here and in the slots below. The body compiled for `int`
+    // would answer with a wrong value.
     // §9.6 (#946/#947/#948): fixed Equals/GetHashCode slots, same as a local
     // class vtable, so an Object-typed receiver of this specialization dispatches.
     if (llvm::Function* t4 =
@@ -4308,8 +4418,10 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         // unequal without the body running" test itself.
         emitClassEqualsThunkBody(thunk, t4, classSlotEqualsImpl(ts), ts);
         elems[kEqualsSlot] = llvm::cast<llvm::Constant>(thunk);
-    } else {
+    } else if (exportedBodyFitsSlot(classSlotEqualsImpl(ts))) {
         elems[kEqualsSlot] = classEqualsThunk(ts);
+    } else {
+        refuseSlot(classSlotEqualsImpl(ts));
     }
     if (llvm::Function* t5 =
             layoutSpecializedSlotTarget(classSlotHashCodeImpl(ts))) {
@@ -4320,8 +4432,10 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
             module_.get());
         emitClassHashCodeThunkBody(thunk, t5);
         elems[kGetHashCodeSlot] = llvm::cast<llvm::Constant>(thunk);
-    } else {
+    } else if (exportedBodyFitsSlot(classSlotHashCodeImpl(ts))) {
         elems[kGetHashCodeSlot] = classHashCodeThunk(ts);
+    } else {
+        refuseSlot(classSlotHashCodeImpl(ts));
     }
     // fix #2978 (§12 / §14.1 / §2.8.3 rule 4, v0.240): an imported
     // generic's ordinary virtual-method slots had the same erased-body defect
@@ -4336,31 +4450,91 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         if (vs.method) {
             auto mit = methodFns_.find(vs.method);
             if (mit != methodFns_.end()) {
-                llvm::Function* target = layoutSpecializedSlotTarget(vs.method);
-                elems[kVirtualMethodsBase + i] = llvm::cast<llvm::Constant>(
-                    target ? target : mit->second);
+                bool rebuiltElsewhere = false;
+                llvm::Function* target =
+                    layoutSpecializedSlotTarget(vs.method, &rebuiltElsewhere);
+                // A body that the importer has rebuilt with a signature of
+                // its own is what the importer calls wherever it dispatches
+                // by itself (emitVirtualGenericDispatch). The slot keeps the
+                // defining module's body, as before this fix, for a caller
+                // that reads it with the defining module's signature: code
+                // of the defining module, which is refused by its own record
+                // when a value of the type parameter crosses the call.
+                if (target || rebuiltElsewhere ||
+                    exportedBodyFitsSlot(vs.method))
+                    elems[kVirtualMethodsBase + i] = llvm::cast<llvm::Constant>(
+                        target ? target : mit->second);
+                else
+                    refuseSlot(vs.method);
+            } else if (compiledForPlaceholder(vs.method) &&
+                       std::find(vs.method->modifiers.begin(),
+                                 vs.method->modifiers.end(),
+                                 "abstract") == vs.method->modifiers.end()) {
+                // No function of the defining module was declared for it.
+                refuseSlot(vs.method);
             }
         }
-        // A VIRTUAL PROPERTY / INDEXER accessor slot stays NULL, and #2894
-        // deliberately does not fill it — measured, not assumed.
-        //
-        // The exporter routes a virtual property through the vtable slot instead
-        // of the `$propget`/`$propset` ABI (emitExportedPropertyGetters skips
-        // `isVirtualProperty`), and emits no per-instantiation vtable for a
-        // generic class at all (§2.5 / §2.8.3 rule 4) — so NO symbol exists for
-        // this slot to hold. That is the missing-SYMBOL half of the problem,
-        // which is #2884's, declined there at compile time; #2894 is the
-        // unpopulated-TABLE half, fixed in the itmap above where the exporter's
-        // `$propget`/`$propset` ABI does exist. Installing anything here would
-        // be an unresolved relocation in an initialized global, i.e. a link
-        // error for every consumer.
+        // fix #11040 (§23.2 / §2.8.2 clause 2, v0.366): a virtual PROPERTY
+        // accessor. From the body that the loader attached (#2893) it is built
+        // here, as specializedVtableFor builds it for a class of this module.
+        // Without a body the slot takes the exporter's own accessor (#3231) when
+        // that one fits this instantiation, and is left null otherwise. The slot
+        // of an indexer is left null too.
+        if (vs.prop && !vs.prop->isIndexer) {
+            const sema::PropertySymbol* impl =
+                classPropertyByName(ts, vs.prop->name);
+            const auto& exportedFns = vs.isSet ? importedPropSetterDirectFns_
+                                               : importedPropGetterDirectFns_;
+            auto exported = exportedFns.find(impl);
+            llvm::Function* accessor = nullptr;
+            // SEAM-ACCESSOR: a decl-PRESENCE test ("did the loader reconstruct a
+            // body"), as for the methods above.
+            if (impl && dynamic_cast<const ast::PropertyDecl*>(impl->decl)) {
+                accessor = buildSpecializedAccessorFn(ts, impl, vs.isSet);
+                if (accessor && !vs.isSet)
+                    accessor = ensureVirtualStringGetterOwnershipThunk(
+                        impl, accessor, /*allowNullableResult=*/true);
+            } else if (impl && impl->parent == ts &&
+                       exported != exportedFns.end() &&
+                       exportedBodyFit(*impl) == erased_body::Fit::Fits) {
+                accessor = exported->second;
+            }
+            if (accessor)
+                elems[kVirtualMethodsBase + i] =
+                    llvm::cast<llvm::Constant>(accessor);
+            // SEAM-ACCESSOR: the same decl-PRESENCE test.
+            else if (impl && (dynamic_cast<const ast::PropertyDecl*>(impl->decl) ||
+                              exported != exportedFns.end()))
+                refuseSlot(impl);
+        }
+        // The slot of a virtual indexer has no body from either side (#10935).
+        // One that the class or an ancestor implements is refused like the
+        // others; an abstract one has nothing to call.
+        if (vs.prop && vs.prop->isIndexer) {
+            const sema::PropertySymbol* impl = nullptr;
+            for (const sema::TypeSymbol* t = ts; t && !impl;
+                 t = symbol_queries::baseClassOf(t))
+                for (const sema::Symbol* m : t->members) {
+                    auto* p = dynamic_cast<const sema::PropertySymbol*>(m);
+                    if (p && p->isIndexer &&
+                        p->indexerParams.size() == vs.prop->indexerParams.size() &&
+                        std::find(p->modifiers.begin(), p->modifiers.end(),
+                                  "abstract") == p->modifiers.end()) {
+                        impl = p;
+                        break;
+                    }
+                }
+            if (impl && ctx_.isImported(impl)) refuseSlot(impl);
+        }
     }
 
     // fix #2943: finalize the initializer of the global registered at the top of
     // this function (see there for why it is created early). The array type is
     // the same one it was created with — `slots` has not moved.
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
-    return gv;
+    if (!slotsWithoutBody.empty())
+        importedVtableSlotsWithoutBody_[gv] = std::move(slotsWithoutBody);
+    return refuseSlotsWithoutBody(gv);
 }
 
 // §28.5 / §14 / #1143 / #1240: the per-instantiation vtable to install in a
