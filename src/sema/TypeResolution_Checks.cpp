@@ -9705,14 +9705,21 @@ void Resolver::checkPropertyOverrideSignatureMatch(PropertySymbol* derived,
 // always visible to `derived`). An `internal` base member blocks exactly
 // when it is visible at the derived declaration site — same module, i.e.
 // not an imported symbol (§13.4, mirroring ExprTypecheck_Calls.cpp's
-// checkMemberVisibility internal case). A `private` base member never
-// blocks, EXCEPT that a derived class nested inside the base class (§11.6)
-// sees the base's private members and IS blocked by them. When a base
-// member does not block, it is invisible at the derived declaration site
-// and the derived declaration is a distinct member: no override
-// relationship and no shared overload family exist between the two, so
-// such a member must not be collected as a hiding/override candidate at
-// all (not just suppressed at diagnostic time).
+// checkMemberVisibility internal case). A `private` base member blocks
+// where §11.6 makes it visible at the derived declaration site (v0.377):
+// in a derived class nested inside the base class, and in a derived class
+// the base class is nested in. This predicate answers the FIRST of the
+// two — the second is answered by the visible-member table the
+// collection fills (`nestedBaseMembers`), which holds exactly the
+// `private` members of the bases nested in the deriving class, and which
+// the derived-side check reads for the non-`override` case.
+//
+// When a base member does not block AND is not visible, it is invisible at
+// the derived declaration site and the derived declaration is a distinct
+// member: no override relationship and no shared overload family exist
+// between the two, so such a member must not be collected as a
+// hiding/override candidate at all (not just suppressed at diagnostic
+// time).
 static bool memberBlocksHiding(SemaContext& ctx, TypeSymbol* derived,
                                 TypeSymbol* declaringBase,
                                 MemberSymbol* baseMember) {
@@ -10081,6 +10088,16 @@ void Resolver::checkHidingAndOverride() {
         // the name. A `private` member of a type nested in `t` is still
         // visible here (§11.6), so it is an override candidate; any other is
         // no override target, and is kept only for the diagnostic to name.
+        //
+        // fix #10921 (§12.2 / §11.6, v0.377): this table holds EXACTLY the
+        // `private` members of the bases NESTED IN `t` — the direction
+        // §11.6's lexical grant reaches and the old blocked-name set let
+        // through. §12.2 (v0.377) blocks the name there too ("a `private`
+        // base member blocks exactly where §11.6 makes it visible at the
+        // derived declaration site, which is in a derived class nested in the
+        // base class and in a derived class that the base class is nested
+        // in, at any depth"), so the derived-side check reads this table for
+        // the non-`override` case as well.
         std::unordered_map<std::string_view, std::vector<MemberSymbol*>>
             nestedBaseMembers;
         std::unordered_map<std::string_view, MemberSymbol*> hiddenBaseMembers;
@@ -10320,6 +10337,51 @@ void Resolver::checkHidingAndOverride() {
                 if (auto n = nestedBaseMembers.find(ms->name);
                     n != nestedBaseMembers.end())
                     nestedBases = &n->second;
+            }
+            // fix #10921 (§12.2 / §11.6, v0.377): the blocked-name set's
+            // `private` half, in the direction the old rule missed.
+            //
+            // §12.2 (v0.377): "a `private` base member blocks exactly where
+            // §11.6 makes it visible at the derived declaration site, which
+            // is in a derived class nested in the base class and in a
+            // derived class that the base class is nested in, at any
+            // depth." §11.6 grants that visibility in BOTH directions: "a
+            // nested class sees those of every enclosing class", and "the
+            // enclosing class similarly has full access to all members,
+            // `private` included, of every type nested in it".
+            //
+            // The collection above answers the FIRST direction: a base
+            // member that BLOCKS goes into `baseMembers`, and one that does
+            // not but is VISIBLE goes into `nestedBaseMembers` — which,
+            // read off `memberBlocksHiding` (private blocks only when the
+            // deriving class is nested in the declaring base) and
+            // `baseMemberVisibleAt` (private is visible when either is
+            // nested in the other), holds EXACTLY the `private` members of
+            // the bases NESTED IN `t` — the second direction, which the
+            // old rule let through.
+            //
+            // Such a member is an override CANDIDATE (§12.1: "a `private`
+            // virtual member can be overridden only where §11.6 makes it
+            // visible") and it BLOCKS the name for every other declaration
+            // (§12.2). So the check below reads the same table for the
+            // non-`override` case, and reports the §12.2 hiding refusal.
+            //
+            // The refusal is spelled as the generic path spells it — one
+            // rule, one wording — and it fires only where the blocking
+            // table has no entry for the name, so a name a PUBLIC base
+            // member declares is still reported once, by that path.
+            if (!hasMod(ms, "override") && it == baseMembers.end()) {
+                if (nestedBaseMembers.find(ms->name) !=
+                    nestedBaseMembers.end()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, ms->declLoc,
+                        std::string("member `") + std::string(ms->name) +
+                        "` hides an inherited member of the same name; "
+                        "hiding is forbidden — use `override` for a "
+                        "virtual base member, or choose a different "
+                        "name (§12.2)");
+                    continue;
+                }
             }
             // §12.1 (v0.365, #10839): "An `override` that matches no
             // visible virtual member is a compile error, a `private
