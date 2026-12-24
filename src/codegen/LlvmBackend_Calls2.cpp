@@ -13331,8 +13331,69 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             return isRawBytesFfiType(ed->params[i].type.get());
         };
         std::vector<llvm::Value*> args;
-        std::size_t idx = 0;      // Bezel parameter index (call.args / ed->params)
-        std::size_t llvmIdx = 0;  // LLVM argument index (a RawBytes spans two)
+        // fix #10640 (§22.5, v0.376): the §22.5 BINDING of the call's
+        // arguments to the declaration's parameters.
+        //
+        // §22.5: "naming an argument changes which parameter it binds to" —
+        // and the rule admits no named argument in exactly two positions ("an
+        // invocation through a function-typed value, and an index position"),
+        // NEITHER of which an extern call is. So a named argument at an
+        // extern call site binds the parameter it NAMES, whatever its written
+        // position.
+        //
+        // The map is the ONE binder's output — sema's `ExprTC::bindArgsToParams`
+        // publishes it on the SemaContext (`setExternCallBinding`), so the
+        // boundary is lowered from the SAME binding sema's own call-site
+        // checks asked their questions of. Before this, the lowering paired
+        // the arguments with the parameters POSITIONALLY, so
+        // `strcmp(b := c2, a := c1)` compared "abd" with "abc" — the
+        // arguments reached the boundary in the wrong slots.
+        //
+        // A call whose binding is ill-formed (a name matching no parameter, a
+        // parameter bound twice, a positional argument after a named one) has
+        // NO published map — sema has no diagnostic for that shape at an
+        // extern call site yet — and keeps the POSITIONAL pairing the
+        // boundary has always used.
+        const std::vector<int>* namedBinding = ctx_.externCallBinding(call);
+        const std::size_t nParams = ed->params.size();
+        // The SLOT each argument fills: a declared parameter's slot, or a
+        // VARIADIC-TAIL slot past the declared parameters (§32.11's
+        // `variadic(N)`: a variadic call may carry more arguments than the
+        // declaration names — the extra ones pass in the symbol's variadic
+        // slots).
+        const std::size_t nSlots =
+            nParams + (call.args.size() > nParams ? call.args.size() - nParams
+                                                  : 0);
+        std::vector<std::size_t> slotOf(call.args.size());
+        // The positional pairing is the DEFAULT; the §22.5 binding replaces
+        // it for the arguments it maps (and a published binding maps every
+        // one of them).
+        for (std::size_t ai = 0; ai < slotOf.size(); ++ai) slotOf[ai] = ai;
+        if (namedBinding) {
+            for (std::size_t p = 0; p < namedBinding->size() && p < nParams;
+                 ++p) {
+                const int ai = (*namedBinding)[p];
+                if (ai < 0 || static_cast<std::size_t>(ai) >= slotOf.size())
+                    continue;
+                slotOf[static_cast<std::size_t>(ai)] = p;
+            }
+        }
+        // The lowered values, per SLOT. The slots are assembled in order
+        // after the loop, so the boundary receives the values in PARAMETER
+        // order whatever order the arguments were written in — the C ABI's
+        // own order — while the arguments are still EVALUATED in their
+        // written order (the loop walks `call.args`).
+        std::vector<std::vector<llvm::Value*>> slotValues(nSlots);
+        // The LLVM slot index of each Bezel slot — a `RawBytes` parameter
+        // spans two C slots (the buffer pointer then the length).
+        std::vector<std::size_t> slotLlvmBase(nSlots, 0);
+        {
+            std::size_t ll = 0;
+            for (std::size_t s = 0; s < nSlots; ++s) {
+                slotLlvmBase[s] = ll;
+                ll += (s < nParams && rawbytesParamAt(s)) ? 2 : 1;
+            }
+        }
         // fix #2222: each CString param that takes the width>1 path allocates
         // a fresh malloc'd UTF-8 buffer via bz_string_to_utf8z. The C callee
         // reads but does not own it (caller-owns per section 32.6), so the
@@ -13388,7 +13449,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // terminates the process, so there is no exception edge to suppress
         // the write-back on.
         std::vector<AccessorRefArg> externRefArgs;
-        for (const auto& a : call.args) {
+        for (std::size_t ai = 0; ai < call.args.size(); ++ai) {
+            const ast::CallArgument& a = call.args[ai];
+            // The Bezel SLOT this argument fills — the parameter it binds
+            // (§22.5), or its variadic-tail slot.
+            const std::size_t idx = slotOf[ai];
             if (!a.value) return nullptr;
             // per §32.5 *Boundary `out` and `ref`* (v0.306): "`ref p: T` — C
             // sees `T*`, receiving the **address of the caller's storage** …
@@ -13420,9 +13485,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     emitAccessorRefArgWriteBacks(externRefArgs, /*emit=*/false);
                     return nullptr;
                 }
-                args.push_back(addr);
-                ++llvmIdx;
-                ++idx;
+                slotValues[idx].push_back(addr);
                 continue;
             }
             llvm::Value* v = lowerExpr(*a.value);
@@ -13469,15 +13532,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // C slots — the buffer pointer (bz_rawbytes_ptr) then the length
             // (bz_rawbytes_length) — and push BOTH. A null `RawBytes?` value
             // marshals to (NULL, 0): both accessors are null-guarded (§32.5
-            // "for RawBytes?: NULL pointer, zero length"). llvmIdx advances by
-            // two so the width-coercion below indexes the right declared slot.
+            // "for RawBytes?: NULL pointer, zero length"). The two values go
+            // into the slot's own pair, so the width-coercion below indexes
+            // the right declared slot.
             if (rawbytesParamAt(idx)) {
                 auto* ptrFn = runtime_.declare("bz_rawbytes_ptr", ptrTy(), {ptrTy()});
                 auto* lenFn = runtime_.declare("bz_rawbytes_length", i64(), {ptrTy()});
-                args.push_back(builder_.CreateCall(ptrFn, {v}, "raw.arg.ptr"));
-                args.push_back(builder_.CreateCall(lenFn, {v}, "raw.arg.len"));
-                llvmIdx += 2;
-                ++idx;
+                slotValues[idx].push_back(builder_.CreateCall(ptrFn, {v}, "raw.arg.ptr"));
+                slotValues[idx].push_back(builder_.CreateCall(lenFn, {v}, "raw.arg.len"));
                 continue;
             }
             // Marshal a Bezel `string` argument into a CString parameter
@@ -13537,6 +13599,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // to the canonical parameter type so the call is well-typed.
             // Only integer width adjustments and int/ptr conversions are
             // needed: the ABI-relevant case is int (i32) vs. size_t (i64).
+            //
+            // The slot index is the SLOT's LLVM index — the declared
+            // parameter's own slot in the emitted signature, which the §22.5
+            // binding selected (§32.11: only the first N declared parameters
+            // are FIXED slots of a variadic signature, so a later slot has
+            // no declared type to coerce to).
+            const std::size_t llvmIdx = slotLlvmBase[idx];
             if (llvmIdx < it->second->getFunctionType()->getNumParams()) {
                 llvm::Type* want = it->second->getFunctionType()
                                        ->getParamType(llvmIdx);
@@ -13560,10 +13629,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // ptr→ptr is identity in opaque-pointer LLVM (no bitcast).
                 }
             }
-            args.push_back(v);
-            ++llvmIdx;
-            ++idx;
+            slotValues[idx].push_back(v);
         }
+        // The boundary's argument list, in SLOT order: the declared
+        // parameters first, in DECLARATION order (the C ABI's own order —
+        // and the order the §22.5 binding selected), then the variadic tail
+        // (§32.11). The arguments were EVALUATED in their written order
+        // above; only their placement in the signature is by parameter.
+        for (std::size_t s = 0; s < nSlots; ++s)
+            for (llvm::Value* v : slotValues[s]) args.push_back(v);
         // §32.11 (v0.333): a `variadic(N)` extern declares only the first N
         // parameters as FIXED slots of the emitted C signature — "the remaining
         // declared parameters pass in the symbol's variadic slots". So for a

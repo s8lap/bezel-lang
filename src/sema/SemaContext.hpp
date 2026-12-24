@@ -374,6 +374,46 @@ public:
         auto it = builtinCallBindings_.find(&site);
         return it == builtinCallBindings_.end() ? nullptr : &it->second;
     }
+    // fix #10640 (§22.5, v0.376): the §22.5 binding of an `extern` CALL's
+    // arguments to the extern declaration's parameter slots.
+    //
+    // §22.5: "naming an argument changes which parameter it binds to" — and
+    // an extern call is neither of the two positions the rule admits no named
+    // argument in ("an invocation through a function-typed value, and an index
+    // position"), so a named argument at an extern call site binds the
+    // parameter it NAMES, whatever its written position.
+    //
+    // The producer is the ONE binder body (`ExprTC::bindArgsToParams` over
+    // `FormalsView::of(params)`) — the same body the ordinary method call
+    // path runs — and the vector is the same shape the tables above carry:
+    // entry `j` holds the 0-based index into the call's `ast::CallArgument`
+    // list that supplies parameter `j`, or -1 when no argument binds it.
+    //
+    // WHY A TABLE. Codegen lowers the extern call from the DECLARATION's
+    // parameter list, and it must place each argument in the slot the §22.5
+    // binding gives it — otherwise the boundary receives the wrong value in
+    // the wrong slot (`strcmp(b := c2, a := c1)` compared "abd" with "abc").
+    // The pairing is computed ONCE, here, by the one binder, and read by both
+    // sides: sema's own call-site checks ask the §5.1 / §32.5 question of the
+    // argument that actually binds the parameter, and codegen lowers the call
+    // from the same map. A second pairing rule in codegen could disagree
+    // with sema's — which is the defect this table removes.
+    //
+    // The table holds an entry only for a call whose binding is WELL-FORMED
+    // (every declared parameter bound, every argument bound to a parameter).
+    // An ill-formed binding — a name matching no parameter, a parameter bound
+    // twice, a positional argument after a named one — is a §22.5 violation
+    // with no diagnostic at an extern call site yet; such a call keeps the
+    // POSITIONAL pairing the boundary has always used, and the missing
+    // diagnostic is filed separately.
+    void setExternCallBinding(const ast::Expr& site,
+                              std::vector<int> binding) {
+        externCallBindings_[&site] = std::move(binding);
+    }
+    const std::vector<int>* externCallBinding(const ast::Expr& site) const {
+        auto it = externCallBindings_.find(&site);
+        return it == externCallBindings_.end() ? nullptr : &it->second;
+    }
     // fix #4491 (§22.5 "Optional parameters and named arguments" / §22.8
     // step 0 / §22.10, v0.306): the §22.10 INHERITANCE-CLAUSE twin of the
     // table above — the §22.5 binding of `class D(v: int) : B(s := "c",
@@ -1779,6 +1819,15 @@ private:
     // body-reconstruction remap (builtin calls have no cross-module surface).
     std::unordered_map<const ast::Expr*, std::vector<int>>
         builtinCallBindings_;
+    // fix #10640 (§22.5, v0.376): see `setExternCallBinding` /
+    // `externCallBinding` accessors above for the rationale. Keyed on the
+    // extern call's `CallExpr` — an AST node the driver's own AST owns, so
+    // the key outlives the table (the same lifetime story as the tables
+    // above). Local-only — never copied by ModuleLoader's body-reconstruction
+    // remap: an extern call site lives in the importer's own source, and a
+    // dependency's re-parsed body carries no extern call site of its own.
+    std::unordered_map<const ast::Expr*, std::vector<int>>
+        externCallBindings_;
     // fix #4491 (§22.5 / §22.8 step 0 / §22.10, v0.306): the §22.10
     // inheritance clause's §22.5 argument binding, keyed on the ADDRESS of
     // the clause's own `ast::TypeDecl::primaryBaseCtorArgs` vector — the

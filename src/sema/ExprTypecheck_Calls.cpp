@@ -395,16 +395,27 @@ std::string typeNameForDiag(const TypeRef* t) {
 // different reject row. File-local (not a member) so the fix is contained
 // to this TU — no header changes (per the c22 addendum's file-isolation
 // rule).
+//
+// fix #10640 (§22.5, v0.376): the parameter/argument pairing is the §22.5
+// BINDING, not the positional one — `argForParam(p)` answers which argument
+// binds parameter `p`. The caller passes the binding it computed with the
+// one binder (`ExprTC::bindArgsToParams`); a null `argForParam` would mean
+// "no binding" — but the caller always supplies one (the §22.5 binding when
+// it is well-formed, the positional pairing otherwise), so the rule below
+// always asks about the argument that actually reaches the slot.
 void checkCallSiteInlineArrayArg(
     SemaContext& ctx, const std::vector<ast::Param>& fparams,
-    const std::vector<ast::CallArgument>& args) {
+    const std::vector<ast::CallArgument>& args,
+    const std::function<const ast::CallArgument*(std::size_t)>& argForParam) {
     const std::size_t nArgs = args.size();
     for (std::size_t i = 0; i < fparams.size() && i < nArgs; ++i) {
         const ast::Param& fp = fparams[i];
         if (!fp.type) continue;
         TypeRef* pt = ctx.resolvedType(*fp.type);
         if (!pt || pt->kind != TypeRef::Kind::InlineArray) continue;
-        const ast::CallArgument& a = args[i];
+        const ast::CallArgument* ap = argForParam(i);
+        if (!ap) continue;
+        const ast::CallArgument& a = *ap;
         if (!a.value) continue;             // discard: out of scope
         if (!a.modifier.empty()) continue;  // ref/out: §22.3 path
         // §22.3 / §32.5: the §22.3 location categories are the assignable-
@@ -432,9 +443,10 @@ void checkCallSiteInlineArrayArg(
         if (!isStorageLoc) {
             ctx.diagnostics().report(
                 Severity::Error, a.value->span.begin,
-                std::string("extern call argument ") +
-                    std::to_string(i + 1) + " (`" + typeNameForDiag(pt) +
-                    "`) is a temporary / non-assignable expression — an "
+                std::string("the argument for parameter `") +
+                    std::string(fp.name) + "` (`" + typeNameForDiag(pt) +
+                    "`) of the extern call is a temporary / non-assignable "
+                    "expression — an "
                     "inline-array argument at the FFI boundary must be an "
                     "assignable storage location (a local, parameter, "
                     "field, indexer, or property slot), since the call "
@@ -20401,7 +20413,75 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // dispatch path on peer directive, mirroring L3 commit 11b5fa1e's
         // `scoped`/`NewExpr` add to `checkArgsAgainstParams`.
         if (xd->externDecl) {
-            checkCallSiteInlineArrayArg(ctx_, xd->externDecl->params, ce.args);
+            // fix #10640 (§22.5, v0.376): the §22.5 BINDING of this call's
+            // arguments to the extern declaration's parameters.
+            //
+            // §22.5: "naming an argument changes which parameter it binds to"
+            // — and the rule admits no named argument in exactly two
+            // positions ("an invocation through a function-typed value, and an
+            // index position"), NEITHER of which an extern call is. So a
+            // named argument at an extern call site binds the parameter it
+            // NAMES, whatever its written position, and every check below
+            // must ask its question of the argument that actually binds the
+            // parameter it is about.
+            //
+            // The binding is computed by the ONE binder body — the same
+            // `bindArgsToParams` over a `FormalsView` the ordinary method
+            // call path runs — and PUBLISHED for codegen, which lowers the
+            // extern call from the same map. Before this, the extern call
+            // site paired arguments with parameters POSITIONALLY (the
+            // argument at the same textual index), so `strcmp(b := c2,
+            // a := c1)` compared "abd" with "abc" and the sema check asked
+            // its §5.1 question of the wrong argument.
+            //
+            // The binder runs SILENTLY (`emit=false`): an ill-formed binding
+            // — a name matching no parameter, a parameter bound twice, a
+            // positional argument after a named one — is a §22.5 violation
+            // with no diagnostic at an extern call site yet, and inventing
+            // one here would change what the compiler accepts. Such a call
+            // keeps the POSITIONAL pairing (below), which is what the
+            // boundary has always used; the missing diagnostic is filed
+            // separately.
+            const std::vector<ast::Param>& eparams = xd->externDecl->params;
+            BindResult eb = bindArgsToParams(
+                sema::FormalsView::of(eparams), ce.args, ce.span.begin,
+                std::string("the extern call `") + std::string(xd->name) + "`",
+                /*emit=*/false);
+            // `argOfParam[p]` = the index of the argument bound to parameter
+            // `p`; null when the binding is ill-formed (the positional
+            // pairing is used then).
+            //
+            // The map is published only when it is a BIJECTION: every
+            // declared parameter bound by exactly one argument, and every
+            // argument bound to a parameter. A parameter left unbound (a
+            // declared default the call omits) would leave a hole in the
+            // slot list the boundary is lowered from, so such a call keeps
+            // the positional pairing too.
+            const std::vector<int>* argOfParam = nullptr;
+            bool bijection = eb.ok;
+            if (bijection) {
+                for (std::size_t p = 0; p < eb.paramToArg.size(); ++p)
+                    if (eb.paramToArg[p] < 0) { bijection = false; break; }
+            }
+            if (bijection) {
+                ctx_.setExternCallBinding(ce, eb.paramToArg);
+                argOfParam = &eb.paramToArg;
+            }
+            // The argument that binds parameter `p` — the §22.5 binding when
+            // it is well-formed, else the positional pairing.
+            auto argForParam = [&](std::size_t p) -> const ast::CallArgument* {
+                if (argOfParam) {
+                    if (p >= argOfParam->size()) return nullptr;
+                    int ai = (*argOfParam)[p];
+                    if (ai < 0 ||
+                        static_cast<std::size_t>(ai) >= ce.args.size())
+                        return nullptr;
+                    return &ce.args[static_cast<std::size_t>(ai)];
+                }
+                if (p >= ce.args.size()) return nullptr;
+                return &ce.args[p];
+            };
+            checkCallSiteInlineArrayArg(ctx_, eparams, ce.args, argForParam);
             // fix #8069 (§32.10 / §32.5 / §32.6 / §5.1, v0.376): §32.10's
             // FIRST guarantee — "Arguments passed to an `extern` method are
             // of the declared types" — is the compiler's own guarantee, and
@@ -20442,21 +20522,29 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             // The `ref` / `out` boundary slots (§32.5's by-address rule) and
             // a discarded argument are not conversions, so they are left to
             // their own rules; the `env` slot carries no type at all.
-            for (std::size_t i = 0;
-                 i < xd->externDecl->params.size() && i < ce.args.size(); ++i) {
-                const ast::Param& fp = xd->externDecl->params[i];
+            //
+            // fix #10640 (§22.5, v0.376): the loop asks the question of the
+            // argument that BINDS the parameter — `argForParam(i)` — not of
+            // the argument at the same textual index. The diagnostic names
+            // the PARAMETER, so it identifies the slot that was asked about
+            // (and the parameter's name is the §22.5 name the argument binds
+            // by).
+            for (std::size_t i = 0; i < eparams.size(); ++i) {
+                const ast::Param& fp = eparams[i];
                 if (!fp.type) continue;
                 TypeRef* pt = ctx_.resolvedType(*fp.type);
                 if (!pt || !sema::isFfiBufferType(pt)) continue;
-                const ast::CallArgument& a = ce.args[i];
+                const ast::CallArgument* ap = argForParam(i);
+                if (!ap) continue;
+                const ast::CallArgument& a = *ap;
                 if (!a.value || a.isDiscard) continue;
                 if (!a.modifier.empty()) continue;  // `ref` / `out` (§32.5)
                 TypeRef* at = ctx_.exprType(*a.value);
                 if (!at) continue;
                 checkAssignable(
                     at, pt, a.value->span.begin,
-                    "argument " + std::to_string(i + 1) +
-                        " of the extern call",
+                    "the argument for parameter `" + std::string(fp.name) +
+                        "` of the extern call",
                     a.value.get());
             }
             // fix #4671 / spec §32.8 (v0.307, line 9846): at a plain
@@ -20509,16 +20597,21 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 }
                 return false;
             };
-            for (std::size_t i = 0;
-                 i < xd->externDecl->params.size() && i < ce.args.size();
-                 ++i) {
+            for (std::size_t i = 0; i < eparams.size(); ++i) {
                 if (static_cast<int>(i) == envSlotIdx) continue;
-                const ast::Param& fp = xd->externDecl->params[i];
+                const ast::Param& fp = eparams[i];
                 if (!fp.type) continue;
                 TypeRef* pt = ctx_.resolvedType(*fp.type);
                 if (!pt || pt->kind != TypeRef::Kind::Function) continue;
                 if (funcTypeHasEnvPosition(*fp.type)) continue;  // env-paired: capture-admitting
-                const ast::CallArgument& a = ce.args[i];
+                // fix #10640 (§22.5, v0.376): the callback is the argument
+                // that BINDS this parameter — the same §22.5 binding the
+                // §32.10 check above asks its question of. A positional
+                // pairing would ask whether the WRONG argument is
+                // capture-free.
+                const ast::CallArgument* ap = argForParam(i);
+                if (!ap) continue;
+                const ast::CallArgument& a = *ap;
                 if (!a.value) continue;
                 if (a.isDiscard) continue;
                 // Capture-free entries (static refs / non-capturing

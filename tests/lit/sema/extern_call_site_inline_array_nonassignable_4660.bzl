@@ -34,6 +34,11 @@ public static class Buffers
   end Bad;
 end Buffers;
 
-// CHECK: :{{[0-9]+}}:{{[0-9]+}}: extern call argument 1 (`{{.*}}`) is a temporary / non-assignable expression
+// fix #10640 (§22.5, v0.376): the diagnostic names the PARAMETER the
+// argument binds, not the argument's written position — an extern call's
+// arguments bind by name (§22.5), so the position alone would not identify
+// the slot. The refusal itself is unchanged.
+//
+// CHECK: :{{[0-9]+}}:{{[0-9]+}}: the argument for parameter `buf` (`{{.*}}`) of the extern call is a temporary / non-assignable expression
 // CHECK-SAME: inline-array argument at the FFI boundary must be an assignable storage location
 // CHECK-SAME: (§32.5 / §22.3)
