@@ -7850,7 +7850,7 @@ const TypeRef* ExprTC::formalTypeAtReceiver(const TypeRef* pt,
 // `(string) -> string` — the parameter slots AND the return slot, which is
 // what §27.6's formed type is.
 TypeRef* ExprTC::memberTypeAtReceiverSubst(const TypeRef* pt,
-                                            const MethodSymbol* cand,
+                                            const MemberSymbol* cand,
                                             const ast::Expr* recvTarget,
                                             const TypeRef* bound) {
     if (!pt || !cand) return const_cast<TypeRef*>(pt);
@@ -7858,8 +7858,9 @@ TypeRef* ExprTC::memberTypeAtReceiverSubst(const TypeRef* pt,
     if (!par || par->genericParams.empty())
         return const_cast<TypeRef*>(pt);
     std::unordered_set<std::string_view> ownGenerics;
-    for (Symbol* gp : cand->genericParams)
-        if (gp) ownGenerics.insert(gp->name);
+    if (auto* method = dynamic_cast<const MethodSymbol*>(cand))
+        for (Symbol* gp : method->genericParams)
+            if (gp) ownGenerics.insert(gp->name);
     TypeRef* sub = substituteMemberType(const_cast<TypeRef*>(pt),
                                         recvTarget, par, &ownGenerics);
     if (!recvTarget) return sub;
@@ -63045,32 +63046,17 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         if (dynamic_cast<FieldSymbol*>(member) ||
             dynamic_cast<ConstMemberSymbol*>(member)) {
             if (TypeRef* rt = ctx_.importedMemberType(member))
-                ctx_.setExprType(&ma,
-                    substituteMemberType(rt, ma.target.get(),
-                                         dynamic_cast<MemberSymbol*>(member)
-                                             ? dynamic_cast<MemberSymbol*>(member)->parent
-                                             : nullptr));
+                ctx_.setExprType(&ma, memberTypeAtReceiverSubst(
+                                          rt, dynamic_cast<MemberSymbol*>(member),
+                                          ma.target.get()));
         } else if (auto* ips = dynamic_cast<PropertySymbol*>(member)) {
             // §2.5 / §22.9 (issue #503): an IMPORTED property has no
             // ast::PropertyDecl, so its type rides the importedMemberType side
             // table (set by the loader). Attach it so that `h.N` is typed for
             // downstream ownership/definite-assignment and codegen.
-            if (TypeRef* rt = ctx_.importedMemberType(member)) {
-                auto* imps = dynamic_cast<MemberSymbol*>(member);
-                TypeRef* pt =
-                    substituteMemberType(rt, ma.target.get(),
-                                         imps ? imps->parent : nullptr);
-                // fix #10602 (§14.2 / §23.3, v0.361): the IMPORTED twin of
-                // the local property's own §14.2 BOUND substitution — the same
-                // map (`constraintReceiverSubst`), so an imported interface's
-                // `T`-typed member is read at the bound's instantiation in
-                // either module.
-                auto bcs = constraintReceiverSubst(
-                    ma.target.get(), imps ? imps->parent : nullptr,
-                    /*bound=*/nullptr);
-                if (!bcs.empty()) pt = substituteReturnType(pt, bcs);
-                ctx_.setExprType(&ma, pt);
-            }
+            if (TypeRef* rt = ctx_.importedMemberType(member))
+                ctx_.setExprType(&ma, memberTypeAtReceiverSubst(
+                                          rt, ips, ma.target.get()));
             // fix #3177: the #2884 / #2943 declines, shared with the `?.`
             // spelling (see declineUnsupportedImportedPropertyAccess). The
             // member-access span is empty for some nested spellings (e.g.
@@ -63205,16 +63191,17 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
         if (fd && fd->type) {
             if (auto* rt = ctx_.resolvedType(*fd->type)) {
-                // per §14.1: substitute a generic-param field type against the
-                // receiver's concrete args (issue #361 / D13).
-                ctx_.setExprType(&ma,
-                    substituteMemberType(rt, ma.target.get(), fs->parent));
+                // per §14.1/§14.2: a field's type is read at the receiver's
+                // instantiation: a concrete receiver's arguments (issue #361 /
+                // D13), or the bound's (fix #10878).
+                ctx_.setExprType(&ma, memberTypeAtReceiverSubst(
+                                          rt, fs, ma.target.get()));
             }
         } else if (fs->posParam && fs->posParam->type) {
             // §9: positional record field — type comes from the Param.
             if (auto* rt = ctx_.resolvedType(*fs->posParam->type)) {
-                ctx_.setExprType(&ma,
-                    substituteMemberType(rt, ma.target.get(), fs->parent));
+                ctx_.setExprType(&ma, memberTypeAtReceiverSubst(
+                                          rt, fs, ma.target.get()));
             }
         }
     } else if (auto* ps = dynamic_cast<PropertySymbol*>(member)) {
@@ -63233,42 +63220,12 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         }
         if (pd && pd->type) {
             if (auto* rt = ctx_.resolvedType(*pd->type)) {
-                TypeRef* pt =
-                    substituteMemberType(rt, ma.target.get(), ps->parent);
-                // fix #10602 (§14.2 / §23.3, v0.361): the §14.2 BOUND's own
-                // INSTANTIATION, for a BARE type-parameter receiver
-                // (`e.P`, `e: E`, `where E: IHas<string>`).
-                //
-                // §14.2: "Inside the generic body, T's surface includes IFoo's
-                // members" — so the read is `IHas<string>.P`, whose declared
-                // type is `string` (§23.3), NOT the interface's own `T`.
-                //
-                // THE DEFECT. `substituteMemberType` substitutes a generic-param
-                // member type against the RECEIVER's concrete args; a bare
-                // type-parameter receiver has none, so the property's type
-                // stayed the interface's own `T` — the §14.1 ERASED placeholder.
-                // Every consumer of the expression's type then read it at
-                // `i32`: the codegen's itable dispatch called the witness as
-                // `i32 (ptr)` against a `string`-returning witness and the
-                // module failed IR verification ("Function return type does not
-                // match operand type of return inst! ret i32 %7"); a local
-                // bound from the read (`var r := e.P;`) was typed `T`, so
-                // `r.Length` had no member to read. MEASURED on r30-c1 @ the
-                // R47 base.
-                //
-                // THE FIX. The BOUND's own arguments supply the interface's
-                // type parameters (`T` -> `string`), through the ONE §14.2
-                // walk the bound CALL's result is read at
-                // (`constraintReceiverSubst` — the map `formalTypeAtReceiver`
-                // applies to the formals, fix #10097) — so the property read
-                // and the method call answer the SAME type at the same bound.
-                // The map is EMPTY for every other receiver shape (a concrete
-                // receiver, a direct interface receiver, a non-generic
-                // interface), so those keep their own reading.
-                auto bcs = constraintReceiverSubst(ma.target.get(), ps->parent,
-                                                    /*bound=*/nullptr);
-                if (!bcs.empty()) pt = substituteReturnType(pt, bcs);
-                ctx_.setExprType(&ma, pt);
+                // fix #10602 (§14.2 / §23.3, v0.361): "Inside the generic body,
+                // T's surface includes IFoo's members", so `e.P` over
+                // `where E: IHas<string>` is `IHas<string>.P`, a `string`,
+                // not the interface's own `T`.
+                ctx_.setExprType(&ma, memberTypeAtReceiverSubst(
+                                          rt, ps, ma.target.get()));
             }
         }
     } else if (auto* cs = dynamic_cast<ConstMemberSymbol*>(member)) {

@@ -1178,8 +1178,7 @@ TypeRef* ExprTC::declaredIndexerParamType(PropertySymbol* ps, std::size_t k,
         if (auto* prm = dynamic_cast<ParameterSymbol*>(ps->indexerParams[k]))
             p = prm->resolvedDeclType;
     }
-    if (!p) return nullptr;
-    return substituteMemberType(p, target, ps->parent);
+    return memberTypeAtReceiverSubst(p, ps, target);
 }
 
 // fix #7064 (§23.4, v0.343) — are a candidate's index-parameter type and the
@@ -9280,9 +9279,9 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                                     }
                                     if (rt) {
                                         ctx_.setExprType(
-                                            &e, substituteMemberType(
-                                                    rt, ix->target.get(),
-                                                    ps->parent));
+                                            &e, memberTypeAtReceiverSubst(
+                                                    rt, ps, ix->target.get(),
+                                                    /*bound=*/ctr));
                                         // fix #10545 (§14.2 / §23.4 / §22.3,
                                         // v0.361): attach the resolved indexer
                                         // PropertySymbol to the IndexExpr,

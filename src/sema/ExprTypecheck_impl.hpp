@@ -6375,8 +6375,11 @@ private:
     // fix #10112 (§14.2, v0.361): `bound` is the §14.2 bound the candidate
     // came from, when the caller knows it (`formalTypeAtReceiver`); a bare
     // type-parameter receiver's map is then read AT that bound.
+    //
+    // fix #10878 (§14.2, v0.366): a field, a property and an indexer are read
+    // at the receiver's instantiation by the same rule as a method.
     TypeRef* memberTypeAtReceiverSubst(const TypeRef* pt,
-                                        const MethodSymbol* cand,
+                                        const MemberSymbol* cand,
                                         const ast::Expr* recvTarget,
                                         const TypeRef* bound = nullptr);
     // fix #6667 (§26.5 rule 2, §27.3, v0.359): the free-type-variable
