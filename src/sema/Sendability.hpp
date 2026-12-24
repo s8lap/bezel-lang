@@ -125,6 +125,19 @@ bool isRuntimeManagedBuiltinReference(const TypeRef* rt);
 // `DictionaryEntry<K, V>` and `ExceptionInfo` for classes.
 bool isStdlibValueType(const TypeRef* rt);
 
+// §9.7 / §27.1.1 (v0.376): is a value of this type a REFERENCE a callee
+// LENDS — a class or an interface, declared or built in? The §9.7 rule that
+// makes a record borrow-bearing ("a field or an element whose type is a
+// class or an interface") reads the same fact, so the answer is the ONE
+// answer: `isBorrowedReferenceComponent` in Sendability.cpp.
+//
+// A slot of such a type LENDS its storage (K6.3: "calls mint, storage
+// lends" — a call whose declared return type is NOT mint-announcing lends
+// what it returns). A value-typed slot (a record, an enum, a choice, a
+// primitive, a stdlib value builtin) holds the value itself and neither
+// mints nor lends, so §27.1.1's mint/lend boundary does not reach it.
+bool isLendingReferenceType(const TypeRef* rt);
+
 // What the components of such a record hold, or none for any other type. The
 // one classification that §30.14 (sendable) and §35.4 (a choice payload that
 // carries a borrow, #11090) both read.

@@ -28,6 +28,7 @@
 #include "sema/ConstFold.hpp"
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeSpelling.hpp"    // spellTypeRefWithArgs: the one speller of a resolved type
+#include "sema/Sendability.hpp"     // isLendingReferenceType — §27.1.1's mint/lend boundary
 #include "sema/SpanFamily.hpp"      // fix #9272: isSpanFamilyHead — the §3.3 / §4.14 / §4.15 span-view heads (§9.1 / §9.4)
 #include "sema/Symbol.hpp"
 #include "sema/TypeBoundConformance.hpp"  // fix #10502: the §14.2 bound-adherence predicates (primitiveConformsToStdlibIface) — the ONE primitive-conformance answer
@@ -7270,6 +7271,180 @@ static bool functionSlotConvertible(
     return functionSlotTypeRefEqual(from, to);
 }
 
+// §5.1 / §12.9 (v0.376): the definition of `ExprTC::returnSlotReaches` —
+// the relation §27.1.1's second bullet asks of a function value's return
+// slot. See the declaration in ExprTypecheck_impl.hpp for why it is asked
+// and which model it reads.
+//
+// The model is `checkAssignable`'s own, so the ASSIGNMENT path and this
+// question cannot drift: a USER-declared source must CONFORM to the target
+// interface (§14.2 rule 1), and a BUILT-IN source must REACH the target head
+// (§12.9).
+//
+// WHY THIS IS A DISPATCH OF ITS OWN (fix #11335, round 2, v0.376). Three
+// relations answer "do the types convert?" here, and this is the third:
+//
+//   * the ASSIGNMENT path's SLOT relation (`functionSlotConvertible`, one
+//     slot at a time — §27.1.1's slot rules);
+//   * the FORMATION path's TYPE relation (`implicitlyConvertible` — §5.1);
+//   * this one — §27.1.1's OWN return-slot rule ("the value's return type
+//     must reach the target's by a reference conversion").
+//
+// It CANNOT be folded into the assignment path's slot relation: §27.1.1's
+// return slot is COVARIANT, while the compiler's slot relation is INVARIANT
+// for a generic instantiation (`Array<int>` and `IEnumerable<int>` are not
+// structurally equal, so the slot relation refuses the pair). Asking the slot
+// relation here would answer "the types do not convert" for exactly the pair
+// §27.1.1's own example names ("over `g: () -> Array<int>`, `var f: () ->
+// IEnumerable<int> := g;`"), and the mint/lend message — the one that says
+// WHY — would never fire; the refusal would keep the §5.1 house sentence
+// that #11335 exists to replace. The over-refusal the slot relation causes
+// is a separate, pre-existing defect (the pair `() -> Array<int>` at `() ->
+// Object` is refused by the same relation, on the base as well).
+//
+// The short-circuit below is the OTHER half of the same dispatch, and it is
+// not a conversion answer either: a target with NO type arguments is a bare
+// family head (a bare `Task` / `OwningTask`), and §27.1.1's FAMILY arm
+// governs that shape ("a function-typed value whose return slot … is a
+// mint-announcing type … is usable only where the target's return slot … is
+// also a type of the same family"). The shared core answers such a target
+// "yes" — `variantGenericAssignable` accepts a non-generic target, because
+// its answer is about the VARIANCE of the arguments, and a bare family head
+// has none — so the short-circuit is HERE, where the question is asked, and
+// not in the core.
+bool ExprTC::returnSlotReaches(const TypeRef* from, const TypeRef* to,
+                                const std::unordered_set<std::string_view>*
+                                    freeTypeParamNames) {
+    if (!from || !to) return false;
+    if (from->kind != TypeRef::Kind::Named || to->kind != TypeRef::Kind::Named)
+        return false;
+    // A target with NO type arguments (a bare `Task` / `OwningTask`) is
+    // reached by nothing but its own family — §27.1.1's family arm governs
+    // that shape, so this question does not arise there.
+    if (to->genericArgs.empty()) return false;
+    if (from->declaration && isUserDeclaredTypeSym(from->declaration)) {
+        const UserGenericConformance conf =
+            userSourceConformsToGenericTarget(from, to, freeTypeParamNames);
+        return conf.declares && conf.reaches;
+    }
+    return variantGenericAssignable(ctx_, from, to, isSubtype,
+                                    freeTypeParamNames);
+}
+
+// §27.1.1 (v0.376): is this RETURN slot MINT-ANNOUNCING — a `Task`-family
+// type, or one of the eight §29.3/§30.7 iterable and enumerator interface
+// heads? Those are the families whose call produces a fresh, caller-owned
+// frame, so the slot's DECLARED family is itself the announcement (K6.2 /
+// K6.3, §36.5).
+//
+// §27.1.1 reads the slot "nullability stripped" — a `Task?` or
+// `IEnumerable<T>?` slot announces the same family as its non-nullable form
+// — so the nullability is not read here.
+//
+// The head NAME is the discriminator, the same reading the §27.6 iterable-
+// family fence above uses: a built-in head has no user TypeSymbol of its
+// own, so the name is what says which family the slot is in.
+static bool isMintAnnouncingReturnSlot(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named) return false;
+    const std::string_view head = t->headName();
+    return common::isTaskFamilyHead(head) ||
+           common::isIterableInterfaceHead(head);
+}
+
+// §27.1.1 (v0.376): the MINT/LEND boundary of a function type's return
+// slot, and the diagnostic that names it.
+//
+// §27.1.1's fifth bullet: "Mint-announcing return slots are announcement-
+// bearing ... A lending value is not usable where the target's return slot
+// is mint-announcing, ALTHOUGH THE TYPES CONVERT: over `g: () -> Array<int>`,
+// `var f: () -> IEnumerable<int> := g;` is a compile error, since a caller of
+// `f` would dispose the array that `g` lends. Declare the target at the lent
+// type."
+//
+// So the refusal is NOT a §5.1 convertibility failure — the types convert —
+// and the house §5.1 sentence ("has a type that is not implicitly convertible
+// to the target type") points the reader at the wrong rule and says nothing
+// about the reason. This diagnostic names the rule, says which side
+// announces a new object and which side lends, and gives the spec's own
+// remedy.
+//
+// `srcReaches` is the answer to "do the types convert?" — the relation
+// §27.1.1's own parenthetical ("although the types convert") is about. It
+// is asked by the CALLER, which is `ExprTC::checkAssignable` — the member
+// that owns the §5.1 model this reads (see `ExprTC::returnSlotReaches`).
+// Where the types do NOT convert, the refusal is the ordinary §5.1 one and
+// the house §5.1 sentence is the right one.
+//
+// `isFormation` distinguishes the two sites the rule has: a FUNCTION VALUE
+// already formed (§27.1.1 — "once formed, a value obeys this bullet
+// whatever its origin") and a reference being FORMED at the target slot
+// (§27.6 — "formation over a callee whose declared return type is
+// mint-announcing ... may bridge only to a target slot in the same family",
+// and "the same mint/lend boundary governs return-slot bridging at formation
+// generally ... in both directions").
+//
+// Returns true when it reported (the caller then stops); false when the
+// pair is not this shape and the caller keeps its own diagnostic.
+static bool reportMintLendReturnSlot(SemaContext& ctx, SourceLocation loc,
+                                      const std::string& what,
+                                      const TypeRef* srcFn,
+                                      const TypeRef* tgtReturn,
+                                      bool isFormation,
+                                      bool srcReaches,
+                                      std::string_view srcName) {
+    if (!srcReaches) return false;
+    if (!srcFn || !srcFn->funcReturn) return false;
+    const TypeRef* srcReturn = srcFn->funcReturn;
+    if (!isMintAnnouncingReturnSlot(tgtReturn)) return false;
+    // A source slot that ANNOUNCES a new object is the other half of
+    // §27.1.1's bullet (the family rule) — not this message.
+    if (isMintAnnouncingReturnSlot(srcReturn)) return false;
+    // §36.5's announcement table keys the classification on the DECLARED
+    // RETURN KIND, and the `owned` marker is part of it: row 1 — "`owned T`
+    // over a non-mint-announcing type → Owned" at every callee kind — and
+    // row 4 — "plain concrete class or interface type → Borrow". An `owned`
+    // return slot is an OWNED TRANSFER: the caller of the bound value OWNS
+    // the result, nothing is lent, and no storage is disposed by a caller.
+    //
+    // §27.1.1's mint/lend bullet governs a LENDING value ("A lending value
+    // is not usable where the target's return slot is mint-announcing …
+    // since a caller of `f` would dispose the array that `g` lends") and
+    // §27.6's formation rule governs a BORROW result ("a method or property
+    // reference whose result is a borrow … is not formed against a target
+    // slot whose return is mint-announcing"). An owned transfer is neither,
+    // so this message does not describe it: the refusal keeps the house
+    // §5.1 wording — the pre-existing refusal for this pair.
+    //
+    // The backend reads the very same flag where the answer matters
+    // (src/codegen/LlvmBackend_Calls2.cpp — "a call through a FUNCTION VALUE
+    // is fresh iff the callee's function type declares an `owned` return
+    // slot"), so the compiler's own authority and this diagnostic agree.
+    if (srcFn->funcReturnOwned) return false;
+    // A value-typed source slot (a record, an enum, a choice, a primitive)
+    // neither mints nor lends: §27.1.1's third bullet makes such a slot
+    // INVARIANT, and that — not the mint/lend boundary — is what refuses it.
+    if (!isLendingReferenceType(srcReturn)) return false;
+    const std::string tgt = spellTypeRefWithArgs(tgtReturn);
+    const std::string src = spellTypeRefWithArgs(srcReturn);
+    std::string msg = std::string("the ") + what +
+                      (isFormation ? " cannot be formed at the target type"
+                                   : " is not usable at the target type") +
+                      ": the target's return slot `" + tgt +
+                      "` announces a new object, but ";
+    if (isFormation) {
+        msg += "the callee";
+        if (!srcName.empty()) msg += std::string(" `") + std::string(srcName) + "`";
+        msg += " lends its result (`" + src + "`)";
+    } else {
+        msg += "the function value lends its result (`" + src + "`)";
+    }
+    msg += " — a caller of the bound value would dispose storage the "
+           "source lends; declare the target at the lent type (";
+    msg += isFormation ? "\xc2\xa7""27.6, v0.376)" : "\xc2\xa7""27.1.1, v0.376)";
+    ctx.diagnostics().report(Severity::Error, loc, msg);
+    return true;
+}
+
 // §27.1.1 (v0.360): do two FUNCTION types stand in the §20 common-type
 // relation — i.e. does a value of type `from` convert to a value of type `to`
 // under §27.1.1's function-VALUE assignability rule?
@@ -13684,6 +13859,18 @@ void ExprTC::checkAssignable(
             // carries no modifier, so the modifier argument is "".
             if (!functionSlotConvertible(from->funcReturn, to->funcReturn,
                                          isSubtype, "")) {
+                // fix #11335 (§27.1.1, v0.376): when the refusal is the
+                // MINT/LEND boundary and not a convertibility failure, say
+                // so — the house §5.1 sentence points at the wrong rule and
+                // says nothing about the reason. The §27.1.1 diagnostic
+                // names the rule and the two sides of it.
+                if (reportMintLendReturnSlot(
+                        ctx_, loc, what, from, to->funcReturn,
+                        /*isFormation=*/false,
+                        returnSlotReaches(from->funcReturn, to->funcReturn,
+                                          freeTypeParamNames),
+                        {}))
+                    return;
                 reportNotConvertible();
                 return;
             }
@@ -13730,6 +13917,23 @@ void ExprTC::checkAssignable(
             }
             if (!functionSlotTypeRefEqual(selFrom->funcReturn, to->funcReturn) &&
                 !implicitlyConvertible(selFrom->funcReturn, to->funcReturn)) {
+                // fix #11335 (§27.6 / §27.1.1, v0.376): the FORMATION site's
+                // half of the mint/lend boundary — "a method or property
+                // reference whose result is a borrow, at any callee kind, is
+                // not formed against a target slot whose return is
+                // mint-announcing" (§27.6). The house §5.1 sentence names
+                // neither the rule nor the reason; this one does.
+                std::string_view calleeName;
+                if (auto* ms0 = dynamic_cast<MethodSymbol*>(
+                        ctx_.exprSymbol(*fromExpr)))
+                    calleeName = ms0->name;
+                if (reportMintLendReturnSlot(
+                        ctx_, loc, what, selFrom, to->funcReturn,
+                        /*isFormation=*/true,
+                        returnSlotReaches(selFrom->funcReturn, to->funcReturn,
+                                          freeTypeParamNames),
+                        calleeName))
+                    return;
                 reportNotConvertible();
                 return;
             }

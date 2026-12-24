@@ -3645,6 +3645,38 @@ private:
         bool allowMethodRefOverloadSelection = true,
         bool allowDictionaryEntrySource = false);
 
+    // fix #11335 (§5.1 / §12.9 / §27.1.1, v0.376): does the SOURCE's return
+    // slot type REACH the TARGET's return slot type — the relation §27.1.1's
+    // second bullet asks ("the value's return type must reach the target's by
+    // a reference conversion")?
+    //
+    // WHY IT IS ASKED. §27.1.1's mint/lend bullet refuses a LENDING value at
+    // a mint-announcing target "although the types convert" — so the
+    // diagnostic that names that reason is the right one only where the types
+    // DO convert. Where they do not, the refusal is the ordinary §5.1 one and
+    // the house §5.1 sentence is the right one.
+    //
+    // THE MODEL. The ASSIGNMENT path's own: `checkAssignable` decides a
+    // reference assignment by the same two house questions this asks, so the
+    // two read ONE model and cannot drift —
+    //   * a USER-declared source must CONFORM to the target interface
+    //     (§14.2 rule 1 — `userSourceConformsToGenericTarget`), and
+    //   * a BUILT-IN source must REACH the target head (§12.9 —
+    //     `variantGenericAssignable`).
+    //
+    // A target with NO type arguments (a bare `Task` / `OwningTask`) is
+    // reached by nothing but its own family — and §27.1.1's family arm
+    // already governs that shape — so this answers false there.
+    //
+    // WHY IT IS A DISPATCH OF ITS OWN (the third relation that answers "do
+    // the types convert?"): see the definition's comment in
+    // src/sema/ExprTypecheck.cpp — it asks §27.1.1's OWN covariant
+    // return-slot rule, which the assignment path's slot relation (an
+    // INVARIANT relation for a generic instantiation) cannot answer.
+    bool returnSlotReaches(const TypeRef* from, const TypeRef* to,
+                            const std::unordered_set<std::string_view>*
+                                freeTypeParamNames);
+
     // fix #10520 (§5.1 "Reference conversions" / §12.9 / §22.6 stage 3,
     // v0.363): does §5.1's conversion table REFUSE a conversion from `from`
     // to `to`, where `to` is a BUILT-IN GENERIC instantiation (a built-in

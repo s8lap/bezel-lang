@@ -1712,6 +1712,14 @@ bool isStdlibValueType(const TypeRef* rt) {
     return stdlibValueType(rt) != nullptr;
 }
 
+// §9.7 / §27.1.1 (v0.376): the §9.7 borrow-bearing fact, as a question
+// about a SLOT: a class or an interface (declared or built in) is a
+// reference type, so a slot of that type lends what it holds. See the
+// declaration in Sendability.hpp.
+bool isLendingReferenceType(const TypeRef* rt) {
+    return isBorrowedReferenceComponent(rt);
+}
+
 // §37.8's runtime-managed set in the shape a BUILT-IN takes in a TYPE
 // position: `Type` — the interned, immutable type-identity token. (`string`
 // is a primitive and a function value is a Function ref, so neither is a
