@@ -10267,6 +10267,14 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     auto vtSlotIt = vtableSlot_.find(ms);
     bool dynamicDispatch = instMethod &&
         (ifaceIt != ifaceMethodIndex_.end() || vtSlotIt != vtableSlot_.end());
+    // fix #11303 (§27.6, §2.8.2, v0.377): a method of an imported interface has
+    // an entry in methodFns_, but that is a declaration with `int` for the
+    // interface's type parameters and no body. With it the reference passed the
+    // argument on as 32 bits.
+    if (ifaceIt != ifaceMethodIndex_.end() && instMethod && !extRef &&
+        ctx_.isImported(ms) && ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Interface)
+        origFn = nullptr;
     // fix #10800 (§27.6 / §14.2 / §11.1 / §11.2, v0.363): the interface
     // INSTANTIATION this reference's member is read at.
     //
@@ -10457,6 +10465,15 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                     }
                 }
             }
+        }
+        // An imported method has its return type in the metadata only.
+        if (const sema::TypeRef* ret =
+                ctx_.isImported(ms) ? ctx_.importedReturnType(ms) : nullptr;
+            isBareTypeParamRef(ret)) {
+            const int gi = findGenericArgIdx(ret->headName());
+            if (gi >= 0 && gi < static_cast<int>(ifaceArgs->size()))
+                if (llvm::Type* lowered = lowerTypeRef((*ifaceArgs)[gi]))
+                    newRetTy = lowered;
         }
         if (newRetTy != methTy->getReturnType()) changed = true;
         if (changed) {
