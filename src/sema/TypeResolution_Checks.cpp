@@ -9203,12 +9203,47 @@ bool Resolver::overrideFillsSlot(MethodSymbol* over, MethodSymbol* slot) {
 // is `ToString` — an `override` of `Object.ToString` — which the
 // `isObjectInheritedMemberName` arm already admits.
 //
+// fix #11327 (§12.1, v0.376): a BUILT-IN base's member, with the
+// SUBSTITUTION its own declaration carries — the head's own type arguments
+// (§14.1: "An instantiation of a generic declaration is the constructed type
+// ... obtained by SUBSTITUTING type arguments for its type parameters"). A
+// built-in CLASS carries none; a built-in INTERFACE carries its own.
+//
+// The row is carried BY VALUE: the built-in CLASS table's rows live in a
+// local `BuiltinAbstractSurface`, so a pointer into it would dangle.
+struct BuiltinBaseMemberCandidate {
+    BuiltinIfaceMember member;
+    std::vector<TypeRef*> subst;
+};
+
+// The built-in base members, keyed by the member's NAME.
+using BuiltinBaseMemberMap =
+    std::unordered_map<std::string_view, std::vector<BuiltinBaseMemberCandidate>>;
+
 // The RETURN VALUE is the "the negative is establishable" answer: FALSE when
 // a built-in base's member list is not known (a built-in class this table
 // does not cover), and then the caller keeps the previous behaviour rather
 // than refusing a name the base may well declare.
+//
+// fix #11327 (§12.1, v0.376): `sigs` is the SAME walk's other view — the
+// members with their DECLARED SIGNATURES, which the §12.1 signature check
+// reads. It is optional: a caller that only wants the NAMES passes null.
 static bool collectBuiltinBaseMemberNames(
-    const TypeSymbol* t, std::unordered_set<std::string_view>& out);
+    const TypeSymbol* t, std::unordered_set<std::string_view>& out,
+    BuiltinBaseMemberMap* sigs = nullptr);
+
+// fix #11327 (§12.1, v0.376): the §12.1 signature check of an `override`
+// against a BUILT-IN base's member — the base member's DECLARED SIGNATURE is
+// the standard library's own, and §12.1 requires the override to match it
+// exactly.
+//
+// The definition is BELOW `checkHidingAndOverride` (it reads the house's ONE
+// §11.2 type comparison — `IfaceMemberTypeCompare` and the built-in
+// interface table's own mini-notation — which live further down the file),
+// so the call site forward-declares it.
+static void checkBuiltinBaseOverrideSignature(
+    SemaContext& ctx, MemberSymbol* derived,
+    const std::vector<BuiltinBaseMemberCandidate>& candidates);
 
 // fix #10838 (§11.2, v0.363): the member NAMES an ancestor INTERFACE
 // declares. §11.2's matching rule is satisfied by a `public` member of the
@@ -9381,8 +9416,14 @@ void Resolver::checkHidingAndOverride() {
         // base whose member list this compiler does not know, where the
         // previous behaviour (no refusal) is kept.
         std::unordered_set<std::string_view> builtinBaseMemberNames;
+        // fix #11327 (§12.1, v0.376): the SAME built-in bases' members, with
+        // their DECLARED SIGNATURES — the standard library's own listing, which
+        // §12.1's "return type, parameter types … must match the base member
+        // exactly" is checked against.
+        BuiltinBaseMemberMap builtinBaseMembers;
         bool hasUnseenBaseMembers =
-            !collectBuiltinBaseMemberNames(t, builtinBaseMemberNames);
+            !collectBuiltinBaseMemberNames(t, builtinBaseMemberNames,
+                                           &builtinBaseMembers);
         bool hasImportedAncestor = false;
         // §12.2 (v0.181, #1562): operator declarations are covered by the
         // no-hiding rule PER OPERATOR TOKEN — a derived class may not declare an
@@ -9439,7 +9480,8 @@ void Resolver::checkHidingAndOverride() {
         while (i < frontier.size()) {
             TypeSymbol* cur = frontier[i++];
             if (!seen.insert(cur).second) continue;
-            if (!collectBuiltinBaseMemberNames(cur, builtinBaseMemberNames))
+            if (!collectBuiltinBaseMemberNames(cur, builtinBaseMemberNames,
+                                               &builtinBaseMembers))
                 hasUnseenBaseMembers = true;
             if (ctx_.isImported(cur)) hasImportedAncestor = true;
             // fix #10838 (§11.2, v0.363): an ancestor class's own INTERFACES
@@ -9878,6 +9920,35 @@ void Resolver::checkHidingAndOverride() {
                         "is not `virtual`, so `override` is not available "
                         "either; choose a different name (\xC2\xA7""12.2)");
                 }
+                // fix #11327 (§12.1, v0.376): the BUILT-IN base declares a
+                // member of this NAME — the standard library's own listing
+                // carries its DECLARED SIGNATURE, and §12.1 requires the
+                // `override` to match it exactly ("Visibility, return type,
+                // parameter types, and parameter modifiers must match the
+                // base member exactly").
+                //
+                // The check is HERE, below `Object`'s own three names' path
+                // (which has its own answer for them — the `Object` slot — and
+                // keeps it), and it reads the SAME built-in bases the name
+                // check above reads, so a name the standard library declares
+                // is matched against the standard library's own member and
+                // not merely against its name.
+                //
+                // `Object`'s three names are EXEMPT: the path above already
+                // answers them (the `Object` slot — §8.1), and the built-in
+                // INTERFACE table's `IFormattable.ToString` row (§2.18) is a
+                // different member of the same name, whose own question is
+                // not this one's.
+                if (hasMod(ms, "override") && overrideRuleApplies &&
+                    ms->name != "Equals" && ms->name != "GetHashCode" &&
+                    ms->name != "ToString") {
+                    const auto sig = builtinBaseMembers.find(ms->name);
+                    if (sig != builtinBaseMembers.end()) {
+                        checkBuiltinBaseOverrideSignature(ctx_, ms,
+                                                          sig->second);
+                        continue;
+                    }
+                }
                 continue;
             }
             // The candidates are the blocking base members of this name, or
@@ -10143,6 +10214,28 @@ static std::string spellReturnTypeForDiag(const TypeRef* t) {
 struct BuiltinAbstractSurface {
     std::vector<std::pair<std::string_view, std::size_t>> methods;
     std::vector<std::string_view> properties;
+    // fix #11327 (§12.1, v0.376): the DECLARED SIGNATURE of every member an
+    // `override` in a user subclass may target — the STANDARD LIBRARY'S OWN
+    // spelling of the member, in the house's mini-notation
+    // (`BuiltinIfaceType`: the same notation the built-in INTERFACE table
+    // uses, `kBuiltinIfaceMembers`).
+    //
+    // §12.1: "Visibility, return type, parameter types, and parameter
+    // modifiers must match the base member exactly". A built-in base carries
+    // no symbol, so its members' signatures are not readable off the symbol
+    // graph — the standard library's own declaration is the authority, and
+    // stating it HERE keeps ONE table for the standard library's account of
+    // these four classes (the names above are the §12.5 completeness check's
+    // own name-only view of the SAME set; this is its signature view).
+    //
+    // A row's `iface` field carries the CLASS that declares the member (the
+    // built-in interface table's own field carries the interface), so a
+    // diagnostic can name the base the member comes from.
+    //
+    // An EMPTY spelling is NO TYPE OPINION (the notation's own convention):
+    // the comparison is SKIPPED for that position, so a position with no type
+    // opinion costs a rejection that does not fire, never a false one.
+    std::vector<BuiltinIfaceMember> members;
     // fix #10639 (§12.5 / §23.4 / stdlib §4.1 / §4.2, v0.362): the INDEXER
     // obligation a BUILT-IN COLLECTION head carries. An indexer is ANONYMOUS
     // (§23.4: "An indexer is a property whose name is replaced by
@@ -10236,6 +10329,16 @@ static bool builtinAbstractSurface(std::string_view cls,
         // about the abstract members only, and the concrete `StreamReader`
         // of the proposal overrides it.
         out.overridePoints = {"ReadToEnd"};
+        // fix #11327 (§12.1, v0.376): the DECLARED SIGNATURES — stdlib §7.4's
+        // own listing, verbatim:
+        //     public abstract method Read(): int;
+        //     public abstract method ReadLine(): string?;
+        //     public method ReadToEnd(): string;
+        out.members = {
+            {"TextReader", "Read", 0, false, "", "int"},
+            {"TextReader", "ReadLine", 0, false, "", "string?"},
+            {"TextReader", "ReadToEnd", 0, false, "", "string"},
+        };
         return true;
     }
     if (cls == "TextWriter") {
@@ -10249,6 +10352,19 @@ static bool builtinAbstractSurface(std::string_view cls,
         // `TextWriter`, so `WriteLine` is an override point of `TextWriter`.
         // Not an obligation (§12.5 is about the abstract members only).
         out.overridePoints = {"WriteLine"};
+        // fix #11327 (§12.1, v0.376): the DECLARED SIGNATURES — stdlib §7.4's
+        // own listing. The `Write(value: Object)` and `WriteLine(value:
+        // Object)` overloads are FIXED BASE IMPLEMENTATIONS — stdlib §7.4
+        // declares them as `public method`, a fixed base impl over the
+        // abstract `Write` — and so are NOT override points: they carry no row
+        // here, and an `override` of them matches no virtual member (§12.1).
+        out.members = {
+            {"TextWriter", "Write", 1, false, "string", "unit"},
+            {"TextWriter", "Write", 1, false, "char", "unit"},
+            {"TextWriter", "WriteLine", 0, false, "", "unit"},
+            {"TextWriter", "WriteLine", 1, false, "string", "unit"},
+            {"TextWriter", "Flush", 0, false, "", "unit"},
+        };
         return true;
     }
     if (cls == "Stream") {
@@ -10268,6 +10384,26 @@ static bool builtinAbstractSurface(std::string_view cls,
         // implementations ... not override points", so those names are absent
         // here by the document's own account.
         out.overridePoints = {"ReadAsync", "WriteAsync"};
+        // fix #11327 (§12.1, v0.376): the DECLARED SIGNATURES — stdlib §7.1's
+        // own listing, verbatim. The two SPAN overloads (`Read(Span<byte>)` /
+        // `Write(ReadOnlySpan<byte>)`) are fixed base implementations and so
+        // carry no row: an `override` of them matches no virtual member
+        // (§12.1).
+        out.members = {
+            {"Stream", "CanRead", 0, true, "", "bool"},
+            {"Stream", "CanWrite", 0, true, "", "bool"},
+            {"Stream", "CanSeek", 0, true, "", "bool"},
+            {"Stream", "Read", 3, false, "Array<byte>,int,int", "int"},
+            {"Stream", "Write", 3, false, "Array<byte>,int,int", "unit"},
+            {"Stream", "Flush", 0, false, "", "unit"},
+            {"Stream", "Seek", 2, false, "long,SeekOrigin", "long"},
+            {"Stream", "Length", 0, true, "", "long"},
+            {"Stream", "Position", 0, true, "", "long"},
+            {"Stream", "ReadAsync", 4, false,
+             "Array<byte>,int,int,CancellationToken", "Task<int>"},
+            {"Stream", "WriteAsync", 4, false,
+             "Array<byte>,int,int,CancellationToken", "Task"},
+        };
         return true;
     }
     if (cls == "Encoding") {
@@ -10277,6 +10413,26 @@ static bool builtinAbstractSurface(std::string_view cls,
         out.methods = {{"GetBytes", 1}, {"GetBytes", 2}, {"GetString", 1},
                        {"GetByteCount", 1}};
         out.properties = {"Name"};
+        // fix #11327 (§12.1, v0.376): the DECLARED SIGNATURES — stdlib §3.2's
+        // own listing, verbatim. The `owned` RETURN MODIFIER is not part of
+        // the notation (it is a modifier, not a type — §12.1's own axis list
+        // names it separately), so `GetBytes`'s `owned Array<byte>` carries
+        // the TYPE `Array<byte>` here.
+        out.members = {
+            {"Encoding", "GetBytes", 1, false, "string", "Array<byte>"},
+            {"Encoding", "GetBytes", 2, false, "string,Span<byte>", "int"},
+            {"Encoding", "GetString", 1, false, "Array<byte>", "string"},
+            {"Encoding", "GetString", 1, false, "ReadOnlySpan<byte>", "string"},
+            {"Encoding", "GetString", 1, false, "ReadOnlyArraySpan<byte>",
+             "string"},
+            {"Encoding", "GetByteCount", 1, false, "string", "int"},
+            {"Encoding", "GetByteCount", 1, false, "ReadOnlyStringSpan", "int"},
+            {"Encoding", "GetBytes", 1, false, "ReadOnlyStringSpan",
+             "Array<byte>"},
+            {"Encoding", "GetBytes", 2, false, "ReadOnlyStringSpan,Span<byte>",
+             "int"},
+            {"Encoding", "Name", 0, true, "", "string"},
+        };
         return true;
     }
     return false;
@@ -10306,7 +10462,8 @@ static bool builtinAbstractSurface(std::string_view cls,
 // (`builtinAbstractSurface`'s own table) and the override points that carry
 // no §12.5 obligation (its `overridePoints`).
 static bool collectBuiltinBaseMemberNames(
-    const TypeSymbol* t, std::unordered_set<std::string_view>& out) {
+    const TypeSymbol* t, std::unordered_set<std::string_view>& out,
+    BuiltinBaseMemberMap* sigs) {
     bool complete = true;
     for (const TypeRef* b : nonSymbolBaseRefsOf(t)) {
         if (!b) {
@@ -10377,6 +10534,14 @@ static bool collectBuiltinBaseMemberNames(
             }
             for (const CollectedBuiltinIfaceMember& m : members)
                 if (m.member) out.insert(m.member->member);
+            // fix #11327 (§12.1, v0.376): the same members, with the
+            // DECLARED SIGNATURE the standard library's own table carries —
+            // the §12.1 signature check reads it.
+            if (sigs)
+                for (const CollectedBuiltinIfaceMember& m : members)
+                    if (m.member)
+                        (*sigs)[m.member->member].push_back(
+                            BuiltinBaseMemberCandidate{*m.member, m.subst});
             continue;
         }
         BuiltinAbstractSurface surf;
@@ -10389,6 +10554,14 @@ static bool collectBuiltinBaseMemberNames(
         for (const auto& m : surf.methods) out.insert(m.first);
         for (std::string_view p : surf.properties) out.insert(p);
         for (std::string_view v : surf.overridePoints) out.insert(v);
+        // fix #11327 (§12.1, v0.376): the same members, with the DECLARED
+        // SIGNATURE the standard library's own listing carries — the §12.1
+        // signature check reads it. A built-in CLASS carries no type
+        // arguments of its own, so the substitution is empty.
+        if (sigs)
+            for (const BuiltinIfaceMember& m : surf.members)
+                (*sigs)[m.member].push_back(
+                    BuiltinBaseMemberCandidate{m, {}});
     }
     return complete;
 }
@@ -16227,6 +16400,12 @@ static bool memberIsAbstractDeclaration(const MemberSymbol* m) {
 //                   `IEnumerator`, `CancellationToken`, …).
 //   "Name<Arg>"   — a declaration-less named type with ONE argument.
 //   "(Arg)->Ret"  — a function type with ONE parameter, for §6.5's handlers.
+//   a trailing "?" — the type is NULLABLE (`string?`). fix #11327 (§12.1,
+//                   v0.376): the built-in CLASS members' own declarations
+//                   carry a nullable type (`TextReader.ReadLine(): string?`,
+//                   stdlib §7.4), and §12.1 compares the return type
+//                   EXACTLY — nullability included (§7.3), so the notation has
+//                   to be able to say it.
 struct BuiltinIfaceType {
     enum class Kind : unsigned char {
         None, Unit, Primitive, Named, TypeArg, Function
@@ -16236,6 +16415,7 @@ struct BuiltinIfaceType {
     std::string_view name;   // Named: the head's name; Function: the return
     std::string_view arg;    // Named, Function: the ONE argument's spelling
     int typeArgIndex = -1;    // TypeArg: the interface's type-argument index
+    bool nullable = false;    // a trailing "?" in the spelling
 };
 
 static PrimitiveType builtinIfacePrimitiveType(std::string_view spec) {
@@ -16259,6 +16439,13 @@ static PrimitiveType builtinIfacePrimitiveType(std::string_view spec) {
 static BuiltinIfaceType parseBuiltinIfaceType(std::string_view spec) {
     BuiltinIfaceType t;
     if (spec.empty()) return t;  // NO TYPE OPINION
+    // fix #11327 (§12.1, v0.376): a trailing "?" says the type is NULLABLE
+    // (`string?`). The notation's own convention — a position with no type
+    // opinion is SKIPPED — is kept: the marker is only read when it is there.
+    if (spec.size() > 1 && spec.back() == '?') {
+        t.nullable = true;
+        spec = spec.substr(0, spec.size() - 1);
+    }
     if (spec == "unit") {
         t.kind = BuiltinIfaceType::Kind::Unit;
         return t;
@@ -16332,7 +16519,7 @@ static BuiltinIfaceExpected builtinIfaceExpectedOf(
             return out;
         }
         case BuiltinIfaceType::Kind::Primitive:
-            out.ref = ctx.primitiveTypeRef(expected.primitive);
+            out.ref = ctx.primitiveTypeRef(expected.primitive, expected.nullable);
             return out;
         case BuiltinIfaceType::Kind::TypeArg: {
             if (expected.typeArgIndex < 0 ||
@@ -16385,6 +16572,10 @@ static BuiltinIfaceExpected builtinIfaceExpectedOf(
             // compares the TYPES, not their names.
             ref->declaration = actual->declaration;
             ref->importedName = expected.name;
+            // fix #11327 (§12.1, v0.376): the spelling's trailing "?" says
+            // the type is NULLABLE, and §12.1 compares the type EXACTLY
+            // (nullability included — §7.3).
+            ref->nullable = expected.nullable;
             if (argRef) ref->genericArgs.push_back(argRef);
             out.ref = ref;
             return out;
@@ -16665,6 +16856,174 @@ static bool builtinIfacePropertyMatches(SemaContext& ctx,
     // (no covariance) (§11.2)").
     return cmp.returnTypesMatch(expected.ref, ptInst,
                                  /*im=*/nullptr, /*impl=*/nullptr);
+}
+
+// fix #11327 (§12.1, v0.376): the AXIS on which an `override` failed to match
+// a BUILT-IN base member's DECLARED SIGNATURE.
+//
+// §12.1: "Visibility, return type, parameter types, and parameter modifiers
+// must match the base member exactly". The axes are the house's own wording
+// ("does not match the base member's <what>"), so the report names the same
+// thing the USER-base path names for the same mismatch.
+enum class BuiltinSigAxis {
+    Match,          // the override matches this built-in member
+    Kind,           // not a member of the built-in member's kind at all
+    Arity,          // a different parameter count
+    ParameterTypes, // a different parameter type
+    ReturnType,     // a different return type (a property's type)
+};
+
+// fix #11327 (§12.1, v0.376): does the derived member MATCH the built-in base
+// member's DECLARED SIGNATURE?
+//
+// The comparison is the house's ONE §11.2 type comparison
+// (`IfaceMemberTypeCompare`), reached through the built-in interface table's
+// own mini-notation (`BuiltinIfaceType` / `builtinIfaceExpectedOf`) — so the
+// built-in CLASS members and the built-in INTERFACE members are compared by
+// the SAME rule, and a position the notation has no opinion about is SKIPPED
+// (the notation's own convention: "a position with no type opinion costs a
+// rejection that does not fire, never a false one").
+//
+// §12.1's ONE widening is admitted, on a by-VALUE parameter: "an override may
+// declare a parameter as `T?` where the overridden member declares `T`" — the
+// same rule §11.2 grants an interface implementation, and the same
+// `parameterTypesMatch` admits it. The RETURN type is compared strictly (no
+// covariance, no widening — §12.1).
+static BuiltinSigAxis builtinBaseMemberSignatureAxis(
+    SemaContext& ctx, const BuiltinBaseMemberCandidate& cand,
+    MemberSymbol* derived) {
+    const BuiltinIfaceMember& req = cand.member;
+    IfaceMemberTypeCompare cmp;
+    if (req.isProperty) {
+        auto* ps = dynamic_cast<PropertySymbol*>(derived);
+        if (!ps || ps->isIndexer) return BuiltinSigAxis::Kind;
+        const BuiltinIfaceType expectedReturn = builtinIfaceExpectedReturn(req);
+        if (expectedReturn.kind == BuiltinIfaceType::Kind::None)
+            return BuiltinSigAxis::Match;  // NO OPINION
+        // The override is always LOCAL (the caller reads the derived class's
+        // own members), so its declared type is on its own AST.
+        // SEAM-ACCESSOR: `ps` is the LOCAL override's own property — the same
+        // reasoning as `checkPropertyOverrideSignatureMatch`'s `dDecl`
+        // (#2386, #3152): the caller reads the deriving class's OWN members,
+        // so the declared type is on its own AST and the read is never the
+        // cross-module one this seam is about.
+        const auto* dDecl = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+        if (!dDecl) return BuiltinSigAxis::Match;  // NO OPINION
+        const TypeRef* pt = dDecl->type ? ctx.resolvedType(*dDecl->type)
+                                        : nullptr;
+        if (!pt) return BuiltinSigAxis::Match;  // NO OPINION
+        if (pt->kind == TypeRef::Kind::Error) return BuiltinSigAxis::Match;
+        const BuiltinIfaceExpected expected =
+            builtinIfaceExpectedOf(ctx, expectedReturn, cand.subst, pt);
+        if (expected.mismatch) return BuiltinSigAxis::ReturnType;
+        if (!expected.ref) return BuiltinSigAxis::Match;  // NO OPINION
+        return cmp.returnTypesMatch(expected.ref, pt, /*im=*/nullptr,
+                                     /*impl=*/nullptr)
+                   ? BuiltinSigAxis::Match
+                   : BuiltinSigAxis::ReturnType;
+    }
+    auto* ms = dynamic_cast<MethodSymbol*>(derived);
+    if (!ms) return BuiltinSigAxis::Kind;
+    // The parameter COUNT is the base member's own (the stdlib's declared
+    // arity), so a member of a different arity is a DIFFERENT overload and
+    // not the one this override replaces.
+    if (ms->params.size() != req.arity) return BuiltinSigAxis::Arity;
+    const std::vector<BuiltinIfaceType> expectedParams =
+        builtinIfaceExpectedParamsOf(req);
+    for (std::size_t i = 0; i < expectedParams.size(); ++i) {
+        const auto* ps = dynamic_cast<ParameterSymbol*>(ms->params[i]);
+        if (!ps) return BuiltinSigAxis::ParameterTypes;
+        const TypeRef* pt = builtinIfaceParamType(ctx, ps);
+        if (!pt) continue;  // NO OPINION
+        if (pt->kind == TypeRef::Kind::Error) continue;  // NO OPINION
+        const BuiltinIfaceExpected expected =
+            builtinIfaceExpectedOf(ctx, expectedParams[i], cand.subst, pt);
+        if (expected.mismatch) return BuiltinSigAxis::ParameterTypes;
+        if (!expected.ref) continue;  // NO OPINION
+        if (!cmp.parameterTypesMatch(expected.ref, pt, /*im=*/nullptr,
+                                     /*impl=*/nullptr,
+                                     /*interfaceSubstEmpty=*/cand.subst.empty()))
+            return BuiltinSigAxis::ParameterTypes;
+    }
+    const BuiltinIfaceType expectedReturn = builtinIfaceExpectedReturn(req);
+    if (expectedReturn.kind == BuiltinIfaceType::Kind::None)
+        return BuiltinSigAxis::Match;  // NO OPINION
+    TypeRef* rt = methodReturnResolvedType(*ms, ctx);
+    if (!rt) {
+        // A LOCAL method with no declared return type returns unit (§22.5's
+        // default); an IMPORTED one whose return type did not cross the
+        // module boundary is NO OPINION.
+        if (ms->decl == nullptr) return BuiltinSigAxis::Match;  // NO OPINION
+        return expectedReturn.kind == BuiltinIfaceType::Kind::Unit
+                   ? BuiltinSigAxis::Match
+                   : BuiltinSigAxis::ReturnType;
+    }
+    if (rt->kind == TypeRef::Kind::Error) return BuiltinSigAxis::Match;
+    const BuiltinIfaceExpected expected =
+        builtinIfaceExpectedOf(ctx, expectedReturn, cand.subst, rt);
+    if (expected.mismatch) return BuiltinSigAxis::ReturnType;
+    if (!expected.ref) return BuiltinSigAxis::Match;  // NO OPINION
+    return cmp.returnTypesMatch(expected.ref, rt, /*im=*/nullptr,
+                                 /*impl=*/nullptr)
+               ? BuiltinSigAxis::Match
+               : BuiltinSigAxis::ReturnType;
+}
+
+// fix #11327 (§12.1, v0.376): the §12.1 signature check of an `override`
+// against a BUILT-IN base's member.
+//
+// §12.1: "An `override` matches exactly one virtual member" and "Visibility,
+// return type, parameter types, and parameter modifiers must match the base
+// member exactly". A built-in base carries no symbol, so the base member's
+// DECLARED SIGNATURE is the standard library's own — read here from the house's
+// ONE statement of it (the built-in interface table's mini-notation for the
+// built-in interfaces, the built-in class table's own rows for the built-in
+// classes).
+//
+// The check is a MATCH test: the override must match at least one of the base
+// members of that name (§12.1's "matches exactly one"). When it matches none,
+// the diagnostic names the axis — the same wording the USER-base path uses
+// for the same mismatch ("override of `CanRead` does not match the base
+// member's property type (§12.1)").
+static void checkBuiltinBaseOverrideSignature(
+    SemaContext& ctx, MemberSymbol* derived,
+    const std::vector<BuiltinBaseMemberCandidate>& candidates) {
+    if (candidates.empty()) return;  // NO DECLARED SIGNATURE: no opinion
+    // The axis to report: the most SPECIFIC mismatch any candidate carries
+    // (a return-type mismatch says more about the fault than a parameter
+    // count does).
+    auto rank = [](BuiltinSigAxis a) {
+        switch (a) {
+            case BuiltinSigAxis::ReturnType: return 3;
+            case BuiltinSigAxis::ParameterTypes: return 2;
+            case BuiltinSigAxis::Arity: return 1;
+            default: return 0;
+        }
+    };
+    BuiltinSigAxis worst = BuiltinSigAxis::Kind;
+    for (const BuiltinBaseMemberCandidate& cand : candidates) {
+        const BuiltinSigAxis axis =
+            builtinBaseMemberSignatureAxis(ctx, cand, derived);
+        if (axis == BuiltinSigAxis::Match) return;  // it matches this one
+        if (rank(axis) > rank(worst)) worst = axis;
+    }
+    const auto* ps = dynamic_cast<const PropertySymbol*>(derived);
+    const std::string what =
+        worst == BuiltinSigAxis::ReturnType
+            ? (ps ? "property type" : "return type")
+        : worst == BuiltinSigAxis::ParameterTypes
+            ? (ps ? "index parameter types" : "parameter types")
+        : worst == BuiltinSigAxis::Arity
+            ? (ps ? "index parameter count" : "parameter count")
+            : "member kind";
+    ctx.diagnostics().report(
+        Severity::Error, derived->declLoc,
+        std::string("override of `") + diagnosticMemberName(derived) +
+        "` does not match the base member's " + what +
+        " (\xC2\xA7""12.1) — the base `" +
+        std::string(candidates.front().member.iface) +
+        "` declares it differently, and `override` must match the base member "
+        "exactly");
 }
 
 // fix #10707 (§11.2, §14.1 *Instantiation and its site*, v0.361): the
