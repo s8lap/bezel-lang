@@ -195,30 +195,22 @@ BEZEL_TEST(nullcond_drain_alias_2767,
     JitResult r = runAotChecked(
         std::string(kR) +
         "class Factory "
-        "  public _items: Array<R>; "
-        "  public constructor(xs: Array<R>) _items := xs; end constructor; "
         "  public method Drain(): IOwningEnumerable<R> "
-        "    yield return _items[0]; yield return _items[1]; "
+        "    yield return new R(); yield return new R(); "
         "  end Drain; "
         "end Factory; "
         "class P "
         "  public static method Main(): int "
+        "    var seen := 0; "
         "    do "
-        // The elements are bound to named holders first: `arr.Add(new R())`
-        // is §15.4's fresh-store error since v0.346 (proposal 0207, #3047
-        // lint A), and this row's subject is the frame adoption below.
-        "      using var r1 := new R(); using var r2 := new R(); "
-        "      using var arr := new Array<R>(); "
-        "      arr.Add(r1); arr.Add(r2); "
-        "      using var f := new Factory(arr); "
+        "      using var f := new Factory(); "
         "      var fbn: Factory? := f; "
         "      for var x in fbn?.Drain() do "
-        "        x := new R(); "  // exercise the iteration
+        "        seen := seen + 1; "
         "      end; "
         "    end; "
-        "    return R.live; "  // 0 — both original R's disposed by `arr`'s
-                             //      cascade; each loop-iter `x` re-binds to
-                             //      a fresh R which is discarded at iter end
+        "    return (seen - 2) * 10 + R.live; "  // 0 — two values yielded, each
+                                               //      disposed by the loop
         "  end Main; "
         "end P;");
     if (!r.ran) {

@@ -2513,9 +2513,11 @@ private:
     // `valueOwnership` leaves to the state. Owned: an Owned-state local, an
     // `owned` parameter, a payload an owning match transferred. Borrowed: a
     // binding the producers table makes a borrow (a plain parameter, `this`,
-    // a `catch` or loop variable, a binding of a borrowing match). Unknown: a
-    // local in the Borrowed state, which an unclassified producer leaves as
-    // well as a loan does; a null; a value. // per §36.3, §36.4, v0.376
+    // a `catch` or loop variable, a binding of a borrowing match, a `const`)
+    // and a Borrowed-state local whose store proved the loan
+    // (`LocalOwnership::holdsLoan`). Unknown: a Borrowed-state local without
+    // that proof, which is what an unclassified producer leaves; a null; a
+    // value. // per §36.3, §36.4, v0.376
     ValueOwnership bindingOwnership(const ast::IdentifierExpr& id);
     // The value a store receives, for a position where a borrow is an error
     // (§37.3). A bare name there (also `x!`) is no arm: it hands over what
@@ -2533,6 +2535,20 @@ private:
     // examined by its own arms" (§37.4). A block-bodied `case` arm has none.
     void forEachValueArm(const ast::Expr& value,
                          const std::function<void(const ast::Expr&)>& fn);
+    // Gives `local` the state of the value stored in it (`producerState`)
+    // and records whether that value is a borrow for certain
+    // (`LocalOwnership::holdsLoan`). Every initializer and assignment of a
+    // tracked local goes through here. // per §36.3, v0.376 (#11056)
+    void adoptStoredValue(LocalOwnership& local, const ast::Expr& value);
+    // A local bound to `value` holds a borrow for certain: `var x := y;` over
+    // a classified binding ("borrowed from an unmarked binding read", §36.3),
+    // or a value `storedValueOwnership` calls Borrowed or PartlyBorrowed.
+    bool storeLeavesLoan(const ast::Expr& value);
+    // fix #11056 (§29.2 *Iterator yield ownership*, Appendix F K3.7, v0.376):
+    // the operand of `yield return` in an owning iterator is consumed
+    // "exactly as for `return` under an `owned` return type". Reports a
+    // proven borrow there.
+    void checkOwningYieldOperand(const ast::Expr& value);
 
     // §21.1 (v0.201), fix #2709: THE authority for "would §21.1 reject this as
     // a `const` local's initializer?". Exactly two callers, and they are the

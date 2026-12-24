@@ -21858,6 +21858,8 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
                 st.disposeAliasSource = o.disposeAliasSource;
             // fix #9701: same asymmetric OR for the element-read borrow fact.
             if (o.elementReadBorrow) st.elementReadBorrow = true;
+            // #11056: a loan on either path is a loan after the join.
+            if (o.holdsLoan) st.holdsLoan = true;
             // fix #4246 (§28.3 / §28.6, v0.298): AND (not OR, and not the
             // implicit "keep `st`'s side" this same-state branch otherwise
             // does for every field it does not name) the sticky
@@ -26229,6 +26231,9 @@ bool MethodOwnership::isUnassignedHeapCollectionLiteralLocal(
 bool MethodOwnership::isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id) {
     auto* st = lookupStateFor(id);
     if (!st || st->state != OwnershipState::Borrowed) return false;
+    // #11056: the origin read below says where the local began. A later store
+    // may have put a borrow in it on some path.
+    if (st->holdsLoan) return false;
     // A `const` local's `LocalOwnership` never sets `obligationOrigin` —
     // visitStmt's `LocalConstDecl` arm (fix #3687) populates only
     // `.state`/`.source` on the states_ entry it seeds, never

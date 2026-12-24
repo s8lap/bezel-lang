@@ -146,6 +146,15 @@ struct LocalOwnership {
     // a dispose through a borrow on every path where the local is not the
     // owner anyway.
     bool ownsCollectionLiteral = false;
+    // fix #11056 (§36.3, §36.4, v0.376): true when, on some path to here, the
+    // value stored in this local is a borrow for certain
+    // (`MethodOwnership::storeLeavesLoan`). The Borrowed state alone does not
+    // say so: `producerState` leaves it for every producer it cannot classify,
+    // an owned standard-library call among them. A position that refuses a
+    // borrow and did not refuse before reads this flag; without it the local
+    // is unknown and is treated as before. Set at every store, OR at a join:
+    // one path with a loan is a store of a borrow.
+    bool holdsLoan = false;
     // For Owned: a back-pointer to the AST node where the obligation
     // was created (the `:= EXPR` site), used for diagnostic notes.
     const ast::Node* obligationOrigin = nullptr;

@@ -2656,6 +2656,8 @@ bool sameState(const BlockState& a, const BlockState& b) {
         if (it == b.end()) return false;
         if (la.state != it->second.state) return false;
         if (la.implicitDischarge != it->second.implicitDischarge) return false;
+        // #11056: a loan that arrives round a back edge changes an answer.
+        if (la.holdsLoan != it->second.holdsLoan) return false;
         // §28.2 (#7435): the holder facts DO feed a later decision (the use
         // check), and a "not disposed" arriving round a back edge can need a
         // pass more than the states do — so they take part in convergence.
@@ -5797,6 +5799,15 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                     }
                 }
             }
+            // fix #11056: the borrow refusal reads all four owning interfaces
+            // of §29.2 (`IOwningEnumerator<T>` and the async pair as well),
+            // by the last part of a qualified name. The consume of a named
+            // binding below still knows the two enumerable heads only.
+            if (returnType_ && returnType_->kind == ast::TypeKind::Named &&
+                returnType_->name && !returnType_->name->parts.empty() &&
+                common::isOwningIterableInterfaceHead(
+                    returnType_->name->parts.back()))
+                checkOwningYieldOperand(*ys->value);
             handleDischarge(*ys->value);
             // fix #1863 / §29.1 v0.196 (IOwningEnumerable ownership transfer): in
             // an OWNING iterator (return type IOwningEnumerable<T> /
@@ -8245,7 +8256,9 @@ ValueOwnership MethodOwnership::bindingOwnership(
         if (st->state == OwnershipState::Owned ||
             isMaterializerCarveOutBorrow(id))
             return ValueOwnership::Owned;
-        return ValueOwnership::Unknown;
+        return st->state == OwnershipState::Borrowed && st->holdsLoan
+                   ? ValueOwnership::Borrowed
+                   : ValueOwnership::Unknown;
     }
     // Not in the state table. A binding of a `case` arm is a borrow in a
     // borrowing match (§19.3) and owned where an owning match transferred the
@@ -8303,6 +8316,34 @@ bool MethodOwnership::storesProvenBorrow(const ast::Expr& value) {
         ownedArm = ownedArm || producerState(arm) == OwnershipState::Owned;
     });
     return !ownedArm;
+}
+
+bool MethodOwnership::storeLeavesLoan(const ast::Expr& value) {
+    if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(&value)))
+        return bindingOwnership(*name) != ValueOwnership::Unknown;
+    const ValueOwnership whose = storedValueOwnership(value);
+    return whose == ValueOwnership::Borrowed ||
+           whose == ValueOwnership::PartlyBorrowed;
+}
+
+void MethodOwnership::adoptStoredValue(LocalOwnership& local,
+                                       const ast::Expr& value) {
+    local.state = producerState(value);
+    local.holdsLoan = local.state == OwnershipState::Borrowed &&
+                      storeLeavesLoan(value);
+}
+
+void MethodOwnership::checkOwningYieldOperand(const ast::Expr& value) {
+    if (!storesProvenBorrow(value)) return;
+    reportOnce(
+        Severity::Error, value.span.begin,
+        "a borrow cannot be yielded from an owning iterator: the `yield "
+        "return` transfers the value to the consumer, which disposes it, but "
+        "a borrow is owned elsewhere and its real owner disposes it too "
+        "(§29.2, K3.7: yield a `new`, a call returning `owned T` or an "
+        "owned local, or declare the iterator with a borrowing interface such "
+        "as `IEnumerable<T>`)");
 }
 
 // fix #10750 (§28.3 *Captured owned bindings*, v0.365): does storing
@@ -10612,7 +10653,7 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
         // `using var` to Owned and re-derived its state independently — the drift
         // locus where #2071 lived (an unmarked owned bare-id survived as a pre-v0.180
         // adoption in the using-var path only). // per §28.3
-        lo.state = producerState(*ld.initializer);
+        adoptStoredValue(lo, *ld.initializer);
         // fix #10123 (stdlib §4.9 / §28.3 / §28.9, v0.363): a `move` of the
         // §4.9 `DrainedEntry<K, V>` into a local that a CLOSURE CAPTURES must
         // NOT arm that local's scope-end auto-drop.
@@ -12449,7 +12490,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     // the RHS's ownership state and any conditional-
                     // discharge / await-spend markers from prior joins are
                     // cleared. // per §28.3, §7.7 K7, #3980
-                    st.state = producerState(*as.value);
+                    adoptStoredValue(st, *as.value);
                     st.obligationOrigin = &as;
                     st.maybeConsumed = false;
                     st.disposedOnSomePath = false;
@@ -12468,6 +12509,10 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     // fresh value, so any prior borrow source is cleared —
                     // the local no longer aliases the old referent.
                     st.source.reset();
+                } else if (st.state == OwnershipState::Borrowed &&
+                           storeLeavesLoan(*as.value)) {
+                    // The local keeps its value or takes this one (§6.6).
+                    st.holdsLoan = true;
                 }
                 break;
             }
@@ -13744,7 +13789,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // Final emit pass only, like the flags above.
             if (recordOwnedAtStore && st.state == OwnershipState::Borrowed)
                 const_cast<ast::AssignmentStmt&>(as).lhsBorrowedAtStore = true;
-            st.state = producerState(*as.value);
+            adoptStoredValue(st, *as.value);
             if (recordOwnedAtStore && st.state == OwnershipState::Owned)
                 const_cast<ast::AssignmentStmt&>(as).rhsOwnedAtStore = true;
             // fix #10099 (§28.7, §28.3 *Adoption*, v0.361): the BORROW half of
@@ -17575,7 +17620,7 @@ void MethodOwnership::seedCapturedLocalFromDecl(sema::LocalSymbol* ls) {
         // before falling through — the `producerState` Owned verdict on a
         // bare-id RHS is the standard "looks-Owned but is actually a borrow"
         // case `handleLocalDecl` itself documents.
-        lo.state = producerState(*ld->initializer);
+        adoptStoredValue(lo, *ld->initializer);
     } else {
         // No initializer (`var x;` / `var x: T;` plain declaration). Treat
         // as Uninitialized — the body walk's reassignment will set the
@@ -18732,7 +18777,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                     if (!suppressDiag_ && st.state == OwnershipState::MovedFrom)
                         const_cast<ast::AssignmentStmt*>(as)
                             ->lhsMovedFromAtStore = true;
-                    st.state = producerState(*as->value);
+                    adoptStoredValue(st, *as->value);
                     st.obligationOrigin = as;
                     st.maybeConsumed = false;
                     st.disposedOnSomePath = false;
@@ -18891,7 +18936,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                         // ownership state and any conditional-discharge /
                         // await-spend markers from prior joins are cleared.
                         // // per §28.3, §7.7 K7, #3980
-                        st.state = producerState(*as->value);
+                        adoptStoredValue(st, *as->value);
                         st.obligationOrigin = as;
                         st.maybeConsumed = false;
                         st.disposedOnSomePath = false;
