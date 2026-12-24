@@ -15203,6 +15203,26 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
     // §28.3 (#11055): a join of borrows is a borrow, so each arm of an `(if …)`
     // or a `??` must itself be disposable. A join of an owned arm with a borrow
     // is the ownership meet's to report.
+    //
+    // A named binding written as an arm, or as the body of a binding atom, is
+    // an unmarked read, so a borrow even of an owned one (§36.4, #11263).
+    const auto checkPart = [&](const ast::Expr& part) {
+        const ast::Expr& value = *lookThroughForceUnwrap(&part);
+        sema::Symbol* const named = ctx_.exprSymbol(value);
+        const bool isBinding = dynamic_cast<sema::LocalSymbol*>(named) ||
+                               dynamic_cast<sema::ParameterSymbol*>(named);
+        if (!isBinding || !isClassOrInterfaceResult(ctx_.exprType(value))) {
+            checkDisposeReceiverOwnership(part, nullConditional);
+            return;
+        }
+        if (disposalRefusedAt(value.span.begin)) return;
+        const std::string name(named->name);
+        report(Severity::Error, value.span.begin,
+               "cannot call `Dispose()` on a value that is an unmarked read of "
+               "`" + name + "`: an arm, or the body of a binding atom, that "
+               "names a binding is a borrow of it (§36.4, §17.15, §37.3 \"Who "
+               "may call Dispose()\") — dispose `" + name + "` itself");
+    };
     const ast::Expr* arms[2] = {};
     if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&recv)) {
         arms[0] = cond->thenValue.get();
@@ -15216,7 +15236,29 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
         if ((producerState(*arms[0]) == OwnershipState::Owned) ==
             (producerState(*arms[1]) == OwnershipState::Owned))
             for (const ast::Expr* arm : arms)
-                checkDisposeReceiverOwnership(*arm, nullConditional);
+                checkPart(*arm);
+        return;
+    }
+
+    // §17.15 (#10954): the binding atom's ownership classification is its
+    // body's.
+    if (const auto* atom = dynamic_cast<const ast::BindExpr*>(&recv)) {
+        if (atom->body) checkPart(*atom->body);
+        return;
+    }
+    // §17.4 (#10954): the result of `as` is a borrow of its operand,
+    // "regardless of whether `x` is owned or borrowed". A value-type target
+    // copies out of the operand instead.
+    if (const auto* cast = dynamic_cast<const ast::TypeTestExpr*>(&recv);
+        cast && cast->op == "as") {
+        const sema::TypeRef* target = ctx_.resolvedType(*cast->testType);
+        if (target && target->declaration && !isClassOrInterfaceResult(target))
+            return;
+        report(
+            Severity::Error, loc,
+            "cannot call `Dispose()` on the result of `as` (§37.3 \"Who may "
+            "call Dispose()\") — it is a borrow of the operand, whether or not "
+            "the operand is owned (§17.4); dispose the operand");
         return;
     }
 

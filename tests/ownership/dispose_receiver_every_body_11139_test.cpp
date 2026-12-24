@@ -328,6 +328,31 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
         "");
 }
 
+// #10954: §17.4 — the result of `as` is a borrow "regardless of whether `x` is
+// owned or borrowed". §17.15 — a binding atom's "value, type, and ownership
+// classification are the body's".
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           cast_or_binding_atom_does_not_hide_a_borrow_spec_17_4) {
+    constexpr char kCast[] = "cannot call `Dispose()` on the result of `as`";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"as, field", program("", "(c.F as I)?.Dispose(); "), kCast},
+             {"as, getter", program("", "(c.G as I)?.Dispose(); "), kCast},
+             {"as, owned temporary",
+              program("", "(new I() as I)?.Dispose(); "), kCast},
+             {"atom, field", program("", "(var q := 1; c.F).Dispose(); "),
+              kField},
+             {"atom, getter", program("", "(var q := 1; c.G).Dispose(); "),
+              kGetter},
+             {"atom, its binding",
+              program("", "(var q := c.F; q).Dispose(); "),
+              "is an unmarked read of `q`"},
+             {"atom, owned local",
+              program("", "var a := new I(); (var q := 1; a).Dispose(); "),
+              "is an unmarked read of `a`"}}),
+        "");
+}
+
 // #11139: §36.3 — "`var y := x;`, `y := x;`: a plain alias binding is a borrow
 // of `x`". Only the dataflow knew it, and no dataflow walks these bodies: the
 // base disposed the owner's collection in each, and the owner did so again.
