@@ -477,11 +477,8 @@ llvm::Value* Emitter::emitCompoundOpTyped(const std::string& op, llvm::Value* l,
     // already the RHS's declared (un-narrowed) sema type every caller
     // threads in for the §25.2 overload lookup just below, so
     // `unwrapNarrowedNullableOperand`'s TypeRef overload needs no new
-    // plumbing. Placed before the overload lookup (harmless there: a Named
-    // type with a real `operator <op>` overload is never `isNullablePrimTy`,
-    // so the gate never fires for it) so BOTH arms of this function see the
-    // unwrapped operand.
-    r = unwrapNarrowedNullableOperand(r, rightTy);
+    // plumbing. Placed after the overload lookup: a user operator may take the
+    // `T?` itself (fitUserOperatorArgs).
     if (sema::MethodSymbol* om =
             findCompoundOperatorOverload(op, leftTy, rightTy, recorded)) {
         // §25.1 / §25.2: dispatch to the user-defined binary operator with the
@@ -495,6 +492,7 @@ llvm::Value* Emitter::emitCompoundOpTyped(const std::string& op, llvm::Value* l,
         fitUserOperatorArgs(om, args, {leftTy, rightTy}, /*unwrap=*/true);
         return emitMethodCall(om, args, /*baseQualified=*/false);
     }
+    r = unwrapNarrowedNullableOperand(r, rightTy);
     // fix #8245 (stdlib §2.5, v0.355; §6.6): thread the operands' SEMA
     // types into `emitCompoundOp` so its DateTime / TimeSpan arm can see
     // them — the tick-domain check is a property of the TYPES, and the
@@ -4225,6 +4223,10 @@ llvm::Value* Emitter::coerceReturnToNullableValue(llvm::Value* v,
 
     llvm::StructType* nst = nullableValueStructTy(nv);
     if (v->getType() == nst) return v;  // already the tagged struct.
+    // `S? → T?` (§5.1).
+    if (llvm::Value* lifted = liftNullableValueToSlot(v, nst, srcUnsigned);
+        lifted->getType() == nst)
+        return lifted;
     // `return null` lowered to a null pointer → the {i8 0, T 0} null constant.
     if (v->getType()->isPointerTy() && llvm::isa<llvm::ConstantPointerNull>(v))
         return nullableValueNull(nv);

@@ -16710,11 +16710,11 @@ void Emitter::fitUserOperatorArgs(
             if (carrier) args[i] = nullablePrimValue(v);
             continue;
         }
-        // §5.1 "For any type T, T implicitly converts to T?": a bare value (or
-        // the `null` literal) at a `T?` formal becomes the `{i8, T}` carrier.
-        // A no-op when the argument already is the carrier.
-        if (isNullableValueTy(pt))
-            args[i] = wrapArgForNullableValueFormal(v, pt);
+        // §5.1 "Nullable conversions": a bare value, an `S?` or the `null`
+        // literal at a `T?` formal becomes the `{i8, T}` carrier. A no-op when
+        // the argument already is the carrier.
+        args[i] = coerceReturnToNullableValue(
+            v, pt, typeRefIsUnsigned(resolveTypeParamRef(t)));
     }
 }
 

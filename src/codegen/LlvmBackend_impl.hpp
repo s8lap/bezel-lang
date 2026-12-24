@@ -25434,9 +25434,9 @@ private:
     // to a differently-typed `T?` formal (#5046 itself). Defaults to `false`
     // (signed) for a caller with no source expression to ask, exactly the
     // posture `coerceNumericToType`'s two-argument overload documents; a
-    // caller that DOES have the argument's source expression (currently
-    // `emitGenericSpecialization` / `emitInlineGenericMethod`, both threading
-    // it from `emitMethodCall`'s own `argExprs`) must pass the real value —
+    // caller that knows the argument's source expression or its type must pass
+    // the real value (`emitVirtualGenericDispatch` knows neither: its caller,
+    // `emitMethodCall`, has converted the arguments by then) —
     // `uint? -> long?` at a generic `T?` formal sign-extending a value like
     // 3000000000 into a negative `long` is silent wrong code, not merely an
     // uncovered shape.

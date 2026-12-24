@@ -11668,6 +11668,10 @@ llvm::Value* Emitter::tryLowerTcsCall(const ast::CallExpr& call) {
         !call.args.empty() && call.args[0].value) {
         llvm::Value* val = lowerExpr(*call.args[0].value);
         if (!val) return nullptr;
+        // The task's result slot holds a T (§5.1).
+        if (!recvTy->genericArgs.empty())
+            val = convertToDeclaredType(val, recvTy->genericArgs[0],
+                                        call.args[0].value.get());
         llvm::Type* valTy = val->getType();
         // §30.3 / §28.9 (v0.362): a `TaskCompletionSource<string>` — the inner
         // task's result slot takes a reference of its OWN (the runtime's

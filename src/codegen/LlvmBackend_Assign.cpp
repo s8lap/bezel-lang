@@ -5032,6 +5032,10 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     if (!recvDecl) return false;
     auto* ps = selectIndexer(recvDecl, ix);  // per §23.4 (#1172)
     if (!ps) return false;
+    // The value is converted to the indexer's type by its own signedness
+    // (§5.1). The arms below only fit the result to the setter's parameter.
+    if (valueExpr)
+        val = convertToDeclaredType(val, ctx_.exprType(ix), valueExpr);
     // fix #9264 (§5.1 / §23.4 / §27.3, v0.359): the SETTER twin of
     // lowerIndexerGet's `lowerIndexArg` — the METHOD path's own adapter
     // (`buildOrderedArgs`) applied to the INDEX path. See
@@ -7262,14 +7266,13 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
         // fix #3924 (§6.6/§7.11/§17.6, v0.288): `d[k] += m` for a §7.4-narrowed
         // nullable local/parameter `m` — sema now admits it (#3830), but `rhs`
         // above is still lowered from `m`'s declared `{i8, T}` storage. Unwrap
-        // BEFORE the overload lookup / `coerceNumericToType` below, mirroring
+        // BEFORE the `coerceNumericToType` below, mirroring
         // the local/field/static call site's #3924 fix in LlvmBackend_Stmts.cpp
         // (this dict path calls bare `emitCompoundOp`, not the already-fixed
         // `emitCompoundOpTyped`, so it needs its own copy of the unwrap). A
-        // no-op when `as.value`'s declared type is not a nullable primitive —
-        // in particular for a Named-type RHS the overload lookup just below
-        // resolves on its own terms.
-        rhs = unwrapNarrowedNullableOperand(rhs, as.value.get());
+        // no-op when `as.value`'s declared type is not a nullable primitive. A
+        // user operator may take the `T?` itself (fitUserOperatorArgs), so the
+        // overload lookup comes first.
         // fix #626 / §25.1: if the VALUE element type has a user-defined
         // `static operator <op>` (two params), dispatch to it and write back —
         // mirrors the #610 overload check in lowerStmt.  emitCompoundOp cannot
@@ -7305,6 +7308,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
                 return lowerCollectionIndexerSet(*ix, res, /*valueExpr=*/nullptr);
             }
         }
+        rhs = unwrapNarrowedNullableOperand(rhs, as.value.get());
         // Determine the value LLVM type to compute newVal in the right type.
         const sema::TypeRef* valTy =
             (recvTy && recvTy->genericArgs.size() > 1) ? recvTy->genericArgs[1]
@@ -7448,8 +7452,8 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
     // comment above. This Array<T> branch calls bare `emitCompoundOp` too
     // (measured: `a[0] += m` for a narrowed `int?` local IR-verifier-aborted
     // identically to the local/field/static shape, "Call parameter type does
-    // not match function signature!"), so it needs the same unwrap.
-    rhs = unwrapNarrowedNullableOperand(rhs, as.value.get());
+    // not match function signature!"), so it needs the same unwrap, in the
+    // built-in branch below.
     std::string op(as.op);
     if (!op.empty() && op.back() == '=') op.pop_back();
 
@@ -7492,6 +7496,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
 
     // Non-overload path: compute the new value with the built-in operator.
     if (!newVal) {
+        rhs = unwrapNarrowedNullableOperand(rhs, as.value.get());
         // fix #8245 (stdlib §2.5, v0.355; §6.6): the operands' SEMA types
         // travel with the operands, so `emitCompoundOp`'s DateTime / TimeSpan
         // arm can apply stdlib §2.5's tick-domain check to a `DateTime`
@@ -11646,6 +11651,10 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
                                         LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     const ast::PropertyAccessor* setter = computedSetterOf(target);
     if (!setter || !v) return false;
+    // §5.1: the setter's body is inlined, and reads `value` at the type declared
+    // for the property.
+    if (valueExpr)
+        v = convertToDeclaredType(v, ctx_.exprType(target), valueExpr);
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(target));
     auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
     // fix #2568 (§23.3/§28.9/§4.6, v0.236): the LOCAL non-virtual computed-
@@ -12207,6 +12216,9 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
     // literal to the all-zero form. Both are no-ops when `v` is already the
     // slot type, so the callers that arrive with a tagged value (the §22.3
     // `ref`/`out` write-back, #2862's compound path) are unaffected.
+    // The signedness is the value's own, not the property's (§5.1). A write-back
+    // passes no expression and arrives in the slot type.
+    if (valueExpr) v = convertToDeclaredType(v, ctx_.exprType(target), valueExpr);
     v = coerceInitializerToSlot(v, valTy, isUnsignedTargetExpr(target));
     v = coerceToNullableSlot(valTy, v);
     // fix #2500 (§8.6/§23.3/§28.9, v0.236): for an Object/interface property
@@ -12348,9 +12360,7 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
         // accessor call uses in this module.
         llvm::Value* recv = currentThis_;
         if (!recv) return false;
-        llvm::Type* valTy = fn->getFunctionType()->getParamType(1);
-        v = coerceInitializerToSlot(v, valTy, isUnsignedTargetExpr(target));
-        v = coerceToNullableSlot(valTy, v);
+        v = convertToDeclaredType(v, ctx_.exprType(target), &value);
         v = boxForTarget(v, ctx_.exprType(target), &value);
         builder_.CreateCall(fn->getFunctionType(), fn, {recv, v});
         emitPendingCheck();
@@ -20171,48 +20181,6 @@ bool Emitter::fillOmittedParamDefaults(
         std::vector<llvm::Value*>& ordered,
         std::vector<const ast::Expr*>* orderedExprs,
         const sema::ConstructorSymbol* importedCtor) {
-    // fix #4967 (§5.1 "Nullable conversions", v0.307): the `S? → T?` lifted
-    // widening at a CALL ARGUMENT. §5.1: "The two rules compose through at
-    // most one `?` on each side", so an `int?` argument binds a `long?`
-    // formal (and `float?` a `double?` one). The argument is already the
-    // tagged `{i8, S}` struct, so neither the exact-payload wrap nor the
-    // #4922 widen-then-wrap applied, and it reached the call as `{i8, i32}`
-    // against `{i8, i64}` — IR verification failure. Rebuild the struct with
-    // the payload WIDENED and the hasValue tag kept, as lowerLocalDecl does
-    // (#840). `coerceNumericToType` is §5.1's widening direction only, so no
-    // narrowing pair is produced; nullptr for any shape not covered (a
-    // non-`{i8, numeric}` source or formal, or a pair §5.1 does not widen).
-    // A lambda, not a member, to keep LlvmBackend_impl.hpp (160 includers)
-    // untouched; buildOrderedArgs below carries the same body — keep the two
-    // in step.
-    auto widenNullableArgPayload = [this](llvm::Value* v,
-                                          llvm::StructType* expectedSt,
-                                          const ast::Expr* srcExpr)
-        -> llvm::Value* {
-        auto* vSt = v ? llvm::dyn_cast<llvm::StructType>(v->getType())
-                      : nullptr;
-        auto numeric = [](llvm::Type* t) {
-            return (t->isIntegerTy() && !t->isIntegerTy(1)) ||
-                   t->isFloatingPointTy();
-        };
-        if (!vSt || !expectedSt || vSt == expectedSt ||
-            vSt->getNumElements() != 2 ||
-            vSt->getElementType(0) != nullablePrimHasValTy() ||
-            expectedSt->getNumElements() != 2 ||
-            expectedSt->getElementType(0) != nullablePrimHasValTy() ||
-            !numeric(vSt->getElementType(1)) ||
-            !numeric(expectedSt->getElementType(1)))
-            return nullptr;
-        llvm::Type* dstPay = expectedSt->getElementType(1);
-        llvm::Value* conv = coerceNumericToType(
-            builder_.CreateExtractValue(v, {1u}, "arg.lift.in"), dstPay,
-            srcExpr && isUnsignedTargetExpr(*srcExpr));
-        if (conv->getType() != dstPay) return nullptr;
-        llvm::Value* res = builder_.CreateInsertValue(
-            llvm::UndefValue::get(expectedSt),
-            builder_.CreateExtractValue(v, {0u}, "arg.lift.has"), {0u});
-        return builder_.CreateInsertValue(res, conv, {1u});
-    };
     // §22.5: a default-value expression may reference an EARLIER parameter
     // (e.g. `M(a, b := a + 1)`). At the call site the earlier parameters are
     // already lowered into `ordered[k]` (k < j). To make a reference to such a
@@ -20474,36 +20442,11 @@ bool Emitter::fillOmittedParamDefaults(
                     sema::TypeRef* formalTy =
                         ctx_.resolvedType(*params[j].type);
                     if (isNullableValueTy(formalTy)) {
-                        auto* expectedSt = nullableValueStructTy(formalTy);
-                        if (ordered[j]->getType() != expectedSt) {
-                            if (ordered[j]->getType()->isPointerTy() &&
-                                llvm::isa<llvm::ConstantPointerNull>(
-                                    ordered[j])) {
-                                ordered[j] = nullableValueNull(formalTy);
-                            } else if (ordered[j]->getType() ==
-                                       expectedSt->getElementType(1)) {
-                                ordered[j] =
-                                    wrapNullableValue(formalTy, ordered[j]);
-                            } else if (llvm::Value* lifted =
-                                           widenNullableArgPayload(
-                                               ordered[j], expectedSt, dv)) {
-                                // fix #4967 (§5.1 `S? → T?`, v0.307): the
-                                // omitted-default twin — `b: long? := a` with
-                                // an earlier `a: int?` formal (§22.5).
-                                ordered[j] = lifted;
-                            } else if (ordered[j]->getType()->isIntegerTy() ||
-                                       ordered[j]->getType()
-                                           ->isFloatingPointTy()) {
-                                // fix #4922 (§5.1 `S → T → T?`, v0.307): the
-                                // omitted-default twin of the explicit-arg
-                                // widen-then-wrap in buildOrderedArgs —
-                                // `c: long? := 7` lowers its default at i32.
-                                ordered[j] = coerceReturnToNullableValue(
-                                    ordered[j], formalTy,
-                                    isUnsignedTargetExpr(*dv),
-                                    /*sourceIsNullableRef=*/false, dv);
-                            }
-                        }
+                        // An earlier formal may be the default (`b: long? := a`,
+                        // §22.5), so `S? → T?` applies here too (#4967).
+                        ordered[j] = coerceReturnToNullableValue(
+                            ordered[j], formalTy, isUnsignedTargetExpr(*dv),
+                            /*sourceIsNullableRef=*/false, dv);
                     } else {
                         // fix #7792 (stdlib §7.4, v0.355): the omitted-default
                         // twin of the explicit-argument `TextWriter?` wrap.
@@ -20721,36 +20664,6 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                       bool nullTransferredOwned,
                       std::vector<AccessorRefArg>* accessorRefArgs,
                       const sema::ConstructorSymbol* importedCtor) {
-    // fix #4967 (§5.1 `S? → T?`, v0.307): the same lifted widening as the
-    // identically-named lambda in fillOmittedParamDefaults above — see there.
-    auto widenNullableArgPayload = [this](llvm::Value* v,
-                                          llvm::StructType* expectedSt,
-                                          const ast::Expr* srcExpr)
-        -> llvm::Value* {
-        auto* vSt = v ? llvm::dyn_cast<llvm::StructType>(v->getType())
-                      : nullptr;
-        auto numeric = [](llvm::Type* t) {
-            return (t->isIntegerTy() && !t->isIntegerTy(1)) ||
-                   t->isFloatingPointTy();
-        };
-        if (!vSt || !expectedSt || vSt == expectedSt ||
-            vSt->getNumElements() != 2 ||
-            vSt->getElementType(0) != nullablePrimHasValTy() ||
-            expectedSt->getNumElements() != 2 ||
-            expectedSt->getElementType(0) != nullablePrimHasValTy() ||
-            !numeric(vSt->getElementType(1)) ||
-            !numeric(expectedSt->getElementType(1)))
-            return nullptr;
-        llvm::Type* dstPay = expectedSt->getElementType(1);
-        llvm::Value* conv = coerceNumericToType(
-            builder_.CreateExtractValue(v, {1u}, "arg.lift.in"), dstPay,
-            srcExpr && isUnsignedTargetExpr(*srcExpr));
-        if (conv->getType() != dstPay) return nullptr;
-        llvm::Value* res = builder_.CreateInsertValue(
-            llvm::UndefValue::get(expectedSt),
-            builder_.CreateExtractValue(v, {0u}, "arg.lift.has"), {0u});
-        return builder_.CreateInsertValue(res, conv, {1u});
-    };
     std::vector<llvm::Value*> ordered(params.size(), nullptr);
     // issue #421 / #410: parallel source expression per parameter position, so
     // the caller can recover each argument's signedness for numeric widening.
@@ -21686,43 +21599,10 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
             // the carrier. The imported-call twins skip a by-ref formal too.
             if (!isByRefMod(params[idx].modifier) &&
                 isNullableValueTy(formalTy)) {
-                auto* expectedSt = nullableValueStructTy(formalTy);
-                if (v->getType() != expectedSt) {
-                    if (v->getType()->isPointerTy() &&
-                        llvm::isa<llvm::ConstantPointerNull>(v)) {
-                        v = nullableValueNull(formalTy);
-                    } else if (v->getType() == expectedSt->getElementType(1)) {
-                        v = wrapNullableValue(formalTy, v);
-                    } else if (llvm::Value* lifted = widenNullableArgPayload(
-                                   v, expectedSt, a.value.get())) {
-                        // fix #4967 (§5.1 "Nullable conversions", v0.307):
-                        // `S?` → `T?` — an `int?` argument at a `long?` formal
-                        // arrives as `{i8, i32}`; see widenNullableArgPayload.
-                        v = lifted;
-                    } else if (v->getType()->isIntegerTy() ||
-                               v->getType()->isFloatingPointTy()) {
-                        // fix #4922 (§5.1 "Nullable conversions", v0.307):
-                        // `S` converts to `T?` via `S → T → T?`, so an `int`
-                        // argument at a `long?` formal must first widen to the
-                        // payload and THEN wrap. Only the exact-payload case
-                        // wrapped here, so the bare value escaped: the call
-                        // site's per-arg `coerceExprValueToSlot` widened it to
-                        // i64 but never wraps (`call @F(i64 5)` against
-                        // `{i8, i64}` — IR verify failure), and a `new` took
-                        // the inline-ctor path on the type mismatch, bound the
-                        // formal in a scalar slot, and `a ?? -1` then ran
-                        // `extractvalue` on an i64 — a bezelc SEGFAULT.
-                        // `coerceReturnToNullableValue` is the existing
-                        // widen-then-wrap for exactly this composition (#843,
-                        // sema-gated narrowing per #2925), as #4904 uses at a
-                        // ctor-chain argument; it leaves `v` unchanged for a
-                        // pair §5.1 does not cover.
-                        v = coerceReturnToNullableValue(
-                            v, formalTy,
-                            a.value ? isUnsignedTargetExpr(*a.value) : false,
-                            /*sourceIsNullableRef=*/false, a.value.get());
-                    }
-                }
+                // `T`, `S`, `S?` and `null` at a `T?` formal (§5.1).
+                v = coerceReturnToNullableValue(
+                    v, formalTy, a.value && isUnsignedTargetExpr(*a.value),
+                    /*sourceIsNullableRef=*/false, a.value.get());
             } else if (formalTy && formalTy->nullable &&
                        isBuiltinTextWriterTypeRef(formalTy)) {
                 // fix #7792 (stdlib §7.4, v0.355): see the helper.

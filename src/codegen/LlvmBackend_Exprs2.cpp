@@ -16382,11 +16382,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             // / `resolveTypeParamRef`, both reading the ACTIVE
                             // `genericSubstSemaTy_`) now sees the concrete
                             // `double?` formal and lifts the payload
-                            // (`coerceNumericToType`) before re-wrapping —
-                            // exactly `wrapArgForNullableValueFormal`'s own
-                            // comment. `null` stays `null`; a same-type or
-                            // non-numeric (record/enum) payload is left
-                            // unchanged by that helper's `numeric()` guard.
+                            // (`liftNullableValueToSlot`). `null` stays `null`.
                             // `srcUnsigned` is threaded from `ctorArgExprs`
                             // (parallel to `args[1..]`, see the comment where
                             // it is built above) so an unsigned source (e.g.

@@ -28746,7 +28746,9 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             for (std::size_t ai = liftOff; ai < args.size(); ++ai) {
                 llvm::Value* a = args[ai];
                 if (!a || !(a->getType()->isIntegerTy() ||
-                            a->getType()->isFloatingPointTy()))
+                            a->getType()->isFloatingPointTy() ||
+                            // an `S?`
+                            slotPayloadTy(a->getType()) != a->getType()))
                     continue;
                 auto* ps = dynamic_cast<sema::ParameterSymbol*>(
                     ms->params[ai - liftOff]);
@@ -30557,58 +30559,9 @@ llvm::Value* Emitter::wrapArgForNullableValueFormal(llvm::Value* arg,
         return nullableValueNull(nvTy);
     if (arg->getType() == expectedSt->getElementType(1))
         return wrapNullableValue(nvTy, arg);
-    // fix #5046 (§5.1 "Nullable conversions", v0.307): `S?` -> `T?` LIFT at a
-    // generic `T?` FORMAL. §5.1: "S? implicitly converts to T? whenever S
-    // implicitly converts to T ... a present value converts by the underlying
-    // conversion, null converts to null" — so `Id<double>(a)` with
-    // `a: int?` and `Id<T>(x: T?): T? => x;` must compile: T is bound to
-    // `double` at this call, so the formal here (`nvTy`) is `double?`, but
-    // `arg` arrives as the CALLER's own `int?` — already the tagged
-    // `{i8, i32}` struct, not the bare `i32` payload the case above handles
-    // and not a null pointer. Neither prior case matches (the struct is
-    // neither `expectedSt` nor a bare payload), so `arg` fell through
-    // unwrapped: the specialized body's parameter (and its `T?` return) then
-    // disagreed with the call site's expected `{i8, double}`, and
-    // `verifyModule` rejected the PHI merging the two (measured: "PHI node
-    // operands are not the same type as the result!" over `Id<double>(a) ??
-    // -1.0`). Unwrap the payload, widen it per §5.1 (the same
-    // `coerceNumericToType` widening `coerceReturnToNullableValue` and the
-    // `buildOrderedArgs` / `fillOmittedParamDefaults` `S? -> T?` lift
-    // (#4967, LlvmBackend_Assign.cpp) use), and re-wrap with the hasValue tag
-    // carried through untouched — `null` stays `null`.
-    //
-    // `srcUnsigned` is the CALLER-supplied answer (see the parameter's own
-    // comment, LlvmBackend_impl.hpp): treating every source as signed here
-    // was a soundness bug, not merely a documented gap — `uint?` holding
-    // 3000000000 lifted to a `long?` formal would sign-extend the payload
-    // into a negative `long`, silent wrong code (caught in review before
-    // landing). Only a numeric pair is matched at all (a `record?`/`enum?`
-    // payload is left unchanged).
-    if (auto* vSt = llvm::dyn_cast<llvm::StructType>(arg->getType())) {
-        auto numeric = [](llvm::Type* t) {
-            return (t->isIntegerTy() && !t->isIntegerTy(1)) ||
-                   t->isFloatingPointTy();
-        };
-        if (vSt != expectedSt && vSt->getNumElements() == 2 &&
-            vSt->getElementType(0) == nullablePrimHasValTy() &&
-            expectedSt->getNumElements() == 2 &&
-            expectedSt->getElementType(0) == nullablePrimHasValTy() &&
-            numeric(vSt->getElementType(1)) &&
-            numeric(expectedSt->getElementType(1))) {
-            llvm::Type* dstPay = expectedSt->getElementType(1);
-            llvm::Value* conv = coerceNumericToType(
-                builder_.CreateExtractValue(arg, {1u}, "arg.lift.in"),
-                dstPay, srcUnsigned);
-            if (conv->getType() == dstPay) {
-                llvm::Value* res = builder_.CreateInsertValue(
-                    llvm::UndefValue::get(expectedSt),
-                    builder_.CreateExtractValue(arg, {0u}, "arg.lift.has"),
-                    {0u});
-                return builder_.CreateInsertValue(res, conv, {1u});
-            }
-        }
-    }
-    return arg;
+    // `S? → T?` (§5.1). The caller supplies the signedness of the source (see the
+    // parameter's comment, LlvmBackend_impl.hpp).
+    return liftNullableValueToSlot(arg, expectedSt, srcUnsigned);
 }
 
 // fix #7263 (§5.1 "Implicit conversions", v0.344): is `t` a CONCRETE NUMERIC

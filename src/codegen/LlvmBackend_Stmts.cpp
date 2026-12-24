@@ -3989,7 +3989,14 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // is unaffected: `elemTy` there is the tagged struct, so the RHS
                 // arrives already correctly shaped for `emitCompoundOp`'s
                 // existing line-370 nullable-VALUE-LEFT-OPERAND arm).
-                rhs = unwrapNarrowedNullableOperand(rhs, as->value.get());
+                std::string op(as->op);
+                if (!op.empty() && op.back() == '=') op.pop_back();
+                sema::MethodSymbol* opMethod = findCompoundOperatorOverload(
+                    op, ctx_.exprType(*as->target), ctx_.exprType(*as->value),
+                    ctx_.stmtOperatorSymbol(*as));
+                // A user operator may take the `T?` itself (fitUserOperatorArgs).
+                if (!opMethod)
+                    rhs = unwrapNarrowedNullableOperand(rhs, as->value.get());
                 // fix #4682 (§22.16 / §6.6, v0.307): the §22.16 AUTO-PROPERTY
                 // setter boundaries for a COMPOUND store `obj.P OP= v`.
                 //
@@ -4041,11 +4048,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     if (invCls4682 && !terminatorOrNull(builder_.GetInsertBlock()))
                         emitInvariantCheck(invRecv4646, invCls4682);
                 };
-                std::string op(as->op);
-                if (!op.empty() && op.back() == '=') op.pop_back();
-                sema::MethodSymbol* opMethod = findCompoundOperatorOverload(
-                    op, ctx_.exprType(*as->target), ctx_.exprType(*as->value),
-                    ctx_.stmtOperatorSymbol(*as));
                 if (opMethod) {
                     // §25.1 / §25.2: dispatch to the user-defined binary
                     // operator with args in source order {target, value} (the
@@ -4068,7 +4070,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         opMethod, args, /*baseQualified=*/false);
                     if (res && tgtTy6831 && isNullableValueTy(tgtTy6831) &&
                         res->getType() != elemTy)
-                        res = wrapArgForNullableValueFormal(res, tgtTy6831);
+                        res = coerceReturnToNullableValue(
+                            res, tgtTy6831,
+                            typeRefIsUnsigned(resolveTypeParamRef(
+                                sema::methodReturnResolvedType(*opMethod, ctx_))));
                     if (res) {
                         // §28.7 / §17.6 (#1831): a user-defined compound
                         // `target OP= value` (e.g. `_c += k` where
