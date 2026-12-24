@@ -280,3 +280,26 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
               kAlias}}),
         "");
 }
+
+// #11136: §2.8.2 — the same program in two modules has the same verdict.
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           owning_collection_of_an_imported_class_is_checked_spec_2_8_2) {
+    std::string bad;
+    for (const std::string call : {"c.L.Dispose();", "c.L?.Dispose();"}) {
+        const auto r = runAotModulesChecked(
+            {ModuleSource{"Lib", "module Lib; " + kLibrary},
+             ModuleSource{"App",
+                          "module App; import Lib; "
+                          "public class Program "
+                          "  public static method Main(): int "
+                          "    using var c := new C(); " +
+                              call +
+                              "    return 0; "
+                              "  end Main; "
+                              "end Program;"}},
+            "App");
+        if (const auto why = whyNotRefused(r, kCollection); !why.empty())
+            bad += call + " -> " + why + "; ";
+    }
+    BEZEL_EXPECT_EQ(shown(bad), "");
+}

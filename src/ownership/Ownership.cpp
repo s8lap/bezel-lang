@@ -15088,7 +15088,6 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
     if (const sema::TypeRef* rt = ctx_.exprType(recv);
         rt && rt->kind == sema::TypeRef::Kind::Named &&
         isOwningCollectionNameHead(rt->headName())) {
-        if (!rt->astNode) return;
         if (exprIsFieldDisposableHere(recv)) {
             // The lowering does not clear the slot behind `?.`, so the object
             // that holds the field would dispose the collection again.
