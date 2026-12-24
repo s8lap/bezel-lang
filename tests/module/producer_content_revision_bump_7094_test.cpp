@@ -163,9 +163,10 @@ const char* kLocalSrc =
 // text of a constant carries more (xmod_constant_text). 12 -> 13: a member records
 // its getter's visibility, and the abstract short form a setter (#11266, §12.1).
 // 13 -> 14: the itmap keys of the event faces have another name (#11309).
+// 14 -> 15: a class names the record of its type for the type tests (#10987, §12.7).
 // The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 14)";
+const char* kStampMismatchPair = "(got 3, expected 15)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

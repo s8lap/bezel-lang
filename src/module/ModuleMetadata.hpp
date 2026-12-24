@@ -413,7 +413,12 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // 13 -> 14 (§14.2, §11.2, §2.8.3 rule 3, v0.377): the itmap keys of the event faces
 // have another name. A `Subscribe` through the interface into a library built
 // before would not find the table of the class.
-inline constexpr std::uint32_t kProducerContentRevision = 14;
+//
+// 14 -> 15 (§12.7, §12.9, §2.8.3 rule 4, v0.377): the dispatch table of a class
+// names the record of its type, by which a type test decides whether the type
+// converts to an instantiation of an interface. A value whose class an older
+// compiler built has none, and such a test would answer false for it.
+inline constexpr std::uint32_t kProducerContentRevision = 15;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
