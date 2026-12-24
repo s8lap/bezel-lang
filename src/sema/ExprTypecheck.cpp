@@ -10,6 +10,7 @@
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/GroupingElem.hpp"  // fix #8542: the ONE IGrouping element-type recognizer (stdlib §5) — shared with `ExprTypecheck_Calls.cpp`'s LINQ sites
 #include "sema/ForElem.hpp"  // fix #10017: forInElementType — the ONE `for` element-type recognizer (§21.4), shared with codegen's annotation conversion
+#include "sema/FfiBufferTypes.hpp"  // fix #8069: ffiBufferHead / isFfiBufferType — the ONE FFI-boundary-buffer head reader (§32.5 / §32.6, v0.376)
 #include "sema/LinqStdlibOverloads.hpp"  // fix #3726: shared stdlib §5 LINQ overload table (name + arity + where) — exported from this TU so `ExprTypecheck_Calls.cpp`'s arity gate (#3726) can consult the SAME source of truth
 
 #include <algorithm>
@@ -11892,6 +11893,122 @@ void ExprTC::checkAssignable(
             "only from `typeof(T)` (§17.10) or `GetType()` (§8.2), so only a "
             "`Type` value, or `null` for `Type?` (§7), is assignable to it");
         return;
+    }
+    // fix #8069 (§32.5 / §32.6 / §5.1, v0.376): an FFI-boundary BUFFER
+    // TARGET admits only its own head.
+    //
+    // §32.6: "CString, WString, and RawBytes are FFI-boundary types. They
+    // cannot be constructed or manipulated directly in ordinary Bezel code;
+    // the standard library provides explicit conversion functions." §5.1's
+    // implicit-conversion table is CLOSED and lists no row from `string` (or
+    // from any other type) to one of them, and §32.5 names the honest
+    // boundary spelling: "Not allowed: Bezel `string` (use `CString` or
+    // `WString`)".  The standard library's explicit conversions live in
+    // stdlib §10.1 (`CString.From`), stdlib §10.2 (`WString.From`) and
+    // stdlib §10.3 (`RawBytes.From`).
+    //
+    // THE DEFECT. An FFI-boundary class has no user `TypeDecl`, so its
+    // TypeRef carries NO declaration (§32.5's list, TypeResolution_Names.cpp)
+    // and every DECLARATION-KEYED arm of this function skips the pair: the
+    // Named↔Named block below requires both declarations, and the
+    // declaration-less arms each name their own head. So the pair reached
+    // the catch-all accept — no §5.1 question was ever asked of it.
+    //
+    // MEASURED on the base (r49 staging tip 8872d9a69):
+    //
+    //   var x: CString := "hello world";  -> COMPILES; `x.Length` printed 3
+    //       (the string's bytes were never copied — a BROKEN CString, a
+    //       SILENT WRONG VALUE);
+    //   var x: CString := 5;              -> COMPILES; codegen then ABORTED
+    //       with "IR verification failed" (no §5.1 diagnostic at all);
+    //   var f: (CString) -> int := lambda(c) => c.Length;  f("hello");
+    //       -> COMPILES; printed 3 (the same broken marshalling through a
+    //       call through a function value).
+    //
+    // THE RULE, and what stays admitted. A target that names an FFI-boundary
+    // buffer admits:
+    //
+    //   * a value of the SAME head — identity, and §5.1's nullable
+    //     conversion (`CString` → `CString?`); and
+    //   * `null`, at a NULLABLE target (§5.1's "Nullable conversions").
+    //
+    // Everything else is refused: a Bezel `string`, a `string?`, an `int`, a
+    // built-in class, a user class, a DIFFERENT FFI-boundary buffer
+    // (`WString` at a `CString` target) — every one of them is a type §5.1's
+    // closed table does not convert to an FFI-boundary buffer.
+    //
+    // The arm sits ABOVE the `Object`-source arm below, which leaves a
+    // declaration-less built-in CLASS target on its permissive path (that
+    // arm's own note: "a built-in class that is not an exception … is left
+    // permissive"), so `null` → `CString?` is admitted by the arm's own
+    // `null`-source rule rather than by that permissive path — and an
+    // `Object` source is refused here instead of by that permissive path.
+    {
+        const std::string_view toHead = sema::ffiBufferHead(to);
+        if (!toHead.empty() && common::isFfiBufferBuiltinName(toHead)) {
+            const std::string_view fromHead = sema::ffiBufferHead(from);
+            // The SOURCE is the SAME head: identity (and §5.1's nullable lift).
+            // Everything else is refused by this arm.
+            if (fromHead != toHead) {
+                // The SOURCE is NOT this head: a Bezel `string`, a `string?`,
+                // an `int`, a built-in class, a user class — or a DIFFERENT
+                // FFI-boundary buffer (`WString` at a `CString` target).
+                //
+                // `null` → `CString?` is §5.1's nullable conversion; `null`
+                // → `CString` (non-nullable) is the §7 drop, which the
+                // ordinary nullable rules below report — so this arm leaves
+                // that case to them.
+                const bool nullSource =
+                    fromExpr
+                        ? dynamic_cast<const ast::NullLiteralExpr*>(fromExpr) !=
+                              nullptr
+                        : (from->kind == TypeRef::Kind::Primitive &&
+                           from->primitive == PrimitiveType::Object &&
+                           from->nullable);
+                if (nullSource) {
+                    // `null` → `CString?` is §5.1's nullable conversion;
+                    // `null` → `CString` (non-nullable) is the §7 drop, which
+                    // the ordinary nullable rules below report — so this arm
+                    // leaves that case to them.
+                    if (to->nullable) return;
+                } else {
+                    // A TYPE-PARAMETER source defers to the instantiation
+                    // (§14.1) — the house's fail-open for a generic body, the
+                    // same one the §8.7 `IDisposable` arm below takes.
+                    if (refMentionsTypeVariable(from) ||
+                        (freeTypeParamNames &&
+                         freeTypeParamNames->count(from->headName())))
+                        return;
+                    const char* conversion =
+                        sema::ffiBufferConversionSpelling(toHead);
+                    std::string reason =
+                        std::string("`") + std::string(toHead) +
+                        "` is an FFI-boundary type (§32.6): the standard library "
+                        "builds one only through its explicit conversion "
+                        "functions";
+                    if (conversion && *conversion) {
+                        reason += std::string(" (`") + conversion + "`)";
+                    }
+                    reason +=
+                        ", and §5.1's implicit-conversion table is closed and "
+                        "lists no row to it — convert explicitly";
+                    if (toHead == "CString" || toHead == "WString") {
+                        reason +=
+                            "; at the FFI boundary a Bezel `string` is not "
+                            "admitted (§32.5)";
+                    }
+                    ctx_.diagnostics().report(
+                        Severity::Error, loc,
+                        std::string("the ") + what + " has a type that is "
+                        "not implicitly convertible to the target type (§5.1): " +
+                        reason);
+                    return;
+                }
+            }
+            // The SOURCE is the SAME head: identity (and the §5.1 nullable
+            // lift) is admitted by the ordinary rules below — so this arm
+            // leaves them to them.
+        }
     }
     // fix #7554 (§8.7 / §5.1, v0.350; owner ruling, reading (A)): what
     // converts implicitly to the built-in `IDisposable` is decided by the

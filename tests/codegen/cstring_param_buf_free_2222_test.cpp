@@ -39,11 +39,17 @@ int runProgram(const std::string& src) {
 
 }  // namespace
 
-// §32.6 / #2222: a non-ASCII Bezel string passed to a CString extern
-// parameter does not leak the bz_string_to_utf8z buffer. 100 iterations of
-// strlen("AĀB") — without the fix LSan reports 100 leaked allocations
-// (~13 bytes each, totalling ~1300 bytes). With the fix each call's
-// marshalled UTF-8 buffer is released after strlen returns.
+// §32.6 / #2222: a non-ASCII Bezel string converted to a CString does not leak
+// the bz_string_to_utf8z buffer. 100 iterations of
+// strlen(CString.From("AĀB")) — without the fix LSan reports 100 leaked
+// allocations (~13 bytes each, totalling ~1300 bytes). With the fix each
+// call's marshalled UTF-8 buffer is released after strlen returns.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the EXPLICIT conversion
+// stdlib §10.1 names (`CString.From(s)`) — the compiler's implicit
+// `string` → `CString` marshalling is gone (§32.5 excludes the Bezel `string`
+// at the boundary, §32.6 makes the conversion explicit), so the buffer under
+// test is now the one `CString.From` allocates.
 BEZEL_TEST(cstring_param_buf_free_2222, nonascii_cstring_param_in_loop_freed_32_6) {
     const std::string src =
         "module M; "
@@ -52,7 +58,7 @@ BEZEL_TEST(cstring_param_buf_free_2222, nonascii_cstring_param_in_loop_freed_32_
         "  var s := \"A\\u0100B\"; "
         "  var total := 0; var i := 0; "
         "  while i < 100 do "
-        "    total := total + strlen(s); "
+        "    total := total + strlen(CString.From(s)); "
         "    i := i + 1; "
         "  end; "
         "  return total; "
@@ -67,6 +73,8 @@ BEZEL_TEST(cstring_param_buf_free_2222, nonascii_cstring_param_in_loop_freed_32_
 // handed over directly) — the post-call free is a no-op, no leak with or
 // without the fix. Pins that the slot-allocation/free path doesn't disturb
 // the existing width-1 fast path.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the explicit conversion, as above.
 BEZEL_TEST(cstring_param_buf_free_2222, ascii_cstring_param_in_loop_clean_32_6) {
     const std::string src =
         "module M; "
@@ -74,7 +82,7 @@ BEZEL_TEST(cstring_param_buf_free_2222, ascii_cstring_param_in_loop_clean_32_6) 
         "class C public static method Main(): int "
         "  var total := 0; var i := 0; "
         "  while i < 100 do "
-        "    total := total + strlen(\"abc\"); "
+        "    total := total + strlen(CString.From(\"abc\")); "
         "    i := i + 1; "
         "  end; "
         "  if total = 300 then return 1; end; "
@@ -87,13 +95,15 @@ BEZEL_TEST(cstring_param_buf_free_2222, ascii_cstring_param_in_loop_clean_32_6) 
 // doesn't leak. With the fix the marshalled buffer is freed after the
 // single call; without the fix a single buffer is leaked. Pin: exit code
 // 4 (strlen("AĀB") = 4).
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the explicit conversion, as above.
 BEZEL_TEST(cstring_param_buf_free_2222, single_nonascii_cstring_param_freed_32_6) {
     const std::string src =
         "module M; "
         "extern \"c\" public method strlen(s: CString): int; end; "
         "class C public static method Main(): int "
         "  var s := \"A\\u0100B\"; "
-        "  return strlen(s); "
+        "  return strlen(CString.From(s)); "
         "end Main; end C;";
     BEZEL_EXPECT_EQ(runProgram(src), 4);
 }
@@ -104,7 +114,8 @@ BEZEL_TEST(cstring_param_buf_free_2222, single_nonascii_cstring_param_freed_32_6
 // bytes indirect, including the null terminator). The #2222 fix closed the
 // bz_string_to_utf8z buffer leak (the non-ASCII marshalled buffer) but left
 // behind a different leak in the ASCII + concat case: the StringEscapeWalker
-// conservatively marked the `var s := "abc"; s := s + "x" 100x; strlen(s);`
+// conservatively marked the `var s := "abc"; s := s + "x" 100x;
+// strlen(CString.From(s));`
 // local as ESCAPED at the FFI call (the pre-fix walker key only on a
 // compiled MethodSymbol and treats every other callee as escaped), so the
 // scope-end release of `s` never armed and the FINAL concat result leaked
@@ -124,7 +135,7 @@ BEZEL_TEST(cstring_param_buf_free_2222, ascii_concat_then_ffi_scope_end_release)
         "    s := s + \"x\"; "
         "    i := i + 1; "
         "  end; "
-        "  return strlen(s); "
+        "  return strlen(CString.From(s)); "
         "end Main; end C;";
     // s.Length == 103 (post-loop), strlen("abc" + 100*"x") == 103. ran==false
     // → -999 means ASan/LSan detected a leak and the binary exited non-clean.
@@ -133,7 +144,8 @@ BEZEL_TEST(cstring_param_buf_free_2222, ascii_concat_then_ffi_scope_end_release)
 
 // #2222 residue / plain read of a string local at an FFI call from a
 // non-function-body scope (a `do` block) — same walker fix admits the
-// `do strlen(s); end` shape without leaking the final concat. Also runs
+// `do strlen(CString.From(s)); end` shape without leaking the final concat.
+// Also runs
 // the FFI at non-ASCII widths with no concat, the analogous ASCII+FFI
 // without concat (already clean as a control), and a chained-FFI case
 // (multiple borrows in sequence stay non-escaping). Each pre-fix would
@@ -145,7 +157,7 @@ BEZEL_TEST(cstring_param_buf_free_2222, ffi_borrow_in_do_block_no_concat_clean) 
         "extern \"c\" public method strlen(s: CString): int; end; "
         "class C public static method Main(): int "
         "  var s := \"abc\"; "
-        "  do var n := strlen(s); end; "
+        "  do var n := strlen(CString.From(s)); end; "
         "  return s.Length; "
         "end Main; end C;";
     BEZEL_EXPECT_EQ(runProgram(src), 3);

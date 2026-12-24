@@ -207,15 +207,20 @@ BEZEL_TEST(codegen_ffi_types, nullable_cstring_resolve_32_1) {
     BEZEL_EXPECT_EQ(r.exitCode, 2);
 }
 
-// §32.5 / §32.6: a Bezel `string` argument marshals to a `CString` (char*)
+// §32.5 / §32.6: a CString argument marshals to libc atoi (char*)
 // parameter end-to-end. libc atoi("42") parses the null-terminated UTF-8 data
 // pointer of the bz_string and returns 42, observable as the JIT exit code.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the EXPLICIT conversion
+// stdlib §10.1 names (`CString.From(s)`). A Bezel `string` is not admitted at
+// the boundary (§32.5) and §32.6 makes the conversion explicit — the
+// compiler's old implicit `string` → `CString` marshalling is gone.
 BEZEL_TEST(codegen_ffi_types, cstring_arg_marshals_to_libc_atoi_32_6) {
     auto r = runAot(
         "module M; "
         "extern \"c\" public method atoi(s: CString): int; end; "
         "class C public static method Main(): int "
-        "  return atoi(\"42\"); "
+        "  return atoi(CString.From(\"42\")); "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 42);
@@ -223,24 +228,28 @@ BEZEL_TEST(codegen_ffi_types, cstring_arg_marshals_to_libc_atoi_32_6) {
 
 // §32.5 / §32.6: a CString argument round-trips through libc puts, which
 // writes the string + newline to stdout — observable end-to-end output.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the explicit conversion, as above.
 BEZEL_TEST(codegen_ffi_types, cstring_arg_marshals_to_libc_puts_32_6) {
     std::string out = compileAndCapture(
         "module M; "
         "extern \"c\" public method puts(s: CString): int; end; "
         "class C public static method Main(): int "
-        "  _ := puts(\"hello-ffi\"); return 0; "
+        "  _ := puts(CString.From(\"hello-ffi\")); return 0; "
         "end Main; end C;");
     BEZEL_EXPECT_EQ(out, std::string("hello-ffi\n"));
 }
 
 // §32.5 / §32.6: a width-1 (pure-ASCII) string still marshals correctly through
-// the same path — strlen("ABC") = 3. Guards against the fast path regressing.
+// the same path — strlen(CString.From("ABC")) = 3. Guards against the fast path regressing.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the explicit conversion, as above.
 BEZEL_TEST(codegen_ffi_types, cstring_ascii_strlen_unchanged_32_6) {
     auto r = runAot(
         "module M; "
         "extern \"c\" public method strlen(s: CString): int; end; "
         "class C public static method Main(): int "
-        "  return strlen(\"ABC\"); "
+        "  return strlen(CString.From(\"ABC\")); "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 3);
@@ -250,12 +259,15 @@ BEZEL_TEST(codegen_ffi_types, cstring_ascii_strlen_unchanged_32_6) {
 // correct UTF-8 BYTES. "AĀB" → 0x41 0xC4 0x80 0x42 then puts' newline.
 // Without the re-encode, puts would emit only the leading 'A' before the
 // interior NUL. Observed end-to-end on stdout.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the explicit conversion, as above — and
+// `CString.From` is where the UTF-8 encoding happens now (stdlib §10.1).
 BEZEL_TEST(codegen_ffi_types, cstring_nonascii_puts_utf8_bytes_32_6) {
     std::string out = compileAndCapture(
         "module M; "
         "extern \"c\" public method puts(s: CString): int; end; "
         "class C public static method Main(): int "
-        "  _ := puts(\"A\\u0100B\"); return 0; "
+        "  _ := puts(CString.From(\"A\\u0100B\")); return 0; "
         "end Main; end C;");
     // 0x41 0xC4 0x80 0x42 + '\n'
     std::string expected;
@@ -944,12 +956,19 @@ BEZEL_TEST(codegen_ffi_types,
     BEZEL_EXPECT_EQ(r.exitCode, 41);
 }
 
-// FACE 1, the #2222 spelling — the buffer the compiler mints IMPLICITLY when a
-// Bezel `string` is passed to a `CString` parameter. Reaching it requires a
-// code point above 255: a width-1 string hands over its raw data pointer with no
-// allocation at all (the ASCII fast path), so only a width>1 string takes the
+// FACE 1, the #2222 spelling — the buffer the compiler mints when a Bezel
+// `string` is CONVERTED to a CString. Reaching it requires a code point above
+// 255: a width-1 string hands over its raw data pointer with no allocation at
+// all (the ASCII fast path), so only a width>1 string takes the
 // bz_string_to_utf8z branch that allocates. 'g' is 103; "gamma" is 5 bytes.
 // 64 x 5 = 320. Pre-fix: heap-use-after-free in strlen (r.ran false).
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the conversion is now the EXPLICIT one
+// stdlib §10.1 names (`CString.From(s)`) — a Bezel `string` is not admitted at
+// the boundary, so the compiler's implicit marshal buffer is gone. The
+// lifetime this row pins (the buffer outlives the ALIASING extern return, so
+// the outer strlen reads an intact string) is §28.3's, and it is now the
+// explicit conversion's buffer that has to outlive it.
 BEZEL_TEST(codegen_ffi_types,
            string_marshal_arg_temp_outlives_aliasing_extern_return_spec_28_3_2733) {
     auto r = runAotChecked(
@@ -962,7 +981,7 @@ BEZEL_TEST(codegen_ffi_types,
         "  var s: string := \"hi\\u65e5-2733-gamma\"; "
         "  var total := 0; var i := 0; "
         "  while i < 64 do "
-        "    total := total + strlen(strchr(s, 103)); "
+        "    total := total + strlen(strchr(CString.From(s), 103)); "
         "    i := i + 1; "
         "  end; "
         "  if total = 320 then return 32; end; "
@@ -1009,8 +1028,13 @@ BEZEL_TEST(codegen_ffi_types,
 }
 
 // FACE 2, the #2222 spelling — same throwing-later-argument shape over the
-// implicitly-minted marshal buffer (width>1 string, as above).
+// marshal buffer (width>1 string, as above).
 // Pre-fix: 5696 B leaked in 64 allocations.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the conversion is now the EXPLICIT one
+// stdlib §10.1 names (`CString.From(s)`) — the buffer under test is the one
+// the explicit conversion allocates, and §28.3's unwind-edge reclaim is what
+// has to fire when the LATER argument throws.
 BEZEL_TEST(codegen_ffi_types,
            string_marshal_arg_temp_reclaimed_when_later_arg_throws_spec_28_3_2733) {
     auto r = runAotChecked(
@@ -1025,7 +1049,7 @@ BEZEL_TEST(codegen_ffi_types,
         "    var caught := 0; var i := 0; "
         "    while i < 64 do "
         "      try "
-        "        var p := strchr(s, Boom()); "
+        "        var p := strchr(CString.From(s), Boom()); "
         "      catch "
         "        var e: Exception => caught := caught + 1; "
         "      end; "

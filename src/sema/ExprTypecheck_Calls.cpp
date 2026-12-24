@@ -21,6 +21,7 @@
 #include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTypeParam — §26.4's head argument
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 #include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
+#include "sema/FfiBufferTypes.hpp"  // fix #8069: isFfiBufferType — the ONE FFI-boundary-buffer head reader (§32.5 / §32.6, v0.376)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
 #include "sema/IfaceBound.hpp"  // fix #10112: the §14.2 bound a call's member was read at
@@ -20401,6 +20402,63 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
         // `scoped`/`NewExpr` add to `checkArgsAgainstParams`.
         if (xd->externDecl) {
             checkCallSiteInlineArrayArg(ctx_, xd->externDecl->params, ce.args);
+            // fix #8069 (§32.10 / §32.5 / §32.6 / §5.1, v0.376): §32.10's
+            // FIRST guarantee — "Arguments passed to an `extern` method are
+            // of the declared types" — is the compiler's own guarantee, and
+            // the `extern` CALL SITE is where it is kept. An extern callee
+            // is not a method callee, so `checkArgsAgainstParams` — the §5.1
+            // check every ordinary method call runs — is never reached for
+            // it, and NO argument was checked at all: the argument reached
+            // the boundary whatever its type.
+            //
+            // MEASURED on the base (r49 staging tip 8872d9a69):
+            //
+            //   strlen("hello")          -> COMPILES; prints 5
+            //   strlen(s) (s: string)    -> COMPILES; prints 5
+            //   strlen(s) (s: string?)   -> COMPILES; SEGFAULTS (exit 139)
+            //   strlen(5)                -> COMPILES; SEGFAULTS (exit 139)
+            //
+            // The check below asks the §5.1 question of the arguments at the
+            // FFI-BOUNDARY-BUFFER parameters — `CString` / `WString` /
+            // `RawBytes` and their nullable forms (§32.5's list). Those are
+            // the parameters whose declared type §32.6 makes constructible
+            // ONLY by the standard library's explicit conversion functions,
+            // and §5.1's closed table has no row to them, so a Bezel `string`
+            // (or any other type) at one of those parameters is not a
+            // conversion but a mismatch — §32.5's "Not allowed: Bezel
+            // `string` (use `CString` or `WString`)".
+            //
+            // The §5.1 question is asked by `checkAssignable` — the ONE
+            // conversion check every conversion site runs — so the local
+            // initializer, the field store, the return and the extern call
+            // site are decided by ONE rule, and none of them can disagree.
+            //
+            // SCOPE. Only the FFI-boundary-buffer parameters are asked. The
+            // other §32.10 gaps (a `string` at an `int` parameter, a `char`
+            // at an `int` parameter) are the SAME defect at OTHER parameter
+            // types, and are tracked separately; widening this arm to every
+            // extern parameter is that follow-up's own change.
+            //
+            // The `ref` / `out` boundary slots (§32.5's by-address rule) and
+            // a discarded argument are not conversions, so they are left to
+            // their own rules; the `env` slot carries no type at all.
+            for (std::size_t i = 0;
+                 i < xd->externDecl->params.size() && i < ce.args.size(); ++i) {
+                const ast::Param& fp = xd->externDecl->params[i];
+                if (!fp.type) continue;
+                TypeRef* pt = ctx_.resolvedType(*fp.type);
+                if (!pt || !sema::isFfiBufferType(pt)) continue;
+                const ast::CallArgument& a = ce.args[i];
+                if (!a.value || a.isDiscard) continue;
+                if (!a.modifier.empty()) continue;  // `ref` / `out` (§32.5)
+                TypeRef* at = ctx_.exprType(*a.value);
+                if (!at) continue;
+                checkAssignable(
+                    at, pt, a.value->span.begin,
+                    "argument " + std::to_string(i + 1) +
+                        " of the extern call",
+                    a.value.get());
+            }
             // fix #4671 / spec §32.8 (v0.307, line 9846): at a plain
             // (un-`env`-paired) function-typed extern parameter the
             // callback must be capture-free — a static method reference

@@ -167,8 +167,8 @@ BEZEL_TEST(dispose_stack_two_gaps_2754,
 // ===========================================================================
 // GAP (b) — FFI temp slot does not survive await suspension.
 //
-// An async method whose expression holds an FFI buffer (via the implicit
-// `string`→`CString` marshalling to a `CString`-param extern) AND an `await`
+// An async method whose expression holds an FFI buffer (via the EXPLICIT
+// `CString.From` conversion stdlib §10.1 names) AND an `await`
 // INSIDE the same full expression, so the K8 boundary that frees the FFI
 // buffer fires AFTER the resume. `Task.Delay(1)` forces a real cross-thread
 // resume so a non-heap-spilled slot reads as garbage on the worker's fresh
@@ -178,13 +178,19 @@ BEZEL_TEST(dispose_stack_two_gaps_2754,
 // Spec §28.3 K8 boundary + §30.13 cross-thread resume + §32.5/§32.6 FFI
 // marshalling, all v0.282.
 //
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the EXPLICIT conversion
+// stdlib §10.1 names (`CString.From(s)`) — the compiler's implicit
+// `string` → `CString` marshalling is gone (§32.5 excludes the Bezel `string`
+// at the boundary, §32.6 makes the conversion explicit), so the buffer under
+// test is now the one `CString.From` allocates.
+//
 // FAIL-WITHOUT.  Pre-fix the slot's K8 boundary free reads from a stale stack
 // offset; LSan reports `Direct leak of N byte(s)` from `bz_string_to_utf8z`.
 // With the fix the slot is heap-spilled through the frame and the K8 free
 // reclaims the buffer exactly once.
 //
 // "Ā" is U+0100 (width=2 in a `bz.string`), which forces the
-// `bz_string_to_utf8z` arm of the marshalling code (an ASCII-width=1 string
+// `bz_string_to_utf8z` arm of the conversion code (an ASCII-width=1 string
 // never allocates a buffer). Without the alloc the K8 free is a no-op even
 // without the heap-spill.
 // ===========================================================================
@@ -199,7 +205,7 @@ BEZEL_TEST(dispose_stack_two_gaps_2754,
         "    return 99; "
         "  end Producer; "
         "  public static async method Main(): Task<int> "
-        "    return strlen(\"Ā\") + await Producer(); "
+        "    return strlen(CString.From(\"Ā\")) + await Producer(); "
         "  end Main; "
         "end C;");
     // "Ā" → UTF-8 2 bytes → strlen == 2; + Producer == 2 + 99 = 101.
@@ -218,7 +224,7 @@ BEZEL_TEST(dispose_stack_two_gaps_2754,
         "extern \"c\" public method strlen(s: CString): int; end; "
         "class C "
         "  public static method Main(): int "
-        "    return strlen(\"Ā\"); "
+        "    return strlen(CString.From(\"Ā\")); "
         "  end Main; "
         "end C;");
     BEZEL_EXPECT_TRUE(r.ran);

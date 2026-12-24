@@ -169,12 +169,16 @@ BEZEL_TEST(ffi_acceptance_32, function_type_return_declaration_compiles_32_5) {
 
 // §32.5: The unit type `()` is valid as a return type only, mapped to C void.
 // An extern method with no `:` clause produces a unit-returning method.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the EXPLICIT conversion
+// stdlib §10.1 names (`CString.From(s)`) — a Bezel `string` is not admitted
+// at the boundary (§32.5) and §32.6 makes the conversion explicit.
 BEZEL_TEST(ffi_acceptance_32, unit_return_type_32_5) {
     auto r = runAot(
         "module M; "
         "extern \"c\" public method puts(s: CString); end; "
         "class C public static method Main(): int "
-        "  puts(\"unit-return\"); "
+        "  puts(CString.From(\"unit-return\")); "
         "  return 0; "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
@@ -466,13 +470,17 @@ BEZEL_TEST(ffi_acceptance_32, wstring_rawbytes_declarations_32_5) {
 // §32.6: A width-2 string is re-encoded to UTF-8 when passed as CString.
 // strlen returns the correct UTF-8 byte count. "AĀB" = U+0041 U+0100 U+0042
 // = 0x41 0xC4 0x80 0x42 = 4 bytes.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the EXPLICIT conversion
+// stdlib §10.1 names (`CString.From(s)`) — and `CString.From` is where the
+// UTF-8 encoding happens now.
 BEZEL_TEST(ffi_acceptance_32, cstring_nonascii_reencoded_32_6) {
     auto r = runAot(
         "module M; "
         "extern \"c\" public method strlen(s: CString): int; end; "
         "class C public static method Main(): int "
         "  var s := \"A\\u0100B\"; "
-        "  return strlen(s); "
+        "  return strlen(CString.From(s)); "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
     // U+0100 = C4 80 in UTF-8; total = 4 bytes

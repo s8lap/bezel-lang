@@ -64,27 +64,36 @@ int compileAndRun496(const std::string& source) {
 // ---------------------------------------------------------------------------
 
 // CONTROL: a non-colliding extern (atoi) is unaffected.
-// atoi("9") == 9. Proves the FFI path still works for non-colliding names.
+// atoi(CString.From("9")) == 9. Proves the FFI path still works for
+// non-colliding names.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the EXPLICIT conversion
+// stdlib §10.1 names (`CString.From(s)`), not a Bezel `string` — §32.5
+// excludes the Bezel `string` at the boundary and §32.6 makes the conversion
+// explicit.
 BEZEL_TEST(codegen_ffi_496, control_atoi_non_colliding_jit) {
     // per §32 / CG26: non-colliding names must continue to work after the fix.
     auto r = runAot(
         "module M; "
         "extern \"c\" public method atoi(s: CString): int; end; "
         "class C public static method Main(): int "
-        "  return atoi(\"9\"); "
+        "  return atoi(CString.From(\"9\")); "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 9);
 }
 
 // CONTROL: strlen (another non-colliding name) still works.
+//
+// fix #8069 (§32.5 / §32.6, v0.376): the argument is the explicit conversion,
+// as in the atoi control above.
 BEZEL_TEST(codegen_ffi_496, control_strlen_non_colliding_jit) {
     // per §32 / CG26: non-colliding extern still resolves correctly.
     auto r = runAot(
         "module M; "
         "extern \"c\" public method strlen(s: CString): int; end; "
         "class C public static method Main(): int "
-        "  return strlen(\"hello\"); "
+        "  return strlen(CString.From(\"hello\")); "
         "end Main; end C;");
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 5);
