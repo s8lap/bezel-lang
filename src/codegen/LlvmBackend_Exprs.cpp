@@ -2140,15 +2140,9 @@ llvm::Value* Emitter::lowerFloatLiteralAtType(
             digits.push_back(c);
         }
         // Call the runtime parse function directly (declared at top of file).
-        uint32_t dec[4] = {0, 0, 0, 0};
-        bz_decimal_parse_cstr(digits.c_str(), dec, nullptr, nullptr);
-        llvm::StructType* dst = runtimeTypes_.decimalStructType();
-        return llvm::ConstantStruct::get(dst, {
-            llvm::ConstantInt::get(i32(), dec[0]),
-            llvm::ConstantInt::get(i32(), dec[1]),
-            llvm::ConstantInt::get(i32(), dec[2]),
-            llvm::ConstantInt::get(i32(), dec[3])
-        });
+        std::array<std::uint32_t, 4> dec{};
+        bz_decimal_parse_cstr(digits.c_str(), dec.data(), nullptr, nullptr);
+        return runtimeTypes_.decimalConstant(dec);
     }
     llvm::Type* fty = llvm::Type::getDoubleTy(llvm_);
     if (ty && ty->kind == sema::TypeRef::Kind::Primitive)
@@ -2170,153 +2164,38 @@ llvm::Value* Emitter::lowerFloatLiteralAtType(
     return llvm::ConstantFP::get(fty, v);
 }
 
-// fix #10589 (§15.4 / §5.1 / §22.5, v0.361): a COLLECTION-LITERAL ELEMENT
-// lowered against the TARGET element type.
+// §15.4 / §5.1 / §22.5: an element of a collection literal, for the element type
+// `elemTy`. The result is the PAYLOAD: `convertToDeclaredType` wraps it for a
+// nullable element.
 //
-// THE DEFECT. A collection literal has no standalone type (§15.4): it is
-// "well-typed only in a context that provides the target type". In the SAME
-// module, sema provides that context and records the element's type, so
-// `lowerExpr` reads it (`ctx_.exprType`) and lowers `5000000000L` at i64. An
-// IMPORTED default, by contrast, crosses the module boundary as TEXT and is
-// RE-PARSED by the module loader (`ModuleLoader::parseImportedDefaultExpression`
-// — a parse, with NO sema pass), so nothing types its elements: `lowerExpr`
-// falls back to its defaults (i32 for an integer literal, double for a float
-// one) and the element is TRUNCATED before the §5.1 conversion to the target
-// ever sees it: `Array<long> := [5000000000L]` read back 705032704 (the i32
-// truncation) where the same-module twin read 5000000000.
-//
-// THE RULE. For a re-parsed (untyped) literal this helper does what sema and
-// the same-module path do together: the literal is lowered at ITS OWN type,
-// and §5.1's implicit conversion then takes it to the target element type.
-// A LOCAL element is left alone: sema already typed it, and the same-module
-// path's own §5.1 conversion is the authority there (this helper is the
-// IMPORTED path's counterpart, not a replacement).
-//
-//   * The literal's OWN type is its suffix's (§4.2: `L` long, `U` uint,
-//     `UL`/`LU` ulong, unsuffixed `int`; §4.3: unsuffixed / `d` double, `f`
-//     float; §4.4: `m` decimal) — the same rule sema's literal arm applies.
-//
-//   * An INTEGER literal at an INTEGER target is lowered AT the target: §5.1's
-//     constant narrowing is value-based ("converts by value"), and §4.2's
-//     target-typed integer constant takes "that target's type", so the
-//     value at the target's width is exactly what the twin stores (the
-//     exporter's sema already proved it fits).
-//
-//   * An INTEGER literal at a `float` / `double` / `decimal` target is
-//     lowered at its own type and CONVERTED (§5.1: `int`/`uint`/`long`/
-//     `ulong` → `float`, `double`, `decimal`), honouring the own type's
-//     SIGNEDNESS: `[4000000000U]` into `Array<double>` is 4e9 (UIToFP), not
-//     -294967296. The exporter FOLDS a constant expression to an UNSUFFIXED
-//     decimal (`renderConstExpr`: `-5000000000L` travels as "-5000000000",
-//     `2L * 3000000000L` as "6000000000"), and §4.2 rejects an unsuffixed
-//     literal beyond `int` at a non-integer target, so such a text can only
-//     be a folded `long` / `ulong` constant: it is lowered as the narrowest of
-//     `int` / `long` / `ulong` that holds its value — an integer→floating
-//     conversion depends only on the VALUE (one IEEE rounding of it), so any
-//     source type that holds the value converts it identically.
-//
-//   * A FLOAT literal is lowered at its own type and widened by §5.1's one
-//     binary-float widening (`float` → `double`): `[0.1f]` into
-//     `Array<double>` is 0.10000000149011612 (the float, widened), and
-//     `[16777217.0f]` is 16777216 — §4.3: "A floating-point literal denotes
-//     the nearest representable value of its type", and the `f` suffix makes
-//     that type `float`, whatever the target. Every other cross-type float
-//     pair (`double` → `float`, anything ↔ `decimal`) is on §5.1's
-//     never-implicit list, so the exporter rejected it and it cannot reach
-//     here; such a pair keeps the target-width lowering.
+// A literal of this module has the type sema gave it, and `lowerExpr` reads it.
+// The literal of an IMPORTED default is parsed from its metadata text
+// (`ModuleLoader::parseImportedDefaultExpression`) and sema does not see it, so
+// a number or a character in it is read as every other imported constant is
+// (#10589).
 llvm::Value* Emitter::lowerCollectionElementAtTargetType(
         const ast::Expr& e, const sema::TypeRef* elemTy) {
-    if (!elemTy) return lowerExpr(e);
-    // A LOCAL literal already carries the type sema gave it — the same-module
-    // path lowers it exactly as before.
-    if (ctx_.exprType(e)) return lowerExpr(e);
-    using P = sema::PrimitiveType;
-    const sema::TypeRef* tgt = resolveTypeParamRef(elemTy);
-    if (!tgt || tgt->kind != sema::TypeRef::Kind::Primitive)
+    if (!elemTy || ctx_.exprType(e)) return lowerExpr(e);
+    const sema::TypeRef* target = resolveTypeParamRef(elemTy);
+    if (!target || target->kind != sema::TypeRef::Kind::Primitive ||
+        target->primitive == sema::PrimitiveType::Object)
         return lowerExpr(e);
-    const P tp = tgt->primitive;
-    const bool elemIsInt =
-        tp == P::Int || tp == P::UInt || tp == P::Byte || tp == P::SByte ||
-        tp == P::Short || tp == P::UShort || tp == P::Long || tp == P::ULong ||
-        tp == P::Char;
-    const bool elemIsFloat =
-        tp == P::Float || tp == P::Double || tp == P::Decimal;
-    // The PAYLOAD type of the target (a nullable target's `{hasValue, T}`
-    // carrier is the caller's to wrap — `convertToDeclaredType`).
-    llvm::Type* tgtLl = lowerPrimitive(tp);
-    // §4.2: an integer literal's own type, from its suffix.
-    auto intSuffixType = [](std::string_view text, bool& suffixed) {
-        bool hasL = false, hasU = false;
-        for (char c : text) {
-            if (c == 'l' || c == 'L') hasL = true;
-            if (c == 'u' || c == 'U') hasU = true;
-        }
-        suffixed = hasL || hasU;
-        if (hasL && hasU) return P::ULong;
-        if (hasL) return P::Long;
-        if (hasU) return P::UInt;
-        return P::Int;
-    };
-    // An integer VALUE at its own type, converted by §5.1 to a floating /
-    // decimal target (`coerceNumericToType`: SIToFP / UIToFP / the runtime's
-    // integer→decimal conversion, by the source's signedness).
-    auto convertIntValue = [&](std::uint64_t bits, P own) -> llvm::Value* {
-        llvm::Value* v = llvm::ConstantInt::get(lowerPrimitive(own), bits,
-                                                /*isSigned=*/true);
-        return coerceNumericToType(v, tgtLl, isUnsignedPrim(own));
-    };
-    if (auto* it = dynamic_cast<const ast::IntLiteralExpr*>(&e)) {
-        if (elemIsInt) return lowerIntLiteralAtType(it, tgt);
-        if (!elemIsFloat) return lowerExpr(e);
-        bool suffixed = false;
-        P own = intSuffixType(it->text, suffixed);
-        const std::uint64_t mag =
-            static_cast<std::uint64_t>(parseIntLiteral(it->text));
-        if (!suffixed && mag > 2147483647ull)
-            own = mag > 9223372036854775807ull ? P::ULong : P::Long;
-        return convertIntValue(mag, own);
+    std::string text;
+    const ast::Expr* literal = &e;
+    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e);
+        un && un->op == "-" && un->operand) {
+        text = "-";
+        literal = un->operand.get();
     }
-    if (auto* ft = dynamic_cast<const ast::FloatLiteralExpr*>(&e)) {
-        if (!elemIsFloat) return lowerExpr(e);
-        P own = P::Double;
-        if (!ft->text.empty()) {
-            const char last = ft->text.back();
-            if (last == 'f' || last == 'F') own = P::Float;
-            else if (last == 'm' || last == 'M') own = P::Decimal;
-        }
-        // §5.1's one binary-float widening: lowered at `float`, widened.
-        if (own == P::Float && tp == P::Double)
-            return coerceNumericToType(
-                lowerFloatLiteralAtType(ft, ctx_.primitiveTypeRef(P::Float)),
-                tgtLl, /*srcUnsigned=*/false);
-        return lowerFloatLiteralAtType(ft, tgt);
-    }
-    // §6.1: a negative integer LITERAL is one compile-time constant, not a
-    // runtime negation — `lowerUnary`'s own fold. The re-parsed text of a
-    // negative default carries no type suffix (the exporter's folded text is
-    // "-5000000000"), so at an INTEGER target the target type is the ONLY
-    // width the magnitude can take, and at a floating / decimal target the
-    // value is converted from the narrowest signed type that holds it (see
-    // the rule above).
-    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
-        if (un->op == "-" && un->operand && (elemIsInt || elemIsFloat) &&
-            !ctx_.exprType(*un->operand)) {
-            if (auto* il =
-                    dynamic_cast<const ast::IntLiteralExpr*>(un->operand.get())) {
-                const std::uint64_t mag =
-                    static_cast<std::uint64_t>(parseIntLiteral(il->text));
-                // Two's-complement negation in unsigned arithmetic.
-                const std::uint64_t neg = static_cast<std::uint64_t>(0) - mag;
-                if (elemIsInt)
-                    return llvm::ConstantInt::get(tgtLl, neg, /*isSigned=*/true);
-                bool suffixed = false;
-                P own = intSuffixType(il->text, suffixed);
-                if (!suffixed && mag > 2147483648ull) own = P::Long;
-                return convertIntValue(neg, own);
-            }
-        }
-    }
-    return lowerExpr(e);
+    if (auto* i = dynamic_cast<const ast::IntLiteralExpr*>(literal))
+        text += i->text;
+    else if (auto* f = dynamic_cast<const ast::FloatLiteralExpr*>(literal))
+        text += f->text;
+    else if (auto* c = dynamic_cast<const ast::CharLiteralExpr*>(literal))
+        text += c->text;
+    else
+        return lowerExpr(e);
+    return foldImportedConstText(text, ctx_.primitiveTypeRef(target->primitive));
 }
 
 // The member access `e`, unless it names a METHOD. That forms a reference, which
@@ -2747,7 +2626,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // R36/#733: for a VERBATIM interpolated string (`$@"..."`, §18.7)
                 // the literal parts must NOT have escapes decoded — the splitter
                 // already kept the raw backslash. Thread isVerbatim through AND
-                // wrap with the matching `@"` delimiter so processStringCodePoints'
+                // wrap with the matching `@"` delimiter so decodeStringLiteral'
                 // verbatim strip (start = verbatim ? 2 : 1) lines up exactly as the
                 // plain @"..." path does; otherwise `$@"x\ny"` decoded `\n` → LF.
                 std::string wrapped =
@@ -2761,7 +2640,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // path that fix did not touch. A non-ASCII literal segment (e.g.
                 // U+65E5 U+672C) came out as its low storage bytes ("å,").
                 // `lowerStringLiteral` is the shared, correct construction — the
-                // same `processStringCodePoints` → `codePointsWidth` →
+                // same `common::decodeStringLiteral` → `codePointsWidth` →
                 // `makeCodePointArray` pipeline plain `"…"` literals already use
                 // (LlvmBackend_String.cpp:384) — so the literal segment gets the
                 // narrowest width that actually fits its code points instead of a

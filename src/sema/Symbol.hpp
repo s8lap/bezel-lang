@@ -2375,12 +2375,11 @@ const ast::Expr* formalParamDefaultExpr(SemaContext& ctx,
 // This is the ONE predicate for that question, so sema's admission and codegen's
 // materialization cannot disagree: without it, sema would accept the omission
 // (`hasDefault` is true) and codegen would then decline the call, turning a loud
-// §22.5 reject into a silent bail. It is a syntactic test over exactly the
-// shapes `renderConstExpr` emits for a literal — a number, a quoted string, a
-// char literal, `true`/`false`, or `null`.
-//
-// Carrying the remaining §22.5 default forms across a module boundary is #3213.
-bool importedDefaultTextIsMaterializable(std::string_view text);
+// §22.5 reject into a silent bail. The text must read COMPLETELY as one constant
+// (sema/ImportedConstant.hpp), be `default(T)`, or name a constant of the enum
+// that is the formal's declared type.
+bool importedDefaultTextIsMaterializable(std::string_view text,
+                                         const TypeRef* formalType);
 
 // §22.5 "Argument binding" / §2.5 (v0.254, #3178; the shape #3173 specifies) —
 // ONE view of a callable's formal list, for the code that only needs to BIND

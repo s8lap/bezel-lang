@@ -39,7 +39,9 @@
 #include "codegen/LlvmBackend_FnSlotSink.hpp"  // #9543: the function-value slot SINK KINDS and their one pairing predicate
 #include "codegen/LlvmBackend_ManagedValue.hpp"  // #9543: the managed-value vocabulary (design note step P0.1)
 #include "common/BuiltinRegistry.hpp"  // #1414 stage 3: builtin name registry
+#include "common/CharLiteral.hpp"
 #include "common/IntLiteral.hpp"       // #2936: the one integer-literal parser
+#include "common/StringLiteral.hpp"
 #include "common/OwnershipFacts.hpp"   // fix #3634: common::isCapturedOwnedPrimaryParam
 #include "sema/SemaContext.hpp"
 #include "sema/AgentSurface.hpp"  // fix #10244: the stdlib §2.14 agent surface (ISerializer / IDeserializer) — ONE table
@@ -956,97 +958,10 @@ inline std::int64_t parseIntLiteral(std::string_view text) {
     return common::parseIntLiteral(text);
 }
 
-// CG32 / #527: decode a char literal lexeme (`'A'`, `'\n'`, `'A'`, …)
-// to its Unicode code point value (i32).
-//
-// The lexer already validated the form and consumed the correct number of
-// source bytes; we re-parse the raw text here.  Three distinct input shapes:
-//
-//  1. Escape sequence (\n \t \r \0 \\ \' \" \a \b \f \v)  — simple table.
-//  2. Unicode/hex escape (\uXXXX, \UXXXXXXXX, \xH..H) — accumulate hex digits.
-//  3. Raw UTF-8 scalar (one or more bytes, non-backslash) — decode the full
-//     code point from the UTF-8 byte sequence (per §18.3).
-//
-// The pre-fix code returned only the first byte for cases 2 and 3, which
-// produced wrong values for every non-ASCII or hex-escape char literal (#527).
+// The one decoder of a char literal (common/CharLiteral.hpp), under the name this
+// backend uses.
 inline std::int64_t parseCharLiteral(std::string_view text) {
-    // Strip the surrounding single quotes.
-    if (text.size() >= 2 && text.front() == '\'') text.remove_prefix(1);
-    if (!text.empty() && text.back() == '\'') text.remove_suffix(1);
-    if (text.empty()) return 0;
-
-    if (text[0] != '\\') {
-        // §18.3: raw Unicode scalar — may be a multi-byte UTF-8 sequence.
-        unsigned char b0 = static_cast<unsigned char>(text[0]);
-        if (b0 < 0x80) {
-            // Plain ASCII.
-            return static_cast<std::int64_t>(b0);
-        }
-        // Multi-byte UTF-8 — decode the full code point.
-        // (The lexer validated the sequence; we just extract the value.)
-        std::uint32_t cp = 0;
-        std::size_t extra = 0;
-        if      ((b0 & 0xE0) == 0xC0) { cp = b0 & 0x1F; extra = 1; }
-        else if ((b0 & 0xF0) == 0xE0) { cp = b0 & 0x0F; extra = 2; }
-        else if ((b0 & 0xF8) == 0xF0) { cp = b0 & 0x07; extra = 3; }
-        else { return static_cast<std::int64_t>(b0); } // malformed — return lead byte
-        for (std::size_t i = 1; i <= extra && i < text.size(); ++i) {
-            cp = (cp << 6) | (static_cast<unsigned char>(text[i]) & 0x3F);
-        }
-        return static_cast<std::int64_t>(cp);
-    }
-
-    // Escape sequence.
-    if (text.size() < 2) return 0;
-    switch (text[1]) {
-        // §18.8 named single-character escapes.
-        case 'n':  return '\n';
-        case 't':  return '\t';
-        case 'r':  return '\r';
-        case '0':  return '\0';
-        case '\\': return '\\';
-        case '\'': return '\'';
-        case '"':  return '"';
-        case 'a':  return '\a';  // per §18.8 — alert/bell = U+0007
-        case 'b':  return '\b';
-        case 'f':  return '\f';
-        case 'v':  return '\v';
-
-        // §18.8 \uXXXX — exactly 4 hex digits, BMP.
-        // §18.8 \UXXXXXXXX — exactly 8 hex digits, full range.
-        case 'u':
-        case 'U': {
-            const int required = (text[1] == 'u') ? 4 : 8;
-            std::uint32_t value = 0;
-            for (int i = 0; i < required && (2 + i) < static_cast<int>(text.size()); ++i) {
-                char c = text[static_cast<std::size_t>(2 + i)];
-                std::uint32_t nibble = 0;
-                if (c >= '0' && c <= '9') nibble = static_cast<std::uint32_t>(c - '0');
-                else if (c >= 'a' && c <= 'f') nibble = static_cast<std::uint32_t>(c - 'a' + 10);
-                else if (c >= 'A' && c <= 'F') nibble = static_cast<std::uint32_t>(c - 'A' + 10);
-                else break;
-                value = (value << 4) | nibble;
-            }
-            return static_cast<std::int64_t>(value);
-        }
-
-        // §18.8 \xH..H — 1–4 hex digits, greedy, BMP.
-        case 'x': {
-            std::uint32_t value = 0;
-            for (std::size_t i = 2; i < text.size() && i < 6; ++i) {
-                char c = text[i];
-                std::uint32_t nibble = 0;
-                if (c >= '0' && c <= '9') nibble = static_cast<std::uint32_t>(c - '0');
-                else if (c >= 'a' && c <= 'f') nibble = static_cast<std::uint32_t>(c - 'a' + 10);
-                else if (c >= 'A' && c <= 'F') nibble = static_cast<std::uint32_t>(c - 'A' + 10);
-                else break;
-                value = (value << 4) | nibble;
-            }
-            return static_cast<std::int64_t>(value);
-        }
-
-        default: return static_cast<unsigned char>(text[1]);
-    }
+    return common::parseCharLiteral(text);
 }
 
 // fix #678 (narrowed) / §27.2: returns true when a lambda's expression body
@@ -6872,13 +6787,6 @@ private:
     llvm::Value* emitStringSliceBytes(llvm::Value* self, llvm::Value* start64,
                                       llvm::Value* endExcl);
 
-    // §4.6 / §18.8: decode string literal source text to a sequence of
-    // Unicode code points. This is the canonical internal form; callers
-    // then choose the storage width based on the largest code point.
-    // `text` is the full source token including surrounding quotes.
-    static std::vector<uint32_t> processStringCodePoints(
-            std::string_view text, bool verbatim);
-
     // Determine the minimum storage width for a sequence of code points.
     static uint8_t codePointsWidth(const std::vector<uint32_t>& cps);
 
@@ -9387,8 +9295,9 @@ private:
 
     // §22.12 / §22.8 (issue #328 FINDING [3] / [7]): fold a textual, compile-
     // time-constant value (an imported const value, or an imported field's
-    // constant initializer) into an LLVM constant of type `rt`. Null when the
-    // text is not a foldable literal shape.
+    // constant initializer) into an LLVM constant of type `rt`. A text that does
+    // not read completely at `rt` is reported as an internal error, and the
+    // answer is null.
     llvm::Value* foldImportedConstText(const std::string& text,
                                        const sema::TypeRef* rt);
 
@@ -9446,9 +9355,8 @@ private:
     // `ParameterSymbol::defaultText` (fix #3178 carried it off the wire, where
     // ModuleMetadataBuilder had been writing it all along), and it is
     // materialized with the SAME `foldImportedConstText` every other imported
-    // textual constant uses — no second evaluator. Null when the text is not a
-    // shape that folds, which declines the call loudly rather than passing an
-    // unsound zero.
+    // textual constant uses — no second evaluator. Null, with a diagnostic, when
+    // the text does not read completely at the formal's type.
     llvm::Value* importedDefaultArgValue(const sema::MethodSymbol& ms,
                                          std::size_t pos);
 
@@ -9480,9 +9388,11 @@ private:
     // null / `default(T)` / constant fold, all sharing one evaluator. Sema
     // (checkImportedNewExprArgs) already filtered out texts this helper
     // cannot materialize, so the backstop below is the same defensive
-    // guard `importedDefaultArgValue` carries.
-    llvm::Value* importedCtorDefaultArgValue(const sema::ConstructorSymbol& cs,
-                                            std::size_t pos);
+    // guard `importedDefaultArgValue` carries. `formalTy` is the formal's type
+    // at the constructed instantiation (§14.1); null means its declared type.
+    llvm::Value* importedCtorDefaultArgValue(
+        const sema::ConstructorSymbol& cs, std::size_t pos,
+        const sema::TypeRef* formalTy = nullptr);
 
     // fix #3202 (§22.10 "primary constructors" / §22.5 "Optional parameters
     // and named arguments" / §2.8.3 rule 4, v0.254): the positional-FIELD
@@ -17878,9 +17788,10 @@ private:
     // fresh-AST coordinates that do not locate anything in the importer.
     SourceLocation callSiteLoc_{};
     // #9543 (design note step P0.1): the start of the full expression
-    // currently open (scoped by FullExprScope), or `{}` outside one. Only
-    // consumer: reportManagedValueDefect, so an invariant violation names the
-    // statement whose lowering broke it.
+    // currently open (scoped by FullExprScope), or `{}` outside one. Read by
+    // reportManagedValueDefect, so an invariant violation names the statement
+    // whose lowering broke it, and by the errors about a constant or an omitted
+    // default of an imported declaration, which have no node here.
     SourceLocation fullExprLoc_{};
 
     // CG16: if `s` is a leading constructor chain call (`base(...)` or
@@ -23535,10 +23446,8 @@ private:
     // fix #10589: the twin for a FLOAT / §4.4 `decimal` literal.
     llvm::Value* lowerFloatLiteralAtType(const ast::FloatLiteralExpr* fl,
                                          const sema::TypeRef* ty);
-    // fix #10589: a COLLECTION-LITERAL ELEMENT lowered against the TARGET
-    // element type (§15.4: "A collection literal has no standalone type. It
-    // is well-typed only in a context that provides the target type"). A
-    // LOCAL element is left to `lowerExpr` — sema already typed it.
+    // §15.4 / §5.1: an element of a collection literal, for the element type; the
+    // payload of a nullable one (#10589).
     llvm::Value* lowerCollectionElementAtTargetType(
         const ast::Expr& e, const sema::TypeRef* elemTy);
 
@@ -24698,10 +24607,17 @@ private:
     // one answer in the emitter (CLAUDE.md §6). `ordered` is sized to `params`,
     // null in each unsupplied slot; false means a slot has no default or its
     // default failed to lower, and the caller abandons the call.
+    //
+    // `importedCtor` is the constructor of an imported generic class whose
+    // declaration `params` was re-parsed from: a constant or a collection
+    // literal its metadata carries is read from there
+    // (`importedCtorDefaultArgValue`), because the re-parsed expression was not
+    // checked against the exporter's module.
     bool fillOmittedParamDefaults(
         const std::vector<ast::Param>& params,
         std::vector<llvm::Value*>& ordered,
-        std::vector<const ast::Expr*>* orderedExprs);
+        std::vector<const ast::Expr*>* orderedExprs,
+        const sema::ConstructorSymbol* importedCtor = nullptr);
 
     // #1302 / §22.3 (v0.228) "**`ref` local and field targets alias; accessor
     // targets bracket.**": a `ref`/`out` argument naming an **indexer slot or
@@ -24823,7 +24739,8 @@ private:
                           std::vector<llvm::Value*>& out,
                           std::vector<const ast::Expr*>* outExprs = nullptr,
                           bool nullTransferredOwned = false,
-                          std::vector<AccessorRefArg>* accessorRefArgs = nullptr);
+                          std::vector<AccessorRefArg>* accessorRefArgs = nullptr,
+                          const sema::ConstructorSymbol* importedCtor = nullptr);
 
     // fix #10616 (§28.3.11 *Unbound owned temporaries* / §28.3 *A callee that
     // stores a plain argument* / §28.9 / §28.11 / §12.8, v0.361): the ONE

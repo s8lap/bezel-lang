@@ -14,8 +14,12 @@
 
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
 #include "sema/ConstFold.hpp"
+#include "sema/EnumValues.hpp"
+#include "sema/ImportedConstant.hpp"
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
+#include "sema/TypeSpelling.hpp"
 #include "sema/TypeResolution.hpp"  // #2069: sema::typeArgRuntimeReified (strict oracle)
+#include <llvm/Support/SaveAndRestore.h>
 
 // §4.4 fix #521: decimal compile-time literal parser (defined in bezel_runtime.cpp).
 // fix #2273: the declaration must carry the real 4-parameter signature — the
@@ -417,79 +421,16 @@ void Emitter::declareExterns() {
 // §10 / #482 fix A: populate enumValue_ for all constants of a single enum
 // TypeSymbol whose AST TypeDecl is available. Extracted so it can be called
 // both for module-level enums (via the symbols() walk) and for enums nested
-// inside a class (via computeEnumValues's second pass below).
+// inside a class (via computeEnumValues's second pass below). The values are
+// those of sema and of the exporter (sema::enumDeclaredValues).
 void Emitter::populateEnumValuesFromDecl(const sema::TypeSymbol* ts) {
-    auto* td = dynamic_cast<const ast::TypeDecl*>(ts->decl);
-    if (!td) return;
-    std::int64_t running = 0;
-    for (const auto& ec : td->enumConstants) {
-        std::int64_t val = running;
-        if (ec.value) {
-            // §10.2 (#739): an explicit value is a compile-time integer constant
-            // — a literal, unary `+ - ~`, arithmetic, or a reference to an
-            // earlier constant of this enum. The old IntLiteralExpr-only check
-            // dropped a NEGATIVE value (`:= -5` is a UnaryExpr) and fell back to
-            // auto-increment. foldIntConst handles all those forms; the resolver
-            // looks up an already-computed sibling constant by name.
-            auto resolveSibling =
-                [&](std::string_view name, int) -> std::optional<long long> {
-                for (const sema::Symbol* m : ts->members)
-                    if (dynamic_cast<const sema::EnumConstantSymbol*>(m) &&
-                        m->name == name) {
-                        auto vit = enumValue_.find(m);
-                        if (vit != enumValue_.end()) return vit->second;
-                    }
-                return std::nullopt;
-            };
-            // fix #5402 (§10.2, v0.315): handle qualified enum-constant references
-            // `E.A` in enum value initializers. The callback resolves the base
-            // expression; if it refers to this enum and the member is an earlier
-            // sibling, it returns that sibling's underlying value. On self/forward
-            // reference it returns nullopt (the sema pass already reported the
-            // error — codegen just skips folding in that case).
-            auto resolveMemberAccess =
-                [&](const ast::Expr& base,
-                    std::string_view member,
-                    bool& cbError) -> std::optional<long long> {
-                cbError = false;
-                // Get the base expression's type from the sema context.
-                // If exprType is null (bare type identifier in expression position),
-                // fall back to checking if the base is an IdentifierExpr naming
-                // the current enum type (`ts`).
-                const sema::TypeSymbol* baseTs = nullptr;
-                if (auto* baseType = ctx_.exprType(base)) {
-                    baseTs = baseType->declaration;
-                } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&base)) {
-                    if (id->name == ts->name) baseTs = ts;
-                }
-                if (!baseTs || baseTs->decl != td)
-                    return std::nullopt;  // not a qualifier ref to this enum
-                // Is the member an earlier sibling (valid)?
-                for (const sema::Symbol* m : ts->members) {
-                    if (auto* ecSym = dynamic_cast<const sema::EnumConstantSymbol*>(m)) {
-                        if (ecSym->name == member) {
-                            auto vit = enumValue_.find(m);
-                            if (vit != enumValue_.end()) return vit->second;
-                        }
-                    }
-                }
-                // Not an earlier sibling of this enum — self/forward ref (sema
-                // already reported) or not a const of this enum. Don't fold.
-                return std::nullopt;
-            };
-            if (auto folded = sema::foldIntConst(*ec.value, resolveSibling, 0,
-                                                resolveMemberAccess))
-                val = *folded;
-        }
-        for (const sema::Symbol* m : ts->members) {
+    for (const auto& [name, value] : sema::enumDeclaredValues(*ts).constants)
+        for (const sema::Symbol* m : ts->members)
             if (dynamic_cast<const sema::EnumConstantSymbol*>(m) &&
-                m->name == ec.name) {
-                enumValue_[m] = val;
+                m->name == name) {
+                enumValue_[m] = value;
                 break;
             }
-        }
-        running = val + 1;
-    }
 }
 
 void Emitter::computeEnumValues() {
@@ -827,7 +768,13 @@ llvm::Value* Emitter::constMemberValue(const ast::Expr& e) {
 llvm::Value* Emitter::importedConstValue(const ast::Expr& e,
                                          sema::ConstMemberSymbol* cs) {
     const std::string* text = ctx_.importedConstValue(cs);
-    if (!text || text->empty()) return nullptr;
+    if (!text || text->empty()) {
+        ctx_.diagnostics().report(
+            Severity::Error, e.span.begin,
+            "internal: the metadata of the module that declares const `" +
+                std::string(cs->name) + "` does not carry its value (§22.12)");
+        return nullptr;
+    }
     // The const's primitive type drives how the textual value is parsed and what
     // LLVM constant is emitted. Prefer the read site's resolved type, then the
     // imported member's recorded type (§22.12 / issue #328 inc 3 side table).
@@ -837,94 +784,60 @@ llvm::Value* Emitter::importedConstValue(const ast::Expr& e,
     return foldImportedConstText(*text, rt);
 }
 
-// §22.12 / §22.8 (issue #328 FINDING [3] / [7]): materialize a textual,
-// compile-time-constant value carried in a dependency's metadata as an LLVM
-// constant of type `rt`. Shared by the imported-const read path and the
-// imported-field-initializer replay (FINDING [7]). Returns null when the text is
-// not a shape this folds (e.g. a by-name reference to another const/enum, which
-// renderConstExpr emitted as an identifier rather than a digit string) —
-// declining is a loud failure rather than an unsound 0.
+// §2.8.2 / §22.5 / §22.8 / §22.12: the value of a constant's metadata text at
+// its declared type: an imported const, an omitted argument, a replayed field
+// initializer. The text is read by its own type and converted by §5.1
+// (sema/ImportedConstant.hpp), then wrapped for a nullable `declTy`. A text that
+// does not read COMPLETELY at `declTy` is an internal error, never a value.
 llvm::Value* Emitter::foldImportedConstText(const std::string& text,
-                                            const sema::TypeRef* rt) {
-    if (text.empty()) return nullptr;
-    sema::PrimitiveType prim =
-        (rt && rt->kind == sema::TypeRef::Kind::Primitive)
-            ? rt->primitive
-            : sema::PrimitiveType::Int;
-    switch (prim) {
-        case sema::PrimitiveType::Bool:
-            return llvm::ConstantInt::get(i1(), text == "true" ? 1 : 0);
-        case sema::PrimitiveType::Char:
-            return llvm::ConstantInt::get(
-                i32(), static_cast<std::uint64_t>(parseCharLiteral(text)),
-                /*isSigned=*/false);
-        case sema::PrimitiveType::Float:
-        case sema::PrimitiveType::Double: {
-            std::string digits;
-            for (char c : text) {
-                if (c == '_' || c == 'f' || c == 'F' || c == 'd' || c == 'D')
-                    continue;
-                digits.push_back(c);
+                                            const sema::TypeRef* declTy) {
+    using P = sema::PrimitiveType;
+    if (declTy && text.compare(0, 8, "default(") == 0)
+        return llvm::Constant::getNullValue(lowerTypeRef(declTy));
+    const sema::TypeRef* type = resolveTypeParamRef(declTy);
+    llvm::Value* value = nullptr;
+    if (type && type->nullable && text == "null") {
+        value = llvm::ConstantPointerNull::get(ptrTy());
+    } else if (const auto* constant = sema::importedEnumConstant(text, type)) {
+        value = enumConstantByName(type->declaration, constant->name);
+    } else if (type && type->kind == sema::TypeRef::Kind::Primitive) {
+        // A `string` is an `Object` as it stands; a value type would need a
+        // box (§8.6), which a constant cannot be.
+        const bool stringAsObject =
+            type->primitive == P::Object && !text.empty() &&
+            (text[0] == '"' || text[0] == '@');
+        if (const auto constant = sema::importedConstantAt(
+                text, stringAsObject ? P::String : type->primitive)) {
+            switch (constant->type) {
+                case P::Float:
+                case P::Double:
+                    value = llvm::ConstantFP::get(lowerPrimitive(constant->type),
+                                                  constant->binary);
+                    break;
+                case P::Decimal:
+                    value = runtimeTypes_.decimalConstant(constant->decimal);
+                    break;
+                case P::String:
+                    value = lowerStringLiteralConst(
+                        constant->literal, constant->literal.front() == '@');
+                    break;
+                default:
+                    value = llvm::ConstantInt::getSigned(
+                        lowerPrimitive(constant->type),
+                        static_cast<std::int64_t>(constant->bits()));
+                    break;
             }
-            double v = digits.empty() ? 0.0 : std::strtod(digits.c_str(), nullptr);
-            if (prim == sema::PrimitiveType::Float)
-                return llvm::ConstantFP::get(llvm::Type::getFloatTy(llvm_),
-                                             static_cast<float>(v));
-            return llvm::ConstantFP::get(llvm::Type::getDoubleTy(llvm_), v);
         }
-        case sema::PrimitiveType::String:
-            // A string-literal const value is rendered with its surrounding
-            // quotes by renderConstExpr (e.g. "hello" → text = `"hello"`).
-            // lowerStringLiteralConst calls processStringCodePoints which
-            // itself strips the surrounding delimiter pair (§2.5/§22.12).
-            // Do NOT pre-strip the quotes here — doing so causes
-            // processStringCodePoints to then strip the first/last VALUE
-            // characters, truncating "hello"→"ell" and "ab"→"" (fix #1225).
-            return lowerStringLiteralConst(text, false);
-        default:
-            // All integer primitives (§4): width comes from the const's type.
-            break;
     }
-    // Only fold an actual integer LITERAL. §22.12 permits a const initializer to
-    // reference another const/enum, which the metadata renders BY NAME (not as a
-    // digit string); folding that as an integer would silently produce 0.
-    // Decline instead (CLAUDE.md decline-with-reasons): returning null leaves
-    // the read unlowered — a loud failure — rather than an unsound value. The
-    // repro and the common case are literal consts, which are covered.
-    const char c0 = text.empty() ? '\0' : text.front();
-    if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-')) return nullptr;
-    // fix #3216: split the SIGN off before decoding the magnitude.
-    //
-    // `parseIntLiteral` decodes a grammar-A.8 LEXEME, and A.8 lexemes are
-    // unsigned — `common/IntLiteral.hpp` says so ("the sign of a negative
-    // literal is a separate UnaryExpr") and relies on it to parse the whole
-    // [0, 2^64) range with `strtoull`. But `renderConstExpr` writes a rendered
-    // VALUE, not a lexeme: `:= -3` has no literal arm, folds through
-    // `sema::foldIntConst`, and is exported as `std::to_string(-3)` = "-3"
-    // (#2898's "FOLD, don't render"). The guard above has admitted a leading
-    // sign since it was written, so the magnitude parser was handed "-3", broke
-    // out of its digit loop on the first character, found no digits and returned
-    // **0** — silently, with no diagnostic.
-    //
-    // MEASURED: an imported `public const NEG: int := -3;` read 0 where its
-    // single-module twin reads -3, and an imported `s: short := -3` §22.5
-    // default filled 0 where the twin fills -3.
-    //
-    // Negation is done in the UNSIGNED domain: the magnitude of long.MinValue
-    // is 2^63, which `parseIntLiteral` returns faithfully as a bit pattern but
-    // which has no positive `std::int64_t`, so `-v` on the signed value would be
-    // overflow UB. `~mv + 1` is the same two's-complement result with no signed
-    // arithmetic at all, and it is exactly what the i64 constant needs.
-    const bool negative = (c0 == '-');
-    std::string_view mag = text;
-    if (c0 == '-' || c0 == '+') mag.remove_prefix(1);
-    const std::uint64_t mv =
-        static_cast<std::uint64_t>(parseIntLiteral(mag));
-    llvm::Type* ty = rt && rt->kind == sema::TypeRef::Kind::Primitive
-                         ? lowerPrimitive(rt->primitive)
-                         : i32();
-    return llvm::ConstantInt::get(ty, negative ? (~mv + 1u) : mv,
-                                  /*isSigned=*/true);
+    if (value) return coerceReturnToNullableValue(value, declTy);
+    ctx_.diagnostics().report(
+        Severity::Error, fullExprLoc_,
+        "internal: the constant `" + text +
+            "` from a dependency's metadata cannot be read as " +
+            (declTy ? "`" + sema::spellTypeRefWithArgs(declTy) + "`"
+                    : std::string("a value")) +
+            " (§5.1, §22.5, §22.12)");
+    return nullptr;
 }
 
 // fix #3178 (§22.5, v0.254 — family M5 of umbrella #3152). See the contract on
@@ -1043,7 +956,7 @@ llvm::Value* Emitter::importedDefaultArgValue(const sema::MethodSymbol& ms,
             dynamic_cast<const ast::CollectionLiteralExpr*>(defaultExpr);
         if (!lit) {
             ctx_.diagnostics().report(
-                Severity::Error, SourceLocation{},
+                Severity::Error, fullExprLoc_,
                 std::string("call to imported `") + std::string(ms.name) +
                     "` omits parameter `" +
                     std::string(sema::formalParamName(ms, pos)) +
@@ -1056,7 +969,7 @@ llvm::Value* Emitter::importedDefaultArgValue(const sema::MethodSymbol& ms,
             lit, pt, sema::formalParamModifier(ms, pos));
         if (v) return v;
         ctx_.diagnostics().report(
-            Severity::Error, SourceLocation{},
+            Severity::Error, fullExprLoc_,
             std::string("call to imported `") + std::string(ms.name) +
                 "` omits parameter `" +
                 std::string(sema::formalParamName(ms, pos)) +
@@ -1070,9 +983,9 @@ llvm::Value* Emitter::importedDefaultArgValue(const sema::MethodSymbol& ms,
     // (`sema::importedDefaultTextIsMaterializable`). Reaching here with an
     // unusable text means a call path that skipped that check, so say so loudly
     // — a bare null return would abandon the whole call with no diagnostic.
-    if (!sema::importedDefaultTextIsMaterializable(text)) {
+    if (!sema::importedDefaultTextIsMaterializable(text, pt)) {
         ctx_.diagnostics().report(
-            Severity::Error, SourceLocation{},
+            Severity::Error, fullExprLoc_,
             std::string("call to imported `") + std::string(ms.name) +
                 "` omits parameter `" +
                 std::string(sema::formalParamName(ms, pos)) +
@@ -1080,31 +993,6 @@ llvm::Value* Emitter::importedDefaultArgValue(const sema::MethodSymbol& ms,
                 "compile-time value — pass the argument explicitly (§22.5, "
                 "#3213)");
         return nullptr;
-    }
-    // `renderConstExpr` writes a null-literal default as the bare word `null`,
-    // which `foldImportedConstText` declines (it folds VALUES, and its integer
-    // arm would otherwise read `null` as 0). §22.5's `:= null` is a legitimate
-    // default for a nullable formal, so it is materialized here at the formal's
-    // own representation — `ptr null` for a reference, the all-zero tagged
-    // struct for a nullable value type — exactly as buildOrderedArgs's #1235 arm
-    // does for the local twin.
-    if (text == "null") {
-        if (pt && isNullableValueTy(pt)) return nullableValueNull(pt);
-        return llvm::ConstantPointerNull::get(ptrTy());
-    }
-    // fix #3213 (§22.5 / §2.5, v0.254): a `:= default(T)` default-value
-    // expression crosses the boundary as the canonical `default(T)` text.
-    // Materialize it as the zero value of the FORMAL PARAMETER's resolved type
-    // — `MetaParam::type` is on the wire since the format's REC_SCALARS record,
-    // so the importer has the exact type to lower, and the T spelling in the
-    // text is decorative. Mirrors the local-twin codegen path
-    // (`Emitter::fillOmittedParamDefaults`), which is also
-    // `getNullValue(lowerType(…))`
-    // for a `DefaultExpr`, so a same-module call and an imported call produce
-    // the same lowered zero value (§2.8.3 rule 4).
-    if (text.size() >= 8 && text.compare(0, 8, "default(") == 0) {
-        if (pt) return llvm::Constant::getNullValue(lowerTypeRef(pt));
-        return llvm::Constant::getNullValue(i32());
     }
     return foldImportedConstText(text, pt);
 }
@@ -1118,8 +1006,10 @@ llvm::Value* Emitter::importedDefaultArgValue(const sema::MethodSymbol& ms,
 // means a call path skipped that check, so say so loudly — a bare null
 // return would abandon the whole construction with no diagnostic.
 llvm::Value* Emitter::importedCtorDefaultArgValue(
-        const sema::ConstructorSymbol& cs, std::size_t pos) {
-    const sema::TypeRef* pt = sema::formalParamResolvedType(cs, pos);
+        const sema::ConstructorSymbol& cs, std::size_t pos,
+        const sema::TypeRef* formalTy) {
+    const sema::TypeRef* pt =
+        formalTy ? formalTy : sema::formalParamResolvedType(cs, pos);
     const std::string text(sema::formalParamDefaultText(cs, pos));
     // fix #10559 (§22.5 / §15.4, v0.361): a COLLECTION-LITERAL default.
     //
@@ -1143,7 +1033,7 @@ llvm::Value* Emitter::importedCtorDefaultArgValue(
             dynamic_cast<const ast::CollectionLiteralExpr*>(defaultExpr);
         if (!lit) {
             ctx_.diagnostics().report(
-                Severity::Error, SourceLocation{},
+                Severity::Error, fullExprLoc_,
                 std::string("call to imported `new ") +
                     std::string(cs.parent ? cs.parent->name
                                           : std::string_view()) +
@@ -1158,7 +1048,7 @@ llvm::Value* Emitter::importedCtorDefaultArgValue(
             lit, pt, sema::formalParamModifier(cs, pos));
         if (v) return v;
         ctx_.diagnostics().report(
-            Severity::Error, SourceLocation{},
+            Severity::Error, fullExprLoc_,
             std::string("call to imported `new ") +
                 std::string(cs.parent ? cs.parent->name
                                       : std::string_view()) +
@@ -1169,9 +1059,9 @@ llvm::Value* Emitter::importedCtorDefaultArgValue(
                 "explicitly (§22.5, §15.4, #10559)");
         return nullptr;
     }
-    if (!sema::importedDefaultTextIsMaterializable(text)) {
+    if (!sema::importedDefaultTextIsMaterializable(text, pt)) {
         ctx_.diagnostics().report(
-            Severity::Error, SourceLocation{},
+            Severity::Error, fullExprLoc_,
             std::string("call to imported `new ") + std::string(cs.parent ? cs.parent->name : std::string_view()) +
                 "` omits parameter `" +
                 std::string(sema::formalParamName(cs, pos)) +
@@ -1179,14 +1069,6 @@ llvm::Value* Emitter::importedCtorDefaultArgValue(
                 "a compile-time value — pass the argument explicitly (§22.5, "
                 "#3082)");
         return nullptr;
-    }
-    if (text == "null") {
-        if (pt && isNullableValueTy(pt)) return nullableValueNull(pt);
-        return llvm::ConstantPointerNull::get(ptrTy());
-    }
-    if (text.size() >= 8 && text.compare(0, 8, "default(") == 0) {
-        if (pt) return llvm::Constant::getNullValue(lowerTypeRef(pt));
-        return llvm::Constant::getNullValue(i32());
     }
     return foldImportedConstText(text, pt);
 }
@@ -1214,9 +1096,9 @@ llvm::Value* Emitter::lowerImportedPositionalDefault(
     // Backstop (same shape as importedDefaultArgValue's): sema refuses the
     // omission for exactly the texts this cannot fold, so reaching here with
     // an unusable text means a call path that skipped that check.
-    if (!sema::importedDefaultTextIsMaterializable(text)) {
+    if (!sema::importedDefaultTextIsMaterializable(text, pt)) {
         ctx_.diagnostics().report(
-            Severity::Error, SourceLocation{},
+            Severity::Error, fullExprLoc_,
             std::string("call to imported `new ") +
                 std::string(fs.parent ? fs.parent->name : std::string_view()) +
                 "` omits primary-constructor parameter `" +
@@ -1225,14 +1107,6 @@ llvm::Value* Emitter::lowerImportedPositionalDefault(
                 "a compile-time value — pass the argument explicitly (§22.5, "
                 "#3202)");
         return nullptr;
-    }
-    if (text == "null") {
-        if (pt && isNullableValueTy(pt)) return nullableValueNull(pt);
-        return llvm::ConstantPointerNull::get(ptrTy());
-    }
-    if (text.size() >= 8 && text.compare(0, 8, "default(") == 0) {
-        if (pt) return llvm::Constant::getNullValue(lowerTypeRef(pt));
-        return llvm::Constant::getNullValue(i32());
     }
     return foldImportedConstText(text, pt);
 }
@@ -1529,7 +1403,7 @@ llvm::Constant* Emitter::constInitForExpr(const ast::Expr* e, llvm::Type* ty) {
 
 
 llvm::Constant* Emitter::lowerStringLiteralConst(std::string_view text, bool verbatim) {
-    auto cps = processStringCodePoints(text, verbatim);
+    auto cps = common::decodeStringLiteral(text, verbatim);
     uint8_t width = codePointsWidth(cps);
     llvm::Constant* dataArr = makeCodePointArray(cps, width);
     unsigned id = stringLiteralIdx_++;
@@ -10364,28 +10238,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                     dynamic_cast<const sema::MemberSymbol*>(m));
                 llvm::Type* slotTy = st->getElementType(idxIt->second);
                 if (llvm::Value* v = foldImportedConstText(*text, rt)) {
-                    // fix #2860 (§23.1 / §5.1 / §8.6, v0.240): the folded
-                    // constant is the initializer's OWN lowered type; the SLOT
-                    // may be wider (§5.1: `l: long := 41`) or a tagged
-                    // `{i8 hasValue; T}` nullable-value slot (§23.1/#1169:
-                    // `n: int? := 7`). This branch stored the bare constant
-                    // verbatim, so `int? := 7` wrote i32 7 over the {i8,i32}
-                    // slot — clobbering the hasValue byte and leaving the value
-                    // half stale, i.e. a field that reads as PRESENT-and-0. The
-                    // non-imported path two blocks below already applies both
-                    // coercions; apply the same two here.
-                    //
-                    // Then a CATEGORY-BLIND final guard: store only if the
-                    // coerced value's type IS the slot's. Anything else (an
-                    // `Object`/interface field whose §8.6 box this path cannot
-                    // mint, a struct-typed slot) keeps its §7.9 default — the
-                    // behaviour before #2860 widened this replay to the direct
-                    // `new ImportedGeneric<T>()` site — rather than emitting a
-                    // width-mismatched store into a neighbouring field's bytes.
-                    v = coerceNumericToType(v, slotTy, /*srcUnsigned=*/false);
-                    if (rt && isNullableValueTy(rt))
-                        v = coerceReturnToNullableValue(v, rt);
-                    if (v && v->getType() == slotTy) {
+                    if (v->getType() == slotTy) {
                         builder_.CreateStore(
                             v, builder_.CreateStructGEP(st, obj,
                                                         idxIt->second));
@@ -11423,7 +11276,7 @@ bool Emitter::fillOmittedCtorSlots(const sema::ConstructorSymbol& target,
     if (cd) {
         if (cd->params.size() != nFormals) return false;
         if (!fillOmittedParamDefaults(cd->params, ordered,
-                                      /*orderedExprs=*/nullptr))
+                                      /*orderedExprs=*/nullptr, &target))
             return false;
     } else {
         for (std::size_t k = 0; k < nFormals; ++k) {
@@ -11567,6 +11420,8 @@ void Emitter::emitBuiltinExceptionBaseArgs(
 
 void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                    sema::ConstructorSymbol* cs) {
+    // The chain call is no full expression of the body.
+    llvm::SaveAndRestore site(fullExprLoc_, call->span.begin);
     const sema::TypeSymbol* targetCls =
         isThis ? cs->parent : symbol_queries::baseClassOf(cs->parent);
     if (!targetCls) {
@@ -13517,6 +13372,9 @@ bool ctorChainsViaThisExported(const sema::ConstructorSymbol* cs);
 void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                                const sema::TypeSymbol* root) {
                                    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
+    // Without a `new` around it, the call belongs to the declaration.
+    llvm::SaveAndRestore site(
+        fullExprLoc_, fullExprLoc_.line != 0 ? fullExprLoc_ : cls->declLoc);
     const sema::TypeSymbol* b = symbol_queries::baseClassOf(cls);
     if (!b) {
         // fix #6704 (§22.10 / §22.8 step 1, v0.339): a built-in exception base

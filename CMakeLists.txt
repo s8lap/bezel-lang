@@ -488,6 +488,7 @@ add_library(bezel_core STATIC
     src/parser/Parser_Exprs.cpp
     src/sema/TypeChecker.cpp
     src/sema/ConstFold.cpp
+    src/sema/ImportedConstant.cpp
     src/sema/BuiltinPropertyRead.cpp
     src/sema/SymbolCollection.cpp
     src/sema/TypeResolution.cpp
@@ -495,6 +496,7 @@ add_library(bezel_core STATIC
     src/sema/TypeResolution_Checks.cpp
     src/sema/IfaceBound.cpp
     src/sema/ExprTypecheck.cpp
+    src/sema/ExprTypecheck_Constants.cpp
     src/sema/SubstArgs.cpp
     src/sema/ExprTypecheck_Exprs.cpp
     src/sema/ExprTypecheck_Calls.cpp

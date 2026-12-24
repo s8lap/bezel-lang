@@ -51,8 +51,8 @@ struct EnumDeclaredValues {
 
 // §10.2: the declared constants of `e` with their underlying values. A LOCAL
 // enum is read from its AST (explicit `:= N` initializers, folded through
-// `foldIntConst` with sibling-constant resolution, and auto-increment
-// continuation from the previous value); an IMPORTED enum has no AST TypeDecl,
+// `foldIntConst` with sibling-constant resolution, bare or as `E.A` (fix #5402),
+// and auto-increment continuation from the previous value); an IMPORTED enum has no AST TypeDecl,
 // so its reconstructed EnumConstantSymbol::value carries the answer.
 inline EnumDeclaredValues enumDeclaredValues(const TypeSymbol& e) {
     EnumDeclaredValues out;
@@ -67,7 +67,15 @@ inline EnumDeclaredValues enumDeclaredValues(const TypeSymbol& e) {
                         if (c.first == name) return c.second;
                     return std::nullopt;
                 };
-                if (auto folded = foldIntConst(*ec.value, resolve))
+                auto resolveQualified = [&](const ast::Expr& base,
+                                            std::string_view member, bool&)
+                        -> std::optional<long long> {
+                    auto* type = dynamic_cast<const ast::IdentifierExpr*>(&base);
+                    if (!type || type->name != e.name) return std::nullopt;
+                    return resolve(member, 0);
+                };
+                if (auto folded = foldIntConst(*ec.value, resolve, 0,
+                                               resolveQualified))
                     val = *folded;
                 else
                     out.complete = false;  // non-constant initializer

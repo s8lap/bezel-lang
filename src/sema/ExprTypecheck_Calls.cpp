@@ -69,6 +69,7 @@ extern "C" void bz_decimal_mod(const void* a, const void* b, void* out,
                                void* ove_vtable);
 extern "C" void bz_decimal_neg(const void* a, void* out);
 extern "C" void bz_decimal_from_int64(std::int64_t v, void* out);
+extern "C" void bz_decimal_from_uint64(std::uint64_t v, void* out);
 extern "C" void bz_decimal_from_double(double v, void* out, void* ove_vtable);
 
 namespace bezel::sema {
@@ -12144,14 +12145,7 @@ const TypeSymbol* ExprTC::enumTypeNamedBy(const ast::Expr& e) {
 std::optional<ExprTC::FoldedNumConst>
 ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
     using K = FoldedNumConst::Kind;
-    if (depth > 64) return std::nullopt;
-    // An IMPORTED floating const has no AST decl and ConstMemberSymbol
-    // carries only an integer folded value, so it is declined (residual).
-    auto constInitializer = [](const Symbol* s) -> const ast::Expr* {
-        // SEAM-DEBT: #4843 imported float/decimal consts carry no folded value
-        auto* cd = dynamic_cast<const ast::ConstDecl*>(s->decl);
-        return cd ? cd->value.get() : nullptr;
-    };
+    if (depth > kMaxConstantDepth) return std::nullopt;
     const TypeRef* t = ctx_.exprType(e);
     if (t && (t->kind != TypeRef::Kind::Primitive || t->nullable))
         return std::nullopt;
@@ -12176,13 +12170,21 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
         if (!want) return std::nullopt;
     }
 
-    // An integer-typed subtree (`2` in `1.5 * 2`, an `int` const): the
-    // integer folder owns it, under its type's range — a subtree whose
-    // unchecked 64-bit fold escapes its type faulted (§6.1) and has no
-    // value. A `ulong` above long.MaxValue is declined (the fold is signed).
+    // An integer-typed subtree (`2` in `1.5 * 2`, an `int` const): the typed
+    // integer evaluation owns it. Where that has no value the untyped folder
+    // decides, under the type's range — a subtree whose unchecked 64-bit fold
+    // escapes its type faulted (§6.1) and has no value; a `ulong` above
+    // long.MaxValue is declined there (the fold is signed).
     if ((want && *want == K::Int) ||
         (!want && (dynamic_cast<const ast::IntLiteralExpr*>(&e) ||
                    dynamic_cast<const ast::CharLiteralExpr*>(&e)))) {
+        FoldedNumConst r;
+        r.kind = K::Int;
+        if (t)
+            if (const auto value = constantValueTC(e, depth)) {
+                r.i = value->integer();
+                return r;
+            }
         auto v = foldIntConstExprTC(e);
         if (!v) return std::nullopt;
         if (t) {
@@ -12193,8 +12195,6 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
                 !fitsConstIntRange(*v, t->primitive))
                 return std::nullopt;
         }
-        FoldedNumConst r;
-        r.kind = K::Int;
         r.i = *v;
         return r;
     }
@@ -12229,12 +12229,31 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
                 return makeBin(K::Float, (double)(float)v.i);
             if (to == K::Decimal) {
                 FoldDecimal dv{0, 0, 0, 0};
-                bz_decimal_from_int64((int64_t)v.i, &dv);
+                if (v.i > std::numeric_limits<int64_t>::max())
+                    bz_decimal_from_uint64((uint64_t)v.i, &dv);
+                else
+                    bz_decimal_from_int64((int64_t)v.i, &dv);
                 return makeDec(dv);
             }
         }
         if (v.kind == K::Float && to == K::Double)
             return makeBin(K::Double, v.d);
+        return std::nullopt;
+    };
+
+    // The head of `double.MaxValue`: a constant of a primitive wrapper type.
+    auto wrapperType = [&] {
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e);
+        auto* head = ma ? dynamic_cast<const ast::IdentifierExpr*>(
+                              ma->target.get())
+                        : nullptr;
+        return head ? primitiveFromName(head->name) : PrimitiveType::None;
+    };
+    // §17.14: a fault is reported once, and not in an operand that a constant
+    // short-circuits.
+    auto fault = [&](std::string message) {
+        if (constDeadOperandDepth_ == 0 && constFaulted_.insert(&e).second)
+            ctx_.diagnostics().report(Severity::Error, e.span.begin, message);
         return std::nullopt;
     };
 
@@ -12260,8 +12279,6 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
         if (!v) return std::nullopt;
         if (u->op == "-") {
             if (v->kind == K::Int) {
-                if (v->i == std::numeric_limits<long long>::min())
-                    return std::nullopt;
                 v->i = -v->i;
             } else if (v->kind == K::Decimal) {
                 const FoldDecimal a = decOf(*v);
@@ -12323,14 +12340,12 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
             // non-constant operand unchanged.
             if ((b->op == "/" || isMod) && zeroDivisor) {
                 const std::string op = isMod ? "mod" : "/";
-                ctx_.diagnostics().report(
-                    Severity::Error, e.span.begin,
+                return fault(
                     "the decimal constant expression `" + op +
                     "` would raise `DivideByZeroException` — §17.14 "
                     "rejects an evaluation fault at the constant "
                     "expression, never as a deferred runtime fault "
                     "(fix #4844, §17.14, v0.307)");
-                return std::nullopt;
             }
             // narrow #4855: the compiler must never call a runtime op that
             // can abort(). Of the ops this fold calls, only bz_decimal_div
@@ -12355,15 +12370,13 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
                                      ((__uint128_t)a.mid32 << 32) | a.lo32;
                     for (std::uint32_t k = sa; k < sb; ++k) {
                         if (ma > kMax96 / 10) {
-                            ctx_.diagnostics().report(
-                                Severity::Error, e.span.begin,
+                            return fault(
                                 "the decimal constant expression `mod` would "
                                 "overflow the 96-bit decimal mantissa during "
                                 "scale alignment — §17.14 rejects an "
                                 "evaluation fault at the constant expression, "
                                 "never as a deferred runtime fault "
                                 "(fix #4844, §17.14, v0.307)");
-                            return std::nullopt;
                         }
                         ma *= 10;
                     }
@@ -12383,15 +12396,13 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
             // trustworthy), and emit the §17.14 error at the constant
             // expression itself.
             if (faulted) {
-                ctx_.diagnostics().report(
-                    Severity::Error, e.span.begin,
+                return fault(
                     "the decimal constant expression `" +
                     std::string(b->op) +
                     "` would raise `OverflowException` (the result is outside "
                     "`decimal`'s 96-bit range) — §17.14 rejects an "
                     "evaluation fault at the constant expression, never as a "
                     "deferred runtime fault (fix #4844, §17.14, v0.307)");
-                return std::nullopt;
             }
             r = makeDec(out);
         } else {
@@ -12419,138 +12430,9 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
                                  : ieee(l->d, rr->d);
             r = makeBin(rk, d);
         }
-    } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
-        // §17.14: a reference to a `const` — local or class-level (the same
-        // two declaration kinds foldConstIdentTC walks). An IMPORTED
-        // floating const carries no AST initializer; fix #4843 falls back
-        // to the typed value the loader populated (`floatValue` /
-        // `decimalValue`), the same pattern fix #3230 used for integers.
-        Symbol* s = lookupName(id->name, foldInDeclScope_);
-        if (!s) return std::nullopt;
-        const ast::Expr* val = nullptr;
-        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s->decl))
-            val = lc->value.get();
-        else
-            val = constInitializer(s);
-        if (val) {
-            // fix #4856 (§17.14 / §2.8.3, v0.307): a class const's initializer
-            // names are resolved in its DECLARING scope, not the use site's.
-            r = inConstDeclScope(
-                s, [&] { return foldNumConstExprTC(*val, depth + 1); });
-        } else if (auto* cms = dynamic_cast<ConstMemberSymbol*>(s)) {
-            // fix #4843 / §5.2 / §17.14 (v0.307): an IMPORTED `const K: T;`
-            // carries no AST initializer, so the AST path above returned
-            // nullopt. Read the typed value the loader populated — for
-            // float/double it is `floatValue`; for `decimal` it is
-            // `decimalValue`. A nullopt means the textual carrier was not
-            // a §17.14-foldable form (the producer's §4.3/§4.4 diagnostic
-            // is the source of truth, so we decline silently rather than
-            // re-diagnose).
-            if (cms->floatValue) {
-                const PrimitiveType pt = cms->declaredPrimitiveType.value_or(
-                    PrimitiveType::Double);
-                if (pt == PrimitiveType::Float) {
-                    r = makeBin(K::Float, *cms->floatValue);
-                } else if (pt == PrimitiveType::Double) {
-                    r = makeBin(K::Double, *cms->floatValue);
-                }
-            } else if (cms->decimalValue) {
-                FoldedNumConst dv;
-                dv.kind = K::Decimal;
-                dv.dec[0] = (*cms->decimalValue)[0];
-                dv.dec[1] = (*cms->decimalValue)[1];
-                dv.dec[2] = (*cms->decimalValue)[2];
-                dv.dec[3] = (*cms->decimalValue)[3];
-                r = dv;
-            }
-        }
-    } else if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
-        auto* head = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
-        // fix #4877 / §5.2 / §17.14 (v0.307): a qualified-import
-        // `Lib.C.K` — `ma->target` is itself a `MemberAccessExpr`
-        // (`Lib.C`), not an `IdentifierExpr` — resolves the same way the
-        // bare-identifier arm below resolves `C.K`, but C is an exported
-        // type of an imported module rather than a local lookup. The
-        // post-#4843 `C.K` arm covers the LOCAL path; without this
-        // extension the fold returned nullopt for `Lib.C.K`, the cast
-        // site declined to fold, and `int(Lib.C.K)` for
-        // `Lib.C.K := 1.0e30` admitted at compile time and faulted at
-        // runtime (Unhandled exception: System.OverflowException) —
-        // exactly the §17.14 prohibition this function is the canonical
-        // guard against. Factored out so the local and qualified paths
-        // share the const-member fold logic.
-        auto foldClassConst = [&](TypeSymbol* ts,
-                                  std::string_view member) -> bool {
-            auto* cms = dynamic_cast<ConstMemberSymbol*>(
-                lookupMember(ts, member));
-            if (!cms) return false;
-            const ast::Expr* val = constInitializer(cms);
-            if (val) {
-                // fix #4856: fold `C.K`'s initializer in C's scope.
-                r = inConstDeclScope(cms, [&] {
-                    return foldNumConstExprTC(*val, depth + 1);
-                });
-            } else {
-                // fix #4843 / §5.2 / §17.14 (v0.307): an IMPORTED
-                // `C.K: T;` — the loader's typed value is read here so
-                // `int(Lib.C.K)` for an imported double / decimal const
-                // folds the same way it does for an integer const (fix
-                // #3230's pattern).
-                if (cms->floatValue) {
-                    const PrimitiveType pt =
-                        cms->declaredPrimitiveType.value_or(
-                            PrimitiveType::Double);
-                    if (pt == PrimitiveType::Float) {
-                        r = makeBin(K::Float, *cms->floatValue);
-                    } else if (pt == PrimitiveType::Double) {
-                        r = makeBin(K::Double, *cms->floatValue);
-                    }
-                } else if (cms->decimalValue) {
-                    FoldedNumConst dv;
-                    dv.kind = K::Decimal;
-                    dv.dec[0] = (*cms->decimalValue)[0];
-                    dv.dec[1] = (*cms->decimalValue)[1];
-                    dv.dec[2] = (*cms->decimalValue)[2];
-                    dv.dec[3] = (*cms->decimalValue)[3];
-                    r = dv;
-                }
-            }
-            return r.has_value();
-        };
-        if (!head) {
-            // Qualified-import `Lib.C.K`. Walk the `Lib.C` prefix through
-            // `sourceImports_` + `importedTypesOf` (the same lookup
-            // `resolveMemberAccess` uses for the import-alias / single-
-            // segment module case), then run the const-member fold.
-            auto* innerMA =
-                dynamic_cast<const ast::MemberAccessExpr*>(ma->target.get());
-            if (!innerMA) return std::nullopt;
-            auto* modHead =
-                dynamic_cast<const ast::IdentifierExpr*>(innerMA->target.get());
-            if (!modHead) return std::nullopt;
-            const std::string modName(modHead->name);
-            // `importAliases_` keys an alias to its dotted module name;
-            // a bare `Lib.C.K` writes `Lib` (the module name itself), but
-            // an aliased form `Mod = Lib; Mod.C.K` writes `Mod`. Cover
-            // both.
-            std::string resolvedMod;
-            auto aliasIt = importAliases_.find(modName);
-            if (aliasIt != importAliases_.end()) {
-                resolvedMod = aliasIt->second;
-            } else if (sourceImports_.count(modName)) {
-                resolvedMod = modName;
-            }
-            if (resolvedMod.empty()) return std::nullopt;
-            const auto* exported = ctx_.importedTypesOf(resolvedMod);
-            if (!exported) return std::nullopt;
-            TypeSymbol* ts = nullptr;
-            for (TypeSymbol* candidate : *exported) {
-                if (candidate->name == innerMA->member) { ts = candidate; break; }
-            }
-            if (!ts) return std::nullopt;
-            if (!foldClassConst(ts, ma->member)) return std::nullopt;
-        } else {
-        const PrimitiveType hp = primitiveFromName(head->name);
+    } else if (const PrimitiveType hp = wrapperType();
+               hp != PrimitiveType::None) {
+        auto* ma = static_cast<const ast::MemberAccessExpr*>(&e);
         if (hp == PrimitiveType::Double || hp == PrimitiveType::Float) {
             // stdlib §9.2's compiler-provided constants, with the values
             // codegen materialises (LlvmBackend_Exprs.cpp, "static
@@ -12591,101 +12473,33 @@ ExprTC::foldNumConstExprTC(const ast::Expr& e, int depth) {
             auto dv = decimalLiteralValue(text);
             if (!dv) return std::nullopt;
             r = makeDec(*dv);
-        } else if (hp == PrimitiveType::None) {
-            // A qualified class const `C.K` (or `Alias.K`), resolved the way
-            // foldIntConstExprTC's #2986 / #4071 arm resolves it.
-            Symbol* hs = lookupName(head->name);
-            if (!hs) return std::nullopt;
-            TypeSymbol* ts = dynamic_cast<TypeSymbol*>(hs);
-            if (!ts)
-                if (auto* aliasSym = dynamic_cast<TypeAliasSymbol*>(hs))
-                    ts = resolveAliasToTypeSymbol(aliasSym);
-            if (!ts) return std::nullopt;
-            auto* cms =
-                dynamic_cast<ConstMemberSymbol*>(lookupMember(ts, ma->member));
-            if (!cms) return std::nullopt;
-            const ast::Expr* val = constInitializer(cms);
-            if (val) {
-                // fix #4856: fold `C.K`'s initializer in C's scope.
-                r = inConstDeclScope(
-                    cms, [&] { return foldNumConstExprTC(*val, depth + 1); });
-            } else {
-                // fix #4843 / §5.2 / §17.14 (v0.307): an IMPORTED
-                // `C.K: T;` — same arm as the bare-identifier path above,
-                // but reached through `MemberAccessExpr`. The loader's
-                // typed value is read here so `int(Lib.C.K)` for an
-                // imported double / decimal const folds the same way it
-                // does for an integer const (fix #3230's pattern).
-                if (cms->floatValue) {
-                    const PrimitiveType pt = cms->declaredPrimitiveType.value_or(
-                        PrimitiveType::Double);
-                    if (pt == PrimitiveType::Float) {
-                        r = makeBin(K::Float, *cms->floatValue);
-                    } else if (pt == PrimitiveType::Double) {
-                        r = makeBin(K::Double, *cms->floatValue);
-                    }
-                } else if (cms->decimalValue) {
-                    FoldedNumConst dv;
-                    dv.kind = K::Decimal;
-                    dv.dec[0] = (*cms->decimalValue)[0];
-                    dv.dec[1] = (*cms->decimalValue)[1];
-                    dv.dec[2] = (*cms->decimalValue)[2];
-                    dv.dec[3] = (*cms->decimalValue)[3];
-                    r = dv;
-                }
-            }
         }
+    } else if (const auto value = referencedConstantTC(e, depth)) {
+        // §17.14: a reference to a `const`.
+        switch (value->type) {
+            case PrimitiveType::Float:
+                r = makeBin(K::Float, value->binary);
+                break;
+            case PrimitiveType::Double:
+                r = makeBin(K::Double, value->binary);
+                break;
+            case PrimitiveType::Decimal:
+                r = makeDec({value->decimal[0], value->decimal[1],
+                             value->decimal[2], value->decimal[3]});
+                break;
+            case PrimitiveType::Bool:
+            case PrimitiveType::String:
+                return std::nullopt;
+            default:
+                r.emplace().i = value->integer();
+                break;
         }
     } else if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
-        // fix #4843 / §17.14 (v0.307): `(if c then a else b)` is a constant
-        // expression when c, a, and b are constant expressions. A
-        // boolean-typed condition is a §17.14 constant in two forms — a
-        // literal (`true` / `false`) is one by §17.14's literal arm, and a
-        // `const B := true;` reference reads as the same literal by §17.14's
-        // const-reference arm. The branch is folded recursively, so an
-        // arithmetic-branch operand that itself faults fires the §17.14 arm
-        // of THIS function (the decimal overflow / divide-by-zero path
-        // above) at the same site — the issue's repro
-        // `int((if true then 1.0e30 else 0.0))` now reports the §5.2
-        // constant-operand compile error on `1.0e30` exactly as it does for
-        // `int(1.0e30)`.
+        // §17.14 (fix #4843): constant when its condition and its branches are;
+        // only the chosen branch is evaluated (§20).
         if (!ce->condition || !ce->thenValue || !ce->elseValue)
             return std::nullopt;
-        std::optional<bool> cv;
-        if (auto* bl = dynamic_cast<const ast::BoolLiteralExpr*>(
-                ce->condition.get())) {
-            cv = bl->value;
-        } else if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(
-                       ce->condition.get())) {
-            // fix #4843: a `const B := true;`-style boolean reference
-            // (§17.14's const-reference arm). Walk the same lexical path
-            // the integer fold walks (fix #3617), but for the boolean
-            // arm: a class-level const carries its initializer through
-            // `boolValue` (added below) the way integer consts carry
-            // `intValue`. A missing value leaves the fold declined.
-            Symbol* s = lookupName(id->name, foldInDeclScope_);
-            if (s) {
-                if (auto* lc =
-                        dynamic_cast<const ast::LocalConstDecl*>(s->decl)) {
-                    if (lc->value) {
-                        if (auto* bl2 = dynamic_cast<
-                                const ast::BoolLiteralExpr*>(lc->value.get()))
-                            cv = bl2->value;
-                    }
-                } else if (auto* cd =
-                               // SEAM-DEBT: #4911 imported const falls through to the ConstMemberSymbol arm;
-                               // confirmed by seam_debt_4911_imported_symbol_audit.test 2 (imported_bool_const_if_folding_site2, PASS at 2230399c)
-                               dynamic_cast<const ast::ConstDecl*>(s->decl)) {
-                    if (cd->value) {
-                        if (auto* bl2 = dynamic_cast<
-                                const ast::BoolLiteralExpr*>(cd->value.get()))
-                            cv = bl2->value;
-                    }
-                } else if (auto* cms = dynamic_cast<ConstMemberSymbol*>(s)) {
-                    if (cms->boolValue) cv = *cms->boolValue;
-                }
-            }
-        }
+        const auto cv = foldBoolConstTC(*ce->condition, depth + 1);
         if (!cv) return std::nullopt;
         auto branch = *cv ? ce->thenValue.get() : ce->elseValue.get();
         return foldNumConstExprTC(*branch, depth + 1);
@@ -35234,7 +35048,8 @@ void ExprTC::checkImportedCallArity(
             // twin's literal goes through.
             if (!sema::formalParamDefaultExpr(ctx_, *ms, j) &&
                 !sema::importedDefaultTextIsMaterializable(
-                    sema::formalParamDefaultText(*ms, j)))
+                    sema::formalParamDefaultText(*ms, j),
+                    sema::formalParamResolvedType(*ms, j)))
                 ctx_.diagnostics().report(
                     Severity::Error, ce.span.begin,
                     desc + ": parameter `" +
@@ -44777,7 +44592,8 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                         // twin's literal goes through.
                         if (!sema::formalParamDefaultExpr(ctx_, *boundCs, j) &&
                             !sema::importedDefaultTextIsMaterializable(
-                                sema::formalParamDefaultText(*boundCs, j)))
+                                sema::formalParamDefaultText(*boundCs, j),
+                                sema::formalParamResolvedType(*boundCs, j)))
                             ctx_.diagnostics().report(
                                 Severity::Error, ne.span.begin,
                                 desc + ": parameter `" +
@@ -46457,7 +46273,8 @@ void ExprTC::checkImportedNewExprArgs(
             // same-module twin's literal goes through.
             if (!sema::formalParamDefaultExpr(ctx_, *cs, j) &&
                 !sema::importedDefaultTextIsMaterializable(
-                    sema::formalParamDefaultText(*cs, j)))
+                    sema::formalParamDefaultText(*cs, j),
+                    sema::formalParamResolvedType(*cs, j)))
                 ctx_.diagnostics().report(
                     Severity::Error, ne.span.begin,
                     desc + ": parameter `" +

@@ -1,5 +1,6 @@
 #include "codegen/RuntimeTypes.hpp"
 
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 
 namespace bezel::codegen {
@@ -28,6 +29,14 @@ llvm::StructType* RuntimeTypes::decimalStructType() {
         decimal_ = llvm::StructType::create(
             c, {i32(c), i32(c), i32(c), i32(c)}, "bz.decimal");
     return decimal_;
+}
+
+llvm::Constant* RuntimeTypes::decimalConstant(
+    const std::array<std::uint32_t, 4>& words) {
+    std::array<llvm::Constant*, 4> fields{};
+    for (std::size_t i = 0; i < words.size(); ++i)
+        fields[i] = llvm::ConstantInt::get(i32(context_), words[i]);
+    return llvm::ConstantStruct::get(decimalStructType(), fields);
 }
 
 llvm::StructType* RuntimeTypes::guidStructType() {

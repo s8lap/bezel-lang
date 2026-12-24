@@ -18,7 +18,7 @@
 #
 # class1: dynamic_cast<const ast::TypeDecl*>(<sym>->decl) - wrong-but-quiet
 #         for an imported symbol.
-4    src/codegen/LlvmBackend_Setup.cpp
+3    src/codegen/LlvmBackend_Setup.cpp
 4    src/module/ModuleMetadataBuilder.cpp
 1    src/ownership/Ownership_Checks.cpp
 1    src/sema/EnumValues.hpp
@@ -51,7 +51,7 @@
 4    src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp
 4    src/module/ModuleLoader.cpp
-10   src/module/ModuleMetadataBuilder.cpp
+9    src/module/ModuleMetadataBuilder.cpp
 4    src/ownership/Ownership.cpp
 3    src/ownership/Ownership_Checks.cpp
 1    src/sema/DefiniteAssignment.cpp

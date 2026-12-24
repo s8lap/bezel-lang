@@ -20169,7 +20169,8 @@ void Emitter::disposeDiscardedOwnedOut(llvm::Value* scratch,
 bool Emitter::fillOmittedParamDefaults(
         const std::vector<ast::Param>& params,
         std::vector<llvm::Value*>& ordered,
-        std::vector<const ast::Expr*>* orderedExprs) {
+        std::vector<const ast::Expr*>* orderedExprs,
+        const sema::ConstructorSymbol* importedCtor) {
     // fix #4967 (§5.1 "Nullable conversions", v0.307): the `S? → T?` lifted
     // widening at a CALL ARGUMENT. §5.1: "The two rules compose through at
     // most one `?` on each side", so an `int?` argument binds a `long?`
@@ -20244,6 +20245,26 @@ bool Emitter::fillOmittedParamDefaults(
         if (!ordered[j]) {
             const ast::Expr* dv = params[j].defaultValue.get();
             if (!dv) return false;
+            // `null` and `default(T)` name no constant: they lower from the
+            // expression, at the formal's own (possibly generic) type.
+            if (importedCtor && !dynamic_cast<const ast::NullLiteralExpr*>(dv) &&
+                !dynamic_cast<const ast::DefaultExpr*>(dv)) {
+                const sema::TypeRef* formalTy =
+                    sema::formalParamResolvedType(*importedCtor, j);
+                if (formalTy && calleeFormalSubstParams_ == &params &&
+                    !calleeFormalSemaSubst_.empty())
+                    formalTy = types_->substitute(formalTy,
+                                                  calleeFormalSemaSubst_);
+                if (sema::formalParamDefaultExpr(ctx_, *importedCtor, j) ||
+                    sema::importedDefaultTextIsMaterializable(
+                        sema::formalParamDefaultText(*importedCtor, j),
+                        formalTy)) {
+                    ordered[j] = importedCtorDefaultArgValue(*importedCtor, j,
+                                                             formalTy);
+                    if (!ordered[j]) return false;
+                    continue;
+                }
+            }
             // Temporarily bind each already-computed earlier parameter so the
             // default expression's references resolve to this call's values.
             auto savedParams = paramSlots_;
@@ -20698,7 +20719,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                       std::vector<llvm::Value*>& out,
                       std::vector<const ast::Expr*>* outExprs,
                       bool nullTransferredOwned,
-                      std::vector<AccessorRefArg>* accessorRefArgs) {
+                      std::vector<AccessorRefArg>* accessorRefArgs,
+                      const sema::ConstructorSymbol* importedCtor) {
     // fix #4967 (§5.1 `S? → T?`, v0.307): the same lifted widening as the
     // identically-named lambda in fillOmittedParamDefaults above — see there.
     auto widenNullableArgPayload = [this](llvm::Value* v,
@@ -22244,7 +22266,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
     // fix #3777: the §22.5 omitted-default fill is now `fillOmittedParamDefaults`
     // — the same body, stated once, so that `emitChainCall` fills a chain
     // call's omitted tail by the identical rule rather than by a second copy.
-    if (!fillOmittedParamDefaults(params, ordered, &orderedExprs)) return false;
+    if (!fillOmittedParamDefaults(params, ordered, &orderedExprs, importedCtor))
+        return false;
     for (std::size_t j = 0; j < params.size(); ++j) {
         out.push_back(ordered[j]);
         if (outExprs) outExprs->push_back(orderedExprs[j]);

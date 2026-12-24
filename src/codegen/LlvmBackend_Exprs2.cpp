@@ -14699,7 +14699,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         ok = buildOrderedArgs(earlyCd->params, ne.args, eArgs,
                                               &eArgExprs,
                                               /*nullTransferredOwned=*/true,
-                                              &accessorRefArgs);
+                                              &accessorRefArgs, earlyCs);
                     });
                     currentCallee_ = savedCtorCallee;
                     // fix #4945 (§14.1 / §7.10, v0.307): restore bare-`T`
@@ -14846,7 +14846,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 builtArgs = buildOrderedArgs(cd->params, ne.args, args,
                                               &ctorArgExprs,
                                               /*nullTransferredOwned=*/true,
-                                              &accessorRefArgs);
+                                              &accessorRefArgs, cs);
             });
             // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
             restoreCtorBareTParamCarriers(cd->params, bareTBase, args,
@@ -16046,7 +16046,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 builtArgs = buildOrderedArgs(cd->params, ne.args, args,
                                               &ctorArgExprs,
                                               /*nullTransferredOwned=*/true,
-                                              &accessorRefArgs);
+                                              &accessorRefArgs, cs);
             });
             currentCallee_ = savedCtorCallee;
             // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
@@ -17581,9 +17581,7 @@ llvm::Value* Emitter::tryLowerEnumFromUnderlyingOrNull(
 //
 // The values come from `enumValue_` (computeEnumValues), the same map the
 // enum cast and the §9.8 serializer read: it covers local and imported
-// enums alike and folds §10.2's explicit-value + auto-increment rule with
-// the qualified-reference form (#5402) that sema's own
-// `sema::enumDeclaredValues` does not fold.
+// enums alike.
 //
 // Returns false when the table cannot be built — a declared constant with no
 // known underlying value. §10.2 requires every value to be a compile-time
@@ -18401,16 +18399,6 @@ llvm::Value* Emitter::buildRecordValue(
         if (text && !text->empty()) {
             const sema::TypeRef* fty = recordMemberTypeResolved(m);
             if (llvm::Value* v = foldImportedConstText(*text, fty)) {
-                if (isNullableValueTy(fty)) {
-                    auto* expectedSt = nullableValueStructTy(fty);
-                    if (v->getType() != expectedSt) {
-                        if (v->getType()->isPointerTy() &&
-                            llvm::isa<llvm::ConstantPointerNull>(v))
-                            v = nullableValueNull(fty);
-                        else if (v->getType() == expectedSt->getElementType(1))
-                            v = wrapNullableValue(fty, v);
-                    }
-                }
                 builder_.CreateStore(
                     v, builder_.CreateStructGEP(st, slot, idxIt->second));
                 replayed = true;
@@ -18957,7 +18945,7 @@ llvm::Value* Emitter::buildRecordValue(
         const std::size_t bareTBase = bareTParamNarrowUnwraps_.size();
         bool builtRecArgs = buildOrderedArgs(cd->params, args, ordered, nullptr,
                                              /*nullTransferredOwned=*/true,
-                                             &accessorRefArgs);
+                                             &accessorRefArgs, cs);
         // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
         restoreCtorBareTParamCarriers(cd->params, bareTBase, ordered, recSemaTy);
         genericSubst_ = std::move(recSubst);

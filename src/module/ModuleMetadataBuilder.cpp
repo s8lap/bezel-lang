@@ -3,6 +3,7 @@
 #include "module/ModuleLoader.hpp"  // isImplProvidedModuleName
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <functional>
@@ -19,6 +20,9 @@
 #include "common/OwnershipFacts.hpp"
 #include "lexer/Lexer.hpp"
 #include "sema/ConstFold.hpp"
+#include "sema/EnumValues.hpp"
+#include "sema/ExprTypecheck.hpp"  // sema::evaluateConstant
+#include "sema/ImportedConstant.hpp"
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2: the §28.14 receiver-capture requirement
 #include "sema/SemaContext.hpp"
@@ -279,23 +283,30 @@ MetaType convertAstType(const ast::Type* astType, sema::SemaContext& ctx) {
 
 // --- §22.5 / §11 / §10 textual values ---------------------------------------
 
-// Best-effort textual rendering of a simple constant expression (literal,
-// boolean, null, simple identifier/member-access). Used for §22.5 parameter
-// defaults, §11 const values, and §10.2 explicit enum values. Returns "" when
-// the expression is not a shape we render here — the schema fields are
-// advisory (the loader re-parses them for named/optional-arg reproduction), so
-// an empty rendering is a safe fallback, not a correctness gap.
-//
-// `ctx`, when non-null, is consulted to FOLD `IdentifierExpr` /
-// `MemberAccessExpr` const references (`SomeConst`, `C.K`) to their initializer
-// value rather than rendering them by NAME — fix #3213 (§22.5 / §2.5, v0.254).
-// A name has no importer-side meaning (the same reason `foldImportedConstText`
-// declines a name today, and the same argument #2898 made for literal
-// arithmetic). The ctx-aware path is a no-op for every call site that has no
-// SemaContext in scope (e.g. enum value rendering), so the legacy behavior is
-// preserved.
+// The text of a constant expression, for §22.5 parameter defaults, §22.12 const
+// values, §22.8 field initializers and the elements of a §15.4 literal default:
+// a literal as written, `default(T)`, an enum constant, or the finished value of
+// any other §17.14 constant (sema::evaluateConstant). A name that has no such
+// value is rendered as a name, which the importer reports; "" for every other
+// expression. Without a `ctx` (the text of a clause) names stay names.
 std::string renderConstExpr(const ast::Expr* e,
                             sema::SemaContext* ctx = nullptr);
+
+// Does an importer read `constant` as this module does? It takes every enum for
+// one over `int` (#11314), and a value that does not fold (§10.2) is not known. A
+// default that names any other constant is not carried, so that the importer
+// reports the omitted argument (§22.5).
+bool importerReadsEnumConstant(const sema::EnumConstantSymbol& constant) {
+    const sema::TypeRef* underlying = constant.parent->enumUnderlyingType;
+    if (underlying && underlying->primitive != sema::PrimitiveType::Int)
+        return false;
+    const auto declared = sema::enumDeclaredValues(*constant.parent);
+    for (const auto& [name, value] : declared.constants)
+        if (name == constant.name)
+            return declared.complete &&
+                   sema::fitsConstIntRange(value, sema::PrimitiveType::Int);
+    return false;
+}
 
 std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
     if (e == nullptr) return "";
@@ -307,6 +318,8 @@ std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
         return std::string(c->text);
     if (auto* s = dynamic_cast<const ast::StringLiteralExpr*>(e))
         return std::string(s->text);
+    if (auto* v = dynamic_cast<const ast::VerbatimStringExpr*>(e))
+        return std::string(v->text);
     if (auto* b = dynamic_cast<const ast::BoolLiteralExpr*>(e))
         return b->value ? "true" : "false";
     if (dynamic_cast<const ast::NullLiteralExpr*>(e))
@@ -333,30 +346,33 @@ std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
             typeName = "T";  // §17.11 rejects `default(<unresolved>)`; be robust.
         return "default(" + typeName + ")";
     }
-    // fix #3213 (§22.5 / §2.5, v0.254): a `:= SomeConst` / `:= C.K` const
-    // reference is FOLDED to its value (the constant's own initializer
-    // expression) rather than rendered BY NAME. Folding is recursive —
-    // transitive const refs unwrap to a literal — and reuses the literal arms
-    // above for the leaf. Only `ConstMemberSymbol` is folded here: a
-    // §22.12-compatible const initializer is itself a compile-time constant
-    // expression, and the const's `ast::ConstDecl::value` IS that expression,
-    // so we have exactly the thing `renderConstExpr` already knows how to
-    // render. A name has no importer-side meaning: the same reason
-    // `foldImportedConstText` declines a name today, and the same argument
-    // #2898 made for literal arithmetic (folded, not rendered).
-    //
-    // Gated on `ctx` so this arm is a no-op for the legacy call sites that
-    // pass nullptr (enum value text, const member `valueText` for a const
-    // whose initializer is itself a literal — already covered by the literal
-    // arms, so the recursion terminates in one step).
     if (ctx != nullptr) {
-        sema::Symbol* sym = ctx->exprSymbol(*e);
-        if (auto* cms = dynamic_cast<sema::ConstMemberSymbol*>(sym)) {
-            if (auto* cd = dynamic_cast<const ast::ConstDecl*>(cms->decl)) {
-                if (cd->value) return renderConstExpr(cd->value.get(), ctx);
-            }
+        // §10: an enum constant travels as `Color.Green` however the source
+        // reaches it (`Lib.Color.Green`): the declared type of the parameter or
+        // the field is the enum (sema::importedEnumConstant).
+        if (auto* constant = dynamic_cast<const sema::EnumConstantSymbol*>(
+                ctx->exprSymbol(*e));
+            constant && constant->parent) {
+            if (!importerReadsEnumConstant(*constant)) return "";
+            return std::string(constant->parent->name) + "." +
+                   std::string(constant->name);
         }
+        // §17.14: every other constant expression — a reference to a `const`,
+        // an operator, `nameof`, an `(if …)` — travels as its finished VALUE
+        // (fix #3213, #2898). The names in it mean nothing to the importer, and
+        // a same-named constant there would silently supply another value. The
+        // evaluator is the one the type checker decides by.
+        if (const auto value = sema::evaluateConstant(*e, *ctx))
+            return sema::importedConstantText(*value);
+    } else if (const auto folded = sema::foldIntConst(
+                   *e, [](std::string_view, int) -> std::optional<long long> {
+                       return std::nullopt;
+                   })) {
+        // The text of a clause (fallbackExprText) shows literal arithmetic.
+        return std::to_string(*folded);
     }
+    // Not a constant, or one whose value is not known at compile time: the
+    // importer reports the text (Emitter::foldImportedConstText).
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
         return std::string(id->name);
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
@@ -364,45 +380,6 @@ std::string renderConstExpr(const ast::Expr* e, sema::SemaContext* ctx) {
         if (base.empty()) return "";
         return base + "." + std::string(ma->member);
     }
-    // fix #2898 (§17.14 / §2.8.2 clause 2, v0.240): a §17.14 compile-time
-    // constant that is not a BARE literal — `:= 100 + 7` — has no arm above, so
-    // it rendered "" and every consumer read that as "not a compile-time
-    // constant". For an imported generic's instance field that is a FALSE
-    // REJECT: #2860's guard is category-blind (it asks whether a value reached
-    // the slot), so an empty rendering makes it refuse a construction §2.8.2
-    // clause 2 requires to behave exactly as the same-module one does.
-    //
-    // FOLD, don't render. The alternative — rendering `100 + 7` textually —
-    // would widen what `valueText` may CONTAIN, and it is consumed as text by
-    // codegen (`constValues_`, ModuleLoader.cpp), so every consumer would have
-    // to become an evaluator. Folding keeps `valueText` a literal, the shape
-    // they all already assume, so no consumer changes and none can regress.
-    //
-    // The arithmetic is `sema::foldIntConst`, the ONE §17.14 folder — already
-    // shared by type resolution, ExprTypecheck and codegen's enum path — rather
-    // than a second evaluator here, which would be free to drift from it.
-    //
-    // The resolver deliberately answers nullopt for EVERY identifier, so only
-    // literal arithmetic folds. That is not a limitation to remove later
-    // without thought: `renderConstExpr` above renders a bare `IdentifierExpr`
-    // as its NAME, which has no guaranteed importer-side meaning, and resolving
-    // names here would let a same-named-but-different const on the importing
-    // side silently supply a value. A loud rejection is the correct outcome for
-    // anything this cannot fold; #2874 covers carrying genuinely non-constant
-    // initializers.
-    //
-    // Integer-only by construction (foldIntConst's domain): a float-valued
-    // constant expression still renders "" and is still rejected, unchanged.
-    // Range is deliberately NOT re-checked here — a folded value reaches its
-    // slot by exactly the path a bare literal of the same value does, so this
-    // makes `:= 100 + 7` behave identically to `:= 107` and introduces no case
-    // the literal spelling does not already have (see #2926 for the missing
-    // field-initializer assignability check, which governs both spellings).
-    if (auto folded = sema::foldIntConst(
-            *e, [](std::string_view, int) -> std::optional<long long> {
-                return std::nullopt;
-            }))
-        return std::to_string(*folded);
     return "";
 }
 
@@ -601,20 +578,6 @@ bool metaMemberSignatureNamesAny(const MetaMember& m,
     for (const MetaParam& p : m.params)
         if (metaTypeNamesAny(p.type, names)) return true;
     return false;
-}
-
-// Try to read a plain non-negative integer from an int-literal expression
-// (§10.2 explicit enum value). Returns true + value on success.
-bool tryEvalIntLiteral(const ast::Expr* e, std::int64_t& out) {
-    auto* i = dynamic_cast<const ast::IntLiteralExpr*>(e);
-    if (i == nullptr) return false;
-    // fix #2936: decode through the ONE literal parser. This was
-    // `std::strtoll(text, &end, 0)`, whose base-0 auto-detection covers `0x`
-    // but NOT grammar A.8's `0b` binary form and not `_` digit separators — so
-    // a §10.2 explicit enum value written `0b101` continued as if it were 0,
-    // and `1_000` as if it were 1.
-    out = common::parseIntLiteral(i->text);
-    return true;
 }
 
 // --- §22.16 contract-record carriage (#2054) -------------------------------
@@ -1706,7 +1669,7 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
         for (auto mod : m.modifiers)
             if (mod == "static") isStaticField = true;
         if (!isStaticField && fd->initializer) {
-            out.valueText = renderConstExpr(fd->initializer.get());
+            out.valueText = renderConstExpr(fd->initializer.get(), &ctx);
         }
         // fix #2860 (§2.8.2 "No restrictions beyond visibility" / §22.8 step 2,
         // v0.240): also carry a GENERIC type's INSTANCE field initializer text.
@@ -2236,7 +2199,8 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
                 for (auto mod : m.modifiers)
                     if (mod == "static") { isStaticProp = true; break; }
                 if (!isStaticProp)
-                    out.valueText = renderConstExpr(pd->autoInitializer.get());
+                    out.valueText =
+                        renderConstExpr(pd->autoInitializer.get(), &ctx);
                 // fix #3736 (§9.2 / §22.8 step 2 / §2.8.2, v0.286): also carry
                 // the RAW initializer source text via `fieldInitText` —
                 // reusing the exact wire slot fix #3723 widened for the
@@ -2561,7 +2525,7 @@ bool convertMember(const sema::MemberSymbol& m, bool inInterface,
             // metadata and FOLDED at the importer's read site (issue #328
             // FINDING [3] BUG A) — the library emits NO storage global for a
             // const, so a cross-module read cannot bind to one.
-            out.valueText = renderConstExpr(cd->value.get());
+            out.valueText = renderConstExpr(cd->value.get(), &ctx);
         }
         return true;
     }
@@ -2634,33 +2598,18 @@ void appendChoiceCases(const sema::TypeSymbol& t, sema::SemaContext& ctx,
     }
 }
 
-void appendEnumConstants(const ast::TypeDecl& td, MetaTypeDecl& out) {
-    std::int64_t next = 0;  // §10.1: declaration order from zero
-    for (const ast::EnumConstant& ec : td.enumConstants) {
+void appendEnumConstants(const sema::TypeSymbol& t, const ast::TypeDecl& td,
+                         MetaTypeDecl& out) {
+    // §10.2: the values this module itself uses.
+    const sema::EnumDeclaredValues declared = sema::enumDeclaredValues(t);
+    for (std::size_t i = 0; i < td.enumConstants.size(); ++i) {
+        const ast::EnumConstant& ec = td.enumConstants[i];
         MetaMember m;
         m.kind = MetaMemberKind::EnumConstant;
         m.name = std::string(ec.name);
         m.visibility = MetaVisibility::Public;  // §10 constants are public
-        std::int64_t value = 0;
-        bool known = false;
-        if (ec.value) {
-            // §10.2 explicit value (only plain integer literals are evaluated
-            // here; a non-literal const expression leaves the value unknown,
-            // and the continuation counter resets to "unknown+1" — i.e. we stop
-            // claiming to know subsequent implicit values).
-            if (tryEvalIntLiteral(ec.value.get(), value)) {
-                known = true;
-                next = value + 1;
-            } else {
-                known = false;
-            }
-        } else {
-            value = next;       // §10.1 / §10.2 continuation
-            known = true;
-            next = value + 1;
-        }
-        m.hasEnumValue = known;
-        m.enumValue = value;
+        m.hasEnumValue = true;
+        m.enumValue = declared.constants[i].second;
         // fix #3140 (§9.8, family F4 of umbrella #3152): the constant's
         // `serialized "<name>"` rename — the string §9.8 puts on the wire. The
         // VALUE has crossed since #328; the wire NAME had no channel at all, so
@@ -3326,7 +3275,7 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
             // their values from the AST so §10.2 continuation is correct.
             // (EnumConstantSymbol is a MemberSymbol; convertMember returns
             // false for it, so it was filtered out — re-add here with values.)
-            appendEnumConstants(*td, out);
+            appendEnumConstants(t, *td, out);
         }
     }
 

@@ -25,11 +25,21 @@
 //   - Call overload resolution (S3d).
 //   - Lambda / case / lambda-body typing (S3e+).
 
+#include <optional>
+
 #include "ast/Node.hpp"
+#include "sema/ImportedConstant.hpp"
 #include "sema/SemaContext.hpp"
 
 namespace bezel::sema {
 
 bool typecheckExpressions(const ast::SourceFile& src, SemaContext& ctx);
+
+// §17.14: the finished value of the constant expression `e`, whose module
+// typecheckExpressions has accepted, by the evaluator that pass itself uses;
+// nullopt when `e` is not constant or its value cannot be determined. The value
+// has the type of the expression, not that of the declaration it initializes.
+std::optional<ImportedConstant> evaluateConstant(const ast::Expr& e,
+                                                 SemaContext& ctx);
 
 } // namespace bezel::sema

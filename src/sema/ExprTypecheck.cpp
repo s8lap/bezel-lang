@@ -27143,11 +27143,7 @@ void ExprTC::checkCasePatternConstantRanges(
 //   * `const n: int := K; var a: [n]int := [7, 8, 9];` — LOCAL: compiles.
 //     IMPORTED base: `arraySizeValue` stayed -1 and codegen emitted MALFORMED IR
 //     ("Invalid indices for GEP pointer type!", IR verification failed).
-// The AST initializer of a SAME-MODULE const symbol (a local `const` or a
-// class `ConstDecl`); null for an imported const, which has no AST and is
-// read off its ConstMemberSymbol instead (fix #3230 below). One accessor so
-// foldConstIdentTC and foldBoolConstTC (fix #6913) share one AST read.
-static const ast::Expr* sameModuleConstInitializer(const Symbol* s) {
+const ast::Expr* ExprTC::sameModuleConstInitializer(const Symbol* s) {
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s->decl))
         return lc->value.get();
     if (auto* cd = dynamic_cast<const ast::ConstDecl*>(s->decl))
@@ -27207,41 +27203,10 @@ std::optional<long long> ExprTC::foldIntConstExprTC(const ast::Expr& e) {
     // an inherited member whose look-up misses, or a non-const member all
     // return nullopt and fall back to the historical narrowing diagnostic so
     // no false accept is lifted.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
-        TypeSymbol* t = nullptr;
-        if (auto* id =
-                dynamic_cast<const ast::IdentifierExpr*>(ma->target.get()))
-            if (Symbol* head = lookupName(id->name)) {
-                t = dynamic_cast<TypeSymbol*>(head);
-                // fix #4071 (§5.1 / §17.14 / §27.8, v0.294; family of
-                // #4038/#4048/#4050/#4051/#4070): a `type` alias of the
-                // class declaring the const resolves `head` to a
-                // `TypeAliasSymbol`, so a qualified alias-const reference
-                // like `AliasK4052.V` returned nullopt here — the same
-                // missing-arm shape every other sibling in this family
-                // closed. The fold was supposed to be safely-skippable on
-                // this path (the function's own comment claims "no false
-                // accept is lifted"), but measured behavior contradicts
-                // that: the §5.1 narrowing fall-through produced a
-                // SILENT WRONG VALUE (or, post-#4070/#4076, a false
-                // reject when the narrowing diagnostic happens to fire
-                // for the alias form) instead of folding correctly. The
-                // direct `K.V` spelling already folds; the alias spelling
-                // must too. Resolve through the shared
-                // `resolveAliasToTypeSymbol` helper
-                // (TypeResolution.hpp, #4050/#4051) so an alias-qualified
-                // qualified-const reference is folded exactly like the
-                // direct-name spelling — the alias's own symbol kind
-                // changes nothing; the underlying class/record/etc. is
-                // what `lookupMember` below needs.
-                if (!t)
-                    if (auto* aliasSym =
-                            dynamic_cast<TypeAliasSymbol*>(head))
-                        t = resolveAliasToTypeSymbol(aliasSym);
-            }
-        if (!t) return std::nullopt;
-        Symbol* mem = lookupMember(t, ma->member);
-        auto* cms = dynamic_cast<ConstMemberSymbol*>(mem);
+    // constSymbolOf also reads a `type` alias of the class (fix #4071) and a
+    // module-qualified `Lib.C.K` (fix #4877).
+    if (dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        auto* cms = dynamic_cast<ConstMemberSymbol*>(constSymbolOf(e));
         if (!cms) return std::nullopt;
         auto* cd = dynamic_cast<const ast::ConstDecl*>(cms->decl);
         if (!cd || !cd->value) {
@@ -27334,10 +27299,12 @@ SourceLocation ExprTC::constFaultLoc(const ast::Expr& e) {
 
 std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
                                                 int depth) {
-    if (depth > 256) return std::nullopt;
+    if (depth > kMaxConstantDepth) return std::nullopt;
     if (constFaulted_.count(&e)) return std::nullopt;
+    // A constant narrowed to a nullable target (`p: sbyte? := -128`) is recorded
+    // at that target (§5.1).
     const TypeRef* t = ctx_.exprType(e);
-    if (!t || t->kind != TypeRef::Kind::Primitive || t->nullable ||
+    if (!t || t->kind != TypeRef::Kind::Primitive ||
         !constEvalIntPrim(t->primitive))
         return std::nullopt;
     const PrimitiveType p = t->primitive;
@@ -27384,7 +27351,8 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
         const bool arith = op == "+" || op == "-" || op == "*" || op == "/" ||
                            op == "mod" || op == "%";
         const bool bitwise = op == "&" || op == "|" || op == "^";
-        if (!arith && !bitwise) return std::nullopt;  // shifts: §6.5's check
+        const bool shift = op == "<<" || op == ">>";
+        if (!arith && !bitwise && !shift) return std::nullopt;
         auto l = constIntValueTC(*b->left, depth + 1);
         if (!l) return std::nullopt;
         auto r = constIntValueTC(*b->right, depth + 1);
@@ -27403,6 +27371,19 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
             if (*r == 0) return std::nullopt;
             return fit(*l % *r);  // §6.1: follows the dividend's sign
         }
+        if (shift) {
+            // §6.5: the type is the left operand's. A count outside its width
+            // is a fault (checkShiftCountDomain reports it); a bit shifted out
+            // is discarded.
+            const int width = shiftCountDomainWidth(p);
+            if (*r < 0 || *r >= width) return std::nullopt;
+            if (op == ">>") return fit(*l >> *r);
+            const auto mask = (static_cast<unsigned __int128>(1) << width) - 1;
+            auto bits = static_cast<__int128>(
+                (static_cast<unsigned __int128>(*l) << *r) & mask);
+            if (bits > constEvalMax(p)) bits -= static_cast<__int128>(mask) + 1;
+            return fit(bits);
+        }
         // Bitwise on in-range values: two's complement on the wider
         // representation agrees with the operand width.
         if (*l < 0 || *r < 0) {
@@ -27414,7 +27395,7 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
     }
     if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
         if (!c->condition) return std::nullopt;
-        auto cv = foldBoolConstTC(*c->condition);
+        auto cv = foldBoolConstTC(*c->condition, depth + 1);
         if (!cv) return std::nullopt;
         const ast::Expr* arm = *cv ? c->thenValue.get() : c->elseValue.get();
         if (!arm) return std::nullopt;
@@ -27433,11 +27414,14 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
             }
         }
     }
-    // A `const` reference (bare or qualified): its value through the shared
-    // untyped fold, read at the reference's type (a `ulong` above LLONG_MAX
-    // comes back as its bit pattern).
+    // A `const` reference (bare or qualified): the value of its initializer.
+    // Where that has not been visited yet, the shared untyped fold decides, read
+    // at the reference's type (a `ulong` above LLONG_MAX comes back as its bit
+    // pattern).
     if (dynamic_cast<const ast::IdentifierExpr*>(&e) ||
         dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        if (const auto value = referencedConstantTC(e, depth))
+            return fit(value->integer());
         auto v = foldIntConstExprTC(e);
         if (!v) return std::nullopt;
         __int128 w = *v;
@@ -27549,7 +27533,7 @@ void ExprTC::checkConstEvalFault(const ast::Expr& e) {
 }
 
 std::optional<bool> ExprTC::foldBoolConstTC(const ast::Expr& e, int depth) {
-    if (depth > 64) return std::nullopt;
+    if (depth > kMaxConstantDepth) return std::nullopt;
     if (auto* bl = dynamic_cast<const ast::BoolLiteralExpr*>(&e))
         return bl->value;
     if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e)) {
@@ -27568,25 +27552,7 @@ std::optional<bool> ExprTC::foldBoolConstTC(const ast::Expr& e, int depth) {
             if (*l == isOr) return isOr;  // short-circuit: right not evaluated
             return foldBoolConstTC(*b->right, depth + 1);
         }
-        if (op == "<" || op == ">" || op == "<=" || op == ">=" || op == "=" ||
-            op == "<>") {
-            auto li = constIntValueTC(*b->left);
-            auto ri = constIntValueTC(*b->right);
-            if (li && ri) {
-                if (op == "<") return *li < *ri;
-                if (op == ">") return *li > *ri;
-                if (op == "<=") return *li <= *ri;
-                if (op == ">=") return *li >= *ri;
-                if (op == "=") return *li == *ri;
-                return *li != *ri;
-            }
-            if (op == "=" || op == "<>") {
-                auto lb = foldBoolConstTC(*b->left, depth + 1);
-                auto rb = foldBoolConstTC(*b->right, depth + 1);
-                if (lb && rb) return (op == "=") == (*lb == *rb);
-            }
-        }
-        return std::nullopt;
+        return foldComparisonTC(*b, depth);
     }
     if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
         if (!c->condition) return std::nullopt;
@@ -27596,18 +27562,11 @@ std::optional<bool> ExprTC::foldBoolConstTC(const ast::Expr& e, int depth) {
         if (!arm) return std::nullopt;
         return foldBoolConstTC(*arm, depth + 1);
     }
-    // A `bool` const reference: follow its initializer where it was declared
-    // (fix #4856's discipline). A runtime local const's initializer does not
+    // A `bool` const reference. A runtime local const's initializer does not
     // fold (its leaves are not constants), so it never decides an operand.
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&e)) {
-        Symbol* s = lookupName(id->name, foldInDeclScope_);
-        if (!s) return std::nullopt;
-        const ast::Expr* val = sameModuleConstInitializer(s);
-        if (!val) return std::nullopt;
-        return inConstDeclScope(
-            s, [&] { return foldBoolConstTC(*val, depth + 1); });
-    }
-    return std::nullopt;
+    const auto value = referencedConstantTC(e, depth);
+    if (!value || value->type != PrimitiveType::Bool) return std::nullopt;
+    return value->magnitude != 0;
 }
 
 // §17.14 (v0.184, #1688): same identifier resolution as foldIntConstExprTC

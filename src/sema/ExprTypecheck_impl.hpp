@@ -34,6 +34,7 @@
 
 #include "ast/Node.hpp"
 #include "sema/BuiltinPropertyRead.hpp"
+#include "sema/ImportedConstant.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/SymbolCollection.hpp"
 #include "sema/Symbol.hpp"
@@ -400,6 +401,14 @@ public:
     ExprTC(SemaContext& ctx) : ctx_(ctx) {}
 
     void run(const ast::SourceFile& src);
+
+    // §17.14: the value of a constant expression of any admitted type, at the
+    // type sema recorded for it; nullopt when it is not constant, faults or
+    // cannot be determined (sema::evaluateConstant). An enum constant has its
+    // underlying value. Reports nothing but the `decimal` faults of
+    // foldNumConstExprTC. ExprTypecheck_Constants.cpp.
+    std::optional<ImportedConstant> constantValueTC(const ast::Expr& e,
+                                                    int depth = 0);
 
 private:
     // §22.16 contract-clause static-requires state. The `static` qualifier
@@ -5044,10 +5053,30 @@ private:
     // the written integer type (nullopt: inferred, i.e. the root's own type).
     std::unordered_map<const ast::Expr*, std::optional<PrimitiveType>>
         constInitRoots_;
+    // The nesting of operators and of constants that name one another at which
+    // the typed folds give up; it also ends a cyclic initializer, which is
+    // rejected on its own (checkConstInitCycles).
+    static constexpr int kMaxConstantDepth = 1000;
     // The value of a `bool` constant expression (literal, `not`, `and`/`or`,
-    // an integer or `bool` comparison, a `bool` const reference, an
-    // `(if …)`), or nullopt. Decides the dead operands above.
+    // a comparison, a `bool` const reference, an `(if …)`), or nullopt. Decides
+    // the dead operands above.
     std::optional<bool> foldBoolConstTC(const ast::Expr& e, int depth = 0);
+    // The parts of constantValueTC that the typed folds share: the `char` and
+    // `string` forms, a comparison of any two constants, and a reference to a
+    // `const` — local, member, qualified or imported — whose value is converted
+    // to the type of the reference.
+    std::optional<ImportedConstant> foldTextConstTC(const ast::Expr& e,
+                                                    int depth);
+    std::optional<bool> foldComparisonTC(const ast::BinaryExpr& e, int depth);
+    std::optional<ImportedConstant> referencedConstantTC(const ast::Expr& e,
+                                                         int depth);
+    // The `const` that `e` names, or another symbol or null.
+    Symbol* constSymbolOf(const ast::Expr& e);
+    // The AST initializer of a SAME-MODULE const symbol (a local `const` or a
+    // class `ConstDecl`); null for an imported const, which has no AST and is
+    // read off its ConstMemberSymbol or its metadata text instead (fix #3230).
+    static const ast::Expr* sameModuleConstInitializer(const Symbol* s);
+    std::unordered_map<const Symbol*, ImportedConstant> constantValues_;
     // A diagnostic location for `e`: its own span when the parser stamped
     // one, else the first stamped location among its leading operands (a
     // unary or binary node reached through the precedence climber carries no
@@ -5071,7 +5100,7 @@ private:
     // cascading.
     struct FoldedNumConst {
         enum class Kind { Int, Float, Double, Decimal } kind = Kind::Int;
-        long long i = 0;          // Kind::Int (ULong values are declined)
+        __int128 i = 0;           // Kind::Int: within `long` or `ulong`
         double d = 0.0;           // Kind::Float (exactly a float) / Double
         std::uint32_t dec[4] = {0, 0, 0, 0};  // Kind::Decimal, bz_decimal_t
     };

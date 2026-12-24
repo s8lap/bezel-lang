@@ -1,8 +1,6 @@
 #include "module/ModuleLoader.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cmath>     // fix #4843: std::isfinite (float/double carrier parse)
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -18,9 +16,9 @@
 #include "module/ModuleMetadata.hpp"
 #include "module/ModuleMetadataBuilder.hpp"  // kMetadataSectionName
 #include "common/BuiltinRegistry.hpp"
-#include "common/IntLiteral.hpp"
 #include "parser/Parser.hpp"
 #include "sema/ExprTypecheck.hpp"
+#include "sema/ImportedConstant.hpp"
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2: the §28.14 receiver-capture requirement
 #include "sema/SemaContext.hpp"
@@ -146,144 +144,6 @@ sema::PrimitiveType fromPrimitiveKind(PrimitiveKind p) {
         case PrimitiveKind::Object:  return sema::PrimitiveType::Object;
     }
     return sema::PrimitiveType::None;
-}
-
-// fix #3230 (§17.14 / §15.1 / §22.12; family M11 of umbrella #3152): parse
-// the textual representation of an IMPORTED integer const's compile-time
-// value into a 64-bit signed integer. The wire carries a SINGLE integer
-// literal — `MetaMember::valueText` for an integer-typed const is the FOLDED
-// value (a digit string, possibly signed — fix #2898's "FOLD, don't render"),
-// not the source lexeme — so we parse with the same sign-split logic as
-// codegen's foldImportedConstText (LlvmBackend_Setup.cpp) and the same
-// magnitude decoder as `parseIntLiteral` (common/IntLiteral.hpp, the one
-// decoder for an A.8 literal — `0x` / `0b` / decimal / `_` separators all
-// admitted). Returns nullopt when the text does not start with a digit/sign
-// (a non-integer const reference, a reference to another const/enum by
-// name, an unparseable shape) — sema's fold closures then fall back to
-// returning nullopt, exactly the pre-#3230 behavior. The schema's wire
-// shape stays unchanged: the existing `valueText` is the only carrier and
-// we parse it at load time rather than on every codegen/materialize site.
-std::optional<std::int64_t> parseImportedConstIntText(std::string_view text) {
-    if (text.empty()) return std::nullopt;
-    const char c0 = text.front();
-    // Only fold an integer LITERAL (sign + magnitude). §22.12 permits a const
-    // initializer to reference another const/enum, which renderConstExpr
-    // emitted BY NAME (not as a digit string); folding that as an integer
-    // would silently produce 0. Reject it here so the caller's nullopt arm
-    // is the same fall-back it always was. The sign character is admitted
-    // because the textual channel already admits it (the guard mirrors
-    // LlvmBackend_Setup.cpp:551-552 one-for-one).
-    if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-')) return std::nullopt;
-    const bool negative = (c0 == '-');
-    std::string_view mag = text;
-    if (c0 == '-' || c0 == '+') mag.remove_prefix(1);
-    // parseIntLiteral returns the unsigned magnitude as an i64 bit pattern;
-    // long.MinValue's magnitude is 2^63, which has no positive i64 — so
-    // negate in the UNSIGNED domain (~mv + 1u, two's complement with no
-    // signed arithmetic; same shape as LlvmBackend_Setup.cpp:574-583).
-    const std::uint64_t mv =
-        static_cast<std::uint64_t>(common::parseIntLiteral(mag));
-    return negative ? static_cast<std::int64_t>(~mv + 1u)
-                    : static_cast<std::int64_t>(mv);
-}
-
-// fix #4843 (§5.2 / §17.14, v0.307): an IMPORTED `float` / `double`
-// const's textual value. Same shape as `binaryFloatLiteralValue` in
-// ExprTypecheck_Calls.cpp — nullopt on a non-finite value (an out-of-range
-// literal is already a §4.3 formation error in the producer, so the caller's
-// nullopt arm is the same fall-back the integer parse already takes).
-std::optional<double> parseImportedConstFloatText(std::string_view text,
-                                                  bool isFloat) {
-    if (text.empty()) return std::nullopt;
-    // The textual carrier is the post-normalisation digits (Appendix
-    // A.1's FloatSuffix was already stripped at the producer). Reject a
-    // non-numeric leading char the way `parseImportedConstIntText` does:
-    // a non-literal reference would silently fold to 0 otherwise.
-    const char c0 = text.front();
-    if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.'))
-        return std::nullopt;
-    // Strip the `_` separators the textual channel admits (Appendix A.1's
-    // grouping character) — strtof/strtod do not consume them.
-    std::string digits;
-    digits.reserve(text.size());
-    for (char c : text) {
-        if (c == '_') continue;
-        digits.push_back(c);
-    }
-    // fix #5194 (§4.3, v0.312): use strtof for float (single rounding, ties to
-    // even) and strtod for double.  The double-rounding (strtod+fpcast) was
-    // silently producing a different value than what the producer folded to.
-    if (isFloat) {
-        char* end = nullptr;
-        float v = std::strtof(digits.c_str(), &end);
-        if (end == digits.c_str()) return std::nullopt;
-        if (!std::isfinite(v)) return std::nullopt;
-        return static_cast<double>(v);
-    }
-    char* end = nullptr;
-    double v = std::strtod(digits.c_str(), &end);
-    if (end == digits.c_str()) return std::nullopt;
-    if (!std::isfinite(v)) return std::nullopt;
-    return v;
-}
-
-// fix #4843 (§5.2 / §17.14, v0.307): an IMPORTED `decimal` const's
-// textual value as the 4-word `bz_decimal_t` layout. The same
-// `decimalLiteralValue` path used in ExprTypecheck_Calls.cpp (the runtime
-// `bz_decimal_parse_cstr` parser, faulted by the same `bz_exc` probe).
-// nullopt when the textual carrier fails §4.4 formation in the producer
-// (the producer's §4.4 diagnostic is the source of truth — a fold
-// recovery would be a second-pass error).
-//
-// Implemented inline in this TU (ModuleLoader is linked into the same
-// `bezel_core` library as ExprTypecheck_Calls.cpp, so the runtime's
-// `bz_decimal_parse_cstr` and `bz_exc` are addressable here). Per
-// ExprTypecheck_Calls.cpp the layout is `{lo32, mid32, hi32, flags}` and
-// a fault is a store into the thread-local `bz_exc` slot.
-extern "C" void bz_decimal_parse_cstr(const char* s, void* out,
-                                      void* ove_vtable, void* fe_vtable);
-extern "C" void** bz_exc_addr();
-extern "C" void bz_set_exc(void* slot, void* vtable);
-
-std::optional<std::array<std::uint32_t, 4>>
-parseImportedConstDecimalText(std::string_view text) {
-    if (text.empty()) return std::nullopt;
-    // Strip `_` separators and the trailing `m`/`M` suffix (Appendix A.1).
-    std::string digits;
-    digits.reserve(text.size());
-    for (char c : text) {
-        if (c == '_') continue;
-        if (c == 'm' || c == 'M') continue;
-        digits.push_back(c);
-    }
-    if (digits.empty()) return std::nullopt;
-    std::array<std::uint32_t, 4> dec{0, 0, 0, 0};
-    unsigned char sentinel = 0;
-    void** excSlot = bz_exc_addr();
-    void* saved = *excSlot;
-    *excSlot = nullptr;
-    bz_decimal_parse_cstr(digits.c_str(), dec.data(), &sentinel, &sentinel);
-    const bool faulted = (*excSlot != nullptr);
-    if (faulted) {
-        // `bz_set_exc` calloc's the vtable-on-stack slot; free it so it
-        // doesn't leak into the next probe (the slot is reused, but the
-        // heap bytes would otherwise persist across module loads).
-        std::free(*excSlot);
-    }
-    *excSlot = saved;
-    if (faulted) return std::nullopt;
-    return dec;
-}
-
-// fix #4843 (§17.14, v0.307): an IMPORTED `bool` const's textual value.
-// The textual channel carries the producer's renderConstExpr output —
-// `true` / `false` for a literal (§4.5), or a const-reference name for
-// the const-reference arm (which we decline, matching the integer
-// parse's nullopt-on-non-literal posture).
-std::optional<bool> parseImportedConstBoolText(std::string_view text) {
-    if (text == "true") return true;
-    if (text == "false") return false;
-    return std::nullopt;
 }
 
 ast::TypeDeclKind fromMetaTypeDeclKind(MetaTypeDeclKind k) {
@@ -1399,40 +1259,28 @@ struct Loader {
                     // is the only way to know what K:: enum to emit.
                     c->declaredPrimitiveType = p;
                     using P = sema::PrimitiveType;
-                    if (p == P::Byte || p == P::SByte || p == P::Short ||
-                        p == P::UShort || p == P::Int || p == P::UInt ||
-                        p == P::Long || p == P::ULong) {
-                        c->intValue = parseImportedConstIntText(mm.valueText);
-                    } else if (p == P::Float || p == P::Double) {
-                        // fix #4843 / §5.2 / §17.14 (v0.307): the typed
-                        // `float` / `double` value, the same path
-                        // `binaryFloatLiteralValue` uses for literals. A
-                        // `float` const's textual carrier is rounded to
-                        // single precision the same way codegen does
-                        // (fix #4801's measurement). std::nullopt on a
-                        // non-finite value (an out-of-range literal is
-                        // already a §4.3 formation error in the producer).
-                        if (auto dv = parseImportedConstFloatText(
-                                mm.valueText, p == P::Float))
-                            c->floatValue = *dv;
-                    } else if (p == P::Decimal) {
-                        // fix #4843 / §5.2 / §17.14 (v0.307): the typed
-                        // `decimal` value as the 4-word `bz_decimal_t`
-                        // layout, the same path `decimalLiteralValue`
-                        // uses for literals. std::nullopt when the textual
-                        // carrier fails §4.4 formation in the producer
-                        // (a fold recovery would be a second-pass error).
-                        if (auto dv =
-                                parseImportedConstDecimalText(mm.valueText))
-                            c->decimalValue = std::array<std::uint32_t, 4>{
-                                (*dv)[0], (*dv)[1], (*dv)[2], (*dv)[3]};
-                    } else if (p == P::Bool) {
-                        // fix #4843 / §17.14 (v0.307): the typed `bool`
-                        // value, so the if-expression arm of the fold can
-                        // carry the boolean through an imported class const
-                        // the same way the integer fold carries `intValue`.
-                        if (auto bv = parseImportedConstBoolText(mm.valueText))
-                            c->boolValue = *bv;
+                    if (const auto value =
+                            sema::importedConstantAt(mm.valueText, p)) {
+                        switch (p) {
+                            case P::Float:
+                            case P::Double:
+                                c->floatValue = value->binary;
+                                break;
+                            case P::Decimal:
+                                c->decimalValue = value->decimal;
+                                break;
+                            case P::Bool:
+                                c->boolValue = value->magnitude != 0;
+                                break;
+                            case P::Char:
+                            case P::String:
+                                // Read by codegen only.
+                                break;
+                            default:
+                                c->intValue =
+                                    static_cast<std::int64_t>(value->bits());
+                                break;
+                        }
                     }
                 }
                 applyBehavior(c);
@@ -1447,10 +1295,9 @@ struct Loader {
                 // §10/§10.2 (issue #328 FINDING [1]): carry the constant's
                 // underlying integer value from the dependency metadata so
                 // codegen lowers `int(Color.Green)` / enum equality / `case`
-                // arms to the real value instead of 0. The builder always
-                // records hasEnumValue for a literal/continuation constant;
-                // when it could not (a non-literal const-expr initializer) the
-                // value stays 0, matching the metadata's default.
+                // arms to the real value instead of 0. The builder
+                // records the value the defining module itself uses
+                // (sema::enumDeclaredValues).
                 if (mm.hasEnumValue) e->value = mm.enumValue;
                 // fix #3140 (§9.8, family F4 of umbrella #3152): the §9.8 wire
                 // NAME. The VALUE above has crossed since #328, but the wire

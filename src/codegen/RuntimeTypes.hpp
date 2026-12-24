@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 namespace llvm {
+class Constant;
 class LLVMContext;
 class StructType;
 }  // namespace llvm
@@ -64,6 +66,8 @@ public:
     // §4.4: { i32 lo, i32 mid, i32 hi, i32 flags }. The scale is in bits 16 to
     // 23 of `flags` and the sign in bit 31. Passed to the runtime by pointer.
     llvm::StructType* decimalStructType();
+    // The four words in that order, as `bz_decimal_t` holds them.
+    llvm::Constant* decimalConstant(const std::array<std::uint32_t, 4>& words);
 
     // stdlib §2.6: { i64 lo, i64 hi }. Passed to the runtime by pointer.
     llvm::StructType* guidStructType();
