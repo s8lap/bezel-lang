@@ -141,33 +141,47 @@ BEZEL_TEST(variance_position_composed_6348, out_t_in_covariant_base_list_accepte
         "end IROut; ");
 }
 
-// The base list DEFERS an ambiguity rather than picking a reading (narrow
-// #6348; spec-question #6355). §12.9 opens the case with "A generic interface
-// may extend a generic base whose variance is different from its own" and works
-// it as `IList<T>` — invariant — extending `IReadOnlyList<out T>`, and closes
-// with "The inheritance relation only fixes the type argument substituted into
-// the base — it does not alter what positions T may legally appear in within
-// the derived interface". Read together those withdraw the base list from the
-// position check. Against them C# rejects the shape (CS1961), so the constraint
-// reading has precedent and the text is not beyond doubt; #6355 records both.
+// An INVARIANT base is the case #6355 left disputed and #11383 has ruled on.
 //
-// An INVARIANT base is the case deferred HERE — the spec's own blessed example
-// is an invariant head, so it is evidence for acceptance, but a soundness
-// argument survives and the text does not settle it. It yields `Unknown` and is
-// skipped. These two rows pin the deferral: the shapes compile. If #6355 closes
-// the other way they flip to `expectRejected` with the needle "whose own
-// parameter variance cannot honour that position".
-BEZEL_TEST(variance_position_composed_6348, base_invariant_head_deferred_spec_12_9) {
-    expectAccepted(
+// The old reading deferred it: §12.9 opened the case with "A generic
+// interface may extend a generic base whose variance is different from its
+// own" and worked it as `IList<T>` — invariant — extending
+// `IReadOnlyList<out T>`, and closed with "The inheritance relation only
+// fixes the type argument substituted into the base — it does not alter what
+// positions T may legally appear in within the derived interface". The
+// deferral was a separate position, `Deferred`, the fold's neutral element,
+// so that it withheld its own verdict and left every sibling argument's
+// intact.
+//
+// The ruling at #11383 settles it AGAINST the deferral: "An argument in the
+// list of extended interfaces is an output position, and the variance of the
+// base's parameter composes with it", with the table
+//
+//   | The interface's own `T` | may be passed where the base's parameter is |
+//   |------------------------|--------------------------------------------|
+//   | `out`                   | `out`                                     |
+//   | `in`                    | `in`                                      |
+//   | unmarked                | anything                                  |
+//
+// So `IOut<out T>: IHold<T>` over an invariant `IHold` is a compile error —
+// the soundness reason being that an `IOut<Animal>` IS an `IHold<Animal>`,
+// because it extends it, so whoever holds the first can use the second
+// exactly as if a member had returned it.
+//
+// These two rows pin that verdict. They were ACCEPTED before the ruling.
+BEZEL_TEST(variance_position_composed_6348, base_invariant_head_rejected_spec_12_9) {
+    expectRejected(
         "interface IInv<T> method Put(x: T); end IInv; "
-        "interface D<out T>: IInv<T> end D; ");
+        "interface D<out T>: IInv<T> end D; ",
+        "whose own parameter variance cannot honour that position");
 }
 
 BEZEL_TEST(variance_position_composed_6348,
-           base_invariant_head_deferred_contravariant_spec_12_9) {
-    expectAccepted(
+           base_invariant_head_contravariant_rejected_spec_12_9) {
+    expectRejected(
         "interface IInv<T> method Put(x: T); end IInv; "
-        "interface D<in T>: IInv<T> end D; ");
+        "interface D<in T>: IInv<T> end D; ",
+        "whose own parameter variance cannot honour that position");
 }
 
 // The deferral's BLAST RADIUS (fix #6355). The two rows above pin the deferral
@@ -244,20 +258,24 @@ BEZEL_TEST(variance_position_composed_6348,
         "appears in an input (parameter) position");
 }
 
-// The deferral must ALSO not manufacture a violation from a sound sibling: the
-// remaining argument is `C<T>`, covariant-in under an `out` marker, which §12.9
-// honours. So `P4<IInv<T>, C<T>>` stays ACCEPTED — the disputed argument is
-// withheld and the undisputed one governs, which is what "defer THIS argument"
-// means. This row is what separates the fix from the blunt pre-narrowing
-// remedy, which rejected it (folding Invariant with CoVariant to Invariant) and
-// so would have re-opened the case #6355 legitimately closed.
+// The deferral is GONE (fix #11383, ruling at #11383), so the disputed
+// argument now contributes its OWN verdict — and `IInv<T>` is invariant, so it
+// contributes an INVARIANT one. The fold is no longer a fold of one
+// undisputed argument: `IInv<T>` alone rejects the declaration, and the sound
+// sibling `C<T>` beside it does not rescue it.
+//
+// The row was ACCEPTED before the ruling (the deferral withheld `IInv<T>`'s
+// verdict and `C<T>` governed alone). The verdict it pins now is the same one
+// the row below it — `P4<IInv<T>, K<T>>` — already pinned, for the same
+// reason: an invariant base cannot honour the position.
 BEZEL_TEST(variance_position_composed_6348,
            base_deferred_arg_does_not_mask_sound_sibling_spec_12_9) {
-    expectAccepted(
+    expectRejected(
         "interface IInv<T> method Put(x: T); end IInv; "
         "interface C<out T> method Get(): T; end C; "
         "interface P4<out A, out B> method GetB(): B; end P4; "
-        "interface D<out T>: P4<IInv<T>, C<T>> end D; ");
+        "interface D<out T>: P4<IInv<T>, C<T>> end D; ",
+        "whose own parameter variance cannot honour that position");
 }
 
 // Two sound siblings: the deferral withholds one and `C2<T>` governs, exactly

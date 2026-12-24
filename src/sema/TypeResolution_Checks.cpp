@@ -23477,93 +23477,62 @@ enum class VariancePos {
     Invariant,     // no marker can be honoured through this occurrence
     Absent,        // the parameter does not occur here
     Unknown,       // a wrapper's own variance could not be established
-    Deferred,      // an INVARIANT head in a BASE LIST — disputed, see #6355
 };
 
-// Where the occurrence sits. The two differ in exactly one case, and only in a
-// base list — see `invariantOrDefer` (#6355).
-enum class VarianceSite {
-    Member,   // an ordinary member signature (method, property, field)
-    BaseList, // a `: Base<...>` entry of the interface itself
-};
-
-// narrow #6348 / spec-question #6355 (§12.9, v0.338). An INVARIANT wrapper
-// means two different things by site.
+// fix #11383 (§12.9, v0.377, ruling at #11383). An INVARIANT wrapper means the
+// same thing at EVERY site now.
 //
-// In a MEMBER slot it is settled: §12.9 makes classes, records and unmarked
-// heads "always invariant", so no marker survives one — `out T` with
-// `method Put(xs: Array<T>)` is a real soundness hole and stays rejected.
+// The history: #6348 narrowed the check so that an invariant head in a BASE
+// LIST was DEFERRED rather than rejected, because §12.9 was then disputed
+// about whether the base list participates in the position check at all. §12.9
+// opened the case with "A generic interface may extend a generic base whose
+// variance is different from its own" and worked it as `IList<T>` — invariant —
+// extending `IReadOnlyList<out T>`, and closed with "The inheritance relation
+// only fixes the type argument substituted into the base — it does not alter
+// what positions T may legally appear in within the derived interface", which
+// on its face withdrew the base list from the check ENTIRELY, mismatched
+// markers included. #6355 recorded both readings and left the invariant case
+// deferred; the deferral was a separate position, `Deferred`, the fold's
+// NEUTRAL element, so that it withheld its own verdict and left every sibling
+// argument's intact.
 //
-// In a BASE LIST it is disputed, and #6348 shipped a reading of the dispute it
-// had no issue for. §12.9 says "A generic interface may extend a generic base
-// whose variance is different from its own", and its worked example is
-// `IList<T>` — invariant — extending `IReadOnlyList<out T>`. The spec also
-// closes with "The inheritance relation only fixes the type argument
-// substituted into the base — it does not alter what positions T may legally
-// appear in within the derived interface", which on its face withdraws the base
-// list from the position check ENTIRELY, mismatched markers included. Against
-// that, C# rejects the shape (CS1961), so the constraint reading has precedent
-// and the sentence is not free of doubt. #6355 records both.
+// The ruling at #11383 settles it, and settles it AGAINST the deferral:
 //
-// This narrowing defers the invariant case only, because that is the case both
-// readings agree cannot be settled from the text alone (the spec's blessed
-// example IS an invariant head reached through an invariant deriving marker, so
-// it is evidence FOR acceptance, and the soundness argument is not). The two
-// mismatched-MARKER rejections stay pending the same ruling — see #6355.
+//   "An argument in the list of extended interfaces is an output position, and
+//    the variance of the base's parameter composes with it."
 //
-// fix #6355: the deferral yields its OWN position, `Deferred`, and NOT
-// `Unknown`. This is the blast-radius half of the narrowing, and it is a
-// silent-acceptance inversion if `Unknown` is used.
+// with the table
 //
-// `mergeVariancePos` folds with `Unknown` as a POISON: one `Unknown` operand
-// makes the whole accumulator `Unknown`, and `composedVarianceViolation` reads
-// `Unknown` as "no violation". So returning `Unknown` here — which this
-// function did — deferred not one cell but the WHOLE base-list head: with
-// `interface D<out T>: Pair<A<T>, B<T>>`, one invariant base arg turned every
-// sibling arg of that head into an unchecked `Unknown`, and the head's verdict
-// stopped depending on the positions at all. A check whose verdict flips on an
-// unrelated sibling is being short-circuited, not reading the position.
+//   | The interface's own `T` | may be passed where the base's parameter is |
+//   |------------------------|--------------------------------------------|
+//   | `out`                   | `out`                                     |
+//   | `in`                    | `in`                                      |
+//   | unmarked                | anything                                  |
 //
-// `Deferred` is the NEUTRAL element of the fold (`mergeVariancePos`, and
-// `slotPolarity` where it propagates as `Absent`). It withholds ITS OWN
-// verdict and leaves every sibling's intact — which is the question #6355
-// actually poses, "does the base list participate in the position check?",
-// asked of one argument rather than of a head.
+// So the base list is composed exactly as a member's return type is, and the
+// base's OWN parameter variance is what the composition runs through — an
+// invariant base erases the marker, as it does in a member slot. The soundness
+// reason is the ruling's: an `IOut<Animal>` IS an `IHold<Animal>`, because it
+// extends it, so whoever holds the first can use the second exactly as if a
+// member had returned it; and §12.9 already rejects `method Get(): IHold<T>`
+// on an `out T`.
 //
-// MEASURED with `invariantOrDefer` forced back to its pre-narrowing body
-// (`return VariancePos::Invariant;` — the blunt remedy `69338700` replaced),
-// against `69338700` as it stands, for `interface P4<out A, out B>` under
-// `out T`:
+// The table is not a new rule but the EXISTING composition, read at the base
+// list: the base-list slot is an output position (`isOutputPos=true` below), so
+// `slotPolarity` gives CoVariant for a covariant base parameter, ContraVariant
+// for a contravariant one (the flip of the output slot) and Invariant for an
+// invariant one — which is precisely "out → out, in → in, unmarked → anything"
+// (an unmarked `T` of the deriving interface is never checked at all, §12.9's
+// "Type parameters without `out` or `in` are invariant").
 //
-//                      blunt    69338700    this fix
-//     P4<IInv<T>,K<T>>   reject   ACCEPT      reject
-//     P4<Array<T>,K<T>>  reject   ACCEPT      reject
-//     P4<K<T>,IInv<T>>   reject   ACCEPT      reject
-//     P4<IInv<T>,C<T>>   reject   accept      accept
-//     P4<C<T>,C2<T>>     accept   accept      accept
-//
-// The three `ACCEPT`s in the middle column are the inversion, and the two
-// ACCEPTs in the right-hand column are the deferral #6355 legitimately
-// closed, still closed: `P4<IInv<T>, C<T>>` has no violation left once the
-// disputed argument is withheld, because `C<T>` is covariant-in under an `out`
-// marker. `P4<IInv<T>, K<T>>` is a genuine §12.9 violation on `K<T>` ALONE —
-// contravariant-in, under an `out` marker, in a covariant slot — and the blunt
-// remedy rejected it for the right reason.
-//
-// The member twin of the same shape (`method Get(): P4<IInv<T>, K<T>>`) is
-// rejected under ALL THREE, because `invariantOrDefer` answers `Invariant` at a
-// member site. Same heads, same positions, only the SITE differs — and that the
-// base list's verdict diverged from its member twin's is the whole tell.
-VariancePos invariantOrDefer(VarianceSite site) {
-    return site == VarianceSite::BaseList ? VariancePos::Deferred
-                                          : VariancePos::Invariant;
-}
+// The `Deferred` position and the site distinction are GONE with the deferral:
+// there is no second meaning of an invariant wrapper left to keep apart.
 
 VariancePos flipVariancePos(VariancePos p) {
     switch (p) {
     case VariancePos::CoVariant: return VariancePos::ContraVariant;
     case VariancePos::ContraVariant: return VariancePos::CoVariant;
-    default: return p;  // Invariant / Absent / Unknown / Deferred unchanged
+    default: return p;  // Invariant / Absent / Unknown unchanged
     }
 }
 
@@ -23584,12 +23553,6 @@ VariancePos flipVariancePos(VariancePos p) {
 VariancePos slotPolarity(VariancePos slot, VariancePos wrapperVar) {
     if (wrapperVar == VariancePos::Unknown || slot == VariancePos::Unknown)
         return VariancePos::Unknown;
-    // fix #6355: a DEFERRED base-list head resolves to no polarity at all, so
-    // it propagates as `Absent` — the position a type that does not mention the
-    // parameter propagates as. It is emphatically NOT `Invariant`: folding it
-    // in as Invariant would erase the verdict of every sibling argument.
-    if (wrapperVar == VariancePos::Deferred) return VariancePos::Deferred;
-    if (slot == VariancePos::Deferred) return VariancePos::Deferred;
     if (wrapperVar == VariancePos::Absent || slot == VariancePos::Absent)
         return VariancePos::Absent;
     if (wrapperVar == VariancePos::Invariant || slot == VariancePos::Invariant)
@@ -23601,13 +23564,11 @@ VariancePos slotPolarity(VariancePos slot, VariancePos wrapperVar) {
 // DIFFERENT positions cannot both be honoured by one marker, so the fold is
 // Invariant — which rejects under either marker, the sound answer.
 //
-// fix #6355: `Deferred` is the NEUTRAL element of this fold, exactly as
-// `Absent` is — it contributes nothing and, critically, CONTributes nothing to
-// the siblings either. It is not `Unknown`, which poisons: see the block
-// comment on `invariantOrDefer` for why that distinction is load-bearing.
+// `Absent` is the NEUTRAL element of this fold — it contributes nothing and,
+// critically, CONTributes nothing to the siblings either. It is not `Unknown`,
+// which poisons: one `Unknown` operand makes the whole accumulator `Unknown`,
+// and `composedVarianceViolation` reads `Unknown` as "no violation".
 VariancePos mergeVariancePos(VariancePos acc, VariancePos next) {
-    if (acc == VariancePos::Deferred) return next;
-    if (next == VariancePos::Deferred) return acc;
     if (acc == VariancePos::Absent) return next;
     if (next == VariancePos::Absent) return acc;
     if (acc == VariancePos::Unknown || next == VariancePos::Unknown)
@@ -24288,7 +24249,6 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
                                   const std::vector<TypeSymbol*>& localTypes,
                                   const std::vector<TypeAliasSymbol*>& localAliases,
                                   const VarianceHeads& heads,
-                                  VarianceSite site,
                                   std::unordered_set<const TypeAliasSymbol*>&
                                       aliasChain);
 
@@ -24309,7 +24269,6 @@ VariancePos namedHeadArgVariance(const ast::Type& head, std::size_t argIndex,
                                  const std::vector<TypeSymbol*>& localTypes,
                                  const std::vector<TypeAliasSymbol*>& localAliases,
                                  const VarianceHeads& heads,
-                                 VarianceSite site,
                                  std::unordered_set<const TypeAliasSymbol*>&
                                      aliasChain) {
     if (!head.name || head.name->parts.empty()) return VariancePos::Unknown;
@@ -24365,31 +24324,31 @@ VariancePos namedHeadArgVariance(const ast::Type& head, std::size_t argIndex,
                 enclosingMemberBareName(heads.enclosingChain, h)) {
             // The same reading rules as the two arms below, deliberately: a
             // class, record, enum or choice is always invariant (§12.9), and a
-            // head with no marker at `argIndex` defers through
-            // `invariantOrDefer` (#6355) rather than guessing. The marker read
-            // is the NESTED type's own.
+            // head with no marker at `argIndex` is INVARIANT rather than
+            // guessed (fix #11383: the #6355 deferral is gone). The marker
+            // read is the NESTED type's own.
             if (body->kind != ast::TypeDeclKind::Interface)
-                return invariantOrDefer(site);
+                return VariancePos::Invariant;
             if (argIndex >= body->genericParams.size())
-                return invariantOrDefer(site);
+                return VariancePos::Invariant;
             const auto* gps =
                 dynamic_cast<GenericParamSymbol*>(body->genericParams[argIndex]);
-            if (!gps) return invariantOrDefer(site);
+            if (!gps) return VariancePos::Invariant;
             if (gps->variance == "out") return VariancePos::CoVariant;
             if (gps->variance == "in") return VariancePos::ContraVariant;
-            return invariantOrDefer(site);
+            return VariancePos::Invariant;
         }
         for (const TypeSymbol* ts : localTypes) {
             if (ts->name != h) continue;
             // A class, record, enum or choice is always invariant (§12.9), and it
             // may in any case carry no marker at all.
-            if (ts->kind != ast::TypeDeclKind::Interface) return invariantOrDefer(site);
-            if (argIndex >= ts->genericParams.size()) return invariantOrDefer(site);
+            if (ts->kind != ast::TypeDeclKind::Interface) return VariancePos::Invariant;
+            if (argIndex >= ts->genericParams.size()) return VariancePos::Invariant;
             const auto* gps = dynamic_cast<GenericParamSymbol*>(ts->genericParams[argIndex]);
-            if (!gps) return invariantOrDefer(site);
+            if (!gps) return VariancePos::Invariant;
             if (gps->variance == "out") return VariancePos::CoVariant;
             if (gps->variance == "in") return VariancePos::ContraVariant;
-            return invariantOrDefer(site);
+            return VariancePos::Invariant;
         }
     }
     // fix #6369 (§11.6, §2.7 rule 1, §12.9, v0.338): a NESTED LOCAL head.
@@ -24413,20 +24372,20 @@ VariancePos namedHeadArgVariance(const ast::Type& head, std::size_t argIndex,
                 resolveLocalNestedHead(head, localTypes)) {
             // The same reading rules as the two walks above, deliberately: a
             // class, record, enum or choice is always invariant (§12.9), and a
-            // head with no marker at `argIndex` defers through
-            // `invariantOrDefer` (#6355) rather than guessing. The marker is
+            // head with no marker at `argIndex` is INVARIANT rather than
+            // guessed (fix #11383: the #6355 deferral is gone). The marker is
             // the NESTED type's own — `resolveLocalNestedHead` returns what
             // `walkNestedTypePath` landed on, never the enclosing class.
             if (nested->kind != ast::TypeDeclKind::Interface)
-                return invariantOrDefer(site);
+                return VariancePos::Invariant;
             if (argIndex >= nested->genericParams.size())
-                return invariantOrDefer(site);
+                return VariancePos::Invariant;
             const auto* gps =
                 dynamic_cast<GenericParamSymbol*>(nested->genericParams[argIndex]);
-            if (!gps) return invariantOrDefer(site);
+            if (!gps) return VariancePos::Invariant;
             if (gps->variance == "out") return VariancePos::CoVariant;
             if (gps->variance == "in") return VariancePos::ContraVariant;
-            return invariantOrDefer(site);
+            return VariancePos::Invariant;
         }
     }
     // fix #6354 (§27.8, §12.9): a LOCAL GENERIC ALIAS head. §12.9 forbids a
@@ -24474,7 +24433,7 @@ VariancePos namedHeadArgVariance(const ast::Type& head, std::size_t argIndex,
         if (!aps) return VariancePos::Unknown;
         return composedParamPosition(*ad->aliasedType, aps->name,
                                      VariancePos::CoVariant, localTypes,
-                                     localAliases, heads, site, aliasChain);
+                                     localAliases, heads, aliasChain);
     }
     // fix #6351 (§12.9, §2.2, §2.7, §13.2): a head IMPORTED from another
     // module. §12.9's rule names no module boundary — "Position is composed
@@ -24509,17 +24468,17 @@ VariancePos namedHeadArgVariance(const ast::Type& head, std::size_t argIndex,
             resolveImportedHead(head, heads, localTypes, localAliases)) {
         // The same reading rules as the local-type walk above, deliberately:
         // a class, record, enum or choice is always invariant (§12.9), and a
-        // head with no marker at `argIndex` defers through `invariantOrDefer`
-        // (#6355) rather than guessing.
+        // head with no marker at `argIndex` is INVARIANT rather than guessed
+        // (fix #11383: the #6355 deferral is gone).
         if (its->kind != ast::TypeDeclKind::Interface)
-            return invariantOrDefer(site);
-        if (argIndex >= its->genericParams.size()) return invariantOrDefer(site);
+            return VariancePos::Invariant;
+        if (argIndex >= its->genericParams.size()) return VariancePos::Invariant;
         const auto* gps =
             dynamic_cast<GenericParamSymbol*>(its->genericParams[argIndex]);
-        if (!gps) return invariantOrDefer(site);
+        if (!gps) return VariancePos::Invariant;
         if (gps->variance == "out") return VariancePos::CoVariant;
         if (gps->variance == "in") return VariancePos::ContraVariant;
-        return invariantOrDefer(site);
+        return VariancePos::Invariant;
     }
     // fix #6373 (§2.3, §2.7 rule 1, v0.338): the built-in table answers BARE
     // NAMES ONLY, for the same reason the local-top-level table above now does.
@@ -24537,7 +24496,7 @@ VariancePos namedHeadArgVariance(const ast::Type& head, std::size_t argIndex,
     if (qualifiedSpelling) return VariancePos::Unknown;
     if (!isBuiltinTypeName(h)) return VariancePos::Unknown;
     if (argIndex == 0 && builtinHeadIsCovariantAtZero(h)) return VariancePos::CoVariant;
-    return invariantOrDefer(site);
+    return VariancePos::Invariant;
 }
 
 // The composed position of `paramName` inside `t`, given that `t` itself
@@ -24547,7 +24506,6 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
                                   const std::vector<TypeSymbol*>& localTypes,
                                   const std::vector<TypeAliasSymbol*>& localAliases,
                                   const VarianceHeads& heads,
-                                  VarianceSite site,
                                   std::unordered_set<const TypeAliasSymbol*>&
                                       aliasChain) {
     switch (t.kind) {
@@ -24563,19 +24521,16 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
             const VariancePos argSlot = slotPolarity(
                 outer,
                 namedHeadArgVariance(t, i, localTypes, localAliases, heads,
-                                    site, aliasChain));
-            // fix #6355: a DEFERRED argument contributes no verdict of its own
-            // and is not allowed to contribute one to its siblings either —
-            // `mergeVariancePos` makes `Deferred` the fold's neutral element.
-            // Skipping it here (rather than folding it) is what keeps a single
-            // disputed argument from deciding the whole head's verdict.
-            if (argSlot == VariancePos::Absent ||
-                argSlot == VariancePos::Deferred)
-                continue;
+                                    aliasChain));
+            // An ABSENT argument contributes no verdict of its own and is not
+            // allowed to contribute one to its siblings either — it is the
+            // position a type that does not mention the parameter propagates
+            // as, and `mergeVariancePos` makes it the fold's neutral element.
+            if (argSlot == VariancePos::Absent) continue;
             acc = mergeVariancePos(
                 acc, composedParamPosition(*t.genericArgs[i], paramName, argSlot,
                                            localTypes, localAliases, heads,
-                                           site, aliasChain));
+                                           aliasChain));
         }
         return acc;
     }
@@ -24588,7 +24543,7 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
             acc = mergeVariancePos(
                 acc, composedParamPosition(*t.funcReturn, paramName, outer,
                                            localTypes, localAliases, heads,
-                                           site, aliasChain));
+                                           aliasChain));
         for (const auto& fp : t.funcParams) {
             if (!fp.type) continue;
             const bool isOut = fp.modifier == "out" || fp.modifier == "out owned";
@@ -24596,7 +24551,7 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
                 acc, composedParamPosition(*fp.type, paramName,
                                            isOut ? outer : flipVariancePos(outer),
                                            localTypes, localAliases, heads,
-                                           site, aliasChain));
+                                           aliasChain));
         }
         return acc;
     }
@@ -24606,7 +24561,7 @@ VariancePos composedParamPosition(const ast::Type& t, std::string_view paramName
         if (!t.arrayElement) return VariancePos::Absent;
         return composedParamPosition(*t.arrayElement, paramName,
                                      VariancePos::Invariant, localTypes,
-                                     localAliases, heads, site, aliasChain);
+                                     localAliases, heads, aliasChain);
     }
     default:
         return VariancePos::Absent;
@@ -24632,8 +24587,7 @@ bool composedVarianceViolation(const ast::Type& t,
                                const std::vector<TypeSymbol*>& localTypes,
                                const std::vector<TypeAliasSymbol*>& localAliases,
                                const VarianceHeads& heads,
-                               bool* composed = nullptr,
-                               VarianceSite site = VarianceSite::Member) {
+                               bool* composed = nullptr) {
     // fix #6408 (§12.9, §27.8, v0.338): the per-path alias chain the cycle
     // guard cuts on. It starts EMPTY here, is pushed and popped by the alias
     // arm of `namedHeadArgVariance` alone, and lives across the whole member
@@ -24643,7 +24597,7 @@ bool composedVarianceViolation(const ast::Type& t,
     const VariancePos pos = composedParamPosition(
         t, paramName,
         isOutputPos ? VariancePos::CoVariant : VariancePos::ContraVariant,
-        localTypes, localAliases, heads, site, aliasChain);
+        localTypes, localAliases, heads, aliasChain);
     if (pos == VariancePos::Unknown || pos == VariancePos::Absent) return false;
     const bool bad = paramVariance == "out" ? pos != VariancePos::CoVariant
                                             : pos != VariancePos::ContraVariant;
@@ -24867,14 +24821,21 @@ void Resolver::checkVariancePositions() {
             // base's variant parameter with its own type parameter, holding
             // the deriving interface's variance" — the base list is composed
             // exactly like a member return type (an output position).
+            //
+            // fix #11383 (§12.9, v0.377, ruling at #11383): the base list
+            // participates in the position check with NO deferral: an
+            // argument in the list of extended interfaces is an OUTPUT
+            // position and the variance of the base's own parameter composes
+            // with it, so `out` may be passed only where the base's
+            // parameter is `out`, `in` only where it is `in`, and an
+            // unmarked parameter of the deriving interface anywhere.
             for (const auto& bt : td->baseTypes) {
                 if (!bt) continue;
                 bool baseComposed = false;
                 if (!composedVarianceViolation(*bt, variance,
                                                /*isOutputPos=*/true, paramName,
                                                localTypes, localAliases, heads,
-                                                 &baseComposed,
-                                               VarianceSite::BaseList))
+                                                 &baseComposed))
                     continue;
                 const std::string head =
                     (bt->name && !bt->name->parts.empty())
@@ -24940,6 +24901,53 @@ void Resolver::checkVariancePositions() {
                                 " in parameter `" + std::string(p.name) +
                                 "` of method `" + std::string(md->name) +
                                 "` (§12.9)");
+                        }
+                    }
+                    // fix #11383 (§12.9, v0.377, ruling at #11383): a
+                    // constraint of the METHOD's own type parameter is an
+                    // INPUT position, and §12.9's list of output positions
+                    // never had it.
+                    //
+                    // The rule reads the constraint's RIGHT-HAND side — the
+                    // type the method's own type parameter is bound by. The
+                    // caller picks that type argument at the call site, so a
+                    // `T` named there is an input: the body receives a value
+                    // of the caller's choosing where the body has a `T`.
+                    //
+                    // The soundness hole the ruling closes, over
+                    // `class K: ITake<Dog>` with
+                    // `interface ITake<out T> method Take<U>(x: U): int where U: T;`:
+                    // an `ITake<Animal>` lets the caller pick `U` as `Animal`,
+                    // and `K.Take` receives an `Animal` where its body has a
+                    // `Dog`.
+                    for (const auto& gc : md->genericConstraints) {
+                        // Only a constraint OF the method's own type parameter
+                        // is an input position for it. A constraint naming the
+                        // INTERFACE's own parameter constrains the
+                        // instantiation, not a caller's choice, and is not
+                        // this rule's subject.
+                        bool ownParam = false;
+                        for (const auto& gp : md->genericParams)
+                            if (gp.name == gc.typeParam) { ownParam = true; break; }
+                        if (!ownParam) continue;
+                        for (const auto& item : gc.items) {
+                            if (!item.typeArg) continue;
+                            composed = false;
+                            if (composedVarianceViolation(
+                                    *item.typeArg, variance,
+                                    /*isOutputPos=*/false, paramName,
+                                    localTypes, localAliases, heads, &composed)) {
+                                ctx_.diagnostics().report(
+                                    Severity::Error, item.typeArg->span.begin,
+                                    std::string("type parameter `") +
+                                    std::string(paramName) + "` is " +
+                                    (variance == "out" ? "covariant (`out`)"
+                                                       : "contravariant (`in`)") +
+                                    " but appears in an input (constraint) "
+                                    "position" + varianceComposedClause(composed) +
+                                    " in the constraint of method `" +
+                                    std::string(md->name) + "` (§12.9)");
+                            }
                         }
                     }
                     continue;

@@ -250,29 +250,35 @@ BEZEL_TEST(variance_imported_head_6351, in_t_under_imported_contravariant_head_r
         "in");
 }
 
-// --- an IMPORTED base-list head must still DEFER (#6355 is untouched) ------
+// --- an IMPORTED base-list head is composed too (#11383 rules on the deferral) --
 //
-// #6348 narrowed the base-list leg so an INVARIANT base yields `Unknown`/
-// skip rather than a rejection, because §12.9 is ambiguous about whether a
-// base list participates in the position check at all — an OPEN spec-question
+// #6348 narrowed the base-list leg so an INVARIANT base yielded `Unknown`/
+// skip rather than a rejection, because §12.9 was then disputed about whether
+// a base list participates in the position check at all — an OPEN spec-question
 // (#6355), unresolved. `interface D<out T>: IInv<T>` with an invariant `IInv`
-// therefore COMPILES today.
+// therefore COMPILED.
 //
 // #6351 makes an imported head resolvable, so this row is the guard that the
 // deferral still holds once the head comes from another module: resolving it
-// must not turn the deferred shape into a rejection. It is a MEMBER-site fact
-// that #6351 leaves alone either way, and this row fails loudly if a future
-// change routes a base-list head down the member path.
+// must not turn the deferred shape into a rejection.
+//
+// fix #11383 (ruling at #11383): the deferral is GONE — "an argument in the
+// list of extended interfaces is an output position, and the variance of the
+// base's parameter composes with it" — so an imported INVARIANT base is
+// composed exactly like a local one and REJECTS the declaration. This row was
+// ACCEPTED before the ruling; it is now REJECTED, and the imported head is
+// what the verdict is read off.
 //
 // It is pinned in gtest only — no lit row and no conformance case asserts the
 // deferred shape, so there is no `docs/`-derived oracle encoding a reading.
 
 BEZEL_TEST(variance_imported_head_6351,
-           imported_invariant_base_still_deferred_spec_12_9) {
-    expectAccepted(
+           imported_invariant_base_rejected_spec_12_9) {
+    expectRejected(
         libWith("public interface IInv<T> method Put(x: T); end IInv; "),
         app("import Lib6351; ",
-            "public interface D<out T>: IInv<T> end D; "));
+            "public interface D<out T>: IInv<T> end D; "),
+        "out");
 }
 
 // The sound mirror of that row: `out T` under an imported `in T` head in an
