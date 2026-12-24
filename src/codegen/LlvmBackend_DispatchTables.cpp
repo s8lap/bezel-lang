@@ -3667,30 +3667,40 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // the object does not have — so installing it would convert today's SEGV
     // into a SILENT WRONG VALUE, which is strictly worse.
     //
-    // fix #2943 (§2.8.3 rule 4 / §12.1 / §13 / §11.2 / §14.1 / §2.5, v0.240):
-    // #2894 REFUSED THE WHOLE TABLE on that ground, and for the ACCESSOR slots
-    // that refusal is still exactly right — ModuleLoader attaches no
-    // `ast::PropertyDecl` to an imported property (#2387), so there is no body
-    // to re-lower and no honest function to install. But it is NOT right for the
-    // METHOD slots, and the difference was measured rather than reasoned about:
-    // ModuleLoader DOES attach a re-parsed `ast::MethodDecl` from the exported
-    // `methodBodyText` (§14.1 / #783), so `buildSpecializedMethodFn` can compile
-    // the body afresh under THIS substitution, against the layout the objects
-    // actually have. On this fix's parent:
-    //
-    //     interface METHOD  on a layout-moving imported generic -> exit 139
-    //     interface PROPERTY on the same shape                  -> exit 139
-    //
-    // and with this fix the method arm returns its correct value while the
-    // property arm still faults. So the table is now built for EVERY
-    // instantiation, and the layout question is asked PER SLOT KIND — of the
-    // slot that can answer it — instead of once for the whole table. Nothing
-    // that could be a silent wrong value is installed: an accessor slot on a
-    // layout-moving instantiation keeps the null it has today, and so does a
-    // method whose body the loader did not reconstruct.
+    // So the layout is asked for each slot, not once for the table (fix #2943):
+    // where the exporter's function does not serve this instantiation, the slot
+    // holds the body that the loader rebuilt, compiled under this substitution.
+    // A slot stays null only where the loader has rebuilt none.
     std::vector<llvm::Constant*> itmapElems;
     const bool importedLayoutMoves =
         instanceLayoutDiffersFromErasedTemplate(ts);
+    // The body for a slot that `impl` implements, or null where there is none.
+    //
+    // The defining module compiled `bz$<Class>$<M>` with `int` for each type
+    // parameter (§2.8.3 rule 4, §14.1). It serves this instantiation when the
+    // objects have the layout it was compiled for (fix #2943) and it has the
+    // signature that a dispatch site calls the slot with, the one under this
+    // substitution (fix #10494). Otherwise the body that the loader rebuilt is
+    // compiled here, with that signature, also where the layout moves: a method
+    // that returns `T` had a null slot there (§11.2, v0.377). Without a rebuilt
+    // body the slot stays null. The exporter's body would read other offsets.
+    auto slotBody = [&](sema::MethodSymbol* impl) -> llvm::Function* {
+        auto mit = methodFns_.find(impl);
+        if (mit == methodFns_.end()) return nullptr;
+        llvm::FunctionType* fnTy = methodFnType(impl);
+        if (!fnTy) fnTy = mit->second->getFunctionType();
+        if (!importedLayoutMoves && fnTy == mit->second->getFunctionType())
+            return mit->second;
+        CallableInfo ci;
+        // SEAM-ACCESSOR: decl-PRESENCE test, did the loader rebuild a body --
+        // not a field read; #3152 NEEDS-AST-shaped, not a UNIFY.
+        if (!dynamic_cast<const ast::MethodDecl*>(impl->decl) ||
+            !callableInfo(impl, ci))
+            return nullptr;
+        llvm::Function* body = buildSpecializedMethodFn(
+            impl, ci, {fnTy->param_begin(), fnTy->param_end()});
+        return body && body->getFunctionType() == fnTy ? body : nullptr;
+    };
     {
         std::vector<const sema::TypeSymbol*> supers;
         collectTypeAndBases(ts, supers);
@@ -3713,191 +3723,14 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 if (xi == ifaceMethodIndex_.end() || xi->second >= nSlots)
                     continue;
                 sema::MethodSymbol* impl = witnesses_->findInterfaceImpl(ts, im);
-                if (!impl) continue;
-                auto mit = methodFns_.find(impl);
-                if (mit == methodFns_.end()) continue;
-                if (importedLayoutMoves) {
-                    // fix #2943: this instantiation's objects do NOT have the
-                    // layout the exporter's `bz$<Class>$<M>` was compiled
-                    // against, so that symbol may not go in the slot. Re-lower
-                    // the body under THIS substitution instead.
-                    //
-                    // THE GATE IS "THE LOADER RECONSTRUCTED A BODY", asked of
-                    // `impl->decl` — the SAME question every other importer-side
-                    // monomorphization site asks (LlvmBackend_Calls2.cpp's
-                    // imported-generic-class route). A method whose body was not
-                    // exported (abstract, no span, a parse/sema failure) has no
-                    // `ast::MethodDecl`, and the slot then keeps the null it has
-                    // today rather than a body compiled for another layout.
-                    // Guessing here is the silent-wrong-value direction, which
-                    // is why nothing falls back to `methodFns_`.
-                    // SEAM-ACCESSOR: deliberate decl-PRESENCE test ("did the loader
-                    // reconstruct a body"), documented just above -- not a field
-                    // read; #3152 NEEDS-AST-shaped, not a UNIFY.
-                    if (!dynamic_cast<const ast::MethodDecl*>(impl->decl))
-                        continue;
-                    CallableInfo ci;
-                    if (!callableInfo(impl, ci)) continue;
-                    // The slot's ABI is fixed by the INTERFACE's declared
-                    // signature at every dispatch site, so a specialization
-                    // whose signature moves cannot go in it — refuse, exactly as
-                    // #2906/#2928 do for the local twin.
-                    llvm::FunctionType* concFnTy =
-                        mit->second->getFunctionType();
-                    std::vector<llvm::Type*> paramTys(concFnTy->param_begin(),
-                                                      concFnTy->param_end());
-                    llvm::Function* specFn =
-                        buildSpecializedMethodFn(impl, ci, paramTys);
-                    if (specFn && specFn->getFunctionType() == concFnTy) {
-                        // fix #10816 (§11.2 rule 1, v0.363): the SAME slot-ABI
-                        // rule as the arm below — the slot's ABI is the
-                        // INTERFACE's obligation ABI, and the re-lowered body
-                        // carries the IMPLEMENTATION's (the tagged
-                        // {i8 hasValue, T} carrier of a §11.2-widened
-                        // parameter). The bridge presents the slot's ABI and
-                        // boxes each widened argument before forwarding.
-                        //
-                        // MEASURED on the base (r30-c1), on the
-                        // layout-moving twin of the issue's repro (the
-                        // exported class carries a field of its type
-                        // parameter, so the instantiation's layout differs
-                        // from the erased template's and this arm runs
-                        // instead): the importing module printed `e2483584`
-                        // where `e22` is correct — the same wrong-bytes read as
-                        // the arm below, and the same fix.
-                        llvm::Constant* slotVal =
-                            llvm::cast<llvm::Constant>(specFn);
-                        if (llvm::FunctionType* slotTy = methodFnType(im))
-                            if (llvm::Function* bridge = buildItableSlotAbiBridge(
-                                    llvm_, *module_, builder_, currentFn_,
-                                    slotTy, specFn,
-                                    "bz$nw$impspec$" + type_identity::mangledTypeName(ts) +
-                                        "$" + std::string(im->name) + "$" +
-                                        std::to_string(xi->second),
-                                    itableImplDeclaresNullable(
-                                        ctx_, impl,
-                                        [this](const sema::TypeRef* t) {
-                                            return isNullableValueTy(t);
-                                        })))
-                                slotVal = llvm::cast<llvm::Constant>(bridge);
-                        itabElems[xi->second] = slotVal;
-                    }
-                    continue;
-                }
-                // fix #10816 (§11.2 rule 1, v0.363): the slot's ABI is the
-                // INTERFACE's obligation ABI (ensureNullableWideningThunk's
-                // contract) — the ABI every dispatch site types its call
-                // against. An IMPORTED implementation whose parameter WIDENS
-                // the interface's (§11.2 rule 1: "An implementation may
+                llvm::Function* slotFn = impl ? slotBody(impl) : nullptr;
+                if (!slotFn) continue;
+                // fix #10816 (§11.2 rule 1, v0.363): "An implementation may
                 // declare a parameter as `T?` where the interface requires
-                // `T`") has the WIDE ABI — the tagged {i8 hasValue, T}
-                // carrier — and installing it verbatim left the slot's ABI
-                // different from the call site's, so the dispatch passed the
-                // NARROW argument where the callee read the carrier: the
-                // implementation ran with the argument read from the WRONG
-                // BYTES (§11.2 rule 1: the implementation "accepts more inputs
-                // than the interface promises to pass" — it must still receive
-                // the caller's VALUE).
-                //
-                // The bridge presents the SLOT's ABI and boxes each widened
-                // argument before forwarding to the imported body — the same
-                // adaptation the same-module twin performs
-                // (buildItableSlotAbiBridge in specializedVtableFor, #10815).
-                // MEASURED on the issue's own two-module repro (the widened
-                // implementation in the EXPORTED module, the dispatch in the
-                // importing one): without it the importing module's
-                // per-instantiation itable held the exported WIDE body and the
-                // dispatch read the caller's argument from the wrong bytes —
-                // `e2494160` instead of `e22`, and a different value per run
-                // under ASan (an undefined read).
-                //
-                // fix #10494 (§28.3 *Bare-type-parameter returns* clause 1 /
-                // §28.9 / §11.2 / §2.8.3 rule 4 / §14.1, v0.363): the
-                // SIGNATURE half of the local gate, asked of the FUNCTION
-                // that goes in the slot. #2943's arm above asks whether this
-                // instantiation's OBJECTS have the layout the exporter's body
-                // was compiled against; the LOCAL twin (`specializedVtableFor`'s
-                // condition (b), LlvmBackend_Setup.cpp ~10900 and ~11395) asks
-                // BOTH questions — the layout AND the signature:
-                //
-                //     llvm::FunctionType* concFnTy = methodFnType(impl);
-                //     if (concFnTy && concFnTy != mit->second->getFunctionType())
-                //         needsSpecItable = true;   // the SIGNATURE half
-                //
-                // and then re-lowers the body under THIS substitution and
-                // installs that. The imported path asked only the layout
-                // question, and a generic class whose storage does not move
-                // (`CS<E>` with no fields) therefore kept the EXPORTER's
-                // ERASED TEMPLATE in the slot.
-                //
-                // WHY THE ERASED TEMPLATE CANNOT GO IN THE SLOT. The
-                // exporter's `bz$<Class>$<M>` is compiled with every type
-                // parameter bound to the `int` (i32) PLACEHOLDER (§2.8.3
-                // rule 4 / §14.1), so its signature is the ERASED one; the
-                // dispatch site calls the slot through the INTERFACE's
-                // signature at THIS instantiation (§11.2). When the
-                // instantiation binds a type parameter to a RUNTIME-MANAGED
-                // type (§28.9 — `string`), the two signatures are not the
-                // same: the erased template takes and returns an `i32`
-                // where the dispatch site passes and reads a `ptr`.
-                //
-                // MEASURED (on r30-c1 @ 40811f90f): an imported generic
-                // implementer (`CS<E>: IGet<E>`, `Get(x: E): E`) reached
-                // through `IGet<string>` dispatched to the exporter's erased
-                // template and handed the caller its argument TRUNCATED to
-                // 32 bits — the ASan leg's register dump shows the caller
-                // passing `0x259e4b10` where the string object was at
-                // `0x7b93259e4b10` (`SEGV … in bz_string_to_utf8z`), and the
-                // plain leg (a non-PIE image, whose heap sits below 4 GB, so
-                // the truncation is invisible) aborted with the §28.9
-                // over-release, because the erased template cannot mint the
-                // §28.3 clause-1 copy that the caller then transfers.
-                //
-                // THE RULE IS THE LOCAL TWIN'S: the slot may hold the
-                // exporter's function only when its signature IS this
-                // instantiation's signature; otherwise the body is re-lowered
-                // under THIS substitution (the loader reconstructed it) and
-                // THAT goes in the slot. The re-lowered body is the same
-                // specialization the DIRECT call already builds
-                // (LlvmBackend_Calls2.cpp's imported-generic-class route), so
-                // the two spellings of the same call now run the same body —
-                // and the §28.3 clause-1 copy is minted once, by the callee,
-                // exactly as the same-module form does it.
-                llvm::Function* slotFn = mit->second;
-                llvm::FunctionType* concFnTy = methodFnType(impl);
-                if (concFnTy &&
-                    concFnTy != mit->second->getFunctionType()) {
-                    // THE LOADER RECONSTRUCTED A BODY — the same gate #2943's
-                    // arm above asks of `impl->decl`. Without one there is
-                    // nothing honest to re-lower, and the slot keeps the null
-                    // it has today rather than a body compiled for another
-                    // signature. Guessing here is the silent-wrong-value
-                    // direction, which is why nothing falls back to
-                    // `methodFns_`.
-                    // SEAM-ACCESSOR: deliberate decl-PRESENCE test ("did the
-                    // loader reconstruct a body"), documented at :10195 above
-                    // -- not a field read; #3152 NEEDS-AST-shaped, not a
-                    // UNIFY.
-                    if (!dynamic_cast<const ast::MethodDecl*>(impl->decl))
-                        continue;
-                    CallableInfo ci;
-                    if (!callableInfo(impl, ci)) continue;
-                    // The specialization is built under THIS substitution, so
-                    // its parameters and its result are the CONCRETE ones —
-                    // the signature the dispatch site uses. The erased
-                    // template's parameter types are the wrong ones here (an
-                    // `i32` where the dispatch passes a `ptr`).
-                    std::vector<llvm::Type*> paramTys(
-                        concFnTy->param_begin(), concFnTy->param_end());
-                    llvm::Function* specFn =
-                        buildSpecializedMethodFn(impl, ci, paramTys);
-                    if (!specFn || specFn->getFunctionType() != concFnTy)
-                        continue;
-                    slotFn = specFn;
-                }
-                // #10816's bridge, over whichever function the rule above
-                // picked: it presents the SLOT's ABI and boxes each widened
-                // argument before forwarding to the body.
+                // `T`". A dispatch site calls the slot with the interface's
+                // signature, and such a body has the tagged {i8 hasValue, T}
+                // carrier for the parameter. The bridge has the slot's
+                // signature and boxes each widened argument.
                 llvm::Constant* slotVal = llvm::cast<llvm::Constant>(slotFn);
                 if (llvm::FunctionType* slotTy = methodFnType(im))
                     if (llvm::Function* bridge = buildItableSlotAbiBridge(
@@ -4040,32 +3873,26 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 };
                 auto fill = [&](bool isSet, unsigned si) {
                     if (si >= nSlots) return;
-                    // fix #2943: THE ACCESSOR SLOTS KEEP #2894's REFUSAL. The
-                    // method arm above can be re-lowered under this
-                    // substitution because the loader reconstructs an
-                    // `ast::MethodDecl`; an imported PROPERTY has no
-                    // `ast::PropertyDecl` at all (#2387), so on a layout-moving
-                    // instantiation there is nothing honest to install and the
-                    // only alternative — the exporter's template accessor —
-                    // would read `_w` out of the `_t2` slot and return a
-                    // plausible WRONG number with no crash to announce it
-                    // (#2896 measured 44 where 149 was correct). Declined with
-                    // its own measurement and filed; never guessed at here.
-                    if (importedLayoutMoves) return;
-                    if (!exporterDefinesAccessor(isSet)) return;
-                    // fix #2946: `indexerItableAccessor` resolves an IMPORTED
-                    // indexer to the cross-module `bz$<Class>$idxget|idxset$
-                    // <arity>` stub #2414 declared — the same helper Pass D
-                    // uses for a local class's interface-indexer slot, so the
-                    // two paths cannot install different functions for one
-                    // shape. `exporterDefinesAccessor` above has already
-                    // established that `pimpl` is imported, so this resolves
-                    // through the map and emits nothing.
-                    llvm::Function* acc =
-                        pimpl->isIndexer
-                            ? indexerItableAccessor(ts, pimpl, isSet)
-                            : ensurePropertyAccessorFn(ts, pimpl, isSet);
-                    if (!acc || !accessorAbiFits(acc, isSet)) return;
+                    // The exporter's accessor serves an instantiation with
+                    // the layout and the types it was compiled for.
+                    llvm::Function* acc = nullptr;
+                    if (!importedLayoutMoves && exporterDefinesAccessor(isSet))
+                        // fix #2946: `indexerItableAccessor` resolves an
+                        // imported indexer to the stub that #2414 declared,
+                        // as Pass D does for a class of this module.
+                        acc = pimpl->isIndexer
+                                  ? indexerItableAccessor(ts, pimpl, isSet)
+                                  : ensurePropertyAccessorFn(ts, pimpl, isSet);
+                    if (acc && !accessorAbiFits(acc, isSet)) acc = nullptr;
+                    // Otherwise it is built here from the declaration that
+                    // the loader rebuilt (#2893), as for a vtable slot
+                    // (§2.8.2, §23.2, v0.377). Without one the slot stays
+                    // null: the exporter's accessor would read another field.
+                    // SEAM-ACCESSOR: decl-PRESENCE test, as above.
+                    auto* pd = dynamic_cast<const ast::PropertyDecl*>(pimpl->decl);
+                    if (!acc && pd)
+                        acc = buildSpecializedAccessorFn(ts, pimpl, isSet);
+                    if (!acc) return;
                     // fix-forward #4952 (§28.3/§28.9, v0.307): normalize a
                     // dynamically-dispatched string getter to +1.  The
                     // local vtable/itable paths apply
@@ -4108,6 +3935,66 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 llvm::ConstantArray::get(itabArrTy, itabElems),
                 "itab$" + type_identity::mangledTypeName(ts) + "$" +
                     type_identity::mangledTypeName(iface) + suffix);
+            // Per §11.1, §11.2: one table for each instantiation of the
+            // interface when the class lists it at two or more, before the
+            // shared one, as `specializedVtableFor` makes them for a class of
+            // this module (fix #10501).
+            std::vector<std::pair<llvm::GlobalVariable*,
+                                  std::vector<const sema::TypeRef*>>>
+                insts;
+            std::unordered_map<std::string_view, const sema::TypeRef*> ownSubst;
+            for (const sema::Symbol* param : ts->genericParams)
+                if (auto arg = genericSubstSemaTy_.find(param->name);
+                    arg != genericSubstSemaTy_.end() && arg->second)
+                    ownSubst[param->name] = arg->second;
+            if (!iface->genericParams.empty() &&
+                ownSubst.size() == ts->genericParams.size())
+                for (auto& [base, baseArgs] : types_->concreteGenericBases(
+                         ts, &ownSubst, /*itabRelaxed=*/true)) {
+                    if (base != iface) continue;
+                    llvm::GlobalVariable* key = ifaceInstItabKey(iface, baseArgs);
+                    if (key && std::none_of(insts.begin(), insts.end(),
+                                            [&](const auto& inst) {
+                                                return inst.first == key;
+                                            }))
+                        insts.emplace_back(key, baseArgs);
+                }
+            sema::TypeRef self;
+            self.kind = sema::TypeRef::Kind::Named;
+            self.declaration = const_cast<sema::TypeSymbol*>(ts);
+            self.genericArgs = typeArgsUnder(ts, genericSubstSemaTy_);
+            for (std::size_t i = 0; insts.size() >= 2 && i < insts.size(); ++i) {
+                const auto& [key, ifaceArgs] = insts[i];
+                std::vector<llvm::Constant*> instElems = itabElems;
+                for (sema::Symbol* m : iface->members) {
+                    auto* im = dynamic_cast<sema::MethodSymbol*>(m);
+                    auto slot = ifaceMethodIndex_.find(im);
+                    if (!im || slot == ifaceMethodIndex_.end() ||
+                        slot->second >= nSlots)
+                        continue;
+                    // The type arguments of the witness are those in force: a
+                    // class with a generic base of another module is refused
+                    // where it is constructed (#711).
+                    sema::MethodSymbol* impl =
+                        witnesses_->witnessAt(&self, im, ifaceArgs).method;
+                    if (!impl) continue;  // keep the shared pick
+                    llvm::Function* body = slotBody(impl);
+                    if (body)
+                        if (llvm::Function* thunk = ensureNullableWideningThunk(
+                                im, impl, &ifaceArgs, body))
+                            body = thunk;
+                    instElems[slot->second] =
+                        body ? llvm::cast<llvm::Constant>(body)
+                             : llvm::ConstantPointerNull::get(ptrTy());
+                }
+                auto* instGV = new llvm::GlobalVariable(
+                    *module_, itabArrTy, /*isConstant=*/true,
+                    llvm::GlobalValue::InternalLinkage,
+                    llvm::ConstantArray::get(itabArrTy, instElems),
+                    itabGV->getName() + "$inst" + std::to_string(i));
+                itmapElems.push_back(key);
+                itmapElems.push_back(instGV);
+            }
             itmapElems.push_back(
                 llvm::cast<llvm::Constant>(descIt->second));
             itmapElems.push_back(
