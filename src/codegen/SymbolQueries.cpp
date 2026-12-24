@@ -94,4 +94,23 @@ std::vector<const sema::TypeRef*> typeParameterBounds(
     return out;
 }
 
+bool isAbstractMethod(const sema::MethodSymbol* ms) {
+    for (auto mod : ms->modifiers) {
+        if (mod == "abstract") return true;
+    }
+    return false;
+}
+
+sema::MethodSymbol* declaredInstanceMethod(const sema::TypeSymbol* t,
+                                           std::string_view name,
+                                           std::size_t arity) {
+    for (sema::Symbol* m : t->members) {
+        auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+        if (ms && !isStaticMethod(ms) && ms->name == name &&
+            ms->params.size() == arity)
+            return ms;
+    }
+    return nullptr;
+}
+
 }  // namespace bezel::codegen::symbol_queries

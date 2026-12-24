@@ -7,7 +7,6 @@
 //! expect: run
 //! output: 1
 //!   1
-//! issue: 10905
 //! notes: Harvested from the rv-10019 review.
 module Conf;
 public class C<U>: IComparable<C<U>>

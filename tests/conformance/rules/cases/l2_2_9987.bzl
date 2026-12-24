@@ -6,7 +6,6 @@
 //! cites: 2.2, 14.2, 35.8
 //! expect: run
 //! output: 3\n1
-//! issue: 10990
 //! notes: Trace: Ch lists IComparable<Ch>, so Q = Ch satisfies the bound. Max of B(1) and A(3) has N 3; Clamp(A(3), B(1), B(1)) has N 1.
 module Conf;
 import System;

@@ -49,4 +49,13 @@ std::vector<const sema::TypeRef*> typeParameterBounds(
     std::string_view name, const sema::MethodSymbol* method,
     const sema::TypeSymbol* type, const sema::SemaContext& ctx);
 
+// Is `ms` declared `abstract` (§12.2)?
+bool isAbstractMethod(const sema::MethodSymbol* ms);
+
+// The first instance method that `t` itself declares as `name` with `arity`
+// parameters, or null.
+sema::MethodSymbol* declaredInstanceMethod(const sema::TypeSymbol* t,
+                                           std::string_view name,
+                                           std::size_t arity);
+
 }  // namespace bezel::codegen::symbol_queries

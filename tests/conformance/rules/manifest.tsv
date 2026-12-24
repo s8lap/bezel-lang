@@ -11247,10 +11247,10 @@ l2_2_9962	stdlib	2.2	run	program	Math.Clamp over uint compares unsigned: low 429
 l2_2_9963	stdlib	2.2	run	program	Math.Clamp admits low equal to high and returns that bound	Those three results answer the call only where `low` does not compare greater than `high`	2.2	7	10108			
 l2_2_9964	stdlib	2.2	run	program	Math.Clamp over uint with low below high answers and does not over-reject	Those three results answer the call only where `low` does not compare greater than `high`	2.2	5	10108			
 l2_2_9965	stdlib	2.2	run	program	Math.Clamp over int with a negative low answers and does not over-reject	Those three results answer the call only where `low` does not compare greater than `high`	2.2	-3	10108			
-l2_2_9966	stdlib	2.2	run	program	Math.Min over a class whose generic base declares CompareTo calls it	`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0` and `b` otherwise	14.1	all:3	10008			
-l2_2_9972	stdlib	2.2	run	program	Math.Min in a generic method orders a generic class by its own field layout	`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0` and `b` otherwise	14.1	all:1\n1	10905			
-l2_2_9973	stdlib	2.2	run	program	Math.Min accepts a generic base whose CompareTo takes a nullable parameter	`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0` and `b` otherwise	14.1	all:1\n3\n2	10906			
-l2_2_9987	stdlib	2.2	run	program	Math.Max and Math.Clamp over a choice in a generic method use its CompareTo	public static method Min<T>(a: T, b: T): T where T: IComparable<T>;	2.2, 14.2, 35.8	all:3\n1	10990			
+l2_2_9966	stdlib	2.2	run	program	Math.Min over a class whose generic base declares CompareTo calls it	`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0` and `b` otherwise	14.1	all:3				
+l2_2_9972	stdlib	2.2	run	program	Math.Min in a generic method orders a generic class by its own field layout	`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0` and `b` otherwise	14.1	all:1\n1				
+l2_2_9973	stdlib	2.2	run	program	Math.Min accepts a generic base whose CompareTo takes a nullable parameter	`Min(a, b)` returns `a` when `a.CompareTo(b) <= 0` and `b` otherwise	14.1	all:1\n3\n2				
+l2_2_9987	stdlib	2.2	run	program	Math.Max and Math.Clamp over a choice in a generic method use its CompareTo	public static method Min<T>(a: T, b: T): T where T: IComparable<T>;	2.2, 14.2, 35.8	all:3\n1				
 l2_2_9988	stdlib	2.2	run	program	a written base type argument orders derived operands by the base CompareTo	public static method Min<T>(a: T, b: T): T where T: IComparable<T>;	2.2, 5.1, 14.5	all:1\n2\n2				
 l2_2_9989	stdlib	2.2	run	program	Math.Min over a generic class outside any generic body orders by its own CompareTo	public static method Min<T>(a: T, b: T): T where T: IComparable<T>;	2.2, 14.2	all:1\n1				
 l2_2_9990	stdlib	2.2	run	program	an abstract CompareTo is the ordering of Math.Min<A0>	public static method Min<T>(a: T, b: T): T where T: IComparable<T>;	2.2, 12.1	all:1\n3				

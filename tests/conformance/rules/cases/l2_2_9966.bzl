@@ -6,7 +6,6 @@
 //! cites: 14.1
 //! expect: run
 //! output: 3
-//! issue: 10008
 //! notes: Harvested from the rv-10019 review (probe p01).
 module Conf;
 public class B2<T>: IComparable<T>

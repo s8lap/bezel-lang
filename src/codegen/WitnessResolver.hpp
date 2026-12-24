@@ -98,6 +98,27 @@ public:
         const std::unordered_map<std::string_view, const sema::TypeRef*>*
             classSubst = nullptr);
 
+    // The type arguments that a declaration's parameters are bound to.
+    using TypeArgs = std::unordered_map<std::string_view, const sema::TypeRef*>;
+
+    // An implementing method, with the type arguments its body runs under: the
+    // parameters of its declaring type, bound as the implementing type binds
+    // them (§14.1). Empty for a method of a non-generic type.
+    struct BoundWitness {
+        sema::MethodSymbol* method = nullptr;
+        TypeArgs typeArgs;
+    };
+
+    // The method through which the type `type` implements `iface` at the
+    // interface arguments `args`, declared by the type or inherited from a base
+    // class (§14.2 rule 1). Every candidate is read at the instantiation its
+    // class has in the chain of `type`, so `class C<U>: B<C<string>>` gives
+    // no witness of `IComparable<C<int>>`. The method may be abstract: a call
+    // of it dispatches to the override. It is null when there is no witness.
+    BoundWitness witnessAt(const sema::TypeRef* type,
+                           const sema::MethodSymbol* iface,
+                           std::vector<const sema::TypeRef*> args) const;
+
     // Does a more derived class of the chain override `b`? §12.1 makes the two
     // one member and §11.2 judges the witness at the implementing type, so
     // `findInterfaceImpl` skips a superseded declaration, even where it matches
@@ -116,6 +137,29 @@ public:
                                    const SlotSubst* bs) const;
 
 private:
+    // A method and the level of a chain that declares it.
+    struct ChainMatch {
+        sema::MethodSymbol* method = nullptr;
+        const SlotChainLevel* level = nullptr;
+    };
+
+    // The levels of the chain of `type`, each ending at `type`'s own arguments.
+    // Empty when `type` does not give every parameter an argument.
+    std::vector<SlotChainLevel> levelsAt(const sema::TypeRef* type) const;
+
+    // What the frames of one level bind its parameters to.
+    TypeArgs composedArgs(const SlotSubst& subst) const;
+
+    // The method of `levels` whose parameter types are those of `iface`, each
+    // read through its own substitution (§11.2): an equal match first, then one
+    // that widens `T` to `T?`. The most derived level wins within each step. A
+    // declaration that is not `public`, that `usable` refuses, or that a more
+    // derived class overrides, is skipped.
+    ChainMatch matchInChain(const std::vector<SlotChainLevel>& levels,
+                            const sema::MethodSymbol* iface,
+                            const SlotSubst& ifaceSubst,
+                            const IsLowered& usable) const;
+
     // Does the `override` `d` override the member that `b` declares? §12.1 is
     // applied in this order:
     //  1. A declaration and its override are one member, so the chain is first

@@ -6,6 +6,7 @@
 #include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "sema/GenericParams.hpp"
+#include "sema/TypeBoundConformance.hpp"
 
 namespace bezel::codegen {
 
@@ -184,13 +185,6 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
                     findInterfaceImplAt(cls, iface, *only))
                 return at;
     }
-    auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
-        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
-        if (!ps) return nullptr;
-        const sema::TypeRef* t = ps->resolvedDeclType;
-        if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
-        return t;
-    };
     // The interface's parameters are read through the arguments the class chain
     // gives it, and each candidate's through its own level's substitution.
     const std::vector<SlotChainLevel> levels = slotChainLevels(cls);
@@ -208,31 +202,8 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
         for (const auto& fr : lv.subst.frames) ifaceSubst.frames.push_back(fr);
         break;
     }
-    auto sigMatches = [&](const sema::MethodSymbol* ms,
-                          const SlotSubst& cs, bool widen) {
-        for (std::size_t i = 0; i < ms->params.size(); ++i) {
-            const sema::TypeRef* ct = paramTy(ms->params[i]);
-            const sema::TypeRef* it = paramTy(iface->params[i]);
-            if (!ct || !it) return false;
-            if (!witnessParamEqualUnder(ct, &cs, 0, it, &ifaceSubst, 0,
-                                        widen && i < ms->params.size()))
-                return false;
-        }
-        return true;
-    };
-    for (int widen = 0; widen < 2; ++widen) {
-        for (const SlotChainLevel& lv : levels) {
-            for (sema::Symbol* m : lv.type->members) {
-                auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-                if (!ms || symbol_queries::isStaticMethod(ms) ||
-                    ms->name != iface->name || !isLowered_(ms) ||
-                    ms->params.size() != iface->params.size())
-                    continue;
-                if (supersededByOverride(levels, ms)) continue;
-                if (sigMatches(ms, lv.subst, widen != 0)) return ms;
-            }
-        }
-    }
+    if (sema::MethodSymbol* ms = matchInChain(levels, iface, ifaceSubst, isLowered_).method)
+        return ms;
     for (const sema::TypeSymbol* t = cls; t;) {
         for (sema::Symbol* m : t->members) {
             auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
@@ -245,6 +216,85 @@ sema::MethodSymbol* WitnessResolver::findInterfaceImpl(
         t = symbol_queries::baseClassOf(t);
     }
     return nameOnly;
+}
+
+WitnessResolver::ChainMatch WitnessResolver::matchInChain(
+    const std::vector<SlotChainLevel>& levels, const sema::MethodSymbol* iface,
+    const SlotSubst& ifaceSubst, const IsLowered& usable) const {
+    auto paramTy = [&](const sema::Symbol* p) -> const sema::TypeRef* {
+        auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
+        if (!ps) return nullptr;
+        const sema::TypeRef* t = ps->resolvedDeclType;
+        if (!t && ps->declType) t = ctx_.resolvedType(*ps->declType);
+        return t;
+    };
+    auto sigMatches = [&](const sema::MethodSymbol* ms, const SlotSubst& cs,
+                          bool widen) {
+        for (std::size_t i = 0; i < ms->params.size(); ++i) {
+            const sema::TypeRef* ct = paramTy(ms->params[i]);
+            const sema::TypeRef* it = paramTy(iface->params[i]);
+            if (!ct || !it) return false;
+            if (!witnessParamEqualUnder(ct, &cs, 0, it, &ifaceSubst, 0, widen))
+                return false;
+        }
+        return true;
+    };
+    for (bool widen : {false, true}) {
+        for (const SlotChainLevel& lv : levels) {
+            for (sema::Symbol* m : lv.type->members) {
+                auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
+                if (!ms || symbol_queries::isStaticMethod(ms) ||
+                    ms->name != iface->name || !sema::memberIsPublic(ms) ||
+                    ms->params.size() != iface->params.size() || !usable(ms))
+                    continue;
+                if (supersededByOverride(levels, ms)) continue;
+                if (sigMatches(ms, lv.subst, widen)) return {ms, &lv};
+            }
+        }
+    }
+    return {};
+}
+
+std::vector<WitnessResolver::SlotChainLevel> WitnessResolver::levelsAt(
+    const sema::TypeRef* type) const {
+    if (!type || !type->declaration) return {};
+    // The chain's levels end at the parameters of `type`'s declaration; one
+    // more frame binds those.
+    SlotSubst::Frame own{sema::genericParamNames(type->declaration),
+                         {type->genericArgs.begin(), type->genericArgs.end()}};
+    if (own.names.size() != own.args.size()) return {};
+    std::vector<SlotChainLevel> levels = slotChainLevels(type->declaration);
+    for (SlotChainLevel& lv : levels) lv.subst.frames.push_back(own);
+    return levels;
+}
+
+WitnessResolver::TypeArgs WitnessResolver::composedArgs(
+    const SlotSubst& subst) const {
+    // Each frame's arguments are written in the next frame's parameters.
+    TypeArgs out;
+    for (auto f = subst.frames.rbegin(); f != subst.frames.rend(); ++f) {
+        TypeArgs bound;
+        for (std::size_t i = 0; i < f->names.size(); ++i)
+            bound[f->names[i]] = types_.substitute(f->args[i], out);
+        out = std::move(bound);
+    }
+    return out;
+}
+
+WitnessResolver::BoundWitness WitnessResolver::witnessAt(
+    const sema::TypeRef* type, const sema::MethodSymbol* iface,
+    std::vector<const sema::TypeRef*> args) const {
+    if (!iface || !iface->parent) return {};
+    const std::vector<SlotChainLevel> levels = levelsAt(type);
+    SlotSubst ifaceSubst;
+    ifaceSubst.frames.push_back(
+        {sema::genericParamNames(iface->parent), std::move(args)});
+    const ChainMatch match = matchInChain(
+        levels, iface, ifaceSubst, [this](sema::MethodSymbol* m) {
+            return isLowered_(m) || symbol_queries::isAbstractMethod(m);
+        });
+    if (!match.method) return {};
+    return {match.method, composedArgs(match.level->subst)};
 }
 
 sema::MethodSymbol* WitnessResolver::findInterfaceImplAt(

@@ -1,6 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
+#include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9255: the ONE SYNTACTIC console-writer
                                     // receiver classifier (`Console.Out` / `Console.Error`),
@@ -20882,8 +20883,9 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // The operand's STATIC TYPE at the call — §22.6: "The argument's
         // static type is its type at the call: a read of a binding §7.4 has
         // narrowed non-null is of its non-nullable type". ONE helper reads it,
-        // for every operand kind, and the three arms below (the comparator
-        // lookup, the enum arm, the string arm) all dispatch on it.
+        // for every operand kind, and the string, enum and `Guid` arms below
+        // dispatch on it. A user-declared ordering is read from the `T` of the
+        // call instead (`comparableCompareTo`).
         //
         // fix #10199 (stdlib §2.2, spec §14.5 / §9, v0.361): a `this` /
         // `base` operand carries NO published expression type -- sema types
@@ -20936,29 +20938,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             }
             return t;
         };
-        // #1141 / stdlib §1: Math.Min/Max/Clamp are declared ONLY as the generic
-        // `Min<T>(a, b): T where T: IComparable<T>` (no numeric overload). For a
-        // non-numeric value-type argument (a record/enum that implements
-        // `IComparable<T>`, §14.2) the comparison must dispatch through the
-        // type's `CompareTo`, not the numeric sitofp-to-double path (which emits
-        // `sitofp %record … to double` → malformed IR). `comparableCompareTo`
-        // returns the operand type's single-parameter `CompareTo` method when the
-        // operand is such a value type, else null (numeric path handles int/
-        // double); `emitCompareToCmp` lowers `a.CompareTo(b)` to its int result,
-        // spilling a record receiver to a stack slot (records pass `this` by
-        // pointer — CG29). Enums lower as their integer ordinal and never reach
-        // here (they take the integer min/max branch).
-        // fix #10192 (spec §14.5 / §14.2 rule 3, stdlib §2.2, v0.361): an
-        // EXPLICIT type list `Math.Min<IFoo>(a, b)` makes T the INTERFACE the
-        // bound is judged at (sema, fix #10071 / #10171), and each operand
-        // converts to T at its argument site (§5.1). The ordering is then
-        // T's `CompareTo` dispatched through the §13 itable of the OPERAND'S
-        // OBJECT -- so an operand statically typed at a SUB-interface
-        // (`IBaz: IFoo`) is compared as T, not as its own static type
-        // (`IBaz` has no `IComparable<IBaz>` in its chain, so judging the
-        // comparator there refused a call sema had admitted: "could not lower
-        // a comparison"). Null when there is no explicit T or it is not a
-        // non-nullable interface.
+        // The written type argument of `Math.Min<IFoo>(a, b)` when it is a
+        // non-nullable interface, else null (§14.5).
         auto mathExplicitIfaceT = [&]() -> const sema::TypeRef* {
             if (ma->typeArgs.size() != 1 || !ma->typeArgs[0]) return nullptr;
             const sema::TypeRef* et =
@@ -20969,165 +20950,23 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 return nullptr;
             return et;
         };
-        auto comparableCompareTo =
-            [&](const ast::Expr* e) -> sema::MethodSymbol* {
-            // fix #10199 (a `this` / `base` operand), fix #8312 (a TYPE
-            // PARAMETER operand read through the ACTIVE MONOMORPHIZATION) and
-            // fix #10968 (a §7.4-NARROWED read of a nullable operand) are all
-            // ONE question — the operand's STATIC TYPE at the call — so they
-            // are read through the ONE helper `mathOperandTypeAtCall` above.
-            const sema::TypeRef* t = mathOperandTypeAtCall(e);
-            // fix #10192: an INTERFACE operand under an explicit interface T
-            // is compared as T (see `mathExplicitIfaceT`).
-            if (t && !t->nullable && t->kind == sema::TypeRef::Kind::Named &&
-                t->declaration &&
-                t->declaration->kind == ast::TypeDeclKind::Interface)
-                if (const sema::TypeRef* et = mathExplicitIfaceT()) t = et;
-            // #1215 / §14.2: nullable types do not satisfy IComparable<T> —
-            // sema already rejects them; guard here defensively so a nullable
-            // pointer is never passed as a CompareTo receiver (null deref).
-            if (t && !t->nullable &&
-                t->kind == sema::TypeRef::Kind::Named && t->declaration &&
-                (t->declaration->kind == ast::TypeDeclKind::Record ||
-                 t->declaration->kind == ast::TypeDeclKind::Enum ||
-                 // #1148: a CLASS that implements IComparable<T> (§14.2 / stdlib §2.2).
-                 // Classes are pointer-typed; the CompareTo receiver needs no spill
-                 // (emitCompareToCmp only spills for record value receivers). Virtual
-                 // dispatch is handled by emitMethodCall: if CompareTo is in vtableSlot_
-                 // (override/virtual) it dispatches through the vtable; otherwise the
-                 // concrete class's compiled body is called directly.
-                 t->declaration->kind == ast::TypeDeclKind::Class)) {
-                // fix #9991 (spec §14.2 *Interface conformance* rule 2 and
-                // §22.6, v0.361; stdlib §2.2 / §2.8): the comparison member is
-                // the operand's OWN `IComparable<T>.CompareTo(other: T)` — the
-                // overload whose parameter IS the declaring type — and that
-                // decision belongs to the ONE lookup `selfCompareToOverload`
-                // (fix #9444; moved into `LlvmBackend_CompareTo.hpp` by fix
-                // #9976 precisely so that a second copy could not survive).
-                //
-                // `findMethodByName` returns the FIRST member of a NAME and
-                // overloads are legal (§22.6), so with `CompareTo(other: int)`
-                // declared BEFORE `CompareTo(other: R)` this lambda's own copy
-                // read the `int` overload and the `Math.Min`/`Max`/`Clamp` arm
-                // then called it with a RECORD operand — malformed IR, and an
-                // ABORTED compiler on a program the documents admit. §14.2
-                // rule 2 says the matching member of `IComparable<R>` is the
-                // one whose parameter IS `R`, so the lookup is now the same one
-                // the comparator thunks (fix #9444) and the SELECTOR
-                // `Min`/`Max` arm (fix #9976) ask: ONE spelling of the
-                // decision, so the paths cannot disagree.
-                //
-                // fix #9991 (fix-forward; spec §14.2 *Interface conformance*
-                // rule 2 and §11.2, v0.361): for a CLASS operand the
-                // self-typed lookup is the CLASS rule's —
-                // `classSelfCompareToOverload` (fix #9974), the one the class
-                // comparator thunk and the `Array<T>.Sort()`/`Sorted()`/
-                // `Min()`/`Max()` class arms ask. It prefers the exact
-                // `CompareTo(other: C)` and otherwise admits the §11.2
-                // NULLABLE widening `CompareTo(other: C?)`, a legal
-                // `IComparable<C>` witness (a class reference lowers to a
-                // `ptr` either way). The record/enum rule
-                // (`selfCompareToOverload`) admits only the exact form, so
-                // asking it for a class REFUSED a class whose only witness
-                // takes `C?` with the #2786 guard, which the collection arms
-                // and the base both admit.
-                auto hasCompiledBody = [&](sema::MethodSymbol* m) {
-                    return methodFns_.count(m) != 0;
-                };
-                if (sema::MethodSymbol* cm =
-                        t->declaration->kind == ast::TypeDeclKind::Class
-                            ? classSelfCompareToOverload(
-                                  ctx_, t->declaration, hasCompiledBody)
-                            : selfCompareToOverload(
-                                  ctx_, t->declaration, hasCompiledBody))
-                    return cm;
-                // fix #9991: a CLASS's witness may be declared at a type the
-                // class CONVERTS TO rather than at the class's own type — at
-                // an INTERFACE type the class implements (§14.2 rule 1: "the
-                // class declares the matching members"), or at a BASE CLASS's
-                // type (rule 1: "inherited (a base class declares them)"). The
-                // class's receiver is a POINTER (CG19), so the operand is
-                // passed as that base/interface — a reference conversion
-                // (§5.1), never a re-typed value. This is the shape
-                // `math_minmax_iface_arg_2782`'s
-                // `control_class_argument_unchanged` row pins (`class Node:
-                // IFoo` with `CompareTo(other: IFoo)`), so it keeps working;
-                // the lookup is the sibling of `selfCompareToOverload` in the
-                // same header, so the two spellings of the decision live in
-                // ONE place.
-                if (t->declaration->kind == ast::TypeDeclKind::Class) {
-                    std::vector<const sema::TypeSymbol*> chain;
-                    std::vector<const sema::TypeSymbol*> byRef;
-                    // fix #10192 (spec §14.2 rule 3, §5.1, v0.361): the types
-                    // the class CONVERTS TO include every interface in its
-                    // EXTENSION CHAIN, not only the ones its own inheritance
-                    // clause lists: `class Node: IBaz` with `IBaz: IFoo`
-                    // converts to `IFoo` (§5.1), so `CompareTo(other: IFoo)`
-                    // is a legal witness for `Math.Min<IFoo>(n0, n1)`. The
-                    // walk follows each interface's own `baseTypes`
-                    // transitively (a visited test keeps a diamond finite).
-                    std::vector<const sema::TypeSymbol*> work;
-                    auto addByRef = [&](const sema::TypeSymbol* b) {
-                        if (!b) return;
-                        if (b->kind != ast::TypeDeclKind::Class &&
-                            b->kind != ast::TypeDeclKind::Interface)
-                            return;
-                        for (const sema::TypeSymbol* d : byRef)
-                            if (d == b) return;
-                        byRef.push_back(b);
-                        if (b->kind == ast::TypeDeclKind::Interface)
-                            work.push_back(b);
-                    };
-                    for (const sema::TypeSymbol* c = t->declaration; c;
-                         c = symbol_queries::baseClassOf(c)) {
-                        chain.push_back(c);
-                        for (const sema::TypeSymbol* b : c->baseTypes)
-                            addByRef(b);
-                    }
-                    while (!work.empty()) {
-                        const sema::TypeSymbol* i = work.back();
-                        work.pop_back();
-                        for (const sema::TypeSymbol* b : i->baseTypes)
-                            addByRef(b);
-                    }
-                    if (sema::MethodSymbol* cm = convertibleCompareToOverload(
-                            ctx_, chain, byRef,
-                            [&](sema::MethodSymbol* m) {
-                                return methodFns_.count(m) != 0;
-                            }))
-                        return cm;
-                }
-                // Otherwise: the §14.2 rule-3 INTERFACE substitution
-                // (`selfComparableIfaceCompareTo`) below, and failing that the
-                // #2786 guard refuses the call — the outcome a type with no
-                // dispatchable `CompareTo` already had.
-            }
-            // fix #2782 (stdlib §2.2, spec §14.2, v0.240): an INTERFACE
-            // argument was omitted from the kind test above, so this returned
-            // null, the `Math.Min`/`Max`/`Clamp` arms fell through to the
-            // float path, and the call degraded to a ZERO/NULL result with
-            // only the #2491 internal Warning — the build SUCCEEDED and the
-            // program silently computed the wrong answer. That is strictly
-            // worse than #2770's ICE on the sibling `Array<T>.Min()` shape:
-            // a stopped build cannot ship, a wrong value can.
-            //
-            // stdlib §2.2 declares
-            //     public static method Min<T>(a: T, b: T): T
-            //                                     where T: IComparable<T>;
-            // and spec §14.2 conformance rule 3 admits an interface
-            // substitution — "**T is an interface** that has I in its
-            // extension chain" — so this is a document-admissible shape that
-            // must compute the user's ordering.
-            //
-            // Selected by the exact §2.2 constraint (selfComparableIfaceCompareTo,
-            // shared with #2768/#2770), from the STATIC argument type, never by
-            // a runtime word test — so no other category can be mis-routed in,
-            // and `string` is structurally excluded (stdlib §9.6 names no
-            // `IComparable<Self>`). Tried only after the kind test above
-            // returns nothing, so every shape that works today is unchanged.
-            if (sema::MethodSymbol* ifm = selfComparableIfaceCompareTo(t))
-                return ifm;
-            return nullptr;
+        // How a Math.Min / Max / Clamp call over a class, record or interface
+        // orders its operands: the `T` of the call, and `T`'s own `CompareTo`,
+        // the order that stdlib §2.2 gives all three.
+        struct MathOrdering {
+            const sema::TypeRef* type = nullptr;
+            WitnessResolver::BoundWitness compareTo;
+            explicit operator bool() const { return compareTo.method; }
+        };
+        // The members return `T`, so `T` is the type sema gave the call: the
+        // written type argument, or the type the operands agree on (§14.5). It
+        // is read at the instantiation being emitted (§14.1). False for a `T`
+        // that has no user `CompareTo`; the other arms order those.
+        auto comparableCompareTo = [&]() -> MathOrdering {
+            const sema::TypeRef* declared = ctx_.exprType(call);
+            const sema::TypeRef* t = resolveTypeParamRef(declared);
+            if (t == declared) t = types_->substitute(t, genericSubstSemaTy_);
+            return {t, compareToWitness(ctx_, *witnesses_, t)};
         };
         // fix #2785 (stdlib §2.2 / §9.6, spec §4.6, v0.240): is this argument a
         // non-null `string`? stdlib §9.6 declares
@@ -21291,10 +21130,10 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         // whitelist would close all three at the source, but it changes the
         // symbol representation of the type the whole §28 disposal machinery is
         // built on — out of scope for a bug fix, filed instead.
-        auto rejectNonNumericMathOperand = [&](llvm::Value* v) -> bool {
-            if (!v) return false;
-            if (v->getType()->isIntegerTy() || v->getType()->isFloatingPointTy())
-                return false;
+        //
+        // Refuses the `Math` call, for want of a comparison. Returns the null
+        // that the lowering then returns.
+        auto refuseMathComparison = [&]() -> llvm::Value* {
             // ⚠ The message must NOT claim the argument type HAS no ordering.
             // It reaches here whenever this lowering could not find one, and
             // those are different claims: `decimal` also lands here (measured —
@@ -21318,7 +21157,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // type-parameter-to-bound conversion; fix #10991). So the dead
             // pass returns null WITHOUT a diagnostic, and the live copy's
             // answer is the program's.
-            if (emittingGenericTemplateBody_) return true;
+            if (emittingGenericTemplateBody_) return nullptr;
             ctx_.diagnostics().report(
                 Severity::Error, call.span.begin,
                 "`Math." + std::string(m) +
@@ -21326,6 +21165,15 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 "(stdlib §2.2 requires `where T: IComparable<T>`): it is not a "
                 "numeric primitive this intrinsic handles, not `string`, and "
                 "exposes no `CompareTo` reachable from here. (#2786)");
+            return nullptr;
+        };
+        // Refuses the call when `v` is not a number, which the arithmetic arms
+        // need. True when it did.
+        auto rejectNonNumericMathOperand = [&](llvm::Value* v) -> bool {
+            if (!v || v->getType()->isIntegerTy() ||
+                v->getType()->isFloatingPointTy())
+                return false;
+            refuseMathComparison();
             return true;
         };
         // fix #2788 (stdlib §2.2 / §4.4, spec §4.4, v0.240): a `decimal`
@@ -21750,33 +21598,19 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 "parameter must agree");
             return true;
         };
-        auto emitCompareToCmp = [&](sema::MethodSymbol* cmpMs, llvm::Value* a,
-                                    llvm::Value* b,
-                                    const ast::Expr* recvExpr) -> llvm::Value* {
-            // fix #2782: an interface receiver's `CompareTo` is declared on
-            // `IComparable` and has NO compiled body, so emitMethodCall below
-            // cannot reach it. Dispatch through #2768's `bz$ifacecmp$<Iface>`
-            // thunk instead — the same §13 itable dispatch a written-out
-            // `a.CompareTo(b)` uses. The thunk's ABI is two element-SLOT
-            // addresses, and here both operands are values, so each spills to
-            // one entry alloca (exactly as #2770's selector site does).
-            // Fail-CLOSED: any leg that cannot be established returns null,
-            // which the callers propagate as "not lowered" rather than
-            // silently selecting an operand.
-            if (cmpMs && cmpMs->parent &&
-                cmpMs->parent->kind == ast::TypeDeclKind::Interface) {
-                const sema::TypeRef* rt =
-                    recvExpr ? ctx_.exprType(*recvExpr) : nullptr;
-                if (!rt && recvExpr) rt = thisReceiverTypeRef(recvExpr);
-                // fix #10192: under an explicit interface T the thunk is
-                // T's (the dispatch itself is through the object's itable).
-                if (const sema::TypeRef* et = mathExplicitIfaceT()) rt = et;
-                if (!rt || !rt->declaration) return nullptr;
-                if (!a || !b || !a->getType()->isPointerTy() ||
-                    !b->getType()->isPointerTy())
+        // `a.CompareTo(b)` through the member `order` names. Null when the call
+        // cannot be built; the caller then refuses the `Math` call.
+        auto emitCompareToCmp = [&](const MathOrdering& order, llvm::Value* a,
+                                    llvm::Value* b) -> llvm::Value* {
+            sema::MethodSymbol* cmpMs = order.compareTo.method;
+            // An interface's `CompareTo` has no body: dispatch through the
+            // operand's itable (§13), as a written `a.CompareTo(b)` does. The
+            // thunk takes the addresses of two slots.
+            if (cmpMs->parent->kind == ast::TypeDeclKind::Interface) {
+                if (!a->getType()->isPointerTy() || !b->getType()->isPointerTy())
                     return nullptr;
                 llvm::Function* thunk =
-                    ensureIfaceCmpThunk(rt->declaration, cmpMs);
+                    ensureIfaceCmpThunk(order.type->declaration, cmpMs);
                 if (!thunk) return nullptr;
                 llvm::Value* aSlot = entryAlloca(ptrTy());
                 llvm::Value* bSlot = entryAlloca(ptrTy());
@@ -21784,100 +21618,39 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 builder_.CreateStore(b, bSlot);
                 return builder_.CreateCall(thunk, {aSlot, bSlot}, "cmp.iface");
             }
-            // fix #1858 / §5 / §11 / §14.2: for a GENERIC-record IComparable
-            // instantiation (`Box<string>`), install the per-instantiation
-            // generic substitution from the receiver's concrete type arguments
-            // BEFORE the emitMethodCall — exactly as a normal `x.CompareTo(y)`
-            // method call does in lowerMethodCall. Without it, genericSubst_ is
-            // empty at this intrinsic call site, so emitMethodCall falls through
-            // to a DIRECT call of the UNSPECIALIZED template `bz$Box$CompareTo`
-            // (param `%record.Box` = {i32,i32}) while passing the SPECIALIZED
-            // `%record.Box$spec0` receiver/argument — a "Call parameter type
-            // does not match function signature" IR-verification failure. With
-            // the substitution active, emitMethodCall routes through the
-            // parentIsGeneric block → emitInlineGenericMethod, which
-            // monomorphizes CompareTo for the concrete instantiation. A no-op
-            // for a non-generic record (no type params to bind).
+            // A member of a generic type runs under the type arguments its
+            // declaring type has at `T` (§14.1): without them the call would
+            // reach the erased template, which reads every field at the
+            // placeholder layout.
             auto savedSubst = genericSubst_;
             auto savedSubstSema = genericSubstSemaTy_;
-            bool substInstalled = false;
-            if (recvExpr && cmpMs->parent &&
-                !cmpMs->parent->genericParams.empty()) {
-                sema::TypeRef* recvTy = ctx_.exprType(*recvExpr);
-                // fix #10199: a `this` receiver has no published exprType.
-                if (!recvTy)
-                    recvTy = const_cast<sema::TypeRef*>(
-                        thisReceiverTypeRef(recvExpr));
-                if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
-                    recvTy->declaration == cmpMs->parent &&
-                    !recvTy->genericArgs.empty()) {
-                    // §14.1 / #783: take the type-parameter NAMES from the AST
-                    // decl when present (local generic), else from the imported
-                    // TypeSymbol's genericParams (cross-module).
-                    // fix #3143: through the one shared walk.
-                    const std::vector<std::string_view> gpNames =
-                        sema::genericParamNames(cmpMs->parent);
-                    if (gpNames.size() == recvTy->genericArgs.size() &&
-                        !gpNames.empty()) {
-                        // Resolve the args under the OUTER substitution (still
-                        // active here) so a `Box<U>` receiver inside a generic
-                        // body binds T→U's concrete type.
-                        std::unordered_map<std::string_view, llvm::Type*>
-                            newSubst;
-                        std::unordered_map<std::string_view,
-                                           const sema::TypeRef*> newSema;
-                        for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
-                            newSubst[gpNames[gi]] =
-                                lowerTypeRef(recvTy->genericArgs[gi]);
-                            newSema[gpNames[gi]] = recvTy->genericArgs[gi];
-                        }
-                        // If any resolved arg is still the i32 fallback (an
-                        // unresolved enclosing param), prefer the receiver
-                        // local's stored concrete substitution.
-                        bool hasUnresolved = false;
-                        for (auto& [name, ty] : newSubst)
-                            if (ty == i32()) { hasUnresolved = true; break; }
-                        if (hasUnresolved) {
-                            sema::Symbol* recvSym = ctx_.exprSymbol(*recvExpr);
-                            const ast::Node* recvDecl = nullptr;
-                            if (auto* loc =
-                                    dynamic_cast<sema::LocalSymbol*>(recvSym))
-                                recvDecl = loc->decl;
-                            if (recvDecl) {
-                                auto lit = localGenericSubst_.find(recvDecl);
-                                if (lit != localGenericSubst_.end())
-                                    newSubst = lit->second;
-                            }
-                        }
-                        genericSubst_ = std::move(newSubst);
-                        genericSubstSemaTy_ = std::move(newSema);
-                        substInstalled = true;
-                    }
-                }
+            if (!order.compareTo.typeArgs.empty()) {
+                std::unordered_map<std::string_view, llvm::Type*> lowered;
+                for (const auto& [name, arg] : order.compareTo.typeArgs)
+                    lowered[name] = lowerTypeRef(arg);
+                genericSubst_ = std::move(lowered);
+                genericSubstSemaTy_ = order.compareTo.typeArgs;
             }
             llvm::Value* recv = a;
-            if (cmpMs->parent &&
-                cmpMs->parent->kind == ast::TypeDeclKind::Record &&
+            if ((cmpMs->parent->kind == ast::TypeDeclKind::Record ||
+                 cmpMs->parent->kind == ast::TypeDeclKind::Choice) &&
                 !recv->getType()->isPointerTy()) {
-                // fix #1858 (latent #1855 sibling) / §14.2: size the spill slot
-                // to the RECEIVER VALUE's own (monomorphized) type, not the
-                // unspecialized `recordStruct(cmpMs->parent)` placeholder —
-                // storing an 8-byte specialized value into the 4-byte
-                // i32-placeholder slot is a stack-buffer-overflow WRITE (the
-                // masked sibling of #1855, LlvmBackend_Calls2.cpp:4915). A no-op
-                // for a non-generic record (recv->getType() ==
-                // recordStruct(cmpMs->parent)).
-                llvm::Value* tmp = entryAlloca(recv->getType());
-                builder_.CreateStore(recv, tmp);
-                recv = tmp;
+                // A record or choice receiver is passed by address. The slot
+                // has the value's own type, which is the monomorphized one
+                // (#1858).
+                recv = entryAlloca(a->getType());
+                builder_.CreateStore(a, recv);
             }
-            std::vector<llvm::Value*> cargs{recv, b};
+            // A witness may declare `other: T?` (§11.2). A value type's `T?` has
+            // a representation of its own.
+            std::vector<llvm::Value*> cargs{
+                recv,
+                wrapArgForNullableValueFormal(b, paramTypeOf(cmpMs->params[0]))};
             llvm::Value* r =
-                emitMethodCall(cmpMs, cargs, /*baseQualified=*/false);
-            if (substInstalled) {
-                genericSubst_ = std::move(savedSubst);
-                genericSubstSemaTy_ = std::move(savedSubstSema);
-            }
+                emitMethodCall(cmpMs, cargs, /*baseQualified=*/false,
+                               /*argExprs=*/nullptr, call.span.begin);
+            genericSubst_ = std::move(savedSubst);
+            genericSubstSemaTy_ = std::move(savedSubstSema);
             return r;
         };
         // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the
@@ -21899,11 +21672,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         auto mathIfaceCmp = [&](const sema::TypeRef* it, llvm::Value* a,
                                 llvm::Value* b) -> llvm::Value* {
             if (!it || !a || !b) return nullptr;
-            if (!a->getType()->isPointerTy() || !b->getType()->isPointerTy())
-                return nullptr;
-            sema::MethodSymbol* cmpMs = selfComparableIfaceCompareTo(it);
-            if (!cmpMs) return nullptr;
-            return emitCompareToCmp(cmpMs, a, b, nullptr);
+            const MathOrdering order{it, compareToWitness(ctx_, *witnesses_, it)};
+            return order ? emitCompareToCmp(order, a, b) : nullptr;
         };
         // fix #10186 (spec §5.1, §8.6, stdlib §2.2, v0.361): the REFUSAL of
         // a `Math` call whose operands cannot be converted to the explicit
@@ -21965,7 +21735,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                     }
                     llvm::Value* cmp = emitDecCmp(
                         arg, llvm::Constant::getNullValue(arg->getType()));
-                    if (!cmp) return nullptr;
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* isNeg = builder_.CreateICmpSLT(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     llvm::AllocaInst* slot = entryAlloca(arg->getType());
@@ -22014,7 +21784,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 if (arg->getType() == runtimeTypes_.decimalStructType()) {
                     llvm::Value* cmp = emitDecCmp(
                         arg, llvm::Constant::getNullValue(arg->getType()));
-                    if (!cmp) return nullptr;
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* isNeg = builder_.CreateICmpSLT(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     llvm::Value* isPos = builder_.CreateICmpSGT(
@@ -22302,7 +22072,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // `Guid.CompareTo` dispatches to.
                 if (isGuidArg(call.args[aSrc].value.get())) {
                     llvm::Value* cmp = emitGuidCmp(a, b);
-                    if (!cmp) return nullptr;
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* le = builder_.CreateICmpSLE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(le, a, b, "min.guid.result");
@@ -22338,19 +22108,17 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         ? builder_.CreateICmpULT(a, b)
                         : builder_.CreateICmpSLT(a, b);
                     return builder_.CreateSelect(cmp, a, b, "min.result");
-                } else if (sema::MethodSymbol* cmpMs =
-                               comparableCompareTo(call.args[aSrc].value.get())) {
+                } else if (const MathOrdering order = comparableCompareTo()) {
                     // #1141: non-numeric IComparable<T> → a if a.CompareTo(b) <= 0.
-                    llvm::Value* cmp =
-                        emitCompareToCmp(cmpMs, a, b, call.args[aSrc].value.get());
-                    if (!cmp) return nullptr;
+                    llvm::Value* cmp = emitCompareToCmp(order, a, b);
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* le = builder_.CreateICmpSLE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(le, a, b, "min.cmp.result");
                 } else if (isStringArg(call.args[aSrc].value.get())) {
                     // fix #2785 / stdlib §9.6: ordinal string ordering.
                     llvm::Value* cmp = emitStrCmp(a, b);
-                    if (!cmp) return nullptr;
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* le = builder_.CreateICmpSLE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(le, a, b, "min.str.result");
@@ -22384,7 +22152,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // §2.6 order, the other direction of the comparison.
                 if (isGuidArg(call.args[aSrc].value.get())) {
                     llvm::Value* cmp = emitGuidCmp(a, b);
-                    if (!cmp) return nullptr;
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* ge = builder_.CreateICmpSGE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(ge, a, b, "max.guid.result");
@@ -22414,19 +22182,17 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         ? builder_.CreateICmpUGT(a, b)
                         : builder_.CreateICmpSGT(a, b);
                     return builder_.CreateSelect(cmp, a, b, "max.result");
-                } else if (sema::MethodSymbol* cmpMs =
-                               comparableCompareTo(call.args[aSrc].value.get())) {
+                } else if (const MathOrdering order = comparableCompareTo()) {
                     // #1141: non-numeric IComparable<T> → a if a.CompareTo(b) >= 0.
-                    llvm::Value* cmp =
-                        emitCompareToCmp(cmpMs, a, b, call.args[aSrc].value.get());
-                    if (!cmp) return nullptr;
+                    llvm::Value* cmp = emitCompareToCmp(order, a, b);
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* ge = builder_.CreateICmpSGE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(ge, a, b, "max.cmp.result");
                 } else if (isStringArg(call.args[aSrc].value.get())) {
                     // fix #2785 / stdlib §9.6: ordinal string ordering.
                     llvm::Value* cmp = emitStrCmp(a, b);
-                    if (!cmp) return nullptr;
+                    if (!cmp) return refuseMathComparison();
                     llvm::Value* ge = builder_.CreateICmpSGE(
                         cmp, llvm::ConstantInt::get(cmp->getType(), 0));
                     return builder_.CreateSelect(ge, a, b, "max.str.result");
@@ -22684,11 +22450,11 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // below use -- and the guard fires before them, because
                 // §2.2's raise does not depend on `value`.
                 llvm::Value* cmpLH = emitGuidCmp(lo, hi);
-                if (!cmpLH) return nullptr;
+                if (!cmpLH) return refuseMathComparison();
                 emitClampRangeGuard(clampLowGtHigh(cmpLH));
                 llvm::Value* cmpLo = emitGuidCmp(val, lo);
                 llvm::Value* cmpHi = emitGuidCmp(val, hi);
-                if (!cmpLo || !cmpHi) return nullptr;
+                if (!cmpLo || !cmpHi) return refuseMathComparison();
                 llvm::Value* ltLo = builder_.CreateICmpSLT(
                     cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
                 llvm::Value* gtHi = builder_.CreateICmpSGT(
@@ -22781,8 +22547,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 return builder_.CreateSelect(
                     uns ? builder_.CreateICmpULT(val, lo)
                         : builder_.CreateICmpSLT(val, lo), lo, inner, "clamp.result");
-            } else if (sema::MethodSymbol* cmpMs =
-                           comparableCompareTo(call.args[valSrc].value.get())) {
+            } else if (const MathOrdering order = comparableCompareTo()) {
                 // #1141: non-numeric IComparable<T> → value.CompareTo(lo) < 0 ?
                 // lo : (value.CompareTo(hi) > 0 ? hi : value).
                 // fix #10108 (stdlib §2.2, v0.361): `low` greater than
@@ -22790,17 +22555,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // `low`'s OWN `CompareTo` with `high` — the SAME member
                 // the two result comparisons below use, so the raise and
                 // the result answer one order (§2.2: "Ordering throughout
-                // is `T`'s `CompareTo`"). The RECEIVER is `low`, hence
-                // the `low` operand's own expression.
-                llvm::Value* cmpLH =
-                    emitCompareToCmp(cmpMs, lo, hi, call.args[loSrc].value.get());
-                if (!cmpLH) return nullptr;
+                // is `T`'s `CompareTo`").
+                llvm::Value* cmpLH = emitCompareToCmp(order, lo, hi);
+                if (!cmpLH) return refuseMathComparison();
                 emitClampRangeGuard(clampLowGtHigh(cmpLH));
-                llvm::Value* cmpLo =
-                    emitCompareToCmp(cmpMs, val, lo, call.args[valSrc].value.get());
-                llvm::Value* cmpHi =
-                    emitCompareToCmp(cmpMs, val, hi, call.args[valSrc].value.get());
-                if (!cmpLo || !cmpHi) return nullptr;
+                llvm::Value* cmpLo = emitCompareToCmp(order, val, lo);
+                llvm::Value* cmpHi = emitCompareToCmp(order, val, hi);
+                if (!cmpLo || !cmpHi) return refuseMathComparison();
                 llvm::Value* ltLo = builder_.CreateICmpSLT(
                     cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
                 llvm::Value* gtHi = builder_.CreateICmpSGT(
@@ -22815,10 +22576,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // again in the body, leaving dead `bz_decimal_cmp` calls in the
                 // block.
                 llvm::Value* cmpLH = emitDecCmp(lo, hi);
-                if (!cmpLH) {
-                    rejectNonNumericMathOperand(lo);
-                    return nullptr;
-                }
+                if (!cmpLH) return refuseMathComparison();
                 // fix #10108 (stdlib §2.2, v0.361): `low` greater than
                 // `high` raises `ArgumentException`, by §4.4's decimal
                 // order -- the one the two result comparisons below use.
@@ -22828,10 +22586,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // Fail CLOSED, and loudly: a null here means the operands did
                 // not carry the decimal struct layout after all, which must not
                 // become a silent zero/null result (#2491).
-                if (!cmpLo || !cmpHi) {
-                    rejectNonNumericMathOperand(val);
-                    return nullptr;
-                }
+                if (!cmpLo || !cmpHi) return refuseMathComparison();
                 llvm::Value* ltLo = builder_.CreateICmpSLT(
                     cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
                 llvm::Value* gtHi = builder_.CreateICmpSGT(
@@ -22842,7 +22597,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // fix #2785 / stdlib §9.6: ordinal string ordering, same shape
                 // as the CompareTo arm above.
                 llvm::Value* cmpLH = emitStrCmp(lo, hi);
-                if (!cmpLH) return nullptr;
+                if (!cmpLH) return refuseMathComparison();
                 // fix #10108 (stdlib §2.2, v0.361): `low` greater than
                 // `high` raises `ArgumentException`, by §9.6's ordinal
                 // string order -- the one the two result comparisons
@@ -22850,7 +22605,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 emitClampRangeGuard(clampLowGtHigh(cmpLH));
                 llvm::Value* cmpLo = emitStrCmp(val, lo);
                 llvm::Value* cmpHi = emitStrCmp(val, hi);
-                if (!cmpLo || !cmpHi) return nullptr;
+                if (!cmpLo || !cmpHi) return refuseMathComparison();
                 llvm::Value* ltLo = builder_.CreateICmpSLT(
                     cmpLo, llvm::ConstantInt::get(cmpLo->getType(), 0));
                 llvm::Value* gtHi = builder_.CreateICmpSGT(
@@ -26984,13 +26739,7 @@ sema::MethodSymbol* Emitter::selfComparableIfaceCompareTo(
     // The `CompareTo` member is declared on `IComparable` — reached
     // through the chain or directly, it is the SAME member and the SAME
     // itable slot.
-    for (sema::Symbol* m : icmpSym->members) {
-        auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-        if (ms && !symbol_queries::isStaticMethod(ms) && ms->name == "CompareTo" &&
-            ms->params.size() == 1)
-            return ms;
-    }
-    return nullptr;
+    return symbol_queries::declaredInstanceMethod(icmpSym, "CompareTo", 1);
 }
 
 }  // namespace bezel::codegen

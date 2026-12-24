@@ -570,4 +570,8 @@ PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
     PrimitiveType p, std::string_view ifaceHead,
     const std::vector<TypeRef*>& boundArgs);
 
+// Is `m` declared `public`, as a member must be to match an interface member
+// (§11.2)? A member that writes no visibility counts as public.
+bool memberIsPublic(const Symbol* m);
+
 }  // namespace bezel::sema

@@ -8,7 +8,6 @@
 //! output: 1
 //!   3
 //!   2
-//! issue: 10906
 //! notes: Harvested from the rv-10019 review (probe p15).
 module Conf;
 public interface IHasK

@@ -11969,6 +11969,10 @@ llvm::Value* Emitter::makePrimIntrinsicThunk(const ast::MemberAccessExpr& ma,
         arg.value = std::move(argExpr);
         synthCall->args.push_back(std::move(arg));
     }
+    // The call has the type a written one has: `Math.Min` orders by it.
+    if (fnTy->funcReturn)
+        ctx_.setExprType(synthCall.get(), const_cast<sema::TypeRef*>(
+                                              resolveTypeParamRef(fnTy->funcReturn)));
 
     llvm::Value* result = (isMath || isClassValueStaticRef)
         ? tryLowerBuiltinClassCall(*synthCall)

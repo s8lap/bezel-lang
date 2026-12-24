@@ -15,10 +15,9 @@
 // enum, whose two overloads share a lowered signature) the ABI check could
 // not tell them apart.
 //
-// `convertibleCompareToOverload` (fix #9991) picks the CLASS variant of the
-// same decision: a class's witness may be declared at a type the class
-// CONVERTS TO (an interface it implements, or a base class's type), so its
-// parameter is not the class's own type.
+// `compareToWitness` answers the full question for any type: the member may be
+// inherited from a generic base, and then its body runs under that base's type
+// arguments.
 //
 // WHY A HEADER OF ITS OWN. The lookup is asked from two translation units:
 // the comparator thunk builders (LlvmBackend_Calls3.cpp) and the SELECTOR
@@ -37,11 +36,11 @@
 // comparable", exactly as it does for a type with no `CompareTo`.
 
 #include "ast/Node.hpp"
+#include "codegen/SymbolQueries.hpp"
+#include "codegen/WitnessResolver.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeResolution.hpp"
-
-#include <vector>
 
 namespace bezel::codegen {
 
@@ -71,71 +70,25 @@ sema::MethodSymbol* selfCompareToOverload(sema::SemaContext& ctx,
     return nullptr;
 }
 
-// fix #9991 (spec §14.2 *Interface conformance* rule 1 and §22.6, v0.361):
-// the CLASS variant of the same decision. A CLASS's `IComparable` witness may
-// be declared at a type the class CONVERTS TO rather than at the class's own
-// type:
-//
-//   * at an INTERFACE type the class implements — §14.2 rule 1's "the class
-//     declares the matching members": `class Node: IFoo` with
-//     `CompareTo(other: IFoo)`, for `interface IFoo: IComparable<IFoo>`;
-//   * at a BASE CLASS's type — rule 1's "inherited (a base class declares
-//     them)".
-//
-// Such a witness's parameter is NOT the declaring type, so
-// `selfCompareToOverload` does not see it. It is still a legal witness: the
-// class's receiver is a POINTER (CG19), so the operand is passed as that
-// base/interface — a reference conversion (§5.1), never a re-typed value.
-//
-// `chain` is the class and its base classes, most derived first; `byRef` is
-// the set of declarations the class converts to (its base classes and the
-// interfaces it lists in its inheritance clause, §11.1 / §12). The witness is
-// single-parameter `CompareTo` of the chain whose parameter is one of `byRef`.
-// Null when the chain declares no such overload; the caller then falls back to
-// the §14.2 rule-3 INTERFACE substitution.
-//
-// A self-typed witness (`selfCompareToOverload`) is ALWAYS preferred: this
-// lookup answers only the shapes that one cannot express, so the first-by-name
-// overload can never displace the matching member (§22.6).
-template <class HasFn>
-sema::MethodSymbol* convertibleCompareToOverload(
-        sema::SemaContext& ctx,
-        const std::vector<const sema::TypeSymbol*>& chain,
-        const std::vector<const sema::TypeSymbol*>& byRef,
-        HasFn&& hasFn) {
-    // fix #9991 (fix-forward; §11.2, v0.361): the NULLABLE widening
-    // (`CompareTo(other: IFoo?)`) is a legal witness for a class, as it is in
-    // `classSelfCompareToOverload` (fix #9974): a class reference lowers to a
-    // `ptr` either way. The exact form wins; the first widened one is kept.
-    sema::MethodSymbol* widened = nullptr;
-    for (const sema::TypeSymbol* c : chain) {
-        if (!c) continue;
-        for (sema::Symbol* m : c->members) {
-            auto* ms = dynamic_cast<sema::MethodSymbol*>(m);
-            if (!ms || ms->isOperator || ms->name != "CompareTo" ||
-                ms->params.size() != 1 || !hasFn(ms))
-                continue;
-            bool isStatic = false;
-            for (auto mod : ms->modifiers)
-                if (mod == "static") isStatic = true;
-            if (isStatic) continue;
-            const auto* ps =
-                dynamic_cast<const sema::ParameterSymbol*>(ms->params[0]);
-            if (!ps) continue;
-            const sema::TypeRef* formal =
-                ps->declType ? ctx.resolvedType(*ps->declType)
-                             : ps->resolvedDeclType;
-            if (!formal || formal->kind != sema::TypeRef::Kind::Named ||
-                !formal->declaration)
-                continue;
-            for (const sema::TypeSymbol* d : byRef) {
-                if (d != formal->declaration) continue;
-                if (!formal->nullable) return ms;
-                if (!widened) widened = ms;
-            }
-        }
-    }
-    return widened;
+// The `CompareTo` that orders values of `type`: its witness of
+// `IComparable<type>`, declared or inherited, with the type arguments its body
+// runs under (§14.2 *Interface conformance*, stdlib §2.8). An interface has no body of its
+// own to run, so it gives the member of `IComparable`, to be dispatched through
+// the itable. The method is null when `type` is nullable or does not conform.
+inline WitnessResolver::BoundWitness compareToWitness(
+        sema::SemaContext& ctx, const WitnessResolver& witnesses,
+        const sema::TypeRef* type) {
+    if (!type || type->nullable ||
+        type->kind != sema::TypeRef::Kind::Named || !type->declaration)
+        return {};
+    const sema::TypeSymbol* icomparable = ctx.builtinInterfaceSym("IComparable");
+    if (!icomparable) return {};
+    sema::MethodSymbol* compareTo =
+        symbol_queries::declaredInstanceMethod(icomparable, "CompareTo", 1);
+    if (type->declaration->kind != ast::TypeDeclKind::Interface)
+        return witnesses.witnessAt(type, compareTo, {type});
+    if (!sema::selfComparableIface(ctx, type, icomparable)) return {};
+    return {compareTo, {}};
 }
 
 }  // namespace bezel::codegen

@@ -11447,7 +11447,7 @@ bool Resolver::methodIsAbstract(MethodSymbol* ms) {
 // accessible (`ExprTC::isMemberAccessible`), so it counts as public here too.
 // That is the reading #9398's enum path and #9494's class/record path already
 // take; it is unchanged by #10717.
-static bool memberIsPublic(const Symbol* m) {
+bool memberIsPublic(const Symbol* m) {
     const auto* bms = dynamic_cast<const MemberSymbol*>(m);
     if (!bms) return true;
     return bms->visibility == ast::Visibility::Public ||
@@ -11970,7 +11970,7 @@ void Resolver::checkAbstractImplementations() {
         // (§11.2). The enum path reads the member's visibility; the
         // class/record path does too (fix #9494, `aa597c632`), and the
         // DECLARATION-LESS built-in path's own member predicate does as well
-        // (fix #10717) — all three read the one rule, the file-static
+        // (fix #10717) — all three read the one rule,
         // `memberIsPublic` above. `Visibility::None` is the parser's default
         // for a member that spells no visibility keyword (§13.3 requires the
         // keyword, which sema does not enforce — #9495 is filed separately),
@@ -11979,7 +11979,7 @@ void Resolver::checkAbstractImplementations() {
         // fix #9493: `isEnum` also covers a choice (§14.2 rule 7: "the enum
         // model"), so every enum-model arm below applies to it.
         // fix #10717 (§11.2, v0.361): the publicity clause now has ONE rule —
-        // the file-static `memberIsPublic` above — read by the enum path, the
+        // `memberIsPublic` above — read by the enum path, the
         // class/record path (#9494) and the declaration-less built-in path
         // (`candidateDeclaresMember` below).
         const bool isEnum = (t->kind == ast::TypeDeclKind::Enum ||
