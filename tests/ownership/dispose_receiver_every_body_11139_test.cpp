@@ -303,3 +303,27 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
     }
     BEZEL_EXPECT_EQ(shown(bad), "");
 }
+
+// #11137: §28.10 — a `using var` initialized from a borrow "does not assume a
+// disposal obligation".
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           using_var_over_a_borrow_may_not_be_disposed_spec_28_10) {
+    constexpr char kPin[] =
+        "cannot call `Dispose()` on `x`: it is a borrow (an alias) of";
+    const auto inMain = [](const std::string& body) {
+        return program("", body);
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"collection field", inMain("using var x := c.L; x.Dispose(); "),
+              kPin},
+             {"collection field, ?.",
+              inMain("using var x := c.L; x?.Dispose(); "), kPin},
+             {"declared type",
+              inMain("using var x: OwningArray<I> := c.L; x.Dispose(); "),
+              kPin},
+             {"getter", inMain("using var x := c.G; x.Dispose(); "), kPin},
+             {"element", inMain("using var x := c.L[0]; x.Dispose(); "),
+              kPin}}),
+        "");
+}

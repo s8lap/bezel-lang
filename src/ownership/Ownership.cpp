@@ -15058,6 +15058,38 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
         return;
     sema::Symbol* const recvSym = ctx_.exprSymbol(recv);
     const auto* const recvLocal = dynamic_cast<sema::LocalSymbol*>(recvSym);
+    auto reportAliasOf = [&](const sema::Symbol& source) {
+        const std::string alias(recvSym->name), owner(source.name);
+        report(Severity::Error, loc,
+               "cannot call `Dispose()` on `" + alias +
+                   "`: it is a borrow (an alias) of `" + owner +
+                   "`, which still owns it (§28.6 \"Who may call Dispose()\", "
+                   "§28.3 \"Ownership state of locals\") — an unmarked "
+                   "assignment from a named owned binding is always a borrow; "
+                   "dispose `" + owner + "` instead, or bind `" + alias +
+                   "` with `move` to take ownership");
+    };
+    // §37.4 (#11137): "the `using var` does not assume a disposal obligation"
+    // when its initializer is a borrow. It is never reassigned, so this holds
+    // wherever it is read.
+    // LOCALDECL-ONLY: `using` is a modifier of the `var` declaration
+    if (const auto* pin = dynamic_cast<const ast::LocalDecl*>(
+            recvLocal ? recvLocal->decl : nullptr);
+        pin && pin->isUsing && pin->usingVarSourceIsBorrow) {
+        if (const auto it = states_.find(recvSym);
+            it != states_.end() && it->second.disposeAliasSource)
+            reportAliasOf(*it->second.disposeAliasSource);
+        else
+            report(Severity::Error, loc,
+                   "cannot call `Dispose()` on `" +
+                       std::string(recvLocal->name) +
+                       "`: it is a borrow (an alias) of a value this scope "
+                       "does not own (§37.3 \"Who may call Dispose()\") — a "
+                       "local initialized from a borrow takes no disposal "
+                       "obligation (§36.3, §37.4); the value's owner disposes "
+                       "it");
+        return;
+    }
     // §23.3 (#11139): the parameter of a `set` accessor "takes a borrow", that
     // of a `set(owned)` owns. Sema records either as a local of the property.
     if (const auto* prop = dynamic_cast<const ast::PropertyDecl*>(
@@ -15423,20 +15455,7 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
             // documents are unaffected — this check never fires for them.
             if (auto it = states_.find(sym); it != states_.end() &&
                 it->second.disposeAliasSource) {
-                sema::Symbol* srcSym = it->second.disposeAliasSource;
-                report(
-                    Severity::Error, loc,
-                    std::string("cannot call `Dispose()` on `") +
-                    std::string(id->name) +
-                    "`: it is a borrow (an alias) of `" +
-                    std::string(srcSym->name) +
-                    "`, which still owns it (§28.6 \"Who may call "
-                    "Dispose()\", §28.3 \"Ownership state of locals\") — an "
-                    "unmarked assignment from a named owned binding is "
-                    "always a borrow; dispose `" +
-                    std::string(srcSym->name) +
-                    "` instead, or bind `" + std::string(id->name) +
-                    "` with `move` to take ownership");
+                reportAliasOf(*it->second.disposeAliasSource);
                 return;
             }
             // fix #4334 (§28.6 "Who may call Dispose()", v0.298): a plain-
