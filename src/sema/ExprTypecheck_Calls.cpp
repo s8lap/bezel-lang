@@ -2144,11 +2144,28 @@ bool ExprTC::currentMethodTypeParamMayInherit(std::string_view n) const {
                 // The chain ends legitimately only at a non-override
                 // declaration (`virtual` / `abstract`); an `override` with no
                 // recorded target is an unknown link.
-                if (auto* cm = dynamic_cast<const MethodSymbol*>(cur);
+                //
+                // fix #8508 (§14.2, v0.376): an IMPORTED override ends the
+                // chain KNOWN. The exporter materialized the inherited set
+                // onto the exported declaration's own type parameters and
+                // wrote it into the module side table (#8678), re-expressed in
+                // the owning class's scope — so the side table IS that
+                // declaration's constraint set, and the chain need not be
+                // walked past it. Without this the link was treated as
+                // unknown, the shape walk answered, and a same-shape SIBLING's
+                // constraints were inherited — §14.2: "an `override` of a
+                // generic method ... inherits the overridden ... declaration's
+                // constraints", the OVERRIDDEN one, not a sibling's.
+                auto* cm = dynamic_cast<const MethodSymbol*>(cur);
+                const bool isOverride =
                     !cm || std::find(cm->modifiers.begin(),
                                      cm->modifiers.end(),
-                                     "override") != cm->modifiers.end())
-                    chainKnown = false;
+                                     "override") != cm->modifiers.end();
+                if (isOverride) {
+                    const auto* igc = cm ? ctx_.importedGenericConstraints(cm)
+                                          : nullptr;
+                    if (!igc || gi >= igc->size()) chainKnown = false;
+                }
                 break;
             }
             if (!overrideChain.insert(tgt).second) break;  // cycle guard

@@ -1261,7 +1261,14 @@ private:
     bool constraintSetsEquivalent(
         const ast::GenericConstraint* a,
         const ast::GenericConstraint* b,
-        const std::function<TypeRef*(TypeRef*)>* substA = nullptr);
+        const std::function<TypeRef*(TypeRef*)>* substA = nullptr,
+        // fix #8737 (§14.2, v0.376): `substB` — the RESTATED side's
+        // substitution. The `b` side is written in the scope of the class
+        // that DECLARES the implementation, which is not the class the
+        // conformance is checked at when the implementation is INHERITED;
+        // putting it in the implementing class's terms is what makes the two
+        // sides comparable as TYPES.
+        const std::function<TypeRef*(TypeRef*)>* substB = nullptr);
 
     // fix #2391 (§14.2/§2.8.2, v0.236): the IMPORTED-base analog of
     // `constraintSetsEquivalent`. Compares an override's locally-declared
@@ -1274,7 +1281,19 @@ private:
     // IMPORTED generic declaration (no `ast::MethodDecl`).
     bool derivedConstraintMatchesImported(
         const ast::GenericConstraint* d,
-        const ImportedGenericConstraint* b);
+        const ImportedGenericConstraint* b,
+        const std::function<TypeRef*(TypeRef*)>* substA = nullptr,
+        const std::function<TypeRef*(TypeRef*)>* substB = nullptr);
+
+    // fix #8738 (§14.2, v0.376): the IMPORTED-vs-IMPORTED arm of the same
+    // comparison — both sides are module side-table entries, so both are
+    // name-only TypeRefs until the substitution puts them in the implementing
+    // class's terms.
+    bool importedConstraintSetsEquivalent(
+        const ImportedGenericConstraint* a,
+        const ImportedGenericConstraint* b,
+        const std::function<TypeRef*(TypeRef*)>* substA = nullptr,
+        const std::function<TypeRef*(TypeRef*)>* substB = nullptr);
 
     // fix #10495 (§14.2, v0.361): the constraint set an `override` INHERITS
     // for one of its own type parameters — read through the base chain and

@@ -7927,49 +7927,124 @@ MemberSymbol* Resolver::overriddenMemberFor(
 // there. The BLIND `typeRefEqual` equates any two declaration-less Named
 // refs, so a restated bound that names the WRONG one of the implementation's
 // own method type parameters compared equal.
-bool Resolver::constraintSetsEquivalent(const ast::GenericConstraint* a,
-                                        const ast::GenericConstraint* b,
-                                        const std::function<TypeRef*(TypeRef*)>*
-                                            substA) {
-    static const std::vector<ast::ConstraintItem> kEmpty;
-    const auto& ai = a ? a->items : kEmpty;
-    const auto& bi = b ? b->items : kEmpty;
-    std::string_view aMod = a ? a->modifierConstraint : std::string_view{};
-    std::string_view bMod = b ? b->modifierConstraint : std::string_view{};
-    if (aMod != bMod) return false;
-    if (ai.size() != bi.size()) return false;
-    std::vector<bool> used(bi.size(), false);
-    for (const auto& ia : ai) {
+//
+// fix #8737 / #8738 / #8739 (§14.2, v0.376): the ONE comparison.
+//
+// §14.2 (v0.376) *Constraints on overrides and interface implementations*:
+// "the clauses may instead be restated in an equivalent form — the same
+// constraint set per type parameter, compared order-insensitively and after
+// type-alias resolution (§27.8)". The comparison is a SET comparison, and it
+// is a comparison of TYPES only when BOTH sides are read in ONE scope.
+//
+// §14.2 reads the INHERITED set "under the implemented interface's or
+// overridden base's substitution, its method type parameters renamed
+// positionally". The RESTATED set is written in the scope of the class that
+// DECLARES the implementation — which, when the implementation is INHERITED,
+// is NOT the class the conformance is checked at. A type-parameter reference
+// carries NO declaration (`resolveNamed`: "Generic parameter — record as a
+// Named with no declaration"), so `typeRefEqualSameScope` tells two type
+// parameters apart by their SPELLING: two parameters of DIFFERENT scopes that
+// share a name compare EQUAL. Reading BOTH sides in the implementing class's
+// terms is what makes the comparison a comparison of types — and it is what
+// makes an INHERITED implementation's restatement compare equal to the
+// interface's set (the over-rejection of #8737's shape) instead of comparing
+// two different scopes' spellings.
+//
+// The two sides come from four different places (a local AST clause, an
+// inherited AST clause, an imported module side table), so the comparison is
+// factored here ONCE and used at all four sites.
+struct ClauseSet {
+    // The SPECIAL constraints (§14.2's `class` / `value` / `notnull` / … rows)
+    // and §14.4's modifier form, as strings.
+    std::vector<std::string_view> specs;
+    // The TYPE bounds (§14.2's "Type-parameter bounds"), as TypeRefs.
+    std::vector<TypeRef*> types;
+};
+
+// fix #10495 (§14.2, v0.361): a `where` clause's items as two bags — the
+// SPECIAL constraints (and §14.4's modifier form) as strings, the TYPE
+// bounds as the TypeRefs the resolver resolved them to. The bags are
+// compared order-insensitively (§14.2: "the same constraint set per type
+// parameter, compared order-insensitively").
+static void collectClauseItems(const ast::GenericConstraint* gc,
+                               std::vector<std::string_view>& specs,
+                               std::vector<TypeRef*>& types,
+                               SemaContext& ctx) {
+    if (!gc) return;
+    for (const ast::ConstraintItem& item : gc->items) {
+        if (item.kind == "type") {
+            types.push_back(item.typeArg ? ctx.resolvedType(*item.typeArg)
+                                         : nullptr);
+        } else if (!item.kind.empty()) {
+            specs.push_back(item.kind);
+        }
+    }
+    if (!gc->modifierConstraint.empty())
+        specs.push_back(gc->modifierConstraint);
+}
+
+// The set of a `where` clause written in AST, optionally substituted into
+// another scope. A null `subst` leaves the clause exactly as written.
+static ClauseSet clauseSetOf(
+        SemaContext& ctx, const ast::GenericConstraint* gc,
+        const std::unordered_map<std::string_view, TypeRef*>* subst) {
+    ClauseSet out;
+    collectClauseItems(gc, out.specs, out.types, ctx);
+    if (subst)
+        for (TypeRef*& t : out.types)
+            if (t)
+                t = sema::substituteGenericArgs(
+                    t, sema::SubstArgs{ctx, *subst, {}, false, true});
+    return out;
+}
+
+// The set of an IMPORTED clause: the module side table's entry
+// (`ImportedGenericConstraint`). The exported bounds are the exporting
+// module's TypeRefs, so they are substituted into the reading scope by the
+// same map the AST side uses (#8738: the imported path used to SKIP the type
+// bounds entirely, because "type constraints require resolved TypeRefs,
+// which are not reconstructable from metadata" — they ARE reconstructable,
+// as name-only refs, and the substitution is what makes them comparable).
+static ClauseSet importedClauseSetOf(
+        SemaContext& ctx, const ImportedGenericConstraint& igc,
+        const std::unordered_map<std::string_view, TypeRef*>* subst) {
+    ClauseSet out;
+    for (std::string_view sv : igc.specialConstraints)
+        out.specs.push_back(sv);
+    for (TypeRef* t : igc.constraintTypes) {
+        if (subst && t)
+            t = sema::substituteGenericArgs(
+                t, sema::SubstArgs{ctx, *subst, {}, false, true});
+        out.types.push_back(t);
+    }
+    return out;
+}
+
+// §14.2's comparison: the two sets are equal when their two bags match as
+// MULTISETS (the comparison is order-insensitive). The type bounds are
+// compared with `typeRefEqualSameScope` (#10547) — the two sides are read in
+// ONE scope, so two type parameters are told apart by their spelling THERE.
+static bool clauseSetsEqual(const ClauseSet& a, const ClauseSet& b) {
+    if (a.specs.size() != b.specs.size()) return false;
+    if (a.types.size() != b.types.size()) return false;
+    std::vector<bool> usedSpec(b.specs.size(), false);
+    for (std::string_view s : a.specs) {
         bool matched = false;
-        for (std::size_t j = 0; j < bi.size(); ++j) {
-            if (used[j]) continue;
-            const auto& ib = bi[j];
-            if (ia.kind != ib.kind) continue;
-            if (ia.kind == "type") {
-                TypeRef* ta = ia.typeArg ? ctx_.resolvedType(*ia.typeArg) : nullptr;
-                TypeRef* tb = ib.typeArg ? ctx_.resolvedType(*ib.typeArg) : nullptr;
-                // fix #8684 (§14.2, v0.357): the `a` side is read UNDER the
-                // implemented interface's own type-argument substitution
-                // (§14.2: "the inherited set is read under the implemented
-                // interface's or overridden base's substitution"), so
-                // `IBox<T>`'s `where S: IBox<T>` is compared as
-                // `where S: IBox<Num>` on `class D: IBox<Num>` — the SAME set.
-                // A null `substA` (every other caller) leaves the `a` side
-                // exactly as written.
-                if (substA && ta) ta = (*substA)(ta);
-                // fix #10547 (§14.2, v0.361): the two sides are read in ONE
-                // scope (the implementation's), so two type parameters are
-                // told apart by their spelling there (`typeRefEqualSameScope`,
-                // #6315) — the BLIND `typeRefEqual` equates ANY two
-                // declaration-less Named refs, so a restated bound that names
-                // the WRONG one of the implementation's own method type
-                // parameters compared equal and a DIFFERING clause was
-                // silently accepted. The §14.2 OVERRIDE arm already compares
-                // its two sides in one scope (#10495); this arm now reads the
-                // same way.
-                if (!typeRefEqualSameScope(ta, tb)) continue;
-            }
-            used[j] = true;
+        for (std::size_t j = 0; j < b.specs.size(); ++j) {
+            if (usedSpec[j] || s != b.specs[j]) continue;
+            usedSpec[j] = true;
+            matched = true;
+            break;
+        }
+        if (!matched) return false;
+    }
+    std::vector<bool> usedType(b.types.size(), false);
+    for (TypeRef* t : a.types) {
+        bool matched = false;
+        for (std::size_t j = 0; j < b.types.size(); ++j) {
+            if (usedType[j]) continue;
+            if (!Resolver::typeRefEqualSameScope(t, b.types[j])) continue;
+            usedType[j] = true;
             matched = true;
             break;
         }
@@ -7978,71 +8053,99 @@ bool Resolver::constraintSetsEquivalent(const ast::GenericConstraint* a,
     return true;
 }
 
+bool Resolver::constraintSetsEquivalent(const ast::GenericConstraint* a,
+                                        const ast::GenericConstraint* b,
+                                        const std::function<TypeRef*(TypeRef*)>*
+                                            substA,
+                                        const std::function<TypeRef*(TypeRef*)>*
+                                            substB) {
+    ClauseSet as = clauseSetOf(ctx_, a, nullptr);
+    ClauseSet bs = clauseSetOf(ctx_, b, nullptr);
+    // fix #8684 (§14.2, v0.357): the `a` side is read UNDER the implemented
+    // interface's own type-argument substitution (§14.2: "the inherited set is
+    // read under the implemented interface's or overridden base's
+    // substitution"), so `IBox<T>`'s `where S: IBox<T>` is compared as
+    // `where S: IBox<Num>` on `class D: IBox<Num>` — the SAME set.
+    // A null `substA` (every other caller) leaves the `a` side exactly as
+    // written.
+    if (substA)
+        for (TypeRef*& t : as.types)
+            if (t) t = (*substA)(t);
+    // fix #8737 (§14.2, v0.376): the `b` side — the RESTATED set — is written
+    // in the scope of the class that DECLARES the implementation, which is
+    // not the class the conformance is checked at when the implementation is
+    // INHERITED. It is read in the implementing class's terms, so the two
+    // sides are compared as TYPES and not as two scopes' spellings.
+    if (substB)
+        for (TypeRef*& t : bs.types)
+            if (t) t = (*substB)(t);
+    return clauseSetsEqual(as, bs);
+}
+
 // fix #2391 (§14.2/§2.8.2, v0.236): the IMPORTED-base analog of
-// `constraintSetsEquivalent` above. `d` is the locally-declared override's
-// `where T: ...` clause; `b` is the imported base's reconstructed clause set
-// (nullptr = base had no clause at all = empty set). The metadata builder
-// folds the modifier form (`where T is owned`, §14.4) into the same
-// `specialConstraints` list as the regular-kind items (`where T: class`,
-// §14.2), so this comparison deliberately treats the derived side's items
-// bag and modifier string as ONE combined multiset — semantically identical
-// to `constraintSetsEquivalent`'s two-check (modifier equality + items
-// multiset) for every valid input, since the grammar admits items XOR a
-// modifier on a single clause (the two come from disjoint alphabets).
+// `constraintSetsEquivalent` above. `d` is a locally-declared `where T: ...`
+// clause; `b` is an IMPORTED declaration's reconstructed clause set (the
+// `ImportedGenericConstraint*` side-table form, populated by ModuleLoader
+// from MetaMember::genericParams; nullptr = that declaration had no `where`
+// clause at all = the empty set). The metadata builder folds the modifier
+// form (`where T is owned`, §14.4) into the same `specialConstraints` list as
+// the regular-kind items (`where T: class`, §14.2), so this comparison
+// deliberately treats the local side's items bag and modifier string as ONE
+// combined multiset — semantically identical to `constraintSetsEquivalent`'s
+// two-check (modifier equality + items multiset) for every valid input,
+// since the grammar admits items XOR a modifier on a single clause (the two
+// come from disjoint alphabets).
+//
+// fix #8737 / #8738 / #8739 (§14.2, v0.376): `substA` / `substB` — each
+// side's own substitution into the IMPLEMENTING CLASS'S terms. The sides
+// are read in ONE scope, so the type bounds are compared as TYPES and not
+// as two scopes' spellings (a type-parameter reference carries no
+// declaration, so `typeRefEqualSameScope` tells two type parameters apart
+// by their spelling THERE).
 bool Resolver::derivedConstraintMatchesImported(
     const ast::GenericConstraint* d,
-    const ImportedGenericConstraint* b) {
-    // Derived-side flattened bag: each item's `kind` string for special kinds
-    // (class/value/new/notnull/...), plus the modifier string when populated.
-    // Type-constraint items (kind == "type") are matched by TypeRef below, so
-    // excluded from the string bag.
-    std::vector<std::string_view> dSpec;
-    std::vector<TypeRef*> dTypes;
-    if (d) {
-        for (const auto& item : d->items) {
-            if (item.kind == "type") {
-                dTypes.push_back(item.typeArg
-                                     ? ctx_.resolvedType(*item.typeArg)
-                                     : nullptr);
-            } else if (!item.kind.empty()) {
-                dSpec.push_back(item.kind);
-            }
-        }
-        if (!d->modifierConstraint.empty())
-            dSpec.push_back(d->modifierConstraint);
-    }
-    const auto& bSpec = b ? b->specialConstraints
-                          : std::vector<std::string_view>{};
-    const auto& bTypes = b ? b->constraintTypes : std::vector<TypeRef*>{};
-    if (dSpec.size() != bSpec.size()) return false;
-    if (dTypes.size() != bTypes.size()) return false;
-    // Multiset match on special-constraint strings.
-    std::vector<bool> usedStr(bSpec.size(), false);
-    for (std::string_view s : dSpec) {
-        bool matched = false;
-        for (std::size_t j = 0; j < bSpec.size(); ++j) {
-            if (usedStr[j]) continue;
-            if (s != bSpec[j]) continue;
-            usedStr[j] = true;
-            matched = true;
-            break;
-        }
-        if (!matched) return false;
-    }
-    // Multiset match on type-constraint TypeRefs (after alias resolution).
-    std::vector<bool> usedTy(bTypes.size(), false);
-    for (TypeRef* t : dTypes) {
-        bool matched = false;
-        for (std::size_t j = 0; j < bTypes.size(); ++j) {
-            if (usedTy[j]) continue;
-            if (!typeRefEqual(t, bTypes[j])) continue;
-            usedTy[j] = true;
-            matched = true;
-            break;
-        }
-        if (!matched) return false;
-    }
-    return true;
+    const ImportedGenericConstraint* b,
+    const std::function<TypeRef*(TypeRef*)>* substA,
+    const std::function<TypeRef*(TypeRef*)>* substB) {
+    // fix #8739 (§14.2, v0.376): the type bounds are compared with the
+    // SAME-SCOPE compare, not the blind one. The blind `typeRefEqual` equates
+    // ANY two declaration-less Named refs — two type parameters of DIFFERENT
+    // scopes that share a spelling compared EQUAL, so a restated bound that
+    // named the WRONG type parameter was accepted (§14.2's "the same
+    // constraint set"). The two sides are read in ONE scope (the
+    // implementing class's), where a type parameter's spelling identifies it.
+    ClauseSet ds = clauseSetOf(ctx_, d, nullptr);
+    ClauseSet bs = importedClauseSetOf(
+        ctx_, b ? *b : ImportedGenericConstraint{}, nullptr);
+    if (substA)
+        for (TypeRef*& t : ds.types)
+            if (t) t = (*substA)(t);
+    if (substB)
+        for (TypeRef*& t : bs.types)
+            if (t) t = (*substB)(t);
+    return clauseSetsEqual(ds, bs);
+}
+
+// fix #8738 (§14.2, v0.376): the IMPORTED-vs-IMPORTED arm of the ONE
+// comparison — both sides come from a module side table, so both are
+// name-only TypeRefs until the substitution puts them in the implementing
+// class's terms.
+bool Resolver::importedConstraintSetsEquivalent(
+    const ImportedGenericConstraint* a,
+    const ImportedGenericConstraint* b,
+    const std::function<TypeRef*(TypeRef*)>* substA,
+    const std::function<TypeRef*(TypeRef*)>* substB) {
+    ClauseSet as = importedClauseSetOf(
+        ctx_, a ? *a : ImportedGenericConstraint{}, nullptr);
+    ClauseSet bs = importedClauseSetOf(
+        ctx_, b ? *b : ImportedGenericConstraint{}, nullptr);
+    if (substA)
+        for (TypeRef*& t : as.types)
+            if (t) t = (*substA)(t);
+    if (substB)
+        for (TypeRef*& t : bs.types)
+            if (t) t = (*substB)(t);
+    return clauseSetsEqual(as, bs);
 }
 
 // fix #5091 (narrows #5039 and #5075; §14.2, v0.307): when the override
@@ -8210,28 +8313,6 @@ static TypeRef* methodTypeParamRef(SemaContext& ctx, std::string_view name) {
     tr->astNode = node;
     tr->typeParam = TypeRef::TypeParamBinding::Param;
     return tr;
-}
-
-// fix #10495 (§14.2, v0.361): a `where` clause's items as two bags — the
-// SPECIAL constraints (and §14.4's modifier form) as strings, the TYPE
-// bounds as the TypeRefs the resolver resolved them to. The bags are
-// compared order-insensitively (§14.2: "the same constraint set per type
-// parameter, compared order-insensitively").
-static void collectClauseItems(const ast::GenericConstraint* gc,
-                               std::vector<std::string_view>& specs,
-                               std::vector<TypeRef*>& types,
-                               SemaContext& ctx) {
-    if (!gc) return;
-    for (const ast::ConstraintItem& item : gc->items) {
-        if (item.kind == "type") {
-            types.push_back(item.typeArg ? ctx.resolvedType(*item.typeArg)
-                                         : nullptr);
-        } else if (!item.kind.empty()) {
-            specs.push_back(item.kind);
-        }
-    }
-    if (!gc->modifierConstraint.empty())
-        specs.push_back(gc->modifierConstraint);
 }
 
 // fix #10495 (§14.2, v0.361): the constraint set an `override` inherits for
@@ -8413,43 +8494,22 @@ bool Resolver::restatedSetMatchesInherited(
         if (from != to)
             subst[from] = methodTypeParamRef(ctx_, to);
     }
-    std::vector<std::string_view> derSpecs, inhSpecs;
-    std::vector<TypeRef*> derTypes, inhTypes;
-    collectClauseItems(derivedClause, derSpecs, derTypes, ctx_);
-    if (inherited.clause) {
-        collectClauseItems(inherited.clause, inhSpecs, inhTypes, ctx_);
-        for (TypeRef*& t : inhTypes) t = applyGenericSubst(t, subst);
-    } else if (inherited.imported) {
-        inhSpecs = inherited.imported->specialConstraints;
-        for (TypeRef* t : inherited.imported->constraintTypes)
-            inhTypes.push_back(applyGenericSubst(t, subst));
-    }
-    if (derSpecs.size() != inhSpecs.size()) return false;
-    if (derTypes.size() != inhTypes.size()) return false;
-    std::vector<bool> usedSpec(inhSpecs.size(), false);
-    for (std::string_view s : derSpecs) {
-        bool matched = false;
-        for (std::size_t j = 0; j < inhSpecs.size(); ++j) {
-            if (usedSpec[j] || s != inhSpecs[j]) continue;
-            usedSpec[j] = true;
-            matched = true;
-            break;
-        }
-        if (!matched) return false;
-    }
-    std::vector<bool> usedType(inhTypes.size(), false);
-    for (TypeRef* t : derTypes) {
-        bool matched = false;
-        for (std::size_t j = 0; j < inhTypes.size(); ++j) {
-            if (usedType[j]) continue;
-            if (!typeRefEqualSameScope(t, inhTypes[j])) continue;
-            usedType[j] = true;
-            matched = true;
-            break;
-        }
-        if (!matched) return false;
-    }
-    return true;
+    // fix #8737 / #8738 / #8739 (§14.2, v0.376): the OVERRIDE arm of the ONE
+    // comparison — the same `ClauseSet` bags the interface arm uses, so the
+    // two arms cannot disagree about what "the same constraint set" means.
+    //
+    // The DERIVED side is the local override's own clause, written in the
+    // DERIVING class's scope; the INHERITED side is the overridden
+    // declaration's clause, read under the base chain's substitution — so
+    // both sides are in the deriving class's terms and the comparison is a
+    // comparison of TYPES.
+    const ClauseSet der = clauseSetOf(ctx_, derivedClause, nullptr);
+    ClauseSet inh;
+    if (inherited.clause)
+        inh = clauseSetOf(ctx_, inherited.clause, &subst);
+    else if (inherited.imported)
+        inh = importedClauseSetOf(ctx_, *inherited.imported, &subst);
+    return clauseSetsEqual(der, inh);
 }
 
 void Resolver::checkOverrideSignatureMatch(MemberSymbol* derivedSym,
@@ -13262,28 +13322,84 @@ void Resolver::checkAbstractImplementations() {
                             implIsLocal
                                 ? findGC(implDecl->genericConstraints, implGpName)
                                 : nullptr;
-                        // If impl declares no constraint, it inherits — always
-                        // legal (§14.2: "omit the clause to inherit it exactly").
-                        if (!implGC) continue;
+                        // §14.2: "a method's constraint set is its stated
+                        // clauses or, where it omits them, the set it inherits
+                        // here" — an implementation that states NO constraint
+                        // inherits the interface's set exactly and therefore
+                        // matches it (always legal: "omit the clause to
+                        // inherit it exactly").
+                        //
+                        // A LOCAL implementation's omission is visible as a
+                        // missing clause. An IMPORTED one's is visible as an
+                        // EMPTY side-table entry: the exporter writes the set
+                        // it materialized for the declaration (#8678), and an
+                        // empty set is written as an empty entry.
+                        bool implStatesNoConstraint = false;
+                        if (implIsLocal) {
+                            implStatesNoConstraint = (implGC == nullptr);
+                        } else if (implIsImp) {
+                            if (!implImpGCs || gi >= implImpGCs->size())
+                                continue;  // no side table — unknown, skip
+                            const auto& egc = (*implImpGCs)[gi];
+                            implStatesNoConstraint =
+                                egc.specialConstraints.empty() &&
+                                egc.constraintTypes.empty();
+                        } else {
+                            continue;  // neither local nor imported
+                        }
+                        if (implStatesNoConstraint) continue;
                         // The interface declares a constraint the impl does not
                         // match — report an error.
+                        //
+                        // fix #8737 / #8738 / #8739 (§14.2, v0.376): the ONE
+                        // comparison. §14.2 (v0.376): "the clauses may instead
+                        // be restated in an equivalent form — the same
+                        // constraint set per type parameter, compared
+                        // order-insensitively and after type-alias resolution
+                        // (§27.8)"; "the inherited set is read under the
+                        // implemented interface's or overridden base's
+                        // substitution, its method type parameters renamed
+                        // positionally".
+                        //
+                        // BOTH sides are read in the IMPLEMENTING CLASS'S
+                        // TERMS before they are compared:
+                        //
+                        //  * the INHERITED set — the interface member's own
+                        //    clause, under the implemented interface's
+                        //    substitution (`obl.subst`) and §14.2's positional
+                        //    rename of the method-level type parameters;
+                        //  * the RESTATED set — the implementation's own
+                        //    clause, written in the scope of the class that
+                        //    DECLARES the implementation, which is NOT the
+                        //    class the conformance is checked at when the
+                        //    implementation is INHERITED. It is substituted by
+                        //    the same class-level map the parameter-type
+                        //    comparison below uses (`implSubst`).
+                        //
+                        // Reading both sides in one scope is what makes the
+                        // comparison a comparison of TYPES: a type-parameter
+                        // reference carries NO declaration, so
+                        // `typeRefEqualSameScope` tells two type parameters
+                        // apart by their SPELLING — two parameters of
+                        // DIFFERENT scopes that share a name compare EQUAL
+                        // (#8739).
                         bool match = false;
-                        if (imIsLocal && implIsLocal) {
-                            // fix #8684 (§14.2, v0.357): read the interface's
-                            // constraint set UNDER THE IMPLEMENTED INTERFACE'S
-                            // OWN TYPE-ARGUMENT SUBSTITUTION. §14.2: "the
-                            // inherited set is read under the implemented
-                            // interface's or overridden base's substitution" —
-                            // `class D: IBox<Num>` inherits `IBox<T>`'s
-                            // `where S: IBox<T>` as `where S: IBox<Num>`
-                            // (T := Num), so an implementation that RESTATES
-                            // it in that form restates the SAME set and is
-                            // legal ("the clauses may instead be restated in
-                            // an equivalent form"). Without the
-                            // substitution the raw `IBox<T>` was compared
-                            // with the implementation's `IBox<Num>`, the two
-                            // compared unequal, and the declaration was
-                            // over-rejected.
+                        {
+                            // (1) the implemented interface's substitution,
+                            // composed to this class, plus §14.2's positional
+                            // rename of the method-level type parameters.
+                            //
+                            // fix #8684 (§14.2, v0.357): the interface's own
+                            // type-argument substitution — `class D: IBox<Num>`
+                            // inherits `IBox<T>`'s `where S: IBox<T>` as
+                            // `where S: IBox<Num>` (T := Num), so an
+                            // implementation that RESTATES it in that form
+                            // restates the SAME set and is legal ("the clauses
+                            // may instead be restated in an equivalent form").
+                            // Without the substitution the raw `IBox<T>` was
+                            // compared with the implementation's `IBox<Num>`,
+                            // the two compared unequal, and the declaration
+                            // was over-rejected.
                             //
                             // fix #10547 (§14.2, v0.361): §14.2 reads that
                             // inherited set "under the implemented interface's
@@ -13322,19 +13438,34 @@ void Resolver::checkAbstractImplementations() {
                             // rename REPLACES the class-level entry it
                             // shadows — for EVERY position, not only the
                             // clause's.
+                            //
+                            // fix #8738 (§14.2, v0.376): the rename is built
+                            // for the IMPORTED interface too. The imported
+                            // side table is aligned positionally with the
+                            // method's own type-parameter list and each entry
+                            // carries that parameter's name, so the interface's
+                            // method-level parameter name is available on the
+                            // imported side as well.
                             std::unordered_map<std::string_view, TypeRef*>
                                 inheritedSubst;
                             for (const auto& [k, v] : obl.subst)
                                 inheritedSubst[k] = const_cast<TypeRef*>(v);
-                            const std::size_t gpCountLocal =
-                                imDecl->genericParams.size();
-                            for (std::size_t i = 0;
-                                 i < gpCountLocal &&
-                                 i < implDecl->genericParams.size(); ++i) {
-                                const std::string_view from =
-                                    imDecl->genericParams[i].name;
-                                const std::string_view to =
-                                    implDecl->genericParams[i].name;
+                            for (std::size_t i = 0; i < gpCount; ++i) {
+                                std::string_view from;
+                                if (imIsLocal) {
+                                    if (i >= imDecl->genericParams.size()) break;
+                                    from = imDecl->genericParams[i].name;
+                                } else if (imImpGCs && i < imImpGCs->size()) {
+                                    from = (*imImpGCs)[i].typeParam;
+                                }
+                                std::string_view to;
+                                if (implIsLocal) {
+                                    if (i >= implDecl->genericParams.size())
+                                        break;
+                                    to = implDecl->genericParams[i].name;
+                                } else if (implImpGCs && i < implImpGCs->size()) {
+                                    to = (*implImpGCs)[i].typeParam;
+                                }
                                 if (from.empty() || to.empty()) continue;
                                 inheritedSubst.erase(from);
                                 // A same-spelled parameter needs no entry: the
@@ -13345,60 +13476,54 @@ void Resolver::checkAbstractImplementations() {
                                     inheritedSubst[from] =
                                         methodTypeParamRef(ctx_, to);
                             }
+                            // (2) the RESTATED side's substitution: the class
+                            // that DECLARES the implementation -> this class.
+                            std::unordered_map<std::string_view, TypeRef*>
+                                derivedSubst;
+                            for (const auto& [k, v] : implSubst)
+                                derivedSubst[k] = const_cast<TypeRef*>(v);
                             const std::function<TypeRef*(TypeRef*)> ifaceSubst =
                                 [&](TypeRef* tr) {
                                     return applyGenericSubst(tr, inheritedSubst);
                                 };
-                            match = constraintSetsEquivalent(imGC, implGC,
-                                                             &ifaceSubst);
-                        } else if (!imIsLocal && implIsLocal) {
-                            // Interface imported, impl local: build a temporary
-                            // AST constraint from the imported metadata.
-                            if (imImpGCs && gi < imImpGCs->size()) {
-                                const auto& igc = (*imImpGCs)[gi];
-                                ast::GenericConstraint tmp;
-                                tmp.typeParam = igc.typeParam;
-                                for (std::string_view sv : igc.specialConstraints) {
-                                    tmp.items.emplace_back(sv, nullptr);
-                                }
-                                // Type constraints require resolved TypeRefs, which
-                                // are not reconstructable from metadata — skip
-                                // the check when type constraints are present.
-                                bool hasTypeConstraint = false;
-                                for (const auto& ig : igc.constraintTypes) {
-                                    (void)ig; hasTypeConstraint = true;
-                                }
-                                if (!hasTypeConstraint) {
-                                    match = constraintSetsEquivalent(&tmp, implGC);
-                                }
-                            }
-                        } else if (imIsLocal && !implIsLocal) {
-                            // Interface local, impl imported: use the imported
-                            // comparison helper directly.
-                            if (implImpGCs && gi < implImpGCs->size()) {
-                                match = derivedConstraintMatchesImported(
-                                    implGC, &(*implImpGCs)[gi]);
-                            }
-                        } else {
-                            // Both imported: compare imported-to-imported via
-                            // temporary AST constraints (special-constraint bag
-                            // only — type constraints need resolved TypeRefs and
-                            // are not reconstructable from metadata).
-                            if (imImpGCs && gi < imImpGCs->size() &&
-                                implImpGCs && gi < implImpGCs->size()) {
-                                const auto& igc = (*imImpGCs)[gi];
-                                const auto& egc = (*implImpGCs)[gi];
-                                ast::GenericConstraint tmpI;
-                                tmpI.typeParam = igc.typeParam;
-                                for (std::string_view sv : igc.specialConstraints) {
-                                    tmpI.items.emplace_back(sv, nullptr);
-                                }
-                                ast::GenericConstraint tmpE;
-                                tmpE.typeParam = egc.typeParam;
-                                for (std::string_view sv : egc.specialConstraints) {
-                                    tmpE.items.emplace_back(sv, nullptr);
-                                }
-                                match = constraintSetsEquivalent(&tmpI, &tmpE);
+                            const std::function<TypeRef*(TypeRef*)> implSubstFn =
+                                [&](TypeRef* tr) {
+                                    return applyGenericSubst(tr, derivedSubst);
+                                };
+                            // The ONE comparison, at the arm that matches
+                            // where the two sides come from. Every arm reaches
+                            // the same `clauseSetsEqual` over the same two
+                            // bags — the adapters only differ in where the
+                            // clause is read from (a local AST clause, an
+                            // imported module side table).
+                            if (imIsLocal && implIsLocal) {
+                                match = constraintSetsEquivalent(
+                                    imGC, implGC, &ifaceSubst, &implSubstFn);
+                            } else if (!imIsLocal && implIsLocal) {
+                                // The interface is IMPORTED: its clause rides
+                                // the module side table. No side table = stale
+                                // metadata: the comparison cannot be made, and
+                                // the mismatch is reported (the pre-fix
+                                // behaviour of this arm).
+                                match = imImpGCs && gi < imImpGCs->size() &&
+                                        derivedConstraintMatchesImported(
+                                            implGC, &(*imImpGCs)[gi],
+                                            &implSubstFn, &ifaceSubst);
+                            } else if (imIsLocal && !implIsLocal) {
+                                // The IMPLEMENTATION is imported (it comes
+                                // from an imported base class): its clause
+                                // rides its own module side table.
+                                match = implImpGCs && gi < implImpGCs->size() &&
+                                        derivedConstraintMatchesImported(
+                                            imGC, &(*implImpGCs)[gi],
+                                            &ifaceSubst, &implSubstFn);
+                            } else {
+                                match = imImpGCs && gi < imImpGCs->size() &&
+                                        implImpGCs &&
+                                        gi < implImpGCs->size() &&
+                                        importedConstraintSetsEquivalent(
+                                            &(*imImpGCs)[gi], &(*implImpGCs)[gi],
+                                            &ifaceSubst, &implSubstFn);
                             }
                         }
                         if (!match) {
