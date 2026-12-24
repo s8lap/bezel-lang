@@ -111,3 +111,20 @@ BEZEL_TEST(sema_abstract_accessor_not_overridable_11266,
     BEZEL_EXPECT_TRUE(
         hasError(r, "does not implement inherited abstract member `indexer`"));
 }
+
+// The same for a property (§12.5, §12.2).
+BEZEL_TEST(sema_abstract_accessor_not_overridable_11266,
+           hidden_property_above_the_abstract_one_does_not_implement_it) {
+    auto r = parseSemaAll(
+        "module M; "
+        "abstract class Root "
+        "  private property P: int get => 1; set => do end; end P; "
+        "end Root; "
+        "abstract class B: Root "
+        "  public abstract property P: int get; set; end P; "
+        "end B; "
+        "class D: B "
+        "end D;");
+    BEZEL_EXPECT_TRUE(
+        hasError(r, "does not implement inherited abstract member `P`"));
+}

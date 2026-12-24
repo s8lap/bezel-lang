@@ -11818,6 +11818,9 @@ void Resolver::checkAbstractImplementations() {
         // a property name.
         std::unordered_map<std::string_view, OverridingAccessors>
             overridingAccessors;
+        // §12.5: the abstract properties that no class below their own overrides. A
+        // hidden property of the same name above one does not implement it (§12.2).
+        std::unordered_set<std::string_view> unimplementedPropertyNames;
         // §9.1 / #2416: a RECORD's positional field auto-generates a public
         // read-only property of the same name (§9.1), but is represented
         // internally as a FieldSymbol with `posParam` set, not a
@@ -12203,8 +12206,9 @@ void Resolver::checkAbstractImplementations() {
                             // The walk reaches a class before its base, so
                             // these are the declarations below `cur`.
                             auto below = overridingAccessors.find(ps->name);
-                            if (!witnessOnly &&
-                                below != overridingAccessors.end())
+                            if (below == overridingAccessors.end())
+                                unimplementedPropertyNames.insert(ps->name);
+                            else if (!witnessOnly)
                                 reportOpenAbstractAccessors(
                                     ctx_, t, kindWord, ps->name, ps,
                                     below->second);
@@ -12554,7 +12558,8 @@ void Resolver::checkAbstractImplementations() {
         // (§23.4 extends the same participation to indexers, #3641's already-
         // fixed sibling).
         for (auto name : abstractPropertyNames) {
-            if (!witnessOnly && !concretePropertyNames.count(name)) {
+            if (!witnessOnly && (!concretePropertyNames.count(name) ||
+                                 unimplementedPropertyNames.count(name))) {
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
                     std::string("concrete ") + kindWord + " `" +
