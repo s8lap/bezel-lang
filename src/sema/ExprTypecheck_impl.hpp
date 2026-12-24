@@ -4490,6 +4490,7 @@ private:
     //     `Exception` catch-all);
     //   * `catchArmClassDerivesFrom` / `catchArmClassImplementsInterface` —
     //     the two relations the above are built from;
+    //   * `catchArmTypeArgsConvert` — the variance of an interface (§12.9);
     //   * `catchArmTypeIsClass` / `catchArmTypeIsTypeParam` — the two
     //     remaining shape facts.
     void checkCatchArmUnreachable(const ast::TryStmt& trys);
@@ -4498,6 +4499,8 @@ private:
     bool catchArmTypeCoveredBy(TypeRef* earlier, TypeRef* later);
     bool catchArmClassDerivesFrom(TypeRef* sub, TypeRef* base);
     bool catchArmClassImplementsInterface(TypeRef* cls, TypeRef* iface);
+    bool catchArmTypeArgsConvert(const TypeRef* from, const TypeRef* to,
+                                 int depth = 0);
     // fix #8415 (§14.1, §14.2 rule 3, §31.2.3, v0.376): the ancestor chain
     // of a type with each step read at ITS OWN instantiation — the type
     // arguments are part of a generic type's identity, so `B<string>` derives

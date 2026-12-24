@@ -17470,6 +17470,66 @@ ExprTC::catchArmInstantiatedAncestors(TypeRef* ty) {
 }
 
 
+// §31.2.3, §12.9: does every value of `from`, an instantiation of a type,
+// convert to the instantiation `to` of the same type? True for equal arguments.
+// An argument at an `out` or `in` parameter of an interface may differ where it
+// is a reference type and itself converts, for `in` the other way round. This is
+// the relation that the arm tests at run time (`bz_type_converts`).
+//
+// `depth` ends a conversion that rests on itself, which does not hold
+// (`class C: IN<IN<C>>` to `IN<C>`).
+bool ExprTC::catchArmTypeArgsConvert(const TypeRef* from, const TypeRef* to,
+                                     int depth) {
+    if (catchArmTypeArgsMatch(from, to)) return true;
+    if (!from || !to || !to->declaration ||
+        to->declaration->kind != ast::TypeDeclKind::Interface ||
+        from->genericArgs.size() != to->genericArgs.size() || depth > 16)
+        return false;
+    for (std::size_t i = 0; i < to->genericArgs.size(); ++i) {
+        const TypeRef* source = from->genericArgs[i];
+        const TypeRef* target = to->genericArgs[i];
+        if (catchArmTypeArgEqual(source, target)) continue;
+        const std::string_view variance =
+            genericParamVariance(to->declaration, i);
+        // What the run-time test takes for a value: it has no conversion, and
+        // neither has a function type (`InterfaceVariance`).
+        auto isFixed = [](const TypeRef* t) {
+            return !t || isValueTypeArg(t) ||
+                   (t->kind != TypeRef::Kind::Named &&
+                    t->kind != TypeRef::Kind::Primitive) ||
+                   (t->declaration &&
+                    t->declaration->kind == ast::TypeDeclKind::Choice);
+        };
+        if (variance.empty() || isFixed(source) || isFixed(target)) return false;
+        if (variance == "in") std::swap(source, target);
+        if (source->nullable && !target->nullable) return false;
+        if (target->kind == TypeRef::Kind::Primitive &&
+            target->primitive == PrimitiveType::Object)
+            continue;
+        if (source->kind == TypeRef::Kind::Primitive) {
+            // `string` to `string?`
+            if (target->kind != TypeRef::Kind::Primitive ||
+                source->primitive != target->primitive)
+                return false;
+            continue;
+        }
+        bool converts = false;
+        for (const auto& [name, ref] :
+             catchArmInstantiatedAncestors(const_cast<TypeRef*>(source)))
+            if (ref && ref->declaration == target->declaration &&
+                target->kind == TypeRef::Kind::Named &&
+                (ref->declaration ||
+                 (name == namedRefSimpleName(target) &&
+                  (ref == source || common::isBuiltinExceptionName(name)))) &&
+                catchArmTypeArgsConvert(ref, target, depth + 1)) {
+                converts = true;
+                break;
+            }
+        if (!converts) return false;
+    }
+    return true;
+}
+
 // §31.2.3: does the class `sub` derive from the class `base`?
 //
 // The two directions the sources allow:
@@ -17490,11 +17550,12 @@ bool ExprTC::catchArmClassDerivesFrom(TypeRef* sub, TypeRef* base) {
         // DECLARATIONS, so `B<string>` passes the `A<int>` test — but the type
         // ARGUMENTS are part of the type's identity, and `B<string>` derives
         // from `A<string>`, not from `A<int>`. Read the ancestor at its
-        // INSTANTIATION and compare the arguments.
+        // INSTANTIATION and compare the arguments. Those of an interface may
+        // differ by its variance (§31.2.3, v0.377).
         if (base->genericArgs.empty() && sub->genericArgs.empty()) return true;
         for (const auto& [name, ref] : catchArmInstantiatedAncestors(sub)) {
             if (!ref || ref->declaration != base->declaration) continue;
-            if (catchArmTypeArgsMatch(ref, base)) return true;
+            if (catchArmTypeArgsConvert(ref, base)) return true;
         }
         return false;
     }
@@ -17529,15 +17590,17 @@ bool ExprTC::catchArmClassImplementsInterface(TypeRef* cls, TypeRef* iface) {
         iface->declaration->name == "IFailure";
     // fix #8415 (§14.2 rule 3, §12.9, v0.376): the ancestor is read at its
     // INSTANTIATION and the type ARGUMENTS are compared: a class that
-    // implements `IGen<int>` does not conform to `IGen<string>`.
+    // implements `IGen<int>` does not conform to `IGen<string>`. Where the
+    // interface declares `in` or `out`, its variance decides (§31.2.3, v0.377).
     for (const auto& [name, ref] : catchArmInstantiatedAncestors(cls)) {
         if (!ref) continue;
-        if (!catchArmTypeArgsMatch(ref, iface)) continue;
         if (ref->declaration) {
             // The walk reaches the interface itself, at the instantiation the
             // class implements. An ancestor that EXTENDS it does not decide:
             // its own type arguments are not the interface's.
-            if (ref->declaration == iface->declaration) return true;
+            if (ref->declaration == iface->declaration &&
+                catchArmTypeArgsConvert(ref, iface))
+                return true;
         } else {
             // A built-in exception class in the chain: only the marker.
             if (ifaceIsFailureMarker &&
