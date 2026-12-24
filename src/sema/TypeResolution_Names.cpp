@@ -6409,6 +6409,44 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                         break;
                     }
                 }
+                // stdlib §6.4 / spec §14.1 (issue #10986): `Atomic<T>`'s and
+                // `AtomicInteger<T>`'s ELEMENT restriction, at EVERY
+                // instantiation site.
+                //
+                // §6.4 restricts the element type to the cell-sized primitives
+                // and says "Instantiating `Atomic<T>` with any type outside
+                // that list … is a compile error"; §14.1 makes a NAMED type an
+                // instantiation — "a constructed type in a field, local,
+                // parameter, or return type annotation, in a base clause or
+                // interface list, in a `where` bound, in a choice payload or
+                // inline-array element type, in a type alias (§27.8), or as a
+                // type argument of another constructed type is an
+                // instantiation site, as are a `new` expression, …".
+                //
+                // This is the TYPE position: the annotation, the alias body,
+                // the field and parameter types, the return type, a type
+                // argument (`Chk<Atomic<Box<K>>>`) and `new Atomic<T>` all
+                // spell the type as an `ast::Type` and are resolved HERE.
+                //
+                // The site is RECORDED, not decided: the pass that decides it
+                // (`checkAtomicElementSites`) runs after every member type is
+                // resolved, and it also decides the OPEN sites — an element
+                // that is a type parameter of the enclosing generic — at each
+                // instantiation that binds it (§3.6 rule 2). The #647
+                // `new Atomic<T>(…)` check that used to be the ONLY reader of
+                // the rule is gone: this is now the ONE place the rule is
+                // asked (the #1463 name-list-skew lesson).
+                //
+                // A USER-declared `class Atomic<T>` never reaches this arm: it
+                // resolves to a TypeSymbol in scope, so the builtin branch is
+                // not taken (§2.2 — a user declaration wins the bare name).
+                if ((first == "Atomic" || first == "AtomicInteger") && ok &&
+                    !ref.genericArgs.empty() && ref.genericArgs[0]) {
+                    recordAtomicElementSite(
+                        t, ref.genericArgs[0],
+                        first == "Atomic" ? AtomicFamily::Atomic
+                                          : AtomicFamily::AtomicInteger);
+                }
                 // Sendable-constraint table (§6.9/§30.15).
                 {
                     struct NullDeclSendableConstraint {

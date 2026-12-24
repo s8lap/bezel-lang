@@ -829,6 +829,17 @@ void Resolver::run(const ast::SourceFile& src) {
     // The open (generic) sites are decided by the same pass, at each
     // instantiation that makes the binding concrete (§3.6 rule 2).
     checkPtrPointeeSites();
+    // stdlib §6.4 / §14.1 (v0.376, #10986): the `Atomic<T>` / `AtomicInteger<T>`
+    // ELEMENT restriction at EVERY instantiation site of the type — a field,
+    // local, parameter or return type annotation, a type argument of another
+    // constructed type, a `new` expression, … (§14.1: "A generic type is
+    // instantiated by being NAMED, not only by being constructed"). The sites
+    // are recorded while the types are resolved and DECIDED here, in ONE
+    // pass, after every member type is resolved — the §32.12 `Ptr<T>` gate's
+    // shape above (#11069). The open (generic-parameter) sites are decided by
+    // the same pass, at each instantiation that makes the binding concrete
+    // (§3.6 rule 2).
+    checkAtomicElementSites();
     // stdlib §4.19 / §3.6 rule 2 (#9238): a `FrozenArray<T>` whose element
     // slot is a bare generic parameter is re-checked against the type each
     // instantiation of the enclosing generic binds (runs after all member

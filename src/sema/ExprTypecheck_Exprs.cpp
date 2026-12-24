@@ -11694,88 +11694,60 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                         "`semaphore.TryAcquire(timeout)` "
                         "(stdlib \xC2\xA7""6.3, #647)");
                 }
-                // §6.4 / issue #647: `new Atomic<T>(initial)` — T-restriction check.
-                // Atomic<T> requires T to be a cell-sized primitive type per §6.4:
-                // {bool, char, byte, sbyte, short, ushort, int, uint, long, ulong,
-                //  IntPtr, UIntPtr}.  Any other type argument is a compile error.
-                // Verbatim diagnostic from §6.4: "Atomic<T> requires a cell-sized
-                // primitive type; T is not eligible. For floating-point atomics,
-                // use Atomic<int> with a bit-cast; for record-typed atomics, use
-                // a Mutex."
+                // §6.4 / issue #647: `new Atomic<T>(initial)` and
+                // `new AtomicInteger<T>(initial)` — the T-restriction.
+                //
+                // MOVED (fix #10986, stdlib §6.4 / spec §14.1, v0.376): the
+                // restriction is a rule about the TYPE `Atomic<T>` — "T is
+                // restricted by the compiler to the primitive types `bool`,
+                // `char`, `byte`, `sbyte`, `short`, `ushort`, `int`, `uint`,
+                // `long`, `ulong`, `IntPtr`, and `UIntPtr` … Instantiating
+                // `Atomic<T>` with any type outside that list … is a compile
+                // error" — and §14.1 makes a NAMED type an instantiation: "a
+                // constructed type in a field, local, parameter, or return
+                // type annotation, in a base clause or interface list, in a
+                // `where` bound, in a choice payload or inline-array element
+                // type, in a type alias (§27.8), or as a type argument of
+                // another constructed type is an instantiation site, as are a
+                // `new` expression, …".
+                //
+                // So the check was asked at exactly ONE site — the `new`
+                // expression — and every OTHER instantiation site was
+                // silent: `Chk<Atomic<Box<Klass>>>` compiled and printed `7`
+                // (issue #10986), as did `Atomic<double>` and
+                // `Atomic<Box<int>>` in the same position.
+                //
+                // The rule is now asked in ONE place — the resolver's
+                // deferred pass (`Resolver::checkAtomicElementSites`, the
+                // §32.12 `Ptr<T>` gate's shape, #11069) — which sees EVERY
+                // spelling of the type, this one included: the `new`
+                // expression's type node is resolved like any other, so the
+                // pass reports it here as well. Two readers of one rule
+                // could disagree about the same element type, and did
+                // (#1463 name-list-skew lesson): the predicate and the
+                // diagnostic live in `sema/AtomicElement.hpp`, ONE
+                // definition, and the pass reads them.
+                //
+                // ONE site stays here: a `new` whose element is still a type
+                // PARAMETER. The pass decides an open site only at the direct
+                // instantiations of the enclosing TYPE; a parameter of a
+                // method or an extension block, and a type reached through a
+                // second generic (`Outer<V>` naming `Box<V>`) or from an
+                // importing module, reach the lowering undecided, and there
+                // `Atomic<Rec>` is a write past an 8-byte cell. So the only
+                // way to MAKE such a value stays refused (§6.4, v0.376).
                 if (rt->kind == TypeRef::Kind::Named && !rt->declaration &&
                     rt->astNode && rt->astNode->name &&
                     !rt->astNode->name->parts.empty() &&
-                    rt->headName() == "Atomic") {
-                    bool tOk = false;
-                    if (!rt->genericArgs.empty() && rt->genericArgs[0]) {
-                        const TypeRef* ta = rt->genericArgs[0];
-                        if (ta->kind == TypeRef::Kind::Primitive) {
-                            using P = sema::PrimitiveType;
-                            auto p = ta->primitive;
-                            tOk = (p == P::Bool || p == P::Char ||
-                                   p == P::Byte || p == P::SByte ||
-                                   p == P::Short || p == P::UShort ||
-                                   p == P::Int || p == P::UInt ||
-                                   p == P::Long || p == P::ULong);
-                        } else if (ta->kind == TypeRef::Kind::Named &&
-                                   !ta->declaration && ta->astNode &&
-                                   ta->astNode->name &&
-                                   !ta->astNode->name->parts.empty()) {
-                            // IntPtr and UIntPtr are registered as nullary builtin
-                            // Named types (not PrimitiveType); accept them here.
-                            auto tn = ta->headName();
-                            tOk = (tn == "IntPtr" || tn == "UIntPtr");
-                        }
-                    } else {
-                        // No type argument provided — sema will report "wrong arity";
-                        // avoid a second diagnostic.
-                        tOk = true;
-                    }
-                    if (!tOk) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, ne->span.begin,
-                            "Atomic<T> requires a cell-sized primitive type; T is "
-                            "not eligible. For floating-point atomics, use "
-                            "Atomic<int> with a bit-cast; for record-typed atomics, "
-                            "use a Mutex. (stdlib \xC2\xA7""6.4, #647)");
-                    }
-                }
-                // §6.4 / issue #647: `new AtomicInteger<T>(initial)` — T-restriction.
-                // AtomicInteger<T> requires T to be a primitive integer type:
-                // {byte, sbyte, short, ushort, int, uint, long, ulong}.
-                // bool, char, IntPtr, UIntPtr are NOT eligible (use Atomic<T>
-                // and CompareExchange directly per §6.4).
-                // Diagnostic NOT verbatim (§6.4 has none for AtomicInteger);
-                // wording mirrors §6.4 §AtomicInteger restriction prose.
-                if (rt->kind == TypeRef::Kind::Named && !rt->declaration &&
-                    rt->astNode && rt->astNode->name &&
-                    !rt->astNode->name->parts.empty() &&
-                    rt->headName() == "AtomicInteger") {
-                    bool tOk = false;
-                    if (!rt->genericArgs.empty() && rt->genericArgs[0]) {
-                        const TypeRef* ta = rt->genericArgs[0];
-                        if (ta->kind == TypeRef::Kind::Primitive) {
-                            using P = sema::PrimitiveType;
-                            auto p = ta->primitive;
-                            tOk = (p == P::Byte || p == P::SByte ||
-                                   p == P::Short || p == P::UShort ||
-                                   p == P::Int || p == P::UInt ||
-                                   p == P::Long || p == P::ULong);
-                        }
-                        // bool, char, IntPtr, UIntPtr are NOT eligible.
-                    } else {
-                        tOk = true;  // arity error reported elsewhere
-                    }
-                    if (!tOk) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, ne->span.begin,
-                            "AtomicInteger<T> requires a primitive integer type "
-                            "(byte, sbyte, short, ushort, int, uint, long, ulong); "
-                            "T is not eligible. For bool, char, IntPtr, or UIntPtr "
-                            "atomics, use Atomic<T> and CompareExchange directly. "
-                            "(stdlib \xC2\xA7""6.4, #647)");
-                    }
-                }
+                    (rt->headName() == "Atomic" ||
+                     rt->headName() == "AtomicInteger") &&
+                    !rt->genericArgs.empty() && rt->genericArgs[0] &&
+                    rt->genericArgs[0]->isResolvedTypeParam())
+                    reportAtomicElementRejected(
+                        ctx_, ne->span.begin,
+                        rt->headName() == "Atomic"
+                            ? AtomicFamily::Atomic
+                            : AtomicFamily::AtomicInteger);
                 // issue #545: `new __Buffer<T>(n)` — T-restriction check.
                 // __Buffer<T> requires T to be a value-type primitive in this revision:
                 // {bool, char, byte, sbyte, short, ushort, int, uint, long, ulong,

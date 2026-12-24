@@ -218,4 +218,34 @@ inline std::string spellConstraintTypeArgument(const ast::Type* written,
     return head;
 }
 
+// The type's QUALIFIED spelling — `O1.P`, `Box<Klass>` — for a DEDUP KEY.
+//
+// fix #10986 (stdlib §6.4 / spec §14.1, v0.376): §6.4's `Atomic<T>` refusal
+// is reported ONCE per element type, so the key that decides "is this the
+// same mistake?" must name the type the way the reader does. The SIMPLE name
+// is not enough: `O1.P` and `O2.P` are TWO DIFFERENT types that share the
+// simple name `P`, and one message for two mistakes hides the second one
+// (measured: `new Atomic<O1.P>(…)` and `new Atomic<O2.P>(…)` — the base
+// reported both, the simple-name key reported one).
+//
+// The QUALIFIED name comes from the spelling the program wrote (the type
+// node's own name parts), with the type arguments spelled by the SAME speller
+// as everywhere else. A reference with no spelling node falls back to the
+// plain spelling.
+inline std::string spellTypeRefQualified(const TypeRef* t) {
+    if (!t) return "?";
+    if (t->kind == TypeRef::Kind::Named && t->astNode && t->astNode->name &&
+        !t->astNode->name->parts.empty()) {
+        std::string s;
+        for (std::size_t i = 0; i < t->astNode->name->parts.size(); ++i) {
+            if (i) s += '.';
+            s += std::string(t->astNode->name->parts[i]);
+        }
+        s += spellTypeArgsSuffix(t);
+        if (t->nullable) s += '?';
+        return s;
+    }
+    return spellTypeRefWithArgs(t);
+}
+
 }  // namespace bezel::sema

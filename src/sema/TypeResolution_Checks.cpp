@@ -6637,6 +6637,118 @@ void Resolver::checkOwningElementInstantiations() {
     }
 }
 
+// stdlib §6.4 / spec §14.1 (issue #10986) — the `Atomic<T>` / `AtomicInteger<T>`
+// ELEMENT restriction's recorder.
+//
+// The site is RECORDED, not decided: the pass that decides it
+// (`checkAtomicElementSites`) runs after every member type is resolved, so
+// the answer depends on the TYPE and not on the ORDER of the declarations.
+//
+// `element` is the RESOLVED type argument of the `Atomic<T>` spelling.
+void Resolver::recordAtomicElementSite(const ast::Type& spelling,
+                                        const TypeRef* element,
+                                        AtomicFamily family) {
+    if (!element) return;
+    AtomicElementSite s;
+    s.spelling = &spelling;
+    s.element = element;
+    s.family = family;
+    s.enclosingType = currentOuterType_;
+    // The same misattribution guard the other recorders use (#2742): a
+    // generic METHOD may declare a parameter of the same name, and that name
+    // inside the method denotes the METHOD's binding, whose instantiations
+    // are not tracked — so such a site is left undecided rather than
+    // validated against the enclosing type's parameter.
+    if (element->isResolvedTypeParam() &&
+        nameBoundByCurrentMethod(element->headName()))
+        return;
+    atomicElementSites_.push_back(s);
+}
+
+// stdlib §6.4 / spec §14.1 (issue #10986) — THE ONE PLACE THAT DECIDES.
+//
+// §6.4 restricts `Atomic<T>`'s element to the cell-sized primitives and says
+// "Instantiating `Atomic<T>` with any type outside that list … is a compile
+// error"; §14.1 makes a NAMED type an instantiation, so the rule is asked at
+// EVERY site that names the type — a field, local, parameter or return type
+// annotation, a base clause or interface list, a `where` bound, a choice
+// payload or inline-array element type, a type alias, a type ARGUMENT of
+// another constructed type, and a `new` expression.
+//
+// The two halves:
+//
+//   1. the CONCRETE sites — an element that is not a bare type parameter is
+//      decided here and now;
+//   2. the OPEN sites — an element that is still a bare type parameter of the
+//      enclosing generic is UNDECIDED (§3.6 rule 2: "the property is
+//      evaluated at each instantiation, after substituting the type
+//      arguments"), and the second half decides it at each instantiation that
+//      makes the binding concrete.
+//
+// This is the §32.12 `Ptr<T>` gate's shape (#11069) with §6.4's set: the
+// sites are recorded while the types are resolved and DECIDED here, in ONE
+// pass, so the rule is asked in ONE place (the #1463 name-list-skew lesson).
+void Resolver::checkAtomicElementSites() {
+    // ONE diagnostic per ELEMENT TYPE: a type node resolved twice (the
+    // resolver publishes a fresh TypeRef per call) must not report twice, and
+    // a program that both NAMES the type and CONSTRUCTS it — a field of type
+    // `Atomic<double>` and a `new Atomic<double>(1.0)` — is ONE mistake, so
+    // the reader gets ONE sentence and not the same sentence twice.
+    //
+    // The key is the element type's own SPELLING (`double`, `Box<Klass>`,
+    // `W<string>`), so two spellings of the SAME type collapse into one
+    // message, while two DIFFERENT types (`Atomic<double>` and
+    // `Atomic<Box<K>>`) are two mistakes and get a message each. The
+    // family's name is part of the key: `Atomic<double>` and
+    // `AtomicInteger<double>` are TWO rules with TWO messages (§6.4 states
+    // both), so one does not silence the other.
+    //
+    // An OPEN site is reported at the instantiation that made the binding
+    // concrete (§3.6 rule 2), and is deduped by that instantiation.
+    std::set<std::string> reportedElements;
+    std::set<const void*> reportedInstantiations;
+    for (const AtomicElementSite& s : atomicElementSites_) {
+        const TypeRef* el = s.element;
+        if (!el || el->kind == TypeRef::Kind::Error) continue;
+        // (1) the CONCRETE site.
+        const AtomicElement verdict = atomicElementVerdict(el, s.family);
+        if (verdict == AtomicElement::Eligible) continue;
+        if (verdict == AtomicElement::Ineligible) {
+            // The key names the element type the way the READER does — the
+            // QUALIFIED spelling (`O1.P` and `O2.P` are two different types,
+            // not one) — so two spellings of the SAME type collapse into one
+            // message and two DIFFERENT types get a message each.
+            const std::string key =
+                (s.family == AtomicFamily::AtomicInteger ? "AtomicInteger|"
+                                                        : "Atomic|") +
+                spellTypeRefQualified(el);
+            if (!reportedElements.insert(key).second) continue;
+            reportAtomicElementRejected(ctx_, s.spelling->span.begin, s.family);
+            continue;
+        }
+        // (2) the OPEN site: the element still names a type parameter of the
+        // enclosing generic, so the verdict belongs to the instantiation that
+        // binds it (§3.6 rule 2).
+        //
+        // A site the enclosing METHOD binds is left undecided — a method's
+        // instantiations are not tracked, and a false refusal is strictly
+        // worse than carrying the residual (the recorder's #2742 guard).
+        if (!s.enclosingType) continue;
+        for (const GenericInstantiation& inst : instantiations_) {
+            if (inst.type != s.enclosingType) continue;
+            const TypeRef* substituted =
+                typeAtInstantiation(el, s.enclosingType, inst.argRefs, ctx_);
+            if (!substituted || substituted->kind == TypeRef::Kind::Error)
+                continue;
+            if (atomicElementVerdict(substituted, s.family) !=
+                AtomicElement::Ineligible)
+                continue;
+            if (!reportedInstantiations.insert(inst.siteKey).second) continue;
+            reportAtomicElementRejected(ctx_, inst.loc, s.family);
+        }
+    }
+}
+
 // fix #2911 + fix #2962 — §17.4 / §3.6 rule 2 (v0.241). Pass 2 for the
 // degenerate-`as`-target rule at a TYPE-level generic parameter; the shape is
 // checkOwningElementInstantiations above, minus its chained-binding worklist

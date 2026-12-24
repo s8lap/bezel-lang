@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "ast/Node.hpp"
+#include "sema/AtomicElement.hpp"  // §6.4 / #10986: AtomicFamily
 #include "sema/ConstFold.hpp"   // §6.5/§17.14 (#3045): ConstShiftDomainFault
 #include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
@@ -2447,6 +2448,33 @@ private:
     // no table of its own. The obligation is PUBLISHED on the SemaContext
     // (`noteFrozenArrayElement`), keyed on the declaring method or on the
     // declaring type, and the ExprTC pass reads it there.
+
+    // stdlib §6.4 / spec §14.1 (#10986) — the `Atomic<T>` / `AtomicInteger<T>`
+    // ELEMENT restriction's sites. §6.4 restricts the element type to the
+    // cell-sized primitives and says "Instantiating `Atomic<T>` with any type
+    // outside that list … is a compile error"; §14.1 makes a NAMED type an
+    // instantiation — "a constructed type in a field, local, parameter, or
+    // return type annotation, in a base clause or interface list, in a `where`
+    // bound, in a choice payload or inline-array element type, in a type alias
+    // (§27.8), or as a type argument of another constructed type is an
+    // instantiation site, as are a `new` expression, …".
+    //
+    // The sites are RECORDED while the types are resolved and DECIDED in ONE
+    // deferred pass (`checkAtomicElementSites`), after every member type is
+    // resolved — the §32.12 `Ptr<T>` gate's shape (#11069): the rule is
+    // asked in ONE place, and the open (generic-parameter) sites are decided
+    // at each instantiation that makes the binding concrete (§3.6 rule 2).
+    struct AtomicElementSite {
+        const ast::Type* spelling = nullptr;  // the `Atomic<T>` type node
+        const TypeRef* element = nullptr;     // the resolved `T`
+        AtomicFamily family = AtomicFamily::Atomic;
+        TypeSymbol* enclosingType = nullptr;  // the generic body it sits in
+    };
+    std::vector<AtomicElementSite> atomicElementSites_;
+
+    void recordAtomicElementSite(const ast::Type& spelling, const TypeRef* element,
+                                 AtomicFamily family);
+    void checkAtomicElementSites();
 
     // §15.1.1 / §3.6 rule 2 (fix #4678): one `[N owned]T` inline-array
     // annotation whose element T is a bare generic parameter of the ENCLOSING
