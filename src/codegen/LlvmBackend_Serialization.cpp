@@ -3182,6 +3182,67 @@ void Emitter::emitClassSerialize(const TypeSymbol* ts,
 
     // fix #3140 follow-up: name this type in the backstop diagnostic.
     SerializationDiagScope diagScope(this, ts);
+
+    // §9.8 (v0.376) *Synthesized `Serialize`* clause 3 — THE RUN-TIME TYPE
+    // CHECK. "The synthesized `Serialize` of a class `C` with no `polymorphic`
+    // registry of its own writes `C`'s form, and raises
+    // `SerializationException` when the receiver's run-time type is a class
+    // derived from `C`, because that form omits the derived class's own
+    // components and reads back as a `C`. ... It holds however the member is
+    // reached: as a component's `Serialize`, through a `C`-typed receiver, or
+    // as the member a derived class inherits."
+    //
+    // The receiver's run-time type is the class instance's vtable slot 0 — its
+    // own type descriptor (the same reading fix #9858's enumerator class
+    // switch uses) — so the check is one pointer comparison against the
+    // synthesizing class's own descriptor. A class WITH a `polymorphic`
+    // registry writes the run-time type through the registry instead
+    // (§9.8 *Polymorphic dispatch*), so it is not checked here.
+    //
+    // §9.8 *Inherited components* clause 4 says the same thing from the other
+    // side: "A class that conforms to `ISerializable` only through a base
+    // whose `Serialize` is synthesized inherits that member, which raises
+    // `SerializationException` for an instance of the class" — the inherited
+    // member is the BASE's synthesized member, so this check fires for the
+    // derived instance too.
+    //
+    // A GENERIC class is NOT checked here: its instances carry a
+    // PER-INSTANTIATION descriptor (§14.2 / §29.2 — the run-time identity of
+    // `G<int>` is not the declaration-level `td$G` this site can name), so the
+    // comparison would read a mismatch for EVERY generic instance and turn
+    // §9.8's rule into a blanket refusal. The emitters here are reached with
+    // the DECLARATION-level symbol and no type arguments, so the
+    // instantiation's own descriptor is not reachable from this site at all
+    // (`instanceDescriptorFor` needs the arguments). Skipping the generic case
+    // is the conservative direction: it leaves §9.8's rule unchecked there
+    // instead of raising where the spec does not.
+    if (sema::serializedPolyCasesOf(ts).empty() && ts->genericParams.empty()) {
+        auto descIt = descArray_.find(ts);
+        if (descIt != descArray_.end()) {
+            llvm::Value* vptr =
+                builder_.CreateLoad(ptrTy(), objPtr, "cser.vptr");
+            llvm::Value* td = builder_.CreateLoad(
+                ptrTy(),
+                builder_.CreateGEP(ptrTy(), vptr, {builder_.getInt32(0)}),
+                "cser.td");
+            llvm::Value* own = llvm::cast<llvm::Value>(descIt->second);
+            llvm::Value* isOwn = builder_.CreateICmpEQ(td, own, "cser.istype");
+            auto* sameBB =
+                llvm::BasicBlock::Create(llvm_, "cser.owntype", currentFn_);
+            auto* wrongBB =
+                llvm::BasicBlock::Create(llvm_, "cser.wrongtype", currentFn_);
+            builder_.CreateCondBr(isOwn, sameBB, wrongBB);
+            // The receiver is an instance of a DERIVED class: `C`'s form
+            // omits the derived class's own components, so writing it would
+            // read back as a `C` — §9.8 raises instead.
+            builder_.SetInsertPoint(wrongBB);
+            emitThrowBuiltin("SerializationException");
+            if (!terminatorOrNull(builder_.GetInsertBlock()))
+                builder_.CreateUnreachable();
+            builder_.SetInsertPoint(sameBB);
+        }
+    }
+
     // Detect graph mode: true for `serialized graph` and `serialized cyclic`.
     // fix #3140 (family F2 of #3152): the derived shape, from the symbol.
     const std::string_view shape = sema::serializedClassShape(ts);
