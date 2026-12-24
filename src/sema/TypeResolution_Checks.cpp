@@ -9667,23 +9667,70 @@ void Resolver::checkHidingAndOverride() {
                 }
             }
             auto it = baseMembers.find(ms->name);
+            // fix #10933 (§12.1 / §11.6, v0.376): the visible members of a
+            // base NESTED in `t` are override CANDIDATES whatever else the
+            // base chain declares of that NAME. They were read only when the
+            // visible-member table had NO entry for the name, so an
+            // `override` of a nested base's `private` virtual was compared
+            // against a DIFFERENT member of the same name — the visible
+            // public overload beside it — and refused with §12.1's own
+            // "does not match the base member's ..." wording, against a
+            // member the override never meant.
             const std::vector<MemberSymbol*>* nestedBases = nullptr;
-            if (it == baseMembers.end() && hasMod(ms, "override")) {
+            if (hasMod(ms, "override")) {
                 if (auto n = nestedBaseMembers.find(ms->name);
                     n != nestedBaseMembers.end())
                     nestedBases = &n->second;
-                // §12.1 (v0.365, #10839): "An `override` that matches no
-                // visible virtual member is a compile error, a `private
-                // override` whose only counterpart is a base class's
-                // `private` member included." An override at one of
-                // `Object`'s own signatures reaches `Object`'s slot instead,
-                // which is visible everywhere (§8.1).
+            }
+            // §12.1 (v0.365, #10839): "An `override` that matches no
+            // visible virtual member is a compile error, a `private
+            // override` whose only counterpart is a base class's
+            // `private` member included." An override at one of
+            // `Object`'s own signatures reaches `Object`'s slot instead,
+            // which is visible everywhere (§8.1).
+            auto* om = dynamic_cast<MethodSymbol*>(ms);
+            const bool fillsObjectSlot =
+                om && (!objectOwnSignatureMemberOf(om, ctx_).empty() ||
+                       ((om->name == "Equals") &&
+                        isClassOwnTypeEquals(t, om, ctx_)));
+            // ONE list of override CANDIDATES for this name: the blocking
+            // base members of the name (§12.2's blocked-name set) AND the
+            // visible non-blocking ones of a base NESTED in `t` (§11.6).
+            //
+            // fix #10933 (§12.1 / §11.6, v0.376): the nested base's members
+            // were read only when the blocking table had NO entry for the
+            // name, so an `override` of a nested base's `private` virtual was
+            // compared against a DIFFERENT member of the same name — the
+            // visible public overload beside it — and refused with §12.1's
+            // own wording, against a member the override never meant.
+            std::vector<MemberSymbol*> candidates;
+            if (it != baseMembers.end()) candidates = it->second;
+            if (nestedBases)
+                candidates.insert(candidates.end(), nestedBases->begin(),
+                                 nestedBases->end());
+            // fix #10933 (§12.1 / §8.1 / §12.2, v0.376): a declaration at
+            // `Object`'s OWN signature fills `Object`'s SLOT (§8.1) — the
+            // trio "block only a declaration at their own signature ... which
+            // `override` reaches and nothing else does" (§12.2). A member of
+            // a nested base of the same NAME is a DIFFERENT member — its
+            // signature differs — so it does not compete for the slot, and
+            // the slot is what this `override` reaches.
+            bool objectSlotOnly = false;
+            if (om && fillsObjectSlot && hasMod(ms, "override") &&
+                overrideRuleApplies && it == baseMembers.end()) {
+                objectSlotOnly = true;
+                for (MemberSymbol* cand : candidates) {
+                    auto* cm = dynamic_cast<MethodSymbol*>(cand);
+                    if (!cm) continue;
+                    bool viaWidening = false;
+                    if (overrideParamsMatch(om, cm, &viaWidening)) {
+                        objectSlotOnly = false;
+                        break;
+                    }
+                }
+            }
+            if (it == baseMembers.end() && hasMod(ms, "override")) {
                 auto hidden = hiddenBaseMembers.find(ms->name);
-                const auto* om = dynamic_cast<const MethodSymbol*>(ms);
-                const bool fillsObjectSlot =
-                    om && (!objectOwnSignatureMemberOf(om, ctx_).empty() ||
-                           ((om->name == "Equals") &&
-                            isClassOwnTypeEquals(t, om, ctx_)));
                 if (!nestedBases && hidden != hiddenBaseMembers.end() &&
                     !fillsObjectSlot && !ctx_.isImportedReparse()) {
                     ctx_.diagnostics().report(
@@ -9740,7 +9787,11 @@ void Resolver::checkHidingAndOverride() {
                     std::string(t->name) + "`, \xC2\xA7""12.1)");
                 continue;
             }
-            if (it == baseMembers.end() && !nestedBases) {
+            // fix #10933 (§12.1 / §8.1, v0.376): the `Object`-slot path below
+            // answers the three names' own question, and it applies here too
+            // when the declaration is at `Object`'s own signature and no
+            // candidate of a nested base matches it.
+            if (it == baseMembers.end() && (!nestedBases || objectSlotOnly)) {
                 // fix #2984 (§12.2 / §31.4, v0.240): no USER ancestor declares
                 // this name — but a BUILT-IN exception ancestor may, and it
                 // contributed nothing to `baseMembers` above. §31.4 declares
@@ -9951,18 +10002,22 @@ void Resolver::checkHidingAndOverride() {
                 }
                 continue;
             }
-            // The candidates are the blocking base members of this name, or
-            // the visible non-blocking ones of a nested base (§11.6).
-            const std::vector<MemberSymbol*>& bases =
-                it == baseMembers.end() ? *nestedBases : it->second;
+            // The candidates are the blocking base members of this name AND
+            // the visible non-blocking ones of a nested base (§11.6) — ONE
+            // list, so an `override` that matches the nested one is checked
+            // against IT (§12.1: "An `override` matches exactly one virtual
+            // member"; the nested base's `private` virtual is an override
+            // target "where §11.6 makes it visible").
+            //
             // Pick the base overload this member matches. For an overloaded
             // method, match by SIGNATURE so a derived override of one overload
             // is validated against the right base overload (not whichever was
             // first in declaration order) (#1090). Non-method members and a
             // single candidate use the most-derived (front) entry unchanged.
-            MemberSymbol* base = bases.front();
-            if (auto* dm = dynamic_cast<MethodSymbol*>(ms); dm && bases.size() > 1) {
-                base = overriddenMemberFor(dm, bases);
+            MemberSymbol* base = candidates.front();
+            if (auto* dm = dynamic_cast<MethodSymbol*>(ms);
+                dm && candidates.size() > 1) {
+                base = overriddenMemberFor(dm, candidates);
             }
             bool isOverride = hasMod(ms, "override");
             if (isOverride) {
