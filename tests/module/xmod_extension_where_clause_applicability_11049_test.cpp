@@ -54,6 +54,7 @@
 //     the candidate, so the refusal stands (a control).
 
 #include <string>
+#include <utility>
 
 #include "support/aot_result_asserts.hpp"  // diagnosticMessageContains
 #include "support/aot_support.hpp"
@@ -406,4 +407,58 @@ BEZEL_TEST(xmod_extension_where_clause_applicability_11049,
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "extension Bx<T>"));
     BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "§2.8.2"));
+}
+
+// A clause type written behind ANOTHER module's name is that module's type. The
+// library's own type of the same simple name does not stand for it: the block
+// would be dropped although the receiver satisfies its clause, and the
+// `Object` block would answer.
+BEZEL_TEST(xmod_extension_where_clause_applicability_11049,
+           a_clause_type_of_a_third_module_is_not_read_as_the_library_s_own_spec_26_5_1) {
+    const std::string color =
+        "public class Color\n"
+        "  public constructor() end constructor;\n"
+        "end Color;\n";
+    auto run = [&](const std::string& clause, const std::string& implements) {
+        return bezel::test::runAotModules(
+            {ModuleSource{"M", "module M;\nimport System;\n" + color +
+                                   "public interface IM\nend IM;\n"},
+             ModuleSource{"L",
+                          "module L;\nimport System;\nimport M;\n" + color +
+                              "public interface IM\nend IM;\n"
+                              "public interface IG<T>\nend IG;\n"
+                              "public class Bx<T>\n"
+                              "  public constructor() end constructor;\n"
+                              "end Bx;\n"
+                              "public extension Bx<T> where T: " + clause + "\n"
+                              "  public method Ext(): string => \"generic\";\n"
+                              "end;\n" + kObjectBlock},
+             ModuleSource{"A",
+                          "module A;\nimport System;\nimport M as Mm;\n"
+                          "import L as Lb;\n"
+                          "public class Z: " + implements + "\n"
+                          "  public constructor() end constructor;\n"
+                          "end Z;\n"
+                          "public class Program\n"
+                          "  public static method Main(): int\n"
+                          "    using var b := new Lb.Bx<Z>();\n"
+                          "    Console.WriteLine(b.Ext());\n"
+                          "    return 0;\n"
+                          "  end Main;\n"
+                          "end Program;\n"}},
+            "A");
+    };
+    // The clause holds, so the block is a candidate the importer cannot
+    // dispatch (§2.8.2). The bound itself may be the qualified name too.
+    for (const auto& [clause, implements] :
+         {std::pair<const char*, const char*>{"IG<M.Color>", "Lb.IG<Mm.Color>"},
+          {"M.IM", "Mm.IM"}}) {
+        JitResult holds = run(clause, implements);
+        BEZEL_EXPECT_FALSE(holds.ran);
+        BEZEL_EXPECT_TRUE(diagnosticMessageContains(holds, "§2.8.2"));
+    }
+    // The library's own name is a qualifier of its own types.
+    JitResult own = run("IG<L.Color>", "Lb.IG<Mm.Color>");
+    BEZEL_EXPECT_TRUE(own.ran);
+    BEZEL_EXPECT_EQ(own.stdoutText, "object\n");
 }

@@ -24243,20 +24243,23 @@ static TypeRef* resolveImportedExtensionTypeNode(
         if (prim != PrimitiveType::None)
             return ctx.primitiveTypeRef(prim, ty.nullable);
     }
-    // A type the DEFINING module exports — by its qualified name, then by its
-    // simple name, in that module's exported types only (never another
-    // imported module's same-named type, which would make the verdict depend
-    // on import order).
+    // A type the DEFINING module exports, by the path the clause writes, alone
+    // or behind the module's own name (`Ho.Ne`, `L.Ho.Ne`), in that module's
+    // exported types only (never another imported module's same-named type,
+    // which would make the verdict depend on import order). A qualifier that
+    // names another module or an import alias (`M.Color`) stays unresolved:
+    // its last segment alone may name a different type of the defining module.
     TypeSymbol* sym = nullptr;
     if (const std::vector<TypeSymbol*>* types =
             ctx.importedTypesOf(extSym->moduleName)) {
+        std::string_view ownPath = qualified;
+        const std::string ownPrefix = extSym->moduleName + '.';
+        if (ownPath.starts_with(ownPrefix)) ownPath.remove_prefix(ownPrefix.size());
         for (TypeSymbol* t : *types) {
-            if (t && t->qualifiedTypeName() == qualified) { sym = t; break; }
-        }
-        if (!sym) {
-            for (TypeSymbol* t : *types) {
-                if (t && t->qualifiedTypeName() == simple) { sym = t; break; }
-            }
+            if (!t) continue;
+            const std::string path = t->qualifiedTypeName();
+            if (path == qualified) { sym = t; break; }
+            if (path == ownPath) sym = t;
         }
     }
     if (!sym && ty.name->parts.size() == 1)
