@@ -16,7 +16,7 @@ spec	2.6	Build phases	0	0	0	0	0	0	0	0	n/a
 spec	2.7	Name resolution for dotted names	8	0	84	0	1	18	3	62	covered
 spec	2.8	Module identity, artifact interface, and program assembly	0	0	1	0	0	0	0	1	covered
 spec	2.8.1	Module identity and closure	2	3	7	2	0	4	0	1	covered
-spec	2.8.2	The artifact interface is a semantic requirement	2	3	41	1	0	2	0	38	covered
+spec	2.8.2	The artifact interface is a semantic requirement	2	3	42	1	0	2	0	39	covered
 spec	2.8.3	Transitive dependencies and cross-artifact type identity	0	4	38	0	0	10	0	28	covered
 spec	2.8.4	Program assembly: artifact kind, entry point, one copy per process	2	2	3	0	0	0	0	3	covered
 spec	2.8.5	Non-goals of this section	0	0	0	0	0	0	0	0	n/a
@@ -89,7 +89,7 @@ spec	10.5	Restrictions	7	3	21	5	0	13	0	3	covered
 spec	10.6	Case matching	0	1	1	0	0	0	0	1	covered
 spec	11	Classes and Interfaces	0	0	0	0	0	0	0	0	n/a
 spec	11.1	Class declaration	2	0	15	1	0	2	0	12	covered
-spec	11.2	Interface declaration	10	2	151	17	0	58	0	76	covered
+spec	11.2	Interface declaration	10	2	157	17	0	61	0	79	covered
 spec	11.3	Member body	2	2	11	5	0	6	0	0	covered
 spec	11.4	Block endings	0	0	0	0	0	0	0	0	n/a
 spec	11.5	Modifier order	1	1	8	2	0	6	0	0	covered
@@ -97,7 +97,7 @@ spec	11.6	Nested types	3	1	29	6	0	9	0	14	covered
 spec	11.7	Static classes	11	2	22	2	0	13	0	7	covered
 spec	11.8	Static interface members	5	1	9	1	0	5	0	3	covered
 spec	12	Inheritance and Dispatch	0	0	0	0	0	0	0	0	n/a
-spec	12.1	Members are non-virtual by default	13	2	92	5	0	32	0	55	covered
+spec	12.1	Members are non-virtual by default	13	2	109	5	0	45	0	59	covered
 spec	12.2	Hiding is not allowed	3	3	11	2	0	5	0	4	covered
 spec	12.3	base.Member	1	1	4	0	0	1	0	3	covered
 spec	12.4	Sealing	3	1	9	2	0	4	0	3	covered
@@ -117,7 +117,7 @@ spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
 spec	13.7	Visibility and inheritance	5	0	7	3	0	3	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	107	1	0	19	0	87	covered
-spec	14.2	Constraints	20	15	532	44	0	237	0	251	covered
+spec	14.2	Constraints	20	15	543	44	0	240	0	259	covered
 spec	14.3	Variance	0	0	0	0	0	0	0	0	n/a
 spec	14.4	owned and generic type arguments	2	2	10	4	0	6	0	0	covered
 spec	14.5	Type-argument inference for generic methods	11	2	180	0	0	73	0	107	covered
@@ -264,7 +264,7 @@ spec	30.10	Standard library task helpers	11	0	25	1	0	7	0	17	covered
 spec	30.11	TaskCompletionSource<T> and OwningTaskCompletionSource<T>	8	0	26	0	0	14	0	12	covered
 spec	30.12	Thread synchronization	8	1	14	3	0	6	0	5	covered
 spec	30.13	Runtime model	2	0	7	0	0	0	0	7	covered
-spec	30.14	Multiple domains and sendable types	11	1	64	10	0	20	0	34	covered
+spec	30.14	Multiple domains and sendable types	11	1	66	10	0	21	0	35	covered
 spec	30.15	Channels	5	0	27	0	0	1	0	26	covered
 spec	31	Exception Handling	0	0	0	0	0	0	0	0	n/a
 spec	31.1	Throwing	8	1	58	1	0	33	0	24	covered
@@ -379,7 +379,7 @@ stdlib	3.1	StringBuilder	2	0	34	0	0	14	0	20	covered
 stdlib	3.2	Encoding	7	0	23	0	0	2	0	21	covered
 stdlib	3.3	ReadOnlyStringSpan	3	0	17	0	0	0	0	17	covered
 stdlib	3.4	ReadOnlyAsciiByteSpan (retired)	0	0	0	0	0	0	0	0	n/a
-stdlib	4	System.Collections.Generic (auto-imported)	1	0	4	0	0	1	0	3	covered
+stdlib	4	System.Collections.Generic (auto-imported)	1	0	10	0	0	3	0	7	covered
 stdlib	4.1	Borrowing collection interfaces	0	0	23	0	0	6	0	17	covered
 stdlib	4.2	Owning collection interfaces	1	0	8	2	0	4	0	2	covered
 stdlib	4.3	How the borrowing and owning hierarchies relate	3	0	7	1	0	2	0	4	covered
@@ -398,7 +398,7 @@ stdlib	4.15	ArraySpan<T>, ReadOnlyArraySpan<T>	8	0	8	0	0	4	0	4	covered
 stdlib	4.16	IReadOnlySpan<TElement> (retired)	0	0	3	0	0	1	0	2	covered
 stdlib	4.17	SortedDictionary<K, V>	4	0	19	0	0	0	0	19	covered
 stdlib	4.18	SortedSet<T>	1	0	15	0	0	0	0	15	covered
-stdlib	4.19	FrozenArray<T>	3	0	47	1	0	18	0	28	covered
+stdlib	4.19	FrozenArray<T>	3	0	51	1	0	19	0	31	covered
 stdlib	4.20	Counter<K>	0	0	11	1	0	1	0	9	covered
 stdlib	4.21	OwningSlotMap<T> and SlotHandle	3	0	11	0	1	2	0	8	covered
 stdlib	5	System.Collections.Linq (auto-imported)	15	0	263	0	0	28	0	235	covered
@@ -417,10 +417,10 @@ stdlib	6.10	TaskScope (#808)	10	0	15	3	0	7	0	5	covered
 stdlib	6.11	Locked<T> and RwLocked<T>	5	0	10	1	1	3	0	5	covered
 stdlib	6.12	Parallel	2	0	7	0	0	1	0	6	covered
 stdlib	7	System.IO	0	0	0	0	0	0	0	0	n/a
-stdlib	7.1	Stream	2	0	17	1	0	4	0	12	covered
+stdlib	7.1	Stream	2	0	19	1	0	6	0	12	covered
 stdlib	7.2	FileStream	2	0	2	1	0	1	0	0	covered
 stdlib	7.3	File	4	0	2	1	0	0	0	1	covered
-stdlib	7.4	TextReader, TextWriter, Directory, Path	1	0	27	2	0	1	0	24	covered
+stdlib	7.4	TextReader, TextWriter, Directory, Path	1	0	28	2	0	2	0	24	covered
 stdlib	7.5	IO exception types	0	0	4	1	0	1	0	2	covered
 stdlib	8	System.Diagnostics	0	0	0	0	0	0	0	0	n/a
 stdlib	8.1	Stopwatch	0	0	3	0	0	0	0	3	covered
