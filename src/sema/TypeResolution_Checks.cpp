@@ -6637,44 +6637,6 @@ void Resolver::checkOwningElementInstantiations() {
     }
 }
 
-// stdlib §4.19 / spec §3.6 rule 2 (#9238) — Pass 2 for the `FrozenArray<T>`
-// element-type restriction.
-//
-// §4.19 restricts the element type T to "sendable value types and `string`",
-// "checked at instantiation per language spec §3.6". At a DECLARATION site
-// the element type may be, or contain, a generic parameter of the enclosing
-// type (`FrozenArray<T>` inside `class Box<T>`): no concrete element type is
-// known there, so the recorder (recordFrozenArrayElementSite) stores the
-// site and this pass re-checks the concrete binding at each instantiation of
-// the enclosing type — the same two-pass shape as
-// checkOwningElementInstantiations above, and the same §3.6 rule 2 rule
-// ("the property is evaluated at each instantiation, after substituting the
-// type arguments").
-//
-// The predicate is the SAME one the declaration-site check reads
-// (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
-// sites cannot give different answers for the same element type.
-void Resolver::checkFrozenArrayElementInstantiations() {
-    // One diagnostic per instantiation site: §3.6 rule 2 puts it at the
-    // instantiation that made the binding concrete.
-    std::set<const void*> reported;
-    for (const FrozenArrayElementSite& s : frozenArrayElementSites_) {
-        if (!s.enclosingType) continue;
-        for (const GenericInstantiation& inst : instantiations_) {
-            if (inst.type != s.enclosingType) continue;
-            // An argument that failed to resolve, or an element this
-            // instantiation does not bind, answers Undecided.
-            if (frozenArrayElementVerdict(
-                    typeAtInstantiation(s.element, s.enclosingType,
-                                        inst.argRefs, ctx_),
-                    ctx_) != FrozenArrayElement::Ineligible)
-                continue;
-            if (!reported.insert(inst.siteKey).second) continue;
-            reportFrozenArrayElementRejected(ctx_, inst.loc);
-        }
-    }
-}
-
 // fix #2911 + fix #2962 — §17.4 / §3.6 rule 2 (v0.241). Pass 2 for the
 // degenerate-`as`-target rule at a TYPE-level generic parameter; the shape is
 // checkOwningElementInstantiations above, minus its chained-binding worklist

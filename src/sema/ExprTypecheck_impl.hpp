@@ -2299,6 +2299,12 @@ private:
         // method / class), stamped at record time.
         const ast::MethodDecl* inMethod = nullptr;
         const TypeSymbol* inType = nullptr;
+        // fix #10893 (§26.4 / §3.6 rule 2, v0.376): the GENERIC EXTENSION
+        // BLOCK the site sits in (null outside one). §26.4: the block's
+        // parameters "count, for this rule, as parameters of each of its
+        // members", so a parameter the substituted element still names is
+        // bound by the MEMBER.
+        const ast::ExtensionDecl* extDecl = nullptr;
     };
     std::vector<DefaultTypeParamUse> defaultTypeParamUses_;
     std::vector<GenericInstantiationSite> genericInstantiationSites_;
@@ -2476,9 +2482,10 @@ private:
     // (§19.3 / §12.7 / #5156).
     void checkDeferredRefTypeBindInGenericCaseInstantiations();
 
-    // fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
-    // `FrozenArray<T>` element restriction over a generic METHOD's OWN
-    // parameter.
+    // fix #10004 / #10892 / #10893 / #10894 (stdlib §4.19 / spec §3.6 rule
+    // 2, v0.376): the §4.19 `FrozenArray<T>` element restriction, as ONE
+    // deferred pass over the instantiation sites of a generic TYPE and of a
+    // generic METHOD alike.
     //
     // §4.19 restricts `FrozenArray<T>`'s element type T to "sendable value
     // types and `string`", "checked at instantiation per language spec
@@ -2486,33 +2493,37 @@ private:
     // parameter is checked: "a use of a generic method's own parameter ... is
     // checked at each instantiation of the method, a call at explicit or
     // inferred type arguments or a method-reference formation at its type
-    // arguments (§27.6) among them."
+    // arguments (§27.6) among them." §3.6 rule 2 decides the TYPE's own
+    // parameter the same way: "A use of a generic type's parameter, in any
+    // member body ... is therefore a requirement of the constructed type,
+    // checked at every site that names it whether or not the program reaches
+    // that member".
     //
     // The Resolver sees the DECLARATION (the `FrozenArray<T>` spelling over
-    // the method's own parameter) and PUBLISHES the obligation on the
+    // the declaration's own parameter) and PUBLISHES the obligation on the
     // SemaContext (`noteFrozenArrayElement`, keyed on the declaring
-    // ast::MethodDecl); only this pass sees the call sites and their type
-    // arguments, so this pass discharges it — the same two-pass split the
-    // §17.11 `default(T)` obligation uses (`noteUnconstrainedDefaultParam`).
+    // ast::MethodDecl or on the declaring type); only this pass sees the
+    // instantiation sites and their type arguments, so this pass discharges
+    // it — the same two-pass split the §17.11 `default(T)` obligation uses
+    // (`noteUnconstrainedDefaultParam`).
     //
-    // The join walks `genericInstantiationSites_` — the same site set the
-    // §17.11 / §17.4 / §12.7 / §19.3 joins read — and re-runs the SAME
-    // predicate the declaration-site check reads (`frozenArrayElementVerdict`,
-    // sema/FrozenArrayElement.hpp), so the two sites cannot give different
-    // answers for the same element type.
+    // The join re-runs the SAME predicate the declaration-site check reads
+    // (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
+    // sites cannot give different answers for the same element type.
     void checkDeferredFrozenArrayElementInstantiations();
 
-    // fix #10004 (§3.6 rule 2, v0.363): the §4.19 obligations by owner, the
-    // ones the Resolver published and the DERIVED ones.
+    // fix #10004 / #10892 / #10893 / #10894 (§3.6 rule 2, v0.376): the §4.19
+    // element OBLIGATION — "the element type must be a sendable value type or
+    // `string` at every instantiation that binds the parameter it names".
     //
     // §3.6 rule 2 (v0.363): "a requirement reaches a declaration through a
     // substitution the same way: where a user declaration forms an
-    // instantiation at a type argument that is or contains a type parameter
-    // in scope — ... a call `Eq<U>(a, b)` in the body of `F<U>` — a
+    // instantiation at a type argument that is or contains a type parameter in
+    // scope — ... a call `Eq<U>(a, b)` in the body of `F<U>` — a
     // requirement of that instantiation ... is decided not at that site but at
     // the instantiations the declaration's own instantiations form by
     // substitution ... `F<R>` at each call where `Eq<R>` would be, THROUGH ANY
-    // CHAIN OF SUCH DECLARATIONS".
+    // CHAIN of such declarations".
     //
     // So a generic METHOD `F<T>` whose body calls `Eq<T>(...)` carries `Eq`'s
     // §4.19 obligation on its own `T`, and the rejection lands at `F`'s call
@@ -2521,22 +2532,70 @@ private:
     // (#9979), which does the same walk for the §9.5/§17.4/§12.7
     // obligations.
     //
-    // Keyed on the owner (the ast::MethodDecl whose body carries the
-    // obligation); an obligation is the element type in the owner's own
-    // parameters — `T`, or a type that contains it (`Box<T>`, #9982).
-    std::unordered_map<const void*, std::vector<const TypeRef*>>
-        frozenArrayElementObligations_;
+    // The scope is the set of parameters in scope where the element was
+    // written, each with the owner that binds it: the chain's remaining
+    // links. It is what names the owner of a parameter the substituted
+    // element still names when the instantiation site's own scope does not
+    // bind it (the class-and-method parameters together — #10892's third
+    // shape).
+    struct FrozenArrayElementUse {
+        const void* owner = nullptr;
+        const TypeRef* element = nullptr;
+        std::vector<FrozenArrayScopeParam> scope;
+    };
+    // The obligations, the published ones and the DERIVED ones.
+    std::vector<FrozenArrayElementUse> frozenArrayElementUses_;
+    // One instantiation of a generic declaration: its type arguments, bound at
+    // one site.
+    struct FrozenArraySite {
+        const void* owner = nullptr;
+        std::unordered_map<std::string_view, TypeRef*> args;
+        SourceLocation loc;
+        // The declaration the site sits in: the chain's next link.
+        const ast::MethodDecl* inMethod = nullptr;
+        const TypeSymbol* inType = nullptr;
+        // The GENERIC EXTENSION BLOCK the site sits in (§26.4: "a generic
+        // extension block's parameters count, for this rule, as parameters of
+        // each of its members"), null outside one. The block's parameters are
+        // the MEMBER's parameters, so a parameter the substituted element
+        // still names is bound by the member — the chain's next link.
+        const ast::ExtensionDecl* extDecl = nullptr;
+    };
+    std::vector<FrozenArraySite> frozenArraySites_;
     // The §3.6-rule-2 chain walk for the §4.19 obligation.
     void propagateFrozenArrayElementChains();
-    // One instantiation of a generic declaration: its
-    // `genericInstantiationSites_` rows, one per type parameter, joined.
-    struct JoinedInstantiation {
-        const GenericInstantiationSite* site = nullptr;
-        std::unordered_map<std::string_view, TypeRef*> typeArgs;
-    };
-    // The instantiations of the declarations that carry a §4.19 obligation, in
-    // the order their sites were recorded.
-    std::vector<JoinedInstantiation> frozenArrayElementInstantiations() const;
+    // The instantiation sites of the declarations that carry a §4.19
+    // obligation: the generic METHOD's call sites (from
+    // `genericInstantiationSites_`), the generic TYPE's instantiation sites
+    // (from the table the Resolver publishes) and the generic EXTENSION
+    // MEMBER's call sites (the block's parameters are bound by the RECEIVER,
+    // so the call is the site that binds them — §26.4).
+    void buildFrozenArraySites();
+    // fix #10893 (§26.4 / §3.6 rule 2, v0.376): the EXTENSION MEMBER's call
+    // sites — the block's parameters are bound by the RECEIVER, so the
+    // member's call is the instantiation that binds them (§26.4: "checked at
+    // each call of the member at the block arguments the receiver binds").
+    //
+    // The sites are kept in their OWN list, not in `genericInstantiationSites_`:
+    // that list feeds the §17.11 / §12.7 / §19.3 joins, and a row added for
+    // the §4.19 rule alone would change what those joins decide.
+    std::vector<FrozenArraySite> frozenArrayExtensionSites_;
+    void recordFrozenArrayExtensionSite(
+        const MethodSymbol* ms, const ast::MemberAccessExpr& ma,
+        const std::vector<std::pair<std::string, TypeRef*>>* binding,
+        SourceLocation loc);
+    // fix #10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376): publish the §4.19
+    // element obligation for an INFERRED element — `FrozenArray.From(a)`,
+    // whose element type is inferred from the source array's element type.
+    //
+    // §4.19 restricts `FrozenArray<T>`'s element type T to "sendable value
+    // types and `string`", "checked at instantiation per language spec §3.6".
+    // The bare factory form instantiates `FrozenArray<T>` with T INFERRED
+    // from the source array's element type, so the inferred T is the element
+    // type this instantiation names — and when that T is a type parameter,
+    // the obligation is the DECLARATION's (§3.6 rule 2), discharged at the
+    // declaration's instantiations.
+    void noteFrozenArrayElementUse(const TypeRef* element);
 
     // fix #5146 (§12.7/§8.6, v0.309): the generic-carrier half of "Value-typed
     // operands". `v: T` tested with `as` against a CONCRETE REFERENCE target

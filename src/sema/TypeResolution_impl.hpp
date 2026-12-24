@@ -922,23 +922,20 @@ private:
     // at the instantiation site per §3.6 rule 2.
     void checkOwningElementInstantiations();
 
-    // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the recorder and the Pass 2
-    // for the `FrozenArray<T>` element-type restriction.
+    // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the recorder for the
+    // `FrozenArray<T>` element-type restriction.
     //
     // `recordFrozenArrayElementSite` is called by the two spellings that can
     // name `FrozenArray<T>` over an element still open at the declaration (the
     // TYPE position in resolveNamed and the factory-call position in
-    // resolveTypesInExpr's IdentifierExpr arm). It records the element with the
-    // declarations whose instantiations may decide it: the enclosing generic
-    // TYPE here, the enclosing generic METHOD on the SemaContext, for the
-    // ExprTC pass (#10004).
-    //
-    // `checkFrozenArrayElementInstantiations` is the Pass 2: it walks the
-    // recorded instantiations of the enclosing generic type, re-runs the
-    // SAME predicate on the element at each, and reports at the
-    // instantiation site (§3.6 rule 2).
+    // resolveTypesInExpr's IdentifierExpr arm). It PUBLISHES the element with
+    // the declarations whose instantiations may decide it — the enclosing
+    // generic TYPE, the enclosing generic METHOD and a generic extension
+    // block's parameters (§26.4) — on the SemaContext, for the ONE ExprTC
+    // pass that discharges it (fix #10892/#10893/#10894: the Resolver's own
+    // Pass 2 is gone, and the ExprTC pass reads the generic type's
+    // instantiation sites from the table the Resolver publishes).
     void recordFrozenArrayElementSite(const TypeRef* el);
-    void checkFrozenArrayElementInstantiations();
 
     // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the FACTORY-CALL position of
     // the `FrozenArray<T>` element-type restriction.
@@ -2118,6 +2115,12 @@ private:
     // Null outside a method/operator signature; an operator declares no generic
     // parameters, so the OperatorDecl branch nulls it as well.
     const std::vector<ast::GenericParam>* currentMethodGenericParams_ = nullptr;
+
+    // fix #10893 (§26.4 / §3.6 rule 2, v0.376): the EXTENSION DECLARATION
+    // being resolved (null outside one). The §4.19 element chain reads the
+    // block's parameter names from it — §26.4: the block's parameters
+    // "count, for this rule, as parameters of each of its members".
+    const ast::ExtensionDecl* currentExtensionDecl_ = nullptr;
     // fix #6968 (§21.10, §11.6, v0.340): the generic parameters of the TYPE
     // declaration whose body resolveTypeDecl is walking (null in a local
     // type's own walk, which declares none).
@@ -2305,6 +2308,17 @@ private:
         // the method's `U` against Outer's, the same misattribution the
         // recorder guards against at TypeResolution_Names.cpp.
         const std::vector<ast::GenericParam>* methodGenericParams = nullptr;
+        // fix #10892 (stdlib §4.19 / spec §3.6 rule 2, v0.376): the METHOD
+        // the site sits in. The §4.19 element chain re-keys an obligation to
+        // the method that binds the parameter the substituted element still
+        // names.
+        const ast::MethodDecl* enclosingMethod = nullptr;
+        // fix #10893 (stdlib §4.19 / spec §3.6 rule 2 / §26.4, v0.376): the
+        // GENERIC EXTENSION BLOCK the site sits in. §26.4: the block's
+        // parameters "count, for this rule, as parameters of each of its
+        // members", so a parameter the substituted element still names is
+        // bound by the MEMBER.
+        const ast::ExtensionDecl* extDecl = nullptr;
     };
     std::vector<GenericInstantiation> instantiations_;
 
@@ -2427,21 +2441,12 @@ private:
     };
     std::vector<OwningElementSite> owningElementSites_;
 
-    // stdlib §4.19 / spec §3.6 rule 2 (#9238) — the `FrozenArray<T>`
-    // element-type restriction's DEFERRED half. §4.19 restricts the element
-    // type T to "sendable value types and `string`", checked "at
-    // instantiation"; the declaration-site check admits an element that is or
-    // contains a generic parameter (`FrozenArray<T>` inside `class Box<T>`)
-    // because no concrete element type is known there, and this table re-checks
-    // the element at each instantiation of the enclosing type — the same
-    // two-pass shape as OwningElementSite / checkOwningElementInstantiations
-    // above (§3.6 rule 2: "the property is evaluated at each instantiation,
-    // after substituting the type arguments").
-    struct FrozenArrayElementSite {
-        const TypeRef* element = nullptr;     // as written: `T`, `Box<T>`
-        TypeSymbol* enclosingType = nullptr;  // the generic body it sits in
-    };
-    std::vector<FrozenArrayElementSite> frozenArrayElementSites_;
+    // fix #10892 (stdlib §4.19 / spec §3.6 rule 2, v0.376): the §4.19
+    // `FrozenArray<T>` element-type restriction's DEFERRED half now lives in
+    // ONE place — the ExprTC pass that discharges it — so the Resolver keeps
+    // no table of its own. The obligation is PUBLISHED on the SemaContext
+    // (`noteFrozenArrayElement`), keyed on the declaring method or on the
+    // declaring type, and the ExprTC pass reads it there.
 
     // §15.1.1 / §3.6 rule 2 (fix #4678): one `[N owned]T` inline-array
     // annotation whose element T is a bare generic parameter of the ENCLOSING

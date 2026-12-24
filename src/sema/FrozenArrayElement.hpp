@@ -31,11 +31,16 @@
 // caller decides that for itself, because only the caller knows the scope
 // (the resolver) or the resolved symbol (the expression checker).
 
+#include <functional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #include "ast/Node.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/Sendability.hpp"
+#include "sema/SubstArgs.hpp"
 #include "sema/TypeRef.hpp"
 
 namespace bezel::sema {
@@ -150,6 +155,146 @@ inline FrozenArrayElement frozenArrayElementVerdict(const TypeRef* el,
     }
     }
     return FrozenArrayElement::Undecided;
+}
+
+// fix #10892 / #10893 / #10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376):
+// does `element` name the type parameter `name`?
+//
+// §3.6 rule 2's chain asks WHICH parameter the substituted element still
+// names — the parameter whose owner the chain's next link is. The answer is
+// read by substituting `name` with a concrete type and asking whether the
+// substitution took: `substituteGenericArgs` returns its argument UNCHANGED
+// (pointer equality) when no substitution applies, which is its documented
+// "nothing changed" signal. The ONE walker (sema/SubstArgs.hpp) answers for
+// every shape, so no second walker is introduced here.
+inline bool frozenArrayElementNamesParam(SemaContext& ctx,
+                                          const TypeRef* element,
+                                          std::string_view name) {
+    if (!element || name.empty()) return false;
+    TypeRef* probe = ctx.makeTypeRef();
+    probe->kind = TypeRef::Kind::Primitive;
+    probe->primitive = PrimitiveType::Int;
+    std::unordered_map<std::string_view, TypeRef*> subst;
+    subst.emplace(name, probe);
+    const TypeRef* substituted = substituteGenericArgs(
+        const_cast<TypeRef*>(element),
+        SubstArgs{ctx, subst, {},
+                  /*validateNestedInlineArrays=*/false,
+                  /*aliasChainParams=*/true});
+    return substituted != element;
+}
+
+// fix #10893 (stdlib §4.19 / spec §3.6 rule 2 / §26.4, v0.376): the type
+// parameters a generic extension block's HEAD binds.
+//
+// §26.4 (v0.303): "each bare single-segment non-nullable identifier
+// introduces a fresh block-level type parameter — always", in an ARGUMENT
+// position of the block's head, at any depth through generic arguments. The
+// rule itself lives in ONE place (`Resolver::bindExtensionTargetTypeParams`,
+// which binds the names into the block's scope); this mirrors it for the
+// readers that need the NAMES without the scope — the §4.19 element chain,
+// which must know which parameters an extension block's members bind.
+inline std::vector<std::string>
+frozenArrayExtensionParamNames(const ast::ExtensionDecl* ext) {
+    std::vector<std::string> out;
+    if (!ext || !ext->targetType) return out;
+    std::function<void(const ast::Type&)> collect = [&](const ast::Type& t) {
+        for (const auto& ga : t.genericArgs) {
+            if (!ga) continue;
+            if (ga->kind != ast::TypeKind::Named || !ga->name ||
+                ga->name->parts.size() != 1 || ga->nullable)
+                continue;
+            if (!ga->genericArgs.empty()) {
+                collect(*ga);
+                continue;
+            }
+            out.push_back(std::string(ga->name->parts[0]));
+        }
+    };
+    collect(*ext->targetType);
+    return out;
+}
+
+// fix #10892 / #10893 / #10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376):
+// the parameters in scope where a §4.19 element type was written, innermost
+// first — the chain's remaining links (§3.6 rule 2's "through any chain of
+// such declarations").
+//
+// The list is what names the OWNER of a parameter the substituted element
+// still names when the instantiation site's own scope does not bind it (the
+// class-and-method parameters together — #10892's third shape).
+//
+// §26.4 (v0.303) puts a generic EXTENSION BLOCK's parameters in the same
+// list: they "count, for this rule, as parameters of each of its members",
+// so a parameter the element names under the block is bound by the MEMBER —
+// and the MEMBER is the owner the chain's next link names (the review of
+// cbfde4b60: without the block's parameters in the scope, an element naming
+// one had no owner to walk to, and the requirement was lost).
+inline std::vector<FrozenArrayScopeParam> frozenArrayElementScope(
+    const ast::MethodDecl* method, const TypeSymbol* type,
+    const ast::ExtensionDecl* ext) {
+    std::vector<FrozenArrayScopeParam> scope;
+    if (method)
+        for (const ast::GenericParam& gp : method->genericParams)
+            scope.push_back({method, std::string(gp.name)});
+    // The block's parameters, owned by the MEMBER (§26.4).
+    if (method && ext)
+        for (const std::string& nm : frozenArrayExtensionParamNames(ext))
+            scope.push_back({method, nm});
+    if (type)
+        for (const Symbol* gp : type->genericParams)
+            if (gp)
+                scope.push_back({typeParamOwnerKey(type),
+                                 std::string(gp->name)});
+    return scope;
+}
+
+// fix #10892 / #10893 / #10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376):
+// the INNERMOST declaration that binds a parameter the element names — the
+// declaration the §4.19 obligation belongs to.
+//
+// §3.6 rule 2's chain walks OUTWARD from there ("`F<R>` at each call where
+// `Eq<R>` would be, through any chain of such declarations"), so the
+// rejection lands at the OUTER instantiation. Publishing the obligation on
+// two owners at once would run two chains in OPPOSITE directions — the
+// method's chain walks out to the type, the type's chain walks back in to
+// the method — and the same requirement would be reported TWICE, at two
+// different sites.
+//
+// The three sources, in the order §2.7's name resolution reads them:
+//
+//   1. the METHOD's own parameter (§3.6 rule 2: "a use of a generic method's
+//      own parameter ... is checked at each instantiation of the method");
+//   2. a GENERIC EXTENSION BLOCK's parameter, which "count[s], for this rule,
+//      as parameters of each of its members" (§26.4) — so the obligation is
+//      the MEMBER's;
+//   3. the TYPE's own parameter (§3.6 rule 2: "A use of a generic type's
+//      parameter, in any member body ... is therefore a requirement of the
+//      constructed type").
+//
+// ONE definition, so the two publishers — the Resolver (which sees the
+// DECLARATION) and the ExprTC (which sees the INFERRED factory element) —
+// cannot drift on which declaration an obligation belongs to.
+inline const void* frozenArrayElementOwner(
+    SemaContext& ctx, const TypeRef* element, const ast::MethodDecl* method,
+    const TypeSymbol* type, const ast::ExtensionDecl* ext,
+    bool* ownerIsType) {
+    if (ownerIsType) *ownerIsType = false;
+    if (method)
+        for (const ast::GenericParam& gp : method->genericParams)
+            if (frozenArrayElementNamesParam(ctx, element, gp.name))
+                return method;
+    if (method && ext)
+        for (const std::string& nm : frozenArrayExtensionParamNames(ext))
+            if (frozenArrayElementNamesParam(ctx, element, nm))
+                return method;
+    if (type)
+        for (const Symbol* gp : type->genericParams)
+            if (gp && frozenArrayElementNamesParam(ctx, element, gp->name)) {
+                if (ownerIsType) *ownerIsType = true;
+                return typeParamOwnerKey(type);
+            }
+    return nullptr;
 }
 
 }  // namespace bezel::sema

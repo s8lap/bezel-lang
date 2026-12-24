@@ -27,6 +27,7 @@
 #include "common/OwnershipFacts.hpp"  // §35.4/§35.5 (#2208): substitutedChoicePayloadType
 #include "sema/ConstFold.hpp"
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
+#include "sema/TypeInstantiationSites.hpp"  // fix #10892: the generic TYPE's instantiation sites, published by the Resolver (§14.1 / §3.6 rule 2)
 #include "sema/TypeSpelling.hpp"    // spellTypeRefWithArgs: the one speller of a resolved type
 #include "sema/Sendability.hpp"     // isLendingReferenceType — §27.1.1's mint/lend boundary
 #include "sema/SpanFamily.hpp"      // fix #9272: isSpanFamilyHead — the §3.3 / §4.14 / §4.15 span-view heads (§9.1 / §9.4)
@@ -485,9 +486,7 @@ void ExprTC::run(const ast::SourceFile& src) {
 // the key ModuleLoader publishes the imported class's §17.11 obligation on
 // (`SemaContext::setImportedUnconstrainedDefaultParams`).
 const void* ExprTC::classParamOwner(const TypeSymbol* ts) const {
-    if (!ts) return nullptr;
-    return ts->decl ? static_cast<const void*>(ts->decl)
-                    : static_cast<const void*>(ts);
+    return typeParamOwnerKey(ts);
 }
 
 // fix #7094 (§17.11 / §2.8.2 clause 2, v0.343): record the §17.11
@@ -772,6 +771,13 @@ void ExprTC::recordGenericInstantiationSite(const void* owner,
                                   std::move(argName), loc};
     site.inMethod = currentMethodDecl_;
     site.inType = currentType_;
+    // fix #10893 (§26.4 / §3.6 rule 2, v0.376): the GENERIC EXTENSION BLOCK
+    // the site sits in — §26.4: the block's parameters "count, for this
+    // rule, as parameters of each of its members", so a parameter the
+    // substituted element still names is bound by the MEMBER.
+    if (currentExtension_)
+        site.extDecl = dynamic_cast<const ast::ExtensionDecl*>(
+            currentExtension_->decl);
     genericInstantiationSites_.push_back(std::move(site));
 }
 
@@ -1310,121 +1316,398 @@ void ExprTC::checkDeferredRefTypeBindInGenericCaseInstantiations() {
     }
 }
 
-// fix #10004, #9982 (§4.19 / §3.6 rule 2): see the declaration in
-// ExprTypecheck_impl.hpp.
-std::vector<ExprTC::JoinedInstantiation>
-ExprTC::frozenArrayElementInstantiations() const {
-    std::vector<JoinedInstantiation> out;
-    // The open instantiation of each owner: a parameter it already binds, or
-    // another position, starts the next one.
-    std::unordered_map<const void*, std::size_t> open;
-    for (const GenericInstantiationSite& site : genericInstantiationSites_) {
-        if (!frozenArrayElementObligations_.count(site.owner)) continue;
-        auto it = open.find(site.owner);
-        if (it != open.end()) {
-            JoinedInstantiation& cur = out[it->second];
-            if (cur.site->loc.line == site.loc.line &&
-                cur.site->loc.column == site.loc.column &&
-                cur.typeArgs.emplace(site.param, site.arg).second)
-                continue;
-        }
-        open[site.owner] = out.size();
-        out.push_back({&site, {{site.param, site.arg}}});
+// fix #10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376): publish the §4.19
+// element obligation for an INFERRED element.
+//
+// §4.19 restricts `FrozenArray<T>`'s element type T to "sendable value types
+// and `string`", "checked at instantiation per language spec §3.6". The bare
+// factory form instantiates `FrozenArray<T>` with T INFERRED from the source
+// array's element type, so the inferred T is the element type this
+// instantiation names — and when that T is a type parameter, the obligation
+// is the DECLARATION's (§3.6 rule 2), discharged at the declaration's
+// instantiations.
+//
+// The scope is the parameters in scope where the element was written, each
+// with the owner that binds it — the chain's remaining links (§3.6 rule 2's
+// "through any chain of such declarations").
+void ExprTC::noteFrozenArrayElementUse(const TypeRef* element) {
+    if (!element) return;
+    // The scope is the parameters in scope where the element was written, each
+    // with the owner that binds it — the chain's remaining links (§3.6 rule 2's
+    // "through any chain of such declarations").
+    const ast::ExtensionDecl* ext =
+        currentExtension_
+            ? dynamic_cast<const ast::ExtensionDecl*>(currentExtension_->decl)
+            : nullptr;
+    std::vector<FrozenArrayScopeParam> scope =
+        frozenArrayElementScope(currentMethodDecl_, currentType_, ext);
+    // The OWNER is the INNERMOST declaration that binds a parameter the
+    // element names — the rule is `frozenArrayElementOwner` (the ONE place),
+    // the same one the Resolver's recorder applies.
+    bool ownerIsType = false;
+    const void* owner = frozenArrayElementOwner(
+        ctx_, element, currentMethodDecl_, currentType_, ext, &ownerIsType);
+    if (!owner) return;
+    // One obligation per (owner, element): the bare factory form is typed
+    // more than once (the overload resolution asks twice), and one use is
+    // one obligation.
+    for (const auto& [o, uses] : ctx_.frozenArrayElementsByOwner()) {
+        if (o != owner) continue;
+        for (const auto& u : uses)
+            if (Resolver::typeRefEqualSameScope(u.element, element)) return;
     }
-    return out;
+    ctx_.noteFrozenArrayElement(owner, element, ownerIsType, std::move(scope));
 }
 
-// fix #10004 (§4.19 / §3.6 rule 2, v0.363): the chain walk for the §4.19
-// `FrozenArray<T>` element restriction — the FrozenArray sibling of
-// `propagateTypeParamChains` (#9979).
+// fix #10893 (stdlib §4.19 / spec §3.6 rule 2 / §26.4, v0.376): record the
+// §4.19 element site's EXTENSION MEMBER call.
+//
+// §26.4 (v0.303): a generic extension block's parameters "count, for this
+// rule, as parameters of each of its members", and the §3.6-rule-2 check
+// happens "at each call of the member at the block arguments the receiver
+// binds". So the MEMBER'S CALL is the instantiation site, and the type
+// argument of that instantiation is the RECEIVER's binding of the block's
+// parameters.
+//
+// The site is kept in its OWN list, not in `genericInstantiationSites_`:
+// that list feeds the §17.11 / §12.7 / §19.3 joins, and a row added for the
+// §4.19 rule alone would change what those joins decide.
+void ExprTC::recordFrozenArrayExtensionSite(
+    const MethodSymbol* ms, const ast::MemberAccessExpr& ma,
+    const std::vector<std::pair<std::string, TypeRef*>>* binding,
+    SourceLocation loc) {
+    if (!ms || !ms->decl || !ms->extensionDecl || !binding ||
+        binding->empty())
+        return;
+    // The member's DECLARATION is the owner key — the same one the Resolver
+    // published the obligation on (`currentMethodDecl_`).
+    FrozenArraySite site;
+    site.owner = ms->decl;
+    site.loc = loc;
+    site.inMethod = currentMethodDecl_;
+    site.inType = currentType_;
+    for (const auto& [nm, ty] : *binding) {
+        if (nm.empty() || !ty) continue;
+        site.args.emplace(nm, ty);
+    }
+    if (site.args.empty()) return;
+    // One site per (member, position): the same call is typed more than once
+    // (the overload resolution asks twice), and one site reports once.
+    for (const FrozenArraySite& s : frozenArrayExtensionSites_)
+        if (s.owner == site.owner && s.loc.line == site.loc.line &&
+            s.loc.column == site.loc.column)
+            return;
+    frozenArrayExtensionSites_.push_back(std::move(site));
+}
+
+// fix #10004 / #10892 / #10893 / #10894 (stdlib §4.19 / spec §3.6 rule 2,
+// v0.376): the §4.19 `FrozenArray<T>` element restriction, as ONE deferred
+// pass over the instantiation sites of a generic TYPE and of a generic METHOD
+// alike. See the declaration in ExprTypecheck_impl.hpp.
+//
+// THE SITES. A generic METHOD is instantiated at a CALL (or a method
+// reference); a generic TYPE at every site that names it (§14.1); a generic
+// EXTENSION MEMBER at each of its calls (§26.4). The method's call sites are
+// in `genericInstantiationSites_` — the same site set the §17.11 / §17.4 /
+// §12.7 / §19.3 joins read — the type's are in the table the Resolver
+// publishes (`TypeInstantiationSites.hpp`), which is COMPLETE: it carries
+// every site that names a generic type, the base clause and the alias body
+// included, and the extension member's are the ones recorded above.
+void ExprTC::buildFrozenArraySites() {
+    // The generic TYPE's instantiation sites: the table the Resolver
+    // publishes — the COMPLETE set (the base clause and the alias body
+    // included), read WITHOUT taking it (the ownership pass takes it).
+    const std::vector<RecordedTypeInstantiation> type_sites =
+        peekTypeInstantiations(ctx_);
+
+    // The owners that are TYPES: every type the published table names, plus
+    // every type a published obligation names. A site of one of them is read
+    // from the published table ALONE, so that one instantiation is never
+    // counted twice (and reported twice).
+    std::unordered_set<const void*> typeOwners;
+    for (const RecordedTypeInstantiation& inst : type_sites)
+        if (inst.type) typeOwners.insert(typeParamOwnerKey(inst.type));
+    for (const auto& [owner, uses] : ctx_.frozenArrayElementsByOwner())
+        for (const auto& u : uses)
+            if (u.ownerIsType) typeOwners.insert(owner);
+
+    // The METHOD's call sites: `genericInstantiationSites_` records one row
+    // per type parameter, so the rows of ONE call are joined into one site.
+    std::map<std::pair<const void*, std::uint64_t>, std::size_t> open;
+    for (const GenericInstantiationSite& site : genericInstantiationSites_) {
+        if (typeOwners.count(site.owner)) continue;
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(site.loc.line) << 32) |
+            static_cast<std::uint64_t>(site.loc.column);
+        auto it = open.find({site.owner, key});
+        if (it != open.end()) {
+            frozenArraySites_[it->second].args.emplace(site.param, site.arg);
+            continue;
+        }
+        open[{site.owner, key}] = frozenArraySites_.size();
+        FrozenArraySite fs;
+        fs.owner = site.owner;
+        fs.args.emplace(site.param, site.arg);
+        fs.loc = site.loc;
+        fs.inMethod = site.inMethod;
+        fs.inType = site.inType;
+        // The GENERIC EXTENSION BLOCK the call sits in: the block's
+        // parameters are the member's (§26.4), so the chain's next link
+        // after a call inside a block is the member.
+        fs.extDecl = site.extDecl;
+        frozenArraySites_.push_back(std::move(fs));
+    }
+
+    // The TYPE's instantiation sites: the published table, one site per
+    // recorded instantiation.
+    for (const RecordedTypeInstantiation& inst : type_sites) {
+        if (!inst.type) continue;
+        FrozenArraySite fs;
+        fs.owner = typeParamOwnerKey(inst.type);
+        fs.loc = inst.loc;
+        fs.inType = inst.enclosingType;
+        fs.inMethod = inst.enclosingMethod;
+        fs.extDecl = inst.extDecl;
+        const TypeSymbol* ts = inst.type;
+        for (std::size_t i = 0; i < ts->genericParams.size(); ++i) {
+            if (!ts->genericParams[i] || i >= inst.argRefs.size()) continue;
+            fs.args.emplace(ts->genericParams[i]->name, inst.argRefs[i]);
+        }
+        frozenArraySites_.push_back(std::move(fs));
+    }
+
+    // The EXTENSION MEMBER's call sites: the block's parameters are bound by
+    // the RECEIVER, so the member's call is the instantiation that binds
+    // them (§26.4).
+    for (const FrozenArraySite& s : frozenArrayExtensionSites_) {
+        FrozenArraySite fs;
+        fs.owner = s.owner;
+        fs.args = s.args;
+        fs.loc = s.loc;
+        fs.inMethod = s.inMethod;
+        fs.inType = s.inType;
+        frozenArraySites_.push_back(std::move(fs));
+    }
+}
+
+// fix #10004 / #10892 / #10893 / #10894 (§4.19 / §3.6 rule 2, v0.376): the
+// §3.6-rule-2 chain walk for the §4.19 obligation.
 //
 // §3.6 rule 2 (v0.363): "a requirement reaches a declaration through a
-// substitution the same way: where a user declaration forms an instantiation
-// at a type argument that is or contains a type parameter in scope — ... a
-// call `Eq<U>(a, b)` in the body of `F<U>` — a requirement of that
-// instantiation ... is decided not at that site but at the instantiations the
-// declaration's own instantiations form by substitution ... `F<R>` at each
-// call where `Eq<R>` would be, through any chain of such declarations, the
-// diagnostic landing at the first site whose argument decides the
-// requirement".
+// substitution the same way: where a user declaration forms an
+// instantiation at a type argument that is or contains a type parameter in
+// scope — ... a call `Eq<U>(a, b)` in the body of `F<U>` — a
+// requirement of that instantiation ... is decided not at that site but at
+// the instantiations the declaration's own instantiations form by
+// substitution ... `F<R>` at each call where `Eq<R>` would be, through any
+// chain of such declarations, the diagnostic landing at the first site whose
+// argument decides the requirement".
 //
 // So a generic METHOD `F<T>` whose body calls `Eq<T>(...)` carries `Eq`'s
-// §4.19 obligation on its own `T`: the rejection lands at `F`'s call sites
-// (the OUTER instantiation), not at the inner call (whose argument is still
-// the bare parameter, undecidable there).
+// §4.19 obligation on its own `T`, and the rejection lands at `F`'s call
+// sites — the OUTER instantiation, the one whose argument decides the
+// requirement. The FrozenArray sibling of `propagateTypeParamChains`
+// (#9979), which does the same walk for the §9.5/§17.4/§12.7 obligations.
+//
+// The chain's NEXT LINK is the declaration that binds the parameter the
+// substituted element still names. Five sources, in this order:
+//
+//   0. the SCOPE the element was WRITTEN in, for a parameter the element
+//      already names and the site does not bind — the parameter is bound by
+//      the declaration whose scope its name was written in, whatever else is
+//      in scope at the site;
+//   1. the METHOD the instantiation site sits in (its own parameter);
+//   2. the GENERIC EXTENSION BLOCK the site sits in (§26.4: the block's
+//      parameters "count, for this rule, as parameters of each of its
+//      members", so the binding declaration is the MEMBER);
+//   3. the TYPE the instantiation site sits in (its own parameter — §3.6
+//      rule 2: "A use of a generic type's parameter, in any member body ...
+//      is therefore a requirement of the constructed type");
+//   4. the SCOPE the element was written in (the class-and-method
+//      parameters together — #10892's third shape).
 //
 // The element travels as a TYPE: `Eq`'s `Box<T>` at the call `Eq<U>` is
 // `F`'s `Box<U>`, and a bare `T` at `Eq<Box<U>>` is `Box<U>` too (#9982).
 void ExprTC::propagateFrozenArrayElementChains() {
-    frozenArrayElementObligations_ = ctx_.frozenArrayElementsByOwner();
+    // The published obligations become the walk's starting set.
+    for (const auto& [owner, uses] : ctx_.frozenArrayElementsByOwner()) {
+        for (const auto& u : uses) {
+            FrozenArrayElementUse use;
+            use.owner = owner;
+            use.element = u.element;
+            use.scope = u.scope;
+            frozenArrayElementUses_.push_back(std::move(use));
+        }
+    }
+    buildFrozenArraySites();
+    if (frozenArrayElementUses_.empty()) return;
+
     // A declaration that instantiates itself at an ever larger argument
     // (`F<U>` calling `F<Box<U>>`) derives without end; one owner carries at
     // most this many.
     constexpr std::size_t kMaxObligationsPerOwner = 64;
-    bool changed = !frozenArrayElementObligations_.empty();
+    bool changed = true;
     while (changed) {
         changed = false;
-        for (const JoinedInstantiation& inst :
-             frozenArrayElementInstantiations()) {
-            // The chain's link: a generic METHOD whose body forms the
-            // instantiation.
-            const ast::MethodDecl* caller = inst.site->inMethod;
-            if (!caller || caller->genericParams.empty()) continue;
-            // A copy: the caller's list may be the callee's own.
-            const std::vector<const TypeRef*> elements =
-                frozenArrayElementObligations_[inst.site->owner];
-            for (const TypeRef* element : elements) {
+        // The DERIVED obligations are collected OUTSIDE the walk and appended
+        // after it: appending to `frozenArrayElementUses_` while a loop
+        // iterates it invalidates that loop's iterator (MEASURED: a class
+        // with TWO element obligations crashed the compiler — the vector
+        // reallocated under the walk).
+        std::vector<FrozenArrayElementUse> derived_ones;
+        for (const FrozenArraySite& site : frozenArraySites_) {
+            for (std::size_t ui = 0; ui < frozenArrayElementUses_.size(); ++ui) {
+                const FrozenArrayElementUse& u = frozenArrayElementUses_[ui];
+                if (u.owner != site.owner) continue;
+                // The element travels as a TYPE: the site's own arguments
+                // substitute into it.
                 const TypeRef* derived = substituteGenericArgs(
-                    const_cast<TypeRef*>(element),
-                    SubstArgs{ctx_, inst.typeArgs, {},
+                    const_cast<TypeRef*>(u.element),
+                    SubstArgs{ctx_, site.args, {},
                               /*validateNestedInlineArrays=*/false,
                               /*aliasChainParams=*/true});
                 // Decided at this site, which reports it.
                 if (frozenArrayElementVerdict(derived, ctx_) !=
                     FrozenArrayElement::Undecided)
                     continue;
-                auto& v = frozenArrayElementObligations_[caller];
-                if (v.size() >= kMaxObligationsPerOwner ||
-                    std::any_of(v.begin(), v.end(), [&](const TypeRef* e) {
-                        return Resolver::typeRefEqualSameScope(e, derived);
-                    }))
-                    continue;
-                v.push_back(derived);
+                // The chain's next link: the declaration that binds the
+                // parameter the derived element still names.
+                FrozenArrayScopeParam next;
+                bool found = false;
+                auto consider = [&](const void* owner,
+                                    std::string_view name) {
+                    if (found) return;
+                    if (!frozenArrayElementNamesParam(ctx_, derived, name))
+                        return;
+                    next = FrozenArrayScopeParam{owner, std::string(name)};
+                    found = true;
+                };
+                // 0. the parameter the element ALREADY named, under the owner
+                // it was WRITTEN under.
+                //
+                // A parameter is bound by the declaration whose scope its
+                // name was written in — §3.6 rule 2's chain reaches "the
+                // declaration that binds the parameter", and the binding is
+                // the writing, not the spelling. So a same-named parameter of
+                // ANOTHER declaration in scope at the site is a DIFFERENT
+                // parameter: `H<T>.M<U>` called as `H<int>.M<string>()` inside
+                // `O<T>` leaves H's `T`, not O's — and matching it by name
+                // alone moved the requirement to `O<Dog>` and refused a
+                // program the spec admits (the review of cbfde4b60).
+                //
+                // The site does not bind it, or the site's own substitution
+                // would have replaced it and the requirement would already be
+                // decided here.
+                for (const FrozenArrayScopeParam& c : u.scope)
+                    if (!site.args.count(std::string_view(c.name)) &&
+                        frozenArrayElementNamesParam(ctx_, u.element, c.name))
+                        consider(c.owner, c.name);
+                // 1. the METHOD the site sits in.
+                if (site.inMethod)
+                    for (const ast::GenericParam& gp :
+                         site.inMethod->genericParams)
+                        consider(site.inMethod, gp.name);
+                // 2. the GENERIC EXTENSION BLOCK the site sits in: its
+                // parameters are the MEMBER's parameters (§26.4).
+                if (site.extDecl && site.inMethod)
+                    for (const std::string& nm :
+                         frozenArrayExtensionParamNames(site.extDecl))
+                        consider(site.inMethod, nm);
+                // 3. the TYPE the site sits in.
+                if (site.inType)
+                    for (const Symbol* gp : site.inType->genericParams)
+                        if (gp)
+                            consider(typeParamOwnerKey(site.inType), gp->name);
+                // 4. the SCOPE the element was written in.
+                for (const FrozenArrayScopeParam& c : u.scope)
+                    consider(c.owner, c.name);
+                if (!found) continue;
+                // A link BACK to the owner is kept: a declaration that
+                // instantiates itself with its own parameters swapped
+                // (`F<A, B>` calling `F<B, A>`) is a chain like any other
+                // (§3.6 rule 2: "through any chain of such declarations"), and
+                // dropping the link let a requirement through (the review of
+                // cbfde4b60). The duplicate test and the cap below end the
+                // walk: the same owner with the same element is not a new
+                // obligation, and one owner carries at most
+                // `kMaxObligationsPerOwner`.
+                // The derived obligation keeps the scope it was written in,
+                // and the scope AT THE SITE — the parameters in scope where
+                // the instantiation was written — so that a later link can
+                // still name the owner of a parameter the site's own scope
+                // does not bind.
+                FrozenArrayElementUse derived_use;
+                derived_use.owner = next.owner;
+                derived_use.element = derived;
+                derived_use.scope = u.scope;
+                if (site.inMethod)
+                    for (const ast::GenericParam& gp :
+                         site.inMethod->genericParams)
+                        derived_use.scope.push_back(
+                            {site.inMethod, std::string(gp.name)});
+                if (site.extDecl && site.inMethod)
+                    for (const std::string& nm :
+                         frozenArrayExtensionParamNames(site.extDecl))
+                        derived_use.scope.push_back({site.inMethod, nm});
+                if (site.inType)
+                    for (const Symbol* gp : site.inType->genericParams)
+                        if (gp)
+                            derived_use.scope.push_back(
+                                {typeParamOwnerKey(site.inType),
+                                 std::string(gp->name)});
+                bool duplicate = false;
+                for (const FrozenArrayElementUse& e : frozenArrayElementUses_) {
+                    if (e.owner != derived_use.owner) continue;
+                    if (!Resolver::typeRefEqualSameScope(e.element,
+                                                         derived_use.element))
+                        continue;
+                    duplicate = true;
+                    break;
+                }
+                if (duplicate) continue;
+                std::size_t count = 0;
+                for (const FrozenArrayElementUse& e : frozenArrayElementUses_)
+                    if (e.owner == derived_use.owner) ++count;
+                if (count >= kMaxObligationsPerOwner) continue;
+                derived_ones.push_back(std::move(derived_use));
                 changed = true;
             }
         }
+        for (FrozenArrayElementUse& d : derived_ones)
+            frozenArrayElementUses_.push_back(std::move(d));
     }
 }
 
-// fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
-// `FrozenArray<T>` element restriction at a generic METHOD's own parameter.
+// fix #10004 / #10892 / #10893 / #10894 (§4.19 / §3.6 rule 2, v0.376): the
+// §4.19 `FrozenArray<T>` element restriction at each instantiation.
 //
 // §4.19 restricts `FrozenArray<T>`'s element type T to "sendable value types
 // and `string`", "checked at instantiation per language spec §3.6". §3.6
-// rule 2 (v0.363) decides WHERE a generic method's own parameter is checked:
-// "a use of a generic method's own parameter ... is checked at each
+// rule 2 (v0.363) decides WHERE a generic declaration's own parameter is
+// checked: "a use of a generic method's own parameter ... is checked at each
 // instantiation of the method, a call at explicit or inferred type arguments
 // or a method-reference formation at its type arguments (§27.6) among them."
 //
 // The Resolver sees the DECLARATION and publishes the obligation on the
-// SemaContext (`noteFrozenArrayElement`); this pass sees the CALL
-// sites and their type arguments, so this pass discharges it — the same
-// two-pass split the §17.11 `default(T)` obligation uses.
+// SemaContext (`noteFrozenArrayElement`); this pass sees the CALL sites and
+// their type arguments, so this pass discharges it — the same two-pass split
+// the §17.11 `default(T)` obligation uses.
 //
 // The predicate is the SAME one the declaration-site check reads
 // (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
 // sites cannot give different answers for the same element type.
 void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
+    if (frozenArrayElementUses_.empty()) return;
     // One diagnostic per instantiation site: §3.6 rule 2 puts it at the
-    // instantiation that made the element concrete. Keyed on the callee and
-    // the call's position, as a body typed twice records its calls twice.
-    std::set<std::pair<const void*, std::uint64_t>> reported;
-    for (const JoinedInstantiation& inst : frozenArrayElementInstantiations()) {
-        for (const TypeRef* element :
-             frozenArrayElementObligations_[inst.site->owner]) {
+    // instantiation that made the element concrete. Keyed on the position,
+    // so a requirement that reaches a site through two chains reports once.
+    std::set<std::uint64_t> reported;
+    for (const FrozenArrayElementUse& u : frozenArrayElementUses_) {
+        for (const FrozenArraySite& site : frozenArraySites_) {
+            if (site.owner != u.owner) continue;
             const TypeRef* el = substituteGenericArgs(
-                const_cast<TypeRef*>(element),
-                SubstArgs{ctx_, inst.typeArgs, {},
+                const_cast<TypeRef*>(u.element),
+                SubstArgs{ctx_, site.args, {},
                           /*validateNestedInlineArrays=*/false,
                           /*aliasChainParams=*/true});
             // A substitution that is itself a bare type parameter (a generic
@@ -1441,11 +1724,11 @@ void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
             if (frozenArrayElementVerdict(el, ctx_) !=
                 FrozenArrayElement::Ineligible)
                 continue;
-            const SourceLocation& loc = inst.site->loc;
-            if (reported.insert({inst.site->owner,
-                                 (static_cast<std::uint64_t>(loc.line) << 32) |
-                                     loc.column})
-                    .second)
+            const SourceLocation& loc = site.loc;
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(loc.line) << 32) |
+                static_cast<std::uint64_t>(loc.column);
+            if (reported.insert(key).second)
                 reportFrozenArrayElementRejected(ctx_, loc);
             break;
         }

@@ -52,6 +52,20 @@ struct ImportedGenericConstraint {
     std::vector<TypeRef*> constraintTypes;  // resolved type-constraint TypeRefs
 };
 
+// fix #10892 (stdlib §4.19 / spec §3.6 rule 2, v0.376): one parameter of a
+// generic declaration's SCOPE, with the owner that binds it.
+//
+// The scope is the set of type parameters in scope where a §4.19 element
+// type was written, each with the owner that binds it: the chain's remaining
+// links (§3.6 rule 2's "through any chain of such declarations"). The
+// recorder (the Resolver) publishes it; the chain walk (the ExprTC pass)
+// reads it to name the owner of a parameter the substituted element still
+// names when the instantiation site's own scope does not bind it.
+struct FrozenArrayScopeParam {
+    const void* owner = nullptr;
+    std::string name;
+};
+
 class SemaContext {
 public:
     // fix #10849 (§12.1 / §2.8.2, v0.363): `importedReparse` marks a context
@@ -1238,11 +1252,42 @@ public:
     // Same shape as `noteUnconstrainedDefaultParam` above (the §17.11
     // `default(T)` obligation, which the same two passes split the same
     // way).
-    void noteFrozenArrayElement(const void* ownerDecl, const TypeRef* element) {
-        frozenArrayElementsByOwner_[ownerDecl].push_back(element);
+    // fix #10892/#10893/#10894 (stdlib §4.19 / spec §3.6 rule 2, v0.376):
+    // ONE published §4.19 obligation, for a generic TYPE's own parameter and
+    // for a generic METHOD's own parameter alike.
+    //
+    // The obligation is "the element type must be a sendable value type or
+    // `string` at every instantiation that binds the parameter it names"
+    // (stdlib §4.19), read at each instantiation (spec §3.6 rule 2). The
+    // Resolver sees the DECLARATION and publishes the obligation here; the
+    // ExprTC pass sees the INSTANTIATION SITES and discharges it — the same
+    // two-pass split the §17.11 `default(T)` obligation uses.
+    struct FrozenArrayElementUse {
+        const TypeRef* element = nullptr;
+        // TRUE when the owner is a TYPE: a use of a generic type's parameter,
+        // in any member body, is a requirement of the CONSTRUCTED type
+        // (§3.6 rule 2), checked at every site that names it. FALSE when the
+        // owner is a METHOD: a use of a generic method's own parameter is
+        // checked at each instantiation of the method — and a generic
+        // extension block's parameters count, for this rule, as parameters of
+        // each of its members (§26.4), so an extension member's obligation
+        // names the BLOCK's parameter.
+        bool ownerIsType = false;
+        // The parameters in scope where the element was written, each with
+        // the owner that binds it: the chain's remaining links (§3.6 rule 2's
+        // "through any chain of such declarations"). The chain walk uses it
+        // to name the owner of a parameter the substituted element still
+        // names when the instantiation site's own scope does not bind it.
+        std::vector<FrozenArrayScopeParam> scope;
+    };
+    void noteFrozenArrayElement(const void* ownerDecl, const TypeRef* element,
+                                bool ownerIsType,
+                                std::vector<FrozenArrayScopeParam> scope) {
+        frozenArrayElementsByOwner_[ownerDecl].push_back(
+            {element, ownerIsType, std::move(scope)});
     }
     // Every published obligation, by owner.
-    const std::unordered_map<const void*, std::vector<const TypeRef*>>&
+    const std::unordered_map<const void*, std::vector<FrozenArrayElementUse>>&
     frozenArrayElementsByOwner() const {
         return frozenArrayElementsByOwner_;
     }
@@ -1839,10 +1884,12 @@ private:
     std::unordered_map<const void*, std::vector<std::string>>
         unconstrainedDefaultParamsByOwner_;
     // fix #10004 (stdlib §4.19 / spec §3.6 rule 2, v0.363): the §4.19
-    // `FrozenArray<T>` element restriction over a generic METHOD's own
+    // `FrozenArray<T>` element restriction over a generic declaration's own
     // parameter, bare or inside the element - published by the Resolver,
-    // discharged by the ExprTC pass at the method's instantiation sites.
-    std::unordered_map<const void*, std::vector<const TypeRef*>>
+    // discharged by the ExprTC pass at the declaration's instantiation sites.
+    // fix #10892/#10893/#10894 (v0.376): the TYPE's own parameter joins the
+    // METHOD's here, so ONE pass discharges both.
+    std::unordered_map<const void*, std::vector<FrozenArrayElementUse>>
         frozenArrayElementsByOwner_;
     std::unordered_map<const Symbol*, std::vector<std::string>>
         importedUnconstrainedDefaultParams_;

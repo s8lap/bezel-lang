@@ -1446,6 +1446,12 @@ void Resolver::resolveTopDecl(const ast::TopDecl& decl, Scope* parent) {
         const std::vector<ast::GenericConstraint>* savedExtConstraints =
             currentExtensionConstraints_;
         currentExtensionConstraints_ = &ext->genericConstraints;
+        // fix #10893 (§26.4 / §3.6 rule 2, v0.376): the block's DECLARATION,
+        // for the sites recorded inside it — the §4.19 element chain reads
+        // the block's parameter names from it (§26.4: the block's parameters
+        // "count, for this rule, as parameters of each of its members").
+        const ast::ExtensionDecl* savedExtDecl = currentExtensionDecl_;
+        currentExtensionDecl_ = ext;
         if (ext->targetType) resolveType(*ext->targetType, &extScope);
         // fix #5549 (§26.4, v0.338): the head's block parameters are checked
         // against the extended type's constraints under the block's clause.
@@ -1463,6 +1469,7 @@ void Resolver::resolveTopDecl(const ast::TopDecl& decl, Scope* parent) {
             if (m) resolveMember(*m, &extScope);
         }
         currentExtensionConstraints_ = savedExtConstraints;
+        currentExtensionDecl_ = savedExtDecl;
     } else if (auto* xb =
                    dynamic_cast<const ast::ExternBlock*>(&decl)) {
         // §32.12 clause 1 (v0.370): the FFI boundary owns its own refusal
@@ -4378,6 +4385,15 @@ void Resolver::recordGenericInstantiation(
     // chained owning-element obligation re-keying through this site can
     // tell a name bound by the method from one bound by enclosingType.
     inst.methodGenericParams = currentMethodGenericParams_;
+    // fix #10892 (§4.19 / §3.6 rule 2, v0.376): the METHOD the site sits in
+    // — the §4.19 element chain re-keys an obligation to the method that
+    // binds the parameter the substituted element still names.
+    inst.enclosingMethod = currentMethodDecl_;
+    // fix #10893 (§26.4 / §3.6 rule 2, v0.376): the GENERIC EXTENSION BLOCK
+    // the site sits in — §26.4: the block's parameters "count, for this
+    // rule, as parameters of each of its members", so a parameter the
+    // substituted element still names is bound by the MEMBER.
+    inst.extDecl = currentExtensionDecl_;
     inst.argRefs = argRefs;
     inst.argAsts = argAsts;
     instantiations_.push_back(std::move(inst));
@@ -4422,8 +4438,8 @@ void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
     }
 }
 
-// stdlib §4.19 / spec §3.6 rule 2 (#9238) — the recorder for the
-// `FrozenArray<T>` element-type restriction's DEFERRED half.
+// stdlib §4.19 / spec §3.6 rule 2 (#9238, #10892, #10893, #10894) — the
+// recorder for the `FrozenArray<T>` element-type restriction's DEFERRED half.
 //
 // §4.19 restricts the element type T to "sendable value types and `string`",
 // checked "at instantiation" (§3.6). At a DECLARATION site the element type
@@ -4432,25 +4448,41 @@ void Resolver::checkFrozenArrayFactoryReceiver(const ast::IdentifierExpr& id,
 // re-checked at each instantiation of the declaration that binds the
 // parameter.
 //
-// Two declarations may bind it, and their instantiations are seen by two
-// passes: the enclosing TYPE's here (checkFrozenArrayElementInstantiations),
-// a generic METHOD's by the ExprTC pass, which sees the call sites (fix
-// #10004, §3.6 rule 2, v0.363: "a use of a generic method's own parameter ...
-// is checked at each instantiation of the method"). An instantiation that does
-// not bind the element's parameter leaves it undecided and reports nothing, so
-// the element is recorded with both.
+// ONE recorder, THREE owners (fix #10892/#10893/#10894, v0.376): the
+// enclosing TYPE (a use of a generic type's parameter, in any member body, is
+// a requirement of the CONSTRUCTED type — §3.6 rule 2), the enclosing METHOD
+// (a use of a generic method's own parameter — §3.6 rule 2, fix #10004), and
+// a GENERIC EXTENSION BLOCK's parameter (§26.4: "a generic extension block's
+// parameters counted, for this rule, as parameters of each of its members" —
+// the obligation is the MEMBER's, checked at each call of the member at the
+// block arguments the receiver binds).
+//
+// The obligation is PUBLISHED on the SemaContext and discharged by ONE pass —
+// the ExprTC's, which sees the instantiation sites of a type and of a method
+// alike (the Resolver's own type-level pass is gone; the ExprTC pass reads
+// the type instantiation sites the Resolver publishes).
 //
 // §14.1 bars a method parameter that reuses its type's parameter name, so one
 // name is never both; a bare name the METHOD binds is still not recorded with
 // the type (#2742), so that error brings no second one.
 void Resolver::recordFrozenArrayElementSite(const TypeRef* el) {
     if (!el) return;
-    if (currentMethodDecl_ && !currentMethodDecl_->genericParams.empty())
-        ctx_.noteFrozenArrayElement(currentMethodDecl_, el);
-    if (el->isResolvedTypeParam() && nameBoundByCurrentMethod(el->headName()))
-        return;
-    if (currentOuterType_ && !currentOuterType_->genericParams.empty())
-        frozenArrayElementSites_.push_back({el, currentOuterType_});
+    // The parameters in scope where the element was written, each with the
+    // owner that binds it: the chain's remaining links (§3.6 rule 2's "through
+    // any chain of such declarations"). The chain walk reads it to name the
+    // owner of a parameter the substituted element still names when the
+    // instantiation site's own scope does not bind it.
+    std::vector<FrozenArrayScopeParam> scope =
+        frozenArrayElementScope(currentMethodDecl_, currentOuterType_,
+                                currentExtensionDecl_);
+    // The OWNER is the INNERMOST declaration that binds a parameter the
+    // element names — the rule is `frozenArrayElementOwner` (the ONE place).
+    bool ownerIsType = false;
+    const void* owner = frozenArrayElementOwner(
+        ctx_, el, currentMethodDecl_, currentOuterType_, currentExtensionDecl_,
+        &ownerIsType);
+    if (!owner) return;
+    ctx_.noteFrozenArrayElement(owner, el, ownerIsType, std::move(scope));
 }
 
 // fix #4582 (§3.6 rule 2, v0.306) — the static-member-access receiver half of
@@ -6092,7 +6124,9 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                         // is known here, so the verdict belongs to the
                         // instantiation that binds it (§3.6 rule 2). The
                         // per-instantiation sweep
-                        // (checkFrozenArrayElementInstantiations) reads it.
+                        // (the ExprTC pass's
+                        // checkDeferredFrozenArrayElementInstantiations) reads
+                        // it.
                         recordFrozenArrayElementSite(el);
                         break;
                     case FrozenArrayElement::Eligible:

@@ -833,7 +833,6 @@ void Resolver::run(const ast::SourceFile& src) {
     // slot is a bare generic parameter is re-checked against the type each
     // instantiation of the enclosing generic binds (runs after all member
     // types are resolved, so every instantiation has been recorded).
-    checkFrozenArrayElementInstantiations();
     // §15.1.1 / §3.6 rule 2 (#4678): the `[N owned]T` inline-array sibling of
     // checkOwningElementInstantiations above — an owning inline array whose
     // element slot is a bare generic parameter is re-checked against the
@@ -1063,6 +1062,8 @@ void Resolver::run(const ast::SourceFile& src) {
         r.siteKey = inst.siteKey;
         r.loc = inst.loc;
         r.methodGenericParams = inst.methodGenericParams;
+        r.enclosingMethod = inst.enclosingMethod;
+        r.extDecl = inst.extDecl;
         published.push_back(std::move(r));
     }
     publishTypeInstantiations(ctx_, std::move(published));
@@ -1099,6 +1100,18 @@ std::vector<RecordedTypeInstantiation> takeTypeInstantiations(
     std::vector<RecordedTypeInstantiation> out = std::move(it->second);
     table.erase(it);
     return out;
+}
+
+// fix #10892 (stdlib §4.19 / spec §3.6 rule 2, v0.376): the §4.19 element
+// pass reads the generic TYPE's instantiation sites without taking the list
+// — the ownership pass still takes it.
+std::vector<RecordedTypeInstantiation> peekTypeInstantiations(
+    const SemaContext& ctx) {
+    std::lock_guard<std::mutex> lock(typeInstantiationsMutex());
+    auto& table = typeInstantiationsByContext();
+    auto it = table.find(&ctx);
+    if (it == table.end()) return {};
+    return it->second;
 }
 
 // fix #4702 (§9.3 "Combined form" / §9.9 "Constructor-only records",

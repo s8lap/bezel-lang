@@ -47,6 +47,15 @@ struct RecordedTypeInstantiation {
     // outside a generic method): a bare argument naming one of them is that
     // method's parameter, not `enclosingType`'s.
     const std::vector<ast::GenericParam>* methodGenericParams = nullptr;
+    // The METHOD the site sits in (null outside a method body). The §4.19
+    // element chain re-keys an obligation to the method that binds the
+    // parameter the substituted element still names (#10892).
+    const ast::MethodDecl* enclosingMethod = nullptr;
+    // The GENERIC EXTENSION BLOCK the site sits in (null outside one).
+    // §26.4: the block's parameters "count, for this rule, as parameters of
+    // each of its members", so a parameter the substituted element still
+    // names is bound by the MEMBER — the §4.19 element chain's next link.
+    const ast::ExtensionDecl* extDecl = nullptr;
 };
 
 // Replace `ctx`'s recorded list (called once, at the end of resolveTypes).
@@ -55,6 +64,16 @@ void publishTypeInstantiations(const SemaContext& ctx,
 
 // Move `ctx`'s recorded list out (empty when none was published).
 std::vector<RecordedTypeInstantiation> takeTypeInstantiations(
+    const SemaContext& ctx);
+
+// The recorded list, WITHOUT removing it (empty when none was published).
+//
+// fix #10892 (stdlib §4.19 / spec §3.6 rule 2, v0.376): the §4.19 element
+// pass reads the generic TYPE's instantiation sites — the COMPLETE set, the
+// base clause and the alias body included — while the ownership pass still
+// takes the list. A reader that took it would starve the pass that owns it,
+// so the read is a peek.
+std::vector<RecordedTypeInstantiation> peekTypeInstantiations(
     const SemaContext& ctx);
 
 }  // namespace bezel::sema

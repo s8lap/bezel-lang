@@ -133,6 +133,7 @@ struct ModuleSymbol : Symbol {
 // registry — the wire discriminator and the concrete type it selects. Declared
 // ahead of `TypeSymbol` because the symbol carries the resolved list.
 struct TypeSymbol;
+
 struct SerializedPolyCase {
     std::string_view discriminator;
     TypeSymbol* type = nullptr;
@@ -527,6 +528,26 @@ struct TypeSymbol : Symbol {
     // and makes the new code's effect auditable in this single accessor.
     std::vector<ast::CallArgument> importedPrimaryBaseCtorArgs;
 };
+
+// fix #10892/#10893/#10894 (stdlib §4.19 / spec §3.6 rule 2): the key a
+// generic TYPE's per-instantiation obligation is published on.
+//
+// An IMPORTED class has no `ast::TypeDecl` (#3141: ModuleLoader never
+// assigns `Symbol::decl` for a type across the boundary), so the decl-keyed
+// site no-ops and the join has nothing to fire on. The `TypeSymbol` is the
+// one key the site and the use can agree on across the boundary — and it is
+// the key ModuleLoader publishes the imported class's §17.11 obligation on
+// (`SemaContext::setImportedUnconstrainedDefaultParams`).
+//
+// ONE definition, so the recorder (the Resolver, which publishes the §4.19
+// obligation on a type's own parameter) and the join (the ExprTC pass, which
+// discharges it at the type's instantiations) cannot drift on which key they
+// use — the #1463 name-list-skew lesson.
+inline const void* typeParamOwnerKey(const TypeSymbol* ts) {
+    if (!ts) return nullptr;
+    return ts->decl ? static_cast<const void*>(ts->decl)
+                    : static_cast<const void*>(ts);
+}
 
 // fix #5272 + #5272-ff (§2.3 / §2.7 / §3.4, v0.313): THE discriminator for
 // "does this receiver name a built-in, or did a user declaration take the

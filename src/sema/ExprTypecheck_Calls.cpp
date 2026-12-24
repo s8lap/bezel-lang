@@ -28694,11 +28694,27 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 // built-in's restriction does not apply to
                                 // the user's own type (§2.2 — a user
                                 // declaration wins the bare name).
-                                if (!recvTy &&
-                                    frozenArrayElementVerdict(elementTy, ctx_) ==
+                                if (!recvTy) {
+                                    if (frozenArrayElementVerdict(elementTy,
+                                                                 ctx_) ==
                                         FrozenArrayElement::Ineligible) {
-                                    reportFrozenArrayElementRejected(
-                                        ctx_, ce.span.begin);
+                                        reportFrozenArrayElementRejected(
+                                            ctx_, ce.span.begin);
+                                    } else if (frozenArrayElementVerdict(
+                                                   elementTy, ctx_) ==
+                                               FrozenArrayElement::Undecided) {
+                                        // fix #10894 (stdlib §4.19 / spec
+                                        // §3.6 rule 2, v0.376): the INFERRED
+                                        // element is the element type this
+                                        // instantiation names, so when it is
+                                        // still a type parameter the §4.19
+                                        // obligation is the DECLARATION's
+                                        // (§3.6 rule 2), discharged at the
+                                        // declaration's instantiations — the
+                                        // same obligation the written-out
+                                        // spelling publishes.
+                                        noteFrozenArrayElementUse(elementTy);
+                                    }
                                 }
                                 auto* fTy = ctx_.makeTypeRef();
                                 fTy->kind = TypeRef::Kind::Named;
@@ -34614,6 +34630,14 @@ void ExprTC::checkCallArity(
                 dynamic_cast<const ast::MemberAccessExpr*>(ce.callee.get())) {
             recvTarget = ma->target.get();
             extBinding = ctx_.exprExtBinding(*ma);
+            // fix #10893 (stdlib §4.19 / spec §3.6 rule 2 / §26.4, v0.376):
+            // the §4.19 element obligation a generic extension block's
+            // member carries on the BLOCK's parameter is checked "at each
+            // call of the member at the block arguments the receiver binds"
+            // (§26.4). So the member's CALL is the instantiation site, and
+            // its type argument is the RECEIVER's binding of the block's
+            // parameters — the one the §26.5 rule-2 lookup recorded.
+            recordFrozenArrayExtensionSite(ms, *ma, extBinding, ce.span.begin);
             // fix #5659 (§9.7 / §8.6 / §26.5, v0.330): the extension
             // RECEIVER — the one borrow-erasing POSITION no conversion-site
             // check runs through, because `checkArgsAgainstParams` below is
