@@ -19445,6 +19445,71 @@ void ExprTC::checkRefOutOperandCategory(const ast::CallArgument& a,
                 std::string("a `") + kind + "` argument may not be a "
                 "`const` member — a const is a compile-time constant, not "
                 "a storage location (§22.3)");
+            return;
+        }
+        // fix #9294 (§22.3 / §23.3, v0.376): a BUILT-IN READ-ONLY property
+        // as a `ref`/`out` argument.
+        //
+        // THE DEFECT. A built-in member carries NO `PropertySymbol` (it is
+        // typed by a registry row, not by a property symbol), so the arm
+        // above — every rule of which is keyed on the symbol — never saw it
+        // and the argument fell THROUGH to codegen, whose fallback reported a
+        // FALSE reason: "call to `Bump` has a call-site `ref`/`out` mismatch:
+        // parameter `x` is `ref` — pass the argument with `ref` at the call
+        // site" — advice the programmer CANNOT follow, because `ref` WAS
+        // written. MEASURED on the base (db18c28bd): `Bump(ref f.Length)` on
+        // `f: FrozenArray<int>` (stdlib §4.19's `public readonly property
+        // Length: int;`) was refused with exactly that text, and the `out`
+        // twin with the same text.
+        //
+        // THE RULE. §22.3 (v0.376) requires a `ref`/`out` argument to be "an
+        // assignable storage location — the §17.6 lvalue categories: a
+        // mutable local variable, a parameter, a writable field, an indexer
+        // slot, or a property with an accessible setter", and §23.3 makes a
+        // `readonly` property GET-ONLY — no setter, so not an assignable
+        // location. The stdlib's own declaration table says WHICH built-in
+        // properties are `readonly`
+        // (`common::isBuiltinReadOnlyDeclaredProperty`) — the SAME authority
+        // the `:=` / `++` write site reads (`checkPropertyWriteTarget`), so
+        // the two sites now answer one question the same way: `f.Length := 5`
+        // is refused with §23.3's read-only-property diagnostic, and
+        // `Bump(ref f.Length)` is refused with §22.3's assignable-location
+        // one, naming the same reason (no setter).
+        //
+        // THE MESSAGE is the ONE a user class's setter-less property already
+        // gets (`checkRefOutPropertyOperand`'s no-setter arm), so the two
+        // shapes of "a property with no setter" read alike. The §7.1
+        // `Stream.Position` — the one built-in property the stdlib declares
+        // WITHOUT `readonly` — keeps its own behaviour: the predicate does
+        // not fire for it.
+        {
+            const auto* ma =
+                dynamic_cast<const ast::MemberAccessExpr*>(&target);
+            const TypeRef* rt =
+                ma && ma->target ? ctx_.exprType(*ma->target) : nullptr;
+            std::string_view head = builtinReceiverHead(rt);
+            const bool isStringPrimitive =
+                rt && rt->kind == TypeRef::Kind::Primitive &&
+                rt->primitive == PrimitiveType::String;
+            // The §9.6 `string` primitive's three read-only NAMED properties
+            // (`Length` / `IsEmpty` / `IsAscii`, stdlib §9.6) carry no
+            // TypeSymbol and no table row — the `string` head is recognised
+            // by its PrimitiveType, exactly as the `:=` / `++` write site
+            // recognises it (fix #9271 / #9402).
+            const bool stringReadOnlyMember =
+                isStringPrimitive &&
+                (ma->member == "Length" || ma->member == "IsEmpty" ||
+                 ma->member == "IsAscii");
+            if (stringReadOnlyMember ||
+                (!head.empty() &&
+                 common::isBuiltinReadOnlyDeclaredProperty(head, ma->member))) {
+                ctx_.diagnostics().report(
+                    Severity::Error, target.span.begin,
+                    std::string("a `") + kind + "` argument must be a "
+                    "property with an accessible setter — this property has "
+                    "no setter (§22.3 / §23.3)");
+                return;
+            }
         }
         return;
     }
