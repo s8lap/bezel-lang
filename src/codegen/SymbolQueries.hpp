@@ -1,10 +1,14 @@
 #pragma once
 
-// Questions about a declaration that its symbol alone answers.
+// Questions about a declaration that its symbol, and what sema resolved for
+// the types it writes, answer.
 
 #include <cstddef>
+#include <string_view>
+#include <vector>
 
 #include "ast/Node.hpp"
+#include "sema/SemaContext.hpp"
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
 
@@ -33,5 +37,16 @@ struct ConstructorChoice {
 // one.
 ConstructorChoice constructorByArity(const sema::TypeSymbol* type,
                                      std::size_t argCount);
+
+// The class and interface bounds of the type parameter that `name` means in a
+// body of `method`, or in an accessor or constructor body of `type`: a
+// parameter of the method, or else of the type (§14.2). Either may be null.
+// They are in declaration order and as written, so their arguments may name
+// other parameters of that scope. A bound that is itself a type parameter
+// (`where T: U`) contributes the bounds of `U`. Empty when no such parameter is
+// declared.
+std::vector<const sema::TypeRef*> typeParameterBounds(
+    std::string_view name, const sema::MethodSymbol* method,
+    const sema::TypeSymbol* type, const sema::SemaContext& ctx);
 
 }  // namespace bezel::codegen::symbol_queries

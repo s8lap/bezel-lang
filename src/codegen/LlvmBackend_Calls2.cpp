@@ -28672,6 +28672,24 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // fix #6779: consume the call expression lowerCall recorded (if any).
     const ast::CallExpr* callExpr = pendingMethodCallExpr_;
     pendingMethodCallExpr_ = nullptr;
+    // fix #10907 (§14.2, v0.366): in an erased template the receiver's type
+    // parameter has no argument, so the caller could not bind the parameters of
+    // the generic class that declares the member. The parameter's class bound
+    // does. They join the maps, which already hold the method's own parameters;
+    // the caller restores its maps after the call. A receiver that is not a
+    // pointer (`where T: U` admits a value type, #6870) has no object to call
+    // the member on; the #10103 placeholder below answers for it.
+    if (ms && ms->parent && ms->parent->kind == ast::TypeDeclKind::Class &&
+        isBareTypeParamRef(ifaceRecvTy) && !args.empty() &&
+        args[0]->getType()->isPointerTy()) {
+        std::unordered_map<std::string_view, llvm::Type*> subst;
+        std::unordered_map<std::string_view, const sema::TypeRef*> semaTy;
+        if (receiverInstantiationSubst(memberSurfaceType(ifaceRecvTy),
+                                       ms->parent, subst, semaTy)) {
+            genericSubst_.insert(subst.begin(), subst.end());
+            genericSubstSemaTy_.insert(semaTy.begin(), semaTy.end());
+        }
+    }
     // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4, v0.362): the
     // IMPORTED callee's §8.6 argument boxing. An imported member's argument
     // list is hand-built by the caller (#1221: no reconstructed AST, so
@@ -31806,6 +31824,18 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         std::vector<const sema::TypeRef*>& instArgs,
         const sema::TypeRef* chosenBound) {
     if (!recvSubst || !ms || !ms->parent) return false;
+    // fix #10907 (§14.2, §12, §14.1, v0.366): a member of a generic CLASS, which
+    // the receiver reaches through its base chain. A class has one base clause,
+    // so the receiver's instantiation of it is the bound's.
+    if (ms->parent->kind == ast::TypeDeclKind::Class) {
+        std::unordered_map<std::string_view, llvm::Type*> subst;
+        std::unordered_map<std::string_view, const sema::TypeRef*> semaTy;
+        if (!receiverInstantiationSubst(recvSubst, ms->parent, subst, semaTy))
+            return false;
+        genericSubst_ = std::move(subst);
+        genericSubstSemaTy_ = std::move(semaTy);
+        return true;
+    }
     const sema::TypeSymbol* iface = ms->parent;
     if (iface->kind != ast::TypeDeclKind::Interface) return false;
     const std::vector<std::string_view> gpNames =
@@ -32013,75 +32043,30 @@ std::vector<const sema::TypeRef*> Emitter::boundIfaceInstArgs10457(
         recvDeclared->astNode->name->parts.size() != 1 ||
         !recvDeclared->genericArgs.empty())
         return out;
-    const std::string_view pname = recvDeclared->headName();
-    // The declaration whose body is being emitted: the SPECIALIZATION's method
-    // (a generic body is emitted as one) or the method itself.
-    const sema::MethodSymbol* env =
+    const sema::MethodSymbol* scope =
         currentSpecMethodSymbol_ ? currentSpecMethodSymbol_ : currentMethod_;
-    if (!env) return out;
-    // The type parameter by NAME: the method's own first, then the enclosing
-    // type's (§14.2).
-    auto findParam = [&](std::string_view name)
-            -> const sema::GenericParamSymbol* {
-        auto scan = [&](const std::vector<sema::Symbol*>& ps)
-                -> const sema::GenericParamSymbol* {
-            for (sema::Symbol* s : ps) {
-                auto* cand =
-                    dynamic_cast<const sema::GenericParamSymbol*>(s);
-                if (cand && cand->name == name) return cand;
-            }
-            return nullptr;
-        };
-        if (auto* g = scan(env->genericParams)) return g;
-        if (env->parent) return scan(env->parent->genericParams);
-        return nullptr;
-    };
-    const sema::GenericParamSymbol* gp = findParam(pname);
-    if (!gp) return out;
-    // The constraint chain: the parameter's own constraints and — through a
-    // TYPE-PARAMETER bound (`where T: U`, §14.2) — the parameter it names.
-    std::vector<const sema::GenericParamSymbol*> chain{gp};
-    std::unordered_set<const sema::GenericParamSymbol*> visited{gp};
-    for (std::size_t i = 0; i < chain.size(); ++i) {
-        const sema::GenericParamSymbol* cur = chain[i];
-        for (const sema::GenericParamConstraint& c : cur->constraints) {
-            if (c.kind != "type") continue;
-            const sema::TypeRef* b = c.importedBound;
-            if (!b && c.astBound) b = ctx_.resolvedType(*c.astBound);
-            if (!b) continue;
-            if (!b->declaration) {
-                // A TYPE-PARAMETER bound (#10134): the chain continues at the
-                // parameter it names.
-                if (b->kind != sema::TypeRef::Kind::Named ||
-                    !b->genericArgs.empty())
-                    continue;
-                const sema::GenericParamSymbol* next =
-                    findParam(b->headName());
-                if (next && visited.insert(next).second)
-                    chain.push_back(next);
-                continue;
-            }
-            if (b->declaration == iface) {
-                // The bound names the interface: its arguments ARE the
-                // instantiation, as written.
-                return std::vector<const sema::TypeRef*>(
-                    b->genericArgs.begin(), b->genericArgs.end());
-            }
-            // An ANCESTOR interface: compose the instantiation through it
-            // (§14.2: the bound's surface includes its ancestors' members).
-            const std::vector<std::string_view> bn =
-                sema::genericParamNames(b->declaration);
-            if (bn.size() != b->genericArgs.size()) continue;
-            std::unordered_map<std::string_view, const sema::TypeRef*> bm;
-            for (std::size_t k = 0; k < bn.size(); ++k)
-                bm[bn[k]] = b->genericArgs[k];
-            std::vector<std::vector<const sema::TypeRef*>> got;
-            bool unk = false;
-            types_->interfaceInstantiations(b->declaration, bm, iface, got, unk);
-            if (unk || got.size() != 1) continue;
-            out = got[0];
-            return out;
+    for (const sema::TypeRef* b : symbol_queries::typeParameterBounds(
+             recvDeclared->headName(), scope, scope ? scope->parent : nullptr,
+             ctx_)) {
+        if (b->declaration == iface) {
+            // The bound names the interface: its arguments ARE the
+            // instantiation, as written.
+            return std::vector<const sema::TypeRef*>(b->genericArgs.begin(),
+                                                     b->genericArgs.end());
         }
+        // An ANCESTOR interface: compose the instantiation through it
+        // (§14.2: the bound's surface includes its ancestors' members).
+        const std::vector<std::string_view> bn =
+            sema::genericParamNames(b->declaration);
+        if (bn.size() != b->genericArgs.size()) continue;
+        std::unordered_map<std::string_view, const sema::TypeRef*> bm;
+        for (std::size_t k = 0; k < bn.size(); ++k)
+            bm[bn[k]] = b->genericArgs[k];
+        std::vector<std::vector<const sema::TypeRef*>> got;
+        bool unk = false;
+        types_->interfaceInstantiations(b->declaration, bm, iface, got, unk);
+        if (unk || got.size() != 1) continue;
+        return got[0];
     }
     return out;
 }
@@ -36018,6 +36003,15 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             auto sit = substSemaFind(rt);
             if (sit != genericSubstSemaTy_.end()) {
                 ncBoundRecv = sit->second;
+                ncBoundRecvDeclared = rt;
+            }
+        } else if (rt && ms->parent &&
+                   ms->parent->kind == ast::TypeDeclKind::Class &&
+                   !ms->parent->genericParams.empty()) {
+            // fix #10907: a member of a generic class, read through the bound.
+            const sema::TypeRef* surface = memberSurfaceType(rt);
+            if (surface != rt) {
+                ncBoundRecv = surface;
                 ncBoundRecvDeclared = rt;
             }
         }

@@ -13861,7 +13861,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             //
             // Mirror the expression-bodied twin. Save+restore the subst so
             // nothing leaks past this read into the enclosing expression.
-            const sema::TypeRef* recvTy2 = ctx_.exprType(*ma->target);
+            const sema::TypeRef* recvTy2 =
+                memberSurfaceType(ctx_.exprType(*ma->target));  // fix #10907
             std::unordered_map<std::string_view, llvm::Type*> savedSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*> savedSema;
             bool substInstalled = false;

@@ -1619,7 +1619,7 @@ Emitter::setupReceiverGenericSubst(const ast::Expr* target,
     // non-generic DECLARER classes with no substitution work; with #3346 the
     // work often IS required, just to a different ancestor.
     const std::size_t nGP = sema::genericParamCount(parent);
-    sema::TypeRef* recvTy = ctx_.exprType(*target);
+    const sema::TypeRef* recvTy = memberSurfaceType(ctx_.exprType(*target));
     if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
         recvTy->declaration != parent || recvTy->genericArgs.empty()) {
         // fix #3346 / #3348 (§14.1 / §23.4 / §23.3, v0.278): three

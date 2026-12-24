@@ -3477,10 +3477,25 @@ const sema::TypeRef* Emitter::extensionReceiverHead() {
 // member's carried type — an imported member has no AST declaration). A method
 // call, an indexer, or anything else ends the walk with null, and the caller
 // keeps the type sema gave it.
+//
+// fix #10907 (§14.2, §14.1, v0.366): a chain can also start at an expression
+// whose type is a bare type parameter. Sema types it by the parameter and a
+// field read from it in the declaring class's own names, so the walk starts at
+// the type argument, or in an erased template at the class bound
+// (`memberSurfaceType`), and binds each later step's owner in the same way.
 const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
-    if (!e || !extensionChainRootedAtThis(e)) return nullptr;
-    if (dynamic_cast<const ast::IdentifierExpr*>(e))
-        return extensionReceiverHead();
+    if (!e) return nullptr;
+    // Used only where no walk reaches `e`: a step's own type may be spelled in
+    // the declaring class's names, which must not be looked up in this body.
+    auto startHere = [&]() -> const sema::TypeRef* {
+        const sema::TypeRef* own = ctx_.exprType(*e);
+        const sema::TypeRef* surface = memberSurfaceType(own);
+        return surface != own ? surface : nullptr;
+    };
+    if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
+        return id->name == "this" || id->name == "base"
+                   ? extensionReceiverHead()
+                   : startHere();
     // fix #10432 (§7.8 / §26.4, v0.361): the null-forgiving `!` is
     // TRANSPARENT to the chain — §7.8: "`x!` asserts non-nullness ... the
     // result is the non-nullable form of the expression" — so the step reads
@@ -3492,7 +3507,8 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
     if (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
         const sema::TypeRef* inner =
             extensionReceiverChainType(bang->operand.get());
-        if (!inner || !inner->nullable) return inner;
+        if (!inner) return startHere();
+        if (!inner->nullable) return inner;
         sema::TypeRef unwrapped = *inner;
         unwrapped.nullable = false;
         return ctx_.makeTypeRef(unwrapped);
@@ -3517,7 +3533,7 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
         sym = ctx_.exprSymbol(*nm);
         liftNullable = true;
     } else {
-        return nullptr;
+        return startHere();
     }
     // §7.5: "The result type is always nullable" — the `?.` spelling's type
     // is the member's type, lifted.
@@ -3528,7 +3544,7 @@ const sema::TypeRef* Emitter::extensionReceiverChainType(const ast::Expr* e) {
         return ctx_.makeTypeRef(nn);
     };
     const sema::TypeRef* recvTy = extensionReceiverChainType(recvExpr);
-    if (!recvTy) return nullptr;
+    if (!recvTy) return startHere();
     const auto* member = dynamic_cast<const sema::MemberSymbol*>(sym);
     if (!member || !member->parent ||
         (!dynamic_cast<const sema::FieldSymbol*>(sym) &&
@@ -3804,6 +3820,7 @@ Emitter::GenericRecvSubstGuard::GenericRecvSubstGuard(Emitter* em,
                                                       const sema::TypeRef* rt,
                                                       const sema::TypeSymbol* decl)
     : e(em) {
+    rt = em->memberSurfaceType(rt);
     // A value/record/choice receiver is what RecordSubstGuard already covers;
     // this guard exists for the CLASS and INTERFACE kinds §23.4 dispatches
     // through.
@@ -12198,7 +12215,8 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
     // getter body that reads a `T`-typed field uses the right struct layout.
     // (Mirror the computed-getter read path in LlvmBackend_Exprs.cpp.)
     if (ma && ma->target && ps->parent) {
-        if (sema::TypeRef* recvTy = ctx_.exprType(*ma->target)) {
+        if (const sema::TypeRef* recvTy =
+                memberSurfaceType(ctx_.exprType(*ma->target))) {
             if (recvTy->kind == sema::TypeRef::Kind::Named &&
                 recvTy->declaration == ps->parent && !recvTy->genericArgs.empty()) {
                 // fix #3143 (§14.1 / §2.5, v0.254): parameter names through the
@@ -12246,7 +12264,8 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
     // (#3346/#3348, LlvmBackend_Exprs.cpp) and the implicit-`this` field path
     // does for the enclosing class (#989/#3347, implicitFieldAddr).
     if (ma && ma->target && ps->parent && !ps->parent->genericParams.empty()) {
-        const sema::TypeRef* recvTy = ctx_.exprType(*ma->target);
+        const sema::TypeRef* recvTy =
+            memberSurfaceType(ctx_.exprType(*ma->target));
         sema::TypeRef synth;
         if (!recvTy && isThisOrBaseExpr(*ma->target)) {
             const sema::TypeSymbol* enclosingCls = nullptr;
@@ -12274,6 +12293,36 @@ llvm::Value* Emitter::makePropertyThunk(sema::PropertySymbol* ps,
                 genericSubst_ = std::move(ancSubst);
                 genericSubstSemaTy_ = std::move(ancSema);
             }
+        }
+    }
+
+    // fix #10907 (§14.2 / §27.6, v0.366): a property that HOLDS a function at the
+    // receiver's instantiation is read, not referenced. The caller recognises
+    // that only at a receiver of the declaring type itself (#5283); through a
+    // class bound or a derived class it asks for a reference, whose call would
+    // return the held function as the result. Refused rather than miscompiled. A
+    // reference to such a property (`var g: () -> U := x.P` at a function type
+    // `U`) has `() -> ` the property's type instead, and is formed.
+    if (ma) {
+        // SEAM-ACCESSOR: both sources of a property's declared type (#5283).
+        const auto* decl = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+        const sema::TypeRef* held = resolveTypeParamRef(
+            decl && decl->type ? ctx_.resolvedType(*decl->type)
+                               : ctx_.importedMemberType(ps));
+        const sema::TypeRef* wanted =
+            types_->substitute(ctx_.exprType(*ma), savedSemaTy);
+        if (held && held->kind == sema::TypeRef::Kind::Function &&
+            sema::typeRefEqual(wanted, held)) {
+            genericSubst_ = std::move(savedSubst);
+            genericSubstSemaTy_ = std::move(savedSemaTy);
+            ctx_.diagnostics().report(
+                Severity::Error, ma->span.begin,
+                "reading the function-valued property `" +
+                    std::string(ps->name) +
+                    "` through a class bound or a derived class is not yet "
+                    "supported (\xC2\xA7""14.2 / \xC2\xA7""23.1); read it "
+                    "through a field or a method");
+            return nullptr;
         }
     }
 
@@ -13739,6 +13788,24 @@ bool Emitter::receiverInstantiationSubst(
     // §12 / §14.1: an INHERITED member — the owner's parameters bind through
     // the inheritance clauses' base type arguments, never by position.
     return computeAncestorGenericSubst(recvTy, owner, outSubst, outSema);
+}
+
+// The bound is read only for a parameter the body leaves unbound. A parameter
+// bound to another, still open parameter of an outer template stays open: its
+// name says nothing about the scope that declares it.
+const sema::TypeRef* Emitter::memberSurfaceType(const sema::TypeRef* t) {
+    if (!isBareTypeParamRef(t)) return t;
+    const sema::TypeRef* argument = resolveTypeParamRef(t);
+    if (argument != t) return argument && argument->declaration ? argument : t;
+    if (genericSubst_.count(t->headName())) return t;
+    const sema::MethodSymbol* method =
+        currentSpecMethodSymbol_ ? currentSpecMethodSymbol_ : currentMethod_;
+    for (const sema::TypeRef* bound : symbol_queries::typeParameterBounds(
+             t->headName(), method,
+             method ? method->parent : thisReceiverOwner().type, ctx_))
+        if (bound->declaration->kind == ast::TypeDeclKind::Class)
+            return types_->substitute(bound, genericSubstSemaTy_);
+    return t;
 }
 
 

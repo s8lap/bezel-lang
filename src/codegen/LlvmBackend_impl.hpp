@@ -9014,9 +9014,10 @@ private:
     // block, the static type of `this` / `base` — the block's HEAD resolved
     // through the block's binding — and of a field / property chain rooted
     // at it, each step re-derived from the member's declared type with the
-    // member's OWNER bound to the receiver's arguments. Null outside such a
-    // body, for a chain not rooted at `this` / `base`, or when a step cannot
-    // be proved; the caller then keeps sema's type. The ONE reading the
+    // member's OWNER bound to the receiver's arguments. The same walk types a
+    // chain that starts at a value whose type is a bare type parameter (fix
+    // #10907, §14.2). Null for any other chain, or when a step cannot be
+    // proved; the caller then keeps sema's type. The ONE reading the
     // field address, the property-getter inline and the §18.5 hole share.
     // Definitions and rationale: LlvmBackend_Layout.cpp.
     const sema::TypeRef* extensionReceiverHead();
@@ -24137,6 +24138,14 @@ private:
         std::unordered_map<std::string_view, llvm::Type*>& outSubst,
         std::unordered_map<std::string_view, const sema::TypeRef*>& outSema);
 
+    // The type whose base chain declares the members of a receiver of static
+    // type `t` (§14.2: the surface of a type parameter includes the members of
+    // its bounds). For a bare type parameter that is the type argument of the
+    // body being lowered, or in an erased template, which has none, the class
+    // that bounds the parameter. Any other type, and a parameter with neither,
+    // is returned unchanged.
+    const sema::TypeRef* memberSurfaceType(const sema::TypeRef* t);
+
     // fix #10576 (§7.5 rule 2 / §26.4, v0.361): the RECEIVER's TYPE for a
     // member read — the ONE recovery both spellings use.
     //
@@ -24149,7 +24158,8 @@ private:
     // The recovery, in order:
     //   1. the extension-block walk (`extensionReceiverChainType`) — a
     //      `this`-rooted chain in a generic EXTENSION block, where the block's
-    //      head names the receiver's arguments (§26.4);
+    //      head names the receiver's arguments (§26.4) — or a chain that
+    //      starts at a value typed by a type parameter (§14.2, #10907);
     //   2. the receiver's OWN STATIC TYPE — the LOCAL receiver's case, and the
     //      one issue #10576's repro exercises;
     //   3. the extension block's HEAD for a `this` / `base` receiver that
@@ -27220,6 +27230,10 @@ private:
     // bound selects one of them; fix #10458: the bound's arguments are the
     // ENCLOSING scope's own spelling, so the interface's parameters bind to
     // them and NOT to the enclosing method's same-named parameters.
+    //
+    // A member of a generic CLASS (fix #10907) binds that class's parameters
+    // through the receiver's base chain and leaves `instArgs` alone: a class has
+    // one base clause, so there is one instantiation to read.
     //
     // Returns false when no instantiation can be resolved. The caller saves
     // and restores the substitution maps around the call.

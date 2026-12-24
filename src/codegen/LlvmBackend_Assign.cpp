@@ -4290,7 +4290,8 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // Same gate as the getter fix: explicit receiver (IndexExpr target is
         // always explicit for `[i]`), Named type, declaration != ps->parent,
         // declaring class has genericParams.
-        const sema::TypeRef* idxRecvTy4973 = ctx_.exprType(*ix.target);
+        const sema::TypeRef* idxRecvTy4973 =
+            memberSurfaceType(ctx_.exprType(*ix.target));  // fix #10907 (§14.2)
         std::unordered_map<std::string_view, llvm::Type*> savedIdxSubst;
         std::unordered_map<std::string_view, const sema::TypeRef*> savedIdxSema;
         bool idxSubstInstalled = false;
@@ -6465,7 +6466,8 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // only the first 4 bytes of the substituted `_v: T` field. Install
         // `computeAncestorGenericSubst` BEFORE the build; save+restore keeps
         // the subst from leaking past this read into the compound-op dispatch.
-        const sema::TypeRef* cidxRecvTy4973 = ctx_.exprType(*ix->target);
+        const sema::TypeRef* cidxRecvTy4973 =
+            memberSurfaceType(ctx_.exprType(*ix->target));  // fix #10907 (§14.2)
         std::unordered_map<std::string_view, llvm::Type*> savedCidxSubst;
         std::unordered_map<std::string_view, const sema::TypeRef*> savedCidxSema;
         bool cidxSubstInstalled = false;
@@ -11553,7 +11555,9 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     // read genericArgs off of.
     const sema::TypeRef* setRecvTy4973 = nullptr;
     if (auto* ma4973 = dynamic_cast<const ast::MemberAccessExpr*>(&target))
-        if (ma4973->target) setRecvTy4973 = ctx_.exprType(*ma4973->target);
+        if (ma4973->target)
+            // fix #10907 (§14.2): through a type parameter's class bound too.
+            setRecvTy4973 = memberSurfaceType(ctx_.exprType(*ma4973->target));
     std::unordered_map<std::string_view, llvm::Type*> savedGSubstSet;
     std::unordered_map<std::string_view, const sema::TypeRef*> savedGSemaSet;
     bool substInstalledSet = false;
