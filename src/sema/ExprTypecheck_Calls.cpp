@@ -44955,14 +44955,57 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             // branch LOCAL-only so the import-side path is unchanged.
             checkPositionalNewArgsFromSymbols(ne, t);
             return;
-        } else if (!ne.args.empty() && !recordPositionalFieldSymbols(t).empty()) {
-            // Until #3141's arm existed the gate above answered "no positional
-            // fields" for the import and control fell through to the §22.7
-            // implicit-default-constructor arm, whose diagnostic ("`new PBox`
-            // has 2 argument(s) but the implicit default constructor takes 0")
-            // named a constructor the class does not have. #3141 replaced that
-            // with an honest decline; the CONSTRUCTION itself stayed
-            // unsupported.
+        } else if (!hasExplicitCtor && !recordPositionalFieldSymbols(t).empty()) {
+            // fix #11375 (§22.5 / §22.10 / §2.8.3 rule 4, v0.376): the
+            // IMPORTED primary-only arm, and the EMPTY argument list now
+            // reaches it.
+            //
+            // The arm's condition used to require `!ne.args.empty()`, and that
+            // one token was the whole defect: an imported class whose primary
+            // constructor declares a parameter the caller did not supply was
+            // checked ONLY when the caller supplied at least one argument. With
+            // an EMPTY argument list the cascade fell through to the
+            // imported-constructor path below, whose `ctors.empty()` arm reads
+            // the type as having the §22.7 IMPLICIT DEFAULT constructor — a
+            // zero-parameter one — so the primary constructor's required
+            // parameter was never bound and never checked. MEASURED (the
+            // issue's repro, on staging `r30-c1` at d74ba724b): `new Q()`
+            // against an imported `class Q(s: string)` compiled clean, the
+            // parameter held zero (a null `string`), and the program died with
+            // a segmentation fault at the first read of it; the same class in
+            // ONE module is refused with "required parameter `s` is not
+            // supplied (§22.5)", and so is the imported `new P(1)` against a
+            // two-parameter `class P(k: int, j: int)`.
+            //
+            // WHY THE CONDITION IS NOW `!hasExplicitCtor` AND NOT
+            // `!ne.args.empty()`: the class's OWN constructor set decides which
+            // constructor `new P()` invokes (§22.6 — a candidate the call
+            // cannot bind is inapplicable), and an imported class that
+            // declares a body constructor BESIDE its primary (the §22.10
+            // "convenience constructor" shape) must keep reaching the
+            // constructor path below, where that body constructor is the one
+            // the empty argument list selects. With NO body constructor there
+            // is no other candidate: the primary IS the constructor, and
+            // §22.5's rule — "every parameter that declares no default must be
+            // bound, positionally or by name" — applies to it as it does to
+            // every other construction site ("a call, a `new` expression, and
+            // a record construction alike"). So the arm now fires for the
+            // empty list too, and the ONE binder it calls
+            // (`checkPositionalNewArgsFromSymbols` → `bindArgsToParams` over
+            // the same `FormalsView::of(recordPositionalFieldSymbols(t))` the
+            // non-empty list uses) reports it. No second check is added: the
+            // same binder, the same five §22.5 diagnostics, the same site.
+            //
+            // The shapes this arm must NOT reject are decided by the binder
+            // itself, from the same `hasDefault` predicate the local path
+            // uses: a class with NO constructor has no positional fields and
+            // never reaches this arm; a primary constructor whose parameters
+            // all declare a default the metadata carries binds with the
+            // default omitted (§22.5's "an unbound optional parameter takes
+            // its default"); a default the metadata did NOT carry (an enum
+            // that is not over `int`, #11314) leaves the parameter required,
+            // so the omission is refused with the same §22.5 message the
+            // non-empty spelling gets.
             //
             // fix #3162 (§22.10 / §22.8 step 0 / §2.8.3 rule 4, v0.254): it is
             // supported now, and this is the ordinary §22.5/§5.1 check over the
@@ -45013,6 +45056,19 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             // the message is exactly right. (#3196 closes both halves of the
             // local silence for the named-shape and correctly-typed case;
             // #3202 remains for default carriage only.)
+            //
+            // fix #3202 (v0.254) closed the carriage half: the primary
+            // parameter's default now crosses the wire as
+            // `MetaMember::posParamDefaultText` and rides on the synthetic
+            // `posParam` the loader builds, so `FormalsView::hasDefault`
+            // answers TRUE for it and the binder leaves the slot to its
+            // default. The imprecision that REMAINS is the one #11098 named:
+            // a default the exporter cannot render as a value the importer
+            // would read the same way (an enum that is not over `int`,
+            // #11314) is dropped by the exporter, so the parameter stays
+            // required and the omission is refused — the right refusal, for
+            // the right reason, with the §22.5 message this binder already
+            // speaks.
             checkPositionalNewArgsFromSymbols(ne, t);
             return;
         }
