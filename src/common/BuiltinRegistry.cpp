@@ -775,7 +775,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 481> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 484> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -947,6 +947,45 @@ constexpr std::array<BuiltinParamRow, 481> kBuiltinParams = {{
     {"StringBuilder", "Remove", 2, 2, 0x03, {"startIndex", "length", "", "", "", "", "", ""}, {kBPTInt, kBPTInt, 0, 0, 0, 0, 0, 0}, "Remove(startIndex: int, length: int): StringBuilder"},
     {"StringBuilder", "Replace", 2, 2, 0x03, {"oldValue", "newValue", "", "", "", "", "", ""}, {kBPTString, kBPTString, 0, 0, 0, 0, 0, 0}, "Replace(oldValue: string, newValue: string): StringBuilder"},
     {"StringBuilder", "Clear", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "Clear(): StringBuilder"},
+    // fix #6882 (spec §22.5, v0.376): the §2.1 `Console` class's DECLARED
+    // PARAMETER NAMES — the §22.5 NAME surface this table did not carry.
+    //
+    // THE DEFECT. `Console.WriteLine(foo := "x")` compiled clean, printed
+    // `x` and exited 0: the table carried NO `Console` row, so the §22.5
+    // binder (`ExprTC::checkBuiltinNamedArgs`) did not claim the call, the
+    // name was neither matched nor rejected, and the argument bound
+    // POSITIONALLY. §22.5 (v0.376): "a named argument binds the parameter it
+    // names" — and `foo` names no parameter of `Console.WriteLine`, so the
+    // call is a compile error (§22.6), exactly as it is at a user method.
+    //
+    // THE DECLARED SURFACE (stdlib §2.1, transcribed, not inferred):
+    //
+    //     public static method Write(value: string);
+    //     public static method Write(value: Object);
+    //     public static method WriteLine();
+    //     public static method WriteLine(value: string);
+    //     public static method WriteLine(value: Object);
+    //
+    // So every ONE-PARAMETER form declares the name `value` and the
+    // NO-ARGUMENT form declares none (a form with no parameter declares no
+    // §22.5 name). The `sig` column quotes the two forms of the one
+    // argument count in the standard library's own words (" / " separates
+    // two overloads of the same argument count).
+    //
+    // The `kinds` column is the DECLARED TYPE set of that position, and it
+    // is the `TextWriter` rows' set — stdlib §2.1 says "`Console.Write` and
+    // `Console.WriteLine` ARE `Console.Out.Write` and `Console.Out.WriteLine`:
+    // one destination", and the console's own arm already reads the
+    // `TextWriter` rows for the declared surface (stdlib §7.4 declares the
+    // `char` overload and the #1355 note declares the per-type ones beside
+    // it).
+    //
+    // The §7.3 mask is 0x01: stdlib §2.1 says "No overload takes a nullable
+    // parameter", so the `value` position is non-nullable in every declared
+    // overload of that argument count.
+    {"Console", "Write", 1, 1, 0x01, {"value", "", "", "", "", "", "", ""}, {kBPTString | kBPTChar | kBPTObject | kBPTBool | kBPTInt | kBPTByte | kBPTSByte | kBPTShort | kBPTUShort | kBPTUInt | kBPTLong | kBPTULong | kBPTFloat | kBPTDouble | kBPTDecimal, 0, 0, 0, 0, 0, 0, 0}, "Write(value: string) / Write(value: Object)"},
+    {"Console", "WriteLine", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "WriteLine()"},
+    {"Console", "WriteLine", 1, 1, 0x01, {"value", "", "", "", "", "", "", ""}, {kBPTString | kBPTObject | kBPTBool | kBPTInt | kBPTByte | kBPTSByte | kBPTShort | kBPTUShort | kBPTUInt | kBPTLong | kBPTULong | kBPTFloat | kBPTDouble | kBPTDecimal, 0, 0, 0, 0, 0, 0, 0}, "WriteLine(value: string) / WriteLine(value: Object)"},
     {"Math", "Abs", 1, 1, 0x01, {"x", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Abs(x: int): int"},
     {"Math", "Abs", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTLong, 0, 0, 0, 0, 0, 0, 0}, "Abs(x: long): long"},
     {"Math", "Abs", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTDouble, 0, 0, 0, 0, 0, 0, 0}, "Abs(x: double): double"},

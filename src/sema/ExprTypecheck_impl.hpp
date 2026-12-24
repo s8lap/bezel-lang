@@ -7484,6 +7484,33 @@ private:
             if (c == &ce) return true;
         return false;
     }
+    // fix #6882 (§22.5, §22.6, stdlib §2.1, v0.377): the calls the CONSOLE
+    // arm has already refused for their NUMBER OF ARGUMENTS (stdlib §2.1's
+    // overload set: `Write` takes exactly one argument, `WriteLine` takes
+    // zero or one). The §22.5 binder for built-ins
+    // (`ExprTC::checkBuiltinNamedArgs`) reads the ONE parameter table's rows
+    // for the EXACT argument count, so a call the console arm refused
+    // carries NO row — and the binder answered its own "the compiler carries
+    // no parameter names for it at N argument(s)" limitation on top of the
+    // console arm's refusal. TWO diagnostics for ONE call, where the USER
+    // path draws one.
+    //
+    // The limitation sentence is also FALSE there: `Console.Write` DOES carry
+    // the declared §22.5 name `value` (the one-argument row), so the
+    // sentence reads as a claim about the MEMBER when it is a claim about the
+    // two-argument FORM only.
+    //
+    // So where the console arm has refused the number of arguments, the §22.5
+    // binder STANDS DOWN — as at a user method, where the arity refusal and
+    // the §22.5 binding are the same gate.
+    std::vector<const ast::CallExpr*> consoleArityRefused_;
+    // fix #6882 (§22.5, §22.6, stdlib §2.1, v0.377): has the console arm
+    // already refused this call's number of arguments?
+    bool consoleArityAlreadyRefused(const ast::CallExpr& ce) const {
+        for (const ast::CallExpr* c : consoleArityRefused_)
+            if (c == &ce) return true;
+        return false;
+    }
     // fix #6782 (§7, §7.4, v0.340): the nullness-only report both checks
     // share: `arg` is the `null` literal or nullable after §7.4 narrowing
     // (readonly fields included). Never a type check.

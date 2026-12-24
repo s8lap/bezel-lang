@@ -21412,6 +21412,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         ctx_.diagnostics().report(
                             Severity::Error, ce.span.begin,
                             consoleArityDiagnostic(nargs));
+                        // fix #6882 (§22.5, §22.6, stdlib §2.1, v0.377): the
+                        // §22.5 binder for built-ins stands down for a call
+                        // whose NUMBER OF ARGUMENTS the console arm has
+                        // already refused — one call, one error, as at a user
+                        // method.
+                        consoleArityRefused_.push_back(&ce);
                     }
                 } else {
                     // fix #10509 (spec §7.5, v0.363; stdlib §2.1 / §7.4, v0.363):
@@ -21467,6 +21473,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                                 ctx_.diagnostics().report(
                                     Severity::Error, ce.span.begin,
                                     consoleArityDiagnostic(nargs));
+                                // fix #6882 (§22.5, §22.6, stdlib §2.1,
+                                // v0.377): the §22.5 binder stands down for a
+                                // call whose NUMBER OF ARGUMENTS the console
+                                // arm has already refused — one call, one
+                                // error, as at a user method.
+                                consoleArityRefused_.push_back(&ce);
                             }
                         }
                         if (ce.args.size() == 1 && ce.args[0].value &&
@@ -41897,6 +41909,30 @@ void ExprTC::checkBuiltinNamedArgs(const ast::CallExpr& ce, Symbol* calleeSym) {
     std::string_view head =
         builtinCallHeadHonouringArgNames(ctx_, ce, &honoured);
     if (!honoured) return;
+
+    // fix #6882 (§22.5, §22.6, stdlib §2.1, v0.377): where the CONSOLE arm
+    // has refused the NUMBER OF ARGUMENTS, this binder stands down.
+    //
+    // The console arm owns the built-in console's overload set (stdlib §2.1:
+    // `Write` takes exactly one argument, `WriteLine` takes zero or one), so
+    // a call at any other count is refused there, with the console's own
+    // wording. This binder reads the ONE parameter table's rows for the
+    // EXACT argument count, and a refused count carries NO row — so the
+    // binder's own LIMITATION-1 sentence ("the compiler carries no parameter
+    // names for it at N argument(s)") landed ON TOP of the console arm's
+    // refusal: TWO diagnostics for ONE call, where the USER path draws one.
+    //
+    // The limitation sentence is also FALSE there: `Console.Write` DOES carry
+    // the declared §22.5 name `value` (the one-argument row), so the sentence
+    // reads as a claim about the MEMBER when it is a claim about the
+    // two-argument FORM only.
+    //
+    // §22.6 is the arity rule and §22.5 is the naming rule, and at a USER
+    // method one gate answers both: the arity refusal and the name refusal
+    // are the same binding, and a call at a count no declared form takes has
+    // no binding to report. So the binder stands down here for the same
+    // reason it stands down at a user method: there is no parameter to name.
+    if (consoleArityAlreadyRefused(ce)) return;
 
     const std::string desc = std::string("call to built-in `") +
                              std::string(head) + "." + std::string(member) +
