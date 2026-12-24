@@ -9827,6 +9827,16 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
         } else if (getterExpr) {
             llvm::Value* v = lowerExpr(*getterExpr);
             if (!terminatorOrNull(builder_.GetInsertBlock())) {
+                // The value at the property's type: a widened number (§5.1), or
+                // the nullable value type that `T?` is in this instantiation
+                // (§7.2, §14.1).
+                const sema::TypeRef* bodyTy = ctx_.exprType(*getterExpr);
+                const bool bodyUnsigned =
+                    bodyTy && bodyTy->kind == sema::TypeRef::Kind::Primitive &&
+                    isUnsignedPrim(bodyTy->primitive);
+                v = coerceNumericToType(
+                    coerceToNullableSlot(valTy, v, bodyUnsigned), valTy,
+                    bodyUnsigned);
                 // #510 / §7 / §12.1 / §13 (Bug3): when the property return
                 // type is a nullable value type ({ i8, T } struct) but
                 // lowerExpr returned the raw inner value (e.g. i1 for `true`,

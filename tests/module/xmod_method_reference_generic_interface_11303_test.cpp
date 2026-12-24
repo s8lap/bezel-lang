@@ -40,3 +40,42 @@ end Program;
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("5000000000 7000000000\n"));
 }
+
+// A `T?` of the interface is the nullable type of the argument (§7.2).
+BEZEL_TEST(xmod_method_reference_generic_interface_11303,
+           nullable_type_parameter_spec_27_6) {
+    auto r = runAotModules({{"Lib", R"BZ(
+module Lib;
+public interface IGate<T>
+  method Missing(x: T?): bool;
+  method Give(x: T): T?;
+end IGate;
+public class Doubles: IGate<double>
+  public method Missing(x: double?): bool => x is null;
+  public method Give(x: double): double? => x;
+end Doubles;
+public class Decimals: IGate<decimal>
+  public method Missing(x: decimal?): bool => x is null;
+  public method Give(x: decimal): decimal? => x;
+end Decimals;
+)BZ"},
+                            {"App", R"BZ(
+module App;
+import Lib;
+public class Program
+  public static method Main()
+    using var k := new Doubles();
+    using var m := new Decimals();
+    var d: IGate<double> := k;
+    var e: IGate<decimal> := m;
+    var missing := d.Missing;
+    var give := e.Give;
+    Console.WriteLine($"{missing(null)} {missing(1.5)} {(give(2.5m) ?? 0m)}");
+  end Main;
+end Program;
+)BZ"}},
+                           "App");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("True False 2.5\n"));
+}

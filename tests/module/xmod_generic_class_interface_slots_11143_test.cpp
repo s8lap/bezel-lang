@@ -123,3 +123,43 @@ end Program;
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("ab 3 5000000000 3\n"));
 }
+
+// The slot of an expression-bodied property holds the value at the property's
+// type: `T?` at a value type, and a widened number (§5.1, §7.2). The program did
+// not compile, also when nothing reads the property.
+BEZEL_TEST(xmod_generic_class_interface_slots_11143,
+           expression_property_converts_its_value_spec_23_2) {
+    auto r = runAotModules({{"Lib", R"BZ(
+module Lib;
+public interface IHolder<T>
+  readonly property Item: T?;
+  readonly property None: T?;
+  readonly property Size: long;
+end IHolder;
+public class Holder<T>: IHolder<T>
+  private _item: T;
+  private _size: uint := 4000000000u;
+  public constructor(item: T)
+    _item := item;
+  end constructor;
+  public property Item: T? => _item;
+  public property None: T? => null;
+  public property Size: long => _size;
+end Holder;
+)BZ"},
+                            {"App", R"BZ(
+module App;
+import Lib;
+public class Program
+  public static method Main()
+    using var k := new Holder<long>(5000000000L);
+    var h: IHolder<long> := k;
+    Console.WriteLine($"{(h.Item ?? 1L)} {(h.None ?? 2L)} {h.Size}");
+  end Main;
+end Program;
+)BZ"}},
+                           "App");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("5000000000 2 4000000000\n"));
+}

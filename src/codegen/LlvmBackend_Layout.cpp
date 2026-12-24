@@ -10403,6 +10403,14 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             }
             return -1;
         };
+        // The argument's own type for a `T`, its nullable type for a `T?`.
+        auto argumentType = [&](int index, bool nullable) -> llvm::Type* {
+            const sema::TypeRef* arg = (*ifaceArgs)[index];
+            if (!arg || !nullable || arg->nullable) return lowerTypeRef(arg);
+            sema::TypeRef optional = *arg;
+            optional.nullable = true;
+            return lowerTypeRef(&optional);
+        };
         // Resolve a parameter position to the GENERIC-PARAMETER NAME its
         // declared type refers to ("" when the declared type is concrete).
         // Two evidence sources: the symbol-side `resolvedDeclType` (imported
@@ -10435,9 +10443,11 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             if (gi < 0 ||
                 gi >= static_cast<int>(ifaceArgs->size()))
                 continue;
-            const sema::TypeRef* arg = (*ifaceArgs)[gi];
-            if (!arg) continue;
-            llvm::Type* nt = lowerTypeRef(arg);
+            if (!(*ifaceArgs)[gi]) continue;
+            llvm::Type* nt = argumentType(
+                gi, (ps && ps->resolvedDeclType)
+                        ? ps->resolvedDeclType->nullable
+                        : (ps && ps->declType && ps->declType->nullable));
             if (!nt || nt == newParamTys[i + 1]) continue;
             newParamTys[i + 1] = nt;  // +1: param 0 is the `this` ptr
             changed = true;
@@ -10457,8 +10467,9 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
                     int gi = findGenericArgIdx(retRt->headName());
                     if (gi >= 0 &&
                         gi < static_cast<int>(ifaceArgs->size())) {
-                        if (const sema::TypeRef* arg = (*ifaceArgs)[gi]) {
-                            if (llvm::Type* nt = lowerTypeRef(arg)) {
+                        if ((*ifaceArgs)[gi]) {
+                            if (llvm::Type* nt =
+                                    argumentType(gi, retRt->nullable)) {
                                 if (nt != newRetTy) newRetTy = nt;
                             }
                         }
@@ -10472,7 +10483,7 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             isBareTypeParamRef(ret)) {
             const int gi = findGenericArgIdx(ret->headName());
             if (gi >= 0 && gi < static_cast<int>(ifaceArgs->size()))
-                if (llvm::Type* lowered = lowerTypeRef((*ifaceArgs)[gi]))
+                if (llvm::Type* lowered = argumentType(gi, ret->nullable))
                     newRetTy = lowered;
         }
         if (newRetTy != methTy->getReturnType()) changed = true;
