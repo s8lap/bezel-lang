@@ -18836,15 +18836,6 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
         // to the walk below, which reaches an empty closure for an
         // intrinsic symbol and returns false.
     }
-    // §14.2 rule 3 (v0.338, #5817): an interface argument conforms to a bound
-    // interface only through the extension chain, and an interface that
-    // declares or inherits static members is conformed to by no interface.
-    // The keyed interface is the BOUND: a static-free bound that an
-    // interface argument extends still admits it.
-    if (arg->declaration->kind == ast::TypeDeclKind::Interface &&
-        bound->declaration->kind == ast::TypeDeclKind::Interface &&
-        interfaceDeclaresOrInheritsStatics(bound->declaration))
-        return false;
     // BFS over the argument's transitive base/interface set, cycle-guarded.
     // §14.2 (fix #4863, v0.307): the constraint is an interface
     // INSTANTIATION — `where T: IEquatable<Other>` requires T to conform to
@@ -19296,6 +19287,16 @@ static bool argSatisfiesTypeBoundImpl(const TypeRef* arg,
 bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                            SemaContext* ctx, bool boundIsOpen,
                            std::string_view selfParamName) {
+    // §14.2 rule 3 (v0.338, #5817): an interface argument conforms to a bound
+    // interface only through the extension chain, and an interface that
+    // declares or inherits static members is conformed to by no interface.
+    // The keyed interface is the BOUND: a static-free bound that an
+    // interface argument extends still admits it.
+    if (arg && bound && arg->declaration && bound->declaration &&
+        arg->declaration->kind == ast::TypeDeclKind::Interface &&
+        bound->declaration->kind == ast::TypeDeclKind::Interface &&
+        interfaceDeclaresOrInheritsStatics(bound->declaration))
+        return false;
     return argSatisfiesTypeBoundImpl(arg, bound, ctx, boundIsOpen,
                                       selfParamName);
 }
@@ -19305,7 +19306,12 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
 // type parameter.
 bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                            SemaContext* ctx) {
-    return argSatisfiesTypeBoundImpl(arg, bound, ctx, /*boundIsOpen=*/false);
+    return argSatisfiesTypeBound(arg, bound, ctx, /*boundIsOpen=*/false);
+}
+
+bool typeBoundImplies(const TypeRef* have, const TypeRef* want,
+                      SemaContext* ctx) {
+    return argSatisfiesTypeBoundImpl(have, want, ctx, /*boundIsOpen=*/false);
 }
 
 // Is the DECLARED §14.2 bound OPEN — do its type arguments still name an

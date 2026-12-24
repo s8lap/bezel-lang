@@ -740,7 +740,7 @@ BEZEL_TEST(generic_extension_773, satisfied_constraint_self_call_keeps_working_4
 // admits provably satisfies the candidate's clause too. #4306 fixes the
 // `type` arm to test entailment via `ExprTC::isSubtype` (the same
 // declaration-based walk `groundSatisfiesTypeBound`'s ground-case `type`
-// arm already uses for the analogous ground question, ExprTypecheck.cpp
+// arm uses for a bound without type arguments, ExprTypecheck.cpp
 // §19.6/§14.2).
 
 // fix #4306 THE REGRESSION ROW (issue's own repro, ExprTypecheck_Calls.cpp

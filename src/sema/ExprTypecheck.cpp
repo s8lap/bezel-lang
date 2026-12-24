@@ -29,6 +29,7 @@
 #include "common/OwnershipFacts.hpp"  // §35.4/§35.5 (#2208): substitutedChoicePayloadType
 #include "sema/BuiltinMethodSymbols.hpp"
 #include "sema/ConstFold.hpp"
+#include "sema/OpenTypeBound.hpp"  // typeBoundImplies (§14.2 / §26.4)
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeInstantiationSites.hpp"  // fix #10892: the generic TYPE's instantiation sites, published by the Resolver (§14.1 / §3.6 rule 2)
 #include "sema/TypeSpelling.hpp"    // spellTypeRefWithArgs: the one speller of a resolved type
@@ -23979,10 +23980,11 @@ static bool extPrimitiveBuiltinBoundViolated(SemaContext& ctx,
 // specificity.
 //
 // PROVABLE only: the verdict is "lacks" when every in-scope bound reached
-// (`forEachConstraintBound` follows the `where T: U` chain) is a type that is
-// not a declaration-based subtype of `bound`. A builtin-interface bound that is
-// not `bound` itself is UNDECIDED (the stdlib's interface relations, e.g. what
-// `INumber` implies, are not modeled here), and a bound with no declaration
+// (`forEachConstraintBound` follows the `where T: U` chain) does not imply
+// `bound`, type arguments included: `T: IG<int>` lacks `IG<string>` (fix
+// #10969). A builtin-interface bound that is not `bound` itself is UNDECIDED
+// (the stdlib's interface relations, e.g. what `INumber` implies, are not
+// modeled here), and a bound with no declaration
 // (the builtin collection heads) is never consulted, so both KEEP the
 // candidate (§26.4's sound direction).
 bool ExprTC::typeParamArgProvablyLacksBound(const TypeRef* arg,
@@ -23996,19 +23998,33 @@ bool ExprTC::typeParamArgProvablyLacksBound(const TypeRef* arg,
     if (name.empty() || !isInScopeTypeParam(name)) return false;
     bool established = false;
     bool undecided = false;
+    // Under `where T: U`, T conforms to what U's constraints guarantee
+    // (§14.2 *Type-parameter bounds*): `U: IG<U>` gives T `IG<U>`, the bound
+    // as it is written. The reading of that bound at T, `IG<T>`, is consulted
+    // beside it only because the walk always accepted it by declaration and a
+    // #10197 row pins that; §14.2 does not give T `IG<T>`.
+    std::unordered_map<std::string_view, TypeRef*> chained;
     auto consult = [&](TypeRef* ctr) -> bool {
-        if (!ctr || !ctr->declaration) return false;
-        if (ctr->declaration == bound->declaration ||
-            isSubtype(ctr->declaration, bound->declaration)) {
+        if (!ctr) return false;
+        if (!ctr->declaration) {
+            if (isInScopeTypeParam(ctr->headName()))
+                chained[ctr->headName()] = const_cast<TypeRef*>(arg);
+            return false;
+        }
+        if (typeBoundImplies(ctr, bound, &ctx_) ||
+            (!chained.empty() &&
+             typeBoundImplies(substituteReturnType(ctr, chained), bound,
+                              &ctx_))) {
             established = true;
             return true;
         }
-        if (ctr->declaration ==
-            ctx_.builtinInterfaceSym(ctr->declaration->name))
+        if (ctr->declaration != bound->declaration &&
+            ctr->declaration ==
+                ctx_.builtinInterfaceSym(ctr->declaration->name))
             undecided = true;  // unmodeled builtin relation: keep
         return false;
     };
-    forEachConstraintBound(name, consult);
+    forEachConstraintBound(name, consult, /*includeDeclarationless=*/true);
     // fix-forward #10197 (§14.2 *Constraints on overrides and interface
     // implementations*, v0.361): "An `override` of a generic method, and a
     // method implementing a generic interface method ..., inherits the

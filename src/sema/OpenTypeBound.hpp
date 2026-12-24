@@ -66,6 +66,13 @@ bool argSatisfiesTypeBound(const TypeRef* arg, const TypeRef* bound,
                            SemaContext* ctx, bool boundIsOpen,
                            std::string_view selfParamName = {});
 
+// Does every type that satisfies the bound `have` satisfy the bound `want`?
+// §14.2 *A type parameter as the type argument*: the constraints in scope
+// decide for a type parameter. The same walk, without rule 3: `have` is an
+// interface here, but the type argument is not.
+bool typeBoundImplies(const TypeRef* have, const TypeRef* want,
+                      SemaContext* ctx);
+
 }  // namespace sema
 }  // namespace bezel
 
