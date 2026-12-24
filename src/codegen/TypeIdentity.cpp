@@ -26,6 +26,14 @@ std::string mangledTypeName(const sema::TypeSymbol* ts) {
     return ts->moduleName + "." + cls;
 }
 
+std::string identityTypeName(const sema::TypeSymbol* ts) {
+    if (!ts || !ts->isSynthesizedPrelude) return mangledTypeName(ts);
+    std::string name = "%p." + std::string(ts->name);
+    if (!ts->genericParams.empty())
+        name += "." + std::to_string(ts->genericParams.size());
+    return name;
+}
+
 std::string mangleTypeRefForSymbol(const sema::TypeRef* t) {
     if (!t) return "v";
     std::string s;
@@ -93,16 +101,15 @@ std::string mangleTypeRefForSymbol(const sema::TypeRef* t) {
 //   Node   := Decl ['<' T {',' T} '>']      a declared Named type
 //           | '%' Ident ['<' T {',' T} '>'] a declaration-less builtin head
 //           | '%p.' Ident ['.' Arity] ['<' … '>']   a synthesized prelude type
+//                                       (`DayOfWeek`, injected in every module)
 //           | '%' PrimKeyword | '%unit' | '%err' | '%v'
 //           | '[' Size ['o'] ']' T          an inline array (o = owned)
 //           | '(' [Param {',' Param}] ')=' ['owned:'] '{' T '}'   a function type
 //   Param  := [Modifier ':'] T
 //
-// `Decl` is `mangledTypeName`. The braces around a function's return type keep
-// the postfix '?' unambiguous: `(A)={B?}` returns `B?`, and `(A)={B}?` is a
-// nullable function returning `B`. A synthesized prelude type (`DayOfWeek`) is
-// injected into every module under that module's name, so it is spelled without
-// one.
+// `Decl` and the prelude node are `identityTypeName`. The braces around a
+// function's return type keep the postfix '?' unambiguous: `(A)={B?}` returns
+// `B?`, and `(A)={B}?` is a nullable function returning `B`.
 std::string typeIdentitySpelling(const sema::TypeRef* t) {
     using TK = sema::TypeRef::Kind;
     if (!t) return "%v";
@@ -120,13 +127,8 @@ std::string typeIdentitySpelling(const sema::TypeRef* t) {
     std::string s;
     switch (t->kind) {
         case TK::Named:
-            if (t->declaration && t->declaration->isSynthesizedPrelude) {
-                const sema::TypeSymbol* d = t->declaration;
-                s = "%p." + std::string(d->name);
-                if (!d->genericParams.empty())
-                    s += "." + std::to_string(d->genericParams.size());
-            } else if (t->declaration) {
-                s = mangledTypeName(t->declaration);
+            if (t->declaration) {
+                s = identityTypeName(t->declaration);
             } else {
                 s = "%" + std::string(t->headName());
             }

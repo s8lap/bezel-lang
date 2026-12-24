@@ -39,6 +39,12 @@ namespace bezel::codegen::type_identity {
 // `TypeSymbol::qualifiedTypeName()`. Null gives the empty string.
 std::string mangledTypeName(const sema::TypeSymbol* ts);
 
+// The name of a declared type as part of a runtime type identity (§2.8.3 rules
+// 3 and 4), which every module of a program must spell alike. It is
+// `mangledTypeName`, except that a synthesized prelude type, which each module
+// carries under its own name, is "%p.<name>[.<arity>]".
+std::string identityTypeName(const sema::TypeSymbol* ts);
+
 // A readable symbol-name fragment for a resolved type, arguments included
 // (§2.8.3 rule 3). It is the same in every run. It is NOT injective: `Q?` and a
 // record named `Qn` both give "Qn". Where two types must never share a name,

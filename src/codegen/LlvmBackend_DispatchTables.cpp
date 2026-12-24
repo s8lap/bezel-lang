@@ -11554,7 +11554,9 @@ std::string Emitter::fnSigIdentityKey(const sema::TypeRef* t, bool top) {
             break;
         case K::Named:
             if (t->declaration) {
-                s = type_identity::mangledTypeName(t->declaration);
+                // fix #10915 (§12.7 / §2.8.3 rule 3): a prelude type is one
+                // type in every module.
+                s = type_identity::identityTypeName(t->declaration);
             } else {
                 s = std::string(!t->aliasResolvedHead.empty()
                                     ? t->aliasResolvedHead
