@@ -17505,11 +17505,32 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdas(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
     // Collect every LambdaExpr in the body (collectBodyLambdas already
     // descends into nested lambdas, so the flat list covers all nesting).
+    //
+    // fix #11334 (§36.1, §37.4, v0.376): the flat list stays FLAT — it is
+    // this pass's COVERAGE net: every lambda in the method body is walked
+    // even if the enclosing-scope walk below cannot reach it (a lambda in a
+    // `const` initializer, say — a statement form the enclosing-scope walk
+    // does not descend into). What changed is that a body reached twice is
+    // walked ONCE: the flat list's turn for a nested lambda comes AFTER the
+    // enclosing scope's walk reached it, and the set below skips the second
+    // walk. Before the fix the nested lambda was walked once per ANCESTOR
+    // (2^(L-1) walks for a chain of L nested lambdas — #11334's measured
+    // 1.7x per level), because the enclosing-scope walk's nested-lambda
+    // collection was FLAT too (it listed every descendant, and each of those
+    // walks listed every descendant of ITS own). The nested collections are
+    // now DIRECT (`descendIntoNestedLambdas == false`): a nested lambda is
+    // found by its immediate enclosing scope, which is #4271's contract
+    // ("A nested lambda's enclosing scope is either the method body (the
+    // FIRST-level lambda case) or an OUTER lambda body mid-walk").
+    lambdaPinBodiesWalked_.clear();
     std::vector<const ast::LambdaExpr*> lambdas;
     for (const auto& s : body) {
         if (s) collectBodyLambdas(*s, lambdas);
     }
     for (const ast::LambdaExpr* lam : lambdas) {
+        // The body is walked at most once per pass: the enclosing scope's
+        // walk already walked this one (see the comment above).
+        if (!lambdaPinBodiesWalked_.insert(lam).second) continue;
         // Save the outer scope's state — the pre-pass runs ahead of the
         // dataflow's LocalDecl/visitStmt walk for the METHOD body, so the
         // outer `states_` is the pre-seed state (parameters + nothing else).
@@ -17553,7 +17574,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdas(
         // nested lambdas.
         if (lam->exprBody) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*lam->exprBody, nestedLambdas);
+            collectBodyLambdasExpr(*lam->exprBody, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas) {
                 applyUsingVarBorrowPinInLambdaBody(*nested);
             }
@@ -17734,7 +17755,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
             // above — §28.2 names both spellings. // per §28.2, §21.1
             bindHeldBorrows(findLocalSymbol(*lc), lc->value.get());
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*lc->value, nestedLambdas);
+            collectBodyLambdasExpr(*lc->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -17766,7 +17787,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
             recordMovesIn(*rs->value);
             everDischarged_ = savedEverDischarged;
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*rs->value, nestedLambdas);
+            collectBodyLambdasExpr(*rs->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -17831,7 +17852,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
             // affect it. // per §28.3 K1.3/K3.5, v0.295
             handleDischarge(*es->expr);
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*es->expr, nestedLambdas);
+            collectBodyLambdasExpr(*es->expr, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18508,13 +18529,13 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         }
         if (as->target) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*as->target, nestedLambdas);
+            collectBodyLambdasExpr(*as->target, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
         if (as->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*as->value, nestedLambdas);
+            collectBodyLambdasExpr(*as->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18523,7 +18544,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(&s)) {
         if (ts->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ts->value, nestedLambdas);
+            collectBodyLambdasExpr(*ts->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18532,7 +18553,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
         if (ifs->ifBranch.condition) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ifs->ifBranch.condition, nestedLambdas);
+            collectBodyLambdasExpr(*ifs->ifBranch.condition, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18611,7 +18632,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
             states_ = savedIfStates;
             if (el.condition) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*el.condition, nestedLambdas);
+                collectBodyLambdasExpr(*el.condition, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyUsingVarBorrowPinInLambdaBody(*nested);
             }
@@ -18659,7 +18680,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
         if (ws->condition) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ws->condition, nestedLambdas);
+            collectBodyLambdasExpr(*ws->condition, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18739,13 +18760,13 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
         if (fs->iterable) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*fs->iterable, nestedLambdas);
+            collectBodyLambdasExpr(*fs->iterable, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
         if (fs->withExpr) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*fs->withExpr, nestedLambdas);
+            collectBodyLambdasExpr(*fs->withExpr, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18791,7 +18812,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* is = dynamic_cast<const ast::IncrementStmt*>(&s)) {
         if (is->target) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*is->target, nestedLambdas);
+            collectBodyLambdasExpr(*is->target, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18937,7 +18958,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                 }
             }
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ds->value, nestedLambdas);
+            collectBodyLambdasExpr(*ds->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -18946,7 +18967,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* ys = dynamic_cast<const ast::YieldStmt*>(&s)) {
         if (ys->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ys->value, nestedLambdas);
+            collectBodyLambdasExpr(*ys->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -19109,7 +19130,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                 // nested lambdas).
                 handleDischarge(*arm.guard);
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*arm.guard, nestedLambdas);
+                collectBodyLambdasExpr(*arm.guard, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyUsingVarBorrowPinInLambdaBody(*nested);
             }
@@ -19191,7 +19212,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
     if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
         if (cs->scrutinee) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*cs->scrutinee, nestedLambdas);
+            collectBodyLambdasExpr(*cs->scrutinee, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyUsingVarBorrowPinInLambdaBody(*nested);
         }
@@ -19231,13 +19252,13 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
             states_ = savedCaseStates;
             if (arm.guard) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*arm.guard, nestedLambdas);
+                collectBodyLambdasExpr(*arm.guard, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyUsingVarBorrowPinInLambdaBody(*nested);
             }
             if (arm.exprBody) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*arm.exprBody, nestedLambdas);
+                collectBodyLambdasExpr(*arm.exprBody, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyUsingVarBorrowPinInLambdaBody(*nested);
             }
@@ -19323,6 +19344,12 @@ void MethodOwnership::rewalkLambdaBlock(
 // v0.298, #4271
 void MethodOwnership::applyUsingVarBorrowPinInLambdaBody(
         const ast::LambdaExpr& lam) {
+    // fix #11334 (§36.1, §37.4, v0.376): a body is walked ONCE per pass —
+    // the flat list in `applyUsingVarBorrowPinInLambdas` reaches this body
+    // too, and the walker's own descent reaches it from its immediate
+    // enclosing scope. See that function's comment for the measured cost
+    // this removes (2^(L-1) walks for a chain of L nested lambdas).
+    if (!lambdaPinBodiesWalked_.insert(&lam).second) return;
     BlockState savedStates = states_;
     auto savedFieldMovedFrom = fieldMovedFrom_;
     // See #4271 comment in `applyUsingVarBorrowPinInLambdas` for the full
@@ -19341,7 +19368,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaBody(
     seedCapturedOuterLocals(lam, savedStates);
     if (lam.exprBody) {
         std::vector<const ast::LambdaExpr*> nestedLambdas;
-        collectBodyLambdasExpr(*lam.exprBody, nestedLambdas);
+        collectBodyLambdasExpr(*lam.exprBody, nestedLambdas, /*descend=*/false);
         for (const ast::LambdaExpr* nested : nestedLambdas)
             applyUsingVarBorrowPinInLambdaBody(*nested);
     }
@@ -19362,9 +19389,30 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaBody(
     recordLambdaBodyExitOwnedLocals(lam);
     lambdaExitStates_ = std::move(savedLambdaExits);
     lambdaExitUncertain_ = savedExitUncertain;
+    // prep #4146 Stage 2-A (§36.1, v0.298): the experimental lambda dataflow
+    // flag's CFG walk, the sibling of the one in
+    // `applyUsingVarBorrowPinInLambdas`. fix #11334: before the fix, EVERY
+    // lambda body was walked by the flat list, so the flag's CFG walk ran for
+    // every body; now a body is walked ONCE — by its immediate enclosing
+    // scope — so the flag's CFG walk has to run here too, or a NESTED body
+    // would lose it.
+    //
+    // fix #11334 round 2: the capture set is restored BEFORE this walk, the
+    // order `applyUsingVarBorrowPinInLambdas` uses for a body it walks
+    // itself. The two walks must be the SAME walk: a body is now walked once,
+    // by whichever route reaches it first (the flat list or the enclosing
+    // scope's descent), so a difference between the two shapes would make the
+    // result depend on that order. // per §36.1
+    lambdaCapturedSyms_ = std::move(savedCaptured);
+    if (std::getenv("BEZEL_OWNERSHIP_LAMBDA_DATAFLOW") &&
+        std::atoi(std::getenv("BEZEL_OWNERSHIP_LAMBDA_DATAFLOW")) == 1) {
+        // Seed from savedStates: these are the outer-scope entries for every
+        // captured local at the point the lambda is defined — exactly what
+        // runLambdaBody needs as its entry state.
+        runLambdaBody(&lam, savedStates);
+    }
     states_ = std::move(savedStates);
     fieldMovedFrom_ = std::move(savedFieldMovedFrom);
-    lambdaCapturedSyms_ = std::move(savedCaptured);
 }
 
 // fix-forward #8939 (§28.3, v0.359): is this lambda body's exit structure one
@@ -19648,6 +19696,23 @@ void MethodOwnership::runLambdaBody(
 // per §28.3, §17.13, §28.9, #2674
 void MethodOwnership::applyLambdaBodyDiscardStmtFlags(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+    // fix #11334 (§36.1, §37.4, v0.376): the flat list stays FLAT — it is
+    // this pass's COVERAGE net (every lambda in the method body is walked,
+    // even one the enclosing-scope walk cannot reach). A body reached twice
+    // is walked ONCE (see `applyUsingVarBorrowPinInLambdas`'s comment for
+    // the measured cost this removes).
+    //
+    // THE MARK BELONGS TO THE WALKER, NOT TO THIS LIST. The "walked once"
+    // mark is `lambdaDiscardBodiesWalked_`, and the function that WALKS a
+    // body is `applyLambdaBodyDiscardStmtFlagsBody` — so the callee owns the
+    // mark and this list must not take it. (fix #11334 round 2: this list
+    // took the mark and then called the callee, the callee found its own
+    // mark present and returned — so the WHOLE PASS DID NOTHING: every
+    // `_ := <fresh owned value>;` in a lambda body stopped being disposed at
+    // the end of the discard statement (§17.13), which leaked. The mark now
+    // lives only in the callee, which is also what the nested descent and
+    // the statement walker call, so one mark covers every route to a body.)
+    lambdaDiscardBodiesWalked_.clear();
     std::vector<const ast::LambdaExpr*> lambdas;
     for (const auto& s : body) {
         if (s) collectBodyLambdas(*s, lambdas);
@@ -19663,13 +19728,25 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlags(
 // Body`'s save/clear/walk/restore shape, recursing into nested lambdas.
 void MethodOwnership::applyLambdaBodyDiscardStmtFlagsBody(
         const ast::LambdaExpr& lam) {
+    // fix #11334 (§36.1, §37.4, v0.376): a body is walked ONCE per pass —
+    // the flat list above reaches this body too. THE MARK IS TAKEN HERE,
+    // because THIS is the function that walks the body: whoever marks a body
+    // must walk it, or the body is never walked at all (fix #11334 round 2:
+    // the flat list used to take the mark and then call this function, which
+    // found its own mark present and returned — the pass did nothing and
+    // every discarded fresh owned value in a lambda body leaked). The
+    // sibling pass is the same shape: `applyUsingVarBorrowPinInLambdas`
+    // takes the mark for a body it walks ITSELF, and this pass's counterpart
+    // `applyUsingVarBorrowPinInLambdaBody` takes it for a body it walks
+    // itself — one owner of the mark per walk, never two.
+    if (!lambdaDiscardBodiesWalked_.insert(&lam).second) return;
     BlockState savedStates = states_;
     auto savedFieldMovedFrom = fieldMovedFrom_;
     states_.clear();
     fieldMovedFrom_.clear();
     if (lam.exprBody) {
         std::vector<const ast::LambdaExpr*> nestedLambdas;
-        collectBodyLambdasExpr(*lam.exprBody, nestedLambdas);
+        collectBodyLambdasExpr(*lam.exprBody, nestedLambdas, /*descend=*/false);
         for (const ast::LambdaExpr* nested : nestedLambdas)
             applyLambdaBodyDiscardStmtFlagsBody(*nested);
     }
@@ -19695,7 +19772,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
         // cannot be a DiscardStmt — discard flag-setting does not apply.
         if (ld->initializer) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ld->initializer, nestedLambdas);
+            collectBodyLambdasExpr(*ld->initializer, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19704,7 +19781,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
         if (lc->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*lc->value, nestedLambdas);
+            collectBodyLambdasExpr(*lc->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19713,7 +19790,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
         if (rs->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*rs->value, nestedLambdas);
+            collectBodyLambdasExpr(*rs->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19731,7 +19808,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
         // the OWNERSHIP-pass-set flags they shadow.
         if (es->expr) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*es->expr, nestedLambdas);
+            collectBodyLambdasExpr(*es->expr, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19794,7 +19871,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
         // so the nested lambda's body is also walked.
         if (ds->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ds->value, nestedLambdas);
+            collectBodyLambdasExpr(*ds->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19803,13 +19880,13 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         if (as->target) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*as->target, nestedLambdas);
+            collectBodyLambdasExpr(*as->target, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
         if (as->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*as->value, nestedLambdas);
+            collectBodyLambdasExpr(*as->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19818,7 +19895,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(&s)) {
         if (ts->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ts->value, nestedLambdas);
+            collectBodyLambdasExpr(*ts->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19827,7 +19904,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
         if (ifs->ifBranch.condition) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ifs->ifBranch.condition, nestedLambdas);
+            collectBodyLambdasExpr(*ifs->ifBranch.condition, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19836,7 +19913,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
         for (const auto& el : ifs->elifBranches) {
             if (el.condition) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*el.condition, nestedLambdas);
+                collectBodyLambdasExpr(*el.condition, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyLambdaBodyDiscardStmtFlagsBody(*nested);
             }
@@ -19850,7 +19927,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
         if (ws->condition) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ws->condition, nestedLambdas);
+            collectBodyLambdasExpr(*ws->condition, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19861,13 +19938,13 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
         if (fs->iterable) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*fs->iterable, nestedLambdas);
+            collectBodyLambdasExpr(*fs->iterable, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
         if (fs->withExpr) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*fs->withExpr, nestedLambdas);
+            collectBodyLambdasExpr(*fs->withExpr, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19883,7 +19960,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* is = dynamic_cast<const ast::IncrementStmt*>(&s)) {
         if (is->target) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*is->target, nestedLambdas);
+            collectBodyLambdasExpr(*is->target, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19892,7 +19969,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* ys = dynamic_cast<const ast::YieldStmt*>(&s)) {
         if (ys->value) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*ys->value, nestedLambdas);
+            collectBodyLambdasExpr(*ys->value, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
@@ -19904,7 +19981,7 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
         for (const auto& arm : trys->catches) {
             if (arm.guard) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*arm.guard, nestedLambdas);
+                collectBodyLambdasExpr(*arm.guard, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyLambdaBodyDiscardStmtFlagsBody(*nested);
             }
@@ -19917,20 +19994,20 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
     if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
         if (cs->scrutinee) {
             std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*cs->scrutinee, nestedLambdas);
+            collectBodyLambdasExpr(*cs->scrutinee, nestedLambdas, /*descend=*/false);
             for (const ast::LambdaExpr* nested : nestedLambdas)
                 applyLambdaBodyDiscardStmtFlagsBody(*nested);
         }
         for (const auto& arm : cs->arms) {
             if (arm.guard) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*arm.guard, nestedLambdas);
+                collectBodyLambdasExpr(*arm.guard, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyLambdaBodyDiscardStmtFlagsBody(*nested);
             }
             if (arm.exprBody) {
                 std::vector<const ast::LambdaExpr*> nestedLambdas;
-                collectBodyLambdasExpr(*arm.exprBody, nestedLambdas);
+                collectBodyLambdasExpr(*arm.exprBody, nestedLambdas, /*descend=*/false);
                 for (const ast::LambdaExpr* nested : nestedLambdas)
                     applyLambdaBodyDiscardStmtFlagsBody(*nested);
             }
@@ -20086,96 +20163,103 @@ bool MethodOwnership::isOwnedParameterInEnclosingFrame(sema::Symbol* sym) {
 // lambda's own body). Structural recursion mirroring scopedPreScanStmt; a form
 // this walker does not descend into merely under-collects (misses a lambda),
 // never over-rejects. // per §28.3 SB01-B (v0.190)
+//
+// fix #11334 (§36.1, §37.4, v0.376): the `descendIntoNestedLambdas` parameter
+// — see `collectBodyLambdasExpr`'s own comment. The default (true) is the FLAT
+// list (this lambda and every lambda nested in it) the census consumers want;
+// the false form collects the lambdas this body DIRECTLY holds, which is what
+// the using-var borrow-pin pre-pass needs.
 void MethodOwnership::collectBodyLambdas(
         const ast::Stmt& s,
-        std::vector<const ast::LambdaExpr*>& out) const {
+        std::vector<const ast::LambdaExpr*>& out,
+        bool descendIntoNestedLambdas) const {
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
-        if (ld->initializer) collectBodyLambdasExpr(*ld->initializer, out);
+        if (ld->initializer) collectBodyLambdasExpr(*ld->initializer, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
-        if (lc->value) collectBodyLambdasExpr(*lc->value, out);
+        if (lc->value) collectBodyLambdasExpr(*lc->value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
-        if (rs->value) collectBodyLambdasExpr(*rs->value, out);
+        if (rs->value) collectBodyLambdasExpr(*rs->value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
-        if (es->expr) collectBodyLambdasExpr(*es->expr, out);
+        if (es->expr) collectBodyLambdasExpr(*es->expr, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
-        if (as->target) collectBodyLambdasExpr(*as->target, out);
-        if (as->value) collectBodyLambdasExpr(*as->value, out);
+        if (as->target) collectBodyLambdasExpr(*as->target, out, descendIntoNestedLambdas);
+        if (as->value) collectBodyLambdasExpr(*as->value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(&s)) {
-        if (ts->value) collectBodyLambdasExpr(*ts->value, out);
+        if (ts->value) collectBodyLambdasExpr(*ts->value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
         if (ifs->ifBranch.condition)
-            collectBodyLambdasExpr(*ifs->ifBranch.condition, out);
+            collectBodyLambdasExpr(*ifs->ifBranch.condition, out, descendIntoNestedLambdas);
         for (const auto& bs : ifs->ifBranch.body)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         for (const auto& el : ifs->elifBranches) {
-            if (el.condition) collectBodyLambdasExpr(*el.condition, out);
+            if (el.condition) collectBodyLambdasExpr(*el.condition, out, descendIntoNestedLambdas);
             for (const auto& bs : el.body)
-                if (bs) collectBodyLambdas(*bs, out);
+                if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         }
         for (const auto& bs : ifs->elseBody)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
-        if (ws->condition) collectBodyLambdasExpr(*ws->condition, out);
+        if (ws->condition) collectBodyLambdasExpr(*ws->condition, out, descendIntoNestedLambdas);
         for (const auto& bs : ws->body)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
-        if (fs->iterable) collectBodyLambdasExpr(*fs->iterable, out);
-        if (fs->withExpr) collectBodyLambdasExpr(*fs->withExpr, out);
+        if (fs->iterable) collectBodyLambdasExpr(*fs->iterable, out, descendIntoNestedLambdas);
+        if (fs->withExpr) collectBodyLambdasExpr(*fs->withExpr, out, descendIntoNestedLambdas);
         for (const auto& bs : fs->body)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* db = dynamic_cast<const ast::DoEndBlock*>(&s)) {
         for (const auto& bs : db->body)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* is = dynamic_cast<const ast::IncrementStmt*>(&s)) {
-        if (is->target) collectBodyLambdasExpr(*is->target, out);
+        if (is->target) collectBodyLambdasExpr(*is->target, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
-        if (ds->value) collectBodyLambdasExpr(*ds->value, out);
+        if (ds->value) collectBodyLambdasExpr(*ds->value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ys = dynamic_cast<const ast::YieldStmt*>(&s)) {
-        if (ys->value) collectBodyLambdasExpr(*ys->value, out);
+        if (ys->value) collectBodyLambdasExpr(*ys->value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* trys = dynamic_cast<const ast::TryStmt*>(&s)) {
         for (const auto& bs : trys->body)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         for (const auto& arm : trys->catches) {
-            if (arm.guard) collectBodyLambdasExpr(*arm.guard, out);
-            if (arm.body) collectBodyLambdas(*arm.body, out);
+            if (arm.guard) collectBodyLambdasExpr(*arm.guard, out, descendIntoNestedLambdas);
+            if (arm.body) collectBodyLambdas(*arm.body, out, descendIntoNestedLambdas);
         }
         for (const auto& bs : trys->finallyBody)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
-        if (cs->scrutinee) collectBodyLambdasExpr(*cs->scrutinee, out);
+        if (cs->scrutinee) collectBodyLambdasExpr(*cs->scrutinee, out, descendIntoNestedLambdas);
         for (const auto& arm : cs->arms) {
-            if (arm.guard) collectBodyLambdasExpr(*arm.guard, out);
-            if (arm.exprBody) collectBodyLambdasExpr(*arm.exprBody, out);
+            if (arm.guard) collectBodyLambdasExpr(*arm.guard, out, descendIntoNestedLambdas);
+            if (arm.exprBody) collectBodyLambdasExpr(*arm.exprBody, out, descendIntoNestedLambdas);
             for (const auto& bs : arm.stmts)
-                if (bs) collectBodyLambdas(*bs, out);
+                if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         }
         return;
     }
@@ -20185,107 +20269,133 @@ void MethodOwnership::collectBodyLambdas(
 // §28.3 SB01-B (v0.190, #1919): the expression half of the lambda collector.
 // Mirrors scopedPreScanExpr; on a LambdaExpr it records the lambda AND descends
 // into its body so nested lambdas are collected too. // per §28.3 SB01-B
+//
+// fix #11334 (§36.1, §37.4, §27.5, v0.376): `descendIntoNestedLambdas` —
+// the collector's descent into a FOUND lambda's body. The default (true) is
+// the flat list every consumer of this collector wants: "this lambda and
+// every lambda nested in it" (the task-family census, the getter-capture
+// scans). The `false` form collects the lambdas a body DIRECTLY holds — the
+// lambdas whose enclosing scope IS this body.
+//
+// WHY THE PRE-PASS NEEDS THE DIRECT FORM. The using-var borrow-pin pre-pass
+// walks a nested lambda "with its own save/restore" (#2166) and seeds it
+// from the enclosing scope's state (#4271: "A nested lambda's enclosing scope
+// is either the method body (the FIRST-level lambda case) or an OUTER lambda
+// body mid-walk (this helper's caller)"). With the FLAT list, the caller is
+// not the nested lambda's immediate enclosing scope but any ancestor — and
+// each of those walks walks its own descendants, so a chain of L nested
+// lambdas is walked 2^L times (measured: 22 levels → 32 s, #11334's repro;
+// the hot pass is this pre-pass, not sema — the issue's own hypothesis). The
+// DIRECT form restores the #4271 contract: a nested lambda is walked by its
+// immediate enclosing scope, and the recursion is a chain.
 void MethodOwnership::collectBodyLambdasExpr(
         const ast::Expr& e,
-        std::vector<const ast::LambdaExpr*>& out) const {
+        std::vector<const ast::LambdaExpr*>& out,
+        bool descendIntoNestedLambdas) const {
     if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
         out.push_back(lam);
-        if (lam->exprBody) collectBodyLambdasExpr(*lam->exprBody, out);
+        if (!descendIntoNestedLambdas) return;
+        if (lam->exprBody)
+            collectBodyLambdasExpr(*lam->exprBody, out, descendIntoNestedLambdas);
         for (const auto& bs : lam->stmts)
-            if (bs) collectBodyLambdas(*bs, out);
+            if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         return;
     }
     // Call-like nodes (CallExpr / NullCondCallExpr / NewExpr): descend into
     // every argument value and the callee.
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
-        if (ce->callee) collectBodyLambdasExpr(*ce->callee, out);
+        if (ce->callee)
+            collectBodyLambdasExpr(*ce->callee, out, descendIntoNestedLambdas);
         for (const auto& a : ce->args)
-            if (a.value) collectBodyLambdasExpr(*a.value, out);
+            if (a.value)
+                collectBodyLambdasExpr(*a.value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
-        if (nc->callee) collectBodyLambdasExpr(*nc->callee, out);
+        if (nc->callee)
+            collectBodyLambdasExpr(*nc->callee, out, descendIntoNestedLambdas);
         for (const auto& a : nc->args)
-            if (a.value) collectBodyLambdasExpr(*a.value, out);
+            if (a.value)
+                collectBodyLambdasExpr(*a.value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
         for (const auto& a : ne->args)
-            if (a.value) collectBodyLambdasExpr(*a.value, out);
+            if (a.value) collectBodyLambdasExpr(*a.value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
-        if (ma->target) collectBodyLambdasExpr(*ma->target, out);
+        if (ma->target) collectBodyLambdasExpr(*ma->target, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(&e)) {
-        if (nm->target) collectBodyLambdasExpr(*nm->target, out);
+        if (nm->target) collectBodyLambdasExpr(*nm->target, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
-        if (ix->target) collectBodyLambdasExpr(*ix->target, out);
+        if (ix->target) collectBodyLambdasExpr(*ix->target, out, descendIntoNestedLambdas);
         for (const auto& a : ix->indices)
-            if (a.value) collectBodyLambdasExpr(*a.value, out);
+            if (a.value) collectBodyLambdasExpr(*a.value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
-        if (be->left) collectBodyLambdasExpr(*be->left, out);
-        if (be->right) collectBodyLambdasExpr(*be->right, out);
+        if (be->left) collectBodyLambdasExpr(*be->left, out, descendIntoNestedLambdas);
+        if (be->right) collectBodyLambdasExpr(*be->right, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
-        if (un->operand) collectBodyLambdasExpr(*un->operand, out);
+        if (un->operand) collectBodyLambdasExpr(*un->operand, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(&e)) {
-        if (pb->operand) collectBodyLambdasExpr(*pb->operand, out);
+        if (pb->operand) collectBodyLambdasExpr(*pb->operand, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* tt = dynamic_cast<const ast::TypeTestExpr*>(&e)) {
-        if (tt->operand) collectBodyLambdasExpr(*tt->operand, out);
+        if (tt->operand) collectBodyLambdasExpr(*tt->operand, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
-        if (cd->condition) collectBodyLambdasExpr(*cd->condition, out);
-        if (cd->thenValue) collectBodyLambdasExpr(*cd->thenValue, out);
-        if (cd->elseValue) collectBodyLambdasExpr(*cd->elseValue, out);
+        if (cd->condition) collectBodyLambdasExpr(*cd->condition, out, descendIntoNestedLambdas);
+        if (cd->thenValue) collectBodyLambdasExpr(*cd->thenValue, out, descendIntoNestedLambdas);
+        if (cd->elseValue) collectBodyLambdasExpr(*cd->elseValue, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* th = dynamic_cast<const ast::ThrowExpr*>(&e)) {
-        if (th->operand) collectBodyLambdasExpr(*th->operand, out);
+        if (th->operand) collectBodyLambdasExpr(*th->operand, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* rg = dynamic_cast<const ast::RangeExpr*>(&e)) {
-        if (rg->lo) collectBodyLambdasExpr(*rg->lo, out);
-        if (rg->hi) collectBodyLambdasExpr(*rg->hi, out);
-        if (rg->step) collectBodyLambdasExpr(*rg->step, out);
+        if (rg->lo) collectBodyLambdasExpr(*rg->lo, out, descendIntoNestedLambdas);
+        if (rg->hi) collectBodyLambdasExpr(*rg->hi, out, descendIntoNestedLambdas);
+        if (rg->step) collectBodyLambdasExpr(*rg->step, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* we = dynamic_cast<const ast::WithExpr*>(&e)) {
-        if (we->source) collectBodyLambdasExpr(*we->source, out);
+        if (we->source) collectBodyLambdasExpr(*we->source, out, descendIntoNestedLambdas);
         for (const auto& ia : we->assigns)
-            if (ia.value) collectBodyLambdasExpr(*ia.value, out);
+            if (ia.value) collectBodyLambdasExpr(*ia.value, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
         for (const auto& k : cl->keys)
-            if (k) collectBodyLambdasExpr(*k, out);
+            if (k) collectBodyLambdasExpr(*k, out, descendIntoNestedLambdas);
         for (const auto& el : cl->elements)
-            if (el) collectBodyLambdasExpr(*el, out);
+            if (el) collectBodyLambdasExpr(*el, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* isx = dynamic_cast<const ast::InterpolatedStringExpr*>(&e)) {
         for (const auto& part : isx->parts)
-            if (part.expr) collectBodyLambdasExpr(*part.expr, out);
+            if (part.expr) collectBodyLambdasExpr(*part.expr, out, descendIntoNestedLambdas);
         return;
     }
     if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
-        if (cx->scrutinee) collectBodyLambdasExpr(*cx->scrutinee, out);
+        if (cx->scrutinee) collectBodyLambdasExpr(*cx->scrutinee, out, descendIntoNestedLambdas);
         for (const auto& arm : cx->arms) {
-            if (arm.guard) collectBodyLambdasExpr(*arm.guard, out);
-            if (arm.exprBody) collectBodyLambdasExpr(*arm.exprBody, out);
+            if (arm.guard) collectBodyLambdasExpr(*arm.guard, out, descendIntoNestedLambdas);
+            if (arm.exprBody) collectBodyLambdasExpr(*arm.exprBody, out, descendIntoNestedLambdas);
             for (const auto& bs : arm.stmts)
-                if (bs) collectBodyLambdas(*bs, out);
+                if (bs) collectBodyLambdas(*bs, out, descendIntoNestedLambdas);
         }
         return;
     }

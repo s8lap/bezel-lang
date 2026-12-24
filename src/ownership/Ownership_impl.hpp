@@ -2451,6 +2451,19 @@ private:
     bool dedupDiag_ = false;
     bool rewalkLastErrorPassed_ = false;
 
+    // fix #11334 (§36.1, §37.4, v0.376): the lambda bodies the TWO lambda
+    // pre-passes have already walked, so that each body is walked ONCE per
+    // pass. The pre-passes walk a nested lambda from its IMMEDIATE enclosing
+    // scope (#4271's contract), and the enclosing scope's walk finds the
+    // nested lambda — so the flat "every lambda in the method body" list at
+    // the top of each pass reaches a body the enclosing-scope walk already
+    // reached, and the pre-fix code walked it AGAIN, once per ancestor
+    // (2^(L-1) walks for a chain of L nested lambdas — #11334's measured
+    // 1.7x per level). The set is per pass (the two passes are independent)
+    // and is cleared at the start of each pass.
+    std::unordered_set<const ast::LambdaExpr*> lambdaPinBodiesWalked_;
+    std::unordered_set<const ast::LambdaExpr*> lambdaDiscardBodiesWalked_;
+
     void report(Severity sev, SourceLocation loc, std::string msg) {
         if (suppressDiag_) return;
         if (dedupDiag_) {
@@ -3152,12 +3165,22 @@ private:
     // (`funcReturn->headName()`), the async exemption from `lam.isAsync`. The
     // whole pass is syntactic, independent of the enclosing method's dataflow.
     // // per §28.3 SB01-B (v0.190)
+    //
+    // fix #11334 (§36.1, §37.4, v0.376): the `descendIntoNestedLambdas`
+    // parameter — whether the collector DESCENDS into a found lambda's body.
+    // The default (true) is the FLAT list every census consumer wants: "this
+    // lambda and every lambda nested in it". The false form collects the
+    // lambdas a body DIRECTLY holds — the lambdas whose enclosing scope IS
+    // this body — which is what the using-var borrow-pin pre-pass needs (see
+    // the walker's own comment for the measured cost of the flat list).
     void collectBodyLambdas(
         const ast::Stmt& s,
-        std::vector<const ast::LambdaExpr*>& out) const;
+        std::vector<const ast::LambdaExpr*>& out,
+        bool descendIntoNestedLambdas = true) const;
     void collectBodyLambdasExpr(
         const ast::Expr& e,
-        std::vector<const ast::LambdaExpr*>& out) const;
+        std::vector<const ast::LambdaExpr*>& out,
+        bool descendIntoNestedLambdas = true) const;
     // #2166 / §28.10 (v0.220): per-statement walker for the lambda-body
     // using-var borrow-pin pre-pass. Mirrors `collectBodyLambdas` shape-for-
     // shape — under-collecting merely misses a pin (conservative over-adopt,
