@@ -17903,9 +17903,168 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         return nullptr;
     }
     const auto& op = bin.op;
-    llvm::Value* l = lowerExpr(*bin.left);
-    llvm::Value* r = lowerExpr(*bin.right);
+    // fix #11361 (§15.4 / §15.1.2, v0.377): a COLLECTION LITERAL operand of
+    // `=` / `<>` is MATERIALIZED at the target type sema bound it to (§15.4:
+    // "A collection literal has no standalone type. It is well-typed only in a
+    // context that provides the target type" — the comparison's other
+    // operand supplies it), because `lowerExpr` returns null for a
+    // `CollectionLiteralExpr` (it is not a general expression value).
+    //
+    // The aggregate is built by the SHARED "materialize this literal against
+    // this target type" helper (`lowerReturnCollectionLiteral` — the same one
+    // the return / local-declaration / call-argument positions use), so the
+    // array the comparison reads is built exactly as those positions build
+    // it, and the comparison itself is the element-wise one two variables
+    // already use (`emitInlineArrayEquality`) — there is no second
+    // comparison here.
+    //
+    // A literal with NO target type (no sema binding) is not materialized:
+    // `lowerExpr` returns null for it, exactly as before, so the positions
+    // that have no target type at all keep their own diagnostics.
+    //
+    // The operands are lowered LEFT TO RIGHT (the order every other binary
+    // expression uses), so the literal's elements are evaluated in the
+    // literal's own position.
+    //
+    // §15.1.1: an OWNING inline array (`[N owned]T`) is EXCLUDED — its slots
+    // TAKE OWNERSHIP of the elements (§36.1), so the temporary would need the
+    // owning-element discharge the local-declaration path registers; a
+    // comparison has no such registration, and the array is discarded the
+    // moment the comparison is over.
+    const ast::CollectionLiteralExpr* litOperand = nullptr;
+    // fix #11361 round 2 (§37.8, v0.377): the TEMPORARY's SLOT
+    // STORAGE.  The aggregate the comparison reads is a COPY of the literal's
+    // elements (§15.1.2's equality reads them element-wise), and the copy's
+    // owner is the one that gives the references the slots hold back when the
+    // comparison is over — so the owner needs the slots' ADDRESSES.
+    llvm::AllocaInst* litArraySlot = nullptr;
+    auto lowerOperand = [&](const ast::Expr& side) -> llvm::Value* {
+        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&side);
+        if (!cl || (op != "=" && op != "<>")) return lowerExpr(side);
+        const sema::TypeRef* target = ctx_.exprType(*cl);
+        if (!target ||
+            target->kind != sema::TypeRef::Kind::InlineArray ||
+            target->arrayOwned || cl->isDict)
+            return lowerExpr(side);
+        // §15.1 (v0.377): "No nullable inline-array types. Inline arrays
+        // themselves do not have a nullable form: `([3]int)?` is not
+        // admitted."  A nullable inline array is not a type the language
+        // admits, so the comparison's materialisation DECLINES it — the
+        // literal does not lower, and the enclosing statement emits nothing,
+        // exactly as on the base.  (The BINDING declines it too — sema's
+        // `bindCollectionLiteralEqualityOperand` — so this arm is the
+        // belt to that brace.)
+        if (target->nullable) return lowerExpr(side);
+        // fix #11361 round 2 (§37.8 / §15.1, v0.377): a NULLABLE
+        // RECORD or CHOICE element is DECLINED.  The element's slot is the
+        // §7.2 carrier (`{i8 hasValue, T}`), and the discharge walks the
+        // machinery admits for a NULLABLE record or choice do not exist
+        // (`emitRecordStringFieldReleases` reads a record's own address, not
+        // a carrier's value part; the classifier `classifyFreshValueShapedTemp`
+        // declines a nullable type for the same reason) — so the temporary
+        // could neither discharge the reference the element minted nor prove
+        // that it does not own one.  The materialisation is DECLINED: the
+        // literal does not lower, the enclosing statement emits nothing, and
+        // the shape is EXACTLY the base's (§15.1's own admission of a
+        // nullable-element inline array is unchanged; only the comparison's
+        // materialisation of it is declined).
+        {
+            const sema::TypeRef* elemTy = target->arrayElement;
+            if (elemTy && elemTy->nullable &&
+                elemTy->kind == sema::TypeRef::Kind::Named &&
+                elemTy->declaration &&
+                (elemTy->declaration->kind == ast::TypeDeclKind::Record ||
+                 elemTy->declaration->kind == ast::TypeDeclKind::Choice))
+                return lowerExpr(side);
+        }
+        llvm::Value* arr =
+            lowerReturnCollectionLiteral(cl, target, &litArraySlot);
+        if (!arr) return lowerExpr(side);
+        litOperand = cl;
+        return arr;
+    };
+    llvm::Value* l = lowerOperand(*bin.left);
+    llvm::Value* r = lowerOperand(*bin.right);
     if (!l || !r) return nullptr;
+    // fix #11361 round 2 (§37.8 / §15.1.2, v0.377): the TEMPORARY
+    // array's discharge.
+    //
+    // THE TEMPORARY HOLDS COPIES.  §15.1.2's equality reads the literal's
+    // elements against the other operand's, and the temporary array holds a
+    // COPY of each element — so the temporary's slots SHARE the references
+    // the elements hold with the elements' SOURCES (§36.1: a copy of a
+    // reference does not own it).  The temporary may therefore give a
+    // reference back ONLY when the LITERAL minted it: a +1 producer, or a
+    // CONSTRUCTION whose arguments are all +1 producers / literals.  A
+    // borrowed element (an identifier, a member read, a call's result) holds
+    // references its source owns; the temporary is a borrower of them and
+    // must not give them back — the source's owner does, exactly once.
+    //
+    // THE DISCHARGE IS THE EXISTING MACHINERY'S — the same two walks the
+    // BOUND positions use, so the temporary is discharged identically however
+    // it is reached:
+    //
+    //   * a `string` / `string?` element: the slot is a bare pointer, and the
+    //     slot's own release runs (`releaseSlot` — the same one the plan
+    //     walk's leaf runs).  The GATE is `isPlusOneStringProducer` — the
+    //     classification every other consumer of a fresh string asks;
+    //   * a RECORD element: the EXISTING classifier
+    //     (`classifyFreshValueShapedTemp`, #9530's — the SAME predicate the
+    //     DISCARD and the CONDITION positions read, so the three positions
+    //     cannot disagree about which construction owns its payload) and the
+    //     EXISTING arbitrary-depth walker (`emitRecordStringFieldReleases` —
+    //     the record's own string storage members, plus a nested record /
+    //     choice / inline-array component's);
+    //   * a COPYABLE CHOICE element: the same classifier and the EXISTING
+    //     tag-switched walker (`emitChoiceStringFieldReleases` — the ACTIVE
+    //     case's string payload fields, plus a nested record / choice
+    //     payload's).
+    //
+    // Every element kind the machinery knows is therefore covered — a record
+    // (and a record nested in a record), a choice, a nullable string, and a
+    // nested inline array — by the machinery's own walks, with no second
+    // release walk of this fix's own: the walk itself lives in the machinery
+    // (`emitInlineArrayLiteralTempDischarge`, LlvmBackend_Disposal.cpp),
+    // beside the per-kind walkers it uses.
+    auto releaseLiteralTempStrings = [&]() {
+        if (!litOperand || !litArraySlot) return;
+        const sema::TypeRef* target = ctx_.exprType(*litOperand);
+        if (!target || target->kind != sema::TypeRef::Kind::InlineArray)
+            return;
+        // fix #11361 round 2 (§37.8 / §15.1.2, v0.377): the
+        // temporary's discharge is the MACHINERY's — the per-kind walkers and
+        // the ownership classifier it already uses for the other positions
+        // (`emitInlineArrayLiteralTempDischarge`).
+        emitInlineArrayLiteralTempDischarge(litOperand, litArraySlot, target);
+    };
+    // fix #11361 round 2 (§15.1.2 / §15.1, v0.377): the TEMPORARY and the
+    // OTHER OPERAND must be two inline-array values of the SAME type.
+    //
+    // §15.1.2 compares "two inline-array values of the same type".  The
+    // temporary is built at the TARGET type's storage layout; the other
+    // operand's VALUE carries the layout its own DEFINITION gave it.  When
+    // the two differ, the comparison is not the element-wise one §15.1.2
+    // defines — and emitting it would compare two different LLVM types (an
+    // ICmp over mismatched operands: MALFORMED IR, an IR-verify abort, not
+    // a diagnostic).
+    //
+    // The shape that produces the difference is a local whose DECLARED type
+    // is wider than the value it was given: `var y: [3]int? := x;` with
+    // `x: [3]int` — §15.1 says "`[3]int?` is well-formed and denotes an
+    // inline array of nullable int", so the declaration is legal, but the
+    // local's storage is the SOURCE's (`[3 x i32]` — the declaration's own
+    // storage defect, a pre-existing §15.1 gap), while the comparison's
+    // temporary is built at the DECLARED type (`[3 x {i8, i32}]`).
+    //
+    // So the materialisation is DECLINED: the literal does not lower, the
+    // enclosing statement emits NOTHING, and the shape is EXACTLY the base's.
+    if ((op == "=" || op == "<>") && litOperand && l->getType() != r->getType() &&
+        l->getType()->isArrayTy() && r->getType()->isArrayTy()) {
+        // The temporary's elements were evaluated; the references they MINTED
+        // are still the temporary's to give back (§37.8).
+        releaseLiteralTempStrings();
+        return nullptr;
+    }
     // fix #8125 (§8.4, §28.9, v0.357): `P = null` / `P <> null` where `P` is
     // a +1 string producer. The comparison only READS the operand's
     // null-ness, so the fresh string is this expression's to release (§28.9:
@@ -18925,6 +19084,11 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         }
         llvm::Value* eq = emitInlineArrayEquality(
             l, r, llvm::cast<llvm::ArrayType>(l->getType()), elemTy);
+        // fix #11361 (§37.8 / §15.1, v0.377): the TEMPORARY literal array is
+        // discarded the moment the comparison is over, so the `string` slots
+        // it OWNS (the +1 producers) are released here — after the comparison
+        // has read them.
+        releaseLiteralTempStrings();
         return op == "=" ? eq : builder_.CreateNot(eq);
     }
     // §8.4 / §6.2 / #1991: BOTH sides are nullable value types but with

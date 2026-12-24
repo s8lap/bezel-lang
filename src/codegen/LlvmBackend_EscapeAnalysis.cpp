@@ -5735,6 +5735,16 @@ struct StringSlotPolicy {
     //     fix #4265 names, and `buildOrderedArgs`' inline-array arm), so the
     //     slot holds the SOURCE's own reference and the source must NOT
     //     release it.
+    //   * COMPARISON (`a = [s]`, #11361) — the comparison's TEMPORARY is
+    //     discarded the moment the comparison is over, and it gives back ONLY
+    //     what the LITERAL minted (a +1 producer's reference; a fresh
+    //     construction's minted payload).  A BORROWED element's reference
+    //     stays the SOURCE's, so the source keeps its own reference and
+    //     releases it at its scope end — the same verdict the DECLARATION
+    //     position reaches, by a different mechanism (the declaration's
+    //     store RETAINS the borrowed element; the comparison's store does
+    //     not, and the source's own release is what gives the reference
+    //     back).
     //
     // Reading the inline-array slot as reference-taking at those positions
     // arms the source local's scope-end release while the slot holds the
@@ -5747,7 +5757,7 @@ struct StringSlotPolicy {
     // direct_inline_construction_releases_strings` and
     // `inline_array_string_call_result_param_alias_uaf_4265.
     // narrow_scope_inline_construction_control_stays_clean`) went RED.
-    enum class Store { Declaration, Assignment, Return, Argument };
+    enum class Store { Declaration, Assignment, Return, Argument, Comparison };
 
     std::function<bool(const sema::TypeRef*, bool, Store)> slotTakesOwnRef;
     const sema::TypeRef* returnTy = nullptr;
@@ -10169,16 +10179,67 @@ struct StringEscapeWalker {
         // the caller keeps its +1 (the leak direction — the same verdict the
         // plain method-call twin of the repro gets).
         if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
-            if (operatorValueParamNonEscaping) {
-                if (auto* opm = dynamic_cast<sema::MethodSymbol*>(
-                        ctx.exprSymbol(*b));
-                    opm && opm->isOperator) {
-                    expr(b->left.get(), /*safeRead=*/
-                         operatorOperandSafe(opm, 0));
-                    expr(b->right.get(), /*safeRead=*/
-                         operatorOperandSafe(opm, 1));
-                    return;
+            auto* opm = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*b));
+            const bool operatorOverload = opm && opm->isOperator;
+            if (operatorValueParamNonEscaping && operatorOverload) {
+                expr(b->left.get(), /*safeRead=*/
+                     operatorOperandSafe(opm, 0));
+                expr(b->right.get(), /*safeRead=*/
+                     operatorOperandSafe(opm, 1));
+                return;
+            }
+            // fix #11361 round 2 (§15.4 / §37.8, v0.377): a COLLECTION LITERAL
+            // OPERAND of `=` / `<>`.
+            //
+            // The comparison's literal is MATERIALIZED at the OTHER operand's
+            // type (§15.4: the other operand supplies the target type), so
+            // its elements are read at a KNOWN target type — the same question
+            // the declaration / assignment / return positions ask through
+            // `exprCollectionLiteral`, and the same `StringSlotPolicy` that
+            // answers it.  So the comparison's literal operand routes
+            // through `exprCollectionLiteral` too, instead of the
+            // no-target-type arm below (which reads every element as an
+            // ESCAPE).
+            //
+            // WHY THE VERDICT IS "THE SOURCE KEEPS ITS OWN REFERENCE".
+            // The comparison's TEMPORARY is discarded the moment the
+            // comparison is over, and it gives back ONLY what the LITERAL
+            // minted: a +1 producer's reference, and a fresh construction's
+            // minted payload (the two the temporary's own discharge owns —
+            // see the Emitter's `emitInlineArrayLiteralTempDischarge`).  A
+            // BORROWED element — a local, a parameter, a field read — holds a
+            // reference its SOURCE owns (§36.1: a copy of a reference does not
+            // own it), and the temporary is a BORROWER of it: the temporary
+            // must not give it back, and the SOURCE must give it back at its
+            // own scope end.
+            //
+            // So the element's read is a SAFE read, and the source's
+            // scope-end release stays armed.  (Read as an ESCAPE — the
+            // no-target-type arm's verdict — the source's release is
+            // suppressed and the reference is stranded: a leak of the
+            // source's own +1, once per comparison.)
+            //
+            // An OPERATOR OVERLOAD is not this shape: the operands are the
+            // overload's ARGUMENTS (§25 / §36.4), and the literal's target
+            // type is the overload's PARAMETER type — the call-argument
+            // store, whose own policy row answers it.
+            if (!operatorOverload && (b->op == "=" || b->op == "<>")) {
+                const ast::Expr* sides[2] = {b->left.get(), b->right.get()};
+                for (auto*& side : sides) {
+                    auto* cl =
+                        dynamic_cast<const ast::CollectionLiteralExpr*>(side);
+                    if (!cl) continue;
+                    const sema::TypeRef* ty = ctx.exprType(*cl);
+                    if (!ty ||
+                        ty->kind != sema::TypeRef::Kind::InlineArray)
+                        continue;
+                    exprCollectionLiteral(
+                        cl, ty, StringSlotPolicy::Store::Comparison);
+                    side = nullptr;
                 }
+                for (auto* side : sides)
+                    if (side) expr(side, /*safeRead=*/true);
+                return;
             }
             expr(b->left.get(), /*safeRead=*/true);
             expr(b->right.get(), /*safeRead=*/true);
@@ -21672,17 +21733,38 @@ void Emitter::collectStringReleaseEligible(
             // repro: `bezel: fatal: refcount over-release (string)`, exit
             // 134, and a heap-use-after-free READ under forced ASan).
             if (collTy->kind == sema::TypeRef::Kind::InlineArray) {
-                if (store != StringSlotPolicy::Store::Declaration) return false;
                 // An OWNED element (`[N owned]string`) is a TRANSFER, not a
                 // retained copy, so it is excluded.
                 if (collTy->arrayOwned) return false;
+                const sema::TypeRef* el = collTy->arrayElement;
+                if (!el) return false;
+                // fix #11361 round 2 (§15.4 / §37.8, v0.377): the
+                // COMPARISON position (`a = [s]`).  The comparison's
+                // TEMPORARY is discarded the moment the comparison is over,
+                // and it gives back ONLY what the LITERAL minted (a +1
+                // producer's reference; a fresh construction's minted
+                // payload).  A BORROWED element's reference stays the
+                // SOURCE's — the temporary is a borrower of it — so the
+                // source keeps its own reference and releases it at its own
+                // scope end: the element's read is a SAFE read.
+                //
+                // (The DECLARATION position reaches the same verdict by a
+                // different mechanism: its store RETAINS the borrowed
+                // element, so the array slot owns a reference of its own and
+                // the source keeps its own.)
+                //
+                // The verdict is asked PER ELEMENT TYPE, and the answer is
+                // the same for every element type the comparison can
+                // materialise: the temporary never takes over a borrowed
+                // element's reference.
+                if (store == StringSlotPolicy::Store::Comparison) return true;
+                if (store != StringSlotPolicy::Store::Declaration) return false;
                 // fix #10221 (§28.9 / §7.1, v0.361): a `string?` element
                 // too — the declaration arm retains it the same way, and the
                 // scope-end walker now releases it for a local
                 // (inlineArrayLocalCarriesString), so the source local
                 // keeps its own reference here as well.
-                const sema::TypeRef* el = collTy->arrayElement;
-                return el && el->kind == sema::TypeRef::Kind::Primitive &&
+                return el->kind == sema::TypeRef::Kind::Primitive &&
                        el->primitive == sema::PrimitiveType::String &&
                        elementPolicyFor(el, /*owning=*/false).cat ==
                            ElementPolicy::Category::RuntimeManaged;

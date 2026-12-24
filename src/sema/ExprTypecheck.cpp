@@ -34724,6 +34724,57 @@ void ExprTC::checkCollectionLiteralElementAssignability(
         if (!el || !elemTarget) return;
         if (auto* nestedCl =
                 dynamic_cast<const ast::CollectionLiteralExpr*>(el)) {
+            // fix #11361 round 2 (§15.4 / §5.1, v0.377): a NESTED literal as
+            // an ELEMENT needs a target type of its OWN — §15.4: "A
+            // collection literal has no standalone type. It is well-typed
+            // only in a context that provides the target type" — and the
+            // element's target type is the ELEMENT TYPE.
+            //
+            // When that target is NOT a type a collection literal can be
+            // written against (§15.4's closed list of targets), the nested
+            // literal has NO target type at all: it stays UNTYPED, and the
+            // element has no type for §5.1's convertibility rule to judge —
+            // so the position used to fall through to codegen's INTERNAL
+            // diagnostic ("internal: lowerExpr returned null for inline-array
+            // return element — #1386"), which is a compiler defect showing
+            // through to the user, not a diagnostic (§3.2).
+            //
+            // The §5.1 ELEMENT diagnostic is the one the literal's SIBLING
+            // shape — the same literal with a `string` element — already
+            // gets ("the collection-literal element has a type that is not
+            // implicitly convertible to the target type (§5.1)"), so the
+            // nested literal gets it too: ONE rule, ONE message.
+            //
+            // A bare TYPE PARAMETER is not judged here: whether a
+            // collection literal is admissible at it depends on the
+            // constraint the generic body's WEAKEST assumption establishes
+            // (§3.6 rule 2), and the body cannot assume one — so that shape
+            // keeps today's behaviour.
+            //
+            // THE TYPE-PARAMETER TEST is the ORIGIN test, not the NAME one:
+            // `isInScopeTypeParamRef` falls back to "the spelling is not a
+            // reserved built-in name", which is TRUE of a PRIMITIVE (`int`)
+            // and of a USER type as well — so it would EXCLUDE every
+            // ordinary element target and the §5.1 diagnostic would never
+            // fire.  The precise test is the RESOLVER's answer to "does
+            // this spelling name a type parameter?" (`isResolvedTypeParam` —
+            // the stamp `resolveType` leaves, §27.8's tri-state), read
+            // together with the SCOPE's own list of the type parameters in
+            // scope (`isInScopeTypeParam`).
+            const bool elemIsTypeParam =
+                elemTarget->kind == TypeRef::Kind::Named &&
+                !elemTarget->declaration && elemTarget->genericArgs.empty() &&
+                (elemTarget->isResolvedTypeParam() ||
+                 isInScopeTypeParam(elemTarget->headName()));
+            if (!elemIsTypeParam &&
+                !isCollectionLiteralAdmissibleTarget(elemTarget,
+                                                     nestedCl->isDict)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, el->span.begin,
+                    "the collection-literal element has a type that is not "
+                    "implicitly convertible to the target type (§5.1)");
+                return;
+            }
             // Mirrors `checkBorrowingFamilyLiteralElements`'s identical
             // pre-set: a nested literal's type is set only by a target-
             // aware caller (LocalDecl/ReturnStmt/…), never by the generic

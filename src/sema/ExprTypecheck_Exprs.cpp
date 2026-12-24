@@ -13909,6 +13909,84 @@ InContainsResult lookupInOperatorContains(const SemaContext& ctx,
 
 }  // namespace
 
+// fix #11361 (§15.4 / §15.1.2, v0.377): bind a COLLECTION LITERAL that is an
+// operand of `=` / `<>` to the OTHER operand's type.
+//
+// §15.4 (v0.377), verbatim: "A collection literal has no standalone type. It
+// is well-typed only in a context that provides the target type: a type
+// annotation, or the parameter type of a method call."  The OTHER operand's
+// type is such a context here: §15.1.2 compares "two inline-array values of
+// the same type", so a literal written against an inline-array operand is an
+// inline-array VALUE of that type, and the comparison is the element-wise one
+// two variables already use.
+//
+// THE DEFECT (issue #11361, MEASURED on r30-c1 at 8688efc4b). The literal
+// stayed UNTYPED (§15.4 is right that it has no type of its own), so
+// codegen's `lowerExpr` returned null for it — the literal is not a general
+// expression value — and the whole comparison failed to lower. The
+// enclosing `if` condition then counted as FALSE, so `x = [n + i, 1, 2]` over
+// an equal `x` answered FALSE where §15.1.2 requires TRUE, and the statement
+// emitted nothing at all behind codegen's #3079 note.
+//
+// The binding runs the ONE funnel every collection-literal position runs
+// (`checkCollectionLiteralElementAssignability`), so §15.1's "The list must
+// contain exactly N elements; mismatch is a compile error" — which §15.4's
+// inline-array target bullet repeats as "the literal must have exactly N
+// elements" — and §5.1's per-element conversion are decided HERE — a
+// wrong-count literal and a wrong-typed element are refused at the comparison
+// instead of comparing unequal.
+//
+// SCOPE. Only an INLINE-ARRAY target is bound: that is the type §15.1.2's
+// element-wise equality is defined for, and the only one whose literal needs
+// no ownership discharge (a heap-collection target would need the K8
+// temporary machinery — a fresh owned collection at a comparison position is a
+// different question, and this lane does not decide it). A literal against
+// any other target keeps today's shape (untyped, and refused by the positions
+// that have no target type at all).
+void ExprTC::bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be) {
+    const ast::CollectionLiteralExpr* lit = nullptr;
+    const ast::Expr* other = nullptr;
+    if (auto* cl =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(be.left.get())) {
+        lit = cl;
+        other = be.right.get();
+    } else if (auto* cl =
+                   dynamic_cast<const ast::CollectionLiteralExpr*>(
+                       be.right.get())) {
+        lit = cl;
+        other = be.left.get();
+    }
+    if (!lit || !other) return;
+    // BOTH operands literals → no target type is determinable (§15.4's
+    // "cannot infer target type" error); the literal stays untyped.
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(other)) return;
+    TypeRef* target = ctx_.exprType(*other);
+    if (!target) return;
+    if (target->kind != TypeRef::Kind::InlineArray) return;
+    // §15.1 (v0.377), verbatim: "No nullable inline-array types. Inline arrays
+    // themselves do not have a nullable form: `([3]int)?` is not admitted."
+    //
+    // A NULLABLE inline array is not a type the language admits, so the
+    // binding DECLINES it: the literal stays untyped (§15.4: a collection
+    // literal has no standalone type), and the comparison position keeps the
+    // base's shape exactly — the literal does not lower, so the enclosing
+    // statement emits nothing.  Without the guard the materialisation path
+    // reads the operand's NULLABLE slot layout against the literal's
+    // non-nullable one and emits MALFORMED IR (a compiler internal error),
+    // which is a defect, not a diagnostic (§3.2).
+    if (target->nullable) return;
+    // §15.1.1: an OWNING inline array (`[N owned]T`) takes OWNERSHIP of its
+    // elements (§36.1) — a comparison has no owner to discharge them to, so
+    // the owning form keeps today's shape (the literal stays untyped).
+    if (target->arrayOwned) return;
+    // The DICTIONARY literal form is not the sequence form an inline array
+    // takes (§15.4: "The key-value pair syntax is recognized only when the
+    // target type is `Dictionary<K, V>` or `OwningDictionary<K, V>`").
+    if (lit->isDict) return;
+    ctx_.setExprType(lit, target);
+    checkCollectionLiteralElementAssignability(*lit, target);
+}
+
 void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                              bool& stringArithRuleReached) {
     const auto& op = be.op;
@@ -14142,6 +14220,13 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
             }
         }
     }
+    // fix #11361 (§15.4 / §15.1.2, v0.377): a COLLECTION LITERAL operand of
+    // `=` / `<>` takes the OTHER operand's type as its §15.4 target type, so
+    // the comparison is the element-wise one two variables already use. The
+    // binding (and §15.1's element-count / §5.1's element-conversion checks)
+    // live in `bindCollectionLiteralEqualityOperand`.
+    if (op == "=" || op == "<>")
+        bindCollectionLiteralEqualityOperand(be);
     // fix #2819 (§3.5 *Operators on primitive types*, §6.2 *Mixed-type
     // arithmetic*, §5.1 *Implicit conversions*, v0.240): an arithmetic,
     // bitwise, shift or ordering operator with a UNIT (`()`) operand is

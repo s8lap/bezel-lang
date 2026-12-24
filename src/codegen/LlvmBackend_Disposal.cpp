@@ -20436,6 +20436,101 @@ void Emitter::emitInlineArrayStringRetains(llvm::Value* arrAddr,
     emitInlineArrayStringRetains_impl(arrAddr, arrayTy);
 }
 
+// fix #11361 round 2 (§37.8 / §15.1.2, v0.377): the COMPARISON's
+// TEMPORARY discharge — the references the temporary OWNS, given back.
+//
+// THE TEMPORARY HOLDS COPIES.  §15.1.2's equality reads the literal's
+// elements against the other operand's, and the temporary array holds a COPY
+// of each element — so the temporary's slots SHARE the references the
+// elements hold with the elements' SOURCES (§36.1: a copy of a reference does
+// not own it).  The temporary may therefore give a reference back ONLY when
+// the LITERAL minted it:
+//
+//   * a `string` / `string?` element: a +1 PRODUCER's reference is
+//     TRANSFERRED into the slot (the materializer's store is a bare copy,
+//     and the producer's +1 has no other owner) — so the temporary owns it
+//     and gives it back here.  A BORROWED element (a local, a parameter, a
+//     field read) holds a reference its SOURCE owns: the temporary borrows
+//     it, must NOT give it back, and the source releases it at its own
+//     scope end.  The gate is `isPlusOneStringProducer` — the
+//     classification every other consumer of a fresh string asks;
+//   * a RECORD or CHOICE element: the construction's payload is MINTED by
+//     the construction (a fresh `new` whose string arguments are +1
+//     producers; a copyable choice's fresh case) — so the temporary owns it
+//     and gives it back here.  A BORROWED record or choice element holds
+//     references its source owns, and the classifier excludes it — the same
+//     exclusion the DISCARD and CONDITION positions read (a double free
+//     otherwise).
+//
+// THE DISCHARGE IS THE EXISTING MACHINERY'S PER-KIND WALKERS — the same
+// ones a DECLARED inline array's scope-end `inlineArrayStringFields`
+// release uses:
+//
+//   * a `string` slot: `releaseSlot` — the plan walk's leaf release;
+//   * a RECORD element: `emitRecordStringFieldReleases` — the record's own
+//     string storage members, plus a nested record / choice / inline-array
+//     component's (the arbitrary-depth walker);
+//   * a COPYABLE CHOICE element: `emitChoiceStringFieldReleases` — the
+//     ACTIVE case's string payload fields, plus a nested record / choice
+//     payload's.
+//
+// WHY NOT THE ARRAY-LEVEL EMITTER (`emitInlineArrayStringReleases`).  That
+// walker releases EVERY leaf of the array, but the temporary's ownership is
+// PER ELEMENT: a +1 producer's reference is transferred into its slot, a
+// borrowed source's is not, and a fresh construction's minted payload is,
+// while a borrowed record's is not.  An array-level release would give back
+// a borrowed source's reference (a double free — the string is released
+// twice) or leave a producer's reference stranded (a leak).  So the walk is
+// per element, and the per-element DECISION is the machinery's own
+// classifier (`classifyFreshValueShapedTemp` — the same predicate the
+// DISCARD and CONDITION positions read, so the three positions cannot
+// disagree about which construction owns its payload).
+//
+// A NESTED INLINE ARRAY element is not the temporary's to release: its slots
+// hold the SOURCE array's leaves (§15.1.2's value semantics — a copy of an inline
+// array copies the leaf pointers), and the source array's own scope-end
+// release gives them back.  So the nested-inline-array element kind is left
+// exactly as the base leaves it.
+void Emitter::emitInlineArrayLiteralTempDischarge(
+        const ast::CollectionLiteralExpr* lit, llvm::AllocaInst* tempSlot,
+        const sema::TypeRef* arrayTy) {
+    if (!lit || !tempSlot || !arrayTy) return;
+    if (arrayTy->kind != sema::TypeRef::Kind::InlineArray) return;
+    const sema::TypeRef* elem = arrayTy->arrayElement;
+    if (!elem) return;
+    auto* aty = llvm::dyn_cast<llvm::ArrayType>(tempSlot->getAllocatedType());
+    if (!aty) return;
+    // A `string` / `string?` element: the slot is a bare pointer (a nullable
+    // string's slot is a pointer too — §7.2's tagged carrier is for nullable
+    // VALUE types, and a string is a reference type).
+    const bool directString =
+        elem->kind == sema::TypeRef::Kind::Primitive &&
+        elem->primitive == sema::PrimitiveType::String;
+    for (std::size_t i = 0; i < lit->elements.size(); ++i) {
+        const ast::Expr* el = lit->elements[i].get();
+        if (!el) continue;
+        llvm::Value* slotAddr = builder_.CreateConstGEP2_64(
+            aty, tempSlot, 0, i, "cmp.lit.slot");
+        if (!slotAddr) continue;
+        if (directString) {
+            if (!isPlusOneStringProducer(el)) continue;
+            releaseSlot(slotAddr, RcKind::String, elem, "cmp.lit.str");
+            continue;
+        }
+        // A RECORD or CHOICE element: the machinery's own classifier answers
+        // the one question that decides the discharge — does this
+        // construction PROVABLY OWN the runtime-managed payload it holds?
+        const FreshValueShapedTemp kind =
+            classifyFreshValueShapedTemp(el, elem);
+        if (kind == FreshValueShapedTemp::Record) {
+            emitRecordStringFieldReleases(slotAddr, elem);
+            continue;
+        }
+        if (kind == FreshValueShapedTemp::Choice && elem->declaration)
+            emitChoiceStringFieldReleases(slotAddr, elem->declaration);
+    }
+}
+
 // fix #1747 / §28.9 / §9.7 / §28.3: is `tr` a (non-nullable) record
 // TypeRef whose record owns at least one `string` field? Convenience
 // classifier used at return sites (the callee retain) and the caller's

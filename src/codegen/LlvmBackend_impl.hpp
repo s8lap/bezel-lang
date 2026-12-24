@@ -14457,6 +14457,31 @@ private:
     void emitInlineArrayStringRetains(llvm::Value* arrAddr,
                                        const sema::TypeRef* arrayTy);
 
+    // fix #11361 round 2 (§37.8 / §15.1.2, v0.377): the
+    // COMPARISON's TEMPORARY discharge — the references the temporary OWNS,
+    // given back when the comparison is over.
+    //
+    // The temporary holds COPIES of the literal's elements, so it owns a
+    // reference only where the LITERAL minted one (a +1 producer's; a fresh
+    // record / choice construction's minted payload).  The discharge is the
+    // machinery's own per-kind walkers (`releaseSlot` — the plan walk's leaf
+    // release; `emitRecordStringFieldReleases` /
+    // `emitChoiceStringFieldReleases` — the arbitrary-depth and
+    // tag-switched component walkers) and the machinery's own classifier
+    // (`classifyFreshValueShapedTemp` — the same predicate the DISCARD and
+    // CONDITION positions read), so the temporary is discharged by the
+    // machinery rather than by a release walk of the fix's own.
+    //
+    // The walk is PER ELEMENT (and not the array-level
+    // `emitInlineArrayStringReleases`) because the temporary's ownership is
+    // per element: the array-level walker releases EVERY leaf, which would
+    // give back a borrowed source's reference (a double free) or strand a
+    // producer's (a leak).  Defined in LlvmBackend_Disposal.cpp next to the
+    // other per-kind walkers.
+    void emitInlineArrayLiteralTempDischarge(
+        const ast::CollectionLiteralExpr* lit, llvm::AllocaInst* tempSlot,
+        const sema::TypeRef* arrayTy);
+
     // Is `tr` a non-nullable record type that holds a string (§28.9)?
     bool isRecordWithStringFieldsTypeRef(const sema::TypeRef* tr);
 
@@ -22015,8 +22040,16 @@ private:
     // produced no value, `emitReturn`'s `v ? v : null` fallback substituted
     // a zero/null return, and #2491 printed the "failed to lower to a value"
     // note while the caller read Count 0 off the null.
+    // fix #11361 round 2 (§37.8, v0.377): `outSlot` receives the
+    // ALLOCA the INLINE-ARRAY literal was built in, so a caller that OWNS
+    // the aggregate (the comparison's temporary — the one that must give the
+    // references it holds back when the comparison is over) can reach the
+    // aggregate's SLOTS.  Null for every other target shape (the heap
+    // collectors allocate their own storage), and null when the caller does
+    // not ask for it.
     llvm::Value* lowerReturnCollectionLiteral(
-        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* targetTy);
+        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* targetTy,
+        llvm::AllocaInst** outSlot = nullptr);
 
     // fix #10481 (§28.9 / §15.1, v0.361): the CALLEE half of the `[N]string`
     // result contract (inlineArrayOfStringResultType, LlvmBackend_impl.hpp).

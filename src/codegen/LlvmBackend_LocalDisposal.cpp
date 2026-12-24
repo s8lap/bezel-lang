@@ -11242,8 +11242,15 @@ llvm::Value* Emitter::materializeHeapCollectionLiteralImpl(
 // Returns a `ptr` to the constructed heap collection, or null when `collTy` is
 // not a recognised heap-collection target (caller declines without miscompiling).
 llvm::Value* Emitter::lowerReturnCollectionLiteral(
-        const ast::CollectionLiteralExpr* cl, const sema::TypeRef* targetTy) {
+    const ast::CollectionLiteralExpr* cl, const sema::TypeRef* targetTy,
+    llvm::AllocaInst** outSlot) {
     if (!cl || !targetTy) return nullptr;
+    // fix #11361 round 2 (§37.8, v0.377): `outSlot` receives the
+    // ALLOCA the inline-array literal was built in, so a caller that OWNS the
+    // aggregate (the comparison's temporary — the one that must give the
+    // references it holds back when the comparison is over) can reach the
+    // aggregate's SLOTS.  Null for every other target shape (the heap
+    // collectors allocate their own storage).
     // §15.3 (#781): a literal whose declared return type is an INLINE array
     // (`[N owned]T?` / `[N]T`) builds the `[N x elem]` aggregate and returns it
     // BY VALUE. The heap materializers below only make a `ptr` (the wrong type
@@ -11253,6 +11260,11 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
         if (!aty) return nullptr;
         llvm::Type* elemTy = aty->getElementType();
         llvm::AllocaInst* tmp = entryAlloca(aty);
+        // fix #11361 round 2 (§37.8, v0.377): hand the aggregate's
+        // SLOT STORAGE to the caller that OWNS the aggregate (the
+        // comparison's temporary) — it is the one that gives the references
+        // the slots hold back when the comparison is over.
+        if (outSlot) *outSlot = tmp;
         for (std::size_t i = 0; i < cl->elements.size(); ++i) {
             if (!cl->elements[i]) continue;
             llvm::Value* ev = lowerCollectionElementAtTargetType(

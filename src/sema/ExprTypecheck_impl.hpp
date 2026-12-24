@@ -8350,6 +8350,16 @@ private:
     void typeBinaryRules(const ast::BinaryExpr& be,
                          bool& stringArithRuleReached);
 
+    // fix #11361 (§15.4 / §15.1.2, v0.377): bind a COLLECTION LITERAL that is
+    // an operand of `=` / `<>` to the OTHER operand's type — the §15.4 target
+    // type a comparison supplies, so the literal is an inline-array value of
+    // the compared array's type and the comparison is the element-wise one
+    // two variables already use. Runs §15.4's element-count rule and §5.1's
+    // per-element conversion through the ONE collection-literal funnel
+    // (`checkCollectionLiteralElementAssignability`). A no-op for any target
+    // that is not an inline array.
+    void bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be);
+
     // §17.1 result-type table for unary operators (slice 3c).
     // §25: a user-defined unary `operator <op>` (one parameter) declared on
     // the operand's type. Overloadable prefix unary operators are `-`/`~`.
