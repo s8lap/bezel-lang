@@ -51,6 +51,11 @@
                                     // "user type implements IEnumerable<T>" recognizer
                                    // element-type recognizer (stdlib §5), shared with
                                    // `ExprTypecheck.cpp`'s for-in inference
+#include "sema/WithFamily.hpp"      // fix #11369: sema::builtinRecordComponent — the
+                                   // built-in records' DECLARED-component table
+                                   // (stdlib §4.8 / §2.15 / §9.8, spec §31.4),
+                                   // read by the `?.` member read over a built-in
+                                   // record
 
 // fix #4724 / #4801 (§4.4, §5.2, §6.4, v0.307): the compile-time float and
 // decimal folds reuse the runtime's decimal entry points — the SAME ops codegen
@@ -65765,6 +65770,68 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
                 ctx_.setExprType(&nm, nn);
             }
             return;
+        }
+    }
+    // fix #11369 (§7.5, v0.377): the `?.` MEMBER READ over a BUILT-IN RECORD
+    // whose receiver is NOT nullable.
+    //
+    // THE DEFECT (issue #11369, MEASURED on r30-c1 at 8688efc4b). Every
+    // built-in-record `?.` arm above — the time value records (#7778), the
+    // `JsonOptions` components (#7966) and the `Range<T>` properties (#10844)
+    // — is gated on `recvTyForDiag->nullable`, so a `?.` over a receiver that
+    // is NOT nullable found NO arm at all: the `?.` node's type stayed NULL.
+    //
+    // An UNTYPED expression is a SILENT ACCEPT: the permissive-acceptance
+    // backstop dropped the whole enclosing statement (codegen's #3079 note:
+    // "the argument of this `Console.WriteLine` failed to lower to a value, so
+    // the whole statement emits nothing — not even the line terminator"), so
+    // `Console.WriteLine(o?.MaxDepth)` printed NOTHING where §7.5 requires the
+    // member's value; and `var x: string := o?.MaxDepth;` COMPILED (an untyped
+    // expression satisfies any target type) — an `int?` in a `string` slot.
+    //
+    // THE RULE. §7.5 (v0.377), verbatim: "`x?.M` returns null if `x` is
+    // null; otherwise it performs the access. The result type is always
+    // nullable".  A receiver that is NOT nullable is never null, so the
+    // access OCCURS and the result is the member's DECLARED type lifted to
+    // nullable (§7.5's lift).
+    //
+    // The DECLARED type comes from the compiler's built-in-record COMPONENT
+    // TABLE (`sema::builtinRecordComponent` + `withBuiltinRecordComponentType`)
+    // — the table that mirrors the built-in records' own DECLARATIONS (stdlib
+    // §4.8's `DictionaryEntry<K, V>`, spec §31.4's `ExceptionInfo`, stdlib
+    // §2.15's `JsonOptions`, spec §16.3 / stdlib §9.8's `Range<T>`), and the
+    // SAME table codegen's `lowerNullCondBuiltinMember` reads for the `.`-
+    // twin's type, so the two spellings of ONE member cannot disagree about
+    // its type.
+    //
+    // SCOPE: a BUILT-IN record (a record the spec / stdlib declares and the
+    // compiler models WITHOUT a user TypeDecl), and a NON-NULLABLE receiver.
+    // The nullable receivers keep the arms above (which read their component
+    // type from the same authority), and a receiver that is not a built-in
+    // record keeps the ordinary member path. The `?.` CALL spelling
+    // (`&nm == calleeOfCallCtx_`) is a different shape (§7.6) and is left to
+    // the gates below.
+    if (!member && &nm != calleeOfCallCtx_ && recvTyForDiag &&
+        !recvTyForDiag->nullable && !ctx_.exprType(nm) &&
+        sema::isBuiltinRecordTypeRef(recvTyForDiag)) {
+        const sema::BuiltinRecordComponent* comp =
+            sema::builtinRecordComponent(
+                sema::builtinRecordName(recvTyForDiag), nm.member);
+        if (comp) {
+            TypeRef* declared =
+                withBuiltinRecordComponentType(*comp, recvTyForDiag);
+            if (declared) {
+                // §7.5: "The result type is always nullable." A member whose
+                // DECLARED type is ALREADY nullable (`Range<T>.Start: T?`,
+                // stdlib §9.8) keeps it — the lift is then a NO-OP.
+                TypeRef* res = declared;
+                if (!res->nullable) {
+                    res = ctx_.makeTypeRef(*declared);
+                    res->nullable = true;
+                }
+                ctx_.setExprType(&nm, res);
+                return;
+            }
         }
     }
     if (!member) {
