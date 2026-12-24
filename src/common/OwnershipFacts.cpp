@@ -238,17 +238,97 @@ namespace {
 
 // fix #3632 (§28.9 v0.286, §3.6 rule 2): the §28.9 "no `owned` fields of
 // NON-TRIVIAL-DISPOSE TYPE" recursive clause, walked coinductively.
-// `inProgress` is the PATH set (§6 / #1624 / #2159 — re-entry answers
-// trivially trivial-dispose, then erases on exit so a sibling field's
-// re-classification on the same TypeRef gets the full fresh verdict).
-// Path semantics are essential: a `Holder<X>` and `Holder<Y>` both walk
-// through the same `Inner` TypeRef on different paths, and an outer
-// enclosing generic must NOT eat a sibling-frame re-classification.
+//
+// fix #11148 (§37.8 / §3.6 rule 2, v0.376): the walk became a MEMO walk.
+// The old walk carried a PATH set of DECLARATIONS and re-walked a class once
+// per PATH that reached it, so the work was exponential in the number of
+// paths through the ownership graph (a set of N classes that own each other
+// has exponentially many: #11148 measured N = 10 at 51.7 s and N = 12 as
+// "not ended in 60 s"). The memo walks each NODE once per question and
+// remembers its answer.
+//
+// WHY THE MEMO IS THE COINDUCTIVE ANSWER. §37.8 reads "Mutually-recursive
+// `owned` trivial-dispose references are admitted; the property is evaluated
+// coinductively (assume the types under test trivial-dispose, then check the
+// rules)" — that is the GREATEST FIXED POINT of the trivial-dispose
+// predicate, and the greatest fixed point of that predicate is exactly "NO
+// DISQUALIFYING FACT IS REACHABLE FROM THE CLASS":
+//
+//   (a) the set S = {C : no fact is reachable from C} satisfies the rules —
+//       a class of S has no fact of its own, and every `owned` field type of
+//       a class of S is in S (a fact reachable from the field type would be
+//       reachable from the class), so S is a fixed point;
+//   (b) every fixed point T is contained in S — if C ∈ T and a fact F were
+//       reachable from C, closure under the field relation puts F in T, while
+//       the rules forbid a fact-bearing class from being trivial-dispose.
+//
+// S is therefore the greatest fixed point, and the memo computes it: a node's
+// answer is "is a fact reachable from it", and reachability is answered by
+// visiting each node once.
+//
+// THE PROVISIONAL ANSWER IS NOT STORED. A node that is still being decided
+// answers "trivial-dispose" — the coinductive assumption — and that answer
+// breaks the cycle; it is NOT the node's answer and is NOT written into the
+// memo. The node's own answer is written when its exploration finishes, and
+// for a class in a cycle with no reachable fact that answer is
+// "trivial-dispose" — the §37.8 "mutually-recursive `owned` trivial-dispose
+// references are admitted" case, the SAME answer the old path-set walk gave.
+//
+// §3.6 rule 2 — PER INSTANTIATION. The memo is keyed by the node: the
+// DECLARATION plus the INSTANTIATION it was reached at, so `Holder<X>` and
+// `Holder<Y>` are two nodes with two answers (the field's type is substituted
+// per instantiation, §3.6 rule 2 / #2145 / #3632).
+struct DisposeWalkMemo {
+    // The node key: the declaration plus the IDENTITY of the instantiation's
+    // argument list. The arguments are identified by the ARGUMENT LIST'S OWN
+    // IDENTITY (the storage its `genericArgs` vector holds), not by a copy of
+    // the arguments: a resolved TypeRef's argument list is fixed once
+    // resolution is done, and the list's identity is stable for the
+    // compilation — so two spellings of one instantiation share a key when
+    // they are one TypeRef, and a spelling that resolved to its own TypeRef
+    // gets its own entry (the same answer, computed once more — never a
+    // different answer).
+    //
+    // §3.6 rule 2: `Holder<X>` and `Holder<Y>` are two nodes with two
+    // answers (the field's type is substituted per instantiation, §3.6
+    // rule 2 / #2145 / #3632), and the two hold different argument lists, so
+    // the two keys differ ✓.
+    struct Key {
+        const sema::TypeSymbol* decl = nullptr;
+        const void* args = nullptr;  // the genericArgs vector's storage
+        bool operator==(const Key& o) const {
+            return decl == o.decl && args == o.args;
+        }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const {
+            std::size_t h = std::hash<const void*>{}(k.decl);
+            h ^= std::hash<const void*>{}(k.args) + 0x9e3779b97f4a7c15ULL +
+                 (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    // The DECIDED answers, and the nodes still being decided.
+    std::unordered_map<Key, bool, KeyHash> decided;
+    std::unordered_set<Key, KeyHash> inProgress;
+};
+
+// The node key of a TypeRef: the declaration plus the identity of its
+// generic-argument list (see `DisposeWalkMemo::Key`).
+DisposeWalkMemo::Key disposeNodeKey(const sema::TypeRef* rt) {
+    DisposeWalkMemo::Key key;
+    key.decl = rt->declaration;
+    key.args = rt->genericArgs.empty()
+                    ? nullptr
+                    : static_cast<const void*>(rt->genericArgs.data());
+    return key;
+}
+
 bool isNonTrivialDisposeClassImpl(
     const sema::TypeRef* rt,
     const sema::SemaContext& ctx,
     common::ImportedDisposeVerdict importedVerdict,
-    std::unordered_set<const sema::TypeSymbol*>& inProgress);
+    DisposeWalkMemo& memo);
 
 // §3.6 rule 2 / §9.7 / #2145: substitute a bare type-parameter field
 // reference (`owned field: T`) through `decl`'s `genericParams` ×
@@ -291,36 +371,41 @@ bool isNonTrivialDisposeClassImpl(
     const sema::TypeRef* rt,
     const sema::SemaContext& ctx,
     common::ImportedDisposeVerdict importedVerdict,
-    std::unordered_set<const sema::TypeSymbol*>& inProgress) {
+    DisposeWalkMemo& memo) {
     if (!rt) return false;
     if (rt->kind != sema::TypeRef::Kind::Named) return false;
     sema::TypeSymbol* decl = rt->declaration;
     if (!decl) return false;  // bare generic parameter — uninstantiated
     if (decl->kind != ast::TypeDeclKind::Class) return false;
-    // §28.9 coinductive walk: re-entry of any TypeSymbol already on the
-    // current classification path answers trivially trivial-dispose. The
-    // path set is shared across the BASE chain and the FIELD-type
-    // recursion, so a `Holder<X>` and `Holder<Y>` walking through the same
-    // `Inner` TypeRef on different paths each get the full fresh verdict;
-    // only a genuinely cyclic cluster (e.g. `A { owned b: B? } class B {
-    // owned a: A? }`) hits the path. PATH semantics — insert on entry,
-    // erase on exit — match the §9.7 record-walk and §35.4 choice-walk
-    // discipline (#1611, #2159). The previous `visitedBase`-only cycle
-    // guard (#1624) on the BASE chain alone happened to coincide because
-    // `break` with `reject == false` is a return-false; this set makes the
-    // answer load-bearing — and extends it across the FIELD-type
-    // recursion the original guard did not see.
-    if (!inProgress.insert(decl).second) return false;
+    // fix #11148 (§37.8 / §3.6 rule 2, v0.376): the MEMO. The key is the
+    // NODE — the declaration plus the instantiation it was reached at — so
+    // `Holder<X>` and `Holder<Y>` are two nodes with two answers (§3.6
+    // rule 2), and every node is walked ONCE per question instead of once
+    // per path that reaches it (the old path set made the walk exponential:
+    // #11148's N = 10 took 51.7 s).
+    DisposeWalkMemo::Key key = disposeNodeKey(rt);
+    auto decided = memo.decided.find(key);
+    if (decided != memo.decided.end()) return decided->second;
+    // THE PROVISIONAL ANSWER (the coinductive assumption, §37.8): this node
+    // is still being decided, so it answers "trivial-dispose" to break the
+    // cycle. It is NOT this node's answer and is NOT stored — the node's own
+    // answer is stored when its exploration finishes, which for a class in a
+    // cycle with no reachable fact is "trivial-dispose" (the §37.8
+    // "mutually-recursive `owned` trivial-dispose references are admitted"
+    // case, the same answer the old path-set walk gave).
+    if (!memo.inProgress.insert(key).second) return false;
     bool reject = false;
     const std::size_t kMaxWalk = 4096;
     std::size_t walked = 0;
+    // The BASE chain's own cycle guard: a base that is already on this
+    // chain is a malformed base-type graph, and the members it would
+    // contribute are already examined in the frame that named it. The set
+    // starts EMPTY: the first step IS the class itself, and the frame that
+    // named it has already examined its members.
+    std::unordered_set<const sema::TypeSymbol*> baseChain;
     sema::TypeSymbol* cur = decl;
     while (cur && !reject) {
-        // PATH set entry — already-checked above for `decl`; here for any
-        // base-class step. The early `decl` insert handles the recursion
-        // guard for the `decl → field's type class → back to decl` shape;
-        // the loop's insert here handles a `decl → base → ...` chain.
-        if (cur != decl && !inProgress.insert(cur).second) break;
+        if (!baseChain.insert(cur).second) break;
         if (++walked > kMaxWalk) break;
         // fix #3191: imported classes consult the carried §3.6 verdict FIRST.
         if (importedVerdict == common::ImportedDisposeVerdict::Consult &&
@@ -434,7 +519,7 @@ bool isNonTrivialDisposeClassImpl(
             if (fieldDecl->kind != ast::TypeDeclKind::Class &&
                 fieldDecl->kind != ast::TypeDeclKind::Interface) continue;
             if (isNonTrivialDisposeClassImpl(fieldTy, ctx, importedVerdict,
-                                              inProgress)) {
+                                              memo)) {
                 reject = true;
                 break;
             }
@@ -445,36 +530,31 @@ bool isNonTrivialDisposeClassImpl(
                 nextBase = b;
                 break;
             }
-        // PATH semantics — erase the CURRENT frame's `cur` from the set on
-        // exit so a sibling frame's re-classification (or a base-class step)
-        // sees it fresh. The field-type recursion above has its OWN
-        // push/pop (#2159's model).
-        const sema::TypeSymbol* leaving = cur;
         cur = nextBase;
-        inProgress.erase(leaving);
     }
-    // FALL-THROUGH cleanup — `cur == nullptr`, the loop terminated normally.
-    // (The rejecting path already broke out without erasing; the
-    // classification result is `reject == false` so any leftover entry is
-    // harmless at call site, but erase for cleanness' sake.)
-    if (cur) inProgress.erase(cur);
-    inProgress.erase(decl);
+    // The node's answer is now FINAL: store it (the memo is what makes the
+    // walk linear — #11148) and leave the in-progress set. The provisional
+    // answer this node gave to its own re-entry was never stored.
+    memo.inProgress.erase(key);
+    memo.decided.emplace(std::move(key), reject);
     return reject;
 }
 
 }  // namespace
 
-// §28.9 — the TypeRef+SemaContext entry point. Used by callers that can
+// §37.8 — the TypeRef+SemaContext entry point. Used by callers that can
 // resolve a field's RESOLVED TypeRef (and so do per-instantiation
-// substitution for generics, §3.6 rule 2). Seeds a fresh in-progress PATH
-// set. See the header for the rationale and the §3.6 / §28.9 / §21.9 /
+// substitution for generics, §3.6 rule 2). Seeds a fresh MEMO for this
+// question (fix #11148: the memo is per question — one question is one
+// conjunction, so each node is walked once and its answer remembered). See
+// the header for the rationale and the §3.6 / §37.8 / §21.9 /
 // §22.15 / §28.3 call-site migration that must follow.
 bool isNonTrivialDisposeClass(
     const sema::TypeRef* rt,
     const sema::SemaContext& ctx,
     ImportedDisposeVerdict importedVerdict) {
-    std::unordered_set<const sema::TypeSymbol*> inProgress;
-    return isNonTrivialDisposeClassImpl(rt, ctx, importedVerdict, inProgress);
+    DisposeWalkMemo memo;
+    return isNonTrivialDisposeClassImpl(rt, ctx, importedVerdict, memo);
 }
 
 const ast::MethodDecl* calleeMethodDecl(const ast::CallExpr& call,
