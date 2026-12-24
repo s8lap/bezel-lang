@@ -224,11 +224,23 @@ BEZEL_TEST(codegen_choice_ser_2046, payload_rename_wire_form_spec_9_8) {
 
 // §9.8: `serialized optional` on a payload field — a missing field on read yields
 // default(T) instead of raising (orthogonal to the discriminator).
+//
+// BEHAVIOUR FLIP (fix #8082, spec §9.8 v0.376): the payload's type was
+// `string`, a NON-NULLABLE reference type, and §9.8's `serialized optional`
+// bullet now reads: "A `serialized optional` component whose type is not
+// defaultable (§17.11) is a compile error at the conformance declaration (a
+// missing field would have no value to supply), exactly as for `serialized
+// skip` below; the same holds for a choice payload field marked `serialized
+// optional`. The remedy is the nullable form." §17.11: "Not defaultable: A
+// non-nullable reference type." So the payload type is `string?` here — the
+// nullable form the same sentence prescribes — and the row's expectation is
+// unchanged: a missing `author` still reads back as `default(string?)` =
+// null.
 BEZEL_TEST(codegen_choice_ser_2046, payload_optional_missing_reads_default_spec_9_8) {
     BEZEL_EXPECT_EQ(run(
         std::string("module M; ") + kImport +
         "choice Msg: ISerializable, IDeserializable "
-        "  Note(text: string, author: string serialized optional), Ping; end Msg; "
+        "  Note(text: string, author: string? serialized optional), Ping; end Msg; "
         "class C public static method Main(): int "
         "  using var d := new JsonDeserializer(\"{\\\"$case\\\":\\\"Note\\\",\\\"text\\\":\\\"hi\\\"}\"); "
         "  var v := Msg.Deserialize(d); "

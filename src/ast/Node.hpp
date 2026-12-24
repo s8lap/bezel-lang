@@ -655,6 +655,13 @@ struct SerializedClassClause {
 struct SerializedClause {
     bool isSkip = false;            // `serialized skip`
     bool isOptional = false;        // `optional` qualifier present
+    // A StringLiteral was PRESENT in the clause. `name` alone cannot say so:
+    // `serialized ""` and `serialized optional` both leave `name` empty, and
+    // §9.8 (v0.376) separates them — the rename form's string "must be a
+    // non-empty literal", while the `optional` form carries no string at all.
+    // The parser sets this when it reads a StringLiteral, so sema can tell
+    // the two apart.
+    bool hasNameLiteral = false;
     std::string_view name;          // empty when no StringLiteral was given.
                                     // For `serialized "Foo"`, this is `Foo`
                                     // (the string contents stripped of the

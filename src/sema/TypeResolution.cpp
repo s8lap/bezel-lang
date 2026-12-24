@@ -907,6 +907,11 @@ void Resolver::run(const ast::SourceFile& src) {
     checkChoiceSelfContainment();
     // §9.8 (issue #550): ISerializable/IDeserializable conformance eligibility.
     checkSerializationEligibility();
+    // §9.8 (v0.376): the `serialized` clause rules, in ONE place — every
+    // clause-bearing site (a record's positional field and auto-property, an
+    // enum constant, a choice's case and payload field, a class's
+    // auto-property) goes through them.
+    checkSerializedClauseValidity();
     // #594 (§28.2): user code may not declare Dispose() on a class/record.
     checkUserDeclaredDispose();
     // fix #3032 (§15.4.1, v0.262): public / owned C<T> return / both-forms

@@ -25276,6 +25276,52 @@ static bool isSerializationEligibleType(
     return false;
 }
 
+// §9.8 (v0.376) *Suppression and interaction*: "Hand-writing `Serialize`
+// (respectively a recognized static `Deserialize`) suppresses synthesis of that
+// direction ... The two directions are independent: a type may synthesize one
+// and hand-write the other."
+//
+// The member that SUPPRESSES a direction is the RECOGNIZED one — `Serialize`
+// taking an `ISerializer`, a `Deserialize` taking an `IDeserializer`. An
+// ordinary member that merely shares the NAME (`Serialize(n: int): int`) is not
+// that member: it suppresses nothing, so the direction is still synthesized and
+// the type's components' clauses are still read by that synthesis.
+//
+// (The NAME-only predicate below is the one the rest of the compiler reads, and
+// it stays: this predicate is the clause rule's own, and it is narrower on
+// purpose — a name-only match would report a clause as inert on a type whose
+// synthesis is not suppressed at all.)
+static bool typeHandWritesSerializerMember(SemaContext& ctx,
+                                            const TypeSymbol* t,
+                                            std::string_view name,
+                                            std::string_view agent) {
+    for (const Symbol* m : t->members) {
+        const auto* ms = dynamic_cast<const MethodSymbol*>(m);
+        if (!ms || ms->name != name || ms->params.size() != 1) continue;
+        const auto* p = dynamic_cast<const ParameterSymbol*>(ms->params[0]);
+        const TypeRef* pt =
+            p && p->declType ? ctx.resolvedType(*p->declType) : nullptr;
+        if (!pt || pt->headName() == agent) return true;
+    }
+    return false;
+}
+
+// The conformance a type holds through a base that is a user INTERFACE
+// extending the built-in one (`interface IMsg: ISerializable`): the record
+// `R: IMsg` conforms to `ISerializable` through `IMsg`, so §9.8's opt-in — "A
+// record or enum that declares conformance to `ISerializable` and/or
+// `IDeserializable` ... has the corresponding member bodies generated" — is
+// met by that conformance.
+static bool baseInheritsBuiltinInterface(const TypeSymbol* t,
+                                          std::string_view name) {
+    for (const TypeSymbol* b : t->baseTypes) {
+        if (b && b->kind == ast::TypeDeclKind::Interface &&
+            inheritsBuiltinInterface(b, name))
+            return true;
+    }
+    return false;
+}
+
 // §9.8: return true if the TypeSymbol `t` has a user-written method of the
 // given name.  This is the suppression check (§9.8): "Hand-writing `Serialize`
 // (respectively a recognized static `Deserialize`) suppresses synthesis."
@@ -25431,15 +25477,12 @@ static std::string optionalComponentEnumLacksZero(const TypeRef* ty) {
 // unique among the serialized names of the type's components ... a member's
 // serialized name is its rename where one is declared and its declared
 // identifier otherwise, so a rename equal to another member's identifier
-// collides too." Computes that effective serialized name for a positional
-// field or auto-property: the `serialized "X"` rename when one is declared
-// and non-empty, else the declared identifier. Comparison is ordinal (the
-// wire's own comparison, §9.8), so a plain `std::string` set suffices.
-static std::string effectiveSerializedName(const ast::SerializedClause* sc,
-                                            std::string_view declaredName) {
-    if (sc && !sc->name.empty()) return std::string(sc->name);
-    return std::string(declaredName);
-}
+// collides too." The effective serialized name is computed by
+// `serializedNameOf` below — the ONE place that folds a clause and a
+// declared identifier into a wire name (it also answers the `serialized ""`
+// case correctly: an EMPTY rename is no rename at all, and R2 rejects it
+// where it appears). Comparison is ordinal (the wire's own comparison,
+// §9.8), so a plain `std::string` set suffices.
 
 // #3152: the `hasAstAutoPropertyDecl` calls in this function and in
 // `checkClassSerializationEligibilityLate` below are the AST-ONLY predicate on
@@ -25599,92 +25642,13 @@ void Resolver::checkSerializationEligibility() {
             bool needDeser = wantsID && !hwD;
             if (!needSer && !needDeser) continue;  // fully hand-written
 
-            bool foundError = false;
-
-            // Case-level and payload-level `serialized` clause validation (§9.8):
-            //  - the `serialized` clause on a CASE admits the rename form only
-            //    (a case is not omittable — the enum-constant rule): `skip` and
-            //    `optional` on a case are compile errors;
-            //  - a case rename, or a payload rename, beginning with `$` is
-            //    reserved for the JSON $-set (stdlib §2.15, including `$case`).
-            for (const auto& cc : td->choiceCases) {
-                if (cc.serialized) {
-                    if (cc.serialized->isSkip || cc.serialized->isOptional) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "choice `" + std::string(t->name) + "`: the "
-                            "`serialized` clause on case `" + std::string(cc.name) +
-                            "` admits the rename form only — a case is not "
-                            "omittable (§9.8; the enum-constant rule). Remove "
-                            "`skip`/`optional`.");
-                        foundError = true;
-                        break;
-                    }
-                    if (!cc.serialized->name.empty() &&
-                        cc.serialized->name.front() == '$') {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "choice `" + std::string(t->name) + "`: `serialized` "
-                            "rename `" + std::string(cc.serialized->name) +
-                            "` for case `" + std::string(cc.name) +
-                            "` begins with `$`, which is reserved for the JSON "
-                            "$-set (`$case`/`$type`/`$id`/`$ref`, stdlib §2.15); "
-                            "choose a name that does not start with `$`");
-                        foundError = true;
-                        break;
-                    }
-                }
-                for (const auto& pf : cc.payload) {
-                    if (pf.serialized && !pf.serialized->name.empty() &&
-                        pf.serialized->name.front() == '$') {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "choice `" + std::string(t->name) + "`: `serialized` "
-                            "rename `" + std::string(pf.serialized->name) +
-                            "` for payload `" + std::string(cc.name) + "." +
-                            std::string(pf.name) + "` begins with `$`, which is "
-                            "reserved for the JSON $-set (stdlib §2.15); choose a "
-                            "name that does not start with `$`");
-                        foundError = true;
-                        break;
-                    }
-                    // §9.8/§35.10: `serialized skip` supplies default(T); a
-                    // non-nullable choice-typed payload has no default (§17.11),
-                    // so `skip` on it requires the nullable form.
-                    if (positionalFieldIsSkip(pf) && pf.type) {
-                        const TypeRef* ptr = ctx_.resolvedType(*pf.type);
-                        // fix #3044: the enum row of the same §9.8 rule.
-                        std::string whyE = skipComponentEnumLacksZero(ptr);
-                        if (!whyE.empty()) {
-                            ctx_.diagnostics().report(
-                                Severity::Error, t->declLoc,
-                                "choice `" + std::string(t->name) +
-                                "`: `serialized skip` on payload `" +
-                                std::string(cc.name) + "." +
-                                std::string(pf.name) + "` — " + whyE);
-                            foundError = true;
-                            break;
-                        }
-                        if (ptr && !ptr->nullable && ptr->kind == TypeRef::Kind::Named &&
-                            ptr->declaration &&
-                            ptr->declaration->kind == ast::TypeDeclKind::Choice) {
-                            ctx_.diagnostics().report(
-                                Severity::Error, t->declLoc,
-                                "choice `" + std::string(t->name) + "`: "
-                                "`serialized skip` on payload `" +
-                                std::string(cc.name) + "." + std::string(pf.name) +
-                                "` reconstructs with `default(T)`, but a choice "
-                                "type has no default (§17.11/§35.10) — make the "
-                                "payload nullable (`C?`) or remove `skip`");
-                            foundError = true;
-                            break;
-                        }
-                    }
-                }
-                if (foundError) break;
-            }
-            if (foundError) continue;
-
+            // The case-level and payload-level `serialized` CLAUSE rules
+            // (the rename-only form on a case, the `$`-reservation, the
+            // defaultability of `skip` / `optional`) are NOT checked here:
+            // they are stated ONCE, in `checkSerializedClauseValidity`
+            // (§9.8 v0.376), which every clause-bearing site goes through.
+            // What remains in this branch is the choice's ELIGIBILITY.
+            //
             // §9.8/§35.4: only value-like choices are eligible — an owning or
             // borrow-bearing choice is never eligible (the Deserialize-has-no-
             // owner argument, same as class-typed record fields).
@@ -25787,88 +25751,19 @@ void Resolver::checkSerializationEligibility() {
 
         bool foundError = false;
 
-        // fix #4688 (s9_8_0007) (§9.8 v0.182): the serialized-name
-        // uniqueness set for THIS record's components — one or the other
-        // branch below populates it, never both (a record is either
-        // positional or body-form). Skip-marked components are excluded:
-        // §9.8 "the component is excluded from both directions entirely",
-        // so it never occupies a wire name.
-        std::unordered_set<std::string> seenSerializedNames;
+        // The `serialized` CLAUSE rules (the rename-only forms, the
+        // `$`-reservation, the defaultability of `skip` / `optional`, the
+        // serialized-name uniqueness) are NOT checked here: they are stated
+        // ONCE, in `checkSerializedClauseValidity` (§9.8 v0.376), which every
+        // clause-bearing site goes through. What remains in this branch is
+        // the record's ELIGIBILITY — whether each component's type is
+        // admissible as a serialized component.
 
         // Positional record: check positional fields.
         if (td->hasPositionalFields) {
             for (const auto& pf : td->positionalFields) {
                 if (positionalFieldIsSkip(pf)) {
-                    // fix #3044 (§9.8/§17.11): a skipped component still has to
-                    // reconstruct with `default(T)`.
-                    std::string whyE = pf.type
-                        ? skipComponentEnumLacksZero(ctx_.resolvedType(*pf.type))
-                        : std::string();
-                    if (!whyE.empty()) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            std::string(isRecord ? "record" : "type") + " `" +
-                            std::string(t->name) +
-                            "`: `serialized skip` on field `" +
-                            std::string(pf.name) + "` — " + whyE);
-                        foundError = true;
-                        break;
-                    }
-                    continue;  // skip → excluded
-                }
-                // §2.15 v0.139: `serialized "xxx"` rename whose name begins with
-                // `$` is reserved for JSON graph-identity tokens — compile error.
-                if (pf.serialized && !pf.serialized->name.empty() &&
-                    pf.serialized->name.front() == '$') {
-                    ctx_.diagnostics().report(
-                        Severity::Error, t->declLoc,
-                        "record `" + std::string(t->name) + "`: `serialized` "
-                        "rename `" + std::string(pf.serialized->name) +
-                        "` for field `" + std::string(pf.name) +
-                        "` begins with `$`, which is reserved for JSON "
-                        "graph-identity tokens (§2.15 v0.139); choose a name "
-                        "that does not start with `$`");
-                    foundError = true;
-                    break;
-                }
-                // fix #4688 (s9_8_0007) (§9.8 v0.182): the serialized
-                // name — the rename where declared, the identifier otherwise —
-                // must be unique among the type's components; a rename equal
-                // to another member's plain identifier collides too.
-                {
-                    std::string serName =
-                        effectiveSerializedName(pf.serialized.get(), pf.name);
-                    if (!seenSerializedNames.insert(serName).second) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "record `" + std::string(t->name) +
-                            "`: serialized name `" + serName +
-                            "` for field `" + std::string(pf.name) +
-                            "` is not unique among the type's components "
-                            "(§9.8 v0.182) — a `serialized \"" + serName +
-                            "\"` rename collides with another component's "
-                            "serialized name or declared identifier; choose "
-                            "a distinct name");
-                        foundError = true;
-                        break;
-                    }
-                }
-                // §9.8 v0.182 (case s9_8_0004): `serialized optional` on a
-                // component whose type is not defaultable is a compile error
-                // — the same §17.11 reconstruction rule `serialized skip`
-                // obeys above.
-                if (pf.serialized && pf.serialized->isOptional && pf.type) {
-                    std::string whyE =
-                        optionalComponentEnumLacksZero(ctx_.resolvedType(*pf.type));
-                    if (!whyE.empty()) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "record `" + std::string(t->name) +
-                            "`: `serialized optional` on field `" +
-                            std::string(pf.name) + "` — " + whyE);
-                        foundError = true;
-                        break;
-                    }
+                    continue;  // skip → excluded from the serialized set
                 }
                 if (!pf.type) continue;
                 const TypeRef* tr = ctx_.resolvedType(*pf.type);
@@ -25897,70 +25792,7 @@ void Resolver::checkSerializationEligibility() {
                 if (!pd) continue;
                 // Check for serialized skip on the auto-property.
                 if (pd->serialized && pd->serialized->isSkip) {
-                    // fix #3044 (§9.8/§17.11): same rule, auto-property form.
-                    std::string whyE = pd->type
-                        ? skipComponentEnumLacksZero(ctx_.resolvedType(*pd->type))
-                        : std::string();
-                    if (!whyE.empty()) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            std::string(isRecord ? "record" : "type") + " `" +
-                            std::string(t->name) +
-                            "`: `serialized skip` on property `" +
-                            std::string(m->name) + "` — " + whyE);
-                        foundError = true;
-                        break;
-                    }
-                    continue;
-                }
-                // §2.15 v0.139: `serialized "xxx"` rename beginning with `$` reserved.
-                if (pd->serialized && !pd->serialized->name.empty() &&
-                    pd->serialized->name.front() == '$') {
-                    ctx_.diagnostics().report(
-                        Severity::Error, t->declLoc,
-                        "record `" + std::string(t->name) + "`: `serialized` "
-                        "rename `" + std::string(pd->serialized->name) +
-                        "` for property `" + std::string(m->name) +
-                        "` begins with `$`, which is reserved for JSON "
-                        "graph-identity tokens (§2.15 v0.139); choose a name "
-                        "that does not start with `$`");
-                    foundError = true;
-                    break;
-                }
-                // fix #4688 (s9_8_0007) (§9.8 v0.182): same
-                // serialized-name uniqueness rule, auto-property form.
-                {
-                    std::string serName =
-                        effectiveSerializedName(pd->serialized.get(), m->name);
-                    if (!seenSerializedNames.insert(serName).second) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "record `" + std::string(t->name) +
-                            "`: serialized name `" + serName +
-                            "` for property `" + std::string(m->name) +
-                            "` is not unique among the type's components "
-                            "(§9.8 v0.182) — a `serialized \"" + serName +
-                            "\"` rename collides with another component's "
-                            "serialized name or declared identifier; choose "
-                            "a distinct name");
-                        foundError = true;
-                        break;
-                    }
-                }
-                // §9.8 v0.182 (case s9_8_0004): same `serialized optional`
-                // defaultability rule, auto-property form.
-                if (pd->serialized && pd->serialized->isOptional && pd->type) {
-                    std::string whyE =
-                        optionalComponentEnumLacksZero(ctx_.resolvedType(*pd->type));
-                    if (!whyE.empty()) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, t->declLoc,
-                            "record `" + std::string(t->name) +
-                            "`: `serialized optional` on property `" +
-                            std::string(m->name) + "` — " + whyE);
-                        foundError = true;
-                        break;
-                    }
+                    continue;  // excluded from the serialized set (§9.8)
                 }
                 if (!pd->type) continue;
                 const TypeRef* tr = ctx_.resolvedType(*pd->type);
@@ -26189,6 +26021,484 @@ void Resolver::checkSerializationEligibility() {
 
         (void)foundError;  // error was already reported if true
     }
+}
+
+// ---------------------------------------------------------------------------
+// §9.8 (v0.376) — the `serialized` clause rules, in ONE place.
+//
+// WHY ONE PLACE. The issues this lane closes (#8082, #8083, #8084, #8085,
+// #8086) are not five independent defects: they are the SAME handful of
+// §9.8 rules, each of which had been implemented (or not) at a per-kind site:
+//
+//   * the `$`-rename reservation existed for a record's positional field, a
+//     record's auto-property, a choice's case and a choice's payload, and a
+//     class's auto-property — but NOT for an enum constant;
+//   * the defaultability rule for `skip` / `optional` existed for a record's
+//     components (and only for §17.11's ENUM row) and for a choice
+//     payload's `skip` — nowhere else, and never for §17.11's other rows;
+//   * "the string must be a NON-EMPTY literal" existed NOWHERE;
+//   * "a `serialized` clause on a type outside synthesis is inert" existed
+//     NOWHERE;
+//   * `skip` / `optional` on an enum constant existed NOWHERE;
+//   * the serialized-name uniqueness rule existed for a record's components
+//     only.
+//
+// The rules are the rules; only the site differed. So they are stated ONCE,
+// here, and every site that can carry a clause goes through them.
+//
+// THE RULES (spec §9.8 v0.376, *Field-name customization*):
+//
+//   R1  "A `serialized` clause on a member of a type that declares no
+//        serialization conformance, or on a member of a type whose
+//        serialization is hand-written (synthesis suppressed — see below),
+//        is a compile error: the clause only has meaning as an input to
+//        synthesis."
+//   R2  "The string must be a non-empty literal and must be unique among
+//        the serialized names of the type's components".
+//   R3  "A `serialized skip` component whose type is not defaultable
+//        (§17.11) is a compile error at the conformance declaration (the
+//        synthesized `Deserialize` would have no value to construct with)"
+//        — and for `serialized optional` the identical rule ("a missing
+//        field would have no value to supply").
+//   R4  "Not admitted on enum constants (Appendix A grammar note): an enum
+//        value is a single member, not an omittable field" — and, at §9.8's
+//        choice-serialization rule, on a choice case ("a case is not
+//        omittable").
+//   R5  A rename beginning with `$` is reserved for the JSON $-set
+//        (stdlib §2.15).
+//   R6  "must be unique among the serialized names of the type's
+//        components".
+//
+// R1 is a property of the TYPE, so it is decided once per type; R2–R6 are
+// properties of the MEMBER the clause is attached to.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The member kind a `serialized` clause is attached to. §9.8's
+// field-name-customization vocabulary is closed and uniform — a rename, a
+// `skip`, an `optional` — but two sites admit only the RENAME form: an enum
+// constant (Appendix A.3's grammar note: "an enum value is a single member,
+// not an omittable field") and a choice case (§9.8's choice-serialization
+// subsection: "a case is not omittable — the enum-constant rule"). The site
+// also decides how the member is NAMED in a diagnostic.
+enum class SerializedClauseSite {
+    RecordField,    // a positional field (§9.1)
+    AutoProperty,   // a body-record / class auto-property (§9.2 / §23.1)
+    EnumConstant,   // an enum constant (§10.1)
+    ChoiceCase,     // a choice case (§9.8, choice serialization)
+    ChoicePayload,  // a choice payload field (§9.8, choice serialization)
+};
+
+// How the member is named in a diagnostic — "field `X`", "property `X`",
+// "constant `X`", "case `X`", "payload `Case.Field`".
+static std::string serializedMemberDesc(SerializedClauseSite site,
+                                        std::string_view memberName) {
+    const char* word = "member";
+    switch (site) {
+        case SerializedClauseSite::RecordField:   word = "field"; break;
+        case SerializedClauseSite::AutoProperty:  word = "property"; break;
+        case SerializedClauseSite::EnumConstant:  word = "constant"; break;
+        case SerializedClauseSite::ChoiceCase:    word = "case"; break;
+        case SerializedClauseSite::ChoicePayload: word = "payload"; break;
+    }
+    return std::string(word) + " `" + std::string(memberName) + "`";
+}
+
+// The kind word a diagnostic opens with — "record", "enum", "choice",
+// "class".
+static const char* serializedTypeKindWord(const TypeSymbol* t) {
+    switch (t->kind) {
+        case ast::TypeDeclKind::Record: return "record";
+        case ast::TypeDeclKind::Enum:   return "enum";
+        case ast::TypeDeclKind::Choice: return "choice";
+        case ast::TypeDeclKind::Class:  return "class";
+        default: return "type";
+    }
+}
+
+// The `serialized` name of a component: its rename where one is declared,
+// its declared identifier otherwise (§9.8: "a member's serialized name is
+// its rename where one is declared and its declared identifier otherwise, so
+// a rename equal to another member's identifier collides too"). Comparison is
+// ORDINAL (§9.8: "Names are compared ordinally — the wire's own comparison,
+// not the case-insensitive comparison this section's constructor matching
+// uses"), so a plain std::string set is the right container.
+static std::string serializedNameOf(const ast::SerializedClause* sc,
+                                    std::string_view declaredName) {
+    if (sc && sc->hasNameLiteral && !sc->name.empty())
+        return std::string(sc->name);
+    return std::string(declaredName);
+}
+
+// R2–R5, for ONE member. Returns true when the clause is admissible at this
+// site; reports the diagnostic otherwise.
+//
+// `t` is the declaring type (for the diagnostic's head), `memberName` the
+// member's own name (for a choice payload: "Case.Field"), `sc` the clause
+// (never null here) and `tr` the member's RESOLVED type (null when the
+// member has none — an enum constant, a choice case).
+static bool checkSerializedClauseOnMember(
+        SemaContext& ctx, const TypeSymbol* t, SerializedClauseSite site,
+        std::string_view memberName, const ast::SerializedClause* sc,
+        const TypeRef* tr) {
+    if (!sc) return true;
+    const std::string kindWord = serializedTypeKindWord(t);
+    const std::string desc = serializedMemberDesc(site, memberName);
+
+    // R4 — `skip` / `optional` are not admitted on an enum constant or on a
+    // choice case: an enum value is a single member and a case is the
+    // discriminant; neither is an omittable field.
+    if (sc->isSkip || sc->isOptional) {
+        if (site == SerializedClauseSite::EnumConstant) {
+            ctx.diagnostics().report(
+                Severity::Error, t->declLoc,
+                kindWord + " `" + std::string(t->name) + "`: the `serialized` "
+                "clause on " + desc + " admits the rename form only — "
+                "`serialized skip` and `serialized optional` are not admitted "
+                "on enum constants (§9.8 / Appendix A.3: an enum value is a "
+                "single member, not an omittable field)");
+            return false;
+        }
+        if (site == SerializedClauseSite::ChoiceCase) {
+            ctx.diagnostics().report(
+                Severity::Error, t->declLoc,
+                kindWord + " `" + std::string(t->name) + "`: the `serialized` "
+                "clause on " + desc + " admits the rename form only — a case "
+                "is not omittable (§9.8; the enum-constant rule). Remove "
+                "`skip`/`optional`.");
+            return false;
+        }
+    }
+
+    // R2 — the rename form's string must be a NON-EMPTY literal. The
+    // emptiness is only visible through `hasNameLiteral` (an absent string
+    // and an empty one both leave `name` empty).
+    if (sc->hasNameLiteral && sc->name.empty()) {
+        ctx.diagnostics().report(
+            Severity::Error, t->declLoc,
+            kindWord + " `" + std::string(t->name) + "`: the `serialized` "
+            "rename on " + desc + " must be a non-empty string literal "
+            "(§9.8 — a member's serialized name is its rename where one is "
+            "declared, and an empty name would encode no field at all); give "
+            "the member a name, or drop the clause");
+        return false;
+    }
+
+    // R5 — a rename beginning with `$` is reserved for the JSON $-set
+    // (stdlib §2.15). NOT applied to an enum constant: its serialized name
+    // is an encoded VALUE, not a field name, and §9.8 states the reservation
+    // for the field-name sites only.
+    if (site != SerializedClauseSite::EnumConstant &&
+        sc->hasNameLiteral && !sc->name.empty() &&
+        sc->name.front() == '$') {
+        // The wordings are the ones the per-site checks used, verbatim: the
+        // record/class sites name the JSON graph-identity tokens, the choice
+        // CASE site the JSON $-set with its members, and the choice PAYLOAD
+        // site the plain $-set. The lit track pins them
+        // (tests/lit/sema/sema_serialization_550__dollar_rename_positional_field_is_error_spec_2_15_v0139.bzl
+        //  and tests/lit/sema/sema_choice_serialization_2046__case_dollar_rename_reserved.bzl).
+        const char* why = "which is reserved for JSON graph-identity tokens "
+                          "(§2.15 v0.139)";
+        if (site == SerializedClauseSite::ChoiceCase)
+            why = "which is reserved for the JSON $-set (`$case`/`$type`/"
+                  "`$id`/`$ref`, stdlib §2.15)";
+        else if (site == SerializedClauseSite::ChoicePayload)
+            why = "which is reserved for the JSON $-set (stdlib §2.15)";
+        ctx.diagnostics().report(
+            Severity::Error, t->declLoc,
+            kindWord + " `" + std::string(t->name) + "`: `serialized` rename `"
+            + std::string(sc->name) + "` for " + desc + " begins with `$`, "
+            + why + "; choose a name that does not start with `$`");
+        return false;
+    }
+
+    // R3 — `skip` and `optional` both reconstruct the component from
+    // `default(T)`, so the component's type must be DEFAULTABLE (§17.11).
+    if (sc->isSkip || sc->isOptional) {
+        // The ENUM row first: its diagnostic names the missing zero-valued
+        // constant and is pinned verbatim by
+        // tests/sema/serialization_optional_rename_uniqueness_4688_test.cpp
+        // ("which `serialized skip` reconstructs it with").
+        std::string why = sc->isSkip
+            ? skipComponentEnumLacksZero(tr)
+            : optionalComponentEnumLacksZero(tr);
+        if (!why.empty()) {
+            ctx.diagnostics().report(
+                Severity::Error, t->declLoc,
+                kindWord + " `" + std::string(t->name) + "`: `serialized "
+                + (sc->isSkip ? "skip" : "optional") + "` on " + desc + " — "
+                + why);
+            return false;
+        }
+        // §17.11's remaining rows: a non-nullable reference type, a choice,
+        // a record carrying one, an inline array with a non-defaultable
+        // element. `sema::typeHasNoDefault` is the ONE authority for the
+        // whole table (the same predicate `default(T)` and `new T()` read).
+        if (tr && typeHasNoDefault(tr, ctx)) {
+            ctx.diagnostics().report(
+                Severity::Error, t->declLoc,
+                kindWord + " `" + std::string(t->name) + "`: `serialized "
+                + (sc->isSkip ? "skip" : "optional") + "` on " + desc + " — "
+                "`" + spellTypeRefWithArgs(tr) + "` is not defaultable "
+                "(§17.11): the synthesized `Deserialize` would have no value "
+                "to construct with (a missing field would have no value to "
+                "supply); make the component nullable (`"
+                + spellTypeRefWithArgs(tr) + "?`) or drop the clause");
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+// The driver: every type of this module, every member of it that can carry
+// a `serialized` clause.
+void Resolver::checkSerializedClauseValidity() {
+    if (!ctx_.module()) return;
+
+    forEachTypeAndNested([&](TypeSymbol* t) {
+        const bool isRecord = t->kind == ast::TypeDeclKind::Record;
+        const bool isEnum   = t->kind == ast::TypeDeclKind::Enum;
+        const bool isChoice = t->kind == ast::TypeDeclKind::Choice;
+        const bool isClass  = t->kind == ast::TypeDeclKind::Class;
+        if (!isRecord && !isEnum && !isChoice && !isClass) return;
+
+        // SEAM-ACCESSOR: `t` is drawn from forEachTypeAndNested (#3574), which walks only this
+        // module's own declaration tree — never an imported type (#3152).
+        auto* td = dynamic_cast<const ast::TypeDecl*>(t->decl);
+        if (!td) return;
+
+        const bool wantsIS = declaresBuiltinInterface(t, "ISerializable");
+        const bool wantsID = declaresBuiltinInterface(t, "IDeserializable");
+        // A conformance held THROUGH a user interface that extends the built-in
+        // one (`interface IMsg: ISerializable`): the record `R: IMsg` conforms
+        // to `ISerializable` through `IMsg`, so §9.8's opt-in — "A record or
+        // enum that declares conformance to `ISerializable` and/or
+        // `IDeserializable` ... has the corresponding member bodies generated"
+        // — is met by that conformance, not only by naming the built-in
+        // interface in the type's OWN base list.
+        const bool viaIS = baseInheritsBuiltinInterface(t, "ISerializable");
+        const bool viaID = baseInheritsBuiltinInterface(t, "IDeserializable");
+        const bool conformsIS = wantsIS || viaIS;
+        const bool conformsID = wantsID || viaID;
+        // §9.8 *Suppression and interaction* (v0.376): "Hand-writing
+        // `Serialize` (respectively a recognized static `Deserialize`)
+        // suppresses synthesis of that direction ... The two directions are
+        // independent: a type may synthesize one and hand-write the other."
+        // The member that suppresses a direction is the RECOGNIZED one — the
+        // `Serialize(s: ISerializer)` of §9.8's *Synthesized `Serialize`* and
+        // the recognized static `Deserialize(d: IDeserializer)` factory of
+        // stdlib §2.14 ("the compiler synthesizes Serialize(s: ISerializer) and
+        // the recognized static Deserialize(d: IDeserializer): Point"; "Hand-
+        // writing either member suppresses synthesis of that direction"). An
+        // ordinary member that merely shares the NAME (`Serialize(n: int):
+        // int`) is an overload, not that member: it suppresses nothing, so the
+        // direction is still synthesized and the type's components' clauses are
+        // still read by it.
+        const bool handWritesS = typeHandWritesSerializerMember(
+            ctx_, t, "Serialize", "ISerializer");
+        const bool handWritesD = typeHandWritesSerializerMember(
+            ctx_, t, "Deserialize", "IDeserializer");
+        // So the type is INSIDE synthesis when it conforms in a direction AND
+        // that direction is not hand-written. A type that conforms in neither,
+        // or one whose every conformed direction is hand-written, is OUTSIDE
+        // synthesis ENTIRELY — and R1 makes any clause on it a compile error
+        // (§9.2's cross-reference: §9.8's inert-annotation error "fires when
+        // the type is outside synthesis entirely").
+        const bool inSynthesis =
+            (conformsIS && !handWritesS) || (conformsID && !handWritesD);
+
+        // The type's components' serialized names, for R6. Populated for
+        // every component of an in-synthesis type, whether or not it carries
+        // a clause: "a rename equal to another member's identifier collides
+        // too" (§9.8).
+        std::unordered_set<std::string> seenNames;
+
+        // R1's diagnostic — reported once per type, naming the FIRST member
+        // that carries a clause.
+        bool inertReported = false;
+
+        auto checkMember = [&](SerializedClauseSite site,
+                               std::string_view memberName,
+                               const ast::SerializedClause* sc,
+                               const TypeRef* tr) {
+            if (!sc) return true;
+            if (!inSynthesis) {
+                if (!inertReported) {
+                    inertReported = true;
+                    ctx_.diagnostics().report(
+                        Severity::Error, t->declLoc,
+                        std::string(serializedTypeKindWord(t)) + " `" +
+                        std::string(t->name) + "`: the `serialized` clause on " +
+                        serializedMemberDesc(site, memberName) + " is inert — "
+                        "the type declares no serialization conformance, or "
+                        "its serialization is hand-written (synthesis "
+                        "suppressed), so the clause has no meaning as an input "
+                        "to synthesis (§9.8); remove the clause, or declare "
+                        "`: ISerializable` / `: IDeserializable` and let the "
+                        "compiler synthesize the members");
+                }
+                return false;
+            }
+            return checkSerializedClauseOnMember(ctx_, t, site, memberName,
+                                                 sc, tr);
+        };
+
+        // R6 — the serialized names of this type's components must be
+        // unique among themselves.
+        auto noteName = [&](const ast::SerializedClause* sc,
+                            std::string_view declaredName) {
+            const std::string serName = serializedNameOf(sc, declaredName);
+            if (!seenNames.insert(serName).second) {
+                ctx_.diagnostics().report(
+                    Severity::Error, t->declLoc,
+                    std::string(serializedTypeKindWord(t)) + " `" +
+                    std::string(t->name) + "`: serialized name `" + serName +
+                    "` is not unique among the type's components (§9.8 v0.182)"
+                    " — a `serialized \"" + serName + "\"` rename collides with "
+                    "another component's serialized name or declared "
+                    "identifier; choose a distinct name");
+                return false;
+            }
+            return true;
+        };
+
+        // ---- RECORD: positional fields and body auto-properties ----------
+        if (isRecord) {
+            if (td->hasPositionalFields) {
+                for (const auto& pf : td->positionalFields) {
+                    const TypeRef* tr = pf.type
+                        ? ctx_.resolvedType(*pf.type) : nullptr;
+                    // A `serialized skip` component is excluded from both
+                    // directions entirely (§9.8), so it never occupies a wire
+                    // name — it is not part of R6's set.
+                    const bool skipped = pf.serialized && pf.serialized->isSkip;
+                    if (!skipped && inSynthesis && !noteName(pf.serialized.get(),
+                                                             pf.name))
+                        break;
+                    checkMember(SerializedClauseSite::RecordField, pf.name,
+                                pf.serialized.get(), tr);
+                }
+            } else {
+                for (const Symbol* m : t->members) {
+                    if (!hasAstAutoPropertyDecl(m)) continue;
+                    auto* ps = dynamic_cast<const PropertySymbol*>(m);
+                    if (!ps) continue;
+                    // SEAM-ACCESSOR: `ps` is a member of the locally-declared `t` — never an imported
+                    // symbol (#3152).
+                    auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+                    if (!pd) continue;
+                    const TypeRef* tr = pd->type
+                        ? ctx_.resolvedType(*pd->type) : nullptr;
+                    const bool skipped =
+                        pd->serialized && pd->serialized->isSkip;
+                    if (!skipped && inSynthesis &&
+                        !noteName(pd->serialized.get(), m->name))
+                        break;
+                    checkMember(SerializedClauseSite::AutoProperty, m->name,
+                                pd->serialized.get(), tr);
+                }
+            }
+        }
+
+        // ---- ENUM: the constants ----------------------------------------
+        if (isEnum) {
+            for (const auto& ec : td->enumConstants) {
+                const bool skipped = ec.serialized && ec.serialized->isSkip;
+                if (!skipped && inSynthesis &&
+                    !noteName(ec.serialized.get(), ec.name))
+                    break;
+                checkMember(SerializedClauseSite::EnumConstant, ec.name,
+                            ec.serialized.get(), nullptr);
+            }
+        }
+
+        // ---- CHOICE: the cases and their payload fields -----------------
+        if (isChoice) {
+            // A choice's wire object carries the case's name in the `$case`
+            // field and the payload's names in the object's own field
+            // namespace — two namespaces, so the uniqueness rule runs over
+            // the cases among themselves and over each case's payload among
+            // itself (§9.8: "among the payload fields of the same case, two
+            // cases' payload fields never sharing a wire object — and, alike,
+            // unique among a choice's cases").
+            std::unordered_set<std::string> seenCases;
+            for (const auto& cc : td->choiceCases) {
+                if (inSynthesis) {
+                    const std::string caseName =
+                        serializedNameOf(cc.serialized.get(), cc.name);
+                    if (!seenCases.insert(caseName).second) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, t->declLoc,
+                            "choice `" + std::string(t->name) +
+                            "`: serialized name `" + caseName + "` is not "
+                            "unique among the choice's cases (§9.8 v0.182); "
+                            "choose a distinct name");
+                        break;
+                    }
+                }
+                checkMember(SerializedClauseSite::ChoiceCase, cc.name,
+                            cc.serialized.get(), nullptr);
+                // The payload names are unique WITHIN this case — two cases'
+                // payload fields never share a wire object — so the set is
+                // per case, not per choice.
+                std::unordered_set<std::string> seenPayloadNames;
+                for (const auto& pf : cc.payload) {
+                    const TypeRef* tr = pf.type
+                        ? ctx_.resolvedType(*pf.type) : nullptr;
+                    const bool skipped =
+                        pf.serialized && pf.serialized->isSkip;
+                    if (!skipped && inSynthesis) {
+                        const std::string serName =
+                            serializedNameOf(pf.serialized.get(), pf.name);
+                        if (!seenPayloadNames.insert(serName).second) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, t->declLoc,
+                                "choice `" + std::string(t->name) +
+                                "`: serialized name `" + serName +
+                                "` for payload `" + std::string(cc.name) + "." +
+                                std::string(pf.name) + "` is not unique among "
+                                "the case's payload fields (§9.8 v0.182); "
+                                "choose a distinct name");
+                            break;
+                        }
+                    }
+                    checkMember(SerializedClauseSite::ChoicePayload,
+                                std::string(cc.name) + "." +
+                                    std::string(pf.name),
+                                pf.serialized.get(), tr);
+                }
+            }
+        }
+
+        // ---- CLASS: the auto-properties ----------------------------------
+        // A class's serialized components are its instance fields and its
+        // auto-properties (§9.8, *Class serialization synthesis*); only the
+        // auto-property form can carry a `serialized` clause (Appendix A.4's
+        // `FieldDecl` production has no `SerializedClause` slot), so the
+        // clause walk stops here.
+        if (isClass) {
+            for (const Symbol* m : t->members) {
+                if (!hasAstAutoPropertyDecl(m)) continue;
+                auto* ps = dynamic_cast<const PropertySymbol*>(m);
+                if (!ps) continue;
+                // SEAM-ACCESSOR: `ps` is a member of the locally-declared `t` — never an imported
+                // symbol (#3152).
+                auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
+                if (!pd) continue;
+                const TypeRef* tr = pd->type
+                    ? ctx_.resolvedType(*pd->type) : nullptr;
+                const bool skipped = pd->serialized && pd->serialized->isSkip;
+                if (!skipped && inSynthesis &&
+                    !noteName(pd->serialized.get(), m->name))
+                    break;
+                checkMember(SerializedClauseSite::AutoProperty, m->name,
+                            pd->serialized.get(), tr);
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -26684,19 +26994,10 @@ void Resolver::checkClassSerializationEligibilityLate() {
                 auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
                 if (!pd) continue;
                 if (pd->serialized && pd->serialized->isSkip) continue;
-                // §2.15 v0.139: `serialized "xxx"` rename beginning with `$` reserved.
-                if (pd->serialized && !pd->serialized->name.empty() &&
-                    pd->serialized->name.front() == '$') {
-                    ctx_.diagnostics().report(
-                        Severity::Error, t->declLoc,
-                        "class `" + std::string(t->name) + "`: `serialized` "
-                        "rename `" + std::string(pd->serialized->name) +
-                        "` for property `" + std::string(m->name) +
-                        "` begins with `$`, which is reserved for JSON "
-                        "graph-identity tokens (§2.15 v0.139); choose a name "
-                        "that does not start with `$`");
-                    break;
-                }
+                // The `serialized` CLAUSE rules (the `$`-reservation among
+                // them) are stated ONCE, in `checkSerializedClauseValidity`
+                // (§9.8 v0.376); what remains here is the component's
+                // ELIGIBILITY.
                 if (!pd->type) continue;
                 const TypeRef* tr = ctx_.resolvedType(*pd->type);
                 if (!tr) continue;

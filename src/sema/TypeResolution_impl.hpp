@@ -697,6 +697,16 @@ private:
     // resolution depends on that shape already being set.)
     void checkSerializationEligibility();
 
+    // §9.8 (v0.376): the ONE place a `serialized` clause is validated —
+    // against the member it is attached to and the type that member belongs
+    // to. The clause's rules (the inert-clause rule, the non-empty-rename
+    // rule, the defaultability rule for `skip` / `optional`, the
+    // rename-only forms on an enum constant and a choice case, the
+    // `$`-reservation, and the serialized-name uniqueness rule) were
+    // previously stated per-kind — each at the sites that happened to
+    // implement it, and NOWHERE for the rest. They are stated once, here.
+    void checkSerializedClauseValidity();
+
     // Slice S22 (§13.2): a top-level type may be `public` or `internal`
     // (the latter is also the default when no visibility keyword is
     // written). `protected` and `private` are rejected — there is no

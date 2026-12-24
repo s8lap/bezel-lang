@@ -3320,6 +3320,12 @@ std::unique_ptr<ast::SerializedClause> Parser::parseSerializedClause() {
         } else {
             sc->name = txt;
         }
+        // §9.8 (v0.376): the rename form's string "must be a non-empty
+        // literal". The literal's EMPTINESS is only knowable here (an empty
+        // `name` also means "no string was given" to every other reader), so
+        // the parser records that a literal WAS present and sema judges its
+        // content.
+        sc->hasNameLiteral = true;
         advance();
         gotSomething = true;
     }
