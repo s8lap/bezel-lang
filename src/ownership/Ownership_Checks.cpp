@@ -16194,7 +16194,11 @@ void MethodOwnership::scanFieldReadArgsInExpr(const ast::Expr& e) {
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e)) {
         // fix #11054 (§28.8.1, §23.5, v0.368): "No other operand is admitted",
         // at any position, so the walk that reaches every one asks.
-        if (un->op == "move") rejectMoveOfPropertyRead(*un);
+        if (un->op == "move") {
+            rejectMoveOfPropertyRead(*un);
+            if (disposalWalkIsStructural_ && un->operand)
+                rejectOutOwnedSlot(*un->operand, "cannot `move`");
+        }
         sub(un->operand);
         return;
     }
@@ -16320,6 +16324,9 @@ void MethodOwnership::scanFieldReadArgsInStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
+        // §17.13: the discard of a named owned binding disposes it.
+        if (disposalWalkIsStructural_ && ds->value)
+            rejectOutOwnedSlot(*ds->value, "cannot discard");
         ex(ds->value);
         return;
     }
@@ -17912,6 +17919,27 @@ bool MethodOwnership::rejectMoveOfPropertyRead(const ast::UnaryExpr& moveExpr) {
                "owner over a value its real owner still "
                "disposes (§28.3 K3.1/K3.6). Read the property "
                "plainly instead.");
+    return true;
+}
+
+// #11226: see the header.
+bool MethodOwnership::rejectOutOwnedSlot(const ast::Expr& e,
+                                         const char* refused) {
+    const ast::Expr& place = *lookThroughForceUnwrap(&e);
+    const auto* slot =
+        dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(place));
+    // Over a value-like or runtime-managed type the marker is erased (§36.2).
+    if (!slot || slot->modifier != "out owned" ||
+        !common::ownedMarkerActiveOnInstantiatedType(ctx_.exprType(place),
+                                                     ctx_))
+        return false;
+    const std::string name(slot->name);
+    reportOnce(Severity::Error, place.span.begin,
+               std::string(refused) + " the `out owned` parameter `" + name +
+                   "`: the caller receives its value when the method returns "
+                   "(§22.3), so this body may not end or transfer it (§37.3 "
+                   "\"Who may call Dispose()\", §38.4); assign `" + name +
+                   "` only the value the caller is to have");
     return true;
 }
 

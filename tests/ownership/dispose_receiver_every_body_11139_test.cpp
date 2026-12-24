@@ -1,5 +1,5 @@
-// Issues #11139, #11138, #11136, #11137, #11135, #10954 — one check says who
-// may dispose, in every body.
+// Issues #11139, #11138, #11136, #11137, #11135, #10954, #11226 — one check says
+// who may dispose, in every body.
 //
 // §28.6 *Who may call `Dispose()`* (v0.369): "`Dispose()` may be called only
 // through an owned reference", and "The check is structural and decidable". It
@@ -390,5 +390,28 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
                       "    R.Run(lambda() => do var z := o; z.Dispose(); end); "
                       "end X; ", ""),
               kView}}),
+        "");
+}
+
+// #11226: the caller receives the value of an `out owned` parameter (§22.3).
+// §37.3 does not list the callee's slot among the receivers, and "No other
+// operand is admitted" to `move` (§38.4). The base accepted all three, and the
+// caller then read a disposed value.
+BEZEL_TEST(dispose_receiver_every_body_11139,
+           the_slot_of_an_out_owned_parameter_is_the_callers_spec_37_3) {
+    const auto make = [](const std::string& use) {
+        return program("public class X "
+                       "  public static method Take(owned i: I) end Take; "
+                       "  public static method Make(out owned r: I) "
+                       "    r := new I(); " + use + " end Make; "
+                       "end X; ", "");
+    };
+    const std::string slot = " the `out owned` parameter `r`";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"Dispose", make("r.Dispose();"),
+              "cannot call `Dispose()` on" + slot},
+             {"discard", make("_ := r;"), "cannot discard" + slot},
+             {"move", make("Take(move r);"), "cannot `move`" + slot}}),
         "");
 }

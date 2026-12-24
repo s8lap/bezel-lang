@@ -15124,6 +15124,7 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
                        "`set(owned)` to take ownership");
         return;
     }
+    if (rejectOutOwnedSlot(recv, "cannot call `Dispose()` on")) return;
     // Whether any other local owns its value is a fact of the dataflow
     // (§35.5's owning-match bindings included), so the structural walk leaves
     // it to the walk that has one. A catch binding never does (§31.1).
@@ -15148,7 +15149,7 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
             return;
         }
         if (const auto* ps = dynamic_cast<sema::ParameterSymbol*>(recvSym);
-            ps && (ps->modifier == "owned" || ps->modifier == "out owned"))
+            ps && ps->modifier == "owned")
             return;
         // A borrowed local (`var items := h.GetItems()`) is Borrowed in
         // `states_`. An owned one is not, and stays so after its disposal
@@ -15386,8 +15387,8 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
         }
         if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym)) {
             // A non-`owned` parameter is a borrow (§28.6): the caller retains
-            // ownership. An `owned`/`out owned` parameter IS owned — admit.
-            if (ps->modifier != "owned" && ps->modifier != "out owned") {
+            // ownership. An `owned` parameter IS owned — admit.
+            if (ps->modifier != "owned") {
                 report(
                     Severity::Error, loc,
                     std::string("cannot call `Dispose()` on parameter `") +

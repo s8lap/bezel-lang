@@ -7421,6 +7421,11 @@ private:
     // `Dispose()` receiver check (#11055); the structural walk over the member
     // (`scanFieldReadArgsInExpr`) asks it at every other position (#11054).
     bool rejectMoveOfPropertyRead(const ast::UnaryExpr& moveExpr);
+    // §37.3, §38.4 (#11226): the callee's slot of an `out owned` parameter is
+    // among neither the receivers of a disposal nor the operands of `move`:
+    // the caller receives its value. Reports and returns true when `e` (looked
+    // through `!`) names one; `refused` starts the message.
+    bool rejectOutOwnedSlot(const ast::Expr& e, const char* refused);
     // §28.10 / §28.3 / §28.6 / #2137-residual: body-level predicate called
     // from propertyGetterIsRecognizedBorrow ONLY for the Task-family return
     // carve. A Task-family getter's body determines whether it MINTS a fresh
