@@ -3126,6 +3126,51 @@ void reportCollectionLiteralBadTarget(DiagnosticEngine& diags,
             "key/value pair instead (§15.4)");
         return;
     }
+    // fix #10239 (§15.4, v0.376): an INLINE-ARRAY target is ON §15.4's
+    // closed list — the generic message below names it FIRST ("an inline
+    // array `[N]T`, `Array<T>`/`OwningArray<T>`, …") — so at an inline-array
+    // target that message contradicts itself, and the remedy it offers ("name
+    // one of those as the target type and assign that") is already
+    // satisfied. The rule that applies is §15.4's own ARITY rule: "The empty
+    // literal `[]` is admitted for every collection target listed above … but
+    // is always rejected for inline arrays (a literal must supply exactly
+    // N ≥ 1 elements, §15.1)".
+    //
+    // The wording is the ONE the tree already uses for that rule — the
+    // inline-array arity report in `checkCollectionLiteralElementAssignability`
+    // (#950) — so one rule has one wording, and the reader is told what is
+    // actually wrong (the literal supplies 0 elements; the type requires N).
+    //
+    // The element count is 0 here: the EMPTY literal is the only shape that
+    // reaches this reporter at an inline-array target. A non-empty sequence
+    // literal IS admissible (`isCollectionLiteralAdmissibleTarget` admits an
+    // inline array for the sequence form), and its arity mismatch is
+    // reported by the funnel above; a dict-form literal at an inline-array
+    // target is reported by `reportCollectionLiteralDictFormBadTarget`.
+    if (target && target->kind == TypeRef::Kind::InlineArray) {
+        const long long n = target->arraySizeValue;
+        if (n >= 0) {
+            diags.report(
+                Severity::Error, loc,
+                "inline-array initializer has 0 element(s) but the type "
+                "requires exactly " + std::to_string(n) + " (`[" +
+                std::to_string(n) + "]…`) (§15.4)");
+        } else {
+            // The extent is not a compile-time constant (`[N]int` with a
+            // generic `N`), so §15.4's arity sentence cannot be decided by
+            // a count — but the empty literal is still refused (an inline
+            // array requires at least one element, §15.1), so the message
+            // says THAT, not a count.
+            diags.report(
+                Severity::Error, loc,
+                "the empty literal `[]` is not admissible at an inline-array "
+                "target — §15.4 admits the empty literal at every collection "
+                "target on its list, but an inline array requires at least "
+                "one element (a literal must supply exactly N ≥ 1 elements, "
+                "§15.1); write the elements instead (§15.4)");
+        }
+        return;
+    }
     diags.report(
         Severity::Error, loc,
         "a collection literal `[...]` cannot target the type `" + spelled +

@@ -33353,6 +33353,7 @@ void ExprTC::bindDefaultCollectionLiteral(const ast::Param& param) {
     const bool admitted = isEmpty
         ? isCollectionLiteralEmptyAdmissibleTarget(pty)
         : isCollectionLiteralAdmissibleTarget(pty, cl->isDict);
+    bool reported = false;
     if (pty->kind != TypeRef::Kind::Error && !admitted) {
         if (isCollectionLiteralInterfaceTarget(pty))
             reportCollectionLiteralInterfaceTarget(
@@ -33365,9 +33366,20 @@ void ExprTC::bindDefaultCollectionLiteral(const ast::Param& param) {
         else
             reportCollectionLiteralBadTarget(
                 ctx_.diagnostics(), param.defaultValue->span.begin, pty);
+        reported = true;
     }
     checkBorrowingFamilyLiteralElements(*cl, pty);
-    checkCollectionLiteralElementAssignability(*cl, pty);
+    // fix #10239 (§15.4, v0.376): at an INLINE-ARRAY target the target gate
+    // above reports §15.4's ARITY wording (the empty literal supplies 0
+    // elements; the type requires N) — the ONE wording for that rule — and
+    // the funnel's own arity report would be the SAME sentence a second
+    // time, so it is skipped there. The gate reports at an inline-array
+    // target only for the EMPTY literal (a non-empty sequence literal is
+    // admissible there, and the funnel's arity report is then the only one),
+    // and the funnel's per-ELEMENT checks are no-ops for the empty literal,
+    // so nothing else is lost.
+    if (!(reported && pty->kind == TypeRef::Kind::InlineArray))
+        checkCollectionLiteralElementAssignability(*cl, pty);
 }
 
 // stdlib §4.13 (v0.196, #1645): the owning-enumeration interfaces
