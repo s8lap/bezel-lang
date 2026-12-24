@@ -1156,6 +1156,62 @@ private:
     // (long, ulong, uint) and the initializer is an unsuffixed int literal
     // that overflows int, widen it to the declared type instead of erroring.
     PrimitiveType currentLiteralWideningHint_ = PrimitiveType::None;
+    // fix #10940 (§4.2 *Target-typed integer constants*, §5.1 *Constant
+    // narrowing*, §15.4 *Collection literals*, §16.1 *The element type of a
+    // range literal*, v0.376): the WRITTEN TARGET TYPE of the literal being
+    // visited, when the position supplies one.
+    //
+    // §4.2: an unsuffixed integer literal whose value exceeds `int`'s range
+    // "has no standalone type: it is an integer compile-time constant (§17.14)
+    // admitted exactly where §5.1's constant narrowing admits one — at a
+    // declared integer target whose range contains it, taking that target's
+    // type, including every written-declared-type position (§17.7) whose
+    // written type is an integer type (`var x: long := 3_000_000_000;`) and
+    // the two component-typed sites beside the family that §5.1 names, a
+    // collection-literal element and an enum constant value (§10.2)". §5.1's
+    // own sentence names the same two component-typed sites ("collection-
+    // literal elements (§15.4), and default arguments — the list is
+    // illustrative, not closed: it covers every written-declared-type
+    // position (§17.7) and the two component-typed sites beside that family
+    // (a collection-literal element, an enum constant value)").
+    //
+    // So an element's DECLARED type is a target for the §4.2 widening, and
+    // so is a range literal's `T` (§16.1: "a range literal … takes its `T`
+    // from its position where the position supplies an integer type or
+    // `char`: a declared `Range<T>` location (`var r: Range<long> := 0..10;`,
+    // a `Range<T>` field, parameter or return, an argument at a `Range<T>`
+    // parameter) … The literal is read as a `Range<T>` when every written
+    // endpoint converts to `T` under §5.1 — a constant by its value, any
+    // other endpoint by the conversion table — and each endpoint is then a
+    // `T`").
+    //
+    // This member carries that target from the position that KNOWS it (the
+    // typed local, the typed local const, the typed field, the typed
+    // property, the assignment, the return, the call argument, the default
+    // parameter value) into the literal's OWN visit, where the widening is
+    // decided — through `currentLiteralWideningHint_`, the SAME mechanism a
+    // typed declaration uses (#184), so there is ONE §4.2 widening rule and
+    // not a second one.
+    //
+    // NULL means "no written target here" — the position does not supply
+    // one, so the literal keeps today's typing (an over-`int` literal is the
+    // §4.2 error).
+    const TypeRef* currentLiteralTargetType_ = nullptr;
+    // fix #10940 round 2 (§22.6 *Overload resolution*, §4.2 *Target-typed
+    // integer constants*, §5.1 *Constant narrowing*, §15.4, §16.1, v0.376):
+    // true while a COMPONENT-TYPED argument's §4.2 widening must NOT happen.
+    //
+    // §22.6: "If no candidate is unambiguously better, the call is ambiguous
+    // and is a compile error. The compiler reports the error and cites the
+    // candidate overloads; it never silently selects one." So a call whose
+    // candidates' ELEMENT types can hold an over-`int` constant (more than
+    // one of them) is AMBIGUOUS, and the constant must not be widened into
+    // one candidate's element type — the widening picks a candidate, and
+    // §22.6 forbids that pick. With the widening suppressed the constant
+    // keeps today's typing and the call is REFUSED (the literal's own §4.2
+    // error), which is the shape the call had before the widening reached
+    // the component-typed sites.
+    bool currentLiteralNoElementWiden_ = false;
     // §4.2 / issue #1155: true while typing an integer literal that is the
     // direct operand of a unary minus. A signed type's negative boundary
     // magnitude (|long.MinValue| = 2^63) is one greater than its positive
@@ -1935,6 +1991,27 @@ private:
     // fresh-producer form (nested literal at a non-trivial-dispose target).
     void checkBorrowingFamilyLiteralElements(
         const ast::CollectionLiteralExpr& cl, const TypeRef* target);
+
+    // fix #10940 (§4.2 *Target-typed integer constants*, §5.1 *Constant
+    // narrowing*, §15.4 *Collection literals*, §16.1 *The element type of a
+    // range literal*, v0.376): visit ONE element of a collection literal (or
+    // one endpoint of a range literal) with the element's DECLARED type as
+    // the target the §4.2 widening reads.
+    //
+    // `elemTy` is the element's / endpoint's declared type — the collection
+    // target's element type (§15.4) or the range target's `T` (§16.1). It
+    // is carried into the visit as `currentLiteralTargetType_`, so a NESTED
+    // literal element (`[[3_000_000_000]]` at `Array<Array<long>>`) is
+    // visited against ITS OWN target — the outer element type — and the
+    // widening reaches the inner literal's element in turn.
+    //
+    // The widening itself is `currentLiteralWideningHint_`, the mechanism a
+    // typed declaration uses (#184) — the SAME rule, not a second one — and
+    // it is applied to the element's OWN integer literal only, so a literal
+    // nested deeper keeps today's typing and no overload choice changes
+    // (§22.6).
+    void visitLiteralElementWithTarget(const ast::Expr& el,
+                                       const TypeRef* elemTy);
 
     // fix #4310 (§5.1/§11.2): the per-ELEMENT type-conformance sibling of
     // checkBorrowingFamilyLiteralElements above. `checkAssignable` performs

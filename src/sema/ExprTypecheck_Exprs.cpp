@@ -6071,6 +6071,409 @@ void ExprTC::checkDefaultValueThisRef(const ast::IdentifierExpr& id) {
     defaultValueInstanceStateRef_ = std::string(id.name);
 }
 
+// fix #10940 (§4.2 *Target-typed integer constants*, §5.1 *Constant
+// narrowing*, §15.4 *Collection literals*, §16.1 *The element type of a range
+// literal*, v0.376): the helpers that decide an element's (or an endpoint's)
+// TARGET TYPE, and the widening that reaches it.
+//
+// THE RULE. §4.2: an unsuffixed integer literal whose value exceeds `int`'s
+// range "has no standalone type: it is an integer compile-time constant
+// (§17.14) admitted exactly where §5.1's constant narrowing admits one — at
+// a declared integer target whose range contains it, taking that target's
+// type, including every written-declared-type position (§17.7) whose written
+// type is an integer type (`var x: long := 3_000_000_000;`) and the two
+// component-typed sites beside the family that §5.1 names, a collection-
+// literal element and an enum constant value (§10.2)". §5.1 repeats the two
+// sites: "it covers every written-declared-type position (§17.7) and the two
+// component-typed sites beside that family (a collection-literal element, an
+// enum constant value)". §16.1 adds the range literal's endpoint: "The
+// literal is read as a `Range<T>` when every written endpoint converts to `T`
+// under §5.1 — a constant by its value, any other endpoint by the conversion
+// table — and each endpoint is then a `T`".
+//
+// So a collection literal's ELEMENT and a range literal's ENDPOINT each have
+// a declared target type, and the §4.2 widening must reach it — by the SAME
+// mechanism a typed declaration uses (`currentLiteralWideningHint_`, #184),
+// so there is ONE widening rule and not a second one.
+//
+// §15.4's own per-element rule is the authority for the ELEMENT type: the
+// literal's elements are checked against the target's element type
+// (`checkCollectionLiteralElementAssignability` reads `genericArgs[0]` for a
+// sequence form and for a dictionary's KEYS, `genericArgs[1]` for a
+// dictionary's VALUES, and `arrayElement` for an inline array) — the same
+// reading, so the widening and the conformance check agree on what the
+// element's type is.
+namespace {
+
+// §15.4: the ELEMENT TYPE of a collection-literal target — the type the
+// literal's elements are checked against, and so the target an element's
+// unsuffixed integer literal is widened to (§4.2's component-typed site).
+//
+// `isDictValue` selects the dictionary's VALUE type (`genericArgs[1]`); the
+// sequence form and a dictionary's KEYS read `genericArgs[0]`. A USER type
+// (a `FromCollectionLiteral` opt-in) has no exposed element type and is out
+// of scope, exactly as in `checkCollectionLiteralElementAssignability`.
+const sema::TypeRef* collectionLiteralElementTypeFor(const sema::TypeRef* target,
+                                                      bool isDictValue) {
+    if (!target) return nullptr;
+    if (target->kind == sema::TypeRef::Kind::InlineArray)
+        return target->arrayElement;
+    if (target->kind != sema::TypeRef::Kind::Named || target->declaration ||
+        target->genericArgs.empty())
+        return nullptr;
+    if (isDictValue && target->genericArgs.size() >= 2)
+        return target->genericArgs[1];
+    return target->genericArgs[0];
+}
+
+// §16.1: the `T` of a range-literal TARGET — `Range<T>`'s element type. The
+// target is written at the position (`var r: Range<long> := …`), and §16.1
+// reads the literal "as a `Range<T>` when every written endpoint converts to
+// `T`". An IMPORTED `Range<T>` formal carries its head by name rather than
+// by a builtin symbol, so the head name is the test.
+const sema::TypeRef* rangeTargetElementTypeFor(const sema::TypeRef* target) {
+    if (!target || target->kind != sema::TypeRef::Kind::Named) return nullptr;
+    if (target->genericArgs.size() != 1) return nullptr;
+    const bool isRange = target->headName() == "Range";
+    if (!isRange) return nullptr;
+    return target->genericArgs[0];
+}
+
+// The §4.2 widening a target type gives an unsuffixed integer literal: the
+// SAME three types a typed declaration widens to (`currentLiteralWideningHint_`
+// is set for `long`/`ulong`/`uint` only — #184), so an element at a
+// `byte`/`short`/`int` target keeps today's refusal (§4.2: the constant is
+// admitted "at a declared integer target whose RANGE CONTAINS IT").
+sema::PrimitiveType literalWideningHintFor(const sema::TypeRef* t) {
+    if (!t || t->kind != sema::TypeRef::Kind::Primitive)
+        return sema::PrimitiveType::None;
+    switch (t->primitive) {
+        case sema::PrimitiveType::Long:
+        case sema::PrimitiveType::ULong:
+        case sema::PrimitiveType::UInt:
+            return t->primitive;
+        default:
+            return sema::PrimitiveType::None;
+    }
+}
+
+// fix #10940 (§4.2, v0.376): is this expression the ELEMENT's (or the
+// ENDPOINT's) OWN integer literal? A literal, or a unary minus over one.
+//
+// The widening reaches the element's own literal and NOTHING DEEPER, so a
+// literal nested inside the element (a call argument, an operand) keeps
+// today's typing and NO overload choice changes (§22.6) — the constraint the
+// run's ruling puts on this fix. Source-level parentheses leave no AST node
+// (§17.1: "the tree shape encodes grouping"), so `[(3_000_000_000)]` is an
+// integer literal too.
+bool isOwnIntegerLiteral(const ast::Expr* e) {
+    if (!e) return false;
+    if (dynamic_cast<const ast::IntLiteralExpr*>(e)) return true;
+    if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e))
+        return ue->op == "-" && ue->operand &&
+               dynamic_cast<const ast::IntLiteralExpr*>(ue->operand.get()) !=
+                   nullptr;
+    return false;
+}
+
+// fix #10940 round 2 (§4.2 *Target-typed integer constants*, §5.1 *Constant
+// narrowing*, §15.4, §16.1, §22.6 *Overload resolution*, v0.376): the
+// over-`int` CONSTANT a component-typed argument carries — the constant the
+// §4.2 widening is about.
+//
+// §4.2's rule is about an UNSUFFIXED literal: "An unsuffixed integer literal
+// (decimal, hexadecimal, or binary spelling alike) whose value exceeds
+// `int`'s range has no standalone type". A SUFFIXED literal names its own
+// type (`3000000000L` is a `long` whatever the target says), so it is not a
+// §4.2 constant: its type does not depend on the target, so the target's
+// ambiguity says nothing about it.
+struct OverIntConstant {
+    unsigned long long magnitude = 0;
+    bool negative = false;  // the constant is `-magnitude`.
+};
+
+// The over-`int` constant `e` carries, if any.
+//
+// The constant is the element's (or the endpoint's) OWN integer literal, or
+// a unary minus over one — §4.2's widening reaches the literal through the
+// unary minus too (the #6804 path types the magnitude as `long` there, so
+// the negative constant is a `long` and no unsigned target holds it).
+bool overIntConstantOf(const ast::Expr* e, OverIntConstant& out) {
+    if (!e) return false;
+    const ast::IntLiteralExpr* il = nullptr;
+    bool negative = false;
+    if (auto* lit = dynamic_cast<const ast::IntLiteralExpr*>(e)) {
+        il = lit;
+    } else if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e)) {
+        if (ue->op != "-" || !ue->operand) return false;
+        il = dynamic_cast<const ast::IntLiteralExpr*>(ue->operand.get());
+        if (!il) return false;
+        negative = true;
+    } else {
+        return false;
+    }
+    // A SUFFIXED literal names its own type (§5) — it is not a §4.2 constant.
+    for (char c : il->text)
+        if (c == 'l' || c == 'L' || c == 'u' || c == 'U') return false;
+    unsigned long long mag = 0;
+    if (!intLiteralMagnitude(il->text, mag)) return false;
+    if (errno == ERANGE) return false;  // beyond 64 bits: no type holds it
+    if (mag <= 2147483647ull) return false;  // it fits `int` — not a §4.2 one
+    out.magnitude = mag;
+    out.negative = negative;
+    return true;
+}
+
+// fix #10940 round 3 (§22.6 *Overload resolution*, §4.2, §5.1, §15.4, §16.1,
+// v0.376): does this argument carry an over-`int` constant at all?
+//
+// The argument's own COMPONENTS are what carry one — a collection literal's
+// elements (and a dictionary literal's keys), or a range literal's endpoints.
+// The STEP is not an endpoint: §16.4's `step` is a signed 64-bit `Step`
+// whatever `T` is, so it keeps today's typing and says nothing about the
+// range's `T`.
+//
+// The recursion reaches a NESTED literal: §22.6 grades "a nested literal by
+// this paragraph", so the nested literal's own components count as the outer
+// argument's.
+bool carriesOverIntConstant(const ast::Expr* e) {
+    if (!e) return false;
+    OverIntConstant c;
+    if (overIntConstantOf(e, c)) return true;
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e)) {
+        for (const auto& k : cl->keys)
+            if (carriesOverIntConstant(k.get())) return true;
+        for (const auto& v : cl->elements)
+            if (carriesOverIntConstant(v.get())) return true;
+        return false;
+    }
+    if (auto* re = dynamic_cast<const ast::RangeExpr*>(e))
+        return carriesOverIntConstant(re->lo.get()) ||
+               carriesOverIntConstant(re->hi.get());
+    return false;
+}
+
+// §4.2: does this ELEMENT type hold the constant? "a declared integer target
+// whose range contains it" — and the §4.2 widening reaches exactly three
+// integer types (`long`, `ulong`, `uint` — the same three
+// `currentLiteralWideningHint_` names, #184), so a target that is none of
+// them holds no over-`int` constant.
+//
+// A NEGATIVE constant fits only a signed type: §4.2's widening types the
+// magnitude as `long` under a unary minus (the #6804 path), so the unsigned
+// targets do not hold it.
+bool elementTypeHoldsConstant(const sema::TypeRef* elemTy,
+                               const OverIntConstant& c) {
+    if (!elemTy || elemTy->kind != sema::TypeRef::Kind::Primitive) return false;
+    switch (elemTy->primitive) {
+        case sema::PrimitiveType::Long:
+            return c.magnitude <= 9223372036854775807ull;
+        case sema::PrimitiveType::ULong:
+            return !c.negative && c.magnitude <= 18446744073709551615ull;
+        case sema::PrimitiveType::UInt:
+            return !c.negative && c.magnitude <= 4294967295ull;
+        default:
+            return false;
+    }
+}
+
+// fix #10940 round 3 (§22.6 *Overload resolution*, §4.2, §5.1, §15.4, §16.1,
+// v0.376): the over-`int` constants the argument `arg` carries that the type
+// `F` (the type at the position) does NOT hold — each constant judged at ITS
+// OWN component type.
+//
+// §22.6 (*Collection-literal arguments*): "every element expression is
+// applicable at the target's element type, A KEY AND A VALUE EACH AT ITS OWN"
+// — so a dictionary literal's KEY is judged at the dictionary's KEY type
+// (`genericArgs[0]`) and its VALUE at the VALUE type (`genericArgs[1]`), NOT
+// both at the value type. §22.6 also grades "a nested literal by this
+// paragraph", so a nested literal's own components are judged at the NESTED
+// position's types.
+//
+// The component types are read exactly as `checkCollectionLiteralElementAssignability`
+// reads them (`genericArgs[0]` for a sequence form and for a dictionary's
+// keys, `genericArgs[1]` for a dictionary's values, `arrayElement` for an
+// inline array) and as §16.1 reads a range's `T`, so the widening and the
+// conformance check agree on what the element's type is.
+void collectUnheldOverIntConstants(const ast::Expr* arg,
+                                   const sema::TypeRef* F,
+                                   std::vector<OverIntConstant>& out) {
+    if (!arg || !F) return;
+    if (auto* re = dynamic_cast<const ast::RangeExpr*>(arg)) {
+        // §16.1: the endpoints are checked against the range's `T`.
+        const sema::TypeRef* endTy = rangeTargetElementTypeFor(F);
+        OverIntConstant c;
+        if (re->lo && overIntConstantOf(re->lo.get(), c) &&
+            !elementTypeHoldsConstant(endTy, c))
+            out.push_back(c);
+        if (re->hi && overIntConstantOf(re->hi.get(), c) &&
+            !elementTypeHoldsConstant(endTy, c))
+            out.push_back(c);
+        return;
+    }
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(arg)) {
+        if (cl->isDict) {
+            // §22.6: "a key and a value each at its own".
+            const sema::TypeRef* keyTy =
+                collectionLiteralElementTypeFor(F, /*isDictValue=*/false);
+            const sema::TypeRef* valTy =
+                collectionLiteralElementTypeFor(F, /*isDictValue=*/true);
+            for (const auto& k : cl->keys) {
+                if (!k) continue;
+                OverIntConstant c;
+                if (overIntConstantOf(k.get(), c)) {
+                    if (!elementTypeHoldsConstant(keyTy, c)) out.push_back(c);
+                } else {
+                    collectUnheldOverIntConstants(k.get(), keyTy, out);
+                }
+            }
+            for (const auto& v : cl->elements) {
+                if (!v) continue;
+                OverIntConstant c;
+                if (overIntConstantOf(v.get(), c)) {
+                    if (!elementTypeHoldsConstant(valTy, c)) out.push_back(c);
+                } else {
+                    collectUnheldOverIntConstants(v.get(), valTy, out);
+                }
+            }
+            return;
+        }
+        const sema::TypeRef* elemTy =
+            collectionLiteralElementTypeFor(F, /*isDictValue=*/false);
+        for (const auto& el : cl->elements) {
+            if (!el) continue;
+            OverIntConstant c;
+            if (overIntConstantOf(el.get(), c)) {
+                if (!elementTypeHoldsConstant(elemTy, c)) out.push_back(c);
+            } else {
+                collectUnheldOverIntConstants(el.get(), elemTy, out);
+            }
+        }
+        return;
+    }
+}
+
+// fix #10940 round 3 (§22.6 *Overload resolution*, §4.2, §5.1, §15.4, §16.1,
+// v0.376): the §22.6 DECISION for a component-typed argument — the §4.2
+// target of the over-`int` constant(s) the argument carries, and whether the
+// call is ambiguous.
+//
+// ONE rule, called from BOTH positions that carry a component-typed argument
+// (a call argument and a constructor argument). The round-2 fix wrote the
+// rule twice — once per position, with the same loop — so the two could
+// disagree; the rule is here once, and the positions differ only in the
+// CANDIDATE SET they hand it.
+//
+// THE RULE. §22.6 judges a call's arguments PER CANDIDATE, so the §4.2
+// target of a component-typed argument is the element type of the candidate
+// the call RESOLVES TO — and §22.6 resolves to a candidate only when
+// exactly ONE of them can hold the constant:
+//
+//   * MORE THAN ONE candidate holds it: the call is AMBIGUOUS (§22.6: "If no
+//     candidate is unambiguously better … the call is ambiguous and is a
+//     compile error … it never silently selects one"), so the widening — which
+//     IS a pick — must not happen. The constant keeps today's typing and the
+//     call stays refused.
+//   * EXACTLY ONE candidate holds it: that candidate is the call's only
+//     applicable one, so the §4.2 target is its formal.
+//   * NONE holds it: the constant has no §4.2 target at all, and the call is
+//     refused as it was before.
+//
+// "holds it" is §22.6's APPLICABILITY at the position: the candidate holds
+// every over-`int` constant the argument carries, each at its own component
+// type (a key at the key type, a value at the value type, an endpoint at the
+// range's `T`, a nested literal by the same rule at the nested position).
+//
+// WHAT THIS RULE DOES NOT COVER (each named, and each OPEN — a follow-up, not
+// a decision this fix makes):
+//
+//   * THE CALL'S OTHER ARGUMENTS. §22.6 judges a candidate on ALL of its
+//     argument positions, so a candidate that is inapplicable at another
+//     position drops out — and the count below would then be too high, and the
+//     call refused where §22.6 would have found one applicable candidate (the
+//     review's F-B: `F(x: Array<long>, y: int)` beside `F(x: Array<uint>,
+//     y: string)`, called `F([3000000000], "s")`). Deciding it needs each
+//     candidate's applicability at the other positions — §22.6's own
+//     applicability step over the substituted signatures, which the ranking
+//     (`src/sema/ExprTypecheck_Calls.cpp`) owns. OPEN.
+//   * THE INDEXER INDEX. An index argument is a component-typed position too,
+//     and its §4.2 target would be the indexer's index-parameter type; but the
+//     indexer's candidate set is only known after the argument is typed (§23.4
+//     overloads an indexer by its parameter type list, and the compiler's own
+//     selection is an exact match and then the FIRST arity match — there is no
+//     "ambiguous indexer" verdict to suppress the widening with). OPEN.
+//   * A SCALAR ARGUMENT (the literal itself, not a component of one) and a
+//     LAMBDA BODY. Both keep today's typing. OPEN.
+struct OverloadElementDecision {
+    // More than one candidate holds the constant(s): the call is ambiguous.
+    bool ambiguous = false;
+    // The unique holder's formal — the §4.2 target (null when the call is
+    // ambiguous, and null when no candidate holds the constant).
+    const sema::TypeRef* target = nullptr;
+};
+
+OverloadElementDecision decideOverloadElementWidening(
+    const ast::Expr* arg,
+    const std::vector<sema::TypeRef*>& candidateFormals) {
+    OverloadElementDecision d;
+    // An argument with no over-`int` constant says nothing about the
+    // candidates: the decision is the call's own (§22.6's ranking), and the
+    // target stays what the position supplies.
+    if (!carriesOverIntConstant(arg)) return d;
+    std::size_t holders = 0;
+    for (const sema::TypeRef* formal : candidateFormals) {
+        // A candidate whose formal cannot be read holds nothing: its element
+        // type is unknown, so it cannot be the candidate the constant widens
+        // to.
+        if (!formal) continue;
+        std::vector<OverIntConstant> unheld;
+        collectUnheldOverIntConstants(arg, formal, unheld);
+        if (!unheld.empty()) continue;  // inapplicable at this position
+        ++holders;
+        d.target = formal;
+    }
+    if (holders > 1) {
+        // §22.6: the call is ambiguous, and the compiler never silently
+        // selects one of the candidates — so the widening, which IS a
+        // selection, must not happen.
+        d.ambiguous = true;
+        d.target = nullptr;
+    } else if (holders == 0) {
+        // No candidate can hold the constant: it has no §4.2 target, and the
+        // call is refused as it was before the widening reached this site.
+        d.target = nullptr;
+    }
+    return d;
+}
+
+}  // namespace
+
+// fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): visit one collection-
+// literal element (or one range-literal endpoint) against its DECLARED type.
+void ExprTC::visitLiteralElementWithTarget(const ast::Expr& el,
+                                            const TypeRef* elemTy) {
+    const TypeRef* savedTarget = currentLiteralTargetType_;
+    currentLiteralTargetType_ = elemTy;
+    // The §4.2 widening reaches the element's OWN integer literal (or a unary
+    // minus over one) — the element's declared type is the target, and a
+    // literal NESTED deeper keeps today's typing, so no overload choice for
+    // a literal argument changes (§22.6).
+    PrimitiveType savedHint = currentLiteralWideningHint_;
+    if (elemTy && isOwnIntegerLiteral(&el))
+        currentLiteralWideningHint_ = literalWideningHintFor(elemTy);
+    // fix #10940 round 2 (§22.6, v0.376): the widening is SUPPRESSED when
+    // the call this argument belongs to is AMBIGUOUS — more than one of the
+    // candidates' element types holds the constant (§22.6: "the call is
+    // ambiguous and is a compile error … it never silently selects one").
+    // The widening picks a candidate, so it must not happen there: the
+    // constant keeps today's typing and the call stays refused.
+    if (currentLiteralNoElementWiden_)
+        currentLiteralWideningHint_ = PrimitiveType::None;
+    visitExpr(el);
+    currentLiteralWideningHint_ = savedHint;
+    currentLiteralTargetType_ = savedTarget;
+}
+
 void ExprTC::visitExpr(const ast::Expr& e) {
     // fix #8047 (§26.5 rule 1, §22.6, stdlib §2.5-§2.7 / §9.6, v0.350): the
     // §26.5 rule-1 COMMITMENT for the `?.` spelling.
@@ -19790,6 +20193,58 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             std::string_view name;
         };
         std::vector<InlineOutName2> inlineOutNames2;
+        // fix #10940 round 2 (§22.6 *Overload resolution*, §4.2 *Target-typed
+        // integer constants*, §5.1, §15.4, §16.1, v0.376): the §22.6
+        // CANDIDATE SET of this call — the same-name members the resolution
+        // ranks over (`methodRefOverloadCandidates`: the receiver's class
+        // hierarchy for an ordinary member, the declaring extension block's
+        // members for an extension), narrowed to the ones this call's
+        // arguments §22.5-bind to (the arity match of the all-positional
+        // form).
+        //
+        // The set is what says whether a COMPONENT-TYPED argument makes the
+        // call ambiguous: §22.6 judges the argument per candidate, so the
+        // §4.2 target of an over-`int` constant is the element type of the
+        // candidate the call RESOLVES to — and there is no such candidate
+        // when more than one of them can hold the constant.
+        auto callCandidateSet2 = [&]() -> std::vector<sema::MethodSymbol*> {
+            std::vector<sema::MethodSymbol*> out;
+            auto* ms2 = dynamic_cast<sema::MethodSymbol*>(calleeSym2);
+            if (!ms2) return out;
+            for (sema::MethodSymbol* cand :
+                 methodRefOverloadCandidates(ms2, ce->callee.get())) {
+                if (sema::formalParamCount(*cand) != ce->args.size()) continue;
+                out.push_back(cand);
+            }
+            return out;
+        };
+        // The formal TYPE at `pos` of a candidate — both sources, through the
+        // SHARED accessors: the imported symbol's already-resolved one
+        // (`formalParamResolvedType` — the loader's own conversion of the
+        // parameter's type) first, then the local declaration's parameter type
+        // (`formalParamDeclType` — the syntactic node the parameter carries).
+        //
+        // The accessors are used instead of reading `cand->decl` here
+        // directly: that read is the AST-gated classification seam
+        // `scripts/check_imported_symbol_reads.py` ratchets, and it answers
+        // WRONG for an imported member (`decl` is null for every imported
+        // method), so a candidate's formal type would silently be missing on
+        // the imported side. `formalParamDeclType` reads the same AST node
+        // through the accessor that is exempt for exactly that reason.
+        //
+        // The ORDER matters: the resolved type is the authoritative one (it
+        // was resolved in the declaring compilation), so it is asked first and
+        // the syntactic node — which the importing compilation may not be able
+        // to resolve at all — is the fallback.
+        auto candidateFormalType2 = [&](sema::MethodSymbol* cand,
+                                        std::size_t pos) -> TypeRef* {
+            if (!cand) return nullptr;
+            if (const TypeRef* rt = sema::formalParamResolvedType(*cand, pos))
+                return const_cast<TypeRef*>(rt);
+            if (const ast::Type* t = sema::formalParamDeclType(*cand, pos))
+                return ctx_.resolvedType(*t);
+            return nullptr;
+        };
         std::size_t pos2 = 0;
         for (const std::size_t argIdx2 : argOrder2) {
             const auto& a = ce->args[argIdx2];
@@ -20911,12 +21366,69 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // recipient-typing fix's pattern, just consulted for §5.1 here.
                 PrimitiveType savedArgHint = currentLiteralWideningHint_;
                 currentLiteralWideningHint_ = PrimitiveType::None;
+                // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the
+                // PARAMETER's declared type is also the target of a
+                // collection literal's elements and of a range literal's
+                // endpoints — the same written target the §4.2 widening reads
+                // at a declaration (§17.7's written-declared-type positions
+                // include "an argument at a determined parameter type").
+                const TypeRef* savedArgTarget = currentLiteralTargetType_;
+                currentLiteralTargetType_ = nullptr;
+                // fix #10940 round 2 (§22.6 / §4.2 / §15.4 / §16.1, v0.376):
+                // the suppression flag is per ARGUMENT and is restored with
+                // the target below.
+                const bool savedArgNoWiden = currentLiteralNoElementWiden_;
+                currentLiteralNoElementWiden_ = false;
                 if (TypeRef* prt = formalOutParamType2(pos2)) {
+                    currentLiteralTargetType_ = prt;
                     if (prt->kind == TypeRef::Kind::Primitive &&
                         (prt->primitive == PrimitiveType::Long ||
                          prt->primitive == PrimitiveType::ULong ||
                          prt->primitive == PrimitiveType::UInt))
                         currentLiteralWideningHint_ = prt->primitive;
+                    // fix #10940 round 2/3 (§22.6 *Overload resolution*, §4.2,
+                    // §5.1, §15.4, §16.1, v0.376): the §4.2 TARGET of a
+                    // component-typed argument is not the first candidate's
+                    // formal — it is the element type of the candidate the
+                    // call RESOLVES to, and §22.6 resolves to a candidate
+                    // only when exactly ONE of them can hold the constant.
+                    //
+                    // The RULE is `decideOverloadElementWidening` — ONE
+                    // function, shared with the constructor-argument position
+                    // below — and this position supplies only the candidate
+                    // set: the §22.6 candidates (the same-name members the
+                    // resolution ranks over) and each one's formal at this
+                    // position.
+                    std::vector<TypeRef*> candidateFormals;
+                    std::vector<sema::MethodSymbol*> cands2 = callCandidateSet2();
+                    // A NAMED argument binds the parameter of that name (§22.5),
+                    // which need not be the one at its place in the list.
+                    if (!a.name.empty()) {
+                        currentLiteralTargetType_ = nullptr;
+                        if (cands2.empty())
+                            if (auto* ms2 = dynamic_cast<sema::MethodSymbol*>(
+                                    calleeSym2))
+                                cands2.push_back(ms2);
+                    }
+                    for (sema::MethodSymbol* cand : cands2) {
+                        std::size_t fpos = pos2;
+                        if (!a.name.empty()) {
+                            const std::size_t n = sema::formalParamCount(*cand);
+                            for (fpos = 0; fpos < n; ++fpos)
+                                if (sema::formalParamName(*cand, fpos) == a.name)
+                                    break;
+                            if (fpos == n) continue;
+                        }
+                        if (TypeRef* cft = candidateFormalType2(cand, fpos))
+                            candidateFormals.push_back(cft);
+                    }
+                    const OverloadElementDecision decision =
+                        decideOverloadElementWidening(a.value.get(),
+                                                      candidateFormals);
+                    if (decision.ambiguous)
+                        currentLiteralNoElementWiden_ = true;
+                    else if (decision.target)
+                        currentLiteralTargetType_ = decision.target;
                 }
                 // fix #2543 (§23, v0.236): exempt a `ref`/`out` argument
                 // operand from the bare-read-of-write-only-indexer gate
@@ -21178,6 +21690,10 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     ctx_.diagnostics().rollbackTo(olDiagMark2);
                 }
                 currentLiteralWideningHint_ = savedArgHint;
+                currentLiteralTargetType_ = savedArgTarget;
+                // fix #10940 round 2 (§22.6, v0.376): the §22.6 ambiguity
+                // suppression is this argument's alone.
+                currentLiteralNoElementWiden_ = savedArgNoWiden;
                 pendingLambdaParamType_ = savedPending;
                 pendingLambdaReturnType_ = savedLamRet;
                 pendingLambdaParamTypes_ = savedLamParams;
@@ -21460,6 +21976,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // one accessor, as all three `CallExpr` forms consult
         // `formalOutParamType2` (#2657 / #3186 / #3188).
         const ConstructorSymbol* ctorSym = nullptr;
+        // fix #10940 round 2 (§22.6 *Overload resolution*, v0.376): the
+        // §22.6 CANDIDATE SET of this construction — the class's own
+        // constructors, narrowed to the ones this call's arguments
+        // §22.5-bind to (the arity match of the all-positional form).
+        std::vector<const ConstructorSymbol*> ctorCandidates;
         if (ne->type) {
             if (auto* rt = ctx_.resolvedType(*ne->type)) {
                 if (rt->kind == TypeRef::Kind::Named && rt->declaration) {
@@ -21469,6 +21990,9 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         if (auto* cs = dynamic_cast<ConstructorSymbol*>(m))
                             if (!cs->isStatic) {
                                 css.push_back(cs);
+                                if (sema::formalParamCount(*cs) ==
+                                    ne->args.size())
+                                    ctorCandidates.push_back(cs);
                                 if (auto* cd =
                                         dynamic_cast<const ast::ConstructorDecl*>(
                                             cs->decl))
@@ -21521,6 +22045,19 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         ctorSym->params[pos]))
                     return ps->resolvedDeclType;
             return nullptr;
+        };
+        // fix #10940 round 2 (§22.6, v0.376): the formal TYPE at `pos` of a
+        // candidate constructor — both sources (the local declaration's
+        // parameter type, or the imported symbol's already-resolved one),
+        // the same pair `formalCtorOutParamType` reads for the selected
+        // constructor.
+        auto ctorFormalType2 = [&](const ConstructorSymbol* cs,
+                                   std::size_t pos) -> TypeRef* {
+            if (!cs) return nullptr;
+            if (const ast::Type* t = sema::formalParamDeclType(*cs, pos))
+                return ctx_.resolvedType(*t);
+            return const_cast<TypeRef*>(
+                sema::formalParamResolvedType(*cs, pos));
         };
         std::size_t posn = 0;
         for (const auto& a : ne->args) {
@@ -21789,6 +22326,57 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     hintPrim == PrimitiveType::UInt)
                     currentLiteralWideningHint_ = hintPrim;
             }
+            // fix #10940 round 2 (§4.2 *Target-typed integer constants*, §5.1,
+            // §15.4, §16.1, §22.6 *Overload resolution*, v0.376): a
+            // constructor argument is a §17.7 written-declared-type position
+            // like a call argument, so a collection literal's ELEMENTS (and a
+            // range literal's ENDPOINTS) are typed at the constructor's own
+            // formal — §15.4's element type, §16.1's `T` — the same target
+            // the call-argument position supplies.
+            const TypeRef* savedNewTarget = currentLiteralTargetType_;
+            currentLiteralTargetType_ = nullptr;
+            const bool savedNewNoWiden = currentLiteralNoElementWiden_;
+            currentLiteralNoElementWiden_ = false;
+            {
+                if (TypeRef* ctorFormal = formalCtorOutParamType(posn))
+                    currentLiteralTargetType_ = ctorFormal;
+                // The §22.6 candidate set: the class's own constructors (the
+                // same rule as the call-argument position — §22.6 judges the
+                // argument per candidate, so the §4.2 target of an over-`int`
+                // constant is the element type of the candidate the call
+                // resolves to, and there is none when more than one of them
+                // can hold the constant).
+                //
+                // The RULE is `decideOverloadElementWidening` — the SAME
+                // function the call-argument position calls; this position
+                // supplies only the candidate set (the constructors and each
+                // one's formal at this position).
+                std::vector<TypeRef*> candidateFormals;
+                // A NAMED argument binds the parameter of that name (§22.5).
+                if (!a.name.empty()) {
+                    currentLiteralTargetType_ = nullptr;
+                    if (ctorCandidates.empty() && ctorSym)
+                        ctorCandidates.push_back(ctorSym);
+                }
+                for (const ConstructorSymbol* cs : ctorCandidates) {
+                    std::size_t fpos = posn;
+                    if (!a.name.empty()) {
+                        const std::size_t n = sema::formalParamCount(*cs);
+                        for (fpos = 0; fpos < n; ++fpos)
+                            if (sema::formalParamName(*cs, fpos) == a.name) break;
+                        if (fpos == n) continue;
+                    }
+                    if (TypeRef* cft = ctorFormalType2(cs, fpos))
+                        candidateFormals.push_back(cft);
+                }
+                const OverloadElementDecision decision =
+                    decideOverloadElementWidening(a.value.get(),
+                                                  candidateFormals);
+                if (decision.ambiguous)
+                    currentLiteralNoElementWiden_ = true;
+                else if (decision.target)
+                    currentLiteralTargetType_ = decision.target;
+            }
             // fix #2543 (§23, v0.236): exempt a `ref`/`out` constructor
             // argument operand from the bare-read-of-write-only-indexer
             // gate (IndexExpr visit). Same exemption as the CallExpr arg
@@ -21914,6 +22502,10 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             pendingLambdaTargetAmbiguous_ = false;
             refOutArgTargetNode_ = savedRefOutNew;
             currentLiteralWideningHint_ = savedNewHint;
+            // fix #10940 round 2 (§22.6, v0.376): the §4.2 target and the
+            // §22.6 ambiguity suppression are this argument's alone.
+            currentLiteralTargetType_ = savedNewTarget;
+            currentLiteralNoElementWiden_ = savedNewNoWiden;
             // §22.3 (v0.184, #1682): validate a bare `ref`/`out` constructor
             // argument's operand category (a no-op for every other
             // modifier) — grammar A.4 admits ParamModifiers on a
@@ -25653,8 +26245,35 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         }
     } else if (auto* cl =
                    dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
-        for (const auto& k : cl->keys) if (k) visitExpr(*k);
-        for (const auto& v : cl->elements) if (v) visitExpr(*v);
+        // fix #10940 (§4.2 *Target-typed integer constants*, §5.1 *Constant
+        // narrowing*, §15.4 *Collection literals*, v0.376): an element's
+        // DECLARED type is a §4.2 target — "the two component-typed sites
+        // beside the family that §5.1 names, a collection-literal element
+        // and an enum constant value" — so an unsuffixed integer literal
+        // beyond `int`'s range reaches the element's type by the SAME
+        // widening a typed declaration uses (#184).
+        //
+        // The element type is the target's own (§15.4: the elements are
+        // checked against the target's element type — `genericArgs[0]` for a
+        // sequence form and for a dictionary's KEYS, `genericArgs[1]` for a
+        // dictionary's VALUES, `arrayElement` for an inline array), the same
+        // reading `checkCollectionLiteralElementAssignability` uses, so the
+        // widening and the conformance check agree.
+        const TypeRef* seqElemTy =
+            collectionLiteralElementTypeFor(currentLiteralTargetType_,
+                                           /*isDictValue=*/false);
+        const TypeRef* dictValueTy =
+            collectionLiteralElementTypeFor(currentLiteralTargetType_,
+                                           /*isDictValue=*/true);
+        // A dictionary's KEYS read the first type argument, its VALUES the
+        // second; a sequence form's elements read the first — the same
+        // reading `checkCollectionLiteralElementAssignability` uses.
+        const TypeRef* keyTy = seqElemTy;
+        const TypeRef* valueTy = cl->isDict ? dictValueTy : seqElemTy;
+        for (const auto& k : cl->keys)
+            if (k) visitLiteralElementWithTarget(*k, keyTy);
+        for (const auto& v : cl->elements)
+            if (v) visitLiteralElementWithTarget(*v, valueTy);
         // fix #2678 / §28.11 / §15.4 (v0.282): a NESTED `CollectionLiteralExpr`
         // in a dictionary-literal KEY position is degenerate at run time — the
         // literal mints a FRESH mutable collection (§15.4's literal-tree rule),
@@ -25745,8 +26364,23 @@ void ExprTC::visitChildren(const ast::Expr& e) {
     } else if (auto* re = dynamic_cast<const ast::RangeExpr*>(&e)) {
         // §16: visit lo, hi, and step so that identifiers inside range
         // bounds (e.g. `1..n`) get their symbols resolved.
-        if (re->lo) visitExpr(*re->lo);
-        if (re->hi) visitExpr(*re->hi);
+        //
+        // fix #10940 (§4.2 *Target-typed integer constants*, §5.1 *Constant
+        // narrowing*, §16.1 *The element type of a range literal*, v0.376):
+        // an endpoint's DECLARED type is the range target's `T` — "The
+        // literal is read as a `Range<T>` when every written endpoint
+        // converts to `T` under §5.1 — a constant by its value, any other
+        // endpoint by the conversion table — and each endpoint is then a
+        // `T`" — so an unsuffixed integer literal beyond `int`'s range
+        // reaches `T` by the SAME §4.2 widening a typed declaration uses
+        // (#184).
+        //
+        // The STEP is not an endpoint: §16.4's `step` is a signed 64-bit
+        // `Step` whatever `T` is, so it keeps today's typing.
+        const TypeRef* rangeElemTy =
+            rangeTargetElementTypeFor(currentLiteralTargetType_);
+        if (re->lo) visitLiteralElementWithTarget(*re->lo, rangeElemTy);
+        if (re->hi) visitLiteralElementWithTarget(*re->hi, rangeElemTy);
         if (re->step) visitExpr(*re->step);
         // §16.4 (v0.242, #3052 — was #1628), verbatim: "A step of zero is
         // rejected **at construction**: a literal (or constant-folded) step of
@@ -25907,6 +26541,35 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         nn->nullable = false;
                         elemTy = nn;
                     }
+                }
+            }
+            // fix #10940 round 2 (§16.1 *The element type of a range
+            // literal*, §5.1 *Constant narrowing*, v0.376): the range's `T`
+            // must CONTAIN every written endpoint's value (§16.1: "The
+            // literal is read as a `Range<T>` when every written endpoint
+            // converts to `T` under §5.1 — a constant by its value").
+            //
+            // The `T` the endpoints supply is the LOW endpoint's type. When
+            // the other endpoint was WIDENED by the §4.2 rule (an unsuffixed
+            // over-`int` constant at a wider target), the low endpoint's
+            // `int` cannot hold it — and the range's type would then claim a
+            // width the VALUE does not have: the §22.6 grading reads the
+            // range at `int`, the call resolves to the `int` candidate, and
+            // the value truncates (a silent truncation §5.1 forbids: "never
+            // a silent truncation"). So the widened endpoint's type is the
+            // `T` — the type the value actually has.
+            if (elemTy && !elemNullabilityRefused &&
+                elemTy->kind == TypeRef::Kind::Primitive &&
+                literalWideningHintFor(elemTy) == PrimitiveType::None) {
+                for (const ast::Expr* ep : {re->lo.get(), re->hi.get()}) {
+                    if (!ep || ep == elemSrc) continue;
+                    OverIntConstant c;
+                    if (!overIntConstantOf(ep, c)) continue;
+                    TypeRef* et = ctx_.exprType(*ep);
+                    if (!et || literalWideningHintFor(et) == PrimitiveType::None)
+                        continue;
+                    elemTy = et;
+                    break;
                 }
             }
             if (elemTy && !elemNullabilityRefused &&

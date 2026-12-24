@@ -32124,7 +32124,18 @@ void ExprTC::runMethodBody(
         bool saveDefault = inDefaultValueExpr_;
         inDefaultValueExpr_ = true;
         defaultValueInstanceStateRef_.clear();
+        // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the parameter's own
+        // DECLARED type is the target of a collection literal's elements and
+        // of a range literal's endpoints (§17.7's written-declared-type
+        // positions include a default parameter value) — the same written
+        // target the §4.2 widening reads at a declaration.
+        const TypeRef* savedDefaultTarget = currentLiteralTargetType_;
+        currentLiteralTargetType_ = nullptr;
+        if (params[i].type)
+            if (auto* drt = ctx_.resolvedType(*params[i].type))
+                currentLiteralTargetType_ = drt;
         visitExpr(*params[i].defaultValue);
+        currentLiteralTargetType_ = savedDefaultTarget;
         inDefaultValueExpr_ = saveDefault;
         // fix #XXXX (§22.5, v0.334): a default-value expression may not
         // reference instance state — instance fields, instance properties.
@@ -33482,8 +33493,15 @@ void ExprTC::visitMember(const ast::Member& m) {
             // type (long/ulong/uint) widens to it, mirroring the typed-local
             // hint (#184) instead of being rejected for want of a suffix.
             PrimitiveType savedFieldHint = currentLiteralWideningHint_;
+            // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the field's own
+            // DECLARED type is also the target of a collection literal's
+            // elements and of a range literal's endpoints — the same written
+            // target the §4.2 widening reads at a declaration.
+            const TypeRef* savedFieldTarget = currentLiteralTargetType_;
+            currentLiteralTargetType_ = nullptr;
             if (fd->type) {
                 if (auto* frt = ctx_.resolvedType(*fd->type)) {
+                    currentLiteralTargetType_ = frt;
                     if (frt->kind == TypeRef::Kind::Primitive) {
                         using P = PrimitiveType;
                         switch (frt->primitive) {
@@ -33534,6 +33552,7 @@ void ExprTC::visitMember(const ast::Member& m) {
             pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
             pendingLambdaParamTypes_ = savedLamParams;
             currentLiteralWideningHint_ = savedFieldHint;
+            currentLiteralTargetType_ = savedFieldTarget;
             // §17.7 (#987, mirrors the LocalDecl fix #979): a typeless
             // `new(args)` shorthand field initializer takes its construction
             // target from the field's declared type. Record it as the NewExpr's
@@ -34151,8 +34170,15 @@ void ExprTC::visitMember(const ast::Member& m) {
             // widens to it, mirroring the FieldDecl fix (#1576) instead of
             // being rejected for want of a suffix.
             PrimitiveType savedPropHint = currentLiteralWideningHint_;
+            // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the property's
+            // own DECLARED type is also the target of a collection literal's
+            // elements and of a range literal's endpoints — the same written
+            // target the §4.2 widening reads at a declaration.
+            const TypeRef* savedPropTarget = currentLiteralTargetType_;
+            currentLiteralTargetType_ = nullptr;
             if (pd->type) {
                 if (auto* prt = ctx_.resolvedType(*pd->type)) {
+                    currentLiteralTargetType_ = prt;
                     if (prt->kind == TypeRef::Kind::Primitive) {
                         using P = PrimitiveType;
                         switch (prt->primitive) {
@@ -34166,6 +34192,7 @@ void ExprTC::visitMember(const ast::Member& m) {
             }
             visitExpr(*pd->autoInitializer);
             currentLiteralWideningHint_ = savedPropHint;
+            currentLiteralTargetType_ = savedPropTarget;
             // fix #2926 (§5.1 / §23.1, v0.240): an AUTO-PROPERTY initializer
             // initializes the compiler-generated backing field (§23.1) at the
             // same construction-time step §22.8 governs for an explicit field
@@ -35395,8 +35422,17 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         // type, pass it as a hint so unsuffixed int literals can be
         // widened instead of rejected.
         PrimitiveType savedHint = currentLiteralWideningHint_;
+        // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the local's own
+        // DECLARED type is also the target of a collection literal's
+        // elements (§15.4's component-typed site) and of a range literal's
+        // endpoints (§16.1's `T`), so it is carried into the initializer's
+        // visit — the same written target the §4.2 widening reads at a
+        // declaration.
+        const TypeRef* savedLiteralTarget = currentLiteralTargetType_;
+        currentLiteralTargetType_ = nullptr;
         if (ld->type && ld->initializer) {
             if (auto* rt = ctx_.resolvedType(*ld->type)) {
+                currentLiteralTargetType_ = rt;
                 if (rt->kind == TypeRef::Kind::Primitive) {
                     using P = PrimitiveType;
                     switch (rt->primitive) {
@@ -35499,6 +35535,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
         pendingLambdaTargetIsWritten_ = savedLamTargetIsWritten;
         currentLiteralWideningHint_ = savedHint;
+        currentLiteralTargetType_ = savedLiteralTarget;
         // fix #3835 / §17.13 "The anonymous owning binding `using var _`"
         // (v0.288, axiom A6): the anonymous `using var _ := expr;` (and
         // `await using var _ := expr;`, isAwaitUsing implies isUsing) over a
@@ -36107,8 +36144,18 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 }
             }
         }
+        // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the `const`
+        // local's own DECLARED type is the target of a collection literal's
+        // elements and of a range literal's endpoints — the same written
+        // target the §4.2 widening reads at a declaration.
+        const TypeRef* savedConstTarget = currentLiteralTargetType_;
+        currentLiteralTargetType_ = nullptr;
+        if (lc->type)
+            if (auto* crt = ctx_.resolvedType(*lc->type))
+                currentLiteralTargetType_ = crt;
         if (lc->value) visitExpr(*lc->value);
         if (!lc->type) checkAscribedLambdaInitializer(lc->value.get());
+        currentLiteralTargetType_ = savedConstTarget;
         pendingLambdaReturnType_ = savedLamRetC;
         pendingLambdaParamTypes_ = savedLamParamsC;
         pendingLambdaTargetReturn_ = savedLamTargetRetC;
@@ -36306,14 +36353,23 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         // context joined the admitting-context list in v0.182 alongside the
         // assignment-target case below.
         PrimitiveType savedRetHint = currentLiteralWideningHint_;
-        if (returnCtx_ == ReturnCtx::ValueMethod && currentReturnType_ &&
-            currentReturnType_->kind == TypeRef::Kind::Primitive) {
-            using P = PrimitiveType;
-            switch (currentReturnType_->primitive) {
-                case P::Long: case P::ULong: case P::UInt:
-                    currentLiteralWideningHint_ = currentReturnType_->primitive;
-                    break;
-                default: break;
+        // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the declared
+        // RESULT type is also the target of a collection literal's elements
+        // and of a range literal's endpoints — the same written target the
+        // §4.2 widening reads at a declaration.
+        const TypeRef* savedRetTarget = currentLiteralTargetType_;
+        currentLiteralTargetType_ = nullptr;
+        if (returnCtx_ == ReturnCtx::ValueMethod && currentReturnType_) {
+            currentLiteralTargetType_ = currentReturnType_;
+            if (currentReturnType_->kind == TypeRef::Kind::Primitive) {
+                using P = PrimitiveType;
+                switch (currentReturnType_->primitive) {
+                    case P::Long: case P::ULong: case P::UInt:
+                        currentLiteralWideningHint_ =
+                            currentReturnType_->primitive;
+                        break;
+                    default: break;
+                }
             }
         }
         // §27.3 (v0.226, #2107): thread the enclosing value-method's function
@@ -36404,6 +36460,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
         pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
         pendingLambdaParamTypes_ = savedLamParams;
         currentLiteralWideningHint_ = savedRetHint;
+        currentLiteralTargetType_ = savedRetTarget;
         // fix #4208 (§17.7, v0.298): `return e;` is one of the FOUR written-
         // declared-type positions §17.7 authorises for the new() shorthand
         // ("field initializers, typed local-variable declarations, default
@@ -37938,8 +37995,15 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             // exprType is available. This context joined the admitting-
             // context list in v0.182 alongside the `return` case.
             PrimitiveType savedAssignHint = currentLiteralWideningHint_;
+            // fix #10940 (§4.2, §5.1, §15.4, §16.1, v0.376): the assignment
+            // TARGET's declared type is also the target of a collection
+            // literal's elements and of a range literal's endpoints — the same
+            // written target the §4.2 widening reads at a declaration.
+            const TypeRef* savedAssignTarget = currentLiteralTargetType_;
+            currentLiteralTargetType_ = nullptr;
             if (as->target) {
                 if (TypeRef* tgtTy = ctx_.exprType(*as->target)) {
+                    currentLiteralTargetType_ = tgtTy;
                     if (tgtTy->kind == TypeRef::Kind::Primitive) {
                         using P = PrimitiveType;
                         switch (tgtTy->primitive) {
@@ -38053,6 +38117,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                 }
             }
             currentLiteralWideningHint_ = savedAssignHint;
+            currentLiteralTargetType_ = savedAssignTarget;
             pendingLambdaParamType_ = savedPending;
             pendingLambdaTargetReturn_ = savedLamTargetRet;
             pendingLambdaTargetReturnOwned_ = savedLamTargetRetOwned;
