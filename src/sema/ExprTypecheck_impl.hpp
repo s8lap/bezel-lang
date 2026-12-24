@@ -6232,10 +6232,18 @@ private:
     // `target`) §22.5-bind — `checkArgsAgainstParams` for one candidate,
     // `resolveOverload` for several. Called only from `checkChainCallBinding`.
     // See the definition in ExprTypecheck_Calls.cpp.
+    //
+    // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): `baseInstantiation` is the
+    // BASE class's instantiation AT THIS SITE (`TypeSymbol::baseTypeRefs`,
+    // parallel to `baseTypes`), non-null only for a `base(...)` chain call
+    // into a generic base. The base's own formal types are written in terms
+    // of the BASE's type parameters, so they are read at this site's
+    // arguments (§14.1) — the substitution the §5.1 check needs, and the
+    // reason the call was not checked at all before this fix.
     void checkChainCallApplicability(
         const ast::CallExpr& chain, const TypeSymbol& target, bool isThis,
         const std::vector<ConstructorSymbol*>& binders,
-        const std::string& desc);
+        const std::string& desc, const TypeRef* baseInstantiation = nullptr);
     // fix #4484 (§22.5 / §22.8 step 0 / §22.10, v0.306): the `base(...)` twin
     // of the above — the §22.5 binding of a derived constructor's leading
     // `base(...)` arguments to the BASE class's primary-constructor parameter
@@ -7012,7 +7020,18 @@ private:
         // the per-argument §5.1 check compares the argument with the formal
         // AS SUBSTITUTATED AT THAT BOUND. Null when the callee did not come
         // from a bound.
-        const TypeRef* constraintBound = nullptr);
+        const TypeRef* constraintBound = nullptr,
+        // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the BASE class's
+        // instantiation AT THIS SITE — `class E<V>: VB<V>` instantiates `VB`
+        // at `V`. A `base(...)` chain call into a GENERIC base passes it, and
+        // the base's own formal types (written in terms of the BASE's type
+        // parameters) are read through it before the §5.1 comparison; the
+        // substitution is `sema::typeAtInstantiation`, the §14.1 authority
+        // for reading a declared type at an instantiation. Null for every
+        // other callee, and `classParent` is then the BASE class (the
+        // receiver of the chain call), so the authority has the declaration
+        // whose parameters it substitutes.
+        const TypeRef* baseInstantiation = nullptr);
 
     // fix-forward #5469 (§14.2 / §5.1, v0.315): the CONSTRAINT's own
     // substitution map for a receiver that is ITSELF an unsubstituted type

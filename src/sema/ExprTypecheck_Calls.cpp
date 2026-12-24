@@ -36539,6 +36539,27 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
     }
     if (!target) return;
     if (target->hasPositionalFields && ctx_.isImported(target)) return;
+    // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the BASE class's
+    // INSTANTIATION at this site. The base's own type parameters are written
+    // in the base's scope, so a formal declared in terms of them is read at
+    // the ARGUMENTS this site supplies (§14.1 *Instantiation and its site*):
+    // `class E<V>: VB<V>` instantiates `VB` at `V`, so `VB`'s
+    // `constructor(a: T)` reads its formal as `V` here. The instantiation
+    // lives on `TypeSymbol::baseTypeRefs` — parallel to `baseTypes`, one
+    // entry per `InheritItem`, carrying the resolved generic arguments
+    // (`Container<int>` → a TypeRef with `genericArgs[0]=int`). A base with
+    // no parallel entry (an IMPORTED base — its `baseTypeRefs` are absent,
+    // see the note in `ExprTypecheck_Calls.cpp`'s override-signature walk)
+    // leaves this null, and the §5.1 check stays deferred, as it was.
+    const TypeRef* baseInst = nullptr;
+    if (!isThis && currentType_) {
+        for (std::size_t bi = 0; bi < currentType_->baseTypes.size(); ++bi) {
+            if (currentType_->baseTypes[bi] != target) continue;
+            if (bi < currentType_->baseTypeRefs.size())
+                baseInst = currentType_->baseTypeRefs[bi];
+            break;
+        }
+    }
     const std::size_t n = chain->args.size();
 
     std::vector<ConstructorSymbol*> ctors;
@@ -36596,7 +36617,8 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
                 .ok)
             binders.push_back(cs);
     if (!binders.empty()) {
-        checkChainCallApplicability(*chain, *target, isThis, binders, desc);
+        checkChainCallApplicability(*chain, *target, isThis, binders, desc,
+                                    baseInst);
         return;
     }
 
@@ -36715,10 +36737,54 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
 // // per §22.6, fix #4854
 void ExprTC::checkChainCallApplicability(
     const ast::CallExpr& chain, const TypeSymbol& target, bool isThis,
-    const std::vector<ConstructorSymbol*>& binders, const std::string& desc) {
+    const std::vector<ConstructorSymbol*>& binders, const std::string& desc,
+    const TypeRef* baseInstantiation) {
     for (const ast::CallArgument& a : chain.args)
         if (!a.modifier.empty() || a.isDiscard || !a.value) return;
-    if (!isThis && !target.genericParams.empty()) return;
+    // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the `base(...)` call into
+    // a GENERIC base was NOT checked at all — the line below used to return
+    // unconditionally, so no argument of such a call was ever compared with
+    // the formal it binds.
+    //
+    // The reason #4854 gave for that deferral was that "the base's type
+    // arguments are not on `baseTypes`' TypeSymbol, so a `T` parameter cannot
+    // be substituted here". They are not on the TypeSymbol — they are on
+    // `TypeSymbol::baseTypeRefs`, the list PARALLEL to `baseTypes`, one entry
+    // per `InheritItem`, carrying the resolved generic arguments — and the
+    // caller now reads them there (`checkChainCallBinding` computes
+    // `baseInstantiation`).
+    //
+    // The deferral was, in effect, the whole check: the `this(...)` twin of
+    // the same call shape was checked (#4854) and refused, while the `base(...)`
+    // twin was admitted whatever it carried. MEASURED (the issue's repro, on
+    // staging `r30-c1` at d74ba724b):
+    //
+    //   public class VB<T>
+    //     public v: T;
+    //     public constructor(a: T) v := a; end constructor;
+    //   end VB;
+    //   public class E<V>: VB<V>
+    //     public constructor() base("didx"); end constructor;
+    //   end E;
+    //
+    // compiled clean, and `new E<int>()` read the `int` field out of the
+    // BYTES of the string that was passed — 2475120 — where §5.1 admits no
+    // conversion from a `string` to the type parameter `V` (§3.6 rule 2: a
+    // generic body type-checks under the weakest assumption its constraints
+    // establish, so the declaration is what is wrong, and it is refused
+    // THERE, once). The same argument at a `this(...)` chain, at a
+    // `new VB<V>(...)` inside a generic body, and at a generic method call
+    // `M(x: T)` are all ALREADY refused with that message today — the
+    // `base(...)` call was the only one of the four that went unchecked.
+    //
+    // The check therefore runs with the base's formals read at THIS site's
+    // instantiation (§14.1): the base's `T` becomes the derived class's `V`,
+    // and §5.1 judges the argument against `V`. A `V`-typed value at a `V`
+    // formal is the identity row and stays admitted; `null` at a `V?` and
+    // `default(V)` at a `V` stay admitted; a base whose instantiation this
+    // site does not record (an IMPORTED base) keeps the deferral.
+    const bool genericBase = !isThis && !target.genericParams.empty();
+    if (genericBase && !baseInstantiation) return;
     const SourceLocation loc = chain.span.begin;
     // §22.6 stage 3 counts the `ref`/`out` modifiers: every argument here is
     // plain, so a candidate binding one to a `ref`/`out` formal is
@@ -36746,7 +36812,23 @@ void ExprTC::checkChainCallApplicability(
     }
     if (decls.empty()) return;
     if (decls.size() == 1) {
-        checkArgsAgainstParams(decls[0]->params, chain.args, loc, desc);
+        // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the base's formal types
+        // are read at THIS site's instantiation of the base — `classParent` is
+        // the BASE class (the receiver of the chain call) and
+        // `baseInstantiation` the arguments this site supplies it with, and
+        // `checkArgsAgainstParams` substitutes the base's own type parameters
+        // through them before the §5.1 comparison. Both are null for the
+        // `this(...)` twin, whose target is the class itself and whose
+        // formals are written in this scope already.
+        checkArgsAgainstParams(
+            decls[0]->params, chain.args, loc, desc,
+            /*classTarget=*/nullptr,
+            /*classParent=*/genericBase ? const_cast<TypeSymbol*>(&target)
+                                        : nullptr,
+            /*calleeMethodDecl=*/nullptr, /*extBinding=*/nullptr,
+            /*explicitSubst=*/nullptr, /*inferredSubst=*/nullptr,
+            /*constraintBound=*/nullptr,
+            /*baseInstantiation=*/genericBase ? baseInstantiation : nullptr);
         return;
     }
     // §22.6 stage 4 (`owned` / ownership-mode applicability) is not modelled
@@ -36769,8 +36851,17 @@ void ExprTC::checkChainCallApplicability(
             if (ai < 0) { fillsDefault[c] = true; continue; }
             const TypeRef* pt =
                 params[j].type ? ctx_.resolvedType(*params[j].type) : nullptr;
+            // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the base's
+            // formal types are read at THIS site's instantiation of the base,
+            // the same substitution the single-candidate arm above runs — so
+            // the §22.6 ranking grades the argument against the formal it
+            // really binds, not against the base's own (uninstantiated) type
+            // parameter.
             const ast::Expr* av =
                 chain.args[static_cast<std::size_t>(ai)].value.get();
+            if (pt && genericBase && baseInstantiation)
+                pt = const_cast<TypeRef*>(sema::typeAtInstantiation(
+                    pt, &target, baseInstantiation, ctx_));
             paramTypes[c].push_back(pt);
             argTypeRows[c].push_back(av ? ctx_.exprType(*av) : nullptr);
             argIdxRows[c].push_back(ai);
@@ -43543,7 +43634,8 @@ void ExprTC::checkArgsAgainstParams(
     const std::vector<std::pair<std::string, TypeRef*>>* extBinding,
     const std::unordered_map<std::string_view, TypeRef*>* explicitSubst,
     const std::unordered_map<std::string_view, TypeRef*>* inferredSubst,
-    const TypeRef* constraintBound) {
+    const TypeRef* constraintBound,
+    const TypeRef* baseInstantiation) {
     // per §22.5: bind arguments to parameters. The binding emits its own
     // arity / named-arg diagnostics; on failure there is no consistent
     // per-parameter mapping to type-check, so stop here.
@@ -43785,6 +43877,19 @@ void ExprTC::checkArgsAgainstParams(
         const ast::Param& p = params[j];
         if (!p.type) continue;
         TypeRef* paramTy = ctx_.resolvedType(*p.type);
+        // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): a `base(...)` chain
+        // call into a GENERIC base — the base's formal types are written in
+        // terms of the BASE's own type parameters, and §14.1 reads a declared
+        // type at the INSTANTIATION it is written for. `class E<V>: VB<V>`
+        // instantiates `VB` at `V`, so `VB`'s `constructor(a: T)` reads its
+        // formal as `V` here, and §5.1 judges the argument against `V`. The
+        // substitution is `sema::typeAtInstantiation`, the shared §14.1
+        // authority for reading a declared type at an instantiation; it is a
+        // no-op for a base with no type parameters, and it never runs for any
+        // other callee (`baseInstantiation` is null there).
+        if (paramTy && baseInstantiation && classParent)
+            paramTy = const_cast<TypeRef*>(sema::typeAtInstantiation(
+                paramTy, classParent, baseInstantiation, ctx_));
         // §5.1 identity / §14.1 (#2056): a constructor parameter declared in
         // terms of its class's type parameter is checked at the concrete
         // instantiation. For `new Box<(int) -> int>(f)`, substitute `U` in
