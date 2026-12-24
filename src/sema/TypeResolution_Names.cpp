@@ -8158,7 +8158,8 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                 reason = "value";
                             } else if (c.kind == "new") {
                                 bool decided = false;
-                                bool ok = argSatisfiesNew(arg, decided);
+                                bool ok = typeSatisfiesNewConstraint(
+                                    arg, ctx_, decided);
                                 violated = (decided && !ok);
                                 reason = "new()";
                             }

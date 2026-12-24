@@ -398,6 +398,81 @@ void warnChainHeadTypeShadows(
 bool typeHasNoDefault(const TypeRef* t, SemaContext& ctx,
                       const common::RecordSubstEnv* incoming = nullptr);
 
+// fix #11366 round 2 (§14.2, v0.377): the NULLABILITY half of the `where
+// T: new()` question, in ONE place.
+//
+// §14.2: "A nullable value type (`int?`, `Priority?`, the nullable form of
+// any record, enum or choice) is such a substitution and is always
+// defaultable, so it satisfies the constraint, and `new T()` there is `null`";
+// "A nullable reference type (`Widget?`, `IFoo?`, `string?`) satisfies neither
+// arm: it is not a class type, so it names no constructor for `new T()` to
+// call, and it is not a value type."
+//
+// The readers of the constraint ask it HERE, so they cannot drift:
+// `sema::typeSatisfiesNewConstraint` below (the shared authority the
+// type-naming, method-call and type-alias sites read) and
+// `ExprTC::groundSatisfiesNew` (ExprTypecheck.cpp — the §19.6/§26.4
+// "provably violated" filter, whose answer must not contradict the
+// authority's, or an extension candidate the constraint ADMITS is dropped).
+//
+// `Undecided` is the conservative answer for a type this function cannot
+// classify — a null-declaration builtin (`Array<T>`, `Guid`, `Type`, …; the
+// compiler cannot tell a VALUE builtin from a REFERENCE one) and `Object` (a
+// PRIMITIVE lookup key while §8.1 declares it a CLASS). `Undecided` is
+// never a refusal: it is the deferral.
+enum class NewConstraintNullability {
+    Value,       // a nullable VALUE type — satisfies the constraint
+    Reference,   // a nullable REFERENCE type — satisfies neither arm
+    Undecided,   // not classifiable here — defer
+};
+NewConstraintNullability newConstraintNullability(const TypeRef* arg);
+
+// fix #11366 round 2 (§14.2, v0.377): the `where T: new()` question, in ONE
+// place.
+//
+// The §14.2 row: "Class types with a `public` parameterless constructor,
+// `abstract` and `closed` classes excluded (§12.5); defaultable value types
+// (§17.11), every nullable value type among them. A nullable reference type
+// is excluded." The paragraph spells the two arms out: a CLASS arm (a
+// public parameterless constructor) and a VALUE arm (`new T()` there is
+// `default(T)`, so the value type must be DEFAULTABLE — §17.11's own
+// property, which `sema::typeHasNoDefault` above answers); and "A nullable
+// reference type (`Widget?`, `IFoo?`, `string?`) satisfies neither arm: it
+// is not a class type, so it names no constructor for `new T()` to call, and
+// it is not a value type."
+//
+// EVERY reader of the constraint asks it HERE, so the type-naming site
+// (`Resolver::checkOneConstraint`), the method-call site
+// (`ExprTC::checkGenericMethodConstraints`) and the type-alias site
+// (`Resolver`'s alias path) cannot drift — before this function the
+// method-call site carried its OWN copy of the question and DEFERRED on a
+// record substitution, so a record with a non-nullable reference field was
+// admitted there while the type-naming site refused it (issue #11366).
+//
+// `decided` is false when the question cannot be answered here (a type
+// parameter still free, an unresolved name, a builtin whose defaultability
+// is instantiation-dependent) — the conservative direction: the caller keeps
+// its deferral. When `decided` is true, the return value is the verdict.
+//
+// fix #11366 round 2 (§14.2, v0.377): NULLABILITY is decided ONCE, before
+// the per-kind arms. §14.2: "A nullable value type (`int?`, `Priority?`, the
+// nullable form of any record, enum or choice) is such a substitution and is
+// always defaultable, so it satisfies the constraint, and `new T()` there is
+// `null`"; "A nullable reference type (`Widget?`, `IFoo?`, `string?`) satisfies
+// neither arm". A nullable VALUE type is therefore ADMITTED (whatever its
+// components are — §17.11: "every nullable type `T?`" is defaultable) and a
+// nullable REFERENCE type is REFUSED. The per-kind arms answer for the
+// NON-nullable forms only.
+//
+// WHY IT MATTERS (the round-1 regression this closes): the round-1 repair
+// put the nullable-reference refusal in the CLASS arm, which therefore also
+// refused the nullable form of a VALUE type — `RecString?`, a record with a
+// `string` field — a VALID program §14.2 admits and the base admitted
+// (REVIEW REGRESSION: the base admitted it, the tip refused it at the
+// method-call site).
+bool typeSatisfiesNewConstraint(const TypeRef* arg, SemaContext& ctx,
+                                 bool& decided);
+
 // fix #4472 (§14.2, v0.302; follow-up to fix #4446): does ground CLASS
 // declaration `d` fail `where T: new()` because it is `abstract` or
 // `closed`? §14.2 v0.302: "Nor does an `abstract` or `closed` class
@@ -423,6 +498,21 @@ bool typeHasNoDefault(const TypeRef* t, SemaContext& ctx,
 // early continue), so unifying that too is a larger, separately-scoped
 // refactor outside what #4472 asks for.
 bool isAbstractOrClosedClass(const TypeSymbol* d);
+
+// fix #11366 round 2 / review finding F4 (§11.7 / §22.7, v0.377): is ground
+// CLASS declaration `d` a `static` class? §22.7: "A `static` class declares
+// no constructors and is not instantiable (§11.7), so it has none"; §11.7:
+// "A static class may not be instantiated: `new` on a static class is a
+// compile error." A static class has no constructor at all — not even
+// §22.7's implicit public parameterless one, which is a class's own — so it
+// satisfies NEITHER arm of the §14.2 `new()` row, and the `new()` authority
+// must say so before its constructor scan concludes "implicit default ctor"
+// (which is how a static class satisfied `where T: new()` at every site).
+//
+// A SIBLING of `isAbstractOrClosedClass` above: §12.5's "abstract and closed
+// classes excluded" and §11.7's static classes are the two ways a class type
+// fails the class arm, and each is asked through ONE predicate per fact.
+bool isStaticClass(const TypeSymbol* d);
 
 // The declarations `from` DIRECTLY overrides or implements, in its owner's
 // base closure (classes and interfaces, imported ones included). The relation

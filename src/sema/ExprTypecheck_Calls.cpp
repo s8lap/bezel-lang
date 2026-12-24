@@ -15688,148 +15688,53 @@ void ExprTC::checkGenericMethodConstraints(
                            hashableFailureComponentPath(
                                argRef, ctx_));
             } else if (item.kind == "new") {
-                // §14.2 (#864 part 2): `where T: new()`
-                // requires an accessible parameterless ctor.
-                // Mirrors Resolver::argSatisfiesNew for the
-                // method-call-site check.
-                if (!argDecl) continue;  // built-in/unresolved: defer
-                bool satisfied = false;
+                // §14.2 (#864 part 2): `where T: new()` accepts a class
+                // type with a `public` parameterless constructor, or a
+                // defaultable value type (§17.11).
+                //
+                // fix #11366 (§14.2 / §17.11 / §37.8, v0.377): this arm
+                // carried its OWN copy of the question and DEFERRED on a
+                // record substitution ("the exhaustive check is in
+                // Resolver::argSatisfiesNew"), so a record with a
+                // non-nullable reference field was ADMITTED here while the
+                // type-naming site refused the very same substitution — and
+                // the generic body's `new T()` then produced a record whose
+                // field held a null reference the program dereferenced
+                // (MEASURED: `G<RB>()` compiled with NO diagnostic and
+                // SIGSEGV'd). It also deferred on every argument with no
+                // DECLARATION, so a `string` substitution was admitted here
+                // too: a runtime-managed reference type (§37.8) is neither a
+                // class type nor a value type, so it satisfies NEITHER arm
+                // of the §14.2 row, and the generic body's `new T()` there
+                // produced a null reference (MEASURED: `G<string>()` compiled
+                // with an `internal:` note and SIGSEGV'd).
+                //
+                // The question is asked now through the ONE shared authority
+                // — `sema::typeSatisfiesNewConstraint` (TypeResolution.hpp),
+                // which the type-naming site and the type-alias site read
+                // too, so the three cannot drift.
+                //
+                // fix #4699 (§9.9, v0.307, proposal 0107): a CONSTRUCTOR-ONLY
+                // record is the one record case whose rejection names the
+                // §9.9 reason rather than the plain §14.2 one — it has no
+                // well-defined default value at all, so the substitution is
+                // unsatisfiable not because `T` lacks a parameterless ctor
+                // but because the property §9.9 names forbids producing one.
+                // The shared authority decides it (the record arm refuses a
+                // constructor-only record); this arm only adds the reason.
+                if (argDecl && recordIsConstructorOnly(argDecl)) {
+                    report("new()",
+                           std::string(" — `") +
+                               genericConstraintArgName(argRef) +
+                               "` is a constructor-only "
+                               "record (\xC2\xA7""9.9), "
+                               "which has no well-defined "
+                               "default value");
+                    continue;
+                }
                 bool decided = false;
-                if (argDecl->kind == ast::TypeDeclKind::Enum) {
-                    // fix #3044 (§17.11 / §14.2, v0.242):
-                    // `new T()` at a value substitution IS
-                    // `default(T)`, which §17.11 rejects for
-                    // an enum with no declared constant of
-                    // underlying value 0. Decide only when
-                    // the declared-value set is known; an
-                    // enum WITH a zero constant defers to
-                    // Resolver::argSatisfiesNew exactly as
-                    // before.
-                    std::optional<bool> hasZero =
-                        enumHasZeroConstant(*argDecl);
-                    if (!hasZero || *hasZero) continue;
-                    decided = true;
-                    satisfied = false;
-                } else if (argDecl->kind ==
-                           ast::TypeDeclKind::Record) {
-                    // Records (positional fields
-                    // default-constructible when no non-nullable
-                    // ref field) satisfy new(); conservatively
-                    // accept — the exhaustive check is in
-                    // Resolver::argSatisfiesNew. Defer (decided=false).
-                    //
-                    // fix #4699 (§9.9, v0.307, proposal 0107):
-                    // a constructor-only record is the ONE
-                    // record case the previous deferral
-                    // dropped on the floor — the §14.2
-                    // value-substitution-is-default rule
-                    // (§17.11's "Not defaultable" list
-                    // names it directly) makes the
-                    // substitution unsatisfiable. The
-                    // shared `sema::typeHasNoDefault`
-                    // authority closes it: it short-circuits
-                    // before its per-field walk when the
-                    // record itself is constructor-only.
-                    // See the parallel fix at
-                    // `Resolver::argSatisfiesNew`
-                    // (TypeResolution_Checks.cpp).
-                    if (recordIsConstructorOnly(argDecl)) {
-                        decided = true;
-                        satisfied = false;
-                        // Override the generic §14.2
-                        // report (see `report` lambda
-                        // above) with one that names the
-                        // §9.9 reason — a constructor-only
-                        // record has no well-defined
-                        // default value, so the
-                        // substitution is unsatisfiable
-                        // not because `T` lacks a
-                        // parameterless ctor but because
-                        // the property §9.9 names
-                        // forbids producing one at all.
-                        report("new()",
-                               std::string(" — `") +
-                                   genericConstraintArgName(argRef) +
-                                   "` is a constructor-only "
-                                   "record (\xC2\xA7""9.9), "
-                                   "which has no well-defined "
-                                   "default value");
-                        continue;
-                    } else {
-                        continue;
-                    }
-                }
-                // §35.10 (v0.200, #2044): "Choices never
-                // satisfy the value-type arm — `default(C)`
-                // is undefined for every choice type." The
-                // new() value-type arm keys off default, so
-                // a choice substitution always fails. The
-                // DECLARATION-site check is in
-                // Resolver::argSatisfiesNew + ExprTC::
-                // groundSatisfiesNew; this is the call-site
-                // re-check.
-                if (argDecl->kind == ast::TypeDeclKind::Choice) {
-                    decided = true;
-                    satisfied = false;
-                } else if (argDecl->kind == ast::TypeDeclKind::Interface) {
-                    decided = true;
-                    satisfied = false;  // §14.2: interface substitutions
-                                        // never satisfy `new()`
-                } else if (argDecl->kind == ast::TypeDeclKind::Class) {
-                    // fix #3141 (family F3 of umbrella
-                    // #3152, §2.8.3 rule 4): the primary
-                    // parameter list is read off the
-                    // TypeSymbol — `hasPositionalFields`
-                    // (#501) plus the FieldSymbols that
-                    // survive an import (#2516). Through
-                    // `argDecl->decl` an imported
-                    // primary-constructor class looked
-                    // parameterless and so satisfied
-                    // `new()` at this call-site re-check.
-                    decided = true;
-                    // fix #4472 (§14.2, v0.302; follow-up
-                    // to fix #4446 — this arm was the
-                    // un-fixed duplicate "Site B" the
-                    // issue names, the direct-call-site
-                    // re-check for the issue's own
-                    // `Make<Shape>()` repro): an
-                    // `abstract`/`closed` class never
-                    // satisfies `new()`, regardless of
-                    // the ctor scan below. Shared with
-                    // `ExprTC::groundSatisfiesNew` and
-                    // `Resolver::argSatisfiesNew` through
-                    // ONE function — see
-                    // `sema::isAbstractOrClosedClass`
-                    // (TypeResolution.hpp).
-                    if (isAbstractOrClosedClass(argDecl)) {
-                        satisfied = false;
-                    } else if (argDecl->hasPositionalFields &&
-                        !recordPositionalFieldSymbols(argDecl)
-                             .empty()) {
-                        satisfied = false;  // primary ctor has params
-                    } else {
-                        std::vector<const ConstructorSymbol*> ctors;
-                        for (Symbol* mem : argDecl->members) {
-                            if (auto* cs =
-                                    dynamic_cast<const ConstructorSymbol*>(
-                                        mem))
-                                if (!cs->isStatic)
-                                    ctors.push_back(cs);
-                        }
-                        if (ctors.empty()) {
-                            satisfied = true;  // implicit default ctor
-                        } else {
-                            for (const ConstructorSymbol* cs : ctors) {
-                                if (cs->params.empty() &&
-                                    cs->visibility ==
-                                        ast::Visibility::Public) {
-                                    satisfied = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+                bool satisfied = ::bezel::sema::typeSatisfiesNewConstraint(
+                    argRef, ctx_, decided);
                 if (decided && !satisfied) report("new()");
             }
         }

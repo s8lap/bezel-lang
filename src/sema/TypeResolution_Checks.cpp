@@ -20131,6 +20131,28 @@ bool isAbstractOrClosedClass(const TypeSymbol* d) {
     return false;
 }
 
+// fix #11366 round 2 / review finding F4 (§11.7 / §22.7, v0.377): is ground
+// CLASS declaration `d` a `static` class?
+//
+// §22.7: "A `static` class declares no constructors and is not instantiable
+// (§11.7), so it has none"; §11.7: "A static class may not be instantiated:
+// `new` on a static class is a compile error." A static class therefore has
+// no constructor at all — not even §22.7's implicit public parameterless one,
+// which is a class's own — so it satisfies NEITHER arm of the §14.2 `new()`
+// row.
+//
+// A SIBLING of `isAbstractOrClosedClass` above (the same modifier list, the
+// same §14.2 exclusion): §12.5's "abstract and closed classes excluded" and
+// §11.7's static classes are the two ways a class type fails the class arm,
+// and both are asked through ONE predicate per fact rather than by hand.
+bool isStaticClass(const TypeSymbol* d) {
+    if (!d) return false;
+    for (auto mod : d->modifiers) {
+        if (mod == "static") return true;
+    }
+    return false;
+}
+
 std::vector<const MethodSymbol*> directlyInheritedMethods(
     const MethodSymbol& from, const SemaContext& ctx) {
     std::vector<const MethodSymbol*> found;
@@ -20179,19 +20201,190 @@ bool inheritsOwnedReturn(const MethodSymbol& m, const SemaContext& ctx) {
     return false;
 }
 
-bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
+// fix #11366 round 2 (§14.2, v0.377): the NULLABILITY half of the `where
+// T: new()` question, in ONE place — so the readers of the constraint
+// (`sema::typeSatisfiesNewConstraint` below, and `ExprTC::groundSatisfiesNew`
+// in ExprTypecheck.cpp) cannot drift on it.
+//
+// §14.2, verbatim: "A nullable value type (`int?`, `Priority?`, the nullable
+// form of any record, enum or choice) is such a substitution and is always
+// defaultable, so it satisfies the constraint, and `new T()` there is `null`."
+// and "A nullable reference type (`Widget?`, `IFoo?`, `string?`) satisfies
+// neither arm: it is not a class type, so it names no constructor for `new
+// T()` to call, and it is not a value type."
+//
+// The VALUE/REFERENCE split is the type's own (§14.2's value table row, §9 /
+// §10 / §35 for the declared kinds, §37.8 for the runtime-managed ones);
+// `Undecided` is the conservative answer for a type this function cannot
+// classify — a null-declaration builtin (`Array<T>`, `Guid`, `Type`, …; the
+// compiler cannot tell a VALUE builtin from a REFERENCE one) and `Object`
+// (a PRIMITIVE lookup key while §8.1 declares it a CLASS).
+NewConstraintNullability newConstraintNullability(const TypeRef* arg) {
+    if (!arg || !arg->nullable) return NewConstraintNullability::Undecided;
+    switch (arg->kind) {
+    case TypeRef::Kind::Primitive:
+        // `string` is a runtime-managed REFERENCE type (§37.8: "None of them
+        // is a class"); every other primitive but `Object` is a VALUE type
+        // with a well-defined zero (§17.11).
+        if (arg->primitive == PrimitiveType::String)
+            return NewConstraintNullability::Reference;
+        if (arg->primitive == PrimitiveType::Object)
+            return NewConstraintNullability::Undecided;
+        return NewConstraintNullability::Value;
+    case TypeRef::Kind::Unit:
+    case TypeRef::Kind::InlineArray:
+        // The unit type and an inline array are VALUE types (§14.2's value
+        // table row, §15.1).
+        return NewConstraintNullability::Value;
+    case TypeRef::Kind::Function:
+        // A function value is a runtime-managed REFERENCE type (§37.8:
+        // "Function-typed values … None of them is a class").
+        return NewConstraintNullability::Reference;
+    case TypeRef::Kind::Named:
+        // fix #11366 round 3 (§14.2 / §16.3 / stdlib §10.5, v0.377): a
+        // BUILT-IN the standard library declares as a `public record` is a
+        // VALUE type, but the compiler models it with a synthetic CLASS
+        // symbol whose kind reads `Class` (a deliberate simplification —
+        // `SemaContext::builtinClassSym`) — so the kind-based reading below
+        // reads it as a REFERENCE type, and §14.2's "a nullable reference type
+        // satisfies neither arm" then REFUSES a type the spec calls a
+        // record.  `Range<int>?` (stdlib §9.8, "a compiler-intrinsic record")
+        // and `Ptr<int>?` (stdlib §10.5, "a compiler-intrinsic value record")
+        // are the two the round-2 review measured.
+        //
+        // THE AUTHORITY IS THE HOUSE ONE, NOT A NEW LIST.
+        // `sema::isBuiltinValueTypeRef` (sema/SemaContext.hpp) is the existing
+        // predicate for "is this TypeRef a BUILT-IN VALUE TYPE": fix #11328's
+        // (#11328, v0.376) — `isValueBuiltinByName`'s set (the scalar/struct
+        // value builtins — `DateTime`, `TimeSpan`, `DateOnly`, `TimeOnly`,
+        // `Guid`, `CancellationToken`, `Range`, `IntPtr`, `UIntPtr`, the span
+        // views and `ReadOnlyStringSpan`) PLUS the stdlib RECORDS that
+        // predicate does not name (`DictionaryEntry<K, V>`, `ExceptionInfo`,
+        // `JsonOptions` and `Ptr<T>`).  It reads the `isValueBuiltin` flag on
+        // the compiler-minted symbol — the discriminator `default(T)`
+        // (TypeResolution_Checks.cpp's `typeHasNoDefaultWalk`) and codegen's
+        // value-builtin/boxing path (LlvmBackend_Layout.cpp's
+        // `isStdlibValueBuiltinType`) read — and the NAME for a
+        // declaration-less builtin; it excludes a USER type of the same name
+        // and a TYPE PARAMETER of the same name (`isUserDeclaredTypeSym`,
+        // `isResolvedTypeParam`).
+        //
+        // It is asked FIRST and it is a POSITIVE test only: a built-in the
+        // authority does not name falls through to the kind-based arms below
+        // UNCHANGED — a builtin CLASS carrying a synthetic symbol is still a
+        // reference type, and a builtin the compiler cannot classify is still
+        // UNDECIDED (a defer, never a refusal).  So nothing but the value
+        // builtins moves.
+        if (isBuiltinValueTypeRef(arg)) return NewConstraintNullability::Value;
+        if (arg->declaration) {
+            // Classes and interfaces are reference types; records, enums and
+            // choices are value types (§9 / §10 / §14.2 / §35).
+            switch (arg->declaration->kind) {
+                case ast::TypeDeclKind::Record:
+                case ast::TypeDeclKind::Enum:
+                case ast::TypeDeclKind::Choice:
+                    return NewConstraintNullability::Value;
+                case ast::TypeDeclKind::Class:
+                case ast::TypeDeclKind::Interface:
+                    return NewConstraintNullability::Reference;
+            }
+        }
+        return NewConstraintNullability::Undecided;
+    default:
+        return NewConstraintNullability::Undecided;
+    }
+}
+
+bool typeSatisfiesNewConstraint(const TypeRef* arg, SemaContext& ctx,
+                                bool& decided) {
     decided = false;
     if (!arg) return false;
+    // fix #11366 round 2 (§14.2, v0.377): the NULLABILITY decision, ONCE,
+    // before the per-kind arms.
+    //
+    // §14.2, verbatim: "A nullable value type (`int?`, `Priority?`, the
+    // nullable form of any record, enum or choice) is such a substitution and
+    // is always defaultable, so it satisfies the constraint, and `new T()`
+    // there is `null`." and "A nullable reference type (`Widget?`, `IFoo?`,
+    // `string?`) satisfies neither arm: it is not a class type, so it names
+    // no constructor for `new T()` to call, and it is not a value type."
+    //
+    // WHY IT IS DECIDED HERE AND NOT IN AN ARM. NULLABILITY is a property of
+    // the type BEFORE its kind matters: a nullable value type is defaultable
+    // however its components are (§17.11: "every nullable type `T?`" is
+    // defaultable), and a nullable reference type names no constructor. The
+    // per-kind arms below answer "is this KIND constructible / defaultable",
+    // so they answer for the NON-nullable forms only.
+    //
+    // WHAT THE ROUND-1 REPAIR DID. It put the nullable-reference refusal in
+    // the CLASS arm, which therefore also refused the nullable form of a
+    // VALUE type — `RecString?`, a record with a `string` field — a VALID
+    // program §14.2 admits and the base admitted (REVIEW REGRESSION, at the
+    // method-call site), while the comment there said the opposite ("the
+    // record and enum arms below answer for them" — they did not). The
+    // record and enum arms below now answer for the NON-nullable forms only.
+    if (arg->nullable) {
+        switch (newConstraintNullability(arg)) {
+        case NewConstraintNullability::Value:
+            // §14.2: "A nullable value type (`int?`, `Priority?`, the nullable
+            // form of any record, enum or choice) is such a substitution and is
+            // always defaultable, so it satisfies the constraint, and `new T()`
+            // there is `null`." The record's own components do not come into
+            // it (§17.11: "every nullable type `T?`" is defaultable) — which
+            // is what the review's regression row turns on: `RecString?`, a
+            // record with a `string` field, is admitted.
+            decided = true;
+            return true;
+        case NewConstraintNullability::Reference:
+            // §14.2: "A nullable reference type (`Widget?`, `IFoo?`, `string?`)
+            // satisfies neither arm: it is not a class type, so it names no
+            // constructor for `new T()` to call, and it is not a value type."
+            decided = true;
+            return false;
+        case NewConstraintNullability::Undecided:
+        default:
+            // A null-declaration builtin (`Array<T>`, `Guid`, `Type`, …) or
+            // `Object`: the compiler cannot classify them here, so the
+            // authority DEFERS rather than guess (the verdict is unchanged in
+            // both directions; the builtin's own value/reference fact stays
+            // open — the review's F5).
+            return false;  // decided stays false — defer
+        }
+    }
     // Value types: `default(T)` stands in for `new T()`. We can only be sure
     // the default is well-defined for primitives, enums, and the unit type;
     // a record's default depends on its field types (a non-nullable
     // reference field makes the default ill-formed, §17.11). To stay
     // conservative we decide only the cases we can verify and defer the rest.
     if (arg->kind == TypeRef::Kind::Primitive) {
-        // string / Object are reference types and handled below; the value
-        // primitives all have a well-defined zero (§17.11).
-        if (arg->primitive == PrimitiveType::String ||
-            arg->primitive == PrimitiveType::Object) {
+        // The value primitives all have a well-defined zero (§17.11), so
+        // they satisfy the constraint — the nullable value types among them
+        // included ("`int?` … is always defaultable", §14.2).
+        //
+        // fix #11366 (§14.2 / §37.8, v0.377): `string` is a RUNTIME-MANAGED
+        // REFERENCE type (§37.8), not a class type and not a value type, so
+        // it satisfies NEITHER arm of the `new()` row: "A nullable reference
+        // type (`Widget?`, `IFoo?`, `string?`) satisfies neither arm: it is
+        // not a class type, so it names no constructor for `new T()` to call,
+        // and it is not a value type" — and the NON-nullable `string` is
+        // excluded for the same reason. It was DEFERRED here before (the
+        // `decided = false` line this replaces), so no reader of the
+        // constraint ever decided it: `where T: new()` admitted a `string`
+        // substitution at every site, and the generic body's `new T()`
+        // produced a null reference the program then dereferenced
+        // (MEASURED: `G<string>()` compiled with an `internal:` note and
+        // SIGSEGV'd at run time).
+        //
+        // `Object` keeps its deferral: the compiler models it as a PRIMITIVE
+        // lookup key while the spec declares it a CLASS (§8.1), and whether
+        // it has a public parameterless constructor is a question this
+        // function does not answer — a program refused there today must not
+        // become refused by this fix (run ruling), so the deferral stands.
+        if (arg->primitive == PrimitiveType::String) {
+            decided = true;
+            return false;
+        }
+        if (arg->primitive == PrimitiveType::Object) {
             decided = false;  // reference; fall through to class handling
         } else {
             decided = true;
@@ -20316,14 +20509,14 @@ bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
             const common::RecordSubstEnv* fieldEnv =
                 env.map.empty() ? nullptr : &env;
             recordStorageMembers(
-                d, ctx_,
+                d, ctx,
                 [&](const RecordStorageMember& rsm) {
                     const TypeRef* ft = rsm.type;
                     if (!ft) { unresolved = true; return false; }  // can't verify
                     common::RecordSubstEnv::Entry sub =
                         common::resolveRecordFieldSubst(ft, fieldEnv);
                     if (!sub.ty) { unresolved = true; return false; }
-                    if (typeHasNoDefault(sub.ty, ctx_, sub.env)) {
+                    if (typeHasNoDefault(sub.ty, ctx, sub.env)) {
                         nonDefaultable = true;
                         return false;  // no default at this member
                     }
@@ -20341,6 +20534,26 @@ bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
             // ConstructorSymbol; treat a non-empty primary param list as a
             // non-parameterless constructor.
             //
+            // fix #11366 round 2 (§14.2, v0.377): the NULLABLE case of this
+            // arm is decided ABOVE, before the per-kind arms — a nullable
+            // CLASS is a REFERENCE type ("A nullable reference type
+            // (`Widget?`, `IFoo?`, `string?`) satisfies neither arm: it is
+            // not a class type, so it names no constructor for `new T()` to
+            // call, and it is not a value type"), so the ctor scan below
+            // never sees it (it would answer "yes" for `Widget?`, the class
+            // having a public parameterless constructor).
+            //
+            // And the nullable forms of the VALUE types are NOT this arm's
+            // business either: they are nullable value types, "always
+            // defaultable", and satisfy the constraint ("`new T()` there is
+            // `null`", §14.2) — the decision above admits them, and the
+            // record and enum arms below answer for the NON-nullable forms
+            // only. (The round-1 text of this comment said "the record and
+            // enum arms below answer for them", which was the opposite of
+            // what the code did: the record arm refused `RecString?` — a
+            // VALID program §14.2 admits — and the enum arm refused
+            // `NoZeroEnum?`.)
+            //
             // fix #4472 (§14.2, v0.302; follow-up to fix #4446 — this arm was
             // the un-fixed duplicate "Site A" the issue names): an `abstract`
             // or `closed` class does NOT satisfy `new()` even when the ctor
@@ -20353,6 +20566,22 @@ bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
             // third copy of the modifier test — see
             // `sema::isAbstractOrClosedClass`'s own comment (TypeResolution.hpp).
             if (isAbstractOrClosedClass(d)) {
+                decided = true;
+                return false;
+            }
+            //
+            // fix #11366 round 2 / review finding F4 (§11.7 / §22.7,
+            // v0.377): a `static` class satisfies NEITHER arm of the §14.2
+            // row. §22.7: "A `static` class declares no constructors and is
+            // not instantiable (§11.7), so it has none" — so it has no
+            // implicit parameterless constructor either (§22.7's implicit
+            // constructor is a class's OWN, and a static class declares no
+            // constructor at all), and §11.7: "A static class may not be
+            // instantiated: `new` on a static class is a compile error."
+            // The ctor scan below would answer "yes" for it — it finds no
+            // constructor and concludes "implicit default ctor" — which is
+            // how a static class satisfied `where T: new()` at every site.
+            if (isStaticClass(d)) {
                 decided = true;
                 return false;
             }
@@ -20388,6 +20617,19 @@ bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
             return false;  // interfaces are not constructible (§14.2: "Interface
                             // substitutions never satisfy `new()`")
         }
+    }
+    // fix #11366 round 2 / review finding F6 (§37.8 / §17.11, v0.377): a
+    // FUNCTION type satisfies NEITHER arm of the §14.2 row. §37.8:
+    // "Function-typed values … None of them is a class" — so it names no
+    // constructor for `new T()` to call — and a function value has no zero
+    // (§17.11: a function value is not defaultable), so it is not a value
+    // type either. The kind fell through to the unconditional defer at the
+    // end of this function, which ADMITTED it: `G<(int) -> int>()` compiled
+    // and the generic body's `new T()` there produced a null reference the
+    // program then called through.
+    if (arg->kind == TypeRef::Kind::Function) {
+        decided = true;
+        return false;
     }
     // fix #4235 (§14.2/§17.11/§31.4/stdlib §3.3, v0.298): a null-declaration
     // `Named` arg reaching here has no `TypeSymbol`, so none of the
@@ -20461,7 +20703,7 @@ bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
         if ((head == "ExceptionInfo" || head == "ReadOnlyStringSpan" ||
              head == "Span" || head == "ReadOnlySpan" ||
              head == "ArraySpan" || head == "ReadOnlyArraySpan") &&
-            typeHasNoDefault(arg, ctx_, /*incoming=*/nullptr)) {
+            typeHasNoDefault(arg, ctx, /*incoming=*/nullptr)) {
             decided = true;
             return false;
         }
@@ -20545,7 +20787,7 @@ bool Resolver::argSatisfiesNew(const TypeRef* arg, bool& decided) {
         // notes) and SIGSEGV'd at runtime (exit 139) reading `.Key.Length`.
         if (head == "DictionaryEntry") {
             decided = true;
-            return !typeHasNoDefault(arg, ctx_, /*incoming=*/nullptr);
+            return !typeHasNoDefault(arg, ctx, /*incoming=*/nullptr);
         }
     }
     // Built-ins, generic params, function/inline-array args: defer.
@@ -21342,7 +21584,7 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
     }
     if (item.kind == "new") {
         bool decided = false;
-        bool ok = argSatisfiesNew(arg, decided);
+        bool ok = typeSatisfiesNewConstraint(arg, ctx_, decided);
         if (decided && !ok) report("new()");
         return;
     }

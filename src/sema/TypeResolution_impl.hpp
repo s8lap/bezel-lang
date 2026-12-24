@@ -1844,10 +1844,10 @@ private:
     void checkStaticInterfaceConformance();
 
     // §14.2 `where T: new()`: does the resolved argument type admit a
-    // parameterless construction? Sets `decided=false` when the argument
-    // can't be classified (built-ins, unresolved, generic param) so the
-    // caller defers; otherwise sets `decided=true` and returns the verdict.
-    bool argSatisfiesNew(const TypeRef* arg, bool& decided);
+    // parameterless construction? The question itself is the SHARED free
+    // function `sema::typeSatisfiesNewConstraint` (TypeResolution.hpp) —
+    // every reader of the constraint asks it there, so the type-naming
+    // site, the method-call site and the type-alias site cannot drift.
 
     // fix #4166 review follow-up (§14.2/§17.11, v0.298): a storage member's
     // own defaultability (used by `argSatisfiesNew`'s Record arm) is now

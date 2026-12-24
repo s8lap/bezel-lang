@@ -3537,6 +3537,42 @@ ExprTC::LeafInstSolutions ExprTC::solveLeafInstantiationsRigid(
 bool ExprTC::groundSatisfiesNew(const TypeRef* arg, bool& decided) {
     decided = false;
     if (!arg) return false;
+    // fix #11366 round 2 (§14.2, v0.377): a NULLABLE VALUE type satisfies
+    // `new()` — §14.2: "A nullable value type (`int?`, `Priority?`, the nullable
+    // form of any record, enum or choice) is such a substitution and is always
+    // defaultable, so it satisfies the constraint, and `new T()` there is
+    // `null`." The record and enum arms below answer for the NON-nullable
+    // forms only, so before this the nullable form of a record whose own
+    // components are not defaultable (`RecString?`, a record with a `string`
+    // field) answered "provably violated" here — while the shared authority
+    // (`sema::typeSatisfiesNewConstraint`, the one the type-naming,
+    // method-call and type-alias sites read) ADMITS it. That disagreement
+    // dropped an extension candidate the constraint admits: MEASURED, the
+    // extension block over `Holder<RecString?>` was rejected with "no
+    // extension method `Build` on type `Holder` takes 0 argument(s) (§26.5)".
+    //
+    // A NULLABLE REFERENCE type is a different matter — §14.2 refuses it
+    // ("satisfies neither arm") — but this filter's direction is KEEP (see
+    // the two call sites' comments: a satisfied or an undecidable constraint
+    // keeps the candidate, and only a PROVABLY violated one drops it), so the
+    // nullable reference type DEFERS here, exactly as the class arm below
+    // already answered for it (a nullable class satisfies the class arm: the
+    // constructor scan ignores nullability).
+    //
+    // The classification itself is NOT decided here: it is
+    // `sema::newConstraintNullability` (TypeResolution.hpp) — the SAME
+    // function the shared authority reads, so the two cannot drift.
+    if (arg->nullable) {
+        switch (::bezel::sema::newConstraintNullability(arg)) {
+        case ::bezel::sema::NewConstraintNullability::Value:
+            decided = true;
+            return true;  // a nullable value type satisfies `new()` (§14.2)
+        case ::bezel::sema::NewConstraintNullability::Reference:
+        case ::bezel::sema::NewConstraintNullability::Undecided:
+        default:
+            return false;  // decided stays false — defer (keep the candidate)
+        }
+    }
     if (arg->kind == TypeRef::Kind::Primitive) {
         // `string` / `Object` are reference primitives — undecided here (the
         // conservative default). Every value primitive has a well-defined zero.
