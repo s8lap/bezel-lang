@@ -143,7 +143,6 @@
 # RESIDUAL RISK note above.
 
 record_declare_then_assign_call_result_release_4266.multi_assignment_site_stays_safe_no_uaf  # status:trade #4266: the multi-assignment site is safe from use-after-free but still leaks. tests/codegen/record_declare_then_assign_call_result_release_4266_test.cpp:455
-record_factory_unbound_temporary_argument_uaf_4322.unrelated_second_argument_no_longer_uaf_but_leaks_call_wide  # status:trade #4322: fixing the UAF on the unrelated second argument left a call-wide leak. tests/codegen/record_factory_unbound_temporary_argument_uaf_4322_test.cpp:245
 nested_record_string_field_leak_4237.nested_field_is_borrowed_identifier_not_admitted_no_uaf  # status:trade #4237: a borrowed-identifier nested field is not UAF-admitted but still leaks. tests/codegen/nested_record_string_field_leak_4237_test.cpp:298
 nested_record_string_field_leak_4237.nested_construction_borrowed_string_arg_not_admitted_no_uaf  # status:trade #4237: a borrowed string argument to nested construction is not admitted but still leaks. tests/codegen/nested_record_string_field_leak_4237_test.cpp:337
 record_factory_param_passthrough_admitted_4295.double_embed_same_parameter_stays_rejected_no_uaf  # status:trade #4295: double-embedding the same parameter stays rejected (no UAF) but still leaks. tests/codegen/record_factory_param_passthrough_admitted_4295_test.cpp:402

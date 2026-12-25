@@ -59,9 +59,8 @@
 // different translation unit). `lowerCallDispatch`'s unbound-temporary
 // release loop now consults the SAME fact and skips the release, call-wide,
 // exactly matching walkCallArgs' own contract (not per-argument-position —
-// see `bare_parameter_and_unrelated_second_argument_no_longer_uaf_but_
-// leaks_unrelated_arg` below for what that costs and why it is the
-// pre-existing safe direction, not a new one).
+// fix #8101 replaced this for record results: the result is asked which
+// arguments it holds).
 //
 // ── FAIL-WITHOUT / PASS-WITH (measured, this fix's own worktree; captured
 // diff of the two `src/codegen/` files, `git checkout --` to strip the fix,
@@ -133,7 +132,6 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <regex>
 #include <string>
 #include <sys/wait.h>
 #include <vector>
@@ -157,24 +155,6 @@ int runChecked(const std::string& program) {
     auto r = runAotChecked(program);
     BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
     return r.ran ? r.exitCode : -999;
-}
-
-// leaksAtLeast — a measured, margined leak-magnitude floor oracle (§30:
-// NEVER pin an exact byte count). Pattern copied from
-// record_factory_param_passthrough_admitted_4295_test.cpp's own
-// identically-named helper.
-bool leaksAtLeast(const std::string& program, long minBytes) {
-    auto r = runAotChecked(program);
-    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
-    if (r.ran) return false;  // no sanitizer finding at all — wrongly clean
-    static const std::regex kLeak(
-        R"(AddressSanitizer: (\d+) byte\(s\) leaked)");
-    for (const auto& d : r.diagnostics.diagnostics()) {
-        std::smatch m;
-        if (std::regex_search(d.message, m, kLeak))
-            return std::stol(m[1].str()) >= minBytes;
-    }
-    return false;
 }
 }  // namespace
 
@@ -210,20 +190,13 @@ BEZEL_TEST(record_factory_unbound_temporary_argument_uaf_4322,
 
 // ===========================================================================
 // LOCAL axis — a SECOND, unrelated `+1`-producer argument the callee does
-// NOT embed anywhere. FAIL-WITHOUT: the identical heap-use-after-free (the
-// EMBEDDED argument `s` still gets its unconditional pre-fix release, which
-// is the actual bug regardless of the second argument). PASS-WITH: no
-// crash, but the call-wide (not per-argument) suppression ALSO withholds
-// `unused`'s own release, so `unused`'s allocation leaks — the pre-existing
-// leak-over-UAF safe default `fix #4280`'s own commit documents ("a possible
-// extra leak, never new unsoundness"), matching how
-// `record_factory_param_passthrough_admitted_4295_test.cpp`'s
-// `double_embed_same_parameter_stays_rejected_no_uaf` control pins the same
-// principle for the NAMED-local channel. Floor 15000 comfortably below the
-// measured 19890 B / 1000 allocations (§30: floor, not an exact count).
+// NOT embed anywhere. Before #4322: the same heap-use-after-free. From #4322
+// to #8101 the suppression was call-wide, so `unused` leaked (19890 B in 1000
+// allocations, pinned here by a floor). fix #8101 (§9.7, §37.8, v0.377) asks
+// the result which arguments it holds, so `unused` is released: clean.
 // ===========================================================================
 BEZEL_TEST(record_factory_unbound_temporary_argument_uaf_4322,
-           unrelated_second_argument_no_longer_uaf_but_leaks_call_wide) {
+           unrelated_second_argument_is_released_spec_37_8) {
     const char* prog =
         "module M; "
         "record Str(V: string); "
@@ -245,7 +218,7 @@ BEZEL_TEST(record_factory_unbound_temporary_argument_uaf_4322,
         "    return total mod 256; "
         "  end Main; "
         "end C;";
-    BEZEL_EXPECT_TRUE(leaksAtLeast(prog, 15000));
+    BEZEL_EXPECT_EQ(runChecked(prog), 50);
 }
 
 // ===========================================================================

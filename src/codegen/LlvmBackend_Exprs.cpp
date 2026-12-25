@@ -684,14 +684,41 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // expression, so a `string` +1 receiver whose extension may embed it
     // unretained is released at the K8 boundary rather than leaked. Claimed
     // here, before the call is lowered; consumed in `lowerCallDispatch`;
-    // erased right after. See `k8ExtStringRecvCalls_`.
-    const ast::Expr* claimedExtStringRecvCall = nullptr;
-    if (auto* maX = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
-        if (const ast::Expr* c = extStringRecvReadClaimTarget(*maX)) {
-            if (k8ExtStringRecvCalls_.insert(c).second)
-                claimedExtStringRecvCall = c;
-        }
+    // dropped with this expression. See `k8ResultReadCalls_`.
+    // fix #8101 (§9.7, §28.3 K8.1): the same for a string temporary passed to
+    // any call with a record result, and for a `string` read that is an operand
+    // of a built-in comparison (`K("a" + b).S = c`) or a hole of an
+    // interpolated string: neither keeps the string.
+    ResultReadClaims resultReads(k8ResultReadCalls_);
+    auto claimResultRead = [&](const ast::Expr* read, bool admitString) {
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(read);
+        if (ma) resultReads.add(resultReadClaimTarget(*ma, admitString));
+    };
+    claimResultRead(&e, /*admitString=*/false);
+    if (auto* cmp = dynamic_cast<const ast::BinaryExpr*>(&e);
+        cmp &&
+        (cmp->op == "=" || cmp->op == "<>" || cmp->op == "<" ||
+         cmp->op == "<=" || cmp->op == ">" || cmp->op == ">=") &&
+        !sema::userOperatorSymbol(ctx_, &e)) {
+        claimResultRead(cmp->left.get(), /*admitString=*/true);
+        claimResultRead(cmp->right.get(), /*admitString=*/true);
     }
+    if (auto* ip = dynamic_cast<const ast::InterpolatedStringExpr*>(&e))
+        for (const ast::InterpPart& part : ip->parts)
+            claimResultRead(part.expr.get(), /*admitString=*/true);
+    // A record result passed on to a callee that lets no copy of it outlive the
+    // call is only read there, too.
+    if (auto* outer = dynamic_cast<const ast::CallExpr*>(&e))
+        for (std::size_t i = 0; i < outer->args.size(); ++i) {
+            auto* arg =
+                dynamic_cast<const ast::CallExpr*>(outer->args[i].value.get());
+            const sema::TypeRef* at = arg ? ctx_.exprType(*arg) : nullptr;
+            if (at && at->kind == sema::TypeRef::Kind::Named &&
+                at->declaration &&
+                at->declaration->kind == ast::TypeDeclKind::Record &&
+                freshTempArgNonEscaping(outer->callee.get(), outer->args, i))
+                resultReads.add(arg);
+        }
     // fix #6070 (§7.5, v0.357): the §7.5 CHAIN CONTINUATION — a plain `.`
     // suffix to the right of a `?.` segment (`x?.Y.Z`, `x?.Y.Z(..)`). The
     // chain is lowered as ONE unit (the receiver once, the null check, the
@@ -914,8 +941,6 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
                 p1OwnedFnRead = !p1OwnedStrRead && protoFnType(rt);
             }
         }
-    if (claimedExtStringRecvCall)
-        k8ExtStringRecvCalls_.erase(claimedExtStringRecvCall);
     // fix #7906: the receiver's OWN lowering consumed the claim above and
     // registered the temporary for the K8 boundary; this is the consumption
     // point (a no-op for every expression that was never claimed).
@@ -6954,10 +6979,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // restored right after it (the `?.` spelling does the same with
         // `unwindTarget_ = clRel.savedUnwindTarget;`).
         llvm::BasicBlock* savedUnwindTarget = unwindTarget_;
-        const std::vector<llvm::Value*> argProducerReleaseTemps =
-            prepareCallArgProducerRelease(/*ms=*/nullptr, fnRt, args, argExprs,
-                                          /*wasRecordCallResultInitOutermost=*/
-                                              false);
+        const std::vector<StringArgTemp> argProducerReleaseTemps =
+            prepareCallArgProducerRelease(/*ms=*/nullptr, fnRt, args,
+                                          argExprs);
         if (!diverged_) dischargeOwnedArgWraps(ncOwnedWraps);
         std::vector<llvm::Type*> argTys;
         for (auto* v : args) argTys.push_back(v->getType());
@@ -6984,7 +7008,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // `throw` argument branched the current BB to `unwindBB_`, and the
         // exception edge is the unwind cleanup's job.
         if (!diverged_)
-            for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
+            giveBackStringArgTemps(argProducerReleaseTemps, nc, callRes,
+                                   fnRt->funcReturn, /*resultOwns=*/false);
         // Wrap the non-void result into R? in THIS (call) block so it dominates
         // its PHI edge; the void case has no result to wrap.
         llvm::Value* wrapped =

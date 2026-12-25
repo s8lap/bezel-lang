@@ -12354,28 +12354,52 @@ std::vector<const sema::TypeRef*> ifaceReceiverInstArgs(
 // producer); a borrow, a literal and a pin are excluded by #429's own
 // predicate, unchanged. The #4322/#4342 suppression (a callee whose
 // return may alias the argument unretained) and the #8307 `Object`-formal
-// suppression are the SAME two gates #429 already applies — this change
+// suppression are the SAME two gates #429 already applies (fix #8101: only a
+// CLASS result is left to the first one) — this change
 // moves the DECISION earlier, it does not change it. The argument VALUE
 // is not rewritten between the two points either: `emitMethodCall`'s
 // nullable-widening rewrites (`wrapArgForNullableValueFormal`,
 // `coerceExprValueToSlot`) apply to nullable VALUE types and numeric
 // slots, never to a runtime-managed `string` pointer.
-//
-// `wasRecordCallResultInitOutermost` is the #4342 flag, captured at the
-// call site's ENTRY (the `.` spelling captures and clears it there; the `?.`
-// spelling passes the value it read at its own entry). It is read only for
-// the METHOD callee — the function-VALUE callee's alias suppression is armed
-// for EVERY shape (see below).
-std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
+StringArgTemp Emitter::stringArgTemp(llvm::Value* str,
+                                              const sema::TypeRef* resultTy) {
+    StringArgTemp t;
+    t.str = str;
+    if (str && resultTy && componentPlanOf(resultTy).everyLeaf)
+        t.refs = refs_->emitStringRefCount(str);
+    return t;
+}
+
+void Emitter::giveBackStringArgTemps(const std::vector<StringArgTemp>& temps,
+                                     const ast::Expr* call,
+                                     llvm::Value* result,
+                                     const sema::TypeRef* resultTy,
+                                     bool resultOwns) {
+    for (const StringArgTemp& t : temps) {
+        const bool toScopeEnd =
+            currentFn_ == recordCallResultReleaseEligibleFn_ &&
+            scopeHeldArgCalls_.count(call);
+        if (t.refs && (toScopeEnd || k8ResultReadCalls_.count(call)) &&
+            deferExtStringReceiverReleaseToK8(t.str, toScopeEnd))
+            continue;
+        llvm::Value* holders =
+            t.refs ? emitStringHolderCount(result, resultTy, t.str) : nullptr;
+        if (holders)
+            refs_->emitStringReleaseAfterCall(t.str, holders, t.refs, resultOwns);
+        else
+            refs_->emitStringRelease(t.str);
+    }
+}
+
+std::vector<StringArgTemp> Emitter::prepareCallArgProducerRelease(
     sema::MethodSymbol* ms, const sema::TypeRef* fnType,
     const std::vector<llvm::Value*>& args,
     const std::vector<const ast::Expr*>& argExprs,
-    bool wasRecordCallResultInitOutermost,
     const std::unordered_map<std::string_view, llvm::Type*>* callerSubst,
     const std::unordered_map<std::string_view, const sema::TypeRef*>*
         callerSemaTy) {
             LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
-    std::vector<llvm::Value*> temps;
+    std::vector<StringArgTemp> temps;
     if (diverged_ || args.empty()) return temps;
     // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
     // 1, §28.9, v0.361): the PRODUCER question is asked in the CALLER's
@@ -12444,63 +12468,29 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
     const bool calleeMayAliasArg =
         ms ? calleeReturnMayAliasStringArgUnretained(ctx_, ms)
            : fnValueMayAliasArg;
-    // fix #4322 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
-    // suppression — the callee's return type may embed a plain string
-    // argument via a bare, unretained store (a Record/Choice return, or
-    // an InlineArray return of `string`/Record/Choice elements), and
-    // releasing the argument's allocation then freed it while the result
-    // still aliased it (measured, `AddressSanitizer: heap-use-after-free`,
-    // issue #4322). It is call-wide, not per-argument.
+    // fix #8101 (§9.7, §37.8, v0.377): a result that is a record value (a
+    // choice, an inline array) with a string component is asked itself, after
+    // the call, whether it holds the temporary (`giveBackStringArgTemps`). The
+    // answer is the same for every use of the result: a local that releases its
+    // record's strings, an inline read, a store, a `return`.
+    const sema::TypeRef* resultTy =
+        ms ? sema::methodReturnResolvedType(*ms, ctx_)
+           : (fnType ? fnType->funcReturn : nullptr);
+    const bool resultIsAsked = resultTy && componentPlanOf(resultTy).everyLeaf;
+    // fix #4300 (§9.7 / §28.3 / §37.8, v0.298): a CLASS result cannot be asked.
+    // The release is withheld for a class-typed local (`var outer: Widget2`)
+    // whose call-init or declare-then-assign result is in
+    // classCallResultWithRecordFieldEligible_: the class's own vtable-driven
+    // disposal (emitOwnedFieldDisposals / emitRecordStringFieldReleases from
+    // the class disposer cascade) gives the string argument back at the class
+    // instance's disposal.
     //
-    // fix #4342 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
-    // suppression is sound ONLY when this call IS the initializer of a
-    // record-typed LocalDecl/LocalConstDecl in
-    // `recordCallResultReleaseEligible_` — captured at entry as
-    // `wasRecordCallResultInitOutermost`. For every other shape
-    // (discarded `Helper.Wrap(...);` statement, inline
-    // `... + Helper.Wrap(...).V.Length` read, an argument passed to
-    // another call, etc.) nothing downstream claims the release, so
-    // suppressing it orphans the +1 producer argument's allocation:
-    // #4342 measured 20390 B / 1000 allocations at 500× loop
-    // amplification on the discarded shape — a regression from the
-    // pre-#4322 unconditional-release behaviour that reclaimed exactly
-    // that temporary. Restoring the unconditional release for those
-    // shapes is the safe default (leak-over-UAF): a UAF here would
-    // require the callee to alias the argument AND the discarded
-    // result to be read after the release — both true for
-    // `var outer := Helper.Wrap(s); outer.V.Length` (where the
-    // LocalDecl IS the init, the suppression stays armed, and the
-    // LocalDecl's scope-end `recordStringFields Disposal` reclaims
-    // the argument), and never true for the discarded/inline/arg
-    // shapes the flag distinguishes.
-    //
-    // fix #4300 (§9.7 / §28.3 / §28.9, v0.298): also suppress for
-    // Class-typed locals (var outer: Widget2) whose call-init or
-    // declare-then-assign result is in classCallResultWithRecordFieldEligible_.
-    // The suppression is sound because the Class's own vtable-driven
-    // disposal (emitOwnedFieldDisposals / emitRecordStringFieldReleases
-    // from the class disposer cascade) reclaims the +1 on the string
-    // argument at the class instance's disposal — the Class twin of
-    // recordStringFields for a record-typed local.
-    //
-    // fix #10262 (§7.6, §28.3, §28.9, v0.361): the FUNCTION-VALUE callee
-    // arms the alias suppression for EVERY shape, not only for a record-typed
-    // init. The #4342 flag distinguishes "this call is the initializer of a
-    // record-typed local" from "the result is read inline", and it was sound
-    // for the METHOD callee because the method's own record-returning fast
-    // path retains. A function value may be a METHOD REFERENCE whose
-    // record-returning body stores the argument BARE (#4322's shape), and
-    // MEASURED on the `.` spelling's own function-value invoke, releasing the
-    // argument there is a heap-use-after-free (`h("q" + i).S.Length` with
-    // `h := new Program().MakeRec`). Withholding the release is the safe
-    // direction (a leak, never a use-after-free), so the `?(args)` spelling
-    // never releases a producer whose callee may alias it.
+    // fix #10262 (§7.6, §28.3, §37.8, v0.361): a FUNCTION-VALUE callee withholds
+    // it for every use of the result: its body is not known, so the class it
+    // returns may keep the string (a leak, never a use-after-free).
     const bool suppressForCallResultClaim =
-        calleeMayAliasArg &&
-        (ms ? (wasRecordCallResultInitOutermost ||
-               recordCallResultInitOutermostClassWithRecordField_)
-            : /* a function VALUE: the alias hazard is taken for every shape */
-              true);
+        calleeMayAliasArg && !resultIsAsked &&
+        (!ms || recordCallResultInitOutermostClassWithRecordField_);
     // A `ref` / `out` argument passes a LOCATION (§22.3, v0.375): nothing was
     // read from it, so no reference came with it — also where the location
     // is a slot whose read would take one (`readsStringSlot`). An `owned`
@@ -12563,7 +12553,7 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
             if (isObjectOrInterfaceTarget(pty)) continue;
             if (!isStringPinFormalType(pty)) continue;
         }
-        temps.push_back(args[ai]);
+        temps.push_back(stringArgTemp(args[ai], resultTy));
     }
     if (!temps.empty()) {
         // The cleanup block: the producer's own reference, dropped on the
@@ -12576,8 +12566,8 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
         auto* cleanupBB = llvm::BasicBlock::Create(
             llvm_, "argtmp.throw.cleanup", currentFn_);
         builder_.SetInsertPoint(cleanupBB);
-        for (llvm::Value* t : temps)
-            refs_->emitStringRelease(t);  // null-safe (§28.9)
+        for (const StringArgTemp& t : temps)
+            refs_->emitStringRelease(t.str);  // null-safe (§37.8)
         builder_.CreateBr(enclosingUnwind);
         if (savedInsert) builder_.SetInsertPoint(savedInsert);
         unwindTarget_ = cleanupBB;
@@ -14208,6 +14198,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // `releaseBorrowedStringArgPins` releases them.  The post-call release is
         // installed below after the `CreateCall`.
         std::vector<llvm::Value*> closureStringPins;
+        // fix #8101: the direct +1 producers among the arguments.
+        std::vector<StringArgTemp> closureStringTemps;
         // fix #9860 (§29.11, §28.3, v0.360): the slots of the §29.11 wrappers
         // minted at `owned` IEnumerable-family formals, discharged before the
         // call (see `wrapEnumerableArg`).
@@ -14326,7 +14318,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // call the caller must release. A retain+release leaves
                         // RC at 1 (1->2->1), so emit only the post-call release
                         // here (no retain: RC=1->0).
-                        closureStringPins.push_back(v);
+                        closureStringTemps.push_back(
+                            stringArgTemp(v, rt->funcReturn));
                     } else if (!isLit) {
                         // Retain+release for other cases (captured local, etc.):
                         // the retain extends the arg's lifetime across the call.
@@ -14898,7 +14891,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // now-redundant emitBorrowedStringArgPinsForClosure call (the arg loop
         // handles all string pin cases directly); allStringPins is just
         // closureStringPins now.
+        // fix #8101: the unwind edge drops the +1 producers with the pins.
         std::vector<llvm::Value*> allStringPins = closureStringPins;
+        for (const StringArgTemp& t : closureStringTemps)
+            allStringPins.push_back(t.str);
         llvm::BasicBlock* savedClArgUnwind = unwindTarget_;
         if (!allStringPins.empty())
             unwindTarget_ = stringPinArgUnwindCleanup(allStringPins);
@@ -14947,7 +14943,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // release-only (no retain), other cases get retain+release.
             // The throw path is handled by the `stringPinArgUnwindCleanup`
             // above, per §28.3's Exception-path discharge.
-            releaseBorrowedStringArgPins(allStringPins);
+            releaseBorrowedStringArgPins(closureStringPins);
+            giveBackStringArgTemps(closureStringTemps, &call, r, rt->funcReturn,
+                                   wasRecordCallResultInitOutermost);
         }
         return retTy->isVoidTy() ? nullptr : r;
     };
@@ -22399,9 +22397,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // `unwindTarget_` on top of the string-pin cleanup below, so the
     // propagating edge drops exactly the temporaries the normal-edge
     // release below drops.
-    const std::vector<llvm::Value*> argProducerReleaseTemps =
+    const std::vector<StringArgTemp> argProducerReleaseTemps =
         prepareCallArgProducerRelease(ms, /*fnType=*/nullptr, args, argExprs,
-                                      wasRecordCallResultInitOutermost,
                                       &savedSubst, &savedSemaTy);
 
     // fix #7538: the caller's owning-choice argument slots are zeroed HERE, at
@@ -22541,24 +22538,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // for static methods the args start at index 0.  We scan from argOffset
     // to args.size() and release any argument whose expression is a +1 producer.
     //
-    // fix #4322 (§9.7/§28.3/§28.9, v0.298): SKIP this release, call-wide,
-    // when `calleeReturnMayAliasStringArgUnretained(ctx_, ms)` — the SAME
-    // fact `StringEscapeWalker::walkCallArgs` uses to suppress a NAMED
-    // local's own scope-end release (fix #4254/#4265/#4280) — says the
-    // callee's return type may embed a plain string argument via a bare,
-    // unretained store (a Record/Choice return, or an InlineArray return of
-    // `string`/Record/Choice elements). Before this fix an UNBOUND
-    // temporary argument (no LocalDecl, so walkCallArgs' `isTargetIdent`
-    // gate never even considered it) had this release fire
-    // UNCONDITIONALLY: `Helper.Wrap(s: string): Str return new Str(s); end
-    // Wrap;` called as `var outer := Helper.Wrap("he"+"llo"+i.ToString());`
-    // freed the argument's allocation here while `outer.V` still aliased it
-    // (`buildRecordValue`'s positional fast path is a bare `CreateStore`,
-    // no `emitStringRetain`) — measured, `AddressSanitizer:
-    // heap-use-after-free`, issue #4322. This is call-wide like its sibling
-    // (a second, unrelated +1-producer argument to the same call ALSO loses
-    // its release — leaking instead of being reclaimed — the pre-existing
-    // leak-over-UAF safe default), not per-argument.
+    // fix #8101 (§9.7 / §37.8, v0.377): a record, choice or inline-array result
+    // may hold the argument without a reference of its own (`Wrap(s: string):
+    // Str => new Str(s)`; the positional store is a bare one). Then the
+    // argument's reference is not released here; see giveBackStringArgTemps.
     // fix #5301 (§14.1 / §28.3 *Bare-type-parameter returns* / §28.9, v0.313)
     // minted the COPY a bare-type-parameter return takes at a RUNTIME-MANAGED
     // substitution HERE, at the call, before the argument's own discharge
@@ -22583,41 +22566,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // fix #9992 (§28.3 *Exception-path discharge*, §28.9, v0.361): the
         // #429 argument-producer release. The SET was computed BEFORE the
         // call — `prepareCallArgProducerRelease` above carries #429's own
-        // gates unchanged (the #4322/#4342 call-wide suppression and #8307's
+        // gates (the #4300 suppression for a class result and #8307's
         // `Object`-formal suppression) — so the unwind-edge cleanup installed
         // there and this normal-edge release drop exactly the same values,
         // each exactly once (§28.3, §28.9).
-        //
-        // fix #4342 (§9.7 / §28.3 / §28.9, v0.298): the call-wide #4322
-        // suppression is sound ONLY when this call IS the initializer of a
-        // record-typed LocalDecl/LocalConstDecl in
-        // `recordCallResultReleaseEligible_` — captured at entry as
-        // `wasRecordCallResultInitOutermost` above. For every other shape
-        // (discarded `Helper.Wrap(...);` statement, inline
-        // `... + Helper.Wrap(...).V.Length` read, an argument passed to
-        // another call, etc.) nothing downstream claims the release, so
-        // suppressing it orphans the +1 producer argument's allocation:
-        // #4342 measured 20390 B / 1000 allocations at 500× loop
-        // amplification on the discarded shape — a regression from the
-        // pre-#4322 unconditional-release behaviour that reclaimed exactly
-        // that temporary. Restoring the unconditional release for those
-        // shapes is the safe default (leak-over-UAF): a UAF here would
-        // require the callee to alias the argument AND the discarded
-        // result to be read after the release — both true for
-        // `var outer := Helper.Wrap(s); outer.V.Length` (where the
-        // LocalDecl IS the init, the suppression stays armed, and the
-        // LocalDecl's scope-end `recordStringFields Disposal` reclaims
-        // the argument), and never true for the discarded/inline/arg
-        // shapes the flag distinguishes.
-        // fix #4300 (§9.7 / §28.3 / §28.9, v0.298): also suppress for
-        // Class-typed locals (var outer: Widget2) whose call-init or
-        // declare-then-assign result is in classCallResultWithRecordFieldEligible_.
-        // The suppression is sound because the Class's own vtable-driven
-        // disposal (emitOwnedFieldDisposals / emitRecordStringFieldReleases
-        // from the class disposer cascade) reclaims the +1 on the string
-        // argument at the class instance's disposal — the Class twin of
-        // recordStringFields for a record-typed local.
-        for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
+        giveBackStringArgTemps(argProducerReleaseTemps, &call, result,
+                               ctx_.exprType(call),
+                               wasRecordCallResultInitOutermost);
         // fix #9533 (§28.9 / §28.11 / §27.5, v0.360): the DICTIONARY-ENTRY
         // twin of the release above — the UNBOUND TEMPORARY's rebuilt Key.
         //
@@ -22739,7 +22694,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     //     (`Make.Str(i).Wrap().Tag.Length`) consumes it within the full
     //     expression: release at the K8 boundary, after every use;
     //   * any other shape keeps the pre-#7841 leak (leak over UAF, #4322).
-    // See `k8ExtStringRecvCalls_` (LlvmBackend_impl.hpp).
+    // See `k8ResultReadCalls_` (LlvmBackend_impl.hpp).
     if (!diverged_ && isExtensionMethod(ms) && !args.empty() &&
         args[0]->getType()->isPointerTy()) {
         if (auto* maR = dynamic_cast<const ast::MemberAccessExpr*>(
@@ -22771,7 +22726,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (!recvEscapes)
                     refs_->emitStringRelease(args[0]);
                 else if (recvMayAlias && !recvClaimedByLocal &&
-                         k8ExtStringRecvCalls_.count(&call) &&
+                         k8ResultReadCalls_.count(&call) &&
                          extStringRecvK8Eligible(ms))
                     deferExtStringReceiverReleaseToK8(args[0]);
             }
@@ -35080,18 +35035,6 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // resolve the member exactly as the `.` spelling does. Live for this
     // call's lowering only.
     IfaceBoundCallScope ifaceBoundCallScope(*this, &call);
-    // fix #10256 (§9.7 / §28.3 / §28.9, v0.361): the #4342 flag, captured at
-    // THIS call site's entry — exactly as `lowerCallDispatch` captures it
-    // (`wasRecordCallResultInitOutermost` there) — so the `?.` spelling's
-    // #429 argument-producer release reads ONE fact about "this call is the
-    // initializer of a record-typed local" and the two spellings agree.
-    //
-    // It is captured, NOT cleared: the `.` spelling clears it so that a
-    // NESTED call reached through the argument list is not seen as "the init"
-    // (and so releases its own producer arguments). Clearing it here would
-    // change that nested shape's behaviour, which is not this lane's to
-    // change; the capture keeps the `?.` spelling's own decision identical
-    // to the `.` spelling's for the SAME call.
     const bool wasRecordCallResultInitOutermost =
         recordCallResultInitOutermost_;
     // fix #8026 (§8.1 / §8.2 / §7.5 / #487, v0.350): the `?.` spelling of the
@@ -37488,9 +37431,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // `unwindTarget_ = clRel.savedUnwindTarget;` below restores the target
     // the closure cleanup replaced, exactly as the `.` spelling's own
     // `unwindTarget_ = clRel.savedUnwindTarget;` does.
-    const std::vector<llvm::Value*> argProducerReleaseTemps =
+    const std::vector<StringArgTemp> argProducerReleaseTemps =
         prepareCallArgProducerRelease(ms, /*fnType=*/nullptr, args, argExprs,
-                                      wasRecordCallResultInitOutermost,
                                       &savedNcSubst, &savedNcSemaTy);
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, v0.359): the `?.`
     // twin of the ordinary path's PLAIN move-only mark. This path has NO
@@ -37600,7 +37542,9 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // argument branched the current BB to `unwindBB_`, and the exception
     // edge is the unwind cleanup's job.
     if (!diverged_)
-        for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
+        giveBackStringArgTemps(argProducerReleaseTemps, &call, r,
+                               sema::methodReturnResolvedType(*ms, ctx_),
+                               wasRecordCallResultInitOutermost);
     subst_.unscopedWrite().llvmTypes = std::move(savedNcSubst);
     subst_.unscopedWrite().semaTypes = std::move(savedNcSemaTy);
     // fix #1302 / §22.3: the copy-OUT half of every accessor-mediated

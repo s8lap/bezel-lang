@@ -1720,6 +1720,19 @@ void bz_shared_event_source_free(void* src);
 // no-op. Non-atomic for now; becomes atomic when async lands.
 void bz_string_retain(void* s);
 void bz_string_release(void* s);
+// fix #8101 (§9.7 / §37.8): a string given to a call whose result is a record
+// value. `bz_string_ref_count` is the number of references before the call (0
+// for null and for a literal, which are not counted). After the call the
+// caller gives its reference back with `bz_string_release_after_call`:
+// `holders` is the number of components of the result that hold the string.
+// If the callee took fewer references than that (the rise of the count), the
+// caller's reference passes to the result; otherwise it is released.
+int64_t bz_string_ref_count(void* s);
+// `resultOwns` is 0 when nobody releases the strings of the result: then the
+// reference passes only when it was the only one before the call (a string that
+// somebody else holds is that holder's to keep alive).
+void bz_string_release_after_call(void* s, int64_t holders, int64_t before,
+                                  int64_t resultOwns);
 // fix #8592 (§28.9 / §28.11, v0.357): the string tombstones (see
 // bezel_runtime_refcounting.cpp). `bz_string_track_deaths` turns the tracking
 // of freed string addresses on (idempotent; emitted as a module constructor by

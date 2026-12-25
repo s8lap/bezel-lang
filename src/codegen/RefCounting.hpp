@@ -35,6 +35,14 @@ public:
     void emitStringRetain(llvm::Value* s) { emitCall("bz_string_retain", s); }
     void emitStringRelease(llvm::Value* s) { emitCall("bz_string_release", s); }
 
+    // A string given to a call whose result may hold it (§9.7): the count
+    // before the call, and the release after it, which passes the reference to
+    // the result when the callee took fewer than the `holders` (an i64)
+    // components of the result that hold the string.
+    llvm::Value* emitStringRefCount(llvm::Value* s);
+    void emitStringReleaseAfterCall(llvm::Value* s, llvm::Value* holders,
+                                    llvm::Value* before, bool resultOwns);
+
     // `c` is the closure cell. The last release also disposes its environment.
     void emitClosureRetain(llvm::Value* c) { emitCall("bz_closure_retain", c); }
     void emitClosureRelease(llvm::Value* c) { emitCall("bz_closure_release", c); }

@@ -23277,6 +23277,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
             LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     recordCallResultReleaseEligible_.clear();
+    scopeHeldArgCalls_.clear();
     recordDeclareThenAssignSite_.clear();
     classCallResultWithRecordFieldEligible_.clear();
     // fix #3436 (§21.1 / §9.7 / §28.9, v0.283): `const ast::Node*`, and the
@@ -23632,6 +23633,10 @@ void Emitter::collectRecordCallResultReleaseEligible(
                             for (const ComponentPlan::Component& c : plan.fields)
                                 if (c.nested && c.nested->shape != PlanShape::Scalar)
                                     choiceDependentInit.insert(v.init);
+                        } else {
+                            // fix #8101: not released, but its string
+                            // temporaries may live as long as it does.
+                            addCandidate(s, 4);
                         }
                         freshChoiceComponentAdmitted_ = false;
                     }
@@ -24454,7 +24459,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
         // The face takes references to the strings only. A source with a closure
         // to release keeps the conservative escape.
         if (auto k = candidateKind.find(ld);
-            k == candidateKind.end() || !(k->second & 2u))
+            k == candidateKind.end() || !(k->second & 6u))
             w.ownedSlotReturn =
                 owningReturns_->returnOf(recordCallResultReleaseEligibleFn_);
         // fix #2481 (consumer 2/3, #1747 record-call-result): OPT-IN the
@@ -24564,6 +24569,8 @@ void Emitter::collectRecordCallResultReleaseEligible(
             if ((kind & 1u) && !w.recordCopyEscape)
                 recordCallResultReleaseEligible_.insert(
                     static_cast<const void*>(ld));
+            if ((kind & 4u) && !w.recordCopyEscape)
+                scopeHeldArgCalls_.insert(localDeclInitView(ld).init);
             // fix-forward #8964: the closure release also needs the walk to
             // have seen no non-callee read of a closure-bearing component (see
             // StringEscapeWalker::closureComponentRead).
@@ -25514,6 +25521,13 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
                 bool fresh = isProvablyFreshRecordFactoryMethod(
                     cms, recTs, /*admitThisPassthrough=*/false,
                     /*admitFactoryParamPassthrough=*/false);
+                // fix #8101 (§9.7 / §37.8, v0.377): `return Wrap(a + b);`. The
+                // forwarded factory passes its string parameter through, and
+                // every string argument here is a temporary (or a literal)
+                // whose reference passes to the result
+                // (giveBackStringArgTemps): the result owns its strings.
+                if (!fresh && stringArgsPassToResult(fc->args))
+                    fresh = isProvablyFreshRecordFactoryMethod(cms, recTs);
                 --forwardDepth;
                 if (fresh) return true;
             }
@@ -25622,6 +25636,27 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
         return false;
     }
     return false;
+}
+
+
+// fix #8101 (§37.8): see the declaration.
+bool Emitter::stringArgsPassToResult(
+        const std::vector<ast::CallArgument>& args) const {
+    for (const ast::CallArgument& a : args) {
+        const ast::Expr* e = a.value.get();
+        const sema::TypeRef* t = e ? ctx_.exprType(*e) : nullptr;
+        if (!a.modifier.empty() || !t) return false;
+        const bool scalar = t->kind == sema::TypeRef::Kind::Primitive &&
+                            t->primitive != sema::PrimitiveType::String &&
+                            t->primitive != sema::PrimitiveType::Object;
+        if (!scalar && !dynamic_cast<const ast::StringLiteralExpr*>(e) &&
+            !dynamic_cast<const ast::VerbatimStringExpr*>(e) &&
+            !(isPlusOneStringProducer(e) &&
+              (dynamic_cast<const ast::BinaryExpr*>(e) ||
+               dynamic_cast<const ast::InterpolatedStringExpr*>(e))))
+            return false;
+    }
+    return true;
 }
 
 

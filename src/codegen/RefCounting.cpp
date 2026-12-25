@@ -17,6 +17,24 @@ llvm::Function* RefCounting::emitCall(const char* name, llvm::Value* v) {
     return fn;
 }
 
+llvm::Value* RefCounting::emitStringRefCount(llvm::Value* s) {
+    llvm::IRBuilder<>& b = ir_.builder;
+    return b.CreateCall(runtime_.declare("bz_string_ref_count", b.getInt64Ty(),
+                                         {b.getPtrTy()}),
+                        {s}, "argtmp.refs");
+}
+
+void RefCounting::emitStringReleaseAfterCall(llvm::Value* s,
+                                             llvm::Value* holders,
+                                             llvm::Value* before,
+                                             bool resultOwns) {
+    llvm::IRBuilder<>& b = ir_.builder;
+    llvm::Function* fn = runtime_.declare(
+        "bz_string_release_after_call", b.getVoidTy(),
+        {b.getPtrTy(), b.getInt64Ty(), b.getInt64Ty(), b.getInt64Ty()});
+    b.CreateCall(fn, {s, holders, before, b.getInt64(resultOwns)});
+}
+
 void RefCounting::emitRcRetain(llvm::Value* v, bool isStr) {
     if (isStr)
         emitStringRetain(v);

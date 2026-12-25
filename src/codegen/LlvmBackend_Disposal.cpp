@@ -6292,8 +6292,26 @@ ComponentPlan Emitter::buildComponentPlan(
     return p;
 }
 
+llvm::Value* Emitter::emitStringHolderCount(llvm::Value* agg,
+                                            const sema::TypeRef* ty,
+                                            llvm::Value* str) {
+    llvm::Type* llTy = ty ? lowerTypeRef(ty) : nullptr;
+    if (!agg || !str || agg->getType() != llTy) return nullptr;
+    const ComponentPlan plan = componentPlanOf(ty);
+    if (!plan.everyLeaf) return nullptr;
+    llvm::AllocaInst* slot = entryAlloca(llTy);
+    builder_.CreateStore(agg, slot);
+    llvm::AllocaInst* n = entryAlloca(builder_.getInt64Ty());
+    builder_.CreateStore(builder_.getInt64(0), n);
+    const LeafCount count{str, n};
+    emitPlanLeaves(slot, plan, RcKind::Aggregate, LeafOp::Count,
+                   LeafReach::Positions, &count);
+    return builder_.CreateLoad(builder_.getInt64Ty(), n, "agg.holders");
+}
+
 void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
-                             RcKind k, LeafOp op, LeafReach reach) {
+                             RcKind k, LeafOp op, LeafReach reach,
+                             const LeafCount* count) {
     const bool every = k == RcKind::Aggregate;
     if (!addr || (k != RcKind::String && k != RcKind::Closure && !every))
         return;
@@ -6319,7 +6337,7 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
         valuePlan.type = &valueTy;
         emitPlanLeaves(
             builder_.CreateStructGEP(carrier, addr, 1, "every.value.addr"),
-            valuePlan, k, op);
+            valuePlan, k, op, LeafReach::Positions, count);
         builder_.CreateBr(joinBB);
         builder_.SetInsertPoint(joinBB);
         return;
@@ -6328,6 +6346,17 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
     // loads, releases and nulls it.
     auto leaf = [&](llvm::Value* leafAddr, RcKind kind, const sema::TypeRef* t,
                     const std::string& valName) {
+        if (op == LeafOp::Count) {
+            if (kind != RcKind::String) return;
+            llvm::Value* same = builder_.CreateICmpEQ(
+                builder_.CreateLoad(ptrTy(), leafAddr, valName), count->str);
+            builder_.CreateStore(
+                builder_.CreateAdd(
+                    builder_.CreateLoad(builder_.getInt64Ty(), count->countSlot),
+                    builder_.CreateZExt(same, builder_.getInt64Ty())),
+                count->countSlot);
+            return;
+        }
         if (retain)
             refs_->emitRetainValue(builder_.CreateLoad(ptrTy(), leafAddr, valName),
                                    kind, t, fullExprLoc_);
@@ -6341,7 +6370,7 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
         if (c.leaf == RcKind::String || c.leaf == RcKind::Closure)
             leaf(slotAddr, c.leaf, c.type, "every.val");
         else if (const ComponentPlan* whole = c.whole())
-            emitPlanLeaves(slotAddr, *whole, k, op);
+            emitPlanLeaves(slotAddr, *whole, k, op, LeafReach::Positions, count);
     };
     switch (p.shape) {
     case PlanShape::Scalar:
@@ -6388,7 +6417,7 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
             if (!sub) continue;
             emitPlanLeaves(builder_.CreateStructGEP(st, addr, idxIt->second,
                                                     pre + sub),
-                           *n, k, op);
+                           *n, k, op, LeafReach::Positions, count);
         }
         return;
     }
@@ -6453,7 +6482,7 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
                         pre + (n->shape == PlanShape::Record
                                    ? ".nested.rec.addr"
                                    : ".nested.ch.addr")),
-                    *n, k, op);
+                    *n, k, op, LeafReach::Positions, count);
             }
             builder_.CreateBr(joinBB);
         }
@@ -6497,7 +6526,7 @@ void Emitter::emitPlanLeaves(llvm::Value* addr, const ComponentPlan& p,
                 (nested->shape != PlanShape::InlineArray &&
                  !nested->stringReach))
                 continue;
-            emitPlanLeaves(slotAddr, *nested, k, op);
+            emitPlanLeaves(slotAddr, *nested, k, op, LeafReach::Positions, count);
         }
         return;
     }
@@ -12622,9 +12651,11 @@ bool Emitter::registerStringSnapshotTempK8(llvm::Value* arr) {
 
 
 // fix #7841 (§26.7, §28.3 K8.1, §28.9, v0.355) — see the declaration of
-// `k8ExtStringRecvCalls_` in LlvmBackend_impl.hpp.
-const ast::Expr* Emitter::extStringRecvReadClaimTarget(
-        const ast::MemberAccessExpr& ma) {
+// `k8ResultReadCalls_` in LlvmBackend_impl.hpp.
+const ast::Expr* Emitter::resultReadClaimTarget(
+        const ast::MemberAccessExpr& ma, bool admitString) {
+    // fix #8101: the caller says when the outermost read may be a `string`: an
+    // operand of a built-in comparison, which keeps nothing of it.
     // The OUTERMOST read's value must be a non-nullable VALUE primitive
     // (`Length`, an `int` field): nothing it yields can carry the receiver
     // string past the full expression. A `string` read is NOT claimed: a
@@ -12634,7 +12665,7 @@ const ast::Expr* Emitter::extStringRecvReadClaimTarget(
     // re-embed it unretained.
     const sema::TypeRef* rt = ctx_.exprType(ma);
     if (!rt || rt->kind != sema::TypeRef::Kind::Primitive || rt->nullable ||
-        rt->primitive == sema::PrimitiveType::String ||
+        (rt->primitive == sema::PrimitiveType::String && !admitString) ||
         rt->primitive == sema::PrimitiveType::Object ||
         rt->primitive == sema::PrimitiveType::None)
         return nullptr;
@@ -12646,16 +12677,18 @@ const ast::Expr* Emitter::extStringRecvReadClaimTarget(
             return nullptr;
         const ast::Expr* tgt = cur->target.get();
         if (auto* inner = dynamic_cast<const ast::CallExpr*>(tgt)) {
-            auto* ms = dynamic_cast<sema::MethodSymbol*>(
-                ctx_.exprSymbol(*inner->callee));
-            return isExtensionMethod(ms) ? inner : nullptr;
+            // fix #8101: any call, not only one of an extension method. The
+            // consumers (the receiver of an extension call, the string
+            // arguments of a call with a record result) ask for the claim.
+            return inner;
         }
         cur = dynamic_cast<const ast::MemberAccessExpr*>(tgt);
         if (!cur) return nullptr;
     }
 }
 
-bool Emitter::deferExtStringReceiverReleaseToK8(llvm::Value* recvStr) {
+bool Emitter::deferExtStringReceiverReleaseToK8(llvm::Value* recvStr,
+                                                bool toScopeEnd) {
     if (!recvStr || !recvStr->getType()->isPointerTy()) return false;
     if (disposeStack_.empty() || emittingDisposerBody_ || !currentFn_)
         return false;
@@ -12671,6 +12704,7 @@ bool Emitter::deferExtStringReceiverReleaseToK8(llvm::Value* recvStr) {
     d.stringRelease = true;
     d.nullSlotAfterRelease = true;
     disposeStack_.back().push_back(d);
+    if (toScopeEnd) return true;
     K8RecvTemp t{slot, currentFn_};
     t.stringRelease = true;
     k8RecvTemps_.push_back(t);

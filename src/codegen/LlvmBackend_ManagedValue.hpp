@@ -28,12 +28,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <vector>
 
 namespace llvm {
 class AllocaInst;
 class Value;
 }  // namespace llvm
+
+namespace bezel::ast { struct Expr; }
 
 namespace bezel::sema {
 struct Symbol;
@@ -246,10 +249,41 @@ public:
 // nothing; an Assign releases what the slot held, after the store.
 enum class SlotWrite : std::uint8_t { Init, Assign };
 
-// The two operations on the managed leaves of an aggregate (design note 2.7,
-// step P0.3): the COPY retains every leaf; the RELEASE releases every leaf and
-// stores null into its slot.
-enum class LeafOp : std::uint8_t { Retain, Release };
+// The operations on the managed leaves of an aggregate (design note 2.7, step
+// P0.3): the COPY retains every leaf; the RELEASE releases every leaf and
+// stores null into its slot. COUNT (fix #8101) changes nothing: it counts the
+// string leaves that are a given string (`LeafCount`).
+enum class LeafOp : std::uint8_t { Retain, Release, Count };
+
+// What `LeafOp::Count` looks for, and the i64 slot it adds one to for each leaf
+// that is that string (the same reference, not equal text).
+struct LeafCount {
+    llvm::Value* str = nullptr;
+    llvm::Value* countSlot = nullptr;
+};
+
+// A string temporary given to a call (fix #8101), and the number of references
+// to it before the call; null when the result holds no string.
+struct StringArgTemp {
+    llvm::Value* str = nullptr;
+    llvm::Value* refs = nullptr;
+};
+
+// The calls whose result one expression or statement only reads or drops
+// (`Emitter::k8ResultReadCalls_`), claimed while it is lowered.
+struct ResultReadClaims {
+    explicit ResultReadClaims(std::set<const ast::Expr*>& all) : all(all) {}
+    ResultReadClaims(const ResultReadClaims&) = delete;
+    ResultReadClaims& operator=(const ResultReadClaims&) = delete;
+    ~ResultReadClaims() {
+        for (const ast::Expr* c : mine) all.erase(c);
+    }
+    void add(const ast::Expr* call) {
+        if (call && all.insert(call).second) mine.push_back(call);
+    }
+    std::set<const ast::Expr*>& all;
+    std::vector<const ast::Expr*> mine;
+};
 
 // Which leaves of ONE kind a walk of a component plan visits. (A walk of the
 // kind Aggregate visits every managed leaf; see `ComponentPlan::everyLeaf`.)

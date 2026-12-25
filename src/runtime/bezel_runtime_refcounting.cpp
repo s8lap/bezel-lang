@@ -170,6 +170,23 @@ extern "C" void bz_string_release(void* s) {
     free(s);
 }
 
+// fix #8101 (§9.7 / §37.8, v0.377): see bezel_runtime.h.
+extern "C" int64_t bz_string_ref_count(void* s) {
+    if (!s) return 0;
+    const int64_t rc = __atomic_load_n(
+        (int64_t*)((uint8_t*)s + BZ_STRING_RC_OFFSET), __ATOMIC_ACQUIRE);
+    return rc == BZ_STRING_RC_SENTINEL ? 0 : rc;
+}
+
+extern "C" void bz_string_release_after_call(void* s, int64_t holders,
+                                             int64_t before,
+                                             int64_t resultOwns) {
+    if (holders > 0 && holders > bz_string_ref_count(s) - before &&
+        (resultOwns || before <= 1))
+        return;
+    bz_string_release(s);
+}
+
 // ---------------------------------------------------------------------------
 // fix #8592 (§28.9 / §28.11 *The element slot policy*, v0.357): TOMBSTONES.
 //

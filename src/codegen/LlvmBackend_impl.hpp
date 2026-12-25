@@ -567,12 +567,9 @@ inline TryOutString builtinTryOutString(const ast::Expr* callee, std::size_t i,
 // documented contract (`isFreshRecordConstructionOfExactType`'s comment
 // below: "widening is sound only paired with the caller-side
 // calleeReturnMayAliasArgUnretained suppression ... which is call-wide, not
-// context-specific"). A call with a SECOND, unrelated +1-producer argument
-// that the callee does NOT embed also has its release suppressed — the
-// pre-existing leak-over-UAF safe default (fix #4280's own comment), not a
-// new one; `record_factory_unbound_temporary_argument_uaf_4322_test.cpp`'s
-// `unrelated_second_argument_no_longer_uaf_but_leaks_call_wide` row pins
-// this (measured: 19890 B / 1000 allocations, a floor per LANE_RULES §30).
+// context-specific"). Since #8101 that holds for NAMED locals and for class
+// results only: a string temporary is released, or passed to the result, by
+// what the result itself holds (`Emitter::giveBackStringArgTemps`).
 // fix #5300 / #5301 (§14.1 / §28.3 *Bare-type-parameter returns* / §28.9,
 // v0.313): does `ms` DECLARE a return type that is a bare type parameter in
 // scope at its own declaration — the §28.3 bare-type-parameter RETURN
@@ -6620,7 +6617,14 @@ private:
     // components, a by-value argument, a return) is a bit copy that does not
     // call it; design note 2.7 gives all of them one rule in a later step.
     void emitPlanLeaves(llvm::Value* addr, const ComponentPlan& plan, RcKind k,
-                        LeafOp op, LeafReach reach = LeafReach::Positions);
+                        LeafOp op, LeafReach reach = LeafReach::Positions,
+                        const LeafCount* count = nullptr);
+    // fix #8101 (§9.7, §37.8): how many components of the aggregate VALUE
+    // `agg` of type `ty` hold the string `str`? An i64, or null when a value
+    // of that type holds no string. Only addresses are compared.
+    llvm::Value* emitStringHolderCount(llvm::Value* agg,
+                                       const sema::TypeRef* ty,
+                                       llvm::Value* str);
     // Emission-time state, keyed by `CleanupHandle::id` (0 is never used).
     CleanupLedger cleanupLedger_;
     std::unordered_map<const llvm::AllocaInst*, CleanupHandle> cleanupBySlot_;
@@ -13220,12 +13224,6 @@ private:
     // edge drops after the call. The returned vector is that SET: the caller
     // releases it on the normal-return edge.
     //
-    // `wasRecordCallResultInitOutermost` is the #4342 flag, captured at the
-    // call site's ENTRY (the `.` spelling captures and clears it there; the
-    // `?.` spelling passes the value it read at its own entry). It is read
-    // only for the METHOD callee: the function-VALUE callee's alias
-    // suppression is armed for EVERY shape (see the definition).
-    //
     // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
     // 1, v0.361): `callerSubst` / `callerSemaTy` are the CALLER's
     // substitution — the one the argument expressions were written and
@@ -13238,11 +13236,29 @@ private:
     // formals keep the active (callee) maps. Null (the function-value callee,
     // whose call site installs nothing) means "the active maps are the
     // caller's".
-    std::vector<llvm::Value*> prepareCallArgProducerRelease(
+    //
+    // fix #8101 (§9.7, §37.8, v0.377): a result that is a RECORD VALUE (or a
+    // choice, or an inline array) may hold the string it was given, and
+    // whether it does is known only after the call: the callee may be virtual,
+    // an interface member, imported or a function value. So the count before
+    // the call is kept beside the temporary, and `giveBackStringArgTemps`
+    // decides on the result itself. That replaces the #4322/#4342 suppression
+    // for such a result; it stays for a CLASS result, which cannot be looked
+    // into.
+    StringArgTemp stringArgTemp(llvm::Value* str, const sema::TypeRef* resultTy);
+    // The normal-edge end of the temporaries of `call`, whose result `result`
+    // has the type `resultTy` under the ACTIVE substitution. A temporary that
+    // more components of the result hold than the callee took references for is
+    // not released: the reference passes to the result. When `call`'s result is only read inside
+    // the full expression (`k8ResultReadCalls_`), the temporary lives to the
+    // K8 boundary instead.
+    void giveBackStringArgTemps(const std::vector<StringArgTemp>& temps,
+                                const ast::Expr* call, llvm::Value* result,
+                                const sema::TypeRef* resultTy, bool resultOwns);
+    std::vector<StringArgTemp> prepareCallArgProducerRelease(
         sema::MethodSymbol* ms, const sema::TypeRef* fnType,
         const std::vector<llvm::Value*>& args,
         const std::vector<const ast::Expr*>& argExprs,
-        bool wasRecordCallResultInitOutermost,
         const std::unordered_map<std::string_view, llvm::Type*>* callerSubst =
             nullptr,
         const std::unordered_map<std::string_view, const sema::TypeRef*>*
@@ -14682,6 +14698,11 @@ private:
     // walker over-approximates and the eligibility is intentionally narrow.
     std::unordered_set<const void*> recordCallResultReleaseEligible_;
     llvm::Function* recordCallResultReleaseEligibleFn_ = nullptr;
+    // fix #8101 (§9.7, §37.8): the initializer calls of the locals that the same
+    // walk proved never to escape, but whose callee is not a provably fresh
+    // factory: the local releases nothing, so a string temporary passed to the
+    // call lives to the end of the local's scope. Of the same function.
+    std::unordered_set<const ast::Expr*> scopeHeldArgCalls_;
 
     // fix #8964 (§9.7 / §28.9 / §28.3, v0.359): the CLOSURE twin of
     // `recordCallResultReleaseEligible_` / `recordCallResultReleaseEligibleFn_`
@@ -15186,6 +15207,12 @@ private:
         const sema::MethodSymbol* ms, const sema::TypeSymbol* recTs,
         bool admitThisPassthrough = false,
         bool admitFactoryParamPassthrough = true) const;
+    // fix #8101 (§37.8): does every string argument come with a reference that
+    // passes to the result of the call (a +1 temporary, or a literal, which is
+    // not counted)? An argument that is neither a string nor a scalar answers
+    // false.
+    bool stringArgsPassToResult(const std::vector<ast::CallArgument>& args)
+        const;
 
     // fix #2428 / §9.8 / §28.9 / §35.4, generalized by fix #2448 / §9.7: is
     // `call` a call to SOME type's own SYNTHESIZED `Deserialize` factory?
@@ -22688,18 +22715,21 @@ private:
     // The CLAIM is made in `lowerExpr` on the member-access node, before its
     // target call is lowered, and erased right after — the same adjacent
     // claim/consume discipline as `freshVtablelessBuiltinRoots_`.
-    std::set<const ast::Expr*> k8ExtStringRecvCalls_;
+    std::set<const ast::Expr*> k8ResultReadCalls_;
     // The claim predicate above: if `ma` is a field/property read typed a
-    // non-nullable VALUE primitive (not `string` / `Object`) reached through
-    // field/property reads from a call sema bound to a user extension
-    // method, that call; otherwise null.
-    const ast::Expr* extStringRecvReadClaimTarget(
-        const ast::MemberAccessExpr& ma);
+    // non-nullable VALUE primitive (not `Object`; `string` only when
+    // `admitString`) reached through field/property reads from a call, that
+    // call; otherwise null. fix #8101: a string temporary passed as an argument
+    // of a call with a record result asks for the claim too.
+    const ast::Expr* resultReadClaimTarget(const ast::MemberAccessExpr& ma,
+                                           bool admitString);
     // Park `recvStr` in a fresh slot released at the next K8 boundary (normal
     // edge) and, via a `stringRelease` disposeStack_ entry, on the exception
     // edge. Returns false (the caller then emits nothing: a leak) when no
-    // scope or function is available.
-    bool deferExtStringReceiverReleaseToK8(llvm::Value* recvStr);
+    // scope or function is available. `toScopeEnd`: the slot is released by the
+    // scope's own walk alone, not at the K8 boundary.
+    bool deferExtStringReceiverReleaseToK8(llvm::Value* recvStr,
+                                           bool toScopeEnd = false);
 
     // The eligibility predicate for the queue above. NON-NULLABLE `string`
     // only: a non-nullable `string` method return is minted `+1` BY THE CALLEE

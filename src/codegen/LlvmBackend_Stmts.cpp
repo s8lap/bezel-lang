@@ -7077,6 +7077,10 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
         // #9543 (§37.8, v0.375): a bare call reads its result and drops it.
         LentArrayOperand lentOperand(*this, es->expr.get());
+        // fix #8101: a string temporary the dropped result may hold ends with
+        // the statement.
+        ResultReadClaims droppedResult(k8ResultReadCalls_);
+        droppedResult.add(dynamic_cast<const ast::CallExpr*>(es->expr.get()));
         // #9543 lane C (§28.9 / §21.9, v0.361): a bare call of a minting
         // method (fnvalMintMethods_) drops the reference its value carries.
         if (es->expr && isDynFnvalMintCall(es->expr.get())) {
@@ -7430,6 +7434,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // #9543 (§37.8, §17.13, v0.375): a discard only reads its operand; an
         // inline array of strings gives its references back.
         LentArrayOperand lentOperand(*this, ds->value.get());
+        ResultReadClaims droppedResult(k8ResultReadCalls_);  // fix #8101: as above
+        droppedResult.add(dynamic_cast<const ast::CallExpr*>(ds->value.get()));
         // #9543 lane C (§28.9 / §17.13, v0.361): `_ := M(…)` over a minting
         // method drops the reference the value carries.
         if (ds->value && !ds->discardOutOwnedVar &&
