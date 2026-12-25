@@ -700,6 +700,60 @@ llvm::Value* Emitter::enumConstantByName(const sema::TypeSymbol* enumTy,
 }
 
 
+// fix #11459 (§17.14 / §5.1 / §6.2, v0.377): carry a const's value to the
+// const's DECLARED type.
+//
+// A const's value is the value of its INITIALIZER, at the declared type:
+// §17.14 ("a constant expression is evaluated at compile time under the same
+// semantics the expression has at run time"), and §5.1's implicit conversion
+// carries the initializer's value to the declared type. The old path
+// converted only a CONSTANT integer source, and it read the source as SIGNED
+// always; a value that lowers to an INSTRUCTION was left at the
+// initializer's width.
+//
+// The second defect was the sharpest: a checked `+` lowers to
+// `sadd_with_overflow`, whose result is NOT a constant, so `const X: int :=
+// -7; const R: long := X + 2;` left an `i32` where an `i64` was expected —
+// and the consumers disagreed: the interpolation and the `Console.WriteLine`
+// argument read the zero-extended 32-bit pattern (4294967291), while the
+// `long` local's initializer and the constant's arithmetic read the correct
+// -5. ONE constant, TWO values.
+//
+// The SOURCE's signedness decides the widening, and it is the INITIALIZER's
+// signedness: an `int` source sign-extends (SExt), a `uint` source
+// zero-extends (ZExt) — `const X: uint := 4294967295u; const R: long := X;`
+// answered -1, because the old path read every source as signed.
+//
+// A FREE FUNCTION, not an `Emitter` member: the conversion needs the
+// function body's IRBuilder and nothing else of the Emitter's state (the
+// `int` → `float`/`double`/`decimal` widenings are `coerceNumericToType`'s,
+// the compiler's ONE numeric widening, and stay on the member path). A new
+// `Emitter` member would rebuild every codegen file, so `scripts/
+// check_emitter_member_count.py` refuses it (the ratchet).
+static llvm::Value* convertConstIntToType(llvm::Value* v,
+                                           llvm::Type* wantTy,
+                                           llvm::Type* gotTy,
+                                           bool srcUnsigned,
+                                           llvm::IRBuilder<>& builder) {
+    if (!v || !wantTy || !gotTy || wantTy == gotTy) return v;
+    // integer → integer: the declared type's range check (§5.1's constant
+    // narrowing, §22.12) has already admitted the value, so the truncation
+    // to a narrower width is exact.
+    const unsigned wantBits = wantTy->getIntegerBitWidth();
+    const unsigned gotBits = gotTy->getIntegerBitWidth();
+    if (wantBits == gotBits) return v;   // the bit pattern is the value
+    if (wantBits < gotBits)
+        return builder.CreateTrunc(v, wantTy, "const.trunc");
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+        llvm::APInt bits = ci->getValue();
+        bits = srcUnsigned ? bits.zext(wantBits) : bits.sext(wantBits);
+        return llvm::ConstantInt::get(wantTy, bits);
+    }
+    return srcUnsigned ? builder.CreateZExt(v, wantTy, "const.zext")
+                        : builder.CreateSExt(v, wantTy, "const.sext");
+}
+
+
 llvm::Value* Emitter::constMemberValue(const ast::Expr& e) {
     auto* cs = dynamic_cast<sema::ConstMemberSymbol*>(ctx_.exprSymbol(e));
     if (!cs) return nullptr;
@@ -733,29 +787,37 @@ llvm::Value* Emitter::constMemberValue(const ast::Expr& e) {
         // value) must be performed HERE, sign-aware. Without this, the `i32
         // -40` reaches an `i64` consumer and reads 4294967256 — LLVM global
         // init coercion / a later CreateZExt widens unsigned, so the negative
-        // sign is dropped. Sext the source (always signed — the literal's
-        // natural type is `int`) to the const's declared width. The
-        // unsigned-target case (-40 → ulong) is rejected by sema because
-        // -40 does not fit ulong's range, so we never reach here for it.
+        // sign is dropped.
+        //
+        // fix #11459 (§17.14 / §5.1 / §6.2, v0.377): the conversion is
+        // performed for EVERY source, not only for a constant integer, and
+        // it reads the source's SIGNEDNESS from the initializer's own type
+        // (an `int` source sign-extends, a `uint` source zero-extends) —
+        // see convertConstIntToType above. The old path converted a
+        // constant integer source as SIGNED always, and left a value that
+        // lowers to an instruction at the initializer's width, so a `long`
+        // const whose initializer is an `int` expression answered two
+        // different values.
         const sema::TypeRef* ct = ctx_.exprType(e);
         if (ct && ct->kind == sema::TypeRef::Kind::Primitive) {
             llvm::Type* wantTy = lowerPrimitive(ct->primitive);
             llvm::Type* gotTy = v->getType();
-            if (wantTy != gotTy && wantTy->isIntegerTy() &&
-                gotTy->isIntegerTy() &&
-                wantTy->getIntegerBitWidth() >
-                    gotTy->getIntegerBitWidth()) {
-                if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-                    // Re-materialize the integer at the target type, preserving
-                    // the SIGN of the source: getSExtValue reads the source as
-                    // signed (so the high bit is treated as sign), and
-                    // ConstantInt::getSigned builds a target-width signed
-                    // constant of the same value. This is exactly a sext for
-                    // a compile-time-constant source.
-                    v = llvm::ConstantInt::getSigned(
-                        llvm::cast<llvm::IntegerType>(wantTy),
-                        ci->getSExtValue());
-                }
+            if (wantTy != gotTy) {
+                // The initializer's own type is the SOURCE type; its
+                // signedness is the source's.
+                const sema::TypeRef* it = ctx_.exprType(*cd->value);
+                const bool srcUnsigned =
+                    it && it->kind == sema::TypeRef::Kind::Primitive &&
+                    isUnsignedPrim(it->primitive);
+                if (wantTy->isIntegerTy() && gotTy->isIntegerTy())
+                    v = convertConstIntToType(v, wantTy, gotTy, srcUnsigned,
+                                              builder_);
+                else
+                    // integer → `float`/`double` (§5.1's implicit widening),
+                    // `float` → `double`, integer → `decimal` (§5.1, #746) —
+                    // the established §5.1 conversions, shared with every
+                    // other widening site.
+                    v = coerceNumericToType(v, wantTy, srcUnsigned);
             }
         }
         return v;
