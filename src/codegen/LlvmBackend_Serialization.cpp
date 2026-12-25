@@ -433,9 +433,26 @@ void Emitter::emitRecordSerialize(const TypeSymbol* ts,
     // import), so this selects by identity rather than by the index-lockstep the
     // AST walk used — which silently mispaired a combined-form record, since
     // SymbolCollection appends the positional fields AFTER the body members.
+    //
+    // fix #8080 / #8154 (§9.8, v0.377): for a BODY record the serialized
+    // components are the record's COMPONENTS — the auto-properties — and an
+    // EXPLICIT field is not one of them. §9.8, verbatim: "The serialized
+    // components are the auto-properties in declaration order", and (the
+    // sentence that admits an `equality skip` explicit field): "explicit
+    // fields were never serialized components".
+    //
+    // THE DEFECT. The body case answered `true` for every storage member, so
+    // the explicit field was written: a body record with `Lo`, `Hi` and a
+    // skipped `_cachedLen` serialized as `{"Lo":1,"Hi":5,"_cachedLen":4}` — a
+    // third member a strict reader does not expect, and the enclosing
+    // object's `EndObject` then reports it as a trailing comma.
+    //
+    // The list is ONE list with the generated `ToString`'s (fix #11381:
+    // `symbol_queries::isRecordComponent`), so the two packages cannot
+    // disagree about which members a record has.
     const bool positional = ts->hasPositionalFields;
     auto isSerializedComponent = [&](const sema::Symbol* m) {
-        if (!positional) return true;
+        if (!positional) return symbol_queries::isRecordComponent(m);
         const auto* fs = dynamic_cast<const sema::FieldSymbol*>(m);
         return fs && fs->posParam != nullptr;
     };
@@ -1074,11 +1091,18 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     // what the AST walk did too (its component list came from
     // `positionalFields` alone); expressing it as `isSkip` is what keeps the
     // 1:1 alignment the loops below require.
+    //
+    // fix #8080 / #8154 (§9.8, v0.377): the READ side of the writer's
+    // change — the body case's predicate is the SAME list the writer reads
+    // (`symbol_queries::isRecordComponent`), so an explicit field is neither
+    // written nor expected: the reader's field count matches the writer's.
     const bool positional = ts->hasPositionalFields;
     unsigned si = 0;
     for (const sema::Symbol* sym : storage) {
         const auto* fs = dynamic_cast<const sema::FieldSymbol*>(sym);
-        const bool isComponent = !positional || (fs && fs->posParam != nullptr);
+        const bool isComponent =
+            !positional ? symbol_queries::isRecordComponent(sym)
+                        : (fs && fs->posParam != nullptr);
         const auto clause = sema::serializedComponentClause(sym);
         Component comp;
         comp.storageIdx = si;
