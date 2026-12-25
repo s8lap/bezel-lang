@@ -5537,6 +5537,14 @@ const char* kIndexerBaseRefusalMessage =
     "the literal to a typed local first (`var xs: Array<int> := [...];` "
     "then `xs[0]`) (§15.4)";
 
+// #11319's message.
+const char* kEqualityOperandRefusalMessage =
+    "collection literal has no determinable target type as an operand of `=` or "
+    "`<>` — no applicable operator overload and no `Equals` of the other "
+    "operand supplies one, so this is the spec's \"cannot infer target type\" "
+    "error; bind the literal to a typed local first (`var ys: Array<int> := "
+    "[...];` then `x = ys`) (§15.4)";
+
 void reportCollectionLiteralNoTargetType(SemaContext& ctx,
                                          const ast::Expr* expr,
                                          const char* message) {
@@ -12955,6 +12963,9 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
     // through any other route is untouched.
     sema::TypeRef thisRefStorage;
     auto staticTypeOf = [&](const ast::Expr* operand) -> const sema::TypeRef* {
+        // §15.4: no standalone type (one may be recorded by an earlier visit).
+        if (dynamic_cast<const ast::CollectionLiteralExpr*>(operand))
+            return nullptr;
         if (const sema::TypeRef* t = operand ? ctx_.exprType(*operand) : nullptr) {
             // §7.11 (v0.340): "an operand that §7.4 has narrowed non-null is a
             // non-nullable operand and the ordinary operator applies to it
@@ -13026,7 +13037,9 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
     // (unifyReturnAgainstTarget checks consistency), so the operator does not apply.
     // Non-generic operators (empty genericParams) and consistent instantiations are
     // unaffected.
-    auto genericArgsConsistent = [&](MethodSymbol* m) -> bool {
+    auto solveTypeArgs =
+        [&](MethodSymbol* m,
+            std::unordered_map<std::string_view, TypeRef*>& solved) -> bool {
         if (!m->parent || m->parent->genericParams.empty()) return true;
         std::unordered_set<std::string_view> paramNames;
         for (Symbol* gp : m->parent->genericParams)
@@ -13037,7 +13050,6 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
             return ps->declType ? ctx_.resolvedType(*ps->declType)
                                 : ps->resolvedDeclType;
         };
-        std::unordered_map<std::string_view, TypeRef*> solved;
         TypeRef* p0 = declTypeOf(m->params[0]);
         TypeRef* p1 = declTypeOf(m->params[1]);
         TypeRef* a0 =
@@ -13050,6 +13062,10 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
             return false;
         return true;
     };
+    auto genericArgsConsistent = [&](MethodSymbol* m) -> bool {
+        std::unordered_map<std::string_view, TypeRef*> solved;
+        return solveTypeArgs(m, solved);
+    };
     // fix #5110 (§22.6 / §25.2, v0.313): rank the applicable overloads on each
     // operand type by §22.6's "unambiguously better" relation. Per position a
     // candidate is Exact (the operand's static type IS the parameter type) or
@@ -13061,12 +13077,24 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
     // compile error". The previous two-pass search (#5063) treated widening as
     // if it were exact, so `v + 100` against `+(V, short)` and `+(V, long)`
     // silently picked `long` instead of reporting the §22.6 Example 2 tie.
-    enum class Quality { Inapplicable, Exact, Converting };
+    // `Unranked` is applicable and neither better nor worse than another
+    // candidate (`CellGrade::Unknown` of a collection literal).
+    enum class Quality { Inapplicable, Unranked, Converting, Exact };
     auto paramTypeOf = [&](Symbol* paramSym) -> TypeRef* {
         auto* ps = dynamic_cast<ParameterSymbol*>(paramSym);
         if (!ps) return nullptr;
         return ps->declType ? ctx_.resolvedType(*ps->declType)
                             : ps->resolvedDeclType;
+    };
+    // fix #11319 (§15.4, §25, §14.5, v0.377): an operator is a `public static`
+    // method, so its parameter is "the parameter type of a method call" that
+    // types a collection-literal operand: "A collection literal there is typed
+    // against its substituted parameter type".
+    auto literalTarget = [&](MethodSymbol* m, std::size_t pos) -> TypeRef* {
+        TypeRef* pt = paramTypeOf(m->params[pos]);
+        std::unordered_map<std::string_view, TypeRef*> solved;
+        if (!pt || !solveTypeArgs(m, solved) || solved.empty()) return pt;
+        return substituteReturnType(pt, solved);
     };
     // Classifies one position WITHOUT side effects: constant narrowing is
     // probed via narrowIntConstantToTarget (which re-types the operand on
@@ -13075,6 +13103,18 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
     // narrowing is re-applied once, below.
     auto quality = [&](const ast::Expr* operand, MethodSymbol* m,
                        std::size_t pos) -> Quality {
+        // fix #11319: a literal operand is graded by the grader of a literal
+        // argument (§22.6 *Collection-literal arguments*, v0.377).
+        if (dynamic_cast<const ast::CollectionLiteralExpr*>(operand)) {
+            switch (gradeArgumentCell(operand, nullptr, literalTarget(m, pos),
+                                      /*isRefOut=*/false,
+                                      /*isGenericCandidate=*/false)) {
+                case CellGrade::Exact: return Quality::Exact;
+                case CellGrade::Convert: return Quality::Converting;
+                case CellGrade::Unknown: return Quality::Unranked;
+                case CellGrade::NotApplicable: return Quality::Inapplicable;
+            }
+        }
         Symbol* paramSym = m->params[pos];
         TypeRef* pt = paramTypeOf(paramSym);
         TypeRef* at = const_cast<TypeRef*>(staticTypeOf(operand));
@@ -13156,10 +13196,12 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
         MethodSymbol* m;
         bool exact0;
         bool exact1;
+        bool unranked;
     };
     // §22.6: `a` is unambiguously better than `b` when it is better-or-equal
     // at every position and strictly better (exact where `b` converts) at one.
     auto better = [](const Ranked& a, const Ranked& b) -> bool {
+        if (a.unranked || b.unranked) return false;
         bool geq = (a.exact0 || !b.exact0) && (a.exact1 || !b.exact1);
         bool strict = (a.exact0 && !b.exact0) || (a.exact1 && !b.exact1);
         return geq && strict;
@@ -13176,7 +13218,8 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
             if (q0 == Quality::Inapplicable) continue;
             Quality q1 = quality(be.right.get(), m, 1);
             if (q1 == Quality::Inapplicable) continue;
-            app.push_back({m, q0 == Quality::Exact, q1 == Quality::Exact});
+            app.push_back({m, q0 == Quality::Exact, q1 == Quality::Exact,
+                           q0 == Quality::Unranked || q1 == Quality::Unranked});
         }
         for (const Ranked& c : app) {
             bool best = true;
@@ -13207,9 +13250,14 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
             Severity::Error, be.span.begin,
             "ambiguous operator `" + std::string(be.op) + "`: no applicable "
             "overload is unambiguously better (candidates: " + candidates +
-            ") — every candidate needs an implicit conversion where no other "
-            "is exact; add an explicit cast to an operand so exactly one "
-            "candidate matches exactly (§22.6)");
+            (dynamic_cast<const ast::CollectionLiteralExpr*>(be.left.get()) ||
+                     dynamic_cast<const ast::CollectionLiteralExpr*>(
+                         be.right.get())
+                 ? ") — bind the collection literal to a local of the intended "
+                   "type and use the local (§22.6)"
+                 : ") — every candidate needs an implicit conversion where no "
+                   "other is exact; add an explicit cast to an operand so "
+                   "exactly one candidate matches exactly (§22.6)"));
     };
     bool ambLeft = false, ambRight = false;
     MethodSymbol* fromLeft = resolveOn(be.left.get(), ambLeft);
@@ -13255,6 +13303,14 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
                 pt->primitive != at->primitive &&
                 !primitiveWidens(at->primitive, pt->primitive))
                 narrowIntConstantToTarget(ops[i], at, pt);
+            // fix #11319: the literal takes the parameter's type, which codegen
+            // builds it at, and its elements pass a literal argument's check.
+            if (auto* cl =
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(ops[i])) {
+                TypeRef* target = literalTarget(chosen, i);
+                ctx_.setExprType(cl, target);
+                checkCollectionLiteralElementAssignability(*cl, target);
+            }
         }
     }
     return chosen;
@@ -14027,6 +14083,48 @@ InContainsResult lookupInOperatorContains(const SemaContext& ctx,
 
 }  // namespace
 
+// fix #11319 (§15.4, §8.4, v0.377): whether `other = [...]` may give the literal
+// a target type when no operator overload applies. §8.4: "`a = b` invokes
+// `a.Equals(b)`", so only an `Equals` with a parameter that a literal can have as
+// its target does. An operand whose `Equals` this check does not know (a type
+// parameter, an interface) or whose type is missing is not refused.
+bool ExprTC::equalityMayTypeLiteral(const ast::Expr* other) {
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(other) ||
+        dynamic_cast<const ast::NullLiteralExpr*>(other))
+        return false;
+    const TypeRef* t = ctx_.exprType(*other);
+    TypeSymbol* ts = memberTargetType(other);
+    if (!ts) {
+        if (!t || t->kind == TypeRef::Kind::Error) return true;
+        return t->kind == TypeRef::Kind::Named &&
+               (t->isResolvedTypeParam() || isInScopeTypeParam(t->headName()) ||
+                t->headName() == "IEquatable");
+    }
+    if (ts->kind == ast::TypeDeclKind::Interface) return true;
+    std::vector<TypeSymbol*> chain{ts};
+    std::vector<Symbol*> members;
+    for (std::size_t i = 0; i < chain.size() && i < 64; ++i) {
+        members.insert(members.end(), chain[i]->members.begin(),
+                       chain[i]->members.end());
+        for (TypeSymbol* b : chain[i]->baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Class) chain.push_back(b);
+    }
+    for (Symbol* m : members) {
+        auto* ms = dynamic_cast<MethodSymbol*>(m);
+        if (!ms || ms->name != "Equals" || ms->params.size() != 1) continue;
+        auto* ps = dynamic_cast<ParameterSymbol*>(ms->params[0]);
+        const TypeRef* pt = !ps ? nullptr
+                            : ps->declType ? ctx_.resolvedType(*ps->declType)
+                                           : ps->resolvedDeclType;
+        if (!pt || pt->kind == TypeRef::Kind::InlineArray ||
+            pt->isResolvedTypeParam() ||
+            isCollectionLiteralAdmissibleTarget(pt, /*isDict=*/false) ||
+            isCollectionLiteralAdmissibleTarget(pt, /*isDict=*/true))
+            return true;
+    }
+    return false;
+}
+
 // fix #11361 (§15.4 / §15.1.2, v0.377): bind a COLLECTION LITERAL that is an
 // operand of `=` / `<>` to the OTHER operand's type.
 //
@@ -14059,9 +14157,10 @@ InContainsResult lookupInOperatorContains(const SemaContext& ctx,
 // no ownership discharge (a heap-collection target would need the K8
 // temporary machinery — a fresh owned collection at a comparison position is a
 // different question, and this lane does not decide it). A literal against
-// any other target keeps today's shape (untyped, and refused by the positions
-// that have no target type at all).
-void ExprTC::bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be) {
+// any other operand stays untyped, and is refused where that operand supplies
+// no target type (#11319, `equalityMayTypeLiteral`).
+void ExprTC::bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be,
+                                                  bool operatorDiagnosed) {
     const ast::CollectionLiteralExpr* lit = nullptr;
     const ast::Expr* other = nullptr;
     if (auto* cl =
@@ -14075,12 +14174,14 @@ void ExprTC::bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be) {
         other = be.left.get();
     }
     if (!lit || !other) return;
-    // BOTH operands literals → no target type is determinable (§15.4's
-    // "cannot infer target type" error); the literal stays untyped.
-    if (dynamic_cast<const ast::CollectionLiteralExpr*>(other)) return;
     TypeRef* target = ctx_.exprType(*other);
-    if (!target) return;
-    if (target->kind != TypeRef::Kind::InlineArray) return;
+    if (dynamic_cast<const ast::CollectionLiteralExpr*>(other) || !target ||
+        target->kind != TypeRef::Kind::InlineArray) {
+        if (!operatorDiagnosed && !equalityMayTypeLiteral(other))
+            reportCollectionLiteralNoTargetType(ctx_, lit,
+                                                kEqualityOperandRefusalMessage);
+        return;
+    }
     // §15.1 (v0.377), verbatim: "No nullable inline-array types. Inline arrays
     // themselves do not have a nullable form: `([3]int)?` is not admitted."
     //
@@ -14108,10 +14209,14 @@ void ExprTC::bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be) {
 void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                              bool& stringArithRuleReached) {
     const auto& op = be.op;
+    bool operatorDiagnosed = false;  // an ambiguity is reported once (#11319)
     // §25: a user-defined operator overload takes precedence over the
     // built-in result-type rules; the expression is that method's call.
     if (op != "and" && op != "or" && op != "in") {
-        if (MethodSymbol* opm = findBinaryOperator(be)) {
+        const std::size_t reported = ctx_.diagnostics().errorCount();
+        MethodSymbol* opm = findBinaryOperator(be);
+        operatorDiagnosed = ctx_.diagnostics().errorCount() != reported;
+        if (opm) {
             ctx_.setExprSymbol(&be, opm);
             // per §7.4 (v0.182, #1566): a user-defined binary operator is a call
             // that can transfer control to user code — invalidate mutably-
@@ -14344,7 +14449,7 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
     // binding (and §15.1's element-count / §5.1's element-conversion checks)
     // live in `bindCollectionLiteralEqualityOperand`.
     if (op == "=" || op == "<>")
-        bindCollectionLiteralEqualityOperand(be);
+        bindCollectionLiteralEqualityOperand(be, operatorDiagnosed);
     // fix #2819 (§3.5 *Operators on primitive types*, §6.2 *Mixed-type
     // arithmetic*, §5.1 *Implicit conversions*, v0.240): an arithmetic,
     // bitwise, shift or ordering operator with a UNIT (`()`) operand is

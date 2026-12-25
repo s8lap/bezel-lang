@@ -10134,11 +10134,17 @@ struct StringEscapeWalker {
         if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
             auto* opm = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*b));
             const bool operatorOverload = opm && opm->isOperator;
-            if (operatorValueParamNonEscaping && operatorOverload) {
-                expr(b->left.get(), /*safeRead=*/
-                     operatorOperandSafe(opm, 0));
-                expr(b->right.get(), /*safeRead=*/
-                     operatorOperandSafe(opm, 1));
+            if (operatorOverload) {
+                // fix #11319 (§15.4, §37.8, v0.377): a collection literal is
+                // walked at the parameter's type, as in `walkCallArgs`.
+                const ast::Expr* sides[2] = {b->left.get(), b->right.get()};
+                for (std::size_t i = 0; i < 2; ++i)
+                    if (auto* cl =
+                            dynamic_cast<const ast::CollectionLiteralExpr*>(
+                                sides[i]))
+                        exprCollectionLiteral(cl, ctx.exprType(*cl));
+                    else
+                        expr(sides[i], /*safeRead=*/operatorOperandSafe(opm, i));
                 return;
             }
             // fix #11361 round 2 (§15.4 / §37.8, v0.377): a COLLECTION LITERAL

@@ -16723,9 +16723,12 @@ llvm::Value* Emitter::lowerNullSafeRecordEquality(const ast::BinaryExpr& bin,
     auto eval = [&](const ast::Expr* e) -> Side {
         if (dynamic_cast<const ast::NullLiteralExpr*>(e))
             return {builder_.getFalse(), nullptr};  // payload filled once recTy known
-        llvm::Value* v = lowerExpr(*e);
-        if (!v) return {nullptr, nullptr};
         const sema::TypeRef* t = ctx_.exprType(*e);
+        // fix #11319: a literal operand, as in `lowerBinary`.
+        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
+        llvm::Value* v = cl ? importedCollectionLiteralForFormal(cl, t, "")
+                            : lowerExpr(*e);
+        if (!v) return {nullptr, nullptr};
         if (t && isNullableValueTy(t) && v->getType()->isStructTy())
             return {nullablePrimHasValue(v), nullablePrimValue(v)};
         return {builder_.getTrue(), v};  // a bare non-nullable record value
@@ -17041,8 +17044,19 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     nullishOperand(bin.right.get()))
                     return lowerNullSafeRecordEquality(bin, opm);
             }
-            llvm::Value* ol = lowerExpr(*bin.left);
-            llvm::Value* orr = lowerExpr(*bin.right);
+            // fix #11319 (§15.4, §25.2, §36.1, v0.377): a collection-literal
+            // operand is built at the operator parameter's type, which sema
+            // recorded for it. An operator parameter has no modifier, so the
+            // caller owns the temporary, as at a plain formal of a call.
+            auto lowerOperand = [&](const ast::Expr& e) -> llvm::Value* {
+                if (auto* cl =
+                        dynamic_cast<const ast::CollectionLiteralExpr*>(&e))
+                    return importedCollectionLiteralForFormal(
+                        cl, ctx_.exprType(e), "");
+                return lowerExpr(e);
+            };
+            llvm::Value* ol = lowerOperand(*bin.left);
+            llvm::Value* orr = lowerOperand(*bin.right);
             if (!ol || !orr) return nullptr;
             // §7.11 / §7.4 (#6758): the PAIR of sema's narrowed-operand
             // admission at a user-defined operator position -- a nullable

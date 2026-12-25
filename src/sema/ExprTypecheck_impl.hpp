@@ -8508,9 +8508,12 @@ private:
     // the compared array's type and the comparison is the element-wise one
     // two variables already use. Runs §15.4's element-count rule and §5.1's
     // per-element conversion through the ONE collection-literal funnel
-    // (`checkCollectionLiteralElementAssignability`). A no-op for any target
-    // that is not an inline array.
-    void bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be);
+    // (`checkCollectionLiteralElementAssignability`). For any other target it
+    // refuses a literal that no `Equals` can type (#11319), unless the operator
+    // search already reported the expression.
+    void bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be,
+                                              bool operatorDiagnosed);
+    bool equalityMayTypeLiteral(const ast::Expr* other);
 
     // §17.1 result-type table for unary operators (slice 3c).
     // §25: a user-defined unary `operator <op>` (one parameter) declared on

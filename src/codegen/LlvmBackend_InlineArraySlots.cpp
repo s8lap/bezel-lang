@@ -137,6 +137,22 @@ void Emitter::noteLentArrayOperands(const ast::Expr& e) {
     auto lend = [&](const ast::Expr* x) {
         if (x) lentArrayOperands_.push_back(x);
     };
+    // A by-value parameter of a method that runs to completion inside the
+    // call: the callee reads the argument, and whatever it keeps it copies
+    // out of its own parameter, which takes the copy's references there.
+    // Only a method this compilation declares is known to do so (an interface
+    // or abstract member's implementers are such methods too): a library
+    // member that stores its argument (`Add`) adopts it instead.
+    auto onlyReadsArguments = [&](const sema::MethodSymbol* ms) {
+        // SEAM-ACCESSOR: the question IS "declared in this compilation": an
+        // imported or library member answers no, and its argument adopts.
+        const auto* decl = ms ? ms->decl : nullptr;
+        return (dynamic_cast<const ast::MethodDecl*>(decl) ||
+                dynamic_cast<const ast::OperatorDecl*>(decl)) &&
+               !isAsyncMethod(const_cast<sema::MethodSymbol*>(ms)) &&
+               !isTaskTypeName(sema::methodReturnResolvedType(*ms, ctx_)) &&
+               !returnsIteratorFrame(sema::methodReturnResolvedType(*ms, ctx_));
+    };
     if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
         lend(ix->target.get());  // §15.1.2: the indexer reads one slot
         return;
@@ -146,8 +162,11 @@ void Emitter::noteLentArrayOperands(const ast::Expr& e) {
         return;
     }
     if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&e)) {
-        // §15.1.2: equality compares slot by slot; `in` is `Contains`.
-        if (bin->op == "=" || bin->op == "<>" || bin->op == "in") {
+        // §15.1.2: equality compares slot by slot; `in` is `Contains`. The
+        // operands of a user operator are the arguments of a call (§25).
+        if (bin->op == "=" || bin->op == "<>" || bin->op == "in" ||
+            onlyReadsArguments(dynamic_cast<const sema::MethodSymbol*>(
+                ctx_.exprSymbol(e)))) {
             lend(bin->left.get());
             lend(bin->right.get());
         }
@@ -189,21 +208,9 @@ void Emitter::noteLentArrayOperands(const ast::Expr& e) {
             return;
         }
     }
-    // A by-value parameter of a method that runs to completion inside the
-    // call: the callee reads the argument, and whatever it keeps it copies
-    // out of its own parameter, which takes the copy's references there.
-    // Only a method this compilation declares is known to do so (an interface
-    // or abstract member's implementers are such methods too): a library
-    // member that stores its argument (`Add`) adopts it instead.
     auto* ms = dynamic_cast<const sema::MethodSymbol*>(
         ctx_.exprSymbol(*call->callee));
-    // SEAM-ACCESSOR: the question IS "declared in this compilation": an
-    // imported or library member answers no, and its argument adopts.
-    if (!ms || !dynamic_cast<const ast::MethodDecl*>(ms->decl) ||
-        isAsyncMethod(const_cast<sema::MethodSymbol*>(ms)) ||
-        isTaskTypeName(sema::methodReturnResolvedType(*ms, ctx_)) ||
-        returnsIteratorFrame(sema::methodReturnResolvedType(*ms, ctx_)))
-        return;
+    if (!onlyReadsArguments(ms)) return;
     for (std::size_t i = 0; i < call->args.size() && i < ms->params.size();
          ++i) {
         const auto& a = call->args[i];
