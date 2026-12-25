@@ -3088,6 +3088,169 @@ void reportCollectionLiteralInterfaceTarget(
         "`Dictionary`); construct one of those and pass it (§15.4)");
 }
 
+// fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): the ONE
+// collection-literal TARGET check for an argument that reaches a FORMAL.
+//
+// §15.4's rule is POSITIVE and CLOSED — "The target types that admit
+// collection literals are: Inline arrays `[N]T` … `Array<T>` (heap-borrowing)
+// and `OwningArray<T>` (heap-owning); `Set<T>` and `OwningSet<T>` …
+// `Dictionary<K, V>` and `OwningDictionary<K, V>` … Any class that is a
+// sequence-literal target under §15.4.1 …" — and an interface is not on it:
+// a literal has no concrete backing to materialise into.
+//
+// THE DEFECT THIS SHARES OUT. The check used to be a block INSIDE
+// `checkArgsAgainstParams` — the same-module method-call and same-module
+// constructor-call path — so it ran only where that function ran. The other
+// routes by which an argument reaches a formal admitted the literal:
+//
+//   * an IMPORTED constructor: the call was lowered, the constructor body
+//     never ran, and every field it assigns kept its default — a silently
+//     wrong value (the issue's repro: the literal's three elements read 0);
+//   * a PRIMARY constructor (`class C(x: IEnumerable<int>)`): the program
+//     SEGV'd at the first read of the parameter.
+//
+// Both are the SAME question — "may a collection literal be written at this
+// formal's type?" — and §2.8.3 rule 4 makes it the same answer whichever
+// artifact declared the type: "the program types the same way whichever
+// artifact declared the type".
+//
+// ONE body, no second copy of the rule, and NO list of type names: the
+// target question is answered by the shared predicates —
+// `isCollectionLiteralInterfaceTarget` for the interface refusal (the more
+// specific message), `isCollectionLiteralAdmissibleTarget` for §15.4's
+// closed list (with the literal's FORM, #3031) and
+// `isCollectionLiteralEmptyAdmissibleTarget` for the empty-literal
+// carve-out (v0.240).
+//
+// Returns TRUE when the argument is a collection literal that the formal's
+// type does not admit — the diagnostic is emitted and the caller must not
+// type the literal again. Returns FALSE when the argument is not a collection
+// literal, or the literal IS admissible at that target (the caller's own
+// element check then runs).
+bool ExprTC::checkCollectionLiteralArgTarget(const ast::Expr& arg,
+                                             TypeRef* formal) {
+    const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(&arg);
+    if (!cl) return false;
+    // The interface case first: it has its own, more specific message (the
+    // remedy names the interface the programmer must change), and it is the
+    // shape #11481 names.
+    if (isCollectionLiteralInterfaceTarget(formal)) {
+        reportCollectionLiteralInterfaceTarget(
+            ctx_.diagnostics(), arg.span.begin,
+            callsNamedTypeSimpleName(formal));
+        return true;
+    }
+    // §15.4's closed list, with the literal's FORM (#3031) and the empty
+    // literal's carve-out (v0.240).
+    const bool isEmpty = !cl->isDict && cl->elements.empty();
+    const bool admitted =
+        isEmpty ? isCollectionLiteralEmptyAdmissibleTarget(formal)
+                : isCollectionLiteralAdmissibleTarget(formal, cl->isDict);
+    if (formal && formal->kind != TypeRef::Kind::Error && !admitted) {
+        if (cl->isDict && isCollectionLiteralAdmissibleTarget(formal, false))
+            reportCollectionLiteralDictFormBadTarget(ctx_.diagnostics(),
+                                                     arg.span.begin, formal);
+        else
+            reportCollectionLiteralBadTarget(ctx_.diagnostics(),
+                                            arg.span.begin, formal);
+        return true;
+    }
+    return false;
+}
+
+// fix #11481 (§15.4 / §2.8.3 rule 4 / §22.10, v0.377): the §15.4
+// collection-literal target question for a PRIMARY parameter list — the
+// question the `new T(...)` site asks, asked for the two OTHER sites that
+// bind a primary parameter list.
+//
+// §22.10: "When a class with a primary constructor has a base class, the
+// base call appears in the inheritance clause … This replaces an explicit
+// `base(...)` call" — so the clause and the chain are ONE construction site
+// with two spellings. The `new T(...)` spelling asks the §15.4 question
+// (through `checkPositionalArgsAssignable`, since #11481); the chain and the
+// clause did not, so a literal at an interface-typed primary parameter was
+// admitted in both (measured: the program compiled, ran, and the base's
+// parameter held a value no literal could have produced).
+//
+// The formal types are the primary list's own, read through
+// `storageComponentType` — the accessor `checkPositionalArgsAssignable` reads
+// them through — so the question is asked with the same types that site's
+// §5.1 check asks with.
+//
+// A formal that names a bare TYPE PARAMETER is DEFERRED: §3.6 rule 2
+// type-checks a generic body under the weakest assumption its constraints
+// establish, and whether a literal is admissible at an unbound type parameter
+// is not decidable there.
+void ExprTC::checkPrimaryListLiteralTargets(
+    const std::vector<const Symbol*>& fields, const BindResult& b,
+    const std::vector<ast::CallArgument>& args) {
+    for (std::size_t j = 0; j < fields.size(); ++j) {
+        if (j >= b.paramToArg.size()) break;
+        const int ai = b.paramToArg[j];
+        if (ai < 0) continue;  // a defaulted slot takes its default
+        if (static_cast<std::size_t>(ai) >= args.size()) continue;
+        const ast::CallArgument& a = args[static_cast<std::size_t>(ai)];
+        if (!a.value || a.isDiscard) continue;
+        TypeRef* ft =
+            const_cast<TypeRef*>(storageComponentType(fields[j], ctx_));
+        if (!ft) continue;
+        if (ft->kind == TypeRef::Kind::Named && !ft->declaration &&
+            ft->genericArgs.empty() &&
+            (ft->isResolvedTypeParam() || isInScopeTypeParam(ft->headName())))
+            continue;  // an unbound type parameter — deferred
+        checkCollectionLiteralArgTarget(*a.value, ft);
+    }
+}
+
+// fix #11481 (§15.4 / §2.8.3 rule 4 / §22.10, v0.377): the §15.4
+// collection-literal target question for an INHERITANCE CLAUSE that binds an
+// EXPLICIT base constructor.
+//
+// §22.10: "When a class with a primary constructor has a base class, the base
+// call appears in the inheritance clause … This replaces an explicit
+// `base(...)` call" — so the clause IS the base call, and its arguments reach
+// the base constructor's formals exactly as a `base(...)` chain's do. The
+// clause binding the base's PRIMARY parameter list is asked by
+// `checkPrimaryListLiteralTargets`; this is the arm that binds an EXPLICIT
+// constructor, and it asked nothing — so a literal at an interface-typed
+// formal was admitted and codegen could not lower it ("internal:
+// lowerExpr returned null for positional base-constructor argument — #1386",
+// a compiler-defect leak rather than the §15.4 refusal).
+//
+// The formal types are read from the constructor's own declaration (local) or
+// its reconstructed `ParameterSymbol` list (imported) — the two sources
+// `sema::FormalsView` itself consults, so the question is asked with the
+// formal the clause actually binds.
+void ExprTC::checkClauseCtorLiteralTargets(
+    const ConstructorSymbol* cs, const BindResult& b,
+    const std::vector<ast::CallArgument>& args) {
+    if (!cs) return;
+    const std::size_t n = sema::formalParamCount(*cs);
+    for (std::size_t j = 0; j < n; ++j) {
+        if (j >= b.paramToArg.size()) break;
+        const int ai = b.paramToArg[j];
+        if (ai < 0) continue;  // a defaulted formal takes its default
+        if (static_cast<std::size_t>(ai) >= args.size()) continue;
+        const ast::CallArgument& a = args[static_cast<std::size_t>(ai)];
+        if (!a.value || a.isDiscard) continue;
+        TypeRef* ft =
+            const_cast<TypeRef*>(sema::formalParamResolvedType(*cs, j));
+        if (!ft) {
+            // The LOCAL constructor's formal type: the resolved TypeRef rides
+            // the parameter's own declaration node, which the resolver has
+            // stamped. It is read through `sema::formalParamDeclType` — the
+            // sanctioned accessor — and NOT through a
+            // `dynamic_cast<const ast::ConstructorDecl*>(cs->decl)`, which
+            // answers null for an IMPORTED constructor (the #3152 seam) and
+            // would add a class-3 read to this file.
+            const ast::Type* declTy = sema::formalParamDeclType(*cs, j);
+            if (declTy) ft = ctx_.resolvedType(*declTy);
+        }
+        if (!ft) continue;
+        checkCollectionLiteralArgTarget(*a.value, ft);
+    }
+}
+
 // per §15.4 (#2914): the target type as the user spelled it, for the general
 // rejection below. Deliberately NOT the file-local `typeNameForDiag` above,
 // whose nullable marker is a PREFIX (`?Object`) — a diagnostic that names the
@@ -37685,6 +37848,18 @@ void ExprTC::publishBaseChainPrimaryBinding(const ast::CallExpr& chain) {
     // nothing and letting codegen store a mispaired object.
     BindResult b = bindArgsToParams(sema::FormalsView::of(fields), chain.args,
                                     chain.span.begin, desc, /*emit=*/true);
+    // fix #11481 (§15.4 / §2.8.3 rule 4 / §22.10, v0.377): the §15.4
+    // collection-literal target question for the base's PRIMARY parameter
+    // list. A `base(...)` chain is a construction site like any other
+    // (§22.5: "every construction site in the language reaches it through
+    // the same binding"), and §22.10 makes the inheritance clause the SAME
+    // site in another spelling — so a literal at an interface-typed primary
+    // parameter is refused in the chain and in the clause exactly as it is
+    // at the `new T(...)` site. Measured before the fix: the chain compiled,
+    // ran, and the base's parameter held a value no literal could have
+    // produced.
+    if (b.ok)
+        checkPrimaryListLiteralTargets(fields, b, chain.args);
     // fix #4519: nothing to publish for a zero-argument chain — codegen's
     // case (b) is gated on `!chainCall->args.empty()` and never installs a
     // binding there, so `base()` lowers exactly as it did (every slot takes
@@ -45149,54 +45324,28 @@ void ExprTC::checkArgsAgainstParams(
             argumentBoundNothing(&a) && inferredSubst &&
             !inferredSubst->empty())
             paramTy = substituteReturnType(paramTy, *inferredSubst);
-        // per §15.4 (#1174): a collection literal passed directly to a
+        // per §15.4 (#1174 / #11481): a collection literal passed directly to a
         // parameter of interface type (IEnumerable<T>/IList<T>/ICollection<T>/
         // IReadOnly*) is not admissible — the literal has no concrete backing
         // to materialize into and silently miscompiled to an empty/garbage
         // value. Reject here (the literal is untyped, so checkAssignable below
         // would not catch it). Passing a CONCRETE collection (e.g. an
         // `Array<T>` variable) to the same parameter remains fine.
+        //
+        // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): the target question is
+        // now asked by ONE body — `checkCollectionLiteralArgTarget` — which
+        // the IMPORTED constructor path, the PRIMARY constructor path, the
+        // `base(...)` chain and the inheritance clause also ask. This block
+        // used to hold the rule itself, so it ran only where
+        // `checkArgsAgainstParams` runs; the other routes admitted the literal
+        // (the imported constructor's body never ran; the primary
+        // constructor's program SEGV'd). The rule is unchanged here — the
+        // interface refusal, §15.4's closed target list, the literal's FORM
+        // (#3031) and the empty-literal carve-out (v0.240) are all inside the
+        // shared body now.
         if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                 a.value.get())) {
-            // per §15.4 (#1174): a collection literal passed directly to a
-            // parameter of interface type (IEnumerable<T>/IList<T>/ICollection<T>/
-            // IReadOnly*) is not admissible — the literal has no concrete backing
-            // to materialize into and silently miscompiled to an empty/garbage
-            // value. Reject here (the literal is untyped, so checkAssignable below
-            // would not catch it). Passing a CONCRETE collection (e.g. an
-            // `Array<T>` variable) to the same parameter remains fine.
-            if (isCollectionLiteralInterfaceTarget(paramTy)) {
-                reportCollectionLiteralInterfaceTarget(
-                    ctx_.diagnostics(), a.value->span.begin,
-                    callsNamedTypeSimpleName(paramTy));
-                continue;
-            }
-            // per §15.4 (#3031): the full §15.4 target+form check at the
-            // call-arg position. A dict literal at a sequence-shaped
-            // parameter (and vice versa) is rejected with the
-            // form-specific diagnostic, NOT the generic "cannot target"
-            // form — the remediation is to change the literal's form, not
-            // the parameter type. Otherwise the literal reached codegen's
-            // inline-array arm with a `ptr` slot and the materializer
-            // returned null, producing a zero-initialized value at the
-            // parameter slot (the #2434 / #2491 `internal:` notes — a
-            // silent wrong value, the worse failure mode). The empty
-            // literal `[]` is admitted at every §15.4 collection target
-            // (the empty carve-out — membership-only).
-            const bool isEmpty = !cl->isDict && cl->elements.empty();
-            const bool admitted = isEmpty
-                ? isCollectionLiteralEmptyAdmissibleTarget(paramTy)
-                : isCollectionLiteralAdmissibleTarget(paramTy, cl->isDict);
-            if (paramTy && paramTy->kind != TypeRef::Kind::Error && !admitted) {
-                if (cl->isDict &&
-                    isCollectionLiteralAdmissibleTarget(paramTy, /*isDict=*/false))
-                    reportCollectionLiteralDictFormBadTarget(
-                        ctx_.diagnostics(), a.value->span.begin, paramTy);
-                else
-                    reportCollectionLiteralBadTarget(
-                        ctx_.diagnostics(), a.value->span.begin, paramTy);
-                continue;
-            }
+            if (checkCollectionLiteralArgTarget(*a.value, paramTy)) continue;
             // fix #4310 (§5.1/§11.2): the general call/constructor-argument
             // twin of `checkCollectionLiteralElementAssignability`'s other
             // call sites (LocalDecl/FieldDecl/PropertyDecl/ReturnStmt,
@@ -46156,6 +46305,13 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                     const ast::CallArgument& a =
                         ne.args[static_cast<std::size_t>(b.paramToArg[j])];
                     if (!a.value) continue;
+                    // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): the §15.4
+                    // collection-literal target question, asked with the
+                    // CHOSEN constructor's own formal type — the same body
+                    // the same-module constructor call asks.
+                    if (checkCollectionLiteralArgTarget(*a.value,
+                                                        p->resolvedDeclType))
+                        continue;
                     // fix #6998 review 2 (#7029): an imported constructor is
                     // not a `Range<T>` -> `IEnumerable<T>` site; see
                     // checkImportedNewExprArgs.
@@ -47308,6 +47464,22 @@ void ExprTC::checkPositionalArgsAssignable(
         // same §5.1 check a bare argument gets (#1974).
         if (am == "out var" || am == "out using var" || am == "out owned var")
             continue;
+        // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): a COLLECTION LITERAL at
+        // a primary-constructor parameter is bound to that parameter's
+        // declared type (§15.4: "the parameter type of a method call"), and
+        // §15.4's target list is CLOSED — an interface is not on it, so a
+        // literal at an `IEnumerable<T>` parameter has no concrete backing to
+        // materialise into.
+        //
+        // The same-module constructor call asks this question through
+        // `checkArgsAgainstParams` (the `new T(...)` of a class with an
+        // EXPLICIT constructor), which refused it since #1174; the PRIMARY
+        // constructor path came here instead and did not ask, so the literal
+        // was admitted and the program SEGV'd at the first read of the
+        // parameter (measured). The rule is asked by ONE body now —
+        // `checkCollectionLiteralArgTarget` — so the two spellings of one
+        // construction cannot disagree.
+        if (checkCollectionLiteralArgTarget(*a.value, ft)) continue;
         checkAssignable(ctx_.exprType(*a.value), ft, a.value->span.begin,
                         std::string("argument `") +
                             std::string(fields[j]->name) + "` to " + desc,
@@ -47684,6 +47856,12 @@ void ExprTC::checkImportedNewExprArgs(
                 TypeRef* formal =
                     substituteMemberType(ps->resolvedDeclType, &ne, t);
                 if (!formal) continue;
+                // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): the §15.4
+                // collection-literal target question, asked with the CANDIDATE
+                // constructor's own formal type — the same body the
+                // single-constructor arm below and the same-module
+                // constructor call ask.
+                if (checkCollectionLiteralArgTarget(*a.value, formal)) continue;
                 checkAssignable(ctx_.exprType(*a.value), formal,
                                 a.value->span.begin,
                                 argumentSiteWhat(
@@ -47891,6 +48069,24 @@ void ExprTC::checkImportedNewExprArgs(
         // non-generic imported ctor is untouched. §2.8.3 rule 4: the same
         // program must type the same way whichever artifact declared the type.
         TypeRef* formal = substituteMemberType(p->resolvedDeclType, &ne, t);
+        // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): a COLLECTION LITERAL at
+        // an IMPORTED constructor's parameter is bound to that parameter's
+        // declared type (§15.4: "the parameter type of a method call"), and
+        // §15.4's target list is CLOSED — an interface is not on it, so the
+        // literal has no concrete backing to materialise into.
+        //
+        // The same-module constructor call asks this question through
+        // `checkArgsAgainstParams` and refused it since #1174; the imported
+        // path came here instead and did not ask, so the literal was
+        // ADMITTED: the call was lowered, the imported constructor's body
+        // never ran, and every field it assigns kept its default — a
+        // silently wrong value (the issue's repro read 0 where 6 is
+        // correct). §2.8.3 rule 4: "the program types the same way
+        // whichever artifact declared the type". The rule is asked by ONE
+        // body now — `checkCollectionLiteralArgTarget` — with the FORMAL's
+        // own type, substituted through this construction's type arguments
+        // exactly as the §5.1 check below reads it.
+        if (checkCollectionLiteralArgTarget(*a.value, formal)) continue;
         // fix #6998 review 2 (§16.3, §5.1, v0.340; #7029): NOT a
         // `Range<T>` -> `IEnumerable<T>` site. The imported-constructor
         // lowering hand-builds its argument list and has no `IEnumerable<T>`

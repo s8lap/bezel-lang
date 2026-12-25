@@ -32521,6 +32521,24 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
                         clauseFieldToArg = b.paramToArg;
                         ctx_.setInheritanceClauseBinding(
                             &td->primaryBaseCtorArgs, b.paramToArg);
+                        // fix #11481 (§15.4 / §2.8.3 rule 4 / §22.10,
+                        // v0.377): the §15.4 collection-literal target
+                        // question for the base's PRIMARY parameter list.
+                        //
+                        // §22.10: "When a class with a primary constructor
+                        // has a base class, the base call appears in the
+                        // inheritance clause … This replaces an explicit
+                        // `base(...)` call" — so the clause IS the base call,
+                        // and it is a construction site like any other
+                        // (§22.5). The `new T(...)` site asks the §15.4
+                        // question (through `checkPositionalArgsAssignable`,
+                        // since #11481) and refuses a literal at an
+                        // interface-typed primary parameter; the clause did
+                        // not ask, so the literal was admitted and the base
+                        // was constructed with a value no literal could have
+                        // produced. The rule is asked by ONE body now.
+                        checkPrimaryListLiteralTargets(fields, b,
+                                                       td->primaryBaseCtorArgs);
                     }
                 }
             }
@@ -32866,10 +32884,24 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
                         td->primaryBaseCtorArgs,
                         td->primaryBaseCtorArgs[0].value->span.begin, desc,
                         /*emit=*/emitClauseCtorBinding);  // fix #4551
-                    if (cb.ok)
+                    if (cb.ok) {
                         ctx_.setInheritanceClauseCtorBinding(
                             &td->primaryBaseCtorArgs, clauseCtor,
                             cb.paramToArg);
+                        // fix #11481 (§15.4 / §2.8.3 rule 4 / §22.10,
+                        // v0.377): the §15.4 collection-literal target
+                        // question for the clause's arguments, asked with
+                        // the bound constructor's own formal types. The
+                        // clause IS the base call (§22.10), so a literal at
+                        // an interface-typed formal is refused here exactly
+                        // as it is at a `base(...)` chain and at a
+                        // `new T(...)`. Before the fix the clause admitted
+                        // it and codegen could not lower it ("internal:
+                        // lowerExpr returned null for positional
+                        // base-constructor argument — #1386").
+                        checkClauseCtorLiteralTargets(
+                            clauseCtor, cb, td->primaryBaseCtorArgs);
+                    }
                     // fix #4576 gap (a) (§22.5 "Optional parameters and
                     // named arguments" / §22.6 / §22.10, v0.307): at an
                     // OVERLOAD SET the binder above is quiet, because the

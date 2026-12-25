@@ -2079,6 +2079,39 @@ private:
         const std::unordered_set<std::string_view>* freeTypeParamNames =
             nullptr);
 
+    // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): the ONE
+    // collection-literal TARGET check for an argument that reaches a FORMAL.
+    //
+    // §15.4's rule is POSITIVE and CLOSED — "The target types that admit
+    // collection literals are: Inline arrays `[N]T` … `Array<T>`
+    // (heap-borrowing) and `OwningArray<T>` (heap-owning); `Set<T>` and
+    // `OwningSet<T>` … `Dictionary<K, V>` and `OwningDictionary<K, V>` … Any
+    // class that is a sequence-literal target under §15.4.1 …" — and an
+    // interface is not on it: a literal has no concrete backing to
+    // materialise into.
+    //
+    // The check used to be a block INSIDE `checkArgsAgainstParams` — the
+    // same-module method-call and same-module constructor-call path — so it
+    // ran only where that function ran. Every other route by which an
+    // argument reaches a formal (the IMPORTED constructor, the PRIMARY
+    // constructor, the `base(...)` chain into a primary, the inheritance
+    // clause) admitted the literal: the imported constructor's body never ran
+    // (a silently wrong value) and the primary constructor's program SEGV'd
+    // (#11481). This function is that block, extracted, so the rule is asked
+    // ONCE per argument wherever the argument is bound to a formal — no
+    // second copy of the rule, and no list of type names: the target
+    // question is answered by the shared predicates
+    // (`isCollectionLiteralInterfaceTarget` for the interface refusal,
+    // `isCollectionLiteralAdmissibleTarget` / `isCollectionLiteralEmptyAdmissibleTarget`
+    // for §15.4's closed list and the empty-literal carve-out).
+    //
+    // Returns TRUE when the argument is a collection literal that the
+    // formal's type does not admit — the diagnostic is emitted and the
+    // caller must not type the literal again. Returns FALSE when the
+    // argument is not a collection literal, or the literal IS admissible at
+    // that target (the caller's own element check then runs).
+    bool checkCollectionLiteralArgTarget(const ast::Expr& arg, TypeRef* formal);
+
     // fix #11179 (§15.4 / §27.4, v0.376): the TARGET type of a collection
     // literal, recorded by the position that supplies it BEFORE the literal
     // is visited, so that a LAMBDA element takes its parameter types from the
@@ -6354,6 +6387,21 @@ private:
         // parameter (`MissingRequired`).
         std::string reasonParam;
     };
+    // fix #11481 (§15.4 / §2.8.3 rule 4 / §22.10, v0.377): the same §15.4
+    // collection-literal question for a PRIMARY parameter list, asked at the
+    // two sites that bind one besides `new T(...)` — the `base(...)` chain and
+    // the inheritance clause (§22.10: the clause "replaces an explicit
+    // `base(...)` call"). `fields` is the primary parameter list, `b` the
+    // §22.5 binding of the call's arguments to it, `args` the call's
+    // arguments.
+    void checkPrimaryListLiteralTargets(
+        const std::vector<const Symbol*>& fields, const BindResult& b,
+        const std::vector<ast::CallArgument>& args);
+    // The same question for an inheritance clause that binds an EXPLICIT base
+    // constructor (`cs`), the other arm of the clause's §22.5 binding.
+    void checkClauseCtorLiteralTargets(
+        const ConstructorSymbol* cs, const BindResult& b,
+        const std::vector<ast::CallArgument>& args);
     // fix #3178 / #3173 (§22.5 / §2.5, v0.254): the binder takes a
     // `sema::FormalsView`, so the SAME rule and the SAME five diagnostic
     // strings serve a locally declared formal list and an IMPORTED callee's
