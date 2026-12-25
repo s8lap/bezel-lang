@@ -19106,6 +19106,29 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         }
         bool lIsStr = isStr(bin.left.get()) || isGenericString(bin.left.get());
         bool rIsStr = isStr(bin.right.get()) || isGenericString(bin.right.get());
+        // fix #11371 (§8.4 / §8.3 / §9.2, v0.376): a RECORD — a user record or
+        // a BUILT-IN record (spec §31.4 / stdlib §4.8 / §2.15) — is not a
+        // string, whatever its LLVM shape. The string arms below compare
+        // their operand as a `bz_string*`; with a record on the other side
+        // that read the record's STRUCT BYTES as a string header and emitted
+        // malformed IR ("Both operands to ICmp instruction are not of the same
+        // type!", the `icmp eq ptr %s, { ptr, ptr, ptr } %r` shape).
+        //
+        // The pair's answer is the RECORD's (§8.4: "`a = b` invokes
+        // `a.Equals(b)`"; §8.3 / §9.2: an argument that is not a `C`
+        // "compares unequal without the body running") — decided by the
+        // record/foreign-operand arm below.
+        auto operandIsRecordOrChoice = [&](const ast::Expr* e) -> bool {
+            auto* t = ctx_.exprType(*e);
+            if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+            sema::TypeRef inner = *t;
+            inner.nullable = false;
+            if (t->declaration &&
+                (t->declaration->kind == ast::TypeDeclKind::Record ||
+                 t->declaration->kind == ast::TypeDeclKind::Choice))
+                return true;
+            return sema::isBuiltinRecordWithComponents(&inner);
+        };
         bool lIsPtr = l->getType()->isPointerTy();
         bool rIsPtr = r->getType()->isPointerTy();
         // Equality/inequality: use string ops when at least one side is a
@@ -19153,7 +19176,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             releaseConcatIntermediate(bin.right.get(), r);
             return res;
         }
-        if (lIsStr && !eitherNull) {
+        if (lIsStr && !eitherNull && !operandIsRecordOrChoice(bin.right.get())) {
             if (op == "=") return emitStringEq(l, r);
             if (op == "<>") return builder_.CreateNot(emitStringEq(l, r));
             if (op == "+") {
@@ -19401,7 +19424,25 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 builder_.CreateICmpEQ(lHas, rHas, "eq.nv2tag");
             llvm::Value* bothHave =
                 builder_.CreateAnd(lHas, rHas, "eq.nv2both");
-            llvm::Value* payEq = emitValueEquality(lPay, rPay, &innerTy);
+            // fix #11371 (§8.4 / §8.3 / §9.2, v0.376): the two payloads must be
+            // COMPARABLE before they are compared. The promotion above makes
+            // two SCALAR payloads of different widths agree; an AGGREGATE
+            // payload (a record — spec §31.4's `ExceptionInfo`, a user
+            // record) against a scalar payload is the RECORD-vs-FOREIGN pair,
+            // and comparing them here read the scalar as the record's first
+            // slot — mismatched operand types, which ABORTED the compiler
+            // (issue #11371: the built-in record SEGFAULTED it; the user
+            // record emitted malformed IR). Such a pair is §8.4's
+            // foreign-operand comparison: the record's `Equals` through the
+            // Object slot answers "unequal without the body running" (§8.3 /
+            // §9.2) — so the payload comparison is `false`, and the ABSENT
+            // cases above still decide first ("`null = null` is `true`",
+            // §8.4).
+            llvm::Value* payEq;
+            if (lPay->getType() == rPay->getType())
+                payEq = emitValueEquality(lPay, rPay, &innerTy);
+            else
+                payEq = builder_.getInt1(false);
             llvm::Value* inner = builder_.CreateOr(
                 builder_.CreateNot(bothHave), payEq, "eq.nv2inner");
             llvm::Value* eq = builder_.CreateAnd(tagsEq, inner, "eq.nv2");
@@ -19446,49 +19487,104 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         (l->getType()->isStructTy() || r->getType()->isStructTy()) &&
         !dynamic_cast<const ast::NullLiteralExpr*>(bin.left.get()) &&
         !dynamic_cast<const ast::NullLiteralExpr*>(bin.right.get())) {
-        auto isNullableShape = [&](llvm::Value* v, const ast::Expr* e) {
-            if (auto* t = ctx_.exprType(*e))
-                if (isNullableValueTy(t) || t->nullable) return true;
-            if (auto* st = llvm::dyn_cast<llvm::StructType>(v->getType()))
-                return st->getNumElements() >= 1 &&
-                       st->getElementType(0) == nullablePrimHasValTy();
-            return false;
-        };
-        auto isRecOrChoice = [&](const ast::Expr* e) {
-            auto* t = ctx_.exprType(*e);
-            if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
-            // fix #11173 (§9.1 / §31.4 / stdlib §4.8, v0.376): a BUILT-IN
-            // RECORD — `ExceptionInfo` (spec §31.4), `DictionaryEntry<K, V>`
-            // (stdlib §4.8), `JsonOptions` (stdlib §2.15) — carries no
-            // `ast::TypeDecl`, so the `t->declaration` test below never saw
-            // it and the shape fell through to the struct arm with
-            // MISMATCHED operand types — `emitStructEquality` then compared
-            // a `{ptr,ptr,ptr}` struct against an `i32` and the compiler
-            // ABORTED ("Both operands to ICmp instruction are not of the
-            // same type!", issue #11173's sibling defect).
-            //
-            // §25.2 / §8.4: `=` / `<>` between a record and an operand of a
-            // DIFFERENT type has no applicable overload, so it hands to §8.4's
-            // `a.Equals(b)`, which through the Object slot answers "unequal
-            // without the body running" — the same answer the user-record
-            // arm above gives.
-            if (sema::isBuiltinRecordTypeRef(t))
-                return sema::builtinRecordLayoutIsComponents(
-                    sema::builtinRecordName(t));
-            return t->declaration &&
-                   (t->declaration->kind == ast::TypeDeclKind::Record ||
-                    t->declaration->kind == ast::TypeDeclKind::Choice);
-        };
         auto isOwnedClassTemp = [&](const ast::Expr* e) {
             return isFreshOwnedClassProducer(e);
         };
-        if (!isNullableShape(l, bin.left.get()) &&
-            !isNullableShape(r, bin.right.get()) &&
-            (isRecOrChoice(bin.left.get()) || isRecOrChoice(bin.right.get()))) {
+        // fix #11371 / #10030 (§8.4 / §8.3 / §9.2 / §9.1, v0.376): the RECORD
+        // side of the pair — ONE predicate for the family:
+        //
+        //   * a USER record / choice — an `ast::TypeDecl` of that kind; and
+        //   * a BUILT-IN record — spec §31.4's `ExceptionInfo`, stdlib §4.8's
+        //     `DictionaryEntry<K, V>`, stdlib §2.15's `JsonOptions` — which
+        //     carries NO `ast::TypeDecl`, so every site that asked "is this a
+        //     record?" through `TypeDeclKind::Record` missed it (issue
+        //     #11173's sibling defect: the shape fell through to the struct
+        //     arm with MISMATCHED operand types, and `emitStructEquality`
+        //     compared a `{ptr,ptr,ptr}` struct against an `i32` — the
+        //     compiler ABORTED, "Both operands to ICmp instruction are not of
+        //     the same type!").
+        //
+        // The ONE authority for the built-in half is
+        // `sema::isBuiltinRecordWithComponents` (the built-in record whose
+        // runtime layout IS its declared components) — the SAME predicate the
+        // boxing (§8.6) and the box vtable read, so the family cannot drift.
+        //
+        // The type read is the NON-NULLABLE one: §8.4 reads "a present
+        // operand ... at its type with nullability stripped".
+        auto recordTypeOf = [&](const ast::Expr* e,
+                                sema::TypeRef& out) -> bool {
+            auto* t = ctx_.exprType(*e);
+            if (!t) return false;
+            sema::TypeRef inner = *t;
+            inner.nullable = false;
+            if (t->kind == sema::TypeRef::Kind::Named && t->declaration &&
+                (t->declaration->kind == ast::TypeDeclKind::Record ||
+                 t->declaration->kind == ast::TypeDeclKind::Choice)) {
+                out = inner;
+                return true;
+            }
+            if (sema::isBuiltinRecordWithComponents(&inner)) {
+                out = inner;
+                return true;
+            }
+            return false;
+        };
+        sema::TypeRef lRecTy{}, rRecTy{};
+        const bool lIsRec = recordTypeOf(bin.left.get(), lRecTy);
+        const bool rIsRec = recordTypeOf(bin.right.get(), rRecTy);
+        const sema::TypeRef* lTy = ctx_.exprType(*bin.left.get());
+        const sema::TypeRef* rTy = ctx_.exprType(*bin.right.get());
+        const bool lNullable = lTy && lTy->nullable;
+        const bool rNullable = rTy && rTy->nullable;
+        if (lIsRec || rIsRec) {
             if (isOwnedClassTemp(bin.left.get()) && l->getType()->isPointerTy())
                 emitDisposeAndReclaim(l);
             if (isOwnedClassTemp(bin.right.get()) && r->getType()->isPointerTy())
                 emitDisposeAndReclaim(r);
+            // §8.4's null-safe wrapper: the pair is the SAME record type and
+            // ONE side is NULLABLE. §8.4: "`a = b` invokes `a.Equals(b)`, with
+            // a null-safe wrapper: `null = null` is `true`; `null = nonNull`
+            // and `nonNull = null` are `false`", and "over a nullable
+            // operand, `a = b` and `a <> b` decide the absent cases first,
+            // as above, and only when both operands are present dispatch to
+            // ... `Equals` otherwise".
+            //
+            // The comparison runs through `emitValueEquality`'s null-safe
+            // branch (§8.4) over the two PAYLOADS — the SAME per-member
+            // dispatch the same-type comparison makes (§9.1's per-member
+            // comparison; #11173's ONE member list, which a built-in record's
+            // DECLARED COMPONENTS feed too, so the two families cannot
+            // drift).
+            //
+            // BEFORE this arm the pair reached the struct arm below with
+            // MISMATCHED operand types — the record's struct against the
+            // nullable carrier — and the compiler emitted MALFORMED IR ("Both
+            // operands to ICmp instruction are not of the same type!") for
+            // the USER record and SEGFAULTED for the BUILT-IN one.
+            if (lIsRec && rIsRec && (lNullable != rNullable) &&
+                type_identity::typeIdentitySpelling(&lRecTy) ==
+                    type_identity::typeIdentitySpelling(&rRecTy)) {
+                sema::TypeRef nullableTy = lRecTy;
+                nullableTy.nullable = true;
+                llvm::StructType* carrierTy = nullableValueStructTy(&lRecTy);
+                if (carrierTy) {
+                    auto carrierOf = [&](llvm::Value* v, bool alreadyCarrier)
+                        -> llvm::Value* {
+                        if (alreadyCarrier) return v;
+                        // The carrier of a PRESENT value (§8.4's wrapper reads
+                        // the tag first, then the payload).
+                        llvm::AllocaInst* slot = entryAlloca(carrierTy);
+                        builder_.CreateStore(builder_.getInt8(1),
+                                             builder_.CreateStructGEP(carrierTy, slot, 0));
+                        builder_.CreateStore(v, builder_.CreateStructGEP(carrierTy, slot, 1));
+                        return builder_.CreateLoad(carrierTy, slot);
+                    };
+                    llvm::Value* lc = carrierOf(l, lNullable);
+                    llvm::Value* rc = carrierOf(r, rNullable);
+                    llvm::Value* eq = emitValueEquality(lc, rc, &nullableTy);
+                    return op == "=" ? eq : builder_.CreateNot(eq);
+                }
+            }
             return builder_.getInt1(op == "<>");
         }
     }

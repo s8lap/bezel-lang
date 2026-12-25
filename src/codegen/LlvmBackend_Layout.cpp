@@ -5193,6 +5193,20 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
         auto bit = builtinDesc_.find(tn);
         if (bit != builtinDesc_.end()) targetDesc = bit->second;
     }
+    // fix #11371 (§12.7, v0.377; §8.6, v0.376): a BUILT-IN RECORD's box
+    // carries the record's own RUNTIME TYPE IDENTITY (the box vtable's word
+    // 0), so `o is ExceptionInfo` resolves the target the way `o is Point`
+    // resolves a user record's. Before this the built-in records had no
+    // descriptor at all, so the test found no target and was DROPPED (the
+    // "failed to lower to a value" warning, #3079) — the same drop a built-in
+    // record's `Object` surface had.
+    //
+    // `boxDescriptorFor` above already resolves it — it is the ONE place that
+    // answers "what descriptor does this type's box carry", and the built-in
+    // record's arm there mints the box vtable and hands out its word 0. So
+    // there is no second lookup here: the identity a type test reads and the
+    // identity the box bears are the SAME global by construction.
+    //
     // narrow #4926 (§12.7 / §8.6 / §14, v0.307): a builtin GENERIC COLLECTION
     // target (Array<T>, LinkedList<T>, Dictionary<K,V>, Set<T>, ...) has no
     // runtime descriptor at all — these are sealed, non-boxed REFERENCE types
@@ -6044,7 +6058,24 @@ llvm::Value* Emitter::lowerTypeTest(const ast::TypeTestExpr& te) {
                 // type!"), so the cast emitted MALFORMED IR. The bare-value arm
                 // below is for the kinds with no carrier; the Range HAS one.
                 isRangeType(rt) ||
-                isDictEntryRecordTy(rt) || isNullableDictEntryTy(rt) ||
+                // fix #11371 / #10030 (§31.4 / §4.8 / §2.15 / §17.4 / §7.2 /
+                // §8.6, v0.376): a BUILT-IN RECORD — spec §31.4's
+                // `ExceptionInfo`, stdlib §4.8's `DictionaryEntry<K, V>`,
+                // stdlib §2.15's `JsonOptions` — carries no `ast::TypeDecl`, so
+                // the declaration-kind disjunct below never saw it, and the
+                // cast emitted the BARE payload struct where every consumer
+                // reads the tagged {i8 hasValue, payload} carrier: the
+                // `<> null` test extracted the payload's FIRST WORD (a string
+                // pointer) as the i8 hasValue tag and compared a POINTER with
+                // an i8 zero ("Both operands to ICmp instruction are not of
+                // the same type!"), so the cast emitted MALFORMED IR and the
+                // build died with "codegen error: IR verification failed".
+                // The carrier EXISTS for this family (§7.2:
+                // `nullableValueStructTy` routes ExceptionInfo / JsonOptions
+                // through `isNullableValueStructBuiltinTy`), so this is the
+                // Range/#10793 twin of the same family. ONE predicate for the
+                // family — the same one the boxing and the vtable read.
+                sema::isBuiltinRecordWithComponents(&rtBase) ||
                 (rt->kind == sema::TypeRef::Kind::Named && rt->declaration &&
                  (rt->declaration->kind == ast::TypeDeclKind::Record ||
                   rt->declaration->kind == ast::TypeDeclKind::Enum ||
@@ -13578,7 +13609,7 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
     // whose layout is its components, so the entry is no longer a SECOND
     // comparison beside the record path.
     if (fieldTy && l->getType()->isStructTy() &&
-        r->getType()->isStructTy()) {
+        r->getType()->isStructTy() && l->getType() == r->getType()) {
         std::vector<RecordMember> members;
         std::vector<sema::TypeRef> primTypes;
         if (collectBuiltinRecordMembers(fieldTy, members, primTypes))
@@ -13594,8 +13625,18 @@ llvm::Value* Emitter::emitValueEquality(llvm::Value* l, llvm::Value* r,
     // assume ptr-means-string (that would wrongly content-compare class
     // references). Both real call sites pass the record type, so this fallback
     // is purely defensive.
-    if (auto* nested = llvm::dyn_cast<llvm::StructType>(l->getType()))
+    //
+    // fix #11371 (§8.3 / §9.2, v0.376): the two operands must have the SAME
+    // LLVM type for a struct comparison — the member slots are extracted from
+    // BOTH, so a mismatched pair read past the end of the narrower operand
+    // (issue #11371: the compiler ABORTED on `CreateExtractValue` of a
+    // scalar). Such a pair is not a comparison at all: it is a record
+    // against an operand of a DIFFERENT type, which §8.3 / §9.2 answer
+    // "unequal without the body running".
+    if (auto* nested = llvm::dyn_cast<llvm::StructType>(l->getType())) {
+        if (r->getType() != l->getType()) return builder_.getInt1(false);
         return emitStructEquality(l, r, nested);
+    }
     // Inline-array shape with no declared element type (defensive): recurse
     // element-wise so an aggregate operand never reaches the scalar ICmp below
     // (which rejects array operands). per §15.1.2

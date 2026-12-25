@@ -20,6 +20,7 @@
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/WithFamily.hpp"  // fix #11371: isBuiltinRecordWithComponents — §37.8 the built-in records are value kinds too
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
@@ -29833,11 +29834,28 @@ struct BoxEscapeWalker {
         if (t->kind == K::Primitive)
             return t->primitive != P::None && t->primitive != P::Object &&
                    t->primitive != P::String;
-        if (t->kind == K::Named && t->declaration && t->genericArgs.empty()) {
-            auto k = t->declaration->kind;
-            return k == ast::TypeDeclKind::Record ||
-                   k == ast::TypeDeclKind::Enum ||
-                   k == ast::TypeDeclKind::Choice;
+        if (t->kind == K::Named && t->genericArgs.empty()) {
+            // fix #11371 (§8.4 / §8.6 / §37.8, v0.376): a BUILT-IN RECORD
+            // (spec §31.4's `ExceptionInfo`, stdlib §4.8's
+            // `DictionaryEntry<K, V>`, stdlib §2.15's `JsonOptions`) carries
+            // no `ast::TypeDecl`, so the `t->declaration` test below never saw
+            // it — and the walker's relaxation (a value kind's `=` against an
+            // `Object` boxes the VALUE side and dispatches through the
+            // box-equals thunk, which only READS `other`) did not fire: the
+            // `Object` local's box was classified as ESCAPING, its scope-end
+            // `bz_box_release` was not armed, and the box leaked.
+            //
+            // MEASURED (issue #11371): `var o: Object := 3; var r := new
+            // ExceptionInfo("T","M","S"); Console.WriteLine(r = o);` leaked
+            // the 24-byte `int` box; the USER record's twin (`Point` for the
+            // record) was ASan/LSan clean.
+            if (sema::isBuiltinRecordWithComponents(t)) return true;
+            if (t->declaration) {
+                auto k = t->declaration->kind;
+                return k == ast::TypeDeclKind::Record ||
+                       k == ast::TypeDeclKind::Enum ||
+                       k == ast::TypeDeclKind::Choice;
+            }
         }
         return false;
     }

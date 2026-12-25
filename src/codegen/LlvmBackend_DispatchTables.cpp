@@ -15,6 +15,7 @@
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 
 #include "sema/TypeResolution.hpp"  // #2069: sema::typeArgRuntimeReified (strict oracle)
+#include "sema/WithFamily.hpp"  // fix #11371 / #10030: sema::isBuiltinRecordWithComponents — §8.6 the built-in records' ONE predicate
 
 namespace bezel::codegen {
 
@@ -10985,9 +10986,19 @@ bool Emitter::isBoxableValueType(const sema::TypeRef* rt) {
             return true;
         return false;
     }
-    // stdlib §4.8: `public record DictionaryEntry<K, V>(Key: K, Value: V);` is
-    // a record like any other, modelled without a declaration.
-    if (isDictEntryRecordTy(rt) || isNullableDictEntryTy(rt)) return true;
+    // fix #11371 / #10030 (§8.6 / §9.1, v0.376): a BUILT-IN RECORD — the
+    // records the spec / stdlib declare as `public record` and this compiler
+    // models WITHOUT a user `ast::TypeDecl` (spec §31.4's `ExceptionInfo`,
+    // stdlib §4.8's `DictionaryEntry<K, V>`, stdlib §2.15's `JsonOptions`) —
+    // is a VALUE TYPE (§9.1), so §8.6 boxes it into `Object` like a user
+    // record. ONE predicate for the family (`sema::isBuiltinRecordWithComponents`:
+    // the record's runtime layout IS its declared components), so the boxing,
+    // the vtable and the equality cannot drift apart.
+    //
+    // The generic member (stdlib §4.8's `DictionaryEntry<K, V>`) is admitted
+    // WITH its instantiation: the vtable is named by the type's full identity
+    // (§2.8.3 rule 4), so each instantiation has its own.
+    if (sema::isBuiltinRecordWithComponents(rt)) return true;
     // §4.16 / §8.6 (#970): span value structs box into IReadOnlySpan<T>.
     if (isSpanLikeTypeName(rt)) return true;
     // fix #2804 (§8.6 "Boxing of inline arrays"): "Non-owning inline arrays
@@ -11095,10 +11106,18 @@ llvm::GlobalVariable* Emitter::boxDescriptorFor(const sema::TypeRef* rt) {
     // fix #2915 (§8.6 "Boxing of the unit value"): `o is ()` — the same global
     // boxUnitValue stores at vtable[0], so the box and the target agree.
     if (rt->kind == K::Unit) return unitBoxDescriptor();
-    if (isDictEntryRecordTy(rt))
-        return llvm::cast<llvm::GlobalVariable>(
-            ensureDictEntryBoxVtable(rt)->getInitializer()->getAggregateElement(
-                0u));
+    // fix #11371 / #10030 (§8.6, v0.376; §12.7, v0.377): a BUILT-IN RECORD's
+    // box carries the record's own RUNTIME TYPE IDENTITY — the identity a
+    // §12.7 type test consults ("its runtime type is its static type (§8.2)",
+    // and §8.2's "runtime type identity is fixed at allocation and cannot be
+    // overridden"). It is the box vtable's word 0, so the identity a test
+    // reads and the identity the box bears are the SAME global.
+    if (sema::isBuiltinRecordWithComponents(rt)) {
+        llvm::GlobalVariable* vt = ensureBuiltinRecordBoxVtable(rt);
+        if (vt)
+            return llvm::cast<llvm::GlobalVariable>(
+                vt->getInitializer()->getAggregateElement(0u));
+    }
     return nullptr;
 }
 
@@ -11372,12 +11391,55 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     return vtGV;
 }
 
-// The entry is a record without a declaration, so its box vtable is minted from
-// the type alone, on demand. Vtable and descriptor are named by the type's full
-// identity and are one per program (§2.8.3 rule 4): a box made in one module
-// answers another module's type test, and no two types share a name.
-llvm::GlobalVariable* Emitter::ensureDictEntryBoxVtable(
+// fix #11371 / #10030 (§8.6 / §8.3 / §9.1 / §8.5, v0.376): the box vtable of
+// a BUILT-IN RECORD — the records the spec / stdlib declare as `public record`
+// and this compiler models WITHOUT a user `ast::TypeDecl`:
+//
+//   spec  §31.4   `public record ExceptionInfo(TypeName: string, Message: string, StackTrace: string);`
+//   stdlib §4.8   `public record DictionaryEntry<K, V>(Key: K, Value: V);`
+//   stdlib §2.15  `public record JsonOptions(…);`
+//
+// It is ONE function for the family (it was #10030's `ensureDictEntryBoxVtable`
+// for the entry alone, and this lane's `ensureBuiltinRecordBoxVtable` for the
+// non-generic members — two mechanisms for one question, now one).
+//
+// §8.6: "When a value type is used where `Object` (or an interface implemented
+// by the value type) is expected, the value is **boxed**: a heap-allocated
+// wrapper holds the value." A built-in record is a value type (§9.1), so it
+// boxes — WITHOUT this vtable the boxing was a SILENT NO-OP (`boxValue`'s "no
+// descriptor" fallback returned the raw value), the record's struct bytes
+// landed in an `Object` slot, and every `Object` operation on it read garbage:
+// `o is ExceptionInfo` did not lower, `o.ToString()` did not lower, and
+// `ExceptionInfo = o` answered "unequal" whatever the object held.
+//
+// The vtable is the record's `Object` surface, and every slot is the SAME code
+// the unboxed spelling uses — so the two cannot disagree:
+//
+//   [4] Equals      §8.3 / §9.1: the ONE per-member comparison, over the
+//                   record's DECLARED COMPONENTS (the member list #11173
+//                   established — `collectBuiltinRecordMembers`), each at its
+//                   own declared type — `emitValueEquality`.
+//   [5] GetHashCode §8.3: the fold over the SAME member list (seed 17,
+//                   `h = h*31 + memberHash`), so "if `a.Equals(b)` then
+//                   `a.GetHashCode() = b.GetHashCode()`" holds by
+//                   construction — `emitValueHashCode`.
+//   [3] ToString    §8.5: the record's own rendering — `emitValueToString`.
+//   [2] Dispose     §37.8: the no-op dispose every box carries.
+//
+// The vtable and its descriptor are named by the type's FULL identity and are
+// one per program (§2.8.3 rule 4): a box made in one module answers another
+// module's type test, no two types share a name, and the GENERIC member
+// (stdlib §4.8's `DictionaryEntry<K, V>`) gets one vtable PER INSTANTIATION —
+// the entry is INVARIANT (§12.9 — a record's type parameters are invariant),
+// so a `DictionaryEntry<string, int>` box and a `DictionaryEntry<int, string>`
+// box must never share one.
+llvm::GlobalVariable* Emitter::ensureBuiltinRecordBoxVtable(
         const sema::TypeRef* rt) {
+    // ONE predicate for the family — the record whose runtime layout IS its
+    // declared components (stdlib §9.8's `Range<T>`, whose layout carries a
+    // flags bit and two recomputed components beside its slots, is NOT one and
+    // keeps its own comparison and its own boxing).
+    if (!sema::isBuiltinRecordWithComponents(rt)) return nullptr;
     const std::string id = type_identity::typeIdentitySpelling(rt);
     if (llvm::GlobalVariable* minted = module_->getNamedGlobal("bvt$box$" + id))
         return minted;
@@ -11509,7 +11571,13 @@ llvm::GlobalVariable* Emitter::boxVtableFor(const sema::TypeRef* rt) {
     // Gated by the same predicate isBoxableValueType uses (Kind::Unit), so
     // boxValue never leaves an admitted unit unboxed.
     if (rt->kind == K::Unit) return ensureUnitBoxVtable();
-    if (isDictEntryRecordTy(rt)) return ensureDictEntryBoxVtable(rt);
+    // fix #11371 / #10030 (§8.6): a BUILT-IN RECORD's box vtable — its
+    // `Object` surface (§8.6's boxing, §8.3's value equality over the
+    // record's DECLARED COMPONENTS, §8.3's hash law, §8.5's ToString). Minted
+    // on demand, named by the type's full identity, so the generic member
+    // gets one per instantiation (§2.8.3 rule 4).
+    if (sema::isBuiltinRecordWithComponents(rt))
+        return ensureBuiltinRecordBoxVtable(rt);
     // §4.16 / §8.6 (#970): span types box into IReadOnlySpan<T>.
     if (isSpanLikeTypeName(rt)) {
         llvm::Type* elemTy = i32();  // fallback: int element

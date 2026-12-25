@@ -10627,8 +10627,6 @@ private:
     // has no user virtuals, so the slot is not one of theirs.
     static constexpr unsigned kBoxPayloadOwnerSlot = kVirtualMethodsBase;
     static constexpr unsigned kBoxVTableSlots = kBoxPayloadOwnerSlot + 1;
-    // The box vtable of the `DictionaryEntry<K, V>` type `rt` (stdlib §4.8).
-    llvm::GlobalVariable* ensureDictEntryBoxVtable(const sema::TypeRef* rt);
     // The payload-owner slot of a box of `rt` (§37.8).
     llvm::Constant* boxPayloadOwner(const sema::TypeRef* rt);
     // The type a box of an `rt` value holds (§8.6): `rt` under the active
@@ -10944,6 +10942,21 @@ private:
     // descriptor; for records the iface-method slots are filled so dispatch on
     // a boxed record reaches the implementing method.
     llvm::GlobalVariable* boxVtableFor(const sema::TypeRef* rt);
+    // fix #11371 (§8.6 / §8.3 / §9.1, v0.376): the box vtable of a BUILT-IN
+    // RECORD (spec §31.4 / stdlib §4.8 / §2.15), minted on demand — the
+    // `Object` surface of a built-in record: §8.6's boxing, §8.3's value
+    // equality (over the record's DECLARED COMPONENTS, the ONE member list
+    // #11173 established) and §8.3's hash law ("if `a.Equals(b)` then
+    // `a.GetHashCode() = b.GetHashCode()`"), and §8.5's ToString.
+    //
+    // Null when the record has no box (a built-in record whose layout is not
+    // its components — stdlib §9.8's `Range<T>` — keeps its own comparison).
+    //
+    // The box's DESCRIPTOR (§12.7) is this vtable's word 0, and
+    // `boxDescriptorFor` hands it out — so the tag a type test reads and the
+    // tag the box bears are the SAME global.
+    llvm::GlobalVariable* ensureBuiltinRecordBoxVtable(
+        const sema::TypeRef* rt);
 
     // §8.6: is `rt` a value type that boxes when coerced to Object/interface
     // (record, enum, value primitive, or inline array)? Reference types

@@ -10,6 +10,7 @@
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "llvm/ADT/STLFunctionalExtras.h"  // llvm::function_ref (fix #4901)
 #include "sema/TypeSpelling.hpp"  // fix #11040: the refusal names the instantiation
+#include "sema/WithFamily.hpp"  // fix #11371: isBuiltinRecordWithComponents — §37.8 the built-in records are value kinds too
 #include "sema/RefParamStoreSummary.hpp"  // fix #9589: the library's recorded by-value parameter non-escape verdict for an imported callee
 #include "sema/EnumerableElem.hpp"  // sema::userEnumerableElemType: the `T` of the `IEnumerable<T>` a user type implements
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
@@ -22691,11 +22692,23 @@ struct ParamEscapeWalker {
         if (t->kind == K::Primitive)
             return t->primitive != P::None && t->primitive != P::Object &&
                    t->primitive != P::String;
-        if (t->kind == K::Named && t->declaration && t->genericArgs.empty()) {
-            auto k = t->declaration->kind;
-            return k == ast::TypeDeclKind::Record ||
-                   k == ast::TypeDeclKind::Enum ||
-                   k == ast::TypeDeclKind::Choice;
+        if (t->kind == K::Named && t->genericArgs.empty()) {
+            // fix #11371 (§8.4 / §8.6 / §37.8, v0.376): a BUILT-IN RECORD
+            // (spec §31.4's `ExceptionInfo`, …) carries no `ast::TypeDecl`,
+            // so the `t->declaration` test below never saw it — and the
+            // premise this predicate carries ("a value kind's `=` against an
+            // `Object` dispatches through the generated box-equals thunk,
+            // which only READS `other`") did not hold for it, so the walk
+            // treated the `Object` parameter's box as escaping. The same
+            // relaxation the local-side walker applies (fix #6733's
+            // `isValueKindOperand`, EscapeAnalysis.cpp) applies here.
+            if (sema::isBuiltinRecordWithComponents(t)) return true;
+            if (t->declaration) {
+                auto k = t->declaration->kind;
+                return k == ast::TypeDeclKind::Record ||
+                       k == ast::TypeDeclKind::Enum ||
+                       k == ast::TypeDeclKind::Choice;
+            }
         }
         return false;
     }

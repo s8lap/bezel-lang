@@ -396,6 +396,17 @@ inline bool builtinRecordLayoutIsComponents(std::string_view head) {
     return true;
 }
 
+// fix #11371 (§9.1 / §31.4 / stdlib §4.8 / stdlib §2.15, v0.376): is `rt` a
+// BUILT-IN RECORD whose runtime layout IS its declared components — the ONE
+// predicate the boxing (§8.6), the equality (§9.1) and the escape-analysis
+// (§37.8) sites share, so the built-in family and the user family cannot
+// drift (the built-in records carry no `ast::TypeDecl`, so every site that
+// asked "is this a record?" through `TypeDeclKind::Record` missed them).
+inline bool isBuiltinRecordWithComponents(const TypeRef* rt) {
+    return isBuiltinRecordTypeRef(rt) &&
+           builtinRecordLayoutIsComponents(builtinRecordName(rt));
+}
+
 // Does the compiler mint the §9.5 copy of this built-in record's storage?
 // The intrinsic span records (stdlib §3.3 / §4.14 / §4.15 — their copy is
 // minted from the shared `{ptr source, i32 start, i32 length}` struct, see
