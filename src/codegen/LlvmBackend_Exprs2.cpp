@@ -19603,7 +19603,8 @@ llvm::Value* Emitter::buildRecordValue(
             inlinedCtorFn_ = currentFn_;
             inlinedCtorEnd_ = nullptr;
             inlinedCtorEndScopeDepth_ = disposeStack_.size();
-            lowerScopedBlock(cd->body, bodyStartIdx);
+            const bool recCtorBodyTerminated =
+                lowerScopedBlock(cd->body, bodyStartIdx);
             // The end block exists only if the body took the early
             // `return;`.
             llvm::BasicBlock* ctorEndBB = inlinedCtorEnd_;
@@ -19623,6 +19624,14 @@ llvm::Value* Emitter::buildRecordValue(
                     builder_.CreateBr(ctorEndBB);
                 builder_.SetInsertPoint(ctorEndBB);
             }
+            // §22.16 (v0.377): the `ensures` clauses of the INLINED record
+            // constructor body evaluate at the constructor's COMPLETION — the
+            // end block an early `return;` reaches, or the body's
+            // fall-off-the-end block. A body that exits by `throw` checks
+            // nothing (§22.16's throw-exit row), so the diverged case
+            // evaluates no clause.
+            if (ctorEndBB || !recCtorBodyTerminated)
+                emitInlinedCtorEnsures(cd, t->name);
         }
         if (analyzeRecordCtorClosures) {
             closureLocalCapturedCell_ =

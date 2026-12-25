@@ -5809,6 +5809,98 @@ void Emitter::captureOldOperands(
     // terminator. The caller continues from `builder_.GetInsertBlock()`.
 }
 
+// §22.16 (v0.377): evaluate a member's `ensures` clauses, in declaration
+// order, raising `ContractViolationException` on the first clause that
+// evaluates false. The ONE evaluation of a postcondition clause, shared by
+// the two places §22.16 gives it an evaluation point:
+//
+//   * a compiled member's return edge — `finalizeEnsuresEpilogue` (the
+//     method path's epilogue, which the COMPILED constructor path arms too:
+//     `armEnsuresEpilogue` + `finalizeEnsuresEpilogue`);
+//   * an INLINED constructor body's completion — the record construction
+//     site (`buildRecordValue`), where the constructor body is lowered into
+//     the CALLER's function and therefore has no epilogue of its own.
+//
+// §22.16's normal-return-edge order is "`ensures` clauses, declaration order
+// → the class invariant, at instrumented boundaries → scope-end disposals",
+// so the caller of this helper decides what runs after the clauses (the
+// invariant, the scope-end disposals) — this helper only evaluates them.
+//
+// The clause EXPRESSION is typed `bool` and pure (§22.16), so a clause that
+// faults propagates its own exception (never converted to
+// `ContractViolationException`) — the ordinary lowering of the expression
+// does that.
+//
+// `releaseFrameCells` runs before the throw of a failed clause: a clause that
+// fails ends the frame too, and the frame's capture cells (the ones the
+// scope end left to this epilogue) are given back there. The compiled
+// member's epilogue passes its own release; an INLINED constructor body
+// passes none — its body is lowered into the CALLER's function, so the
+// caller's frame (and the caller's scope-end disposals, which fire on the
+// unwind edge) own the cells, and releasing them here would give them back
+// twice.
+void Emitter::emitEnsuresClauseChecks(
+    const std::vector<ast::ContractClause>& clauses,
+    std::string_view typeName, std::string_view memberName,
+    llvm::Function* fn, const std::function<void()>& releaseFrameCells) {
+    for (const auto& c : clauses) {
+        if (c.kind != ast::ContractClause::Kind::Ensures) continue;
+        if (!c.expr) continue;
+        // §22.16 typing: each ensures expr is bool; the result temp holds the
+        // return value for `result` (Slice 4c). For Slice 4b the expressions
+        // reference parameters/this/statics only.
+        llvm::Value* condV = lowerExpr(*c.expr);
+        if (!condV) continue;  // lowering failure already diagnosed upstream
+        llvm::Value* failed = builder_.CreateNot(condV, "ens.fail");
+        auto* throwBB =
+            llvm::BasicBlock::Create(llvm_, "ens.throw", fn);
+        auto* contBB =
+            llvm::BasicBlock::Create(llvm_, "ens.cont", fn);
+        builder_.CreateCondBr(failed, throwBB, contBB);
+        builder_.SetInsertPoint(throwBB);
+        std::string msg = std::string("ensures postcondition of ") +
+                          std::string(typeName) + "." +
+                          std::string(memberName) + " failed";
+        llvm::Value* msgStr = lowerStringLiteral("\"" + msg + "\"", false);
+        if (releaseFrameCells) releaseFrameCells();
+        emitThrowContractViolation(msgStr);
+        builder_.SetInsertPoint(contBB);
+    }
+}
+
+
+// §22.16 (v0.377): the `ensures` clauses of an INLINED constructor body —
+// a record's, at the `new` site (`buildRecordValue`) — evaluate at the
+// constructor body's COMPLETION, the point §22.16 names for a constructor:
+// "`ensures` clauses evaluate on every normal-completion path — a `return`, a
+// unit-typed method falling off its end, an arrow body's completion, a
+// constructor body's completion".
+//
+// An inlined constructor body has no epilogue of its own (it is lowered into
+// the CALLER's function), so the clauses are evaluated here instead — through
+// the SAME `emitEnsuresClauseChecks` the compiled member's return edge uses,
+// so there is one evaluation of a postcondition clause in the compiler.
+//
+// Checked-contracts mode only: "in unchecked (release) mode — the default —
+// unproven `ensures` and `invariant` clauses are not evaluated" (§22.16's
+// Failure semantics). `requires` is outside the mode entirely.
+//
+// The caller positions the builder at the constructor's COMPLETION block: the
+// body's fall-off-the-end block, or the constructor's end block after an
+// early `return;` (§21.7's "Constructors and destructors use `return;` to
+// exit early"). A body that exits by `throw` never reaches this point —
+// §22.16's throw-exit row: "no clause evaluation of any kind".
+void Emitter::emitInlinedCtorEnsures(const ast::ConstructorDecl* cd,
+                                     std::string_view typeName) {
+    if (!checkedContracts_) return;
+    if (!cd || cd->contractClauses.empty()) return;
+    // No frame-cell release: the body is lowered into the CALLER's function,
+    // so the caller's frame owns the cells (see emitEnsuresClauseChecks).
+    emitEnsuresClauseChecks(cd->contractClauses, typeName, "constructor",
+                             currentFn_, /*releaseFrameCells=*/{});
+}
+
+
 void Emitter::finalizeEnsuresEpilogue() {
     if (!ensuresFn_) return;
     llvm::Function* fn = ensuresFn_;
@@ -5873,28 +5965,13 @@ void Emitter::finalizeEnsuresEpilogue() {
                                  entry.holder);
         }
     };
-    for (const auto& c : *clauses) {
-        if (c.kind != ast::ContractClause::Kind::Ensures) continue;
-        if (!c.expr) continue;
-        // §22.16 typing: each ensures expr is bool; the result temp holds the
-        // return value for `result` (Slice 4c). For Slice 4b the expressions
-        // reference parameters/this/statics only.
-        llvm::Value* condV = lowerExpr(*c.expr);
-        if (!condV) continue;  // lowering failure already diagnosed upstream
-        llvm::Value* failed = builder_.CreateNot(condV, "ens.fail");
-        auto* throwBB =
-            llvm::BasicBlock::Create(llvm_, "ens.throw", fn);
-        auto* contBB =
-            llvm::BasicBlock::Create(llvm_, "ens.cont", fn);
-        builder_.CreateCondBr(failed, throwBB, contBB);
-        builder_.SetInsertPoint(throwBB);
-        std::string msg = std::string("ensures postcondition of ") +
-                          typeName + "." + memberName + " failed";
-        llvm::Value* msgStr = lowerStringLiteral("\"" + msg + "\"", false);
-        releaseCells();
-        emitThrowContractViolation(msgStr);
-        builder_.SetInsertPoint(contBB);
-    }
+    // §22.16 (v0.377): the ONE evaluation of a postcondition clause. The
+    // compiled member's return edge (here) and an INLINED constructor body's
+    // completion (`emitInlinedCtorEnsures` — a record's, at the `new` site)
+    // both go through `emitEnsuresClauseChecks`. This frame's capture cells
+    // are released by the callback before the throw: a clause that fails ends
+    // the frame too.
+    emitEnsuresClauseChecks(*clauses, typeName, memberName, fn, releaseCells);
     // §22.16 (v0.240, #2941): public method exit — evaluate the class
     // invariant AFTER ensures clauses and BEFORE the original ret. The
     // §22.16 ordering is "ensures clauses, then the invariant", which is

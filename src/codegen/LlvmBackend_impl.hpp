@@ -10286,6 +10286,28 @@ private:
     // void). Clears the armed state.
     void finalizeEnsuresEpilogue();
 
+    // §22.16 (v0.377): evaluate a member's `ensures` clauses, in declaration
+    // order, raising `ContractViolationException` on the first false clause.
+    // The ONE evaluation of a postcondition clause: the compiled member's
+    // return edge (`finalizeEnsuresEpilogue`) and an INLINED constructor
+    // body's completion (the record construction site) both call this. The
+    // caller decides what runs after the clauses (§22.16's order: the class
+    // invariant, then the scope-end disposals). `releaseFrameCells` runs
+    // before the throw of a failed clause — the compiled member's epilogue
+    // passes its own release, an inlined constructor body passes none (the
+    // caller's frame owns the cells there).
+    void emitEnsuresClauseChecks(
+        const std::vector<ast::ContractClause>& clauses,
+        std::string_view typeName, std::string_view memberName,
+        llvm::Function* fn, const std::function<void()>& releaseFrameCells);
+
+    // §22.16 (v0.377): the `ensures` clauses of an INLINED constructor body
+    // (a record's at the `new` site) evaluate at the constructor body's
+    // completion. The caller positions the builder at that completion block; a
+    // body that exits by `throw` never gets here (§22.16's throw-exit row).
+    void emitInlinedCtorEnsures(const ast::ConstructorDecl* cd,
+                                std::string_view typeName);
+
     // §22.16 (v0.250, #3038): pre-walk the ensures clauses to find every
     // `old(E)` CallExpr and allocate a frame slot (in the entry block) for
     // the entry-time capture. Called from `emitFunctionBody` right before
