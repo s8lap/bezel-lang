@@ -34340,6 +34340,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     // has a gate of its own.
     checkBuiltinByteSpanArgAdmission(ce);
 
+    // fix #7200 (stdlib §2.12 / §6.7, §5.1, v0.376): the same §5.1 gate for
+    // the two built-in STATIC heads no other gate owned — stdlib §2.12's
+    // `BitConverter` family and stdlib §6.7's `Task.Delay`. Their declared
+    // parameter types are read from the ONE built-in parameter table and the
+    // shared admission test answers the §5.1 question at each position.
+    checkBuiltinStaticDeclaredParams(ce);
+
     // §7.5 / FINDING [3] ADDENDUM: a null-conditional call `x?.M(args)` is
     // ALWAYS nullable — it returns null when the receiver is null. The callee is
     // a NullCondMemberExpr; lift the (raw) return type recorded above to its
@@ -41759,6 +41766,157 @@ void ExprTC::checkBuiltinByteSpanArgAdmission(const ast::CallExpr& ce) {
             collectionLiteralTargetSpelling(effTy) +
             "` is never implicitly convertible to " +
             builtinParamTypeSpelling(kinds) + " (\xC2\xA7""5.1) (#7999)");
+}
+
+// fix #7200 (stdlib §2.12 / §6.7, §5.1, v0.376): the §5.1 admission gate for
+// the built-in STATIC heads whose DECLARED parameter types no other gate
+// owned.
+//
+// THE DEFECT. A built-in has no `MethodSymbol`, so §22.5's per-argument
+// assignability (`checkArgsAgainstParams`) never runs for it, and the §5.1
+// question at its argument positions is asked by the HEAD-SPECIFIC gates:
+// `checkBuiltinStringDeclaredParams` owns the §9.6 `string` head,
+// `checkBuiltinMathConvertCallArgs` owns §2.2's `Math` and §2.3's `Convert`,
+// `checkBuiltinCallAdmission` owns the value built-ins
+// (`kBuiltinValueParamHeads`), `checkBuiltinByteSpanArgAdmission` owns §3.2's
+// `Encoding.GetBytes`, `checkBuiltinStringBuilderCall` owns §3.1's
+// `StringBuilder`, and `checkBuiltinCollectionCallArgs` owns the §4.x
+// collections.
+//
+// stdlib §2.12's `BitConverter` and stdlib §6.7's `Task.Delay` were in NONE
+// of those sets, and neither carried a row in the ONE built-in parameter
+// table (`common::kBuiltinParams`) — so no gate could read a declared type at
+// their argument positions at all. MEASURED on this lane's base
+// (`d74ba724b`, spec v0.376), `build/bezelc` rebuilt at that tip:
+//
+//   var v: long  := 200L;   Task.Delay(v);            -> COMPILED, exit 0
+//   var v: uint  := 200U;   Task.Delay(v);            -> COMPILED, exit 0
+//   var v: ulong := 200UL;  Task.Delay(v);            -> COMPILED, exit 0
+//   var b: bool  := true;   Task.Delay(b);            -> COMPILED, exit 0
+//   var s: string := "x";   Task.Delay(s);            -> COMPILER ABORT:
+//        "codegen error: IR verification failed (malformed IR emitted)"
+//   const K: long := 5000000000L;  Task.Delay(K);    -> COMPILED
+//   var v: long  := 200L;   BitConverter.Int32BitsToFloat(v);
+//                                                      -> COMPILED, exit 0
+//   var v: uint  := 200U;   BitConverter.Int32BitsToFloat(v);
+//                                                      -> COMPILED, exit 0
+//   var b: bool  := true;   BitConverter.Int32BitsToFloat(b);
+//                                                      -> COMPILER ABORT (the
+//                                                      same malformed IR)
+//   var v: double := 2.0;   BitConverter.FloatToInt32Bits(v);
+//                                                      -> COMPILED
+//
+// EVERY ONE OF THOSE IS A PROGRAM THE DOCUMENT DOES NOT DEFINE, and §5.1
+// decides each of them:
+//
+//   * `long` / `ulong` -> `int` and `uint` -> `int`: the conversion table has
+//     no row into `int` from either, and the never-implicit bullet names
+//     `uint` -> `int` outright ("Between signed and unsigned types of the
+//     same or narrower width (e.g. `int -> uint`, `uint -> int`,
+//     `short -> ushort`)");
+//   * `bool` -> `int`: "Between integers and `bool`" is never implicit;
+//   * `double` -> `float` (stdlib §2.12's `FloatToInt32Bits`): the table has
+//     no row, and only `float` -> `double` is listed;
+//   * a `string` at any of these positions: §4.6 says the compiler does not
+//     implicitly convert other types to `string`, and nothing converts a
+//     string to an integer;
+//   * an out-of-range CONSTANT: §5.1's constant narrowing is VALUE-based —
+//     "a constant whose value does not fit the target's range is a compile
+//     error at the conversion site — never a silent truncation" — so
+//     `Task.Delay(5000000000L)` is an error and `Task.Delay(200L)` (a
+//     constant that FITS) is well-typed.
+//
+// THE FIX. The DECLARED type of each position is transcribed into the ONE
+// built-in parameter table (the `kinds` column of the rows this fix adds),
+// and the shared admission test `builtinArgAdmitsKind` answers the §5.1
+// question at that position — identity, the conversion table's widening, and
+// §5.1's value-based constant narrowing, which is why an in-range `long`
+// CONSTANT stays well-typed and an out-of-range one is refused at the
+// conversion site.
+//
+// `Task.Delay`'s `TimeSpan` OVERLOAD. stdlib §6.7 declares
+// `Delay(duration: TimeSpan, token: CancellationToken := ...)` beside the
+// `int` form, and the table's fixed vocabulary has no `TimeSpan` bit — so
+// the row transcribes the `int` overload and this gate admits a `TimeSpan`
+// argument at that position by the OVERLOAD it selects (§22.6's
+// applicability), exactly as §22.6 picks a candidate.
+void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
+    // ONE diagnostic per call: a check that already spoke about THIS call
+    // has the first word (the §7.3 nullability gate, the §22.5 binder and
+    // the other §5.1 gates all report at a location inside this call's
+    // span).
+    for (const auto& d : ctx_.diagnostics().diagnostics()) {
+        if (d.severity != Severity::Error) continue;
+        if (d.location.line != ce.span.begin.line) continue;
+        if (d.location.offset < ce.span.begin.offset) continue;
+        if (d.location.offset > ce.span.end.offset) continue;
+        return;
+    }
+    auto [tgt, member] = builtinInstanceCallee(ce.callee.get());
+    if (!tgt || member.empty()) return;
+    // THE HEAD: the STATIC spelling — a bare type name (`Task.Delay(...)`,
+    // `BitConverter.Int32BitsToFloat(...)`). A user type of the same name
+    // carries a declaration and is checked by the ordinary user-method
+    // machinery, so it is excluded here.
+    auto* tid = dynamic_cast<const ast::IdentifierExpr*>(tgt);
+    if (!tid) return;
+    const std::string_view head = tid->name;
+    // THE HEADS THIS GATE OWNS. The two built-in static classes whose
+    // declared parameter types no other §5.1 gate asks about; the TABLE
+    // decides which of their members and which of their positions carry a
+    // declared type.
+    if (head != "Task" && head != "BitConverter") return;
+    // THE DECLARED FORMS of this member at this argument count, read out of
+    // the ONE built-in parameter table.
+    const std::vector<common::BuiltinParamForm> forms =
+        common::builtinParamForms(head, member, ce.args.size());
+    if (forms.empty()) return;
+    const common::BuiltinParamForm& form = forms.front();
+    // The standard library's section that declares this head — quoted in the
+    // refusal so the diagnostic points at the declaration, not at the
+    // compiler.
+    const char* section = head == "Task" ? "6.7" : "2.12";
+    for (std::size_t p = 0; p < form.total; ++p) {
+        if (p >= ce.args.size()) break;
+        const std::uint32_t kinds =
+            p < form.kinds.size() ? form.kinds[p] : common::kBPTAny;
+        if (kinds == common::kBPTAny) continue;  // no type opinion here
+        const ast::CallArgument& arg = ce.args[p];
+        if (!arg.value || arg.isDiscard) continue;
+        // §22.3: a `ref`/`out`/`owned`/`scoped` modifier aliases or transfers
+        // the caller's slot under its own rule.
+        if (!arg.modifier.empty()) continue;
+        TypeRef* argTy = ctx_.exprType(*arg.value);
+        if (!argTy || argTy->kind == TypeRef::Kind::Error) continue;
+        // stdlib §6.7's `Task.Delay` OVERLOADS: the `TimeSpan` form takes a
+        // `TimeSpan` at the first position, and the table's vocabulary has
+        // no bit for it — so the overload the argument SELECTS (§22.6)
+        // admits it.
+        if (head == "Task" && member == "Delay" && p == 0 &&
+            argTy->kind == TypeRef::Kind::Named &&
+            ((argTy->declaration &&
+              argTy->declaration->name == "TimeSpan") ||
+             argTy->headName() == "TimeSpan"))
+            continue;
+        // §5.1: is the argument admissible at a parameter whose DECLARED
+        // type is `kinds`? The shared admission test answers it — identity,
+        // the conversion table's widening, and the value-based constant
+        // narrowing.
+        if (builtinArgAdmitsKind(arg.value.get(), argTy, kinds)) continue;
+        // THE REFUSAL. The wording is the `Encoding.GetBytes` gate's
+        // (#7999) — the two refusals of the §5.1 question at a built-in
+        // position read alike — with this gate's own head, section and issue.
+        ctx_.diagnostics().report(
+            Severity::Error, arg.value->span.begin,
+            "`" + std::string(head) + "." + std::string(member) +
+                "` expects " + builtinParamTypePhrase(kinds) +
+                " argument (stdlib \xC2\xA7" + std::string(section) + "); got `" +
+                collectionLiteralTargetSpelling(argTy) + "` — `" +
+                collectionLiteralTargetSpelling(argTy) +
+                "` is never implicitly convertible to " +
+                builtinParamTypeSpelling(kinds) + " (\xC2\xA7""5.1) (#7200)");
+        return;
+    }
 }
 
 // fix #3424 / #3425 (§22.5 "Optional parameters and named arguments",

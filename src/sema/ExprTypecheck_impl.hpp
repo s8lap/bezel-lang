@@ -7546,6 +7546,15 @@ private:
     // The reach is this one row-family: the `Encoding` head and the
     // two-argument `GetBytes`.
     void checkBuiltinByteSpanArgAdmission(const ast::CallExpr& ce);
+    // fix #7200 (stdlib §2.12 / §6.7, §5.1, v0.376): the §5.1 admission
+    // gate for the built-in STATIC heads whose declared parameter types no
+    // other gate owned — stdlib §2.12's `BitConverter` family and stdlib
+    // §6.7's `Task.Delay`. The declared type of each position is read out of
+    // the ONE built-in parameter table (the `kinds` column) and the shared
+    // admission test (`builtinArgAdmitsKind`) answers the §5.1 question at
+    // that position — identity, widening and the value-based constant
+    // narrowing alike.
+    void checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce);
     // Is the argument at `p` admissible at a parameter whose DECLARED type
     // is `kind`? `std::nullopt` means "this position is not the admission
     // question" (an untyped argument, a discard, or a `ref`/`out` slot).

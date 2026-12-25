@@ -789,7 +789,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 484> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 490> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -1881,6 +1881,67 @@ constexpr std::array<BuiltinParamRow, 484> kBuiltinParams = {{
     // way `ReadToEnd`'s are.
     {"TextReader", "Read", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "Read(): int"},
     {"TextReader", "ReadLine", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "ReadLine(): string?"},
+    // fix #7200 (stdlib §2.12 / §6.7, §5.1, v0.376): the DECLARED PARAMETER
+    // TYPES of the two built-in STATIC heads whose §5.1 argument gate no
+    // other gate owned — stdlib §2.12's `BitConverter` family and stdlib
+    // §6.7's `Task.Delay`.
+    //
+    // THE DEFECT, MEASURED on this lane's base (`d74ba724b`, spec v0.376):
+    // neither head is in `kBuiltinValueParamHeads` (the value built-ins the
+    // shared admission gate `checkBuiltinCallAdmission` owns), neither has a
+    // `MethodSymbol` (so §22.5's per-argument assignability never ran), and
+    // neither had a row here (so no gate could read a declared type at all):
+    //
+    //   var v: long := 200L;  Task.Delay(v);
+    //     -> COMPILED and RAN (exit 0) — the `long` was narrowed silently.
+    //   var v: uint := 200U;  Task.Delay(v);
+    //     -> COMPILED and RAN (exit 0) — `uint` -> `int` is §5.1's own
+    //        never-implicit bullet ("Between signed and unsigned types of the
+    //        same or narrower width (e.g. `int -> uint`, `uint -> int`, …)").
+    //   var b: bool := true;  Task.Delay(b);
+    //     -> COMPILED and RAN (exit 0) — §5.1 lists "between integers and
+    //        `bool`" as never implicit.
+    //   var s: string := "x"; Task.Delay(s);
+    //     -> the COMPILER ABORTED: "codegen error: IR verification failed
+    //        (malformed IR emitted)" — the string pointer was `sext` to i64.
+    //   const K: long := 5000000000L;  Task.Delay(K);
+    //     -> COMPILED — §5.1's constant narrowing is VALUE-based, and a
+    //        constant that does not fit `int`'s range "is a compile error at
+    //        the conversion site — never a silent truncation".
+    //   var v: long := 200L;  BitConverter.Int32BitsToFloat(v);
+    //     -> COMPILED and RAN (exit 0).
+    //   var v: double := 2.0;  BitConverter.FloatToInt32Bits(v);
+    //     -> COMPILED — §5.1's table has NO `double` -> `float` row.
+    //   var v: bool := true;  BitConverter.Int32BitsToFloat(v);
+    //     -> the COMPILER ABORTED (the same malformed IR).
+    //
+    // THE ROWS. The `kinds` column carries the DECLARED type of each
+    // position, in the table's own §5.1 vocabulary, and the `sig` column
+    // quotes the standard library's own declaration so a diagnostic can
+    // name the standard library's words.
+    //
+    // THE PARAMETER NAMES ARE EMPTY on purpose. `builtinParamNameCandidates`
+    // skips a row that carries no §22.5 name, so these rows add NO named-
+    // argument surface: `Task.Delay(milliseconds := 200)` binds exactly as it
+    // does today (the head is not one `isBuiltinNamedArgTableHead` claims),
+    // and the table's names column stays a transcription of the standard
+    // library's names rather than a new §22.5 contract. The positions are
+    // POSITIONAL, which is what the codegen arms lower them by.
+    //
+    // `Task.Delay` declares TWO overloads — `Delay(milliseconds: int, token:
+    // CancellationToken := CancellationToken.None): Task` and
+    // `Delay(duration: TimeSpan, token: CancellationToken := ...): Task`
+    // (stdlib §6.7) — and the table's vocabulary has no `TimeSpan` bit, so
+    // the rows below transcribe the `int` overload and the §5.1 gate admits
+    // a `TimeSpan` argument at that position by the OVERLOAD it selects
+    // (§22.6). The `token` position carries no type opinion: the token is a
+    // value type, and §7.3's nullability question is not this gate's.
+    {"BitConverter", "FloatToInt32Bits", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTFloat, 0, 0, 0, 0, 0, 0, 0}, "FloatToInt32Bits(value: float): int"},
+    {"BitConverter", "Int32BitsToFloat", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Int32BitsToFloat(value: int): float"},
+    {"BitConverter", "DoubleToInt64Bits", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTDouble, 0, 0, 0, 0, 0, 0, 0}, "DoubleToInt64Bits(value: double): long"},
+    {"BitConverter", "Int64BitsToDouble", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTLong, 0, 0, 0, 0, 0, 0, 0}, "Int64BitsToDouble(value: long): double"},
+    {"Task", "Delay", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int): Task"},
+    {"Task", "Delay", 2, 2, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int, token: CancellationToken): Task"},
 }};
 
 
