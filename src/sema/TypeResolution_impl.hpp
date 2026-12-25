@@ -1430,6 +1430,11 @@ private:
     // later slice).
     void checkAbstractImplementations();
 
+    // fix #11330 (§11.2 / §12.5, v0.377): the `abstract` / `closed` class's
+    // OWN §11.2 obligations — every member of the interfaces it lists, which
+    // it must declare `public abstract` or inherit.
+    void checkAbstractClassInterfaceMembers(TypeSymbol* t);
+
     // Per §12: inheritance must be well-founded (no cycles).  Diamond
     // inheritance (shared base through multiple paths) is legal for interfaces
     // — each base is visited once per DFS path, not globally, so a shared

@@ -11618,6 +11618,36 @@ bool memberIsPublic(const Symbol* m) {
            bms->visibility == ast::Visibility::None;
 }
 
+// §14.2 *Object's virtual members as witnesses* (§8.1 / §12.1, v0.360):
+// §8.1's three virtual members, as an INTERFACE member spells them:
+// `Equals(other: Object?)` — also `Equals(other: Object)` by §11.2's
+// nullability widening — `GetHashCode(): int`, `ToString(): string`. An
+// interface member spelled that way is matched "by the member that fills the
+// type's `Object` slot: on a class the inherited virtual member".
+//
+// Keyed on the RESOLVED parameter type, not on its spelling, and read through
+// the both-sources pattern (an IMPORTED interface member's parameter carries
+// no syntactic `declType` — it carries the resolved type on `resolvedDeclType`
+// instead; #2294/#2373's fallback).
+//
+// fix #11330 (§11.2 / §12.5, v0.377): this predicate became a SHARED one. The
+// `abstract` / `closed` class's own §11.2 obligation check reads it to know
+// that the INHERITED `Object` slot discharges such an obligation — `Object` has
+// no `TypeSymbol`, so that member cannot be seen in the class's own closure.
+static bool isObjectSlotInterfaceMember(SemaContext& ctx,
+                                         const MethodSymbol* im) {
+    if (!im || im->isOperator) return false;
+    if (im->name == "GetHashCode" || im->name == "ToString")
+        return im->params.empty();
+    if (im->name != "Equals" || im->params.size() != 1) return false;
+    auto* p = dynamic_cast<ParameterSymbol*>(im->params.front());
+    if (!p) return false;
+    const TypeRef* pt =
+        p->declType ? ctx.resolvedType(*p->declType) : p->resolvedDeclType;
+    return pt && pt->kind == TypeRef::Kind::Primitive &&
+           pt->primitive == PrimitiveType::Object;
+}
+
 // fix #10746 (§11.2, §14.2 rule 2, v0.361): the ONE §11.2 member-type
 // comparison.
 //
@@ -12242,6 +12272,23 @@ void Resolver::checkAbstractImplementations() {
             }
             return true;
         };
+        // fix #11330 (§11.2 / §12.5, v0.377): the §11.2 obligation of an
+        // interface this class LISTS is the CLASS's own — §11.2: "An
+        // `abstract` or `closed` class that lists an interface has every member
+        // that the interface declares or inherits from an interface it extends,
+        // as any other class does. A member that the class neither implements
+        // nor inherits in a matching form is declared `public abstract` (§12.5),
+        // and leaving it out is a compile error at the class". The §12.5
+        // obligation the class INHERITS from its base is still excused below
+        // (`witnessOnly`) — the concrete subclass carries it.
+        //
+        // The check is a separate pass because the loops below read the §12.5
+        // obligations (the inherited abstract members), and their "satisfied"
+        // set is the CONCRETE members — an `abstract` declaration is a promise,
+        // not an implementation (§12.5). §11.2's obligation is discharged by
+        // the member's PRESENCE (declared `public abstract`, or inherited),
+        // which is a different question with a different answer.
+        if (witnessOnly && !isEnum) checkAbstractClassInterfaceMembers(t);
 
         // fix #10792 (§22.15 rule 1 "Checking and dispatch", v0.363): the
         // shared check for the INTERFACE-IMPLEMENTATION half of "Purity is
@@ -13472,18 +13519,6 @@ void Resolver::checkAbstractImplementations() {
         // through the both-sources pattern (an IMPORTED interface member's
         // parameter carries no syntactic `declType` — it carries the resolved
         // type on `resolvedDeclType` instead; #2294/#2373's fallback).
-        auto isObjectSlotInterfaceMember = [&](const MethodSymbol* im) -> bool {
-            if (!im || im->isOperator) return false;
-            if (im->name == "GetHashCode" || im->name == "ToString")
-                return im->params.empty();
-            if (im->name != "Equals" || im->params.size() != 1) return false;
-            auto* p = dynamic_cast<ParameterSymbol*>(im->params.front());
-            if (!p) return false;
-            const TypeRef* pt = p->declType ? resolvedOf(p->declType)
-                                            : p->resolvedDeclType;
-            return pt && pt->kind == TypeRef::Kind::Primitive &&
-                   pt->primitive == PrimitiveType::Object;
-        };
         // fix #10694 (§10.5 / §14.2 rule 4 / §11.2, v0.362): the ENUM's
         // missing-witness report, factored out so the USER-INTERFACE path
         // below and the BUILT-IN-head path that follows it share ONE wording.
@@ -13543,7 +13578,7 @@ void Resolver::checkAbstractImplementations() {
                 // before it (the shape the existing
                 // `interface_object_slot_witness_6015` row pins: an enum that
                 // lists `IEq`/`IShow` and declares nothing is admitted).
-                if (isEnum && isObjectSlotInterfaceMember(im)) continue;
+                if (isEnum && isObjectSlotInterfaceMember(ctx_, im)) continue;
                 MethodSymbol* impl = nullptr;
                 MethodSymbol* nameOnly = nullptr;
                 // #2186: track the declaring class of the chosen impl so its
@@ -15748,10 +15783,18 @@ void Resolver::checkAbstractImplementations() {
         // declaration"). The record/enum/choice arm is rejected by the
         // §9.7 declaration-site check, so there is nothing to do here.
         if (nested->kind != ast::TypeDeclKind::Class) return;
-        // §12.5: an abstract (or `closed`) class need not implement its
-        // inherited obligations — the concrete subclass carries them. The
-        // witness above skips the same kinds for the same reason.
-        if (typeIsAbstractOrClosed(nested)) return;
+        // fix #11330 (§11.2 / §12.5, v0.377): an ABSTRACT (or `closed`) class
+        // that LISTS `IAsyncDisposable` has the interface's member too. The
+        // §12.5 excuse this arm used to take — "an abstract (or `closed`) class
+        // need not implement its INHERITED obligations — is about a member the
+        // class INHERITS from its base; the `DisposeAsync` obligation is the
+        // class's OWN (§11.2: "An `abstract` or `closed` class that lists an
+        // interface has every member that the interface declares ... A member
+        // that the class neither implements nor inherits in a matching form is
+        // declared `public abstract` (§12.5)"). So the skip is GONE, and an
+        // abstract class that lists the head declares the member
+        // `public abstract method DisposeAsync(): Task;` — the concrete
+        // subclass overrides it (§12.5).
         // The obligation exists only where the class — or an ancestor, or an
         // interface it lists — declares the BUILT-IN `IAsyncDisposable`.
         // `inheritsBuiltinInterface` answers BY IDENTITY (Symbol.hpp): a
@@ -15790,14 +15833,25 @@ void Resolver::checkAbstractImplementations() {
             // `IAsyncDisposable` and provides no `DisposeAsync` member of
             // the interface's shape.
             if (!sawMember) {
+                // fix #11330 (§11.2 / §12.5, v0.377): the report's word for the
+                // class's kind, and — for an `abstract` / `closed` class — the
+                // `abstract` declaration §11.2 asks for.
+                const bool isAbstractKind = typeIsAbstractOrClosed(nested);
                 ctx_.diagnostics().report(
                     Severity::Error, nested->declLoc,
-                    std::string("class `") + std::string(nested->name) +
+                    std::string(isAbstractKind ? "abstract class `" : "class `") +
+                    std::string(nested->name) +
                     "` does not implement interface member `DisposeAsync` of "
                     "`IAsyncDisposable` — the interface declares `method "
                     "DisposeAsync(): Task;`, and §11.2 requires the "
-                    "implementing class to declare a matching member "
-                    "(\xC2\xA7""11.2 / \xC2\xA7""28.12)");
+                    "implementing class to declare a matching member" +
+                    (isAbstractKind
+                         ? "; an `abstract` or `closed` class declares it "
+                           "`public abstract method DisposeAsync(): Task;`"
+                         : "") +
+                    " (\xC2\xA7""11.2" +
+                    (isAbstractKind ? " / \xC2\xA7""12.5" : "") +
+                    " / \xC2\xA7""28.12)");
                 return;
             }
             ctx_.diagnostics().report(
@@ -15887,6 +15941,218 @@ void Resolver::checkAbstractImplementations() {
                         "`Task`, the implementation declares `") +
                         spellReturnTypeForDiag(implRetRef) + "` (\xC2\xA7""11.2)");
     });
+}
+
+// fix #11330 (§11.2 / §12.5, v0.377): THE `abstract` / `closed` CLASS'S OWN
+// §11.2 OBLIGATIONS.
+//
+// §11.2 (v0.377) *Interface declaration*:
+//
+//   "**An abstract class has every member of the interfaces it lists.** An
+//   `abstract` or `closed` class that lists an interface has every member that
+//   the interface declares or inherits from an interface it extends, as any
+//   other class does. A member that the class neither implements nor inherits
+//   in a matching form is declared `public abstract` (§12.5), and leaving it
+//   out is a compile error at the class"
+//
+// §12.5 (v0.377): "An abstract class need not override every abstract member
+// of its base. It has every member of an interface that it lists, at least as
+// an `abstract` declaration (§11.2)."
+//
+// The two obligations are SEPARATE. The §12.5 one — the abstract member the
+// class INHERITS from its base — travels to the concrete subclass (§12.5's
+// "An abstract class need not override every abstract member of its base").
+// The §11.2 one — the member of an interface the class LISTS — is the class's
+// OWN: the class declares it `public abstract` (or gives it a body), or
+// inherits it from a base class. Before this check the compiler excused BOTH
+// for an `abstract` / `closed` class (`witnessOnly` in
+// `checkAbstractImplementations`), so a class that listed an interface and
+// declared none of its members compiled clean — and a reader of the class
+// could not see what it had left open.
+//
+// WHAT IS OWED. The interfaces the class LISTS (its own base list), and the
+// interfaces those extend (§11.2: "every member that the interface declares
+// or inherits from an interface it extends"). A member the class INHERITS
+// from a base class discharges the obligation too (§11.2: "A member that the
+// class neither implements nor inherits in a matching form is declared
+// `public abstract`").
+//
+// WHAT IS NOT OWED. A member the COMPILER supplies needs no declaration:
+// `Dispose()` (§37.1) and the serializer family's synthesized members (§9.8).
+// The built-in heads that own those obligations are exempt from the SURFACE
+// read below (`kBuiltinIfaceConformanceOwnedElsewhere`), so the exemption is
+// the surface's own and not a second list here.
+//
+// A STATIC interface member (§11.8) has no `abstract` form in a class, so it
+// is not read here: `checkStaticInterfaceConformance` owns it (it demands a
+// body or an inherited member that matches).
+void Resolver::checkAbstractClassInterfaceMembers(TypeSymbol* t) {
+    if (!t || t->kind != ast::TypeDeclKind::Class) return;
+    if (!typeIsAbstractOrClosed(t)) return;
+
+    // The report's word for the class's kind (§11.7: `closed` subsumes
+    // `abstract` — both carry the same obligation).
+    const char* kindWord = typeIsClosed(t) ? "closed class" : "abstract class";
+
+    // ---- THE OBLIGATIONS ----------------------------------------------------
+    struct IfaceObligation {
+        std::string_view ifaceName;
+        std::string_view memberName;  // "indexer" for an indexer (§23.4)
+        std::size_t arity = 0;
+        bool isProperty = false;
+        bool isIndexer = false;
+        // The interface's own declaration of the member, when it has one —
+        // read for §14.2's *Object's virtual members as witnesses* rule.
+        const MethodSymbol* method = nullptr;
+    };
+    std::vector<IfaceObligation> obligations;
+
+    // The USER interfaces the class lists, and the interfaces those extend.
+    // §14.2's "the members a rule asks for": "The matching members that rules
+    // 1, 2, 4 and 7 ask for are I's own, declared and inherited, and no
+    // others" — so the EXTENDED interfaces' members are owed too.
+    std::unordered_set<TypeSymbol*> visitedIfaces;
+    {
+        std::vector<TypeSymbol*> work;
+        for (TypeSymbol* b : t->baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Interface) work.push_back(b);
+        while (!work.empty()) {
+            TypeSymbol* cur = work.back();
+            work.pop_back();
+            if (!cur || !visitedIfaces.insert(cur).second) continue;
+            for (Symbol* m : cur->members) {
+                if (auto* ms = dynamic_cast<MethodSymbol*>(m)) {
+                    // §11.8: a STATIC interface member is not an instance
+                    // obligation, and an operator is static — neither is read
+                    // here.
+                    if (ms->isOperator || hasMod(ms, "static")) continue;
+                    obligations.push_back(IfaceObligation{
+                        cur->name, ms->name, ms->params.size(), false, false,
+                        ms});
+                } else if (auto* ps = dynamic_cast<PropertySymbol*>(m)) {
+                    bool isStatic = false;
+                    for (auto mod : ps->modifiers)
+                        if (mod == "static") { isStatic = true; break; }
+                    if (isStatic) continue;
+                    if (ps->isIndexer) {
+                        obligations.push_back(IfaceObligation{
+                            cur->name, "indexer", ps->indexerParams.size(),
+                            true, true});
+                    } else {
+                        obligations.push_back(
+                            IfaceObligation{cur->name, ps->name, 0, true,
+                                            false});
+                    }
+                }
+            }
+            for (TypeSymbol* ib : cur->baseTypes)
+                if (ib && ib->kind == ast::TypeDeclKind::Interface)
+                    work.push_back(ib);
+        }
+    }
+
+    // The BUILT-IN interfaces the class lists. The surface is the standard
+    // library's own member table, closed over its extension edges — the same
+    // derivation the §12.5 completeness check reads (`builtinInterfaceAbstract
+    // Surface`), and the same one that exempts the disposal family's implicit
+    // `Dispose` and the serializer family's own members.
+    for (const TypeRef* br : nonSymbolBaseRefsOf(t)) {
+        if (!br || br->kind != TypeRef::Kind::Named || br->declaration) continue;
+        BuiltinAbstractSurface surf;
+        if (!builtinInterfaceAbstractSurface(namedTypeSimpleName(br),
+                                             br->genericArgs, surf))
+            continue;
+        const std::string_view head = namedTypeSimpleName(br);
+        for (const auto& [nm, ar] : surf.methods)
+            obligations.push_back(
+                IfaceObligation{head, nm, ar, false, false});
+        for (std::string_view pn : surf.properties)
+            obligations.push_back(
+                IfaceObligation{head, pn, 0, true, false});
+        if (surf.indexerParams)
+            obligations.push_back(IfaceObligation{head, "indexer",
+                                                  surf.indexerParams, true,
+                                                  true});
+    }
+    if (obligations.empty()) return;
+
+    // ---- WHAT THE CLASS HAS -------------------------------------------------
+    // The members the class DECLARES and the ones it INHERITS (§11.2: "A
+    // member that the class neither implements nor inherits in a matching
+    // form"). An ABSTRACT declaration counts here — that is the form §11.2
+    // asks for ("is declared `public abstract`") — and so does an abstract
+    // member INHERITED from a base class (the concrete subclass overrides it).
+    std::unordered_map<std::string_view, std::set<std::size_t>> methodArities;
+    std::unordered_set<std::string_view> propertyNames;
+    std::unordered_set<std::size_t> indexerArities;
+    {
+        std::vector<TypeSymbol*> work{t};
+        std::unordered_set<TypeSymbol*> seenClasses;
+        while (!work.empty()) {
+            TypeSymbol* cur = work.back();
+            work.pop_back();
+            if (!cur || !seenClasses.insert(cur).second) continue;
+            for (Symbol* m : cur->members) {
+                if (auto* ms = dynamic_cast<MethodSymbol*>(m)) {
+                    if (ms->isOperator || hasMod(ms, "static")) continue;
+                    // §11.2: only a `public` member MATCHES an interface
+                    // member.
+                    if (!memberIsPublic(ms)) continue;
+                    methodArities[ms->name].insert(ms->params.size());
+                } else if (auto* ps = dynamic_cast<PropertySymbol*>(m)) {
+                    bool isStatic = false;
+                    for (auto mod : ps->modifiers)
+                        if (mod == "static") { isStatic = true; break; }
+                    if (isStatic || !memberIsPublic(ps)) continue;
+                    if (ps->isIndexer)
+                        indexerArities.insert(ps->indexerParams.size());
+                    else
+                        propertyNames.insert(ps->name);
+                }
+            }
+            for (TypeSymbol* b : cur->baseTypes)
+                if (b && b->kind == ast::TypeDeclKind::Class) work.push_back(b);
+        }
+    }
+
+    // ---- REPORT -------------------------------------------------------------
+    for (const IfaceObligation& obl : obligations) {
+        bool satisfied = false;
+        if (obl.isIndexer) {
+            satisfied = indexerArities.count(obl.arity) > 0;
+        } else if (obl.isProperty) {
+            satisfied = propertyNames.count(obl.memberName) > 0;
+        } else {
+            auto it = methodArities.find(obl.memberName);
+            satisfied = it != methodArities.end() && it->second.count(obl.arity);
+            // §14.2 *Object's virtual members as witnesses*: "An interface
+            // member spelled as one of `Object`'s virtual members (§8.1) —
+            // `Equals(other: Object?)`, or `Equals(other: Object)` by §11.2's
+            // nullability widening, `GetHashCode(): int`, `ToString(): string`
+            // — is matched, under rules 1, 2, 4 and 7, by the member that
+            // fills the type's `Object` slot: on a class the INHERITED virtual
+            // member". `Object` has no TypeSymbol, so the closure walk above
+            // cannot see it; the three names are recognised by their SPELLING
+            // instead — a member spelled any other way (`IEquatable<T>`'s
+            // `Equals(other: T)`) is not the `Object` slot and is owed.
+            if (!satisfied && isObjectSlotInterfaceMember(ctx_, obl.method))
+                satisfied = true;
+        }
+        if (satisfied) continue;
+        // The member's KIND is named in the report, the way the user-interface
+        // path names it (§11.2: "a method matches a method, a property a
+        // property, and an indexer an indexer"): the obligation is the
+        // interface's PROPERTY when the interface declares a property.
+        const char* memberWord = obl.isProperty ? "property " : "member ";
+        ctx_.diagnostics().report(
+            Severity::Error, t->declLoc,
+            std::string(kindWord) + " `" + std::string(t->name) +
+            "` does not implement interface " + memberWord + "`" +
+            std::string(obl.memberName) + "` of `" +
+            std::string(obl.ifaceName) +
+            "` — a member that the class neither implements nor inherits in a "
+            "matching form is declared `public abstract` (§11.2 / §12.5)");
+    }
 }
 
 // §11.8 / §14.2 (v0.176, #807): re-run the type-bound BFS for every failure
@@ -16137,7 +16403,23 @@ void Resolver::checkStaticInterfaceConformance() {
                     im->isOperator
                         ? ("operator " + std::string(im->operatorToken))
                         : std::string(im->name);
-                // Candidates on the conforming type itself: statics only.
+                // Candidates on the conforming type itself, and on the base
+                // classes it inherits from: statics only.
+                //
+                // fix #11330 (§11.2 / §11.8 / §14.2, v0.377): §11.2 says "A
+                // static interface member (§11.8) has no `abstract` form in a
+                // class, so the class declares it with a body or INHERITS one
+                // that matches." The INHERITED form was refused here: the
+                // candidate search read `t->members` alone, so a class that
+                // inherits its static witness from a base class was told it
+                // "does not implement static interface member `Zero`" — a
+                // false rejection of a conforming class (the corpus case
+                // `s11_2_9853` pins the inherited form as legal).
+                //
+                // A static member IS inherited in Bezel (a derived class
+                // reaches its base's static members by name), so the base
+                // chain is walked here exactly as the instance-member path
+                // walks it.
                 bool nameFound = false;
                 bool matched = false;
                 // fix #9805 (§11.2, v0.376): a member matches "when it is
@@ -16151,147 +16433,182 @@ void Resolver::checkStaticInterfaceConformance() {
                     return !cms->isOperator && cms->name == im->name &&
                            hasMod(cms, "static");
                 };
-                for (Symbol* cm : t->members) {
-                    if (!suppliesName(cm)) continue;
-                    auto* cms = static_cast<MethodSymbol*>(cm);
-                    nameFound = true;
-                    if (cms->params.size() != im->params.size()) continue;
-                    // fix #10974 (§11.2, v0.376): the member's OWN type
-                    // parameters take part in the match by NUMBER (§11.2:
-                    // "the same number of type parameters of its own"), and
-                    // §11.8 applies "the §11.2 matching rule … to statics".
-                    // A static method declaring a different number of type
-                    // parameters than the interface member has no positional
-                    // correspondence to compare under, so it is not the
-                    // member's witness: the call through the interface's
-                    // static dispatch would reach a body whose type
-                    // arguments are not the member's.
-                    if (cms->genericParams.size() != im->genericParams.size())
-                        continue;
-                    // Param-by-param: modifier + substituted type.
-                    bool ok = true;
-                    for (std::size_t pi = 0; pi < im->params.size(); ++pi) {
-                        auto* ip = dynamic_cast<ParameterSymbol*>(im->params[pi]);
-                        auto* cp = dynamic_cast<ParameterSymbol*>(cms->params[pi]);
-                        if (!ip || !cp) { ok = false; break; }
-                        // §11.8 / §2.8.2 (#2294): an IMPORTED interface
-                        // parameter has no syntactic `declType`; the loader
-                        // records its already-resolved type in
-                        // `resolvedDeclType` instead (ModuleLoader::
-                        // convertParams). `cp` is always local here (the
-                        // conforming type is a member of this module), so only
-                        // the interface side needs the fallback.
-                        TypeRef* it2 = ip->declType ? resolvedOf(ip->declType)
-                                                    : ip->resolvedDeclType;
-                        TypeRef* ct = resolvedOf(cp->declType);
-                        if (!it2 || !ct) { ok = false; break; }
-                        // §11.8/§28.1 (v0.196, #2063): an `owned`/`out owned`
-                        // slot on a bare type parameter of the interface is
-                        // erased by the substitution at a value/runtime-managed
-                        // conformer — the witness is spelled without the
-                        // marker (which the concrete type would reject). Only
-                        // applied when substitution actually rewrote the slot
-                        // (`sub != it2`), so a still-abstract bare parameter
-                        // retains the marker and a concretely-spelled `owned`
-                        // interface parameter (already validated at the
-                        // interface's own declaration) is unaffected.
-                        TypeRef* subIt2 = subst(it2, map);
-                        std::string_view imMod = ip->modifier;
-                        if (subIt2 != it2 &&
-                            (imMod == "owned" || imMod == "out owned") &&
-                            ownedMarkerErasedAtSubstitutedType(subIt2)) {
-                            imMod = (imMod == "out owned") ? "out" : "";
+                // fix #11330 (§11.2 / §11.8 / §14.2, v0.377): the witness may
+                // be INHERITED — §11.2: "A static interface member (§11.8) has
+                // no `abstract` form in a class, so the class declares it with
+                // a body or INHERITS one that matches." The search below walks
+                // the base-class chain, exactly as the instance-member path
+                // walks it. The NEAREST declaration wins: a class that declares
+                // a static of that name itself HIDES the base's (§12.2), so
+                // the walk stops at the first level that declares one.
+                //
+                // `nameFound` keeps its old meaning — the type's OWN members
+                // — so the two reports below read exactly as they did before
+                // this walk (#9805): a class that declares no member of that
+                // name is told it "does not implement" the interface member,
+                // and one that declares it with another signature is told the
+                // signature differs.
+                for (TypeSymbol* cand = t; cand && !matched;) {
+                    bool levelNameFound = false;
+                    for (Symbol* cm : cand->members) {
+                        if (!suppliesName(cm)) continue;
+                        auto* cms = static_cast<MethodSymbol*>(cm);
+                        levelNameFound = true;
+                        if (cand == t) nameFound = true;
+                        if (cms->params.size() != im->params.size()) continue;
+                        // fix #10974 (§11.2, v0.376): the member's OWN type
+                        // parameters take part in the match by NUMBER (§11.2:
+                        // "the same number of type parameters of its own"), and
+                        // §11.8 applies "the §11.2 matching rule … to statics".
+                        // A static method declaring a different number of type
+                        // parameters than the interface member has no positional
+                        // correspondence to compare under, so it is not the
+                        // member's witness: the call through the interface's
+                        // static dispatch would reach a body whose type
+                        // arguments are not the member's.
+                        if (cms->genericParams.size() != im->genericParams.size())
+                            continue;
+                        // Param-by-param: modifier + substituted type.
+                        bool ok = true;
+                        for (std::size_t pi = 0; pi < im->params.size(); ++pi) {
+                            auto* ip = dynamic_cast<ParameterSymbol*>(im->params[pi]);
+                            auto* cp = dynamic_cast<ParameterSymbol*>(cms->params[pi]);
+                            if (!ip || !cp) { ok = false; break; }
+                            // §11.8 / §2.8.2 (#2294): an IMPORTED interface
+                            // parameter has no syntactic `declType`; the loader
+                            // records its already-resolved type in
+                            // `resolvedDeclType` instead (ModuleLoader::
+                            // convertParams). `cp` is always local here (the
+                            // conforming type is a member of this module), so only
+                            // the interface side needs the fallback.
+                            TypeRef* it2 = ip->declType ? resolvedOf(ip->declType)
+                                                        : ip->resolvedDeclType;
+                            TypeRef* ct = resolvedOf(cp->declType);
+                            if (!it2 || !ct) { ok = false; break; }
+                            // §11.8/§28.1 (v0.196, #2063): an `owned`/`out owned`
+                            // slot on a bare type parameter of the interface is
+                            // erased by the substitution at a value/runtime-managed
+                            // conformer — the witness is spelled without the
+                            // marker (which the concrete type would reject). Only
+                            // applied when substitution actually rewrote the slot
+                            // (`sub != it2`), so a still-abstract bare parameter
+                            // retains the marker and a concretely-spelled `owned`
+                            // interface parameter (already validated at the
+                            // interface's own declaration) is unaffected.
+                            TypeRef* subIt2 = subst(it2, map);
+                            std::string_view imMod = ip->modifier;
+                            if (subIt2 != it2 &&
+                                (imMod == "owned" || imMod == "out owned") &&
+                                ownedMarkerErasedAtSubstitutedType(subIt2)) {
+                                imMod = (imMod == "out owned") ? "out" : "";
+                            }
+                            if (imMod != cp->modifier) { ok = false; break; }
+                            if (!typesMatch(subIt2, ct)) { ok = false; break; }
                         }
-                        if (imMod != cp->modifier) { ok = false; break; }
-                        if (!typesMatch(subIt2, ct)) { ok = false; break; }
-                    }
-                    if (!ok) continue;
-                    // Return type (including `owned`, §11.2 exact-match rule).
-                    const ast::Type* cRetNode = nullptr;
-                    bool cRetOwned = false;
-                    if (auto* cmd =
-                            // SEAM-ACCESSOR: `cms` is drawn ONLY from `t->members` (the "Candidates on the
-                            // conforming type itself" loop ~150 lines above) — `t` is
-                            // a type that this module declares, so `cms` is always LOCAL; this function
-                            // does not walk a base-class chain to find a static witness (#3152).
-                            dynamic_cast<const ast::MethodDecl*>(cms->decl)) {
-                        cRetNode = cmd->returnType.get();
-                        cRetOwned = cmd->returnOwned;
-                    // SEAM-ACCESSOR: the OperatorDecl arm of the same local-only `cms` as the MethodDecl
-                    // cast just above (#3152).
-                    } else if (auto* cod = dynamic_cast<const ast::OperatorDecl*>(
-                                   cms->decl)) {
-                        cRetNode = cod->returnType.get();
-                        cRetOwned = cod->returnOwned;
-                    }
-                    // §11.8/§28.1 (v0.196, #2063): the same erasure on the
-                    // return slot — `owned T` at a value/runtime-managed
-                    // conformer substitutes to plain `T`, so the witness is
-                    // spelled without the marker. Gated on substitution having
-                    // rewritten the return (`sub != irt`); a concrete `owned
-                    // C` interface return and an unresolved bare-T both retain.
-                    bool effImRetOwned = imRetOwned;
-                    TypeRef* subIrt = nullptr;
-                    if (imRetRef) {
-                        subIrt = subst(imRetRef, map);
-                        if (subIrt != imRetRef && effImRetOwned &&
-                            ownedMarkerErasedAtSubstitutedType(subIrt))
-                            effImRetOwned = false;
-                    }
-                    if (effImRetOwned != cRetOwned) continue;
-                    // unit vs typed (#2294: `imDeclaresReturn`, not the presence
-                    // of an AST node — an imported member never has one).
-                    if (imDeclaresReturn != (cRetNode != nullptr)) continue;
-                    if (imDeclaresReturn) {
-                        TypeRef* crt = resolvedOf(cRetNode);
-                        if (!subIrt || !crt) continue;
-                        if (!typesMatch(subIrt, crt)) continue;
-                    }
-                    matched = true;
-                    // fix #7615 (§22.16 rule 3, v0.361): a STATIC member
-                    // implementing a static interface member may not declare
-                    // `requires` clauses either — the same rule 3 ("An
-                    // override or implementation may not declare `requires`
-                    // clauses"), read on the static arm. The implementing
-                    // member's clauses are read from its AST (`cms->decl`);
-                    // an operator carries none (A.4's OperatorDecl has no
-                    // contract-clause production), so only a method is read.
-                    if (!im->isOperator) {
-                        // SEAM-DEBT: #7615 the implementing member's own
-                        // `requires` clause is read off its own declaration; an
-                        // IMPORTED member has no declaration, so the read
-                        // answers "no clause" there — an imported witness is
-                        // checked in the module that declares it.
-                        if (auto* dMD = dynamic_cast<const ast::MethodDecl*>(cms->decl)) {
-                            for (const auto& c : dMD->contractClauses) {
-                                if (c.kind !=
-                                    ast::ContractClause::Kind::Requires)
-                                    continue;
-                                if (!staticImplRequiresReported.insert(cms)
-                                         .second)
-                                    break;
-                                ctx_.diagnostics().report(
-                                    Severity::Error, c.loc,
-                                    std::string("implementation of `") +
-                                    std::string(im->name) +
-                                    "` may not declare a `requires` clause — "
-                                    "requires are inherited from the interface "
-                                    "member, never restated (§22.16)");
-                                break;  // one diagnostic per member is enough
+                        if (!ok) continue;
+                        // Return type (including `owned`, §11.2 exact-match rule).
+                        const ast::Type* cRetNode = nullptr;
+                        bool cRetOwned = false;
+                        if (auto* cmd =
+                                // SEAM-ACCESSOR: `cms` is drawn from `t->members` OR from
+                                // a BASE CLASS's members (the inherited static witness,
+                                // #11330): `t` is LOCAL, but a base class may be
+                                // IMPORTED, and an imported member carries no syntactic
+                                // declaration — the read below then answers "no return
+                                // type", failing the match on a wrong shape (#3152).
+                                dynamic_cast<const ast::MethodDecl*>(cms->decl)) {
+                            cRetNode = cmd->returnType.get();
+                            cRetOwned = cmd->returnOwned;
+                        // SEAM-ACCESSOR: the OperatorDecl arm of the same `cms` as the MethodDecl
+                        // cast just above (#3152).
+                        } else if (auto* cod = dynamic_cast<const ast::OperatorDecl*>(
+                                       cms->decl)) {
+                            cRetNode = cod->returnType.get();
+                            cRetOwned = cod->returnOwned;
+                        }
+                        // §11.8/§28.1 (v0.196, #2063): the same erasure on the
+                        // return slot — `owned T` at a value/runtime-managed
+                        // conformer substitutes to plain `T`, so the witness is
+                        // spelled without the marker. Gated on substitution having
+                        // rewritten the return (`sub != irt`); a concrete `owned
+                        // C` interface return and an unresolved bare-T both retain.
+                        bool effImRetOwned = imRetOwned;
+                        TypeRef* subIrt = nullptr;
+                        if (imRetRef) {
+                            subIrt = subst(imRetRef, map);
+                            if (subIrt != imRetRef && effImRetOwned &&
+                                ownedMarkerErasedAtSubstitutedType(subIrt))
+                                effImRetOwned = false;
+                        }
+                        if (effImRetOwned != cRetOwned) continue;
+                        // unit vs typed (#2294: `imDeclaresReturn`, not the presence
+                        // of an AST node — an imported member never has one).
+                        if (imDeclaresReturn != (cRetNode != nullptr)) continue;
+                        if (imDeclaresReturn) {
+                            TypeRef* crt = resolvedOf(cRetNode);
+                            if (!subIrt || !crt) continue;
+                            if (!typesMatch(subIrt, crt)) continue;
+                        }
+                        matched = true;
+                        // fix #7615 (§22.16 rule 3, v0.361): a STATIC member
+                        // implementing a static interface member may not declare
+                        // `requires` clauses either — the same rule 3 ("An
+                        // override or implementation may not declare `requires`
+                        // clauses"), read on the static arm. The implementing
+                        // member's clauses are read from its AST (`cms->decl`);
+                        // an operator carries none (A.4's OperatorDecl has no
+                        // contract-clause production), so only a method is read.
+                        if (!im->isOperator) {
+                            // SEAM-DEBT: #7615 the implementing member's own
+                            // `requires` clause is read off its own declaration; an
+                            // IMPORTED member has no declaration, so the read
+                            // answers "no clause" there — an imported witness is
+                            // checked in the module that declares it.
+                            if (auto* dMD = dynamic_cast<const ast::MethodDecl*>(cms->decl)) {
+                                for (const auto& c : dMD->contractClauses) {
+                                    if (c.kind !=
+                                        ast::ContractClause::Kind::Requires)
+                                        continue;
+                                    if (!staticImplRequiresReported.insert(cms)
+                                             .second)
+                                        break;
+                                    ctx_.diagnostics().report(
+                                        Severity::Error, c.loc,
+                                        std::string("implementation of `") +
+                                        std::string(im->name) +
+                                        "` may not declare a `requires` clause — "
+                                        "requires are inherited from the interface "
+                                        "member, never restated (§22.16)");
+                                    break;  // one diagnostic per member is enough
+                                }
                             }
                         }
+                        // fix #8649 (spec §14.2, v0.357): record the STATIC
+                        // witness too. §14.2's "a method implementing a generic
+                        // interface method" names an interface STATIC generic
+                        // method as well, and its implementation that omits
+                        // `where` inherits that member's set; the inherited-set
+                        // lookup (`ExprTC::inheritedConstraintSets`) follows this
+                        // recorded relation, exactly as for an instance member
+                        // (`checkAbstractImplementations`, #8184). Operators are
+                        // not generic methods and are not recorded.
+                        if (!im->isOperator) ctx_.recordInterfaceWitness(t, im, cms);
+                        break;
                     }
-                    // fix #8649 (spec §14.2, v0.357): record the STATIC
-                    // witness too. §14.2's "a method implementing a generic
-                    // interface method" names an interface STATIC generic
-                    // method as well, and its implementation that omits
-                    // `where` inherits that member's set; the inherited-set
-                    // lookup (`ExprTC::inheritedConstraintSets`) follows this
-                    // recorded relation, exactly as for an instance member
-                    // (`checkAbstractImplementations`, #8184). Operators are
-                    // not generic methods and are not recorded.
-                    if (!im->isOperator) ctx_.recordInterfaceWitness(t, im, cms);
-                    break;
+                    // The next class in the base chain (the inherited witness).
+                    if (matched) break;
+                    // The NEAREST declaration wins: a class that declares a
+                    // static of that name itself hides the base's (§12.2), so the
+                    // walk stops here.
+                    if (levelNameFound) break;
+                    TypeSymbol* nextCand = nullptr;
+                    for (TypeSymbol* b : cand->baseTypes) {
+                        if (b && b->kind == ast::TypeDeclKind::Class) {
+                            nextCand = b;
+                            break;
+                        }
+                    }
+                    cand = nextCand;
                 }
                 if (matched) continue;
                 // §14.2 rule 1: a class may also INHERIT the witness, and the

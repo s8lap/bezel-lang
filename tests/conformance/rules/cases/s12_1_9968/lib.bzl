@@ -16,5 +16,6 @@ public abstract class Holder: IThing
   public virtual method Thing(): int => 1;
 end Holder;
 public abstract class Lazy: IThing
+  public abstract method Thing(): int;
   public method Call(): int => 5;
 end Lazy;

@@ -69,8 +69,9 @@
 //   fine; the `IDisposable` twin is still admitted (its `Dispose()` is
 //   compiler-generated from the `destructor`, §28.2 — the user may not
 //   declare one); §11.2's check for OTHER interfaces still fires (the
-//   `IComparable` row); and an ABSTRACT class may defer the obligation to its
-//   concrete subclass (§12.5).
+//   `IComparable` row); and an ABSTRACT class DECLARES the member
+//   `public abstract`, which the concrete subclass then overrides (§11.2 /
+//   §12.5).
 //
 // Cite: language spec §11.2 / §28.12 / §12.5 / §28.2 (v0.355); stdlib §2.10
 // for the built-in interface's declaration.
@@ -142,6 +143,11 @@ void expectRunsClean(const std::string& program,
 const char* kMissingMember =
     "does not implement interface member `DisposeAsync` of "
     "`IAsyncDisposable`";
+
+// The §12.5 wording the INHERITED-member diagnostic carries — what a
+// concrete subclass of a class that declares the member `public abstract` gets.
+const char* kInheritedMember =
+    "does not implement inherited abstract member `DisposeAsync`";
 
 // The §11.2 wording the return-type diagnostic carries.
 const char* kReturnMismatch =
@@ -462,12 +468,18 @@ BEZEL_TEST(sema_async_disposable_conformance_7569,
         "does not implement inherited abstract member `DisposeAsync`"));
 }
 
-// §12.5: an ABSTRACT class need not implement its inherited obligations —
-// the concrete subclass carries them. So an abstract class listing
-// `IAsyncDisposable` with no `DisposeAsync` is admitted, while its CONCRETE
-// subclass — which inherits the conformance — must provide one.
+// §11.2 (v0.377): an ABSTRACT class that LISTS an interface has every member
+// that interface declares — "A member that the class neither implements nor
+// inherits in a matching form is declared `public abstract` (§12.5), and
+// leaving it out is a compile error at the class". So an abstract class
+// listing `IAsyncDisposable` and declaring NO `DisposeAsync` is REFUSED at its
+// declaration (the §12.5 excuse covers a member the class INHERITS from its
+// base, not the member of the interface it lists).
+//
+// THE OLD READING of this row — "an abstract class may defer the obligation to
+// its concrete subclass" — is gone (v0.377, #11330).
 BEZEL_TEST(sema_async_disposable_conformance_7569,
-           an_abstract_class_may_defer_the_obligation_spec_12_5) {
+           an_abstract_class_must_declare_the_obligation_spec_11_2) {
     const std::string p = prog({
         "module Conf;",
         "public abstract class Base: IAsyncDisposable",
@@ -479,23 +491,47 @@ BEZEL_TEST(sema_async_disposable_conformance_7569,
         "  end Main;",
         "end Program;",
     });
+    // The diagnostic sits at the class KEYWORD's column: `public abstract
+    // class` puts the `class` keyword at column 17, not the name's column
+    // (the house's class-level reports all use the declaration's own start).
+    BEZEL_EXPECT_TRUE(rejectedAt(p, 2, 17, kMissingMember));
+}
+
+// THE ADMITTED SHAPE — §11.2 (v0.377): the abstract class DECLARES the member
+// `public abstract`, and the concrete subclass overrides it (§12.5).
+BEZEL_TEST(sema_async_disposable_conformance_7569,
+           an_abstract_class_declaring_the_member_abstract_is_admitted_spec_11_2) {
+    const std::string p = prog({
+        "module Conf;",
+        "public abstract class Base: IAsyncDisposable",
+        "  public constructor() end constructor;",
+        "  public abstract method DisposeAsync(): Task;",
+        "end Base;",
+        "public class Program",
+        "  public static method Main()",
+        "    Console.WriteLine(\"ok\");",
+        "  end Main;",
+        "end Program;",
+    });
     expectRunsClean(p, "ok\n");
 }
 
-// … and the concrete subclass of that abstract class is NOT exempt: the
-// obligation reaches it through the base class's conformance.
+// … and the CONCRETE subclass of that abstract class is not exempt either: the
+// abstract class declares the member `public abstract` (§11.2), so the
+// concrete subclass OWNS the override (§12.5).
 BEZEL_TEST(sema_async_disposable_conformance_7569,
            a_concrete_subclass_of_an_abstract_conformer_must_implement_spec_12_5) {
     const std::string p = prog({
         "module Conf;",
         "public abstract class Base: IAsyncDisposable",
         "  public constructor() end constructor;",
+        "  public abstract method DisposeAsync(): Task;",
         "end Base;",
         "public class Derived: Base",
         "  public constructor() end constructor;",
         "end Derived;",
     });
-    BEZEL_EXPECT_TRUE(rejectedAt(p, 5, 8, kMissingMember));
+    BEZEL_EXPECT_TRUE(rejectedAt(p, 6, 8, kInheritedMember));
 }
 
 // A NON-GENERIC wrong return type is the same §11.2 mismatch as `Task<int>`:

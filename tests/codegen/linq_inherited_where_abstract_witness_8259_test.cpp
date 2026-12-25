@@ -27,6 +27,7 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
@@ -135,9 +136,14 @@ BEZEL_TEST(codegen_linq_inherited_where_abstract_witness_8259,
 // CONTROL (the silent-acceptance mirror): the abstract class's `Array<T>`
 // overload IS the implementation of the CONSTRAINED interface method, so it
 // inherits `where T: INumber<T>` and the §5 `Sum()` applies -- with the
-// witness now recorded for the abstract class, that must stay true. The class
-// also leaves a second interface member UNimplemented (legal for an abstract
-// class, §12.5). 100 x 11 = 1100. PARENT: 1100.
+// witness now recorded for the abstract class, that must stay true.
+//
+// The class also owes `IB`'s `Z()`, and §11.2 (v0.377) says it: "An
+// `abstract` or `closed` class that lists an interface has every member that
+// the interface declares ... A member that the class neither implements nor
+// inherits in a matching form is declared `public abstract` (§12.5)". So the
+// abstract class DECLARES `Z` `public abstract` and the concrete subclass
+// OVERRIDES it (§12.5). 100 x 11 = 1100. PARENT: 1100.
 BEZEL_TEST(codegen_linq_inherited_where_abstract_witness_8259,
            control_abstract_implementation_of_the_constrained_interface_keeps_the_builtin) {
     JitResult r = runAotChecked(looped(
@@ -149,9 +155,10 @@ BEZEL_TEST(codegen_linq_inherited_where_abstract_witness_8259,
         "end IB;\n"
         "abstract class A: IA, IB\n"
         "  public method S<T>(a: Array<T>): T => a.Sum();\n"
+        "  public abstract method Z(): int;\n"
         "end A;\n"
         "class D: A\n"
-        "  public method Z(): int => 0;\n"
+        "  public override method Z(): int => 0;\n"
         "end D;\n",
         "      var d := new D();\n"
         "      t := t + d.S(a);\n"));

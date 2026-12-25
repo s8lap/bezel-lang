@@ -19154,14 +19154,39 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // The §11.8 conformance check guarantees a signature-exact
                     // static; match by name + arity (statics don't overload on
                     // the interface surface in v1).
-                    for (sema::Symbol* m : concrete->declaration->members) {
-                        auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
-                        if (!cand || cand->isOperator) continue;
-                        if (cand->name != ms->name) continue;
-                        if (!symbol_queries::isStaticMethod(cand)) continue;
-                        if (cand->params.size() != ms->params.size()) continue;
-                        impl = cand;
-                        break;
+                    //
+                    // fix #11330 (§11.2 / §11.8 / §14.2, v0.377): the witness
+                    // may be INHERITED — §11.2: "A static interface member
+                    // (§11.8) has no `abstract` form in a class, so the class
+                    // declares it with a body or INHERITS one that matches."
+                    // The search below walks the base-class chain, exactly as
+                    // the sema check (`checkStaticInterfaceConformance`) does;
+                    // the NEAREST declaration wins, because a derived class
+                    // HIDES the base's member (§12.2).
+                    std::vector<const sema::TypeSymbol*> chain{
+                        concrete->declaration};
+                    std::unordered_set<const sema::TypeSymbol*> seen;
+                    while (!chain.empty() && !impl) {
+                        const sema::TypeSymbol* cur = chain.back();
+                        chain.pop_back();
+                        if (!cur || !seen.insert(cur).second) continue;
+                        bool levelNameFound = false;
+                        for (sema::Symbol* m : cur->members) {
+                            auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
+                            if (!cand || cand->isOperator) continue;
+                            if (cand->name != ms->name) continue;
+                            levelNameFound = true;
+                            if (!symbol_queries::isStaticMethod(cand)) continue;
+                            if (cand->params.size() != ms->params.size()) continue;
+                            impl = cand;
+                            break;
+                        }
+                        // The nearest declaration wins: a class that declares a
+                        // static of that name itself hides the base's (§12.2).
+                        if (impl || levelNameFound) break;
+                        for (const sema::TypeSymbol* b : cur->baseTypes)
+                            if (b && b->kind == ast::TypeDeclKind::Class)
+                                chain.push_back(b);
                     }
                 }
                 if (impl) {
