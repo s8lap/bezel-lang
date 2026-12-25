@@ -17286,6 +17286,99 @@ PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
     return PrimStdlibIfaceConformance::Rejects;
 }
 
+// fix #9382 (§14.2 *Interface conformance* rule 1, stdlib §1 / §2.17,
+// v0.377): does this BUILT-IN CLASS conform to this SYNTHESIZED BUILT-IN
+// interface bound?
+//
+// The full rationale and the standard library's table live at the
+// declaration (sema/TypeBoundConformance.hpp). The shape of the answer:
+//
+//   * the BOUND must be a SYNTHESIZED BUILT-IN interface — one of the
+//     closed set `SemaContext::builtinInterfaceSym` mints a declaration for
+//     (`isSynthesizedBuiltinInterface`, Symbol.hpp). A USER-declared bound
+//     is #10125's arm, a DECLARATION-LESS bound (`IEnumerable<int>`,
+//     `IDisposable`) is `candidateConformsToDeclLessBuiltinIface`'s, and a
+//     bound naming a TYPE PARAMETER is §14.2 *Type-parameter bounds*'s;
+//   * the CANDIDATE must be a built-in CLASS — a Named ref with no user
+//     declaration, no type arguments (a built-in GENERIC is #10156's arm),
+//     and not a STDLIB VALUE BUILTIN (#8755's arm), not a PRIMITIVE
+//     (§14.2 rule 5 — #10486's arm) and not a built-in INTERFACE (§14.2
+//     rule 3 — `T is I itself`).
+//
+// THE ANSWER IS THE STANDARD LIBRARY'S OWN DECLARATIONS.
+//
+//   * `IFailure` — the standard library marks a closed set of classes
+//     (stdlib §1 / §2.17): `IOException` and the classes deriving from it
+//     (stdlib §7.5), `TimeoutException` (stdlib §6.1), `ChannelClosedException`
+//     and `ChannelFullException` (stdlib §6.9). The house's ONE authority for
+//     that set is `common::isBuiltinFailureMarkedException`
+//     (src/common/BuiltinRegistry.cpp) — the predicate codegen reads to put
+//     `btd$IFailure` in each marked class's runtime descriptor, so a sema
+//     reader must use it too, never a second list. Every other built-in
+//     class makes NO statement (stdlib §1: "`FormatException`,
+//     `SerializationException`" and the other program-caused classes "are
+//     not marked"), so it conforms to nothing here;
+//   * every OTHER synthesized head (`IComparable`, `IEquatable`,
+//     `IEqualityComparer`, `IReadOnlySpan`, `INumber`, `ISteppable`,
+//     `IParsable`) — the standard library declares those for the PRIMITIVES
+//     (stdlib §9) and the stdlib value builtins (stdlib §2.5 / §2.6 /
+//     §2.19) alone, and for NO built-in class, so a built-in class
+//     conforms to none of them.
+//
+// A built-in class that the compiler does not know by name is DEFERRED: the
+// question is then not this predicate's to answer, and a refusal needs a
+// DECIDED answer, never a guess (the house rule).
+BuiltinClassSynthIfaceConformance builtinClassConformsToSynthBuiltinIface(
+    const TypeRef* arg, const TypeRef* bound) {
+    if (!arg || !bound) return BuiltinClassSynthIfaceConformance::Defer;
+    // The BOUND: a SYNTHESIZED BUILT-IN interface.
+    if (bound->kind != TypeRef::Kind::Named || !bound->declaration)
+        return BuiltinClassSynthIfaceConformance::Defer;
+    if (!bound->declaration->isSynthesizedBuiltinInterface)
+        return BuiltinClassSynthIfaceConformance::Defer;
+    // The CANDIDATE: a Named ref with no user declaration.
+    if (arg->kind != TypeRef::Kind::Named || arg->declaration)
+        return BuiltinClassSynthIfaceConformance::Defer;
+    // A NULLABLE argument satisfies NO type bound (§14.2) — decided by the
+    // sites themselves (fix #10107), so this predicate does not answer it.
+    if (arg->nullable) return BuiltinClassSynthIfaceConformance::Defer;
+    // A built-in GENERIC (`Array<int>`) and a STDLIB VALUE BUILTIN
+    // (`DateTime`) have their OWN predicates — their verdicts are unchanged.
+    if (!arg->genericArgs.empty())
+        return BuiltinClassSynthIfaceConformance::Defer;
+    if (isStdlibValueBuiltinType(arg))
+        return BuiltinClassSynthIfaceConformance::Defer;
+    // The NAME of the candidate — the LEAF (the last path segment), so a
+    // qualified spelling (`System.IO.IOException`) names the same built-in as
+    // the bare one, and a user alias is transparent (§27.8).
+    const std::string_view head = namedLeafName(arg);
+    if (head.empty()) return BuiltinClassSynthIfaceConformance::Defer;
+    // A built-in INTERFACE is §14.2 rule 3's question ("T is I itself, or an
+    // interface that has I in its extension chain"), not this one — and the
+    // synthesized heads carry a declaration, so they never reach here as a
+    // declaration-less candidate; the DECLARATION-LESS built-in interface
+    // heads do, and they are `candidateConformsToDeclLessBuiltinIface`'s.
+    if (common::isBuiltinInterfaceHead(head))
+        return BuiltinClassSynthIfaceConformance::Defer;
+    if (SemaContext::isSynthesizedBuiltinInterfaceName(head))
+        return BuiltinClassSynthIfaceConformance::Defer;
+    // The candidate must be a COMPILER-KNOWN CLASS at all — the house's own
+    // test for exactly that shape (`isBuiltinClassHeadName`,
+    // sema/SemaContext.hpp: a built-in EXCEPTION name (§31.4) or a heap-
+    // pointer reference builtin), so the population is the compiler's, not a
+    // second hand-written list. A name the compiler does not know is DEFERRED.
+    if (!isBuiltinClassHeadName(head))
+        return BuiltinClassSynthIfaceConformance::Defer;
+    // THE ANSWER.
+    if (bound->declaration->name == "IFailure")
+        return common::isBuiltinFailureMarkedException(head)
+                   ? BuiltinClassSynthIfaceConformance::Conforms
+                   : BuiltinClassSynthIfaceConformance::Rejects;
+    // Every other synthesized built-in head: the standard library declares no
+    // built-in CLASS as implementing it.
+    return BuiltinClassSynthIfaceConformance::Rejects;
+}
+
 // fix #10467 (spec §14.2 *Interface conformance* rules 1-4 and 7, stdlib §4.1
 // / §4.2 / §4.12 / §5 / §2.10, v0.361): does the built-in interface `head`
 // EXTEND the built-in interface `ancestor` — directly or transitively — over
@@ -22404,6 +22497,30 @@ void Resolver::checkOneConstraint(SourceLocation useSite,
             if (stdlibValueBuiltinConformsToBuiltinIface(arg, bound,
                                                          &ctx_) ==
                 StdlibValueBuiltinIfaceConformance::Rejects) {
+                report(boundText());
+            }
+            // fix #9382 (§14.2 *Interface conformance* rule 1, stdlib §1 /
+            // §2.17, v0.377): a BUILT-IN CLASS at a SYNTHESIZED BUILT-IN
+            // interface bound is judged by the standard library's own
+            // declarations, like every other candidate.
+            //
+            // THE DEFECT. The arms above cover the FAMILIES the compiler's
+            // own tables model — a built-in GENERIC (#10156's arm), a STDLIB
+            // VALUE BUILTIN (#8755's arm), a PRIMITIVE (§14.2 rule 5) — but
+            // NOT a built-in CLASS (`FormatException`, `StringBuilder`,
+            // `Random`, `CancellationTokenSource`, …), whose question the
+            // standard library answers in its own declarations (stdlib §1 /
+            // §2.17) and in no table of the compiler's. So the class was
+            // ADMITTED silently: `Repo<FormatException>` at `where T:
+            // IFailure` compiled with NO diagnostic, while the same class at
+            // a USER interface bound was REFUSED (#10125's arm) — so the
+            // answer depended on the bound, not on the candidate.
+            //
+            // The predicate is SHARED with the type-argument CALL site
+            // (`ExprTC::checkMethodGenericConstraints`), so the two cannot
+            // drift.
+            if (builtinClassConformsToSynthBuiltinIface(arg, bound) ==
+                BuiltinClassSynthIfaceConformance::Rejects) {
                 report(boundText());
             }
             return;  // built-in bound, or an open parameter marker: defer

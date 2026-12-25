@@ -570,6 +570,70 @@ PrimStdlibIfaceConformance primitiveConformsToStdlibIface(
     PrimitiveType p, std::string_view ifaceHead,
     const std::vector<TypeRef*>& boundArgs);
 
+// fix #9382 (§14.2 *Interface conformance* rule 1, stdlib §1 / §2.17,
+// v0.377): does this BUILT-IN CLASS — a compiler-known class with no user
+// declaration (`FormatException`, `StringBuilder`, `Random`,
+// `CancellationTokenSource`, …) — conform to this SYNTHESIZED BUILT-IN
+// interface bound (`IFailure`, `IComparable<T>`, …)?
+//
+// THE GAP THIS ANSWERS. §14.2 rule 1 reads the CANDIDATE's own
+// declaration's inheritance clause, and the standard library declares the
+// built-in classes it declares (stdlib §4.4 `Array<T>`,
+// stdlib §6.5 `EventSource<T>`, stdlib §2.17 the marked exception
+// classes, …). The
+// compiler's own tables already answer the question for the FAMILIES it
+// models — a built-in GENERIC (`Array<int>`) at a synthesized bound
+// (#10156's `builtinGenericConformsToNoBuiltinIface`), a STDLIB VALUE
+// BUILTIN (`DateTime`) at one (#8755's
+// `stdlibValueBuiltinConformsToBuiltinIface`), a PRIMITIVE (`int`) at one
+// (#10486's `primitiveConformsToStdlibIface`) — but NOT for a built-in
+// CLASS. So a built-in class reached a synthesized bound and was ADMITTED
+// silently: `Check.Fails<FormatException>(…)` at `where TEx: Exception,
+// IFailure` compiled, and the issue's own text names the shape —
+// "`FormatException` does not implement `IRetry`, so the call is a compile
+// error".
+//
+// THE ANSWER IS THE STANDARD LIBRARY'S OWN DECLARATIONS, read through the
+// house's ONE authority for the failure marker
+// (`common::isBuiltinFailureMarkedException`, src/common/BuiltinRegistry.cpp
+// — the predicate codegen reads to put `btd$IFailure` in each marked class's
+// runtime descriptor, and the one the unreachable-arm analysis reads). The
+// stdlib's marked classes are `IOException` and the classes deriving from it
+// (stdlib §7.5), `TimeoutException` (stdlib §6.1), `ChannelClosedException`
+// and `ChannelFullException` (stdlib §6.9) — and NOTHING else (stdlib §1 /
+// §2.17: "`FormatException`, `SerializationException`" and the other
+// program-caused classes "make no statement").
+//
+// The verdict is three-valued, so a shape this predicate cannot decide is
+// DEFERRED (the house rule: a refusal needs a DECIDED answer, never a
+// guess):
+//
+//   * `Conforms` — the standard library declares the conformance: the
+//     `IFailure`-marked classes, at the `IFailure` head;
+//   * `Rejects` — the standard library declares NO such conformance: every
+//     other built-in class at `IFailure`, and EVERY built-in class at every
+//     OTHER synthesized head (`IComparable`, `IEquatable`,
+//     `IEqualityComparer`, `IReadOnlySpan`, `INumber`, `ISteppable`,
+//     `IParsable` — the standard library declares those for the PRIMITIVES
+//     (stdlib §9) and the stdlib value builtins (stdlib §2.5 / §2.6 /
+//     §2.19) alone, and for no built-in class);
+//   * `Defer` — the question is not this predicate's to answer: the bound
+//     is not a synthesized built-in interface, the candidate is not a
+//     built-in CLASS (a built-in GENERIC, a STDLIB VALUE BUILTIN, a
+//     PRIMITIVE, a built-in INTERFACE — each has its own predicate or its
+//     own §14.2 rule), or the candidate's name is not a compiler-known
+//     built-in class at all.
+//
+// Exposed as a free function so the type NAMING site
+// (`Resolver::checkOneConstraint`, src/sema/TypeResolution_Checks.cpp) and
+// the type-argument CALL site (`ExprTC::checkMethodGenericConstraints`,
+// src/sema/ExprTypecheck_Calls.cpp) read the SAME answer and the two cannot
+// drift.
+enum class BuiltinClassSynthIfaceConformance { Conforms, Rejects, Defer };
+
+BuiltinClassSynthIfaceConformance builtinClassConformsToSynthBuiltinIface(
+    const TypeRef* arg, const TypeRef* bound);
+
 // Is `m` declared `public`, as a member must be to match an interface member
 // (§11.2)? A member that writes no visibility counts as public.
 bool memberIsPublic(const Symbol* m);

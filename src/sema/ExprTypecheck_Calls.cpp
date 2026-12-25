@@ -15503,6 +15503,28 @@ void ExprTC::checkGenericMethodConstraints(
                         report(spellTypeRefWithArgs(boundSubst));
                         continue;
                     }
+                    // fix #9382 (§14.2 *Interface conformance* rule 1, stdlib
+                    // §1 / §2.17, v0.377): a BUILT-IN CLASS at a SYNTHESIZED
+                    // BUILT-IN interface bound is judged by the standard
+                    // library's own declarations, like every other candidate.
+                    // The arms above cover the FAMILIES the compiler's own
+                    // tables model (a built-in GENERIC, a STDLIB VALUE
+                    // BUILTIN, a PRIMITIVE) but NOT a built-in CLASS
+                    // (`FormatException`, `StringBuilder`, `Random`,
+                    // `CancellationTokenSource`, …), so the class was ADMITTED
+                    // silently — `Check.Fails<FormatException>(…)` at
+                    // `where TEx: Exception, IFailure` compiled with NO
+                    // diagnostic, while the same class at a USER interface
+                    // bound was REFUSED (#10125's arm). The predicate is
+                    // SHARED with the type NAMING site
+                    // (`Resolver::checkOneConstraint`), so the two cannot
+                    // drift.
+                    if (builtinClassConformsToSynthBuiltinIface(
+                            argRef, boundSubst) ==
+                        BuiltinClassSynthIfaceConformance::Rejects) {
+                        report(spellTypeRefWithArgs(boundSubst));
+                        continue;
+                    }
                     // fix #10564 (§14.2 clause 5, stdlib §2.19, v0.361): the
                     // STATIC ABSTRACTIONS join the comparison family and read
                     // the ONE shared predicate
