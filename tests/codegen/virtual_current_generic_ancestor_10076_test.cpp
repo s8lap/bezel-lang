@@ -1,7 +1,7 @@
-// Regression tests for issue #10076 -- a `virtual` / `abstract` `Current` METHOD
-// declared on a GENERIC enumerator ancestor (`AbsG<T>`), optionally overridden
-// on a generic middle class (`Mid<U>: AbsG<Pair<U>>`), read through a `for`
-// loop over a source whose `GetEnumerator` returns the non-generic leaf
+// Regression tests for issue #10076 -- a `virtual` / `abstract` `Current`
+// PROPERTY declared on a GENERIC enumerator ancestor (`AbsG<T>`), optionally
+// overridden on a generic middle class (`Mid<U>: AbsG<Pair<U>>`), read through
+// a `for` loop over a source whose `GetEnumerator` returns the non-generic leaf
 // (`Leaf: Mid<long>`): the element read as `0` (virtual root) or the loop was
 // refused with "not yet implemented: codegen for this for statement"
 // (abstract root).
@@ -10,6 +10,12 @@
 // member declared on a generic ancestor runs at the bindings the base clauses
 // fix for that ancestor, and `virtual` / `abstract` / `override` change which
 // body runs, not at which bindings it runs.
+//
+// THE SPELLING (fix #11133, §11.2, v0.377): `IEnumerator<T>` declares
+// `readonly property Current: T` (§29.1), and §11.2 (v0.377) says "a method
+// `Current()` does not implement the `Current` of `IEnumerator<T>`". So the
+// rows below spell `Current` as the PROPERTY the interface declares -- the
+// spelling the enumerator protocol names.
 //
 // THE DEFECT: `possibleEnumeratorClasses` admitted a class to the checked
 // enumerator set only if its `Current`'s type, read at the class's closed
@@ -83,7 +89,7 @@ end AbsG;
 const char* kMidOverride = R"BZL(
 public abstract class Mid<U>: AbsG<Pair<U>>
   public constructor(t: Pair<U>) base(t); end constructor;
-  public override method Current(): Pair<U> => _t;
+  public override property Current: Pair<U> => _t;
 end Mid;
 public class Leaf: Mid<long>
   public constructor(t: Pair<long>) base(t); end constructor;
@@ -93,20 +99,31 @@ end Leaf;
 
 // The issue's literal repro: virtual root `Current`, override on `Mid<U>`.
 BEZEL_TEST(virtual_current_generic_ancestor_10076, virtual_root_override_on_generic_middle_200x) {
-    expectClean(absG("public virtual method Current(): T => _t;") + kMidOverride + kSrc + kMain,
+    expectClean(absG("public virtual property Current: T => _t;") + kMidOverride + kSrc + kMain,
                 rounds("10000000014 "));
 }
 
 // The refusal variant: an ABSTRACT root `Current` overridden on the middle.
+//
+// THE ABSTRACT ROOT IS SPELLED `readonly` (§12.5): "An abstract property or
+// indexer in the short form declares its accessors as an auto-property does
+// (§23.1): `public abstract property Name: string;` has a `get` and a `set`,
+// and `public abstract readonly property Name: string;` has only a `get`. An
+// override declares the same accessors (§12.1), so `public override property
+// Name: string => "circle";` overrides the `readonly` form, and is a compile
+// error over the other one." The middle class's `public override property
+// Current: Pair<U> => _t;` declares a `get` only, so it overrides the
+// `readonly` form -- the short form without `readonly` (a `get` AND a `set`)
+// would not match it.
 BEZEL_TEST(virtual_current_generic_ancestor_10076, abstract_root_override_on_generic_middle_200x) {
-    expectClean(absG("public abstract method Current(): T;") + kMidOverride + kSrc + kMain,
+    expectClean(absG("public abstract readonly property Current: T;") + kMidOverride + kSrc + kMain,
                 rounds("10000000014 "));
 }
 
 // The same mechanism with no middle class and no override: a `virtual` root
 // `Current` reached through a non-generic leaf of a closed instantiation.
 BEZEL_TEST(virtual_current_generic_ancestor_10076, virtual_root_no_override_200x) {
-    expectClean(absG("public virtual method Current(): T => _t;") + R"BZL(
+    expectClean(absG("public virtual property Current: T => _t;") + R"BZL(
 public class Leaf: AbsG<Pair<long>>
   public constructor(t: Pair<long>) base(t); end constructor;
 end Leaf;
@@ -126,7 +143,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public virtual method Current(): T => _t;
+  public virtual property Current: T => _t;
 end AbsG;
 public class Leaf: AbsG<string>
   public constructor(t: string) base(t); end constructor;

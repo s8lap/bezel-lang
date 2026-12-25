@@ -12425,17 +12425,20 @@ void Resolver::checkAbstractImplementations() {
         // fix #10541 (§12.5 / stdlib §4.12, v0.361): the PROPERTY
         // obligations a BUILT-IN INTERFACE head carries (`IEnumerator<T>`'s
         // `Current`, `IGrouping`'s `Key`). They are kept apart from
-        // `abstractPropertyNames` because their match is by NAME only: a
-        // member of that name discharges the obligation whether it is spelled
-        // as a property or as a method. §11.2's exact matching would want the
-        // property form, but the corpus pins BOTH spellings as legal for the
-        // built-in enumerator (`Current` as a method:
-        // tests/codegen/user_enumerable_fresh_string_current_drain_9866_test.cpp
-        // — the runtime honours that spelling), so refusing the method form
-        // here would reject a program the runtime runs correctly. The
-        // obligation is therefore "the class provides a member named `X`",
-        // which is the shape the issue's defect needs and the shape the
-        // runtime dispatches.
+        // `abstractPropertyNames` because the head declares no user
+        // declaration to read the member's kind from.
+        //
+        // fix #11133 (§11.2, v0.377): the match is by NAME and by KIND. "The
+        // two members are also of the same kind: a method matches a method, a
+        // property a property, and an indexer an indexer" — so a member of
+        // that name discharges the obligation only when it is spelled as a
+        // PROPERTY. The "either spelling" leniency this set used to carry
+        // ("the corpus pins BOTH spellings as legal for the built-in
+        // enumerator") is GONE: §11.2 (v0.377) rules the method form out for
+        // every interface, the built-in ones included, and the corpus case
+        // `s11_2_9842` pins the refusal. A METHOD of that name is now
+        // reported as the WRONG KIND (the report below), not as a member the
+        // head's obligation is discharged by.
         std::unordered_set<std::string_view> builtinAbstractPropertyNames;
         // fix #10639 (§12.5 / §14.2 rule 1 / §23.4 / stdlib §4.1 / §4.2,
         // v0.362): the INDEXER obligation a BUILT-IN COLLECTION head carries.
@@ -13228,13 +13231,47 @@ void Resolver::checkAbstractImplementations() {
         // fix #10541 (§12.5 / stdlib §4.12, v0.361): the BUILT-IN INTERFACE
         // head's PROPERTY obligations (`IEnumerator<T>`'s `Current`,
         // `IGrouping`'s `Key`). The wording is the §12.5 one the loops above
-        // use; the match is by NAME and accepts either spelling (a property
-        // or a method) — see `builtinAbstractPropertyNames`' declaration
-        // comment for why the method form is honoured.
+        // use.
+        //
+        // fix #11133 (§11.2, v0.377): the match is by NAME and by KIND. "The
+        // two members are also of the same kind: a method matches a method, a
+        // property a property, and an indexer an indexer" — so a METHOD of the
+        // same name no longer discharges a PROPERTY obligation. The method
+        // form (`Current()` for `IEnumerator<T>`'s `Current`) was admitted
+        // here by the "either spelling" leniency the built-in enumerator's
+        // `Current` relied on; §11.2 (v0.377) rules it out for every
+        // interface, the built-in ones included, and the corpus case
+        // `s11_2_9842` pins the refusal.
         for (auto name : builtinAbstractPropertyNames) {
             if (isEnum) continue;
-            if (!witnessOnly && !concretePropertyNames.count(name) &&
-                !concreteNames.count(name)) {
+            if (!witnessOnly && !concretePropertyNames.count(name)) {
+                // fix #11133 (§11.2, v0.377): a METHOD of that name is the
+                // WRONG KIND, and that is a §11.2 obligation — the class LISTS
+                // the head and does not have the member the head declares — not
+                // the §12.5 one the loops above report (an inherited abstract
+                // member this class never got). So it gets the FORM a USER
+                // interface's wrong-kind member gets ("does not implement
+                // interface property `Val`", reported at the class), with the
+                // KIND the house's shared wording leaves out: the shared report
+                // says "a field does not satisfy a property contract" (a FIELD
+                // case — the lit cases pin that text), and here the member found
+                // is a METHOD, so this report names it. The remedy is the
+                // PROPERTY spelling the head declares — `readonly` is rejected
+                // on an implementing property (§23.2: redundant), so it is
+                // `public property Current: T => …;`.
+                if (concreteNames.count(name)) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, t->declLoc,
+                        std::string(kindWord) + " `" +
+                        std::string(t->name) +
+                        "` does not implement interface property `" +
+                        std::string(name) +
+                        "` — a method does not implement a property; the "
+                        "interface declares a `readonly property`, so declare "
+                        "`public property " + std::string(name) +
+                        ": T => …;` (\xC2\xA7""11.2 / \xC2\xA7""23)");
+                    continue;
+                }
                 ctx_.diagnostics().report(
                     Severity::Error, t->declLoc,
                     std::string("concrete ") + kindWord + " `" +
@@ -13343,19 +13380,22 @@ void Resolver::checkAbstractImplementations() {
             if (!req.member) continue;
             const std::string_view nm = req.member->member;
             if (req.member->isProperty) {
-                // A PROPERTY obligation may be discharged by a PROPERTY or by
-                // a METHOD of the same name — the §12.5 completeness check's
-                // own "either spelling" rule, which the built-in enumerator's
-                // `Current` relies on (the corpus pins the METHOD form) — and
-                // the report above owns the case where NEITHER is declared.
+                // fix #11133 (§11.2, v0.377): "The two members are also of the
+                // same kind: a method matches a method, a property a property,
+                // and an indexer an indexer." So a PROPERTY obligation is
+                // discharged by a PROPERTY only — the METHOD form of the same
+                // name (`Current()` for `IEnumerator<T>`'s `Current`) no
+                // longer discharges it. The completeness report above owns the
+                // case where NO property is declared (a method of that name
+                // included); the strict check below owns the property that IS
+                // declared with the wrong shape.
                 //
                 // A RECORD's POSITIONAL FIELD satisfies a property contract
                 // too (§9.1), and the report above already accepts it (the
                 // `concretePropertyNames` set carries it); the strict check
                 // does not read a field's type, so the field's case is left
                 // to the name-only rule it always had.
-                if (!concreteProps.count(nm) && !concreteNames.count(nm))
-                    continue;
+                if (!concreteProps.count(nm)) continue;
             } else {
                 if (!concreteNames.count(nm)) continue;  // absent: reported above
                 auto cit = concreteArities.find(nm);
@@ -14572,13 +14612,11 @@ void Resolver::checkAbstractImplementations() {
         if (isEnum && !witnessOnly) {
             for (const BuiltinIfaceObligation& obl : builtinIfaceObligations) {
                 if (obl.isProperty) {
-                    // The class/record path reads the built-in head's PROPERTY
-                    // obligation by NAME and accepts EITHER spelling (a
-                    // property or a method) — see the
-                    // `builtinAbstractPropertyNames` loop's own comment. The
-                    // enum reads the same two sets.
-                    if (concretePropertyNames.count(obl.member) ||
-                        concreteNames.count(obl.member))
+                    // fix #11133 (§11.2, v0.377): the enum reads the same two
+                    // sets, and the PROPERTY obligation is discharged by a
+                    // PROPERTY only — "The two members are also of the same
+                    // kind: a method matches a method, a property a property".
+                    if (concretePropertyNames.count(obl.member))
                         continue;
                     reportMissingIfaceProperty(obl.member);
                     continue;
@@ -18590,12 +18628,13 @@ std::vector<BuiltinIfaceWitness> builtinIfaceMethodWitnesses(
 // the interface's substitution", and "A mismatch in any position is a compile
 // error at the implementing class".
 //
-// A PROPERTY obligation may also be discharged by a METHOD of the same name —
-// the §12.5 completeness check's own "either spelling" rule (a property or a
-// method), which the built-in enumerator's `Current` relies on (the corpus
-// pins the METHOD form as legal). So the method form is matched with §11.2's
-// type comparison too: the method must be `public`, carry the property's
-// arity (a property has none) and return the property's declared type.
+// fix #11133 (§11.2, v0.377): the "either spelling" leniency this predicate
+// used to carry is GONE. "The two members are also of the same kind: a method
+// matches a method, a property a property, and an indexer an indexer" — a
+// method of the same name does NOT discharge a property obligation, for a
+// built-in interface as for a user one. The predicate reads the member's KIND
+// (`candidateDeclaresMember` skips a method for a PROPERTY obligation and a
+// property for a METHOD one), so the METHOD-form fallback is removed.
 //
 // The base-class closure is walked because §14.2 rule 1 admits an INHERITED
 // implementation ("direct (the class declares the matching members), inherited
@@ -18628,35 +18667,15 @@ static bool builtinHeadMemberMatchesAtDeclaration(
                                              ownedReturnMismatch) != nullptr;
     // The PROPERTY form — the house's own predicate (a `public` property of
     // the same name, with §11.2's type comparison).
-    if (candidateOrBaseDeclaresMember(ctx, decl, {}, req)) return true;
-    // The METHOD form — a `public` method of the same name and arity whose
-    // return type is the property's declared type (§11.2's comparison, read
-    // through the method arm).
-    std::vector<const TypeSymbol*> worklist{decl};
-    std::unordered_set<const TypeSymbol*> visited;
-    while (!worklist.empty()) {
-        const TypeSymbol* cur = worklist.back();
-        worklist.pop_back();
-        if (!cur) continue;
-        if (!visited.insert(cur).second) continue;
-        for (const Symbol* mem : cur->members) {
-            const auto* ms = dynamic_cast<const MethodSymbol*>(mem);
-            if (!ms || ms->isOperator) continue;
-            if (ms->name != member.member) continue;
-            if (ms->params.size() != member.arity) continue;
-            if (!memberIsPublic(ms)) continue;
-            if (memberIsAbstractDeclaration(ms)) continue;
-            if (!builtinIfaceMethodMatches(ctx, member, req.subst, ms, {}))
-                continue;
-            return true;
-        }
-        if (cur->kind != ast::TypeDeclKind::Class) continue;
-        for (const TypeSymbol* b : cur->baseTypes) {
-            if (!b || b->kind != ast::TypeDeclKind::Class) continue;
-            worklist.push_back(b);
-        }
-    }
-    return false;
+    //
+    // fix #11133 (§11.2, v0.377): the METHOD form is GONE. "The two members
+    // are also of the same kind: a method matches a method, a property a
+    // property, and an indexer an indexer" — so a `public` METHOD of the
+    // property's name (and the property's declared type as its return type)
+    // no longer discharges the head's PROPERTY obligation. The house's own
+    // predicate reads the member's KIND, so the method form is not found by
+    // it at all.
+    return candidateOrBaseDeclaresMember(ctx, decl, {}, req) != nullptr;
 }
 
 // fix #10533 (spec §14.2 *Interface conformance* rules 2, 4 and 7, stdlib

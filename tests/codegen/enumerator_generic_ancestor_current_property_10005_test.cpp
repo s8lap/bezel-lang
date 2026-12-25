@@ -1,7 +1,6 @@
-// Regression tests for issue #10005 -- the METHOD spelling of `Current`
-// (`public method Current(): T`) declared on a GENERIC ANCESTOR (`AbsG<T>`,
-// `Mid: AbsG<long>`) was read at the ERASED template, so the element read as
-// `0` with exit 0 and no diagnostic.
+// Regression tests for issue #10005 -- a `Current` declared on a GENERIC
+// ANCESTOR (`AbsG<T>`, `Mid: AbsG<long>`) was read at the ERASED template, so
+// the element read as `0` with exit 0 and no diagnostic.
 //
 // WHAT THE DOCUMENTS REQUIRE: spec §14.1 / §14.2 (v0.361): a member
 // inherited from a generic base runs at the bindings the subclass's base
@@ -9,6 +8,15 @@
 // `Current` is a `long` there, not the erased template's placeholder.
 // Spec §29.2 / stdlib §5: the enumerator's `Current` is what the consumer
 // reads.
+//
+// THE SPELLING (fix #11133, §11.2, v0.377): `IEnumerator<T>` declares
+// `readonly property Current: T` (§29.1), and §11.2 (v0.377) says "a method
+// `Current()` does not implement the `Current` of `IEnumerator<T>`". So the
+// rows below spell `Current` as the PROPERTY the enumerator protocol names
+// -- the METHOD spelling this file used to run is REFUSED by §11.2 (the
+// class lists the head, and the head's `Current` is a property); the
+// mechanism the rows pin -- the member's type read at the class's OWN closed
+// ancestor bindings -- is the one the issue is about.
 //
 // THE DEFECT. `possibleEnumeratorClasses`'s `currentTy` -- the ADMISSION test
 // of the checked enumerator set -- read the `Current` METHOD's type off the
@@ -30,7 +38,7 @@
 // `10000000000` is expected, row 2 died on SIGSEGV (rc 139).
 //
 // ROWS
-//   Row 1 -- the ISSUE'S OWN REPRO: `Current(): T` on `AbsG<T>`,
+//   Row 1 -- the ISSUE'S OWN REPRO: `Current: T` on `AbsG<T>`,
 //            `Mid: AbsG<long>`, 200x (the leak loop), on the plain AOT
 //            oracle.
 //   Row 2 -- the `T = string` TWIN, under the ASan/LSan net
@@ -111,8 +119,8 @@ std::string rounds(const std::string& value) {
 }  // namespace
 
 // The issue's repro, 200x with the sum checked each round.
-BEZEL_TEST(enumerator_generic_ancestor_current_method_10005,
-           non_virtual_t_typed_current_method_on_generic_ancestor_200x) {
+BEZEL_TEST(enumerator_generic_ancestor_current_property_10005,
+           non_virtual_t_typed_current_property_on_generic_ancestor_200x) {
     expectClean(R"BZL(
 module Conf;
 public abstract class AbsG<T>: IEnumerator<T>
@@ -123,7 +131,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public class Mid: AbsG<long>
   public constructor(t: long) base(t); end constructor;
@@ -152,8 +160,8 @@ end Program;
 // The `T = string` twin: the same declaration, a REFERENCE element type, so
 // the erased template's placeholder is not even the right width. Under the
 // ASan/LSan net the driven `Current` must leak nothing either.
-BEZEL_TEST(enumerator_generic_ancestor_current_method_10005,
-           t_typed_current_method_on_generic_ancestor_string_200x) {
+BEZEL_TEST(enumerator_generic_ancestor_current_property_10005,
+           t_typed_current_property_on_generic_ancestor_string_200x) {
     expectCleanChecked(R"BZL(
 module Conf;
 public abstract class AbsG<T>: IEnumerator<T>
@@ -164,7 +172,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public class Mid: AbsG<string>
   public constructor(t: string) base(t); end constructor;

@@ -3,6 +3,15 @@
 // NULLABLE type argument (`Mid<U>: AbsG<U?>`, `Leaf: Mid<long>`) LOST the
 // nullable carrier, and `x ?? 0L` CRASHED the compiler (bezelc SIGSEGV).
 //
+// THE SPELLING (fix #11133, §11.2, v0.377): `IEnumerator<T>` declares
+// `readonly property Current: T` (§29.1), and §11.2 (v0.377) says "a method
+// `Current()` does not implement the `Current` of `IEnumerator<T>`". The
+// class lists the head, so ONLY THE PROPERTY SPELLING IS A LEGAL PROGRAM
+// here: the METHOD spelling this file used to run in two rows is REFUSED by
+// §11.2. The two rows that carried the two spellings therefore became
+// byte-identical, so the file keeps ONE program per shape and the row names
+// say which spelling they run.
+//
 // WHAT THE DOCUMENTS REQUIRE: spec §14.1 / §14.2 (v0.361): the base clause
 // is an INSTANTIATION of the ancestor, so `Mid<long>` instantiates
 // `AbsG<long?>` and the ancestor's `T` is `long?` -- a NULLABLE VALUE type
@@ -43,10 +52,11 @@
 // Every row is RED on the base (r30-c1 @ 1ed27d46c): the compiler CRASHES
 // (exit 139) on rows 1 and 3, and on row 2.
 //
-// ROWS
-//   Row 1 -- the ISSUE'S OWN REPRO (the METHOD spelling), 200x, plain AOT.
-//   Row 2 -- the PROPERTY spelling of the same declaration, 200x.
-//   Row 3 -- the ISSUE'S OWN REPRO under the ASan/LSan net
+// ROWS (fix #11133, §11.2, v0.377: the METHOD spelling is not a legal
+//        program here, so there is ONE program per shape -- see the header)
+//   Row 1 -- the ISSUE'S OWN REPRO (now the PROPERTY spelling the head
+//            declares), 200x, plain AOT.
+//   Row 2 -- the ISSUE'S OWN REPRO under the ASan/LSan net
 //            (`runAotChecked`), 200x: the enumerators allocate, so the row
 //            also pins that the driven `Current` leaks nothing.
 
@@ -124,52 +134,11 @@ std::string rounds(const std::string& value) {
 
 }  // namespace
 
-// The ISSUE'S OWN REPRO (the METHOD spelling), verbatim from #10051, with the
-// 200-round loop: `x ?? 0L` reads the nullable carrier's tag, so the
-// compiler must not crash and the element must be read at the carrier.
-BEZEL_TEST(enumerator_generic_ancestor_nullable_param_10051,
-           non_virtual_t_typed_current_on_nullable_generic_ancestor_200x) {
-    expectClean(R"BZL(
-module Conf;
-public abstract class AbsG<T>: IEnumerator<T>
-  protected _t: T;
-  protected _i: int := 0;
-  public constructor(t: T) _t := t; end constructor;
-  public method MoveNext(): bool
-    _i := _i + 1;
-    return _i <= 2;
-  end MoveNext;
-  public method Current(): T => _t;
-end AbsG;
-public abstract class Mid<U>: AbsG<U?>
-  public constructor(t: U?) base(t); end constructor;
-end Mid;
-public class Leaf: Mid<long>
-  public constructor(t: long?) base(t); end constructor;
-end Leaf;
-public class Src: IEnumerable<long?>
-  public virtual method GetEnumerator(): owned IEnumerator<long?>
-    return new Leaf(5000000000L);
-  end GetEnumerator;
-end Src;
-public class Program
-  public static method Main()
-    var line := "";
-    for var r in 0..<200 do
-      using var d := new Src();
-      var n: long := 0;
-      for var x in d do n := n + (x ?? 0L); end for;
-      line := line + n.ToString() + " ";
-    end for;
-    Console.WriteLine(line);
-  end Main;
-end Program;
-)BZL",
-        rounds("10000000000 "));
-}
-
-// The PROPERTY spelling of the same declaration (#9997's spelling): the
-// nullable carrier is lost the same way, and `x ?? 0L` crashes the same way.
+// The ISSUE'S OWN REPRO (the PROPERTY spelling the enumerator protocol names
+// -- the METHOD spelling this row used to run is refused by §11.2, v0.377),
+// verbatim from #10051, with the 200-round loop: `x ?? 0L` reads the nullable
+// carrier's tag, so the compiler must not crash and the element must be read
+// at the carrier.
 BEZEL_TEST(enumerator_generic_ancestor_nullable_param_10051,
            non_virtual_t_typed_current_property_on_nullable_generic_ancestor_200x) {
     expectClean(R"BZL(
@@ -226,7 +195,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public abstract class Mid<U>: AbsG<U?>
   public constructor(t: U?) base(t); end constructor;

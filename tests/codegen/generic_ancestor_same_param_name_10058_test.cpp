@@ -1,7 +1,15 @@
-// Regression tests for issue #10058 -- a `Current` (METHOD and PROPERTY
-// spelling) on a GENERIC ANCESTOR reached through a generic middle class whose
-// type parameter is SPELLED like the ancestor's (`Mid<T>: AbsG<Pair<T>>`)
-// read as `0`.
+// Regression tests for issue #10058 -- a `Current` on a GENERIC ANCESTOR
+// reached through a generic middle class whose type parameter is SPELLED like
+// the ancestor's (`Mid<T>: AbsG<Pair<T>>`) read as `0`.
+//
+// THE SPELLING (fix #11133, §11.2, v0.377): `IEnumerator<T>` declares
+// `readonly property Current: T` (§29.1), and §11.2 (v0.377) says "a method
+// `Current()` does not implement the `Current` of `IEnumerator<T>`". The
+// class lists the head, so ONLY THE PROPERTY SPELLING IS A LEGAL PROGRAM
+// here: the METHOD spelling this file used to run in two rows is REFUSED by
+// §11.2. The two rows that carried the two spellings therefore became
+// byte-identical, so the file keeps ONE program per shape and the row names
+// say which spelling they run.
 //
 // WHAT THE DOCUMENTS REQUIRE: spec §14.1 / §14.2 / §29.2 (v0.361): a member
 // declared on a generic ancestor runs at the bindings the base clauses fix for
@@ -53,20 +61,10 @@ end Program;
 )BZL";
 std::string withMain(const std::string& decls) { return decls + kMain; }
 
-const char* kAbsMethod = R"BZL(
-module Conf;
-public record Pair<V>(A: V, B: V);
-public abstract class AbsG<T>: IEnumerator<T>
-  protected _t: T;
-  protected _i: int := 0;
-  public constructor(t: T) _t := t; end constructor;
-  public method MoveNext(): bool
-    _i := _i + 1;
-    return _i <= 2;
-  end MoveNext;
-  public method Current(): T => _t;
-end AbsG;
-)BZL";
+// The ancestor's `Current` -- the PROPERTY spelling the enumerator protocol
+// names (fix #11133, §11.2, v0.377: the METHOD spelling this file used to
+// run in a second row is REFUSED, and its row became byte-identical to this
+// one).
 const char* kAbsProp = R"BZL(
 module Conf;
 public record Pair<V>(A: V, B: V);
@@ -98,10 +96,6 @@ end Leaf;
 )BZL";
 }  // namespace
 
-BEZEL_TEST(generic_ancestor_same_param_name_10058, method_current_mid_param_spelled_t_200x) {
-    expectClean(withMain(std::string(kAbsMethod) + kMid + kSrc), rounds("10000000014 "));
-}
-
 BEZEL_TEST(generic_ancestor_same_param_name_10058, property_current_mid_param_spelled_t_200x) {
     expectClean(withMain(std::string(kAbsProp) + kMid + kSrc), rounds("10000000014 "));
 }
@@ -109,7 +103,7 @@ BEZEL_TEST(generic_ancestor_same_param_name_10058, property_current_mid_param_sp
 // Three levels, the SAME spelling `T` at every level (`Top<T>: Mid<Pair<T>>`
 // is not used; each level wraps once): AbsG<Pair<T>> <- Mid<T>: ... <- Leaf.
 BEZEL_TEST(generic_ancestor_same_param_name_10058, three_levels_same_spelling_200x) {
-    expectClean(withMain(std::string(kAbsMethod) + R"BZL(
+    expectClean(withMain(std::string(kAbsProp) + R"BZL(
 public abstract class Mid0<T>: AbsG<Pair<T>>
   public constructor(t: Pair<T>) base(t); end constructor;
 end Mid0;
@@ -134,7 +128,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public abstract class Mid<T>: AbsG<Pair<T>>
   public constructor(t: Pair<T>) base(t); end constructor;

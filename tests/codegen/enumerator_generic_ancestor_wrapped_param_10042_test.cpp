@@ -1,8 +1,17 @@
-// Regression tests for issue #10042 -- a `Current` (the METHOD spelling of
-// #10005 and the PROPERTY spelling of #9997) on a GENERIC ANCESTOR reached
-// THROUGH A GENERIC MIDDLE CLASS whose parameter is WRAPPED in the ancestor's
-// type argument (`Mid<U>: AbsG<Pair<U>>`, `Leaf: Mid<long>`) was read at the
-// ERASED template, so the element read as `0` with exit 0 and no diagnostic.
+// Regression tests for issue #10042 -- a `Current` on a GENERIC ANCESTOR
+// reached THROUGH A GENERIC MIDDLE CLASS whose parameter is WRAPPED in the
+// ancestor's type argument (`Mid<U>: AbsG<Pair<U>>`, `Leaf: Mid<long>`) was
+// read at the ERASED template, so the element read as `0` with exit 0 and no
+// diagnostic.
+//
+// THE SPELLING (fix #11133, §11.2, v0.377): `IEnumerator<T>` declares
+// `readonly property Current: T` (§29.1), and §11.2 (v0.377) says "a method
+// `Current()` does not implement the `Current` of `IEnumerator<T>`". The
+// class lists the head, so ONLY THE PROPERTY SPELLING IS A LEGAL PROGRAM
+// here: the METHOD spelling this file used to run in two rows is REFUSED by
+// §11.2. The two rows that carried the two spellings therefore became
+// byte-identical, so the file keeps ONE program per shape and the row names
+// say which spelling they run.
 //
 // WHAT THE DOCUMENTS REQUIRE: spec §14.1 / §14.2 (v0.361): a member
 // inherited from a generic base runs at the bindings the subclass's base
@@ -33,13 +42,12 @@
 // Every row is RED on the base (r30-c1 @ 43e78d832): the rows read `0`
 // where the element value is expected.
 //
-// ROWS
-//   Row 1 -- the ISSUE'S OWN REPRO (the METHOD spelling), 200x (the leak
-//            loop), on the plain AOT oracle.
-//   Row 2 -- the PROPERTY spelling of the same declaration, 200x.
-//   Row 3 -- an `Array<U>`-WRAPPED argument, 200x.
-//   Row 4 -- TWO wrapping levels (`Mid<U>: Mid0<Pair<U>>: AbsG<...>`), 200x.
-//   Row 5 -- the `T = string` TWIN, under the ASan/LSan net
+// ROWS (fix #11133, §11.2, v0.377: the METHOD spelling is not a legal
+//        program here, so there is ONE program per shape -- see the header)
+//   Row 1 -- the ISSUE'S OWN REPRO (now the PROPERTY spelling the head
+//            declares), 200x (the leak loop), on the plain AOT oracle.
+//   Row 2 -- TWO wrapping levels (`Mid<U>: Mid0<Pair<U>>: AbsG<...>`), 200x.
+//   Row 3 -- the `T = string` TWIN, under the ASan/LSan net
 //            (`runAotChecked`): a `string` element is a REFERENCE, so the
 //            erased template's i32 placeholder is not even the right width.
 
@@ -117,52 +125,9 @@ std::string rounds(const std::string& value) {
 
 }  // namespace
 
-// The issue's repro (the METHOD spelling), 200x with the sum checked each
-// round.
-BEZEL_TEST(enumerator_generic_ancestor_wrapped_param_10042,
-           non_virtual_t_typed_current_method_on_wrapped_generic_ancestor_200x) {
-    expectClean(R"BZL(
-module Conf;
-public record Pair<V>(A: V, B: V);
-public abstract class AbsG<T>: IEnumerator<T>
-  protected _t: T;
-  protected _i: int := 0;
-  public constructor(t: T) _t := t; end constructor;
-  public method MoveNext(): bool
-    _i := _i + 1;
-    return _i <= 2;
-  end MoveNext;
-  public method Current(): T => _t;
-end AbsG;
-public abstract class Mid<U>: AbsG<Pair<U>>
-  public constructor(t: Pair<U>) base(t); end constructor;
-end Mid;
-public class Leaf: Mid<long>
-  public constructor(t: Pair<long>) base(t); end constructor;
-end Leaf;
-public class Src: IEnumerable<Pair<long>>
-  public virtual method GetEnumerator(): owned IEnumerator<Pair<long>>
-    return new Leaf(new Pair<long>(5000000000L, 7L));
-  end GetEnumerator;
-end Src;
-public class Program
-  public static method Main()
-    var line := "";
-    for var r in 0..<200 do
-      using var d := new Src();
-      var n: long := 0;
-      for var x in d do n := n + x.A + x.B; end for;
-      line := line + n.ToString() + " ";
-    end for;
-    Console.WriteLine(line);
-  end Main;
-end Program;
-)BZL",
-        rounds("10000000014 "));
-}
-
-// The PROPERTY spelling of the same declaration (#9997's spelling): the
-// wrapped argument is composed just the same.
+// The issue's repro (the PROPERTY spelling the enumerator protocol names --
+// the METHOD spelling this row used to run is refused by §11.2, v0.377), 200x
+// with the sum checked each round.
 BEZEL_TEST(enumerator_generic_ancestor_wrapped_param_10042,
            non_virtual_t_typed_current_property_on_wrapped_generic_ancestor_200x) {
     expectClean(R"BZL(
@@ -220,7 +185,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public abstract class Mid0<V>: AbsG<Pair<V>>
   public constructor(t: Pair<V>) base(t); end constructor;
@@ -256,7 +221,7 @@ end Program;
 // so the erased template's i32 placeholder is not even the right width. Under
 // the ASan/LSan net the driven `Current` must leak nothing either.
 BEZEL_TEST(enumerator_generic_ancestor_wrapped_param_10042,
-           t_typed_current_method_on_wrapped_generic_ancestor_string_200x) {
+           t_typed_current_property_on_wrapped_generic_ancestor_string_200x) {
     expectCleanChecked(R"BZL(
 module Conf;
 public record Pair<V>(A: V, B: V);
@@ -268,7 +233,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public abstract class Mid<U>: AbsG<Pair<U>>
   public constructor(t: Pair<U>) base(t); end constructor;

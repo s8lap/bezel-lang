@@ -13,9 +13,16 @@
 //
 // THE DEFECT (MEASURED on r30-c1, `bezelc --sanitize=address`): a getter whose
 // result is a fresh +1 string (an expression over a concatenation, a
-// block-bodied getter, a method-form `Current()`) handed the drain a +1 that
-// the drain ALSO retained on top of, so every element was retained twice and
-// released once: 22470 B in 1200 allocations per 200 `Count()` calls.
+// block-bodied getter) handed the drain a +1 that the drain ALSO retained on
+// top of, so every element was retained twice and released once: 22470 B in
+// 1200 allocations per 200 `Count()` calls.
+//
+// THE SPELLING (fix #11133, §11.2, v0.377): `IEnumerator<T>` declares
+// `readonly property Current: T` (§29.1), and §11.2 (v0.377) says "a method
+// `Current()` does not implement the `Current` of `IEnumerator<T>`". So the
+// method form is REFUSED at the class that lists the head — the last row
+// below pins that refusal — and the rows that carry the fresh-string
+// behaviour spell `Current` as the PROPERTY the protocol names.
 //
 // THE FIX makes the §29.11 wrapper's `Current` the borrow §29.1 describes: it
 // holds the getter's fresh +1 (releasing it on the next `Current` and at its
@@ -31,6 +38,7 @@
 
 #include <string>
 
+using bezel::test::runAot;
 using bezel::test::runAotChecked;
 
 namespace {
@@ -171,13 +179,32 @@ BEZEL_TEST(user_enumerable_fresh_string_current_drain_9866, block_body_returning
         std::to_string(200 * 3 * 4 + 2 * (200 * 2 + 490)) + "\n");
 }
 
-// A method-form `Current()`.
-BEZEL_TEST(user_enumerable_fresh_string_current_drain_9866, method_form_current) {
-    expectClean(
-        loopProg(source(kMethodFresh), "",
-                 "      var w: IEnumerable<string> := new FGen(\"f\" + i.ToString());\n"
-                 "      acc := acc + w.Count() + w.First().Length + w.ToArray().Count;\n"),
-        std::to_string(200 * 3 * 2 + kElem) + "\n");
+// The METHOD form of `Current()` — REFUSED (fix #11133, §11.2, v0.377).
+//
+// §11.2 (v0.377): "The two members are also of the same kind: a method matches
+// a method, a property a property, and an indexer an indexer. So `public
+// method Val(): int` does not implement `readonly property Val: int;`, and a
+// method `Current()` does not implement the `Current` of `IEnumerator<T>`".
+// `FEn` lists `IEnumerator<string>` (§29.1 declares `readonly property Current:
+// string` there), so the method form does not implement it — the class is
+// refused at its declaration.
+//
+// The row used to be an ACCEPT row (the method form was admitted, and the
+// fresh string it produced was the issue's own leak shape). The spelling the
+// enumerator protocol names is the PROPERTY one, and the rows above pin the
+// fresh-string behaviour on it.
+BEZEL_TEST(user_enumerable_fresh_string_current_drain_9866,
+           method_form_current_is_refused_spec_11_2) {
+    auto r = runAot(loopProg(source(kMethodFresh), "",
+                             "      var w: IEnumerable<string> := new FGen(\"f\" + i.ToString());\n"
+                             "      acc := acc + w.Count() + w.First().Length + w.ToArray().Count;\n"));
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "does not implement interface property `Current`"));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, "a method does not implement a property"));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
 }
 
 // A TEMPORARY receiver, the element read in the same full expression and bound

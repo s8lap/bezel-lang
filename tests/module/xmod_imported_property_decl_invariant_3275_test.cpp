@@ -52,10 +52,14 @@
 #include <vector>
 
 #include "driver/Driver.hpp"
+#include "support/aot_result_asserts.hpp"
+#include "support/aot_support.hpp"
 #include "support/driver_run_support.hpp"
 #include "test_harness.hpp"
 #include "support/unique_stem.hpp"
 
+
+using bezel::test::runAot;
 
 namespace bezel::module {
 namespace {
@@ -121,14 +125,26 @@ int compileLocalAndRun3275(const std::string& src) {
 }
 
 // ===========================================================================
-// T1 — method-form `Current(): int`.
-// The for-in driver resolves the `Current` read through `methodFns_` lookup
-// (`currentMethodSym`, not `currentPropSym`); `currentPropSym` is never set,
-// so the `decl`-null invariant is trivially satisfied. This shape is the
-// direct opposite of the property-bearing shapes (T2/T3) the issue names.
+// T1 — method-form `Current(): int`. REFUSED (fix #11133, §11.2, v0.377).
+//
+// §11.2 (v0.377): "The two members are also of the same kind: a method matches
+// a method, a property a property, and an indexer an indexer. So `public
+// method Val(): int` does not implement `readonly property Val: int;`, and a
+// method `Current()` does not implement the `Current` of `IEnumerator<T>`"
+// (§29.1 declares `readonly property Current: T;` there). So the class that
+// lists the head is REFUSED at its declaration — in the imported module
+// exactly as in the single-module twin.
+//
+// The row used to be an ACCEPT row: the for-in driver resolved the `Current`
+// read through the `methodFns_` lookup (`currentMethodSym`, not
+// `currentPropSym`), so `currentPropSym` was never set and the `decl`-null
+// invariant was trivially satisfied. That path is no longer reachable for a
+// class that lists `IEnumerator<T>` — the method spelling does not implement
+// the head's property — so the row pins the refusal instead, in both the
+// imported and the single-module shape.
 // ===========================================================================
 BEZEL_TEST(xmod_imported_property_decl_invariant_3275,
-           forin_over_imported_method_current_decl_null_23_29_11) {
+           forin_over_imported_method_current_is_refused_spec_11_2) {
     const std::string libSrc =
         "module Lib3275T1; "
         "public class IntEnum3275T1: IEnumerator<int> "
@@ -168,12 +184,25 @@ BEZEL_TEST(xmod_imported_property_decl_invariant_3275,
         (appBodyStart != std::string::npos
             ? appSrc.substr(appBodyStart)
             : std::string{});
-    int twin = compileLocalAndRun3275(twinSrc);
-    BEZEL_EXPECT_TRUE(twin >= 0);
+    // The single-module twin: the class that lists `IEnumerator<int>` is
+    // refused at its declaration, and the diagnostic names the obligation, the
+    // member and the rule.
+    auto r = runAot(twinSrc);
+    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "does not implement interface property `Current`"));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, "a method does not implement a property"));
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_FALSE(r.ran);
+    // The twin does not build either.
+    BEZEL_EXPECT_EQ(compileLocalAndRun3275(twinSrc), -1);
+
+    // The imported module: its own class is refused, so the dependency is
+    // never produced (`compileImportAndRun3275` reports -2 for that) — the
+    // cross-module half of the refusal is the same refusal.
     int imported = compileImportAndRun3275(libSrc, appSrc);
-    if (imported == -2) return;  // dependency toolchain unavailable — skip
-    BEZEL_EXPECT_TRUE(imported >= 0);
-    BEZEL_EXPECT_EQ(imported, twin);
+    BEZEL_EXPECT_EQ(imported, -2);
 }
 
 // ===========================================================================

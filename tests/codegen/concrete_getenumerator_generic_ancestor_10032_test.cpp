@@ -121,7 +121,7 @@ public abstract class AbsG<T>: IEnumerator<T>
     _i := _i + 1;
     return _i <= 2;
   end MoveNext;
-  public method Current(): T => _t;
+  public property Current: T => _t;
 end AbsG;
 public class Mid: AbsG<)BZL" + elemType + R"BZL(>
   public constructor(t: )BZL" + elemType + R"BZL() base(t); end constructor;
