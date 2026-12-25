@@ -4079,47 +4079,108 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // entry — no double-free).
                         invEntry4682();  // §22.16 setter ENTRY (#4682)
                         if (!lowerOwnedClassFieldStore(*as->target, addr, res)) {
-                            // fix #3950 — ⚠ STILL UNREACHABLE, for a DIFFERENT
-                            // reason since fix #3969; kept deliberately.
-                            // This is the same §28.7 moved-from gate as the
-                            // plain `:=` path above. When #3950 landed it was
-                            // unreachable because `lhsMovedFromAtStore` is only
-                            // ever WRITTEN by MethodOwnership::handleAssignment,
-                            // which returned at its second line for
-                            // `as.op != ":="`, so a compound `op=` never
-                            // reached the writer at all.
+                            // fix #11318 (§25.1 / §6.6 / §4.6 / §37.8,
+                            // v0.377): the STRING target of a compound
+                            // assignment whose operator is a USER one.
                             //
-                            // #3969 gave the compound form a pass through
-                            // `handleAssignment` — but deliberately only the
-                            // READ-CHECKING half, not the `:=` state
-                            // transitions, and it did NOT add a
-                            // `lhsMovedFromAtStore` writer. The gate stays a
-                            // no-op, now because the read-check REJECTS every
-                            // program in which it could be true: §6.6 makes
-                            // `x op= e` equivalent to `x := x op e`, so the
-                            // target is a read position, and a read of a
-                            // moved-from local is a hard §28.3 K1.3 error
-                            // ("owned value in `a` was already moved out at
-                            // this point") — the driver emits no object for it
-                            // (verified: `bezelc -o out` on the #3969 repro
-                            // exits 1 and writes no file). Writing the flag
-                            // here would be an unobservable store mirroring an
-                            // unreachable gate, so #3969 did not add one.
+                            // §25.1: "the compound forms desugar mechanically to
+                            // read-modify-write using the underlying binary
+                            // operator's overload" — so `s += v` is `s := s + v`
+                            // (§6.6), and the store back DISPLACES the target's
+                            // old value. The plain `:=` path discharges that
+                            // displacement through `lowerStringLocalReassign`
+                            // (retain-new-or-transfer / store / release-old);
+                            // this path did not, so the DISPLACED string's +1
+                            // was stranded — one leaked string per compound
+                            // assignment (MEASURED on base dfeb43c72: `s +=
+                            // new V(i)` over `operator +(a: string, b: V):
+                            // string` leaked `7290 byte(s) in 400
+                            // allocation(s)` over 200 turns, while the plain
+                            // `s := s + new V(i)` was clean).
                             //
-                            // The gate is kept, not deleted, because it states
-                            // §28.7's rule correctly for this store ("if the
-                            // previous value is live — non-null and NOT
-                            // moved-from — it is disposed"; "A moved-from or
-                            // null location therefore stores without
-                            // disposal"). If the moved-from read is ever
-                            // demoted from error to warning — as §28.2's
-                            // use-after-DISPOSE read already is — this path
-                            // becomes live and is already right.
-                            // // per §28.7, §6.6, §28.3 K1.3, v0.294, #3950, #3969
-                            if (!as->lhsMovedFromAtStore)
-                                disposeDisplacedOwnedClassLocal(
-                                    as->target.get(), addr, elemTy, res);
-                            builder_.CreateStore(res, addr);
+                            // The NEW value here is the OPERATOR's result, and
+                            // the expression this path holds is the operator's
+                            // OPERAND — so the "+1 producer" fact cannot be
+                            // read off the expression the way the plain path
+                            // reads it. It is read from the SAME rule instead
+                            // (`isUserMethodStringReturnCall`, asked with the
+                            // callee this path already holds, §25's
+                            // operator-is-a-public-static-method sentence):
+                            // the operator's DECLARED result is a runtime-
+                            // managed `string`, so the operator's own body
+                            // minted the +1 and the compound store TRANSFERS
+                            // it into the slot (no retain).
+                            //
+                            // The two storage halves are the SAME two the
+                            // plain `:=` path uses (the #429 pair), in the
+                            // same order: a CLASS string FIELD takes its +1
+                            // through `lowerStringFieldStore` (retain-new-or-
+                            // transfer / store / release-old), a string LOCAL
+                            // through `lowerStringLocalReassign`. Before this
+                            // the compound path used NEITHER for a field, so
+                            // the DISPLACED field value's +1 was stranded
+                            // (MEASURED: `h.Slot += new V(i);` over
+                            // `operator +(a: string, b: V): string` leaked
+                            // `7290 byte(s) in 400 allocation(s)` over 200
+                            // turns, while the plain
+                            // `h.Slot := V.Cat(h.Slot, new V(i));` was clean).
+                            bool stored = false;
+                            if (isUserMethodStringReturnCall(
+                                    /*init=*/nullptr, opMethod,
+                                    sema::methodReturnResolvedType(*opMethod,
+                                                                    ctx_))) {
+                                stored = lowerStringFieldStore(
+                                    *as->target, addr, res, as->value.get(),
+                                    /*newValIsPlusOneProducer=*/true);
+                                if (!stored)
+                                    stored = lowerStringLocalReassign(
+                                        *as->target, addr, elemTy, res,
+                                        as->value.get(),
+                                        /*newValIsPlusOneProducer=*/true);
+                            }
+                            if (!stored) {
+                                // fix #3950 — ⚠ STILL UNREACHABLE, for a DIFFERENT
+                                // reason since fix #3969; kept deliberately.
+                                // This is the same §38.3 moved-from gate as the
+                                // plain `:=` path above. When #3950 landed it was
+                                // unreachable because `lhsMovedFromAtStore` is only
+                                // ever WRITTEN by MethodOwnership::handleAssignment,
+                                // which returned at its second line for
+                                // `as.op != ":="`, so a compound `op=` never
+                                // reached the writer at all.
+                                //
+                                // #3969 gave the compound form a pass through
+                                // `handleAssignment` — but deliberately only the
+                                // READ-CHECKING half, not the `:=` state
+                                // transitions, and it did NOT add a
+                                // `lhsMovedFromAtStore` writer. The gate stays a
+                                // no-op, now because the read-check REJECTS every
+                                // program in which it could be true: §6.6 makes
+                                // `x op= e` equivalent to `x := x op e`, so the
+                                // target is a read position, and a read of a
+                                // moved-from local is a hard §36.1 K1.3 error
+                                // ("owned value in `a` was already moved out at
+                                // this point") — the driver emits no object for it
+                                // (verified: `bezelc -o out` on the #3969 repro
+                                // exits 1 and writes no file). Writing the flag
+                                // here would be an unobservable store mirroring an
+                                // unreachable gate, so #3969 did not add one.
+                                //
+                                // The gate is kept, not deleted, because it states
+                                // §38.3's rule correctly for this store ("if the
+                                // previous value is live — non-null and NOT
+                                // moved-from — it is disposed"; "A moved-from or
+                                // null location therefore stores without
+                                // disposal"). If the moved-from read is ever
+                                // demoted from error to warning — as §37.1's
+                                // use-after-DISPOSE read already is — this path
+                                // becomes live and is already right.
+                                // // per §28.7, §6.6, §28.3 K1.3, v0.294, #3950, #3969
+                                if (!as->lhsMovedFromAtStore)
+                                    disposeDisplacedOwnedClassLocal(
+                                        as->target.get(), addr, elemTy, res);
+                                builder_.CreateStore(res, addr);
+                            }
                         }
                         // §27.5 / #673: sync compound-assignment result back
                         // to the original alloca for guarded-boxed locals

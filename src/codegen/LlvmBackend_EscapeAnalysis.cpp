@@ -3874,6 +3874,51 @@ static const ast::MethodDecl* calleeBodyDecl(const sema::MethodSymbol* ms) {
     return dynamic_cast<const ast::MethodDecl*>(ms->decl);
 }
 
+// fix #8255 / #11318 (§25 / §9.7 / §15.1 / §37.8, v0.377): the callee's BODY
+// — for a METHOD and for an OPERATOR alike.
+//
+// §25: "Operators are declared as `public static` methods using the `operator`
+// keyword." So an operator IS a method, and a body walk that answers a
+// question about a callee ("does it MINT a fresh value, or hand back a
+// borrow?") must answer it for an operator too. `ast::OperatorDecl` is a
+// SIBLING of `ast::MethodDecl` (not a subclass), so the MethodDecl-only cast
+// `calleeBodyDecl` reads cannot see an operator at all.
+//
+// ONE view, so the two body-walking predicates (the record-factory
+// freshness proof and the inline-array copy-out proof) cannot drift apart —
+// the #3419 shape.
+struct CalleeBodyView {
+    ast::MethodBodyKind kind = ast::MethodBodyKind::Abstract;
+    const ast::Expr* exprBody = nullptr;
+    const std::vector<std::unique_ptr<ast::Stmt>>* stmts = nullptr;
+    bool valid = false;
+};
+
+static CalleeBodyView calleeBodyView(const sema::MethodSymbol* ms) {
+    CalleeBodyView v;
+    if (!ms) return v;
+    // The METHOD half reuses `calleeBodyDecl` — the ONE AST read the other
+    // body walks already share (#5275) — so this view adds no read of its own
+    // for the method family.
+    if (const ast::MethodDecl* md = calleeBodyDecl(ms)) {
+        v.kind = md->bodyKind;
+        v.exprBody = md->exprBody.get();
+        v.stmts = &md->stmts;
+        v.valid = true;
+        return v;
+    }
+    // The OPERATOR half: `ast::OperatorDecl` is a SIBLING of `ast::MethodDecl`,
+    // so the cast above cannot see it.
+    // SEAM-DEBT: #10235 an AST-gated read of the callee's decl: null for an imported callee, so the arm answers the conservative way (no body, so no freshness is proven); drain onto a sema accessor
+    if (auto* od = dynamic_cast<const ast::OperatorDecl*>(ms->decl)) {
+        v.kind = od->bodyKind;
+        v.exprBody = od->exprBody.get();
+        v.stmts = &od->stmts;
+        v.valid = true;
+    }
+    return v;
+}
+
 // fix #5275 (§22.3 / §28.9, v0.313): the caller's verdict on a `ref` argument's
 // formal. See the declaration in LlvmBackend_impl.hpp for the verdict's three
 // cases and why the `out` modifier is excluded (its own #5253 arm already counts
@@ -23581,6 +23626,64 @@ void Emitter::collectRecordCallResultReleaseEligible(
                         freshChoiceComponentAdmitted_ = false;
                     }
                 }
+                // fix #8255 (§25 / §9.7 / §37.8, v0.377): the OPERATOR
+                // spelling of the record-call-result candidate above.
+                //
+                // §25: "Operators are declared as `public static` methods using
+                // the `operator` keyword." So `var u := t + other;` over a
+                // record that declares `operator +` CALLS a method, and the
+                // question "does the callee MINT a fresh record (so the
+                // caller owns its string fields and must release them), or
+                // hand back a borrow?" is the SAME question the call arm
+                // above asks. The arm above could not ask it: its initializer
+                // had to be an `ast::CallExpr`, and an operator use is a
+                // `BinaryExpr` / `UnaryExpr` — so a user operator's record
+                // result was never a candidate, and the record's string
+                // fields were never released (issue #8255: `operator +(a: Tag,
+                // b: Tag): Tag => new Tag(a.S + b.S)` leaked 2 allocations
+                // per call — 7200 B in 400 allocations over 200 iterations —
+                // while the same body as a static method was clean).
+                //
+                // The proof is the SAME predicate the call arm asks
+                // (`isProvablyFreshRecordFactoryMethod`, which now reads an
+                // `ast::OperatorDecl` body as well as an `ast::MethodDecl`
+                // body), and the `admitThis` admission is NOT taken: it is
+                // the extension-method receiver case (a `this` passthrough),
+                // and an operator has no `this` (§25: an operator is
+                // `public static`).
+                if (auto* opMs = sema::userOperatorSymbol(ctx_, v.init)) {
+                    const sema::TypeRef* tr = nullptr;
+                    if (v.type) tr = ctx_.resolvedType(*v.type);
+                    if (!tr) tr = ctx_.exprType(*v.init);
+                    if (tr && isRecordWithStringFieldsTypeRef(tr) &&
+                        tr->declaration) {
+                        freshChoiceComponentAdmitted_ = false;
+                        if (isProvablyFreshRecordFactoryMethod(
+                                opMs, tr->declaration,
+                                /*admitThisPassthrough=*/false) ||
+                            // fix #8255 (§25 / §2.5 / §9.7 / §37.8, v0.377):
+                            // the IMPORTED half of the same question — the
+                            // call arm above asks it too, and its predicate
+                            // already answers for an operator (`ms->isOperator`
+                            // IS the "static" guard, §25). An imported
+                            // operator's body is not here to be walked, so
+                            // the import metadata answers instead.
+                            // MEASURED: `var u := t + other;` over an
+                            // IMPORTED `operator +` leaked 7200 B in 400
+                            // allocations over 200 evaluations, while the
+                            // same body as an imported static method was
+                            // clean.
+                            isProvablyFreshImportedRecordFactoryMethod_(
+                                opMs, tr->declaration, ctx_)) {
+                            addCandidate(s, 1);
+                            // fix-forward #9719: a factory whose returned
+                            // construction holds a fresh choice component.
+                            if (freshChoiceComponentAdmitted_)
+                                choiceDependentInit.insert(v.init);
+                        }
+                        freshChoiceComponentAdmitted_ = false;
+                    }
+                }
                 // fix #2866 / §9.7 / §28.3 / §28.9 (v0.240): a `new P(...)`
                 // initializer IS in scope as a fresh-construction candidate
                 // too — the +1 string producer argument's reference is bound
@@ -25328,8 +25431,24 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
     // record-factory body, so this read is the sanctioned single source of
     // truth for locals AND imports — not an AST-gated gap (the #3621
     // signature-only sibling that previously sat alongside it is gone). #3152
-    const auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    if (!md) return false;
+    //
+    // fix #8255 (§25 / §9.7 / §37.8, v0.377): the callee's BODY, for a
+    // METHOD and for an OPERATOR alike. §25: "Operators are declared as
+    // `public static` methods using the `operator` keyword" — so an operator
+    // IS a method, and the question this predicate answers ("does the callee
+    // MINT a fresh record, or hand back a borrow?") is the SAME question for
+    // an operator. `ast::OperatorDecl` is a SIBLING of `ast::MethodDecl`
+    // (not a subclass), so the MethodDecl-only cast this replaces could not
+    // see an operator at all and answered "not a factory" for every one —
+    // which is why a user operator's record result leaked its string fields
+    // (issue #8255: `operator +(a: Tag, b: Tag): Tag => new Tag(a.S + b.S)`
+    // leaked 2 allocations per call, while the same body as a static method
+    // was clean).
+    //
+    // ONE body view (`calleeBodyView`), read from whichever declaration the
+    // callee has — the same rule, not a second copy of it.
+    const CalleeBodyView body = calleeBodyView(ms);
+    if (!body.valid) return false;
     // #2349 / stdlib §2.15 (v0.360) *Ownership at the facade* — the spec's own
     // LoadPoint shape (`using var blob := ...; return Json.Parse<Point>(blob
     // .AsReadOnlySpan());`): a FORWARDING factory whose final statement returns
@@ -25359,18 +25478,18 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
     };
     if (!dispatchesDynamically(ms)) {
         const ast::Expr* fwd = nullptr;
-        if (md->bodyKind == ast::MethodBodyKind::Expression) {
-            fwd = md->exprBody.get();
-        } else if (md->bodyKind == ast::MethodBodyKind::Block &&
-                   !md->stmts.empty()) {
+        if (body.kind == ast::MethodBodyKind::Expression) {
+            fwd = body.exprBody;
+        } else if (body.kind == ast::MethodBodyKind::Block &&
+                   !(*body.stmts).empty()) {
             bool usingPrefix = true;
-            for (std::size_t i = 0; i + 1 < md->stmts.size(); ++i) {
-                LocalDeclInitView v = localDeclInitView(md->stmts[i].get());
+            for (std::size_t i = 0; i + 1 < (*body.stmts).size(); ++i) {
+                LocalDeclInitView v = localDeclInitView((*body.stmts)[i].get());
                 if (!v.init || !v.isUsing) { usingPrefix = false; break; }
             }
             if (usingPrefix)
                 if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(
-                        md->stmts.back().get()))
+                        (*body.stmts).back().get()))
                     fwd = rs->value.get();
         }
         if (auto* fc = dynamic_cast<const ast::CallExpr*>(fwd);
@@ -25390,7 +25509,7 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
             }
         }
     }
-    if (md->bodyKind == ast::MethodBodyKind::Expression) {
+    if (body.kind == ast::MethodBodyKind::Expression) {
         // fix #4295: `ms` threaded through as the enclosing factory — see
         // isFreshRecordConstructionOfExactType's header comment. Every
         // OTHER caller of that predicate (the #4237 nested-record
@@ -25411,10 +25530,10 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
         // enclosing factory), admitting only a factory that MINTS its own
         // payload.
         return isFreshRecordConstructionOfExactType(
-            md->exprBody.get(), recTs,
+            body.exprBody, recTs,
             admitFactoryParamPassthrough ? ms : nullptr, admitThisPassthrough);
     }
-    if (md->bodyKind == ast::MethodBodyKind::Block) {
+    if (body.kind == ast::MethodBodyKind::Block) {
         // fix #3745 / §9.7 / §28.9 (v0.286): also admit the two-statement
         // shape `(var x := new P(...); return x;)` — the natural expansion
         // the (b) single-statement case generates from and the shape the
@@ -25429,8 +25548,8 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
         // different-shape body (two locals, two constructions, an if/while
         // between them, or any other statement interleaved) stays
         // conservatively rejected — leak-over-UAF, the safe direction.
-        if (md->stmts.size() == 1) {
-            auto* rs = dynamic_cast<const ast::ReturnStmt*>(md->stmts[0].get());
+        if ((*body.stmts).size() == 1) {
+            auto* rs = dynamic_cast<const ast::ReturnStmt*>((*body.stmts)[0].get());
             if (!rs) return false;
             // fix #4295: `ms` threaded through — see the expression-bodied
             // arm above.
@@ -25441,7 +25560,7 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
                 admitFactoryParamPassthrough ? ms : nullptr,
                 admitThisPassthrough);
         }
-        if (md->stmts.size() == 2) {
+        if ((*body.stmts).size() == 2) {
             // fix #3591 (LOCALDECL-ONLY WALKER RATCHET): the prior shape
             // (`dynamic_cast<ast::LocalDecl*>` alone) silently rejected a
             // §21.1 `const x := new P(...); return x;` factory because a
@@ -25451,13 +25570,13 @@ bool Emitter::isProvablyFreshRecordFactoryMethod(
             // the binding-kind check to either form and reads the common
             // init/type/isUsing fields through `localDeclInitView` (#3402's
             // shared authority) so both kinds are recognized identically.
-            const ast::Node* declNode = md->stmts[0].get();
+            const ast::Node* declNode = (*body.stmts)[0].get();
             auto* ld = dynamic_cast<const ast::LocalDecl*>(declNode);
             auto* lcd = dynamic_cast<const ast::LocalConstDecl*>(declNode);
             std::string_view ldName;
             if (ld) ldName = ld->name;
             else if (lcd) ldName = lcd->name;
-            auto* rs = dynamic_cast<const ast::ReturnStmt*>(md->stmts[1].get());
+            auto* rs = dynamic_cast<const ast::ReturnStmt*>((*body.stmts)[1].get());
             if ((!ld && !lcd) || !rs) return false;
             LocalDeclInitView view = localDeclInitView(declNode);
             // Plain `var` only (no `using` / `await using`) — a using-var
@@ -25751,7 +25870,7 @@ void Emitter::collectValueLikeChoiceCallResultReleaseEligible(
 // only the caller's scope-end release gives back (declining it leaks the
 // stored value where the base frees exactly that value).
 static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
-                                           const ast::CallExpr* call,
+                                           const ast::Expr* init,
                                            int depth);
 
 static bool inlineArrayExprIsFieldCopyOut(const sema::SemaContext& ctx,
@@ -25761,7 +25880,13 @@ static bool inlineArrayExprIsFieldCopyOut(const sema::SemaContext& ctx,
         return inlineArrayExprIsFieldCopyOut(ctx, c->thenValue.get(), depth) &&
                inlineArrayExprIsFieldCopyOut(ctx, c->elseValue.get(), depth);
     if (auto* call = dynamic_cast<const ast::CallExpr*>(e))
-        return inlineArrayCallCopiesOutAField(ctx, call, depth + 1);
+        return inlineArrayCallCopiesOutAField(ctx, e, depth + 1);
+    // fix #8255 / #11318 (§25 / §15.1 / §37.8, v0.377): the OPERATOR
+    // spelling of the same question. §25 makes an operator a `public static`
+    // method, so a use of one CALLS a method, and the callee's body (which
+    // decides whether the result copies a field out) is read the same way.
+    if (sema::userOperatorSymbol(ctx, e))
+        return inlineArrayCallCopiesOutAField(ctx, e, depth + 1);
     auto isClassTyped = [&](const ast::Expr* x) {
         const sema::TypeRef* t = ctx.exprType(*x);
         return t && t->kind == sema::TypeRef::Kind::Named && t->declaration &&
@@ -25798,11 +25923,10 @@ static bool inlineArrayExprIsFieldCopyOut(const sema::SemaContext& ctx,
 }
 
 static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
-                                           const ast::CallExpr* call,
+                                           const ast::Expr* init,
                                            int depth) {
-    if (!call || !call->callee || depth > 4) return false;
-    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
-        ctx.exprSymbol(*call->callee));
+    if (!init || depth > 4) return false;
+    auto* ms = sema::calleeMethodSymbol(ctx, init);
     if (!ms || ctx.isImported(ms)) return false;
     // A CLASS member only. A record (or choice) method's value receiver is
     // not the object that owns the strings, and the base lowering already
@@ -25813,11 +25937,16 @@ static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
     for (std::string_view mod : ms->modifiers)
         if (mod == "virtual" || mod == "abstract" || mod == "override")
             return false;
-    const ast::MethodDecl* md = calleeBodyDecl(ms);
-    if (!md) return false;
-    if (md->bodyKind == ast::MethodBodyKind::Expression)
-        return inlineArrayExprIsFieldCopyOut(ctx, md->exprBody.get(), depth);
-    if (md->bodyKind != ast::MethodBodyKind::Block) return false;
+    // fix #8255 / #11318 (§25 / §15.1 / §37.8, v0.377): the callee's BODY —
+    // for a method and for an operator alike (`calleeBodyView`). The
+    // MethodDecl-only read this replaces could not see an operator, so an
+    // operator that copies a field out was not recognized as one and its
+    // caller would have released the owner's strings — a double free.
+    const CalleeBodyView body = calleeBodyView(ms);
+    if (!body.valid) return false;
+    if (body.kind == ast::MethodBodyKind::Expression)
+        return inlineArrayExprIsFieldCopyOut(ctx, body.exprBody, depth);
+    if (body.kind != ast::MethodBodyKind::Block) return false;
     bool sawReturn = false;
     bool allCopyOut = true;
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
@@ -25846,7 +25975,7 @@ static bool inlineArrayCallCopiesOutAField(const sema::SemaContext& ctx,
                 for (auto& a : arm.stmts) scan(a.get());
         }
     };
-    for (auto& st : md->stmts) scan(st.get());
+    for (auto& st : *body.stmts) scan(st.get());
     return sawReturn && allCopyOut;
 }
 
@@ -25907,19 +26036,44 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                 // `calleeReturnMayAliasStringArgUnretained` suppression for
                 // the CALL case. So both shapes need the same escape walk
                 // and the same scope-end `inlineArrayStringFields` Disposal.
+                // fix #8255 / #11318 (§25 / §15.1 / §37.8, v0.377): the
+                // OPERATOR spelling of the CALL initializer. §25 makes an
+                // operator a `public static` method, so `var outer := b + 5;`
+                // over an operator returning `[N]string` CALLS a method, and
+                // the caller's scope-end release of the array's string slots
+                // is the SAME obligation the call form has. Before this the
+                // operator form was not a candidate at all, so the slots were
+                // never released (MEASURED: `var r := b + 5;` over
+                // `operator +(a: Bag, b: int): [2]string` leaked 14000 B in
+                // 800 allocations over 200 evaluations — two runtime strings
+                // per evaluation — while the same body as a static method was
+                // clean).
+                //
+                // The copy-out DECLINE below is what keeps this safe: an
+                // operator that hands back a field's array (`=> a.Slots`)
+                // copies out, so the caller does NOT own the slots — and the
+                // copy-out proof now reads an operator's body as well as a
+                // method's (`calleeBodyView`).
                 if (dynamic_cast<const ast::CallExpr*>(v.init) ||
-                    dynamic_cast<const ast::CollectionLiteralExpr*>(v.init)) {
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(v.init) ||
+                    sema::userOperatorSymbol(ctx_, v.init)) {
                     const sema::TypeRef* tr = nullptr;
                     if (v.type) tr = ctx_.resolvedType(*v.type);
                     if (!tr) tr = ctx_.exprType(*v.init);
-                    auto* initCall =
-                        dynamic_cast<const ast::CallExpr*>(v.init);
                     if (candidate(tr)) {
                         // fix #10660 / #10255: a copy-out of a field is
                         // declined below unless the walk sees a write.
+                        //
+                        // fix #8255 / #11318 (§25 / §15.1 / §37.8, v0.377): the
+                        // proof reads the initializer's CALLEE — a call to a
+                        // method or a USE of a user operator (§25 makes an
+                        // operator a `public static` method) — so the operator
+                        // form gets the SAME decline the call form gets, from
+                        // the SAME function. A literal initializer names no
+                        // callee and answers false, exactly as before.
                         const bool copyOut =
-                            initCall && nonNullableElement(tr) &&
-                            inlineArrayCallCopiesOutAField(ctx_, initCall, 0);
+                            nonNullableElement(tr) &&
+                            inlineArrayCallCopiesOutAField(ctx_, v.init, 0);
                         bool written = false;
                         // The escape walk for inline arrays uses the same
                         // StringEscapeWalker infrastructure as records.
@@ -26005,15 +26159,24 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
             // DIRECT inline-array literal shape (`outer := [s]`) — see the
             // init-side comment above for the retain-on-borrowed-source
             // soundness argument.
+            //
+            // fix #8255 / #11318 (§25 / §15.1 / §37.8, v0.377): the OPERATOR
+            // spelling of the CALL shape — §25 makes an operator a `public
+            // static` method, so `outer := b + 5;` over an operator returning
+            // `[N]string` is the same obligation.
             if (dynamic_cast<const ast::CallExpr*>(as->value.get()) ||
-                dynamic_cast<const ast::CollectionLiteralExpr*>(as->value.get())) {
-                auto* assignCall =
-                    dynamic_cast<const ast::CallExpr*>(as->value.get());
+                dynamic_cast<const ast::CollectionLiteralExpr*>(as->value.get()) ||
+                sema::userOperatorSymbol(ctx_, as->value.get())) {
                 if (candidate(tr)) {
                     // fix #10660 / #10255: as on the initializer side.
+                    //
+                    // fix #8255 / #11318: the proof reads the assignment's
+                    // CALLEE — a call to a method or a use of a user operator —
+                    // from the SAME function, so the operator form gets the
+                    // same copy-out decline.
                     const bool copyOut =
-                        assignCall && nonNullableElement(tr) &&
-                        inlineArrayCallCopiesOutAField(ctx_, assignCall, 0);
+                        nonNullableElement(tr) &&
+                        inlineArrayCallCopiesOutAField(ctx_, as->value.get(), 0);
                     bool written = false;
                     StringEscapeWalker w{ctx_, static_cast<const void*>(kv.first)};
                     if (copyOut) w.targetWrittenOut = &written;
@@ -27083,15 +27246,31 @@ bool Emitter::isUnboundOwnedBorrowingArrayCallExpr(
     // The expression must be a CALL whose callee OWNS its result. There are two
     // authorities for that, and the callee symbol is keyed on the CallExpr's
     // `callee` node.
-    auto* call = dynamic_cast<const ast::CallExpr*>(e);
-    if (!call || !call->callee) return false;
+    //
+    // fix #8255 / #11318 (§25 / §36.1 / §37.8, v0.377): the callee is read
+    // through the ONE resolver (`sema::calleeMethodSymbol`), which answers for
+    // a CALL and for a use of a user OPERATOR alike — §25 makes an operator a
+    // `public static` method, so `b - i` over a type that declares
+    // `operator -` CALLS a method, and the `owned`-return marker is read from
+    // that method exactly as it is for a `M(x)` call.
+    //
+    // Before this the predicate read `dynamic_cast<ast::CallExpr*>(e)`, an
+    // operator use is not a CallExpr, so the whole predicate answered false for
+    // it: the unbound owned collection temporary was never registered for
+    // disposal and its backing leaked once per call (MEASURED:
+    // `return (b - i)[0].Length;` over
+    // `operator -(a: Bag, n: int): owned Array<string>` leaked 49600 B in 400
+    // allocations over 200 evaluations, while the same body as a static method
+    // was clean).
+    // A library call resolves to no MethodSymbol: authority (2) answers for it.
+    auto* ms = sema::calleeMethodSymbol(ctx_, e);
     // (1) A USER MethodSymbol declared with an `owned` return.
     //
     // fix #3189 (family M2 of umbrella #3152): the both-sources marker read.
     // An imported `method M(): owned Array<T>` answered `false` here, so the
     // unbound borrowing-array temporary's `bz_array_free` was never emitted
     // and the backing leaked once per call.
-    if (common::calleeReturnsOwned(*call, ctx_)) return true;
+    if (ms && common::calleeReturnsOwned(*ms, ctx_)) return true;
     // (2) fix #8094 (§17.13, §28.3, stdlib §2.4 / §7.3 / §7.4, v0.355): the
     // BUILTIN `owned` static-factory face — `Directory.GetFiles(path)` and
     // `Directory.GetDirectories(path)` (stdlib §7.4, "owned Array<string>"),
@@ -27147,6 +27326,8 @@ bool Emitter::isUnboundOwnedBorrowingArrayCallExpr(
     // per element the `makeFilesList` / `bz_file_read_all_lines` lowerings
     // mint (`initStringRc`, rc := 1) — so the elements are released exactly
     // once, with the backing.
+    auto* call = dynamic_cast<const ast::CallExpr*>(e);
+    if (!call || !call->callee) return false;
     return common::isBuiltinOwnedStaticFactoryCall(*call, ctx_);
 }
 

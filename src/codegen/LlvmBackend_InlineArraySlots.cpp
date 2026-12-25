@@ -71,6 +71,30 @@ void Emitter::releaseStringSlotsAtFullExprEnd(llvm::Value* arr) {
 bool Emitter::carriesOwnSlots(const ast::Expr& e) const {
     if (dynamic_cast<const ast::ConditionalExpr*>(&e)) return true;
     if (expr_queries::goesThroughWrittenAccessor(e, ctx_)) return true;
+    // fix #8255 / #11318 (§25 / §15.1 / §37.8, v0.377): the OPERATOR spelling
+    // of the call arm below.
+    //
+    // §25: "Operators are declared as `public static` methods using the
+    // `operator` keyword." So `b - i` over a type that declares `operator -`
+    // CALLS a method — a method whose body this compiler lowered, exactly as
+    // a `M(x)` call does — and its result carries the +1 per slot that the
+    // callee minted.
+    //
+    // Before this, an operator use was not a call, so `carriesOwnSlots`
+    // answered false and the value was read as a PLACE: the caller RETAINED
+    // the slots on top of the callee's +1 and released only its own, so the
+    // callee's reference was never released — one leaked string per slot per
+    // evaluation (MEASURED: `var x := (b - i);` over
+    // `operator -(a: Bag, n: int): [2]string` leaked 7290 B in 400
+    // allocations over 200 evaluations — the runtime string in slot 0 — while
+    // the same body as a static method was clean).
+    if (auto* opMs = sema::userOperatorSymbol(ctx_, &e))
+        // SEAM-ACCESSOR: the operator twin of the sanctioned read below: "a
+        // body this compiler lowered" is the question, and an operator's body
+        // is a method's body (§25) — so it is asked the same way, the AST
+        // first and the import wire bit second.
+        return dynamic_cast<const ast::OperatorDecl*>(opMs->decl) != nullptr ||
+               ctx_.isImported(opMs);
     auto* call = dynamic_cast<const ast::CallExpr*>(&e);
     if (!call || !call->callee) return false;
     const sema::Symbol* sym = ctx_.exprSymbol(*call->callee);

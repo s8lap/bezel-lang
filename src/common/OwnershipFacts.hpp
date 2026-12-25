@@ -71,6 +71,13 @@ struct TypeRef;
 struct Symbol;
 struct TypeSymbol;
 struct FieldSymbol;
+// fix #8255 / #11318 (§25 / §36.1 / §37.8, v0.377): the `owned`-return
+// question is also asked of a CALLEE SYMBOL — an operator use holds the
+// operator's own MethodSymbol, and §25 makes that symbol a method's, so the
+// question is the same one a call's callee symbol answers. The declaration is
+// forward-declared here (as `Symbol` and `FieldSymbol` are) so this header
+// stays free of `sema/Symbol.hpp`.
+struct MethodSymbol;
 }  // namespace bezel::sema
 
 namespace bezel::common {
@@ -405,6 +412,22 @@ const ast::MethodDecl* calleeMethodDecl(const ast::CallExpr& call,
 // False for a null callee, a callee with no `MethodSymbol` (a builtin, or a
 // call through a value / function), and any method whose return is unmarked.
 bool calleeReturnsOwned(const ast::CallExpr& call,
+                        const sema::SemaContext& ctx);
+
+// fix #8255 / #11318 (§25 / §36.1 / §37.8, v0.377): the SAME question,
+// asked of a CALLEE SYMBOL.
+//
+// §25: "Operators are declared as `public static` methods using the `operator`
+// keyword." So `a + b` over a type that declares `operator +` CALLS a method,
+// and the `owned`-return marker is read from that method exactly as it is for
+// a `M(x)` call. Before this, a site that already HOLDS the callee (the
+// compound-assignment path resolves the operator itself) could not ask the
+// question without spelling a second copy of it.
+//
+// ONE rule: both overloads answer through `sema::methodReturnsOwned`, which
+// consults both sources (the AST declaration and the import wire bit) and
+// answers for an `ast::OperatorDecl` as well as an `ast::MethodDecl`.
+bool calleeReturnsOwned(const sema::MethodSymbol& ms,
                         const sema::SemaContext& ctx);
 
 // EXPRESSION-SHAPE producer classification (#1039 / #1053 — the weakest of the

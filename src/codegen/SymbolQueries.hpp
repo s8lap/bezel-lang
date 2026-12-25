@@ -26,6 +26,13 @@ const sema::TypeRef* baseTypeRefOf(const sema::TypeSymbol* child,
 // Is `ms` called without a receiver? An operator always is (§25).
 bool isStaticMethod(const sema::MethodSymbol* ms);
 
+// The OPERATOR this expression uses (§25), or null, and the METHOD this
+// expression calls (a member call, or a use of a user operator), are
+// `sema::userOperatorSymbol` / `sema::calleeMethodSymbol` (src/sema/Symbol.hpp)
+// — the ONE resolvers for those facts. They live in the SEMA layer because
+// `common::isFreshOwnedClassProducer` (the shared ownership-facts core) must
+// answer for an operator use too, and `common` sits below `codegen`.
+
 // Is `m` a COMPONENT of its record — a storage member the generated
 // `ToString` (§8.5 / §9.2) and the synthesized `Serialize` (§9.8) read?
 //

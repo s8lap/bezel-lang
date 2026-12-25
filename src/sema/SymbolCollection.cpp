@@ -1027,6 +1027,37 @@ bool declaresDeserializeMethod(const TypeSymbol* t) {
     return false;
 }
 
+// fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): the OPERATOR this
+// expression uses. See the header for the full rationale — §25 makes an
+// operator a `public static` method, so a use of one is a call to a method
+// and the rules that read a callee's result must read both.
+//
+// Sema attaches the operator's MethodSymbol to the BinaryExpr / UnaryExpr it
+// resolved (§25.2 picks the overload), exactly as it attaches a member's
+// MethodSymbol to a call's callee. `isOperator` narrows it: a built-in
+// operator (`int + int`) resolves to no symbol at all.
+MethodSymbol* userOperatorSymbol(const SemaContext& ctx, const ast::Expr* e) {
+    if (!e) return nullptr;
+    Symbol* sym = nullptr;
+    if (dynamic_cast<const ast::BinaryExpr*>(e) ||
+        dynamic_cast<const ast::UnaryExpr*>(e))
+        sym = ctx.exprSymbol(*e);
+    auto* ms = dynamic_cast<MethodSymbol*>(sym);
+    return ms && ms->isOperator ? ms : nullptr;
+}
+
+// fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): the METHOD this
+// expression calls — a member call, or a use of a user operator. See the
+// header for the full rationale.
+MethodSymbol* calleeMethodSymbol(const SemaContext& ctx, const ast::Expr* e) {
+    if (!e) return nullptr;
+    if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
+        if (!call->callee) return nullptr;
+        return dynamic_cast<MethodSymbol*>(ctx.exprSymbol(*call->callee));
+    }
+    return userOperatorSymbol(ctx, e);
+}
+
 // fix #5042 (§24 / stdlib §6.5, v0.313; #4968 seam debt, umbrella #3152): the
 // both-sources readers of an `event` member's handler slot. Local events answer
 // off the `ast::EventDecl`; an imported event has no decl (ModuleLoader never

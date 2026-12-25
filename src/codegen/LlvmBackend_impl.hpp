@@ -19444,7 +19444,29 @@ private:
     // tryLowerStringMethod) and CROSS-MODULE IMPORTED methods (their callee does
     // NOT go through this module's ReturnStmt minting), which keep their prior
     // borrow-with-leak handling. Operators / constructors are excluded too.
-    bool isUserMethodStringReturnCall(const ast::Expr* init) const;
+    //
+    // fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): the callee is read
+    // through `sema::calleeMethodSymbol`, which answers for a CALL and for a
+    // user OPERATOR alike (§25 makes an operator a `public static` method),
+    // so an operator's `string` result is read by the SAME rule as the same
+    // body as a static method.
+    //
+    //   init     — the expression whose result is being classified. Null
+    //              when the caller already HOLDS the callee and the result's
+    //              type (the §25.1 compound-assignment path, which resolved
+    //              the operator itself and holds its declared result type).
+    //   callee   — the callee, when the caller already holds it; null means
+    //              "read it off `init`".
+    //   resultTy — the RESULT's type as this emission sees it (the
+    //              substituted type at the call site), used by the
+    //              bare-type-parameter arm. Null means "the type of `init`".
+    //
+    // True when the callee's DECLARED result is a runtime-managed `string`
+    // (or a bare type parameter that substitutes to `string`) and the callee
+    // MINTS exactly +1 for it — so the caller owns that one reference.
+    bool isUserMethodStringReturnCall(const ast::Expr* init,
+                                       const sema::MethodSymbol* callee = nullptr,
+                                       const sema::TypeRef* resultTy = nullptr) const;
 
     // fix #10459 (§28.3 *Bare-type-parameter returns* clauses 1-3, §28.9,
     // v0.361): the METHOD face of the read-face rule. True when `ms`
@@ -19518,8 +19540,18 @@ private:
     // string field lvalue (caller stores normally). `valueExpr` selects
     // transfer-vs-retain: a +1 producer is transferred (no retain), anything
     // else is retained. retain-before-release keeps a self-assignment safe.
+    //
+    // fix #11318 (§25.1 / §4.6 / §37.8, v0.377): `newValIsPlusOneProducer`
+    // is the §25.1 compound path's way of saying "the new value is the
+    // OPERATOR's result, and the operator minted its +1" — the expression the
+    // compound path holds is the operator's OPERAND, so the producer fact
+    // cannot be read off `valueExpr` there. Same shape as
+    // `lowerStringLocalReassign`'s parameter of the same name: ONE rule for
+    // "is this new value a +1 producer", asked at each site that cannot read
+    // it off the expression.
     bool lowerStringFieldStore(const ast::Expr& target, llvm::Value* fieldAddr,
-                               llvm::Value* newVal, const ast::Expr* valueExpr);
+                               llvm::Value* newVal, const ast::Expr* valueExpr,
+                               bool newValIsPlusOneProducer = false);
     // #429: is `target` a string-typed CLASS instance field / auto-property
     // lvalue (NOT a local / param / ref-param / array element / static field /
     // record field)? Only such a location owns an independent +1 released on the
@@ -19545,9 +19577,19 @@ private:
     // fix #5245: see the definitions in LlvmBackend_Setup.cpp.
     bool stringLocalSlotOwnsRef(const ast::Expr& target) const;
     bool isNullableStringExprType(const ast::Expr& target) const;
+    // fix #11318 (§25.1 / §6.6 / §4.6 / §37.8, v0.377): `newValIsPlusOneProducer`
+    // says the NEW VALUE is a +1 producer whose reference the caller TRANSFERS
+    // into the slot (so no retain is emitted) — the fact the plain `:=` path
+    // reads off `valueExpr` through `isPlusOneStringProducer`. The §25.1
+    // compound path has no such expression (the new value is the OPERATOR's
+    // result, and the expression it has is the operator's OPERAND), so it
+    // states the fact itself — from the SAME rule the plain path reads
+    // (`isUserMethodStringReturnCall`, asked with the callee the compound
+    // path holds, §25's operator-is-a-method sentence).
     bool lowerStringLocalReassign(const ast::Expr& target, llvm::Value* slotAddr,
                                   llvm::Type* elemTy, llvm::Value* newVal,
-                                  const ast::Expr* valueExpr);
+                                  const ast::Expr* valueExpr,
+                                  bool newValIsPlusOneProducer = false);
     // fix #9372 (§28.9 / §28.11, v0.359): the DictionaryEntry-KEY twin of
     // lowerStringLocalReassign — release the DISPLACED rebuilt Key at a
     // reassignment of a string-keyed `DictionaryEntry<string,V>` local, whose

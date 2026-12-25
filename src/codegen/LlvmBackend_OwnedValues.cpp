@@ -171,6 +171,27 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                rt->primitive == sema::PrimitiveType::String;
     }
     if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(init)) {
+        // fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): a user OPERATOR
+        // is a `public static` method (§25), so its result is read by the SAME
+        // rule that reads a method call's result — `isUserMethodStringReturnCall`
+        // below, asked with the operator's MethodSymbol. The operator's body
+        // mints the +1 exactly as a method's ReturnStmt does (the arrow body's
+        // `currentReturnTypeNode_` is the operator's declared return type), so
+        // the caller owns that one reference and must release it.
+        //
+        // Without this the operator's result was read as a BORROW: the consumer
+        // retained on top of the callee's +1 and released only its own, and the
+        // callee's reference was never released — one leaked string per
+        // evaluation. MEASURED (base dfeb43c72, ASan/LSan): `var m := b - i;`
+        // with `operator -(a: Bag, n: int): string` leaked
+        // `7290 byte(s) in 400 allocation(s)` over 200 evaluations, while the
+        // same body as a static method (`Bag.Sub(b, i)`) was clean.
+        //
+        // The arm is asked for EVERY operator token, not just `+`: the answer
+        // is the callee's DECLARED result type, so a comparison operator
+        // (whose result is `bool`) answers false by itself.
+        if (sema::userOperatorSymbol(ctx_, init))
+            return isUserMethodStringReturnCall(init);
         // fix #1948 / §7.7 / §28.3 (producers arm-meet, v0.184; v0.220) / §28.9:
         // a null-coalescing `a ?? b` whose result is a (NON-NULLABLE) owned
         // `string`. §28.3's `a ?? b` producers row is "the meet … owned ⊓ owned
@@ -194,6 +215,15 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
         auto* rt = ctx_.exprType(*init);
         return rt && rt->kind == sema::TypeRef::Kind::Primitive &&
                rt->primitive == sema::PrimitiveType::String;
+    }
+    // fix #8255 / #11318 (§25 / §37.8, v0.377): the UNARY twin of the
+    // operator arm above — `-v` / `+v` / `~v` over a type that declares the
+    // operator. §25.1's overloadable unary set is `+`, `-`, `~`, and the
+    // operand is a user type, so the result is the operator's DECLARED result
+    // and the SAME rule answers for it.
+    if (auto* un = dynamic_cast<const ast::UnaryExpr*>(init)) {
+        if (sema::userOperatorSymbol(ctx_, un))
+            return isUserMethodStringReturnCall(init);
     }
     // §3.4 / §4.6 / issue #474: a string Range slice `s[a..b]` is a fresh +1
     // runtime-managed string (emitStringRangeSlice allocates with rc := 1), so a
@@ -3391,9 +3421,34 @@ bool Emitter::bareTypeParamResultIsCopiedString(
 // string-retain minting logic, so the caller receives exactly +1 and must
 // release at scope end without an extra borrow-retain. (#694 residue-1 / §4.6
 // / §28.9.)
-bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
-    auto* call = dynamic_cast<const ast::CallExpr*>(init);
-    if (!call || !call->callee) return false;
+bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init,
+                                            const sema::MethodSymbol* callee,
+                                            const sema::TypeRef* resultTy) const {
+    // fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): the callee is read
+    // through the ONE resolver (`sema::calleeMethodSymbol`), which
+    // answers for a CALL and for a user OPERATOR alike — §25 makes an operator
+    // a `public static` method, and the operator's own body mints the same +1
+    // its ReturnStmt would (the arrow body's `currentReturnTypeNode_` is the
+    // operator's declared return type, so the mint arm runs for it exactly as
+    // it runs for a method's block body).
+    //
+    // Before this, the operator form had NO callee here at all: this
+    // recognizer read `ctx_.exprSymbol(*call->callee)`, an operator use does
+    // not have, and it refused an operator symbol outright. So a `string`
+    // operator result was classified as a BORROW: the consumer retained on
+    // top of the callee's +1 and released only its own, leaving the callee's
+    // reference unreleased — one leaked string per evaluation (MEASURED:
+    // `7290 byte(s) leaked in 400 allocation(s)` over 200 evaluations of
+    // `var m := b - i;` with `operator -(a: Bag, n: int): string`, while the
+    // same body as a static method was clean).
+    //
+    // The CALLER-SIDE half is asked with the callee the caller already HOLDS
+    // (the §25.1 compound-assignment path resolved the operator itself), so
+    // the SAME rule answers there and there is no second copy of it.
+    if (!callee) callee = sema::calleeMethodSymbol(ctx_, init);
+    if (!callee) return false;                     // builtin string method / not a method
+    if (!resultTy) resultTy = init ? ctx_.exprType(*init) : nullptr;
+    const sema::MethodSymbol* ms = callee;
     // There is deliberately NO `calleeResolvedBySema` gate here, and the five
     // sites that carry one do not transfer to this recognizer. That helper is
     // `ctx.exprSymbol(*call.callee) != nullptr` — a test for whether the callee
@@ -3427,9 +3482,6 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
     // with the guard present the +1 it mints had no caller-side discharge:
     // 27 rows leaked, one unreleased reference per user-method string call site.
     // per §28.3, §28.9, v0.338
-    auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call->callee));
-    if (!ms) return false;                         // builtin string method / not a method
-    if (ms->isOperator) return false;              // operator overloads excluded
     if (ctx_.isImported(ms)) {
         // §4.6 / §28.9 / #694 residue-1: an imported method whose declared
         // return type is string (nullable OR non-nullable) already ran ReturnStmt
@@ -3453,18 +3505,22 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
         // Judged by the read-face rule (see `bareTypeParamResultIsCopiedString`):
         // the declaration says "bare type parameter", the call's type under
         // the active substitution says `string`.
-        return bareTypeParamResultIsCopiedString(ms, ctx_.exprType(*init));
+        return bareTypeParamResultIsCopiedString(ms, resultTy);
     }
-    // Must be a locally-compiled body — backed by an ast::MethodDecl whose body
-    // codegen lowers (so its ReturnStmt runs the +1 mint). An abstract/interface
-    // method's runtime target is some override that IS compiled here and also
-    // mints +1 on return, so a declared-string virtual/abstract call is fine; we
-    // only require a MethodDecl with a `string` return type.
-    // SEAM-ACCESSOR: local-path cast; `if (ctx_.isImported(ms))` above
-    // returns early for the imported case via ctx_.importedReturnType. #3152
-    auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-    if (!md || !md->returnType) return false;
-    const sema::TypeRef* rt = ctx_.resolvedType(*md->returnType);
+    // Must be a locally-compiled body — backed by an ast::MethodDecl (or an
+    // ast::OperatorDecl, §25) whose body codegen lowers (so its ReturnStmt
+    // runs the +1 mint). An abstract/interface method's runtime target is some
+    // override that IS compiled here and also mints +1 on return, so a
+    // declared-string virtual/abstract call is fine; we only require a
+    // declaration with a `string` return type.
+    //
+    // fix #8255 / #11318 (§25 / §37.8, v0.377): the DECLARED return type is
+    // read through the both-sources accessor `sema::methodReturnResolvedType`,
+    // which answers for a MethodDecl AND for an OperatorDecl (`OperatorDecl`
+    // is a sibling of `MethodDecl`, not a subclass — the accessor says so).
+    // The MethodDecl-only cast this replaces could not see an operator at
+    // all, so an operator's declared `string` result was invisible here.
+    const sema::TypeRef* rt = sema::methodReturnResolvedType(*ms, ctx_);
     // fix #5300 / #5301 / #10080 / #10459 (§14.1, §14.2, §28.3
     // *Bare-type-parameter returns* clauses 1-3, §28.9, v0.361): a declared
     // BARE TYPE PARAMETER result at a runtime-managed substitution. §28.3's
@@ -3490,7 +3546,7 @@ bool Emitter::isUserMethodStringReturnCall(const ast::Expr* init) const {
     // ENCLOSING parameter; a class member's (`B<T>.Get(): T`) stayed a
     // borrow, so an interface slot filled by `B<T>.Get` and by a spelled
     // `Get(): string` held two conventions at once — the #10459 leak.
-    if (bareTypeParamResultIsCopiedString(ms, ctx_.exprType(*init)))
+    if (bareTypeParamResultIsCopiedString(ms, resultTy))
         return true;
     // fix #2196 / §4.6 / §28.9: the locally-compiled-body leg also extends to
     // `string?` — the SAME return-mint above (now nullable-aware) runs in the
@@ -3986,7 +4042,8 @@ bool Emitter::isClassFieldStorageLvalue(const ast::Expr& target) {
 bool Emitter::lowerStringFieldStore(const ast::Expr& target,
                                     llvm::Value* fieldAddr,
                                     llvm::Value* newVal,
-                                    const ast::Expr* valueExpr) {
+                                    const ast::Expr* valueExpr,
+                                    bool newValIsPlusOneProducer) {
                                         LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #4965 (§4.6 / §28.9 / §14.1, v0.307): a bare-`T` class field stored
     // from inside the generic body at `T = string` (B<T>'s constructor
@@ -4030,7 +4087,17 @@ bool Emitter::lowerStringFieldStore(const ast::Expr& target,
     if (!fieldAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), fieldAddr, "strf.old");
-    if (!isPlusOneStringProducer(valueExpr))
+    // fix #11318 (§25.1 / §4.6 / §37.8, v0.377): the caller may say the new
+    // value is a +1 PRODUCER — the §25.1 compound path's new value is the
+    // OPERATOR's result, and the expression it holds is the operator's
+    // OPERAND, so the fact cannot be read off `valueExpr` there. The
+    // producer's reference is TRANSFERRED into the field (no retain); a
+    // borrow is retained for it. Same shape as
+    // `lowerStringLocalReassign`'s parameter of the same name.
+    const bool newValIsPlusOne =
+        newValIsPlusOneProducer ||
+        (valueExpr && isPlusOneStringProducer(valueExpr));
+    if (!newValIsPlusOne)
         refs_->emitStringRetain(newVal);
     builder_.CreateStore(newVal, fieldAddr);
     refs_->emitStringRelease(oldVal);
@@ -4109,7 +4176,8 @@ bool Emitter::isNullableStringExprType(const ast::Expr& target) const {
 bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
                                        llvm::Value* slotAddr, llvm::Type* elemTy,
                                        llvm::Value* newVal,
-                                       const ast::Expr* valueExpr) {
+                                       const ast::Expr* valueExpr,
+                                       bool newValIsPlusOneProducer) {
                                            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!slotAddr || !newVal) return false;
     if (!newVal->getType()->isPointerTy()) return false;
@@ -4193,7 +4261,16 @@ bool Emitter::lowerStringLocalReassign(const ast::Expr& target,
     llvm::AllocaInst* pin = casePinSlotFor(target);
     llvm::Value* oldVal = builder_.CreateLoad(ptrTy(), pin ? pin : slotAddr,
                                               "strl.old");
-    if (!isPlusOneStringProducer(valueExpr))
+    // fix #11318 (§25.1 / §4.6 / §37.8, v0.377): the new value is a +1
+    // PRODUCER when the caller says so — the §25.1 compound path's new value
+    // is the OPERATOR's result, and the expression it holds is the operator's
+    // OPERAND, so the fact cannot be read off `valueExpr` there. The
+    // producer's reference is TRANSFERRED into the slot (no retain); a borrow
+    // is retained for it.
+    const bool newValIsPlusOne =
+        newValIsPlusOneProducer ||
+        (valueExpr && isPlusOneStringProducer(valueExpr));
+    if (!newValIsPlusOne)
         refs_->emitStringRetain(newVal);
     builder_.CreateStore(newVal, slotAddr);
     if (pin) builder_.CreateStore(newVal, pin);

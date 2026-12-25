@@ -2446,6 +2446,48 @@ bool methodReturnsOwned(const MethodSymbol& ms, const SemaContext& ctx);
 TypeRef* methodReturnResolvedType(const MethodSymbol& ms,
                                   const SemaContext& ctx);
 
+// fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): the OPERATOR this
+// expression USES, or null.
+//
+// §25: "Operators are declared as `public static` methods using the `operator`
+// keyword." So `a + b` over a type that declares `operator +` calls a METHOD
+// — the same kind of thing a `M(x)` call calls — and every rule that reads a
+// callee's result (who owns the returned reference, §37.8) must read it the
+// same way.
+//
+// This is the ONE resolver for that fact, in the SEMA layer, because the
+// question is "what did sema resolve?", and because the answer is needed
+// BELOW codegen too: `common::isFreshOwnedClassProducer` (the shared
+// ownership-facts core, §36.1) must answer for an operator use, and `common`
+// sits below `codegen` in the layering.
+//
+// Sema attaches the operator's MethodSymbol to the BinaryExpr / UnaryExpr it
+// resolved (§25.2 picks the overload), exactly as it attaches a member's
+// MethodSymbol to a call's callee. `isOperator` narrows it: a BUILT-IN
+// operator (`int + int`) resolves to no symbol at all, and an expression that
+// resolves to some OTHER member is not an operator use.
+//
+// Null for: a built-in operator, an expression that is not an operator use, an
+// operator use sema did not resolve, and a null expression.
+MethodSymbol* userOperatorSymbol(const SemaContext& ctx, const ast::Expr* e);
+
+// fix #8255 / #11318 (§25 / §25.1 / §37.8, v0.377): the METHOD this
+// expression CALLS.
+//
+//   a CALL to a user member   → that member's MethodSymbol
+//   a USE of a user OPERATOR  → the operator's MethodSymbol
+//
+// §25 makes the operator a `public static` method, so both spellings name a
+// method and every rule that reads a callee reads both through THIS ONE
+// function. Before it existed, each such rule read
+// `ctx.exprSymbol(call->callee)` — a shape an operator use does not have — so
+// an operator's result was classified by a DIFFERENT (or no) rule than the
+// same body as a method.
+//
+// Null for: a builtin call, a call through a local or a lambda, an expression
+// that is not a call at all, and an operator use sema did not resolve.
+MethodSymbol* calleeMethodSymbol(const SemaContext& ctx, const ast::Expr* e);
+
 // fix #5042 (§24 / stdlib §6.5, v0.313): an `event` member's handler slot, read
 // both-sources. `eventHandlerIsAsync`: does the handler return `Task`? (the
 // EventDecl's `async` locally, the wire bit for an import). `eventPayloadResolvedType`

@@ -3262,6 +3262,33 @@ static bool initIsMoveOfOwned(const ast::Expr* init) {
     return ue && ue->op == "move" && ue->operand;
 }
 
+// fix #8255 / #11318 (§25 / §36.1 / §29.2 / §29.11, v0.377): does this
+// initializer CALL a method?
+//
+// §25: "Operators are declared as `public static` methods using the `operator`
+// keyword." So `using var q := b + 5;` CALLS the operator, exactly as
+// `using var q := Bag.P(b, 5);` calls the method — and the obligation rules
+// that read the initializer (does it produce a FRESH iterator-format source
+// object this binding owns?) must read both.
+//
+// Before this, the two `ownsSource` sites (the plain-`var` claim in
+// `registerIterableSourceDisposal` and the `using var` claim in
+// `registerUsingDisposal`) each spelled "the initializer is a CallExpr" — a
+// shape an operator use does not have — so a fresh iterator frame produced by
+// a user OPERATOR was never claimed and the frame leaked (MEASURED: `using
+// var q := b + 5;` over `operator +(a: Bag, b: int): owned IEnumerable<int>`
+// leaked 9600 B in 200 allocations — one frame per evaluation — while the
+// same body as a static method was clean).
+//
+// ONE helper, so the plain-`var` claim and the `using var` claim cannot drift
+// apart — the #3419 shape.
+static bool initCallsAMethod(const sema::SemaContext& ctx,
+                             const ast::Expr* init) {
+    if (!init) return false;
+    if (dynamic_cast<const ast::CallExpr*>(init)) return true;
+    return sema::userOperatorSymbol(ctx, init) != nullptr;
+}
+
 bool Emitter::registerIterableSourceDisposal(const ast::Node* declNode) {
     // fix #3640 (§21.1 / §29.11 / §27.5 / §29.2): widened from
     // `const ast::LocalDecl*` to `const ast::Node*` so a §21.1 runtime `const`
@@ -3414,7 +3441,12 @@ bool Emitter::registerIterableSourceDisposal(const ast::Node* declNode) {
     // `var lz := a.Select(lambda(x) => x + 1); var e: IEnumerable<int> := lz;`
     // over 20 iterations.
     bool wrappedHere = iterFormatWrappedDecls_.count(declNode) != 0;
-    bool isCall = dynamic_cast<const ast::CallExpr*>(init) != nullptr;
+    // fix #8255 / #11318 (§25 / §29.2 / §29.11, v0.377): a CALL initializer —
+    // a call to a method, or a USE of a user OPERATOR (§25 makes an operator
+    // a `public static` method, so both name a method and both produce a
+    // fresh frame the same way). The ONE helper, shared with the `using var`
+    // claim in `registerUsingDisposal`.
+    bool isCall = initCallsAMethod(ctx_, init);
     bool isNew = dynamic_cast<const ast::NewExpr*>(init) != nullptr;
     // fix #10808 (§4.6 / §5.1 / §29.2 / §28.3; stdlib §9.6, v0.363): a
     // `string` initializer at the `IEnumerable<char>` head is coerced into a
@@ -5312,8 +5344,14 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             // to this binding (the source is left moved-from), so the move is
             // an ownership source exactly as a producer call is.
             bool ownsSource =
-                dynamic_cast<const ast::CallExpr*>(
-                    peelForInSourceBang(ld->initializer.get())) ||
+                // fix #8255 / #11318 (§25 / §29.2 / §29.11, v0.377): a CALL
+                // initializer — a call to a method, or a USE of a user
+                // OPERATOR (§25 makes an operator a `public static` method, so
+                // both name a method and both produce a fresh frame the same
+                // way). The ONE helper, shared with the plain-`var` claim in
+                // `registerIterableSourceDisposal`.
+                initCallsAMethod(ctx_,
+                                 peelForInSourceBang(ld->initializer.get())) ||
                 dynamic_cast<const ast::NewExpr*>(
                     peelForInSourceBang(ld->initializer.get())) ||
                 initIsMoveOfOwned(ld->initializer.get()) ||

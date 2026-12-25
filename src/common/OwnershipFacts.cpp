@@ -583,7 +583,14 @@ bool calleeReturnsOwned(const ast::CallExpr& call,
     if (!call.callee) return false;
     auto* ms = dynamic_cast<sema::MethodSymbol*>(ctx.exprSymbol(*call.callee));
     if (!ms) return false;
-    return sema::methodReturnsOwned(*ms, ctx);
+    return calleeReturnsOwned(*ms, ctx);
+}
+
+// fix #8255 / #11318 (§25 / §36.1 / §37.8, v0.377): the SYMBOL half of the
+// same question — see the header.
+bool calleeReturnsOwned(const sema::MethodSymbol& ms,
+                        const sema::SemaContext& ctx) {
+    return sema::methodReturnsOwned(ms, ctx);
 }
 
 bool isFreshOwnedClassProducer(const ast::Expr* e, const sema::SemaContext& ctx,
@@ -617,6 +624,25 @@ bool isFreshOwnedClassProducer(const ast::Expr* e, const sema::SemaContext& ctx,
         producer = true;
     } else if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
         producer = calleeReturnsOwned(*call, ctx);
+    } else if (auto* opMs = sema::userOperatorSymbol(ctx, e)) {
+        // fix #8255 / #11318 (§25 / §36.1 / §37.8, v0.377): the OPERATOR
+        // spelling of the `owned`-return row. §25: "Operators are declared as
+        // `public static` methods using the `operator` keyword" — so `a + b`
+        // over a type that declares `operator +` CALLS a method, and the
+        // `owned`-return marker is read from that method exactly as it is for
+        // a `M(x)` call. Before this the operator form was not a producer at
+        // all: the callee is not a `CallExpr`, so the `call` arm above did not
+        // fire, and the operator's `owned` result was classified as a BORROW —
+        // the caller never disposed it, so the object leaked (MEASURED:
+        // `(b - 7).N` over `operator -(a: Bag, n: int): owned Cell` leaked
+        // 4800 bytes in 200 allocations over 200 evaluations, while the same
+        // body as a static method was clean).
+        //
+        // The marker is read through the both-sources accessor
+        // `sema::methodReturnsOwned`, which answers for an `ast::OperatorDecl`
+        // as well as an `ast::MethodDecl` — so an IMPORTED operator's marker
+        // (the wire bit) is read the same way an imported method's is.
+        producer = sema::methodReturnsOwned(*opMs, ctx);
     }
     if (!producer) return false;
     // The receiver type must be a heap CLASS: records/structs are value types
