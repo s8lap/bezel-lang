@@ -13765,7 +13765,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // variable the holder is null, and that reference is still in the
         // variable's own slot: this arm gives it back there, with the one
         // release it has. Not for a parameter, whose cell takes a reference of
-        // its own, and not where the older content release of this scope has
+        // its own (a setter's can own one: LocalBirth::ownsString), and not where the older content release of this scope has
         // the same fall-back (#9696). The cell itself is released in the
         // second pass.
         llvm::AllocaInst* slotOfCountedCell = nullptr;
@@ -13776,7 +13776,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 [&] {
                     auto born = localBirths_.find(own->second);
                     return born != localBirths_.end() &&
-                           !born->second.parameter;
+                           (!born->second.parameter || born->second.ownsString);
                 }() &&
                 llvm::none_of(scope, [&](const Disposal& other) {
                     return other.capturedCellContentRelease &&

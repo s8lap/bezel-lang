@@ -14,6 +14,7 @@
 #include "sema/RefParamStoreSummary.hpp"  // fix #9589: the library's recorded by-value parameter non-escape verdict for an imported callee
 #include "sema/EnumerableElem.hpp"  // sema::userEnumerableElemType: the `T` of the `IEnumerable<T>` a user type implements
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
+#include <llvm/Support/SaveAndRestore.h>
 
 namespace bezel::codegen {
 
@@ -6031,23 +6032,6 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
         locals_[pd] = slot;
         loopBodyDeclaredSlots_.insert(slot);  // fix #8864: fresh per invocation
     }
-    // fix #2712 / §28.1 / §28.9 / §23.4 (v0.240): the INLINED-SETTER twin of
-    // #2696's `inlineCtorBody` retain, and the site #2712 was filed against.
-    // This body is lowered into the ENCLOSING function — nothing here touches
-    // `currentFn_` — so when that enclosing body is the analyzed one the
-    // drop-on-overwrite `bz_string_release` that `k := k + "-x"` (or `value :=
-    // …`) emits DOES fire, on a slot this frame gave no +1: it frees the
-    // CALLER's string. Reproduced as `heap-use-after-free`, frames
-    // `bz_string_release <- main`. Emitted after BOTH binds and before the body,
-    // so it dominates every assignment. The helper's own co-gate
-    // (`currentFn_ != stringReleaseEligibleFn_ -> return`) makes it a no-op when
-    // this setter is itself inlined into a body lowered outside
-    // emitFunctionBody, exactly as the release is a no-op there — no call-site
-    // audit needed. Only the BLOCK-bodied setter can contain an assignment
-    // statement (the parser stores even the bare `set => k := e;` form as
-    // `stmts`, Parser_Decls.cpp); an `exprBody` setter needs nothing.
-    if (setterStmts)
-        retainAssignedStringParams(*setterStmts, ps->indexerParams, pd);
     if (setterExpr) {
         // fix #8864: an expression body declares its parameters in the
         // current scope (see the block-body arm below).
@@ -6064,35 +6048,7 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
         llvm::BasicBlock* savedAccEnd = inlinedAccessorEnd_;
         auto* accEndBB = llvm::BasicBlock::Create(llvm_, "idxset.end", currentFn_);
         inlinedAccessorEnd_ = accEndBB;
-        bool term = false;
-        {
-            // fix #8762 (§27.5 / §28.9, v0.359): the closure-local scope-end
-            // analysis for THIS indexer-setter body — the INDEXER twin of the
-            // property setter's block in `lowerPropertySetValue`. The body is
-            // INLINED into the enclosing function, so the enclosing body's fn
-            // tokens stay and only the SETS are replaced for the duration of
-            // the body.
-            // narrow #9019: the string-local twin, for the same inlined body.
-            InlinedSetterStringScope setterStringScope(*this, *setterStmts);
-            AccessorClosureScope setterClosureScope(*this, *setterStmts, nullptr,
-                                                    /*analysesStrings=*/currentFn_ ==
-                                                        stringReleaseEligibleFn_);
-            // fix #8864 (§23.4 / §27.5, v0.359): the indexer parameters and
-            // `value` are now boxed FRESH per invocation (their slots are in
-            // `loopBodyDeclaredSlots_`, above), so a capture cell is allocated
-            // on every pass instead of once. #3403's captured-parameter guard
-            // declines the cell's free whenever the capture site is deeper
-            // than depth 1, which for this INLINED body is every capture —
-            // one 4 B cell leaked per call (MEASURED: 200 B in 50 allocations
-            // over 50 `h[i] := ...` calls). The parameters are declared in
-            // the scope `lowerScopedBlock` opens for this body, exactly as an
-            // inlined constructor body's are (#8765's
-            // `CapturedParamScopeDepth` in inlineCtorBody), so the same RAII
-            // states that depth for the body's duration.
-            CapturedParamScopeDepth idxParamScopeDepth(
-                this, disposeStack_.size() + 1);
-            term = lowerScopedBlock(*setterStmts);
-        }
+        const bool term = lowerSetterBody(*ps, *pd, *setterStmts);
         inlinedAccessorEnd_ = savedAccEnd;
         if (!term) builder_.CreateBr(accEndBB);
         builder_.SetInsertPoint(accEndBB);
@@ -7410,13 +7366,6 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         locals_[pd] = vslot;
         loopBodyDeclaredSlots_.insert(vslot);  // fix #8864
     }
-    // fix #2712 / §28.1 / §28.9 / §23.4 (v0.240): the COMPOUND-ASSIGNMENT twin
-    // of lowerIndexerSet's retain — this setter body is inlined into the
-    // enclosing function the same way, and `t[s] += 1` on an indexer whose
-    // block setter reassigns its own `string` index parameter reproduced the
-    // same `heap-use-after-free`. See lowerIndexerSet for the full argument.
-    if (setterStmts)
-        retainAssignedStringParams(*setterStmts, ps->indexerParams, pd);
     // fix #8864 (§23.4 / §27.5, v0.359): the parameters' declaring scope for
     // #3403's guard — the current one for an expression body, the one
     // lowerScopedBlock opens for a block body (see lowerIndexerSet).
@@ -7424,28 +7373,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         CapturedParamScopeDepth idxParamScopeDepth(this, disposeStack_.size());
         lowerExpr(*setterExpr);
     } else if (setterStmts) {
-        // fix #9065 (§27.5 / §28.9, v0.359): the closure-local scope-end
-        // analysis for THIS inlined setter body — the compound path's twin
-        // of `lowerIndexerSet`'s own `AccessorClosureScope` (the #8762
-        // mechanism the other six accessor emitters install). §27.5: the
-        // setter body's captures are "heap-allocated in a closure object" and
-        // §28.9 puts that object under runtime management, so each
-        // invocation's closure, closure environment and capture cell are
-        // allocations that have to be discharged once. The compound path's
-        // setter body is INLINED into the enclosing function, and the
-        // CALLER's pre-scan never sees it — the body is not part of the
-        // caller's AST — so the setter's captured bindings are in NEITHER
-        // `cellFreeEligible_` NOR `closureReleaseEligible_`, and NOTHING was
-        // ever released for them: the setter's closures, the closure
-        // environments and the capture cells all leaked once per
-        // invocation. The scope `lowerScopedBlock` opens for the body is
-        // where the releases now land, so they fire at the end of EACH
-        // invocation.
-        AccessorClosureScope setterClosureScope(*this, *setterStmts, nullptr,
-                                                /*analysesStrings=*/false);
-        CapturedParamScopeDepth idxParamScopeDepth(this,
-                                                   disposeStack_.size() + 1);
-        lowerScopedBlock(*setterStmts);
+        lowerSetterBody(*ps, *pd, *setterStmts);
     }
     // fix #2567 (§23.4/§28.9/§4.6, v0.236): the COMPOUND-ASSIGNMENT twin of
     // #2548's inline-body `emitProducerRelease()` (this file, line 2153-2154).
@@ -9252,6 +9180,134 @@ Emitter::AccessorClosureScope::AccessorClosureScope(
     e.collectCellFreeEligible(body);
 }
 
+// §23.3: "The implicit setter parameter is `value`. It is a parameter of the
+// setter"; §23.4: so are an indexer's. The scope that this opens declares them:
+// it releases the reference that a written one takes at its binding (§28.1: it
+// is the caller's), and it owns their capture cells (§27.5). A setter that is
+// lowered into its caller is analysed under the caller's tokens. In one that is
+// a function (`separateFn`) no string local is released, and no write to a
+// string parameter releases what it displaces. A `ref` callee does, and so does
+// the last holder of a cell: where a call takes a string parameter by `ref` or a
+// lambda captures one, the strings of that body are analysed.
+bool Emitter::lowerSetterBody(
+        const sema::PropertySymbol& ps, const ast::PropertyDecl& pd,
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        llvm::Function* separateFn) {
+    std::optional<StringReclaimSetScope> ownStrings;
+    std::optional<InlinedSetterStringScope> analysedStrings;
+    auto isStringParam = [&](const sema::Symbol* sym) {
+        if (auto* local = dynamic_cast<const sema::LocalSymbol*>(sym))
+            return local->decl == &pd && pd.type &&
+                   isStringTypeRef(ctx_.resolvedType(*pd.type)) &&
+                   llvm::none_of(pd.accessors, [](const auto& accessor) {
+                       return accessor.isSet && !accessor.setterParamMod.empty();
+                   });
+        auto* param = dynamic_cast<const sema::ParameterSymbol*>(sym);
+        return param && llvm::is_contained(ps.indexerParams, sym) &&
+               !isByRefMod(param->modifier) &&
+               isStringTypeRef(param->resolvedDeclType ? param->resolvedDeclType
+                               : param->declType
+                                   ? ctx_.resolvedType(*param->declType)
+                                   : nullptr);
+    };
+    std::vector<const ast::LambdaExpr*> lambdas;
+    std::unordered_set<const sema::Symbol*> captured;
+    collectAllLambdas(body, lambdas);
+    for (const ast::LambdaExpr* lam : lambdas)
+        collectCapturedSyms(*lam, captured);
+    std::vector<const ast::IdentifierExpr*> passed;
+    collectOverwritingArgIdents(body, passed);
+    if (separateFn &&
+        (llvm::any_of(captured, isStringParam) ||
+         llvm::any_of(passed, [&](const ast::IdentifierExpr* id) {
+             return isStringParam(ctx_.exprSymbol(*id));
+         }))) {
+        ownStrings.emplace(*this);
+        stringReleaseEligibleFn_ = separateFn;
+        analysedStrings.emplace(*this, body);
+        // The analysis gives a string local a reference that nothing releases
+        // if the local escapes. Then the body keeps its unanalysed form.
+        const bool everyLocalReleased =
+            llvm::all_of(stringLocalCandidates_, [&](const void* decl) {
+                return stringReleaseEligible_.count(decl) ||
+                       stringBorrowRetainEligible_.count(decl) ||
+                       valueLikeChoiceStrReleaseEligible_.count(decl);
+            }) &&
+            llvm::all_of(stringBorrowAll_, [&](const void* decl) {
+                return stringBorrowRetainEligible_.count(decl);
+            });
+        if (!everyLocalReleased) {
+            analysedStrings.reset();
+            ownStrings.reset();
+        }
+    } else if (!separateFn) {
+        analysedStrings.emplace(*this, body);
+    }
+    AccessorClosureScope closures(
+        *this, body, separateFn,
+        /*analysesStrings=*/currentFn_ == stringReleaseEligibleFn_);
+    // §27.5: the cell of a captured string parameter owns its string from the
+    // start, on whichever path the lambda sits, and the last holder of the cell
+    // gives it back. So nobody asks who writes the parameter, or whether.
+    std::vector<std::pair<const sema::Symbol*, llvm::AllocaInst*>> cells;
+    if (currentFn_ == stringReleaseEligibleFn_ &&
+        currentFn_ == boxCaptureLocalsFn_) {
+        for (const sema::Symbol* sym : captured) {
+            auto& ahead = cellAheadVars_[currentFn_];
+            auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+            if (isStringParam(sym))
+                ahead.insert(sym);
+            else if (!local || local->decl != &pd || !ahead.count(sym))
+                continue;
+            auto index = paramSlots_.find(const_cast<sema::Symbol*>(sym));
+            cells.emplace_back(sym, index != paramSlots_.end() ? index->second
+                                                               : locals_[&pd]);
+        }
+        // `captured` is a hash set; the order of the disposals must not be.
+        llvm::sort(cells, [](const auto& a, const auto& b) {
+            return a.first->name < b.first->name;
+        });
+    }
+    const std::size_t depth = disposeStack_.size() + 1;
+    CapturedParamScopeDepth paramScopeDepth(this, depth);
+    declScopeDepth_[&pd] = depth;
+    declScopeDepthFn_[&pd] = currentFn_;
+    std::vector<Disposal> owned;
+    std::swap(owned, pendingChainOutDisposals_);
+    retainAssignedStringParams(body, ps.indexerParams, &pd,
+                               /*armScopeEndRelease=*/true);
+    retainAssignedClosureParams(body, ps.indexerParams,
+                                /*armScopeEndRelease=*/true,
+                                /*ensuresDecl=*/nullptr, &pd);
+    std::swap(owned, pendingChainOutDisposals_);
+    // Every exit of the scope asks about these cells (makeCellsAhead). One that
+    // runs before the cell is made gives back what the slot owns.
+    for (const auto& [sym, slot] : cells) {
+        LocalBirth born;
+        born.parameter = true;
+        born.ownsString = isOwnedStringParamSlot(sym);
+        localBirths_[slot] = std::move(born);
+        Disposal pending{nullptr, nullptr};
+        pending.cellExitsPending = slot;
+        owned.push_back(pending);
+    }
+    if (separateFn) return lowerScopedBlock(body, 0, &owned);
+    // §21.7, §31.2: a `return;` in an inlined setter ends the setter, after the
+    // disposals and the `finally` blocks that it leaves, as in an inlined
+    // constructor (#8779).
+    llvm::SaveAndRestore ctorFn(inlinedCtorFn_, currentFn_);
+    llvm::SaveAndRestore ctorEnd(inlinedCtorEnd_,
+                                 static_cast<llvm::BasicBlock*>(nullptr));
+    llvm::SaveAndRestore ctorDepth(inlinedCtorEndScopeDepth_,
+                                   disposeStack_.size());
+    const bool term = lowerScopedBlock(body, 0, &owned);
+    if (!inlinedCtorEnd_) return term;
+    if (!terminatorOrNull(builder_.GetInsertBlock()))
+        builder_.CreateBr(inlinedCtorEnd_);
+    builder_.SetInsertPoint(inlinedCtorEnd_);
+    return false;
+}
+
 Emitter::AccessorClosureScope::~AccessorClosureScope() {
     if (analysed_) {
         e_.closureLocalCapturedCell_ = std::move(saved_[0]);
@@ -10791,18 +10847,11 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 }
             }
         } else if (setAcc) {
-            // fix #8762 (§27.5 / §28.9, v0.359): the closure-local scope-end
-            // analysis for THIS accessor body — the vtable/itable slot face of
-            // the block setter, the twin of the standalone property-setter
-            // path's block in `lowerPropertySetValue`. The body is its own
-            // function, so the fn tokens are pinned to it.
-            AccessorClosureScope accessorClosureScope(*this, setAcc->stmts, fn,
-                                                      /*analysesStrings=*/false);
             if (setAcc->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
                 setAcc->exprBody)
                 lowerExpr(*setAcc->exprBody);
             else
-                lowerScopedBlock(setAcc->stmts);
+                lowerSetterBody(*ps, *pd, setAcc->stmts, fn);
         }
         if (!terminatorOrNull(builder_.GetInsertBlock()))
             builder_.CreateRetVoid();
@@ -11734,14 +11783,7 @@ llvm::Function* Emitter::ensureIndexerSetterFn(const sema::TypeSymbol* cls,
     }
     if (setterExpr) lowerExpr(*setterExpr);
     else if (setterStmts) {
-        // fix #8762 (§27.5 / §28.9, v0.359): the closure-local scope-end
-        // analysis for THIS indexer-setter body — the itable/vtable slot face,
-        // the twin of the inline indexer-setter path's block in
-        // `lowerIndexerSet`. The body is its own function, so the fn tokens are
-        // pinned to it.
-        AccessorClosureScope accessorClosureScope(*this, *setterStmts, fn,
-                                                  /*analysesStrings=*/false);
-        lowerScopedBlock(*setterStmts);
+        lowerSetterBody(*ps, *pd, *setterStmts, fn);
     }
     if (!terminatorOrNull(builder_.GetInsertBlock()))
         builder_.CreateRetVoid();
@@ -12191,14 +12233,6 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
         // same way. A separate-function accessor needs no mark: its entry
         // block re-runs per call.
         loopBodyDeclaredSlots_.insert(slot);
-        // fix #2712 / §23.3 / §28.9 (v0.240): the STATIC-property twin of the
-        // inlined-indexer-setter retain — found by sweeping the shape rather
-        // than listed on the issue, and reproduced mechanically (`value := "zz"`
-        // inside `static property P: string`'s block setter freed the caller's
-        // string: `heap-use-after-free`, frames `bz_string_release <- main`).
-        // `ps->indexerParams` is empty for a named property, so this call is
-        // about `value` alone. See lowerIndexerSet for the full argument.
-        retainAssignedStringParams(setter->stmts, ps->indexerParams, pd);
         // §21.7 (#739): inline the setter body with an accessor-end target so a
         // `return;` ends the setter rather than the enclosing method.
         llvm::BasicBlock* savedAccEnd = inlinedAccessorEnd_;
@@ -12215,19 +12249,11 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
             TypeSubstitution::Scope ownerInst(
                 subst_, memberOwnerInstantiation(target, ps->parent));
             ThisReceiverScope thisRecvScope(*this, ps->parent);
-            // fix #8762 (§27.5 / §28.9, v0.359): the closure-local scope-end
-            // analysis for THIS setter body — the STATIC-property twin of the
-            // instance path's block below. Same mechanism, same reason.
-            // narrow #9019: and the string-local twin, for the same body.
-            InlinedSetterStringScope setterStringScope(*this, setter->stmts);
-            AccessorClosureScope setterClosureScope(*this, setter->stmts, nullptr,
-                                                    /*analysesStrings=*/currentFn_ ==
-                                                        stringReleaseEligibleFn_);
             if (setter->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
                 setter->exprBody)
                 lowerExpr(*setter->exprBody);
             else
-                term = lowerScopedBlock(setter->stmts);
+                term = lowerSetterBody(*ps, *pd, setter->stmts);
         }
         inlinedAccessorEnd_ = savedAccEnd;
         if (!term) builder_.CreateBr(accEndBB);
@@ -12434,11 +12460,6 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     llvm::AllocaInst* slot = bindInlinedParam(v);  // fix #9702: see above
     locals_[pd] = slot;
     loopBodyDeclaredSlots_.insert(slot);  // fix #8864: see the static branch
-    // fix #2712 / §23.3 / §28.9 (v0.240): the INSTANCE-property twin of the
-    // static branch's retain immediately above — same inlined body, same
-    // unpaired drop-on-overwrite release, reproduced the same way. See
-    // lowerIndexerSet for the full argument.
-    retainAssignedStringParams(setter->stmts, ps->indexerParams, pd);
     llvm::Value* savedThis = currentThis_;
     currentThis_ = recv;
     // fix-forward #8127 (§8.5 / §18.5, v0.355): the inlined PROPERTY setter is lowered into
@@ -12463,27 +12484,11 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     bool savedInlinedSetterBareTFieldReleaseSafe =
         inlinedSetterBareTFieldReleaseSafe_;
     if (substInstalledSet) inlinedSetterBareTFieldReleaseSafe_ = true;
-    {
-        // fix #8762 (§27.5 / §28.9, v0.359): the closure-local scope-end
-        // analysis for THIS setter body. The body is INLINED into the
-        // enclosing function (`currentFn_` is the caller's), so the
-        // enclosing body's fn tokens stay and only the SETS are replaced for
-        // the duration of the body — see AccessorClosureScope's declaration
-        // comment. Without it, a lambda-valued local in a setter body had no
-        // scope-end release registered: MEASURED 4196 B in 149 allocations
-        // over 50 calls of the issue's literal repro.
-        // narrow #9019 (§23.3 / §28.9, v0.359): the string-local twin — see
-        // InlinedSetterStringScope's declaration comment.
-        InlinedSetterStringScope setterStringScope(*this, setter->stmts);
-        AccessorClosureScope setterClosureScope(*this, setter->stmts, nullptr,
-                                                /*analysesStrings=*/currentFn_ ==
-                                                    stringReleaseEligibleFn_);
-        if (setter->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
-            setter->exprBody)
-            lowerExpr(*setter->exprBody);
-        else
-            term = lowerScopedBlock(setter->stmts);
-    }
+    if (setter->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
+        setter->exprBody)
+        lowerExpr(*setter->exprBody);
+    else
+        term = lowerSetterBody(*ps, *pd, setter->stmts);
     inlinedSetterBareTFieldReleaseSafe_ =
         savedInlinedSetterBareTFieldReleaseSafe;
     inlinedAccessorEnd_ = savedAccEnd;

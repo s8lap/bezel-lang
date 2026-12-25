@@ -9532,19 +9532,6 @@ void Emitter::makeCellsAhead(const ast::Stmt& s) {
             for (const sema::Symbol* sym : captured) {
                 auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
                 if (!local || local->decl != decl) continue;
-                // A setter's `value` (its declaration is the property) is the
-                // caller's reference. A `ref` callee releases it, with or
-                // without a lambda beside it, and a cell made ahead would
-                // release what the callee stored as well. It gets the cell that
-                // its capture makes.
-                if (auto* setter = dynamic_cast<const ast::PropertyDecl*>(decl)) {
-                    const sema::TypeRef* ty =
-                        setter->type ? ctx_.resolvedType(*setter->type)
-                                     : nullptr;
-                    if (ty && (isStringTypeRef(ty) ||
-                               ty->kind == sema::TypeRef::Kind::Function))
-                        break;
-                }
                 if (cellVars_.count(slot))
                     ensure(slot);
                 else

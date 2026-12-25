@@ -4590,16 +4590,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         return false;
     }
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
-        // §21.7 (#739): a `return;` inside an INLINED property setter body ends
-        // the setter (a void accessor), not the enclosing method — branch to the
-        // accessor-end block rather than emitting a function return. (A setter is
-        // void, so a value-bearing return cannot validly occur here.)
-        if (inlinedAccessorEnd_ && !rs->value) {
-            builder_.CreateBr(inlinedAccessorEnd_);
-            return true;
-        }
-        // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of the
-        // accessor-end branch above. §21.7 (v0.359): "Constructors and
+        // §21.7 (#739): a `return;` inside an INLINED setter body ends the setter,
+        // not the enclosing method, the same way (lowerSetterBody).
+        // fix #8779 (§21.7 / §22.7, v0.361): §21.7 (v0.359): "Constructors and
         // destructors use `return;` to exit early." A constructor body that
         // is INLINED into the CALLER's function — a record's
         // (buildRecordValue's explicit-constructor path) or a generic
@@ -9628,6 +9621,10 @@ bool Emitter::lowerTry(const ast::TryStmt& trys) {
     bool bodyTerm = lowerScopedBlock(trys.body);
     unwindTarget_ = savedUnwind;
     unwindScopeDepth_ = savedDepth;
+    // A `yield` or an `await` in the body resumes in another call of the state
+    // machine, whose slot does not hold the 0 that the entry of the try stored.
+    if (!bodyTerm && hasFin)
+        builder_.CreateStore(builder_.getInt32(0), exitModSlot);
     if (!bodyTerm) builder_.CreateBr(normalExit);
 
     // fix #2892 / §28.3 "Exception-path discharge" + §28.10 (v0.241): control only

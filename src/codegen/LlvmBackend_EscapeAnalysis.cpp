@@ -4380,6 +4380,16 @@ void Emitter::retainAssignedStringParams(
     //    string `+=` branch in LlvmBackend_Stmts.cpp).
     std::unordered_set<const sema::Symbol*> assigned;
     const sema::LocalSymbol* assignedValue = nullptr;   // fix #2712
+    // fix #2712: the setter's implicit parameter, recognised by its anchor, NOT
+    // by the name `value` (a SetterParamSpec may rename it, §A.4).
+    auto implicitValue =
+        [&](const sema::Symbol* sym) -> const sema::LocalSymbol* {
+        auto* ls = valueSlot ? dynamic_cast<const sema::LocalSymbol*>(sym)
+                             : nullptr;
+        return ls && ls->decl == static_cast<const ast::Node*>(setterValueAnchor)
+                   ? ls
+                   : nullptr;
+    };
     std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
         if (!s) return;
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
@@ -4389,14 +4399,7 @@ void Emitter::retainAssignedStringParams(
                     if (candidates.count(sym)) assigned.insert(sym);
                     if (typeParamCandidates.count(sym))  // fix #9060
                         frameAssignedTypeParams.insert(sym);
-                    // fix #2712: `value := …` — the setter's implicit parameter,
-                    // recognised by its anchor, NOT by the name `value` (a
-                    // SetterParamSpec may rename it, §A.4).
-                    if (valueSlot)
-                        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym))
-                            if (ls->decl ==
-                                static_cast<const ast::Node*>(setterValueAnchor))
-                                assignedValue = ls;
+                    if (auto* value = implicitValue(sym)) assignedValue = value;
                 }
         }
         // Mirrors collectStringReleaseEligible's recursion (NOT into lambdas).
@@ -4434,6 +4437,7 @@ void Emitter::retainAssignedStringParams(
         for (const ast::IdentifierExpr* id : byRef)
             if (sema::Symbol* sym = ctx_.exprSymbol(*id)) {
                 if (candidates.count(sym)) assigned.insert(sym);
+                if (auto* value = implicitValue(sym)) assignedValue = value;
                 if (typeParamCandidates.count(sym))  // fix #9060
                     frameAssignedTypeParams.insert(sym);
             }
@@ -4476,11 +4480,16 @@ void Emitter::retainAssignedStringParams(
                 // `T` parameter (conservative: it only disarms the cell write).
                 if (typeParamCandidates.count(sym))
                     frameAssignedTypeParams.insert(sym);
-                if (candidates.count(sym) &&
+                auto* value = implicitValue(sym);
+                if ((candidates.count(sym) || value) &&
                     refFormalWriteVerdict(ctx_, site.callee,
                                           site.index) !=
-                        RefFormalVerdict::NoWrite)
-                    assigned.insert(sym);
+                        RefFormalVerdict::NoWrite) {
+                    if (value)
+                        assignedValue = value;
+                    else
+                        assigned.insert(sym);
+                }
             }
     }
 
@@ -4489,9 +4498,7 @@ void Emitter::retainAssignedStringParams(
     //    stored the incoming argument. bz_string_retain is null-safe and a
     //    no-op on a literal/sentinel, so a `null`-ish or constant-folded
     //    argument costs nothing.
-    for (const sema::Symbol* sym : assigned) {
-        llvm::AllocaInst* slot = paramSlots_[const_cast<sema::Symbol*>(sym)];
-        if (!slot) continue;
+    auto own = [&](const sema::Symbol* sym, llvm::AllocaInst* slot) {
         refs_->emitStringRetain(builder_.CreateLoad(ptrTy(), slot, "str.parm"));
         retainedSet.insert(sym);
         // fix #5253 (§28.9, v0.313): the slot now owns exactly one reference
@@ -4503,12 +4510,23 @@ void Emitter::retainAssignedStringParams(
         // per-call leak. Queued for the body's ROOT scope (lowerScopedBlock
         // drains pendingChainOutDisposals_ there), so only a caller whose
         // root lowerScopedBlock follows directly asks for it.
-        if (armScopeEndRelease && stringParamReleaseEligible(sym, body)) {
+        //
+        // §23.3, §23.4: a setter returns nothing, and whatever keeps a string
+        // that the setter reads takes a reference of its own. So the slot of
+        // a setter's parameter always gives its reference back, whether a
+        // callee wrote it or not. If a lambda captures the parameter, its
+        // cell takes the reference over (lowerSetterBody).
+        if (setterValueAnchor && cellAheadVars_[currentFn_].count(sym)) return;
+        if (setterValueAnchor ||
+            (armScopeEndRelease && stringParamReleaseEligible(sym, body))) {
             Disposal d{slot, nullptr};
             d.stringRelease = true;
             pendingChainOutDisposals_.push_back(d);
         }
-    }
+    };
+    for (const sema::Symbol* sym : assigned)
+        if (auto* slot = paramSlots_[const_cast<sema::Symbol*>(sym)])
+            own(sym, slot);
     // 3b. fix #2712: the same +1 for an assigned-to implicit `value`. The type
     //     test runs here because the LocalSymbol sema built for it carries the
     //     RESOLVED type; the PropertyDecl's syntactic `: Type` is the fallback.
@@ -4522,9 +4540,7 @@ void Emitter::retainAssignedStringParams(
                 : (setterValueAnchor->type
                        ? ctx_.resolvedType(*setterValueAnchor->type)
                        : nullptr);
-        if (isStringTypeRefNonNull(vty))
-            refs_->emitStringRetain(
-                builder_.CreateLoad(ptrTy(), valueSlot, "str.value"));
+        if (isStringTypeRef(vty)) own(assignedValue, valueSlot);
     }
 }
 
@@ -4716,7 +4732,8 @@ void Emitter::retainAssignedClosureParams(
     const std::vector<std::unique_ptr<ast::Stmt>>& body,
     const std::vector<sema::Symbol*>& params,
     bool armScopeEndRelease,
-    const ast::MethodDecl* ensuresDecl) {
+    const ast::MethodDecl* ensuresDecl,
+    const ast::PropertyDecl* setterValueAnchor) {
     // 0. CO-GATE WITH THE RELEASE. lowerClosureLocalReassign's own call site
     //    (LlvmBackend_Stmts.cpp) is gated on `currentFn_ ==
     //    closureReleaseEligibleFn_`, mirroring retainAssignedStringParams'
@@ -4742,7 +4759,24 @@ void Emitter::retainAssignedClosureParams(
         if (paramSlots_.find(s) == paramSlots_.end()) continue;
         candidates.insert(s);
     }
-    if (candidates.empty()) return;
+    // A setter's `value` is one too (§23.3); see retainAssignedStringParams.
+    const sema::TypeRef* valueTy =
+        setterValueAnchor && setterValueAnchor->type &&
+                locals_.count(setterValueAnchor)
+            ? resolveTypeParamRef(ctx_.resolvedType(*setterValueAnchor->type))
+            : nullptr;
+    const bool ownsValue =
+        valueTy && valueTy->kind == sema::TypeRef::Kind::Function &&
+        llvm::none_of(setterValueAnchor->accessors, [](const auto& accessor) {
+            return accessor.isSet && !accessor.setterParamMod.empty();
+        });
+    if (candidates.empty() && !ownsValue) return;
+    auto isCandidate = [&](const sema::Symbol* sym) {
+        if (candidates.count(sym)) return true;
+        auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+        return ownsValue && local &&
+               local->decl == static_cast<const ast::Node*>(setterValueAnchor);
+    };
 
     // 2. Does the body assign to one? Mirrors retainAssignedStringParams'
     //    step 2 exactly (same recursion, NOT into lambdas).
@@ -4753,7 +4787,7 @@ void Emitter::retainAssignedClosureParams(
             if (auto* id =
                     dynamic_cast<const ast::IdentifierExpr*>(as->target.get()))
                 if (sema::Symbol* sym = ctx_.exprSymbol(*id))
-                    if (candidates.count(sym)) assigned.insert(sym);
+                    if (isCandidate(sym)) assigned.insert(sym);
         }
         if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
             for (auto& b : is->ifBranch.body) scan(b.get());
@@ -4832,13 +4866,13 @@ void Emitter::retainAssignedClosureParams(
         collectByRefArgIdents(body, byRef);
         for (const ast::IdentifierExpr* id : byRef)
             if (sema::Symbol* sym = ctx_.exprSymbol(*id))
-                if (candidates.count(sym)) assigned.insert(sym);
+                if (isCandidate(sym)) assigned.insert(sym);
         std::vector<RefArgSite> refSites;
         collectRefArgSites(body, refSites);
         for (const RefArgSite& site : refSites)
             if (site.id)
                 if (sema::Symbol* sym = ctx_.exprSymbol(*site.id))
-                    if (candidates.count(sym) &&
+                    if (isCandidate(sym) &&
                         refFormalMayWrite(ctx_, site, isMainModule_))
                         assigned.insert(sym);
     }
@@ -4849,7 +4883,10 @@ void Emitter::retainAssignedClosureParams(
     //    stored the incoming argument. bz_closure_retain is null-safe, so a
     //    null-ish argument costs nothing.
     for (const sema::Symbol* sym : assigned) {
-        llvm::AllocaInst* slot = paramSlots_[const_cast<sema::Symbol*>(sym)];
+        const bool isValue = !candidates.count(sym);
+        llvm::AllocaInst* slot =
+            isValue ? locals_[setterValueAnchor]
+                    : paramSlots_[const_cast<sema::Symbol*>(sym)];
         if (!slot) continue;
         refs_->emitClosureRetain(builder_.CreateLoad(ptrTy(), slot, "clo.parm"));
         // fix #9039: record the frame's +1 so a capture of this parameter
@@ -4889,7 +4926,10 @@ void Emitter::retainAssignedClosureParams(
         // pendingChainOutDisposals_ there), so only a caller whose root
         // lowerScopedBlock follows directly asks for it — the same constraint
         // the `string` twin's `armScopeEndRelease` carries.
-        if (protoUniformFn()) protoOwnedFnDecls_.insert(sym);  // #9543
+        if (protoUniformFn())  // #9543; a local is known by its declaration
+            protoOwnedFnDecls_.insert(
+                isValue ? static_cast<const void*>(setterValueAnchor)
+                        : static_cast<const void*>(sym));
         // fix #10673 (§22.16 / §28.9, v0.361): the scope-end release is
         // decided PER PARAMETER, not per member. The caller's flag declines it
         // when the member carries an `ensures` clause (the COMPILER runs the

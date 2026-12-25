@@ -1758,6 +1758,31 @@ llvm::GlobalVariable* Emitter::getFreedSlotGlobal() {
 // §27.5 (v0.375): the shared cell of a captured PARAMETER. The first capture
 // makes it; a later one finds it. `makeCellsAhead` calls this before the
 // statement of the first capture, and that capture then takes the result over.
+// §27.5, §22.3: does the cell of this parameter own its string (captureParam)?
+// Asked where the first capture makes the cell.
+bool Emitter::paramCellOwnsString(const sema::Symbol* sym,
+                                  const sema::TypeRef* declTy) {
+    return cellAheadVars_[currentFn_].count(sym) && isStringTypeRef(declTy) &&
+           !disposeStack_.empty() && currentFn_ == boxCaptureLocalsFn_;
+}
+
+// The frame's counted reference to such a cell, in the parameter's scope. The
+// last holder of the cell releases the string. `key` is the parameter's symbol,
+// or the property for a setter's `value`.
+void Emitter::holdStringCellOfParam(const void* key, llvm::AllocaInst* holder) {
+    cellOwnsContentDecls_.insert(key);
+    refcountedCellDecls_.insert(key);
+    refcountedCellSlots_.insert(holder);
+    markCellHolderBorn(holder);
+    // §22.16: an `ensures` clause reads the parameter after the body's
+    // disposals (#9609). A clause names no parameter of an inlined body.
+    const std::size_t scope = capturedParamDeclScopeDepthHere() - 1;
+    registerCellRelease(scope, holder, /*cellOwnsString=*/true,
+                        /*afterEnsures=*/scope == 0 &&
+                            hasEnsuresClause(currentMethod_) &&
+                            ensuresFn_ == currentFn_);
+}
+
 CapturedCell Emitter::captureParam(const sema::Symbol* sym) {
     llvm::AllocaInst* slot = paramSlots_[sym];
     if (auto found = cellsMadeAhead_.find(slot);
@@ -1895,9 +1920,7 @@ CapturedCell Emitter::captureParam(const sema::Symbol* sym) {
     // Asked of the body (cellAheadVars_), not of this call: the capture that is
     // lowered first may be another one, and the cell is the same cell.
     const bool ownsContent =
-        !alreadyBoxed && cellAheadVars_[currentFn_].count(sym) &&
-        isStringTypeRef(declSemaTy) && !disposeStack_.empty() &&
-        currentFn_ == boxCaptureLocalsFn_ &&
+        !alreadyBoxed && paramCellOwnsString(sym, declSemaTy) &&
         !capturedLocalReturnedByName(static_cast<const void*>(sym), ce.semaTy);
     if ((ownsContent ||
          (writtenSuppressedCell && isStringTypeRef(ce.semaTy))) &&
@@ -2001,19 +2024,7 @@ CapturedCell Emitter::captureParam(const sema::Symbol* sym) {
     if (!alreadyBoxed && wasGuardedParam)
         redirectSlotToCellHolder(slot, newSlot, preCaptureUsers);
     paramSlots_[sym] = newSlot;  // rebind to the ptr cell-holder
-    if (ownsContent) {
-        cellOwnsContentDecls_.insert(sym);
-        refcountedCellDecls_.insert(sym);
-        refcountedCellSlots_.insert(newSlot);
-        markCellHolderBorn(newSlot);
-        // §22.16: an `ensures` clause reads the parameter after the body's
-        // disposals (#9609). A clause names no parameter of an inlined body.
-        const std::size_t scope = capturedParamDeclScopeDepthHere() - 1;
-        registerCellRelease(scope, newSlot, /*cellOwnsString=*/true,
-                            /*afterEnsures=*/scope == 0 &&
-                                hasEnsuresClause(currentMethod_) &&
-                                ensuresFn_ == currentFn_);
-    }
+    if (ownsContent) holdStringCellOfParam(sym, newSlot);
     if (ce.typeParamStringCell && newSlot)  // fix #9060
         typeParamStringCellHolders_.insert(newSlot);
     // In a state machine the holder has its own frame field from the start of
@@ -2192,6 +2203,16 @@ CapturedCell Emitter::captureLocal(const ast::Node* decl,
         fnCell = FnCell::Seeded;
     if (fnCell == FnCell::Seeded)
         cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
+    // §23.3: a setter's `value` is a parameter (captureParam).
+    const auto* setter = dynamic_cast<const ast::PropertyDecl*>(decl);
+    const bool ownsValueString =
+        setter && setter->type && !alreadyBoxed &&
+        paramCellOwnsString(declSym, ctx_.resolvedType(*setter->type));
+    if (ownsValueString) {
+        cellOwnedContentParams_.insert(declSym);
+        if (!isOwnedStringParamSlot(declSym))
+            cellSeedRetainSlots_[slot] = CellSeedKind::String;
+    }
     if (!alreadyBoxed) seedStringSlotsOf(declSym, slot);
     ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/forceFresh,
                                &wasGuardedLocal, declaredOutsideLoop,
@@ -2302,6 +2323,7 @@ CapturedCell Emitter::captureLocal(const ast::Node* decl,
         builder_.CreateStore(current, ce.envValue);
     }
     locals_[decl] = newSlot;  // rebind to the ptr cell-holder
+    if (ownsValueString) holdStringCellOfParam(decl, newSlot);
     rebindDisposalSlot(slot, newSlot);
     // fix-forward #9717 (§22.4 / §28.9, v0.360): an inline-`out`
     // recipient of the condition of a `while` whose body this is, whose
@@ -4847,8 +4869,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             capturedLocalKeptWithoutReference || cellOwnedReturnedString ||
             // §29.7: the frame's teardown gives the content back
             // (CellDrop::FreeString), a `finally` body it replays included.
+            // A setter's `value`: its cell owns the string from the start
+            // (holdStringCellOfParam), so no env takes or gives one.
             (cellOwnsContentDecls_.count(static_cast<const void*>(decl)) &&
-             !refcountedCellDecls_.count(static_cast<const void*>(decl)));
+             (!refcountedCellDecls_.count(static_cast<const void*>(decl)) ||
+              dynamic_cast<const ast::PropertyDecl*>(decl)));
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): THE FIRST capture's
         // envdtor is the captured local's DEFERRED SCOPE-END RELEASE — and a
         // deferred release is only sound when the env dies at or AFTER the
@@ -5071,6 +5096,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         if ((contentIsString || (contentIsClosure && !protoUniformFn()) ||
              contentIsBox) &&
             !capturedLocalKeptWithoutReference && !borrowedPatternString &&
+            // A setter's `value` has no reference for the owner scope to give
+            // back but the one of its cell (holdStringCellOfParam).
+            !dynamic_cast<const ast::PropertyDecl*>(decl) &&
             !alreadyBoxed && !isForVar && declScopeDepth > 0 &&
             currentFn_ == cellFreeEligibleFn_ &&
             cellFreeEligible_.count(static_cast<const void*>(decl)) &&

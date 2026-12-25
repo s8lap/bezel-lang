@@ -1468,6 +1468,9 @@ struct LocalBirth {
     // and recorded only for its early exits. The rules about the place and
     // the loops of a birth are not asked of it.
     bool parameter = false;
+    // A setter's string parameter whose slot took a reference at the binding
+    // (Emitter::lowerSetterBody).
+    bool ownsString = false;
     llvm::AllocaInst* holder = nullptr;  // once a capture has been lowered
     // An exit of the variable's scope that was lowered before the holder
     // existed: where that exit's cleanups of the scope end, and how many of the
@@ -1769,6 +1772,9 @@ private:
     // catch variable and a `for` variable have none: see mapSuspendLocalSlot.
     std::unordered_map<llvm::AllocaInst*, LocalBirth> localBirths_;
     CapturedCell captureParam(const sema::Symbol* sym);
+    bool paramCellOwnsString(const sema::Symbol* sym,
+                             const sema::TypeRef* declTy);
+    void holdStringCellOfParam(const void* key, llvm::AllocaInst* holder);
     CapturedCell captureLocal(const ast::Node* decl,
                               const sema::LocalSymbol* declSym,
                               const ast::LambdaExpr& lam);
@@ -4580,9 +4586,8 @@ private:
     llvm::BasicBlock* unwindTarget_ = nullptr;   // innermost catch dispatch
     llvm::BasicBlock* propagateBB_ = nullptr;    // per-function, lazy
     // §21.7 (#739): when non-null, a property accessor (setter) body is being
-    // INLINED at an assignment site; a `return;` in it ends the accessor by
-    // branching here, NOT by emitting a function return (which would exit the
-    // enclosing method or, unconditionally, leave a malformed block).
+    // INLINED at an assignment site, and this is the block after it. A `return;`
+    // in it goes through `inlinedCtorFn_` below (lowerSetterBody).
     llvm::BasicBlock* inlinedAccessorEnd_ = nullptr;
     // fix #8779 (§21.7 / §22.7, v0.361): the CONSTRUCTOR twin of
     // `inlinedAccessorEnd_`. While a constructor body is being INLINED into
@@ -18631,7 +18636,15 @@ private:
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         const std::vector<sema::Symbol*>& params,
         bool armScopeEndRelease = false,
-        const ast::MethodDecl* ensuresDecl = nullptr);
+        const ast::MethodDecl* ensuresDecl = nullptr,
+        const ast::PropertyDecl* setterValueAnchor = nullptr);
+    // Lowers the statements of a setter in a scope of their own, inlined into
+    // the caller or (`separateFn`) as a function. The setter's parameters and
+    // its `value` are bound (§23.3, §23.4). Returns lowerScopedBlock's answer.
+    bool lowerSetterBody(const sema::PropertySymbol& ps,
+                         const ast::PropertyDecl& pd,
+                         const std::vector<std::unique_ptr<ast::Stmt>>& body,
+                         llvm::Function* separateFn = nullptr);
     // fix #8764 (§28.9, v0.359): the ClosureEscapeWalker verdict for a
     // closure-typed PARAMETER (keyed on its symbol rather than a LocalDecl) —
     // the closure twin of stringParamReleaseEligible (fix #5253). A `true`

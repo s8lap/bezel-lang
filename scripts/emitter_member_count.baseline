@@ -1,6 +1,6 @@
 # Members of class Emitter (src/codegen/LlvmBackend_impl.hpp).
 # Regenerate with scripts/check_emitter_member_count.py --update.
-methods 1881
+methods 1884
 data_members 682
 nested_types 101
 nested_members 685
