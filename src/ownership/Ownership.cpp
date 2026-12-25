@@ -9442,6 +9442,50 @@ bool MethodOwnership::propertyReadIsRecognizedBorrow(
     if (ps->isIndexer) return false;
     if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl))
         return propertyGetterIsRecognizedBorrow(*pd);
+    // No resolved body: an IMPORTED property (#11060), an interface-dispatched
+    // read, or an inherited virtual read.
+    //
+    // §37.3 (v0.376): a getter is LEND-ONLY by rule, so the result is a
+    // borrow whatever the getter's body does — "properties and indexers do
+    // not carry `owned` ... so its return is always a borrow" (§37.3's A4
+    // bullet), and §23 prescribes "an explicit method that returns the owned
+    // value" for transfer-out. The BODY is therefore not needed to decide the
+    // borrow-ness, and an imported declaration has no body to read: the
+    // DECLARED TYPE of the read decides.
+    //
+    // The imported case is the one issue #11060 measured: the same program in
+    // one module is refused ("cannot call `Dispose()` on a getter result"),
+    // and over an imported class it was accepted — the read's declared type
+    // was enough to decide.
+    //
+    // The MINT-ANNOUNCING families are READS of storage too, and a read of
+    // storage is a borrow (fix #11060's second half; the review's F1).
+    //
+    // §36.4's storage row: "| Property access `obj.P` (instance getter) |
+    // Borrowed (source: `obj`) |", and the same table says "Property, field,
+    // indexer, local, and slot reads are never classified by that table — the
+    // storage rows of this table govern them" — so the CALL row's mint-announcing
+    // carve never reaches a read.
+    // §36.6 *Calls mint for the mint-announcing families*, clause 4: "Reads of
+    // storage of such a type are not calls and remain borrows of their
+    // storage ([K1.5])" — the sentence that decides the question: it is not a
+    // body question at all.
+    // §37.3's A4 bullet: "This holds at every declared type, a mint-announcing
+    // one included ... and a property or indexer read lends at every type".
+    //
+    // The mint-announcing heads are excluded from the borrow-bearing head set
+    // (`common::isBorrowBearingBuiltinClassHead`), because a CALL of one
+    // mints (§36.6) — but that exclusion is about calls, and it left the
+    // IMPORTED twin of the local refusal admitted (the review's F1: the two
+    // modules disagreed, and the local twin is refused). The heads are added
+    // back here, for the READ position only.
+    if (const sema::TypeRef* rt = ctx_.exprType(read)) {
+        if (isBorrowableOwnedSinkType(rt)) return true;
+        if (rt->kind == sema::TypeRef::Kind::Named &&
+            (common::isTaskFamilyHead(rt->headName()) ||
+             common::isIterableInterfaceHead(rt->headName())))
+            return true;
+    }
     // No resolved body (an interface-dispatched or virtual read). The
     // condition is narrow:
     //   1. the read is a `MemberAccessExpr` (the dispatch form);
