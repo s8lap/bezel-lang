@@ -1625,29 +1625,10 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         auto* cd = dynamic_cast<const ast::ConstructorDecl*>(matchedCtor->decl);
         auto ctorIt = ctorFns_.find(matchedCtor);
         if (cd && ctorIt != ctorFns_.end()) {
-            // Run storage-member default initializers first, mirroring
-            // ordinary record construction (buildRecordValue's explicit-
-            // constructor path, LlvmBackend_Exprs2.cpp): a component the
-            // constructor body does not itself assign keeps its own
-            // declared default, exactly as `new`/`with` construction would
-            // leave it.
-            //
-            // fix #8080 (§9.8 step 2 / §22.8, v0.377): the ONE list of them
-            // -- emitRecordMemberInitializers, the normal construction's own
-            // preamble loop, shared with the storage-level construction below
-            // so that the two paths cannot drift apart. Every member's
-            // initializer runs here (a null skip set): the constructor's own
-            // assignments come after, exactly as in a normal construction
-            // (§22.8's sequence: the initializers, then the constructor body).
-            emitRecordMemberInitializers(ts, st, resultSlot, storage, nullptr);
-            // §22.8: an initializer may throw (§36.1's exception-path
-            // discharge). The check is HERE, right after the initializers and
-            // before the constructor's own body runs -- the order a normal
-            // construction has (§22.8's sequence: the initializers, then the
-            // constructor body) -- so the exception is raised where it was
-            // raised, and the component-disposal scope (still open) releases
-            // the values the wire already delivered (§36.1/§37.8).
-            emitPendingCheck();
+            // fix #8080 (§22.8, v0.377): "Field initializers run exactly once
+            // per instance construction". The compiled constructor called below
+            // runs them as its step 2, or the constructor it chains to with
+            // `this(...)` does, so nothing runs them here.
 
             // Build the argument list IN CONSTRUCTOR PARAMETER ORDER, each
             // pulled from its component's deserialized slot (or default(T)

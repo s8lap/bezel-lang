@@ -18697,7 +18697,6 @@ llvm::Value* Emitter::buildRecordValue(
     // here, and reused by the explicit-constructor branch below instead of
     // a second `ctorForArgs` call.
     sema::ConstructorSymbol* explicitCs = ctorForArgs(t, args);
-    bool skipPreambleFieldInit = false;
     // fix #4022 (§22.8 / §12.8 / §22.7, v0.294): an IMPORTED record whose
     // explicit ctor body could not be re-parsed (parseAndAttachCtorBody's
     // `methodSignatureIsStubSafe` declined — typically because the body names
@@ -18710,35 +18709,19 @@ llvm::Value* Emitter::buildRecordValue(
     // it from the explicit-ctor branch below. The PREAMBLE's field-init loop
     // then has nothing to do and would otherwise double-run the body-side
     // initializers that the compiled function also runs at the chain bottom,
-    // so flip `skipPreambleFieldInit` to true.
+    // so the preamble must not run them.
     const bool explicitCsIsImportedRecordNoBody =
         explicitCs && !explicitCs->decl && ctx_.isImported(t);
-    if (explicitCs) {
-        // This read is AST-gated, so it answers "not chaining" for every
-        // IMPORTED record: `ConstructorSymbol::decl` is nullptr across a
-        // module boundary (the #3152/#3911 seam — the SAME nullptr the #3671
-        // comment further down documents for an imported body member). Both
-        // #4013 and #4019 are therefore fixed on the LOCAL axis only; the
-        // imported twin is filed as #4022 and wants a wire-format channel for
-        // the chain bit (the `dtorBodyText` precedent, cf. #3916) rather than
-        // a deeper AST read.
-        // SEAM-DEBT: #4022 nullptr for an imported record, so this answers
-        // "not chaining" across a module boundary.
-        if (auto* explicitCd = dynamic_cast<const ast::ConstructorDecl*>(
-                explicitCs->decl)) {
-            bool peekIsThis = false;
-            if (!explicitCd->body.empty() &&
-                chainCallOf(*explicitCd->body[0], peekIsThis) && peekIsThis) {
-                skipPreambleFieldInit = true;
-            }
-        } else if (explicitCsIsImportedRecordNoBody) {
-            // fix #4022 (companion of the above SEAM-DEBT): an imported
-            // record ctor whose body is gone does its step 0/1/2 in the
-            // compiled `bz$<T>$ctor/<cs>` function — see the comment block
-            // introducing `explicitCsIsImportedRecordNoBody` above.
-            skipPreambleFieldInit = true;
-        }
-    }
+    // §22.8: the initializers run once. This site runs them because it inlines
+    // the constructor's body, except where the constructor chains `this(...)`
+    // (its chain target runs them, #4019) and where the compiled constructor of
+    // an imported record does (#4022). `ConstructorSymbol::decl` is null across
+    // a module boundary, so the chain form of an imported constructor is not
+    // readable here (SEAM-DEBT: #4022: it wants a wire-format channel for the
+    // chain bit, the `dtorBodyText` precedent; #4013/#4019 are therefore fixed
+    // on the LOCAL axis only).
+    const bool skipPreambleFieldInit =
+        explicitCsIsImportedRecordNoBody || ctorChainsViaThis(explicitCs);
 
     // §9.2 body record (or a combined-form record's non-positional storage):
     // zero the whole struct, then run every body-declared field/auto-property
