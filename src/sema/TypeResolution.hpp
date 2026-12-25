@@ -211,9 +211,12 @@ bool selfComparableIface(SemaContext& ctx, const TypeRef* t,
 // a match. Exposes the resolver's override-match predicate for reuse by
 // other passes (e.g. §22.6's collectHierarchyOverloads, which must
 // recognize a widened override as shadowing — not overloading — its base).
-// `isByRefParam` (#1592): pass true for a `ref`/`out` parameter — a
-// VALUE-typed widening is declined in that position even though it is now
-// admitted for a plain by-value parameter (see TypeResolution_Checks.cpp).
+// `isByRefParam` (fix #11298, §11.2 clause 1 / §12.1, v0.377): pass true
+// for a `ref`/`out`/`out owned` parameter — the nullability widening is a
+// BY-VALUE parameter's ("a `ref`, `out` or `out owned` parameter's type
+// matches the overridden member's exactly", because the parameter aliases the
+// caller's location and the implementation writes it as well as reads it), so
+// a by-ref parameter NEVER widens.
 bool overrideParamTypeMatches(const TypeRef* derivedTy, const TypeRef* baseTy,
                               bool isByRefParam = false);
 

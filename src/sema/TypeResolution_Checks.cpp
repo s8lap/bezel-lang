@@ -8030,27 +8030,30 @@ static bool isByRefParamModifier(std::string_view mod) {
 // A `ref`/`out` parameter is the one case that stays unsafe even for a
 // value type: it aliases the CALLER's own storage directly (no thunk-owned
 // copy to marshal), and that storage is sized for the narrow, un-boxed `T` —
-// there is no safe place to grow an extra hasValue byte. `isByRefParam`
-// (threaded from the parameter's modifier, per the call sites below) keeps
-// that case declined. Reference-typed by-ref parameters are unaffected: `T`
-// and `T?` are both plain pointer-sized slots there regardless of the
-// modifier, so no aliasing hazard exists for them.
-static bool overrideWideningIsAbiSafe(const TypeRef* t, bool isByRefParam) {
+// there is no safe place to grow an extra hasValue byte.
+//
+// fix #11298 (§11.2 clause 1, §12.1, §22.3, v0.377): the by-ref case is no
+// longer an ABI question at all — §11.2 and §12.1 forbid the widening on a
+// `ref` / `out` / `out owned` parameter outright ("a `ref`, `out` or `out
+// owned` parameter's type matches the interface's exactly, because the
+// parameter aliases the caller's location … and the implementation writes it
+// as well as reads it"), and `Resolver::overrideParamTypeMatches` refuses it
+// before this function is reached. So the `isByRefParam` argument this
+// function used to carry is GONE: every caller is a BY-VALUE parameter, where
+// a value type's widening is ABI-safe (#1592's per-slot adapter thunk).
+static bool overrideWideningIsAbiSafe(const TypeRef* t) {
     if (!t) return false;
     if (t->kind == TypeRef::Kind::Primitive) {
-        if (t->primitive == PrimitiveType::Object ||
-            t->primitive == PrimitiveType::String)
-            return true;
-        return !isByRefParam;  // #1592: numeric/bool value primitives.
+        // `Object` and `string` are reference types; the numeric/bool value
+        // primitives are ABI-safe BY VALUE (#1592's per-slot adapter thunk).
+        return true;
     }
     if (t->kind == TypeRef::Kind::Named && t->declaration) {
-        if (t->declaration->kind == ast::TypeDeclKind::Class ||
-            t->declaration->kind == ast::TypeDeclKind::Interface)
-            return true;
-        if (t->declaration->kind == ast::TypeDeclKind::Enum ||
-            t->declaration->kind == ast::TypeDeclKind::Record)
-            return !isByRefParam;  // #1592: enum/record value types.
-        return false;
+        const auto k = t->declaration->kind;
+        return k == ast::TypeDeclKind::Class ||
+               k == ast::TypeDeclKind::Interface ||
+               k == ast::TypeDeclKind::Enum ||
+               k == ast::TypeDeclKind::Record;
     }
     // fix #6039 (§12.1, v0.338): a compiler-known class (the built-in exceptions,
     // Stack, Queue, StringBuilder, ...) has no sema declaration, but it is a
@@ -8064,8 +8067,8 @@ static bool overrideWideningIsAbiSafe(const TypeRef* t, bool isByRefParam) {
         return true;
     // Unresolved / declaration-less Named type (a generic type parameter, or
     // a builtin whose concrete shape isn't visible here): the concrete
-    // instantiation could be a value type behind a ref/out parameter, so
-    // conservatively decline rather than risk the ABI corruption above.
+    // instantiation could be a value type, so conservatively decline rather
+    // than risk the ABI corruption above.
     return false;
 }
 
@@ -8208,6 +8211,20 @@ static bool overrideSpellingDiffers(const TypeRef* d, const TypeRef* b,
     }
 }
 
+// fix #11298 (§11.2 clause 1, §12.1, §22.3, v0.377): do the two parameter
+// types differ ONLY by nullability — the ONE shape §11.2's widening covers?
+//
+// The answer names the reason a refusal happened: a by-ref parameter whose
+// types differ only by nullability was refused because the widening is a
+// by-VALUE parameter's, not because the types are unrelated.
+static bool differsOnlyByNullability(const TypeRef* a, const TypeRef* b) {
+    if (!a || !b) return false;
+    if (a->nullable == b->nullable) return false;
+    TypeRef stripped = *a;
+    stripped.nullable = false;
+    return typeRefEqual(&stripped, b);
+}
+
 // §12.1 (v0.181, #1560): does a derived (override) parameter type MATCH a
 // base parameter type — exactly, or via the one admitted widening (base `T`,
 // derived `T?`)? Mirrors §11.2's interface-implementation-matching
@@ -8224,16 +8241,30 @@ static bool overrideSpellingDiffers(const TypeRef* d, const TypeRef* b,
 // The widening is further restricted to ABI-safe types per
 // overrideWideningIsAbiSafe above — reference types always qualify; a
 // by-value VALUE type qualifies too as of #1592 (vtable adapter-thunk
-// machinery); a by-ref (`ref`/`out`) VALUE-typed parameter still does not.
+// machinery).
+//
+// fix #11298 (§11.2 clause 1, §12.1, §22.3 *Exact referent type*, v0.377):
+// the widening is a BY-VALUE parameter's — §12.1 admits it "limited as §11.2
+// limits it, to a by-value parameter: a `ref`, `out` or `out owned`
+// parameter's type matches the overridden member's exactly". So a by-ref
+// parameter NEVER widens: it aliases the caller's location, and the
+// override writes it as well as reads it, so a `ref x: Dog?` against the
+// base member's `ref x: Dog` could store `null` into the caller's
+// non-nullable `Dog` variable — the soundness hole #11298 reports.
+// §22.3's *Exact referent type* is the same rule from the call site's side:
+// the argument's static type must be exactly the parameter's referent type.
 bool Resolver::overrideParamTypeMatches(const TypeRef* derivedTy,
                                         const TypeRef* baseTy,
                                         bool isByRefParam) {
     if (!derivedTy || !baseTy) return false;
     if (typeRefEqual(derivedTy, baseTy)) return true;
+    // fix #11298 (§11.2 clause 1, §12.1, v0.377): a by-ref parameter's type
+    // matches the base member's EXACTLY — no widening.
+    if (isByRefParam) return false;
     // Only a base-non-nullable / derived-nullable pair can be a widening
     // match; the reverse, or any other kind of mismatch, is rejected.
     if (!derivedTy->nullable || baseTy->nullable) return false;
-    if (!overrideWideningIsAbiSafe(baseTy, isByRefParam)) return false;
+    if (!overrideWideningIsAbiSafe(baseTy)) return false;
     // Compare structurally with the derived type's `?` stripped — a plain
     // stack copy is fine here, typeRefEqual only reads through the pointer
     // for the duration of this call (no arena allocation needed).
@@ -9082,10 +9113,32 @@ void Resolver::checkOverrideSignatureMatch(MemberSymbol* derivedSym,
         // including the reverse `T?`→`T` narrowing, is rejected.
         TypeRef* btSubst = applyGenericSubst(bt, genericSubst);
         // #1592: dp->modifier == bp->modifier already (checked above).
+        const bool byRefParam = isByRefParamModifier(dp->modifier);
         if (dt && btSubst &&
             (overrideSpellingDiffers(dt, bt, tparamScope, false) ||
-             !overrideParamTypeMatches(dt, btSubst,
-                                       isByRefParamModifier(dp->modifier)))) {
+             !overrideParamTypeMatches(dt, btSubst, byRefParam))) {
+            // fix #11298 (§11.2 clause 1, §12.1, §22.3 *Exact referent type*,
+            // v0.377): a by-ref parameter gets its own wording, because the
+            // axis word "parameter types" does not say WHY the widening was
+            // refused — and here the widening is exactly what is refused:
+            // §12.1 admits it "limited as §11.2 limits it, to a by-value
+            // parameter", because a `ref` / `out` parameter aliases the
+            // caller's location and the override writes it as well as reads
+            // it.
+            if (byRefParam && dt && btSubst && dt->nullable &&
+                !btSubst->nullable && differsOnlyByNullability(dt, btSubst)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, derived->declLoc,
+                    std::string("override of `") + std::string(derived->name) +
+                    "` does not match the base member's parameter types "
+                    "(\xC2\xA7""12.1) — a `" + std::string(dp->modifier) +
+                    "` parameter's type must match the base member's exactly: "
+                    "the parameter aliases the caller's location and the "
+                    "override writes it as well as reads it, so the T -> T? "
+                    "nullability widening is admitted for a by-value "
+                    "parameter only (\xC2\xA7""11.2, \xC2\xA7""22.3)");
+                return;
+            }
             err("parameter types");
             return;
         }
@@ -11665,9 +11718,31 @@ struct IfaceMemberTypeCompare {
     // substitution at all (a top-level function-typed parameter of a generic
     // interface keeps the unsubstituted compare the §28.3 set-erasing rows
     // depend on).
+    //
+    // fix #11298 (§11.2 clause 1, §22.3 *Exact referent type*, v0.377): the
+    // widening is a BY-VALUE parameter's — "The widening is a by-value
+    // parameter's (unmodified, `owned` or `scoped`): a `ref`, `out` or `out
+    // owned` parameter's type matches the interface's exactly, because the
+    // parameter aliases the caller's location (§22.3's *Exact referent type*)
+    // and the implementation writes it as well as reads it — `ref x: Dog?`
+    // where the interface declares `ref x: Dog` could store `null` into a
+    // caller's non-nullable `Dog` variable".
+    //
+    // `isByRefParam` says whether the parameter is one of those by-ref
+    // positions (`ref` / `out` / `out owned`, §22.3's modifier vocabulary —
+    // `isByRefParamModifier` is the ONE test the house uses for it). For such
+    // a position the widening is NOT admitted: the implementation's own
+    // `T?` would let it write a `null` into the caller's non-nullable
+    // location, which is exactly the soundness hole #11298 reports (the
+    // callee stored `null` into a `Dog` variable and the caller read it).
+    //
+    // The EXACT-match arm above is unchanged: a `ref x: Dog` against a
+    // `ref x: Dog` still matches, and the REVERSE widening (interface `T?`,
+    // implementation `T`) was never admitted and stays refused.
     bool parameterTypesMatch(const TypeRef* itSub, const TypeRef* ctSub,
                               const MethodSymbol* im, const MethodSymbol* impl,
-                              bool interfaceSubstEmpty) {
+                              bool interfaceSubstEmpty,
+                              bool isByRefParam = false) {
         if (!itSub || !ctSub) return false;
         bool match;
         if ((!itSub->declaration && !ctSub->declaration &&
@@ -11676,12 +11751,15 @@ struct IfaceMemberTypeCompare {
             sameGenericDeclPair(itSub, ctSub) ||
             (interfaceSubstEmpty && structuralPair(itSub, ctSub))) {
             match = declLessNamedMatch(itSub, ctSub, im, impl);
-            // §11.2 rule 1: the T -> T? parameter widening applies here too.
-            if (!match && !itSub->nullable && ctSub->nullable)
+            // §11.2 rule 1: the T -> T? parameter widening applies here too
+            // — for a BY-VALUE parameter only (fix #11298, §11.2 clause 1).
+            if (!match && !isByRefParam && !itSub->nullable &&
+                ctSub->nullable)
                 match = declLessNamedMatchWidened(itSub, ctSub, im, impl);
         } else {
             match = typesMatch(itSub, ctSub);
-            if (!match && !itSub->nullable && ctSub->nullable) {
+            if (!match && !isByRefParam && !itSub->nullable &&
+                ctSub->nullable) {
                 TypeRef stripped = *ctSub;
                 stripped.nullable = false;
                 match = typesMatch(itSub, &stripped);
@@ -13434,8 +13512,19 @@ void Resolver::checkAbstractImplementations() {
                         // of spelling (the renaming is intentional per §11.2).
                         // Generic built-ins (`Array<V>`) compare their
                         // arguments too (§11.2, v0.338, #5985).)
+                        //
+                        // fix #11298 (§11.2 clause 1, §22.3, v0.377): the
+                        // widening is a BY-VALUE parameter's — a `ref` / `out`
+                        // parameter's type must match the interface's
+                        // EXACTLY. The modifier is read off the INTERFACE's
+                        // parameter (`ip`), which is the one that decides the
+                        // position: §11.2 requires the two modifiers to match
+                        // exactly, and the loop above has already reported a
+                        // modifier mismatch.
                         if (!cmp.parameterTypesMatch(itSub, ctSub, im, candidate,
-                                                     obl.subst.empty()))
+                                                     obl.subst.empty(),
+                                                     isByRefParamModifier(
+                                                         ip->modifier)))
                             return false;
                     }
                     return true;
@@ -14303,9 +14392,42 @@ void Resolver::checkAbstractImplementations() {
                     // fix #10746 (§11.2, v0.361): the ONE parameter-type
                     // comparison — `IfaceMemberTypeCompare`'s, which the
                     // DECLARATION-LESS built-in interface path reads too.
+                    //
+                    // fix #11298 (§11.2 clause 1, §22.3 *Exact referent
+                    // type*, v0.377): the widening is a BY-VALUE parameter's.
+                    // A `ref` / `out` / `out owned` parameter aliases the
+                    // caller's location and the implementation writes it as
+                    // well as reads it, so its type must match the
+                    // interface's EXACTLY — `ref x: Dog?` against the
+                    // interface's `ref x: Dog` could store `null` into a
+                    // caller's non-nullable `Dog` variable.
+                    const bool byRefParam = isByRefParamModifier(ip->modifier);
                     if (cmp.parameterTypesMatch(itSub, ctSub, im, impl,
-                                                obl.subst.empty()))
+                                                obl.subst.empty(),
+                                                byRefParam))
                         continue;
+                    // fix #11298 (§11.2 clause 1, §22.3, v0.377): the BY-REF
+                    // case gets its own wording, because the general one
+                    // below says the T -> T? widening is admitted — and here
+                    // it is precisely the widening that is REFUSED, for a
+                    // reason the reader cannot see from the axis alone.
+                    if (byRefParam) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, implLoc,
+                            std::string("method `") + std::string(name) +
+                            "` does not match interface `" +
+                            std::string(obl.iface->name) + "`'s member `" +
+                            std::string(name) + "` on parameter " +
+                            std::to_string(pi + 1) + " — a `" +
+                            std::string(ip->modifier) +
+                            "` parameter's type must match the interface's "
+                            "exactly: the parameter aliases the caller's "
+                            "location and the implementation writes it as "
+                            "well as reads it, so the T -> T? nullability "
+                            "widening is admitted for a by-value parameter "
+                            "only (\xC2\xA7""11.2, \xC2\xA7""22.3)");
+                        break;  // one diagnostic per member is enough
+                    }
                     ctx_.diagnostics().report(
                         Severity::Error, implLoc,
                         std::string("method `") + std::string(name) +
@@ -18075,7 +18197,14 @@ static bool builtinIfaceMethodMatches(SemaContext& ctx,
         } else if (!cmp.parameterTypesMatch(
                        expected.ref, ptInst,
                        /*im=*/nullptr, /*impl=*/nullptr,
-                       /*interfaceSubstEmpty=*/subst.empty())) {
+                       /*interfaceSubstEmpty=*/subst.empty(),
+                       // fix #11298 (§11.2 clause 1, v0.377): the widening is
+                       // a BY-VALUE parameter's. A candidate with a `ref` /
+                       // `out` parameter was already refused above (the
+                       // built-in interfaces declare no by-ref parameter), so
+                       // this is false in practice — it is passed explicitly
+                       // so the rule is read at ONE place.
+                       isByRefParamModifier(ps->modifier))) {
             return false;
         }
         if (viaWidening && ptInst->nullable && !expected.ref->nullable)
@@ -18154,9 +18283,14 @@ static bool builtinIfacePropertyMatches(SemaContext& ctx,
                 builtinIfaceExpectedOf(ctx, expectedParams[i], subst, ptInst);
             if (expected.mismatch) return false;
             if (!expected.ref) continue;  // NO OPINION
+            // fix #11298 (§11.2 clause 1, v0.377): the widening is a
+            // BY-VALUE parameter's — an indexer's index parameter is a
+            // parameter like any other (§12.1), so a `ref` / `out` index
+            // parameter's type must match the interface's exactly.
             if (!cmp.parameterTypesMatch(expected.ref, ptInst,
                                          /*im=*/nullptr, /*impl=*/nullptr,
-                                         /*interfaceSubstEmpty=*/subst.empty()))
+                                         /*interfaceSubstEmpty=*/subst.empty(),
+                                         isByRefParamModifier(isp->modifier)))
                 return false;
         }
     } else if (!expectedParams.empty()) {
@@ -18264,9 +18398,15 @@ static BuiltinSigAxis builtinBaseMemberSignatureAxis(
             builtinIfaceExpectedOf(ctx, expectedParams[i], cand.subst, pt);
         if (expected.mismatch) return BuiltinSigAxis::ParameterTypes;
         if (!expected.ref) continue;  // NO OPINION
+        // fix #11298 (§11.2 clause 1, §12.1, v0.377): the widening is a
+        // BY-VALUE parameter's — §12.1 admits it "limited as §11.2 limits
+        // it, to a by-value parameter" — so a `ref` / `out` parameter of an
+        // override of a built-in base member must match the base member's
+        // type exactly.
         if (!cmp.parameterTypesMatch(expected.ref, pt, /*im=*/nullptr,
                                      /*impl=*/nullptr,
-                                     /*interfaceSubstEmpty=*/cand.subst.empty()))
+                                     /*interfaceSubstEmpty=*/cand.subst.empty(),
+                                     isByRefParamModifier(ps->modifier)))
             return BuiltinSigAxis::ParameterTypes;
     }
     const BuiltinIfaceType expectedReturn = builtinIfaceExpectedReturn(req);
