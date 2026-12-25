@@ -15881,7 +15881,32 @@ void ExprTC::checkGenericMethodConstraints(
                 // but because the property §9.9 names forbids producing one.
                 // The shared authority decides it (the record arm refuses a
                 // constructor-only record); this arm only adds the reason.
-                if (argDecl && recordIsConstructorOnly(argDecl)) {
+                //
+                // fix #11429 (§14.2 / §17.11 / §9.9, v0.377): the reason
+                // applies to the NON-NULLABLE form only. §17.11: "The types
+                // for which `default(T)` is defined are exactly the
+                // defaultable types — a derived type property (§3.6): every
+                // nullable type `T?`, and every non-nullable value type whose
+                // components are recursively defaultable." — so `CO?`, the
+                // nullable form of a constructor-only record, IS defaultable,
+                // and §14.2 admits it: "A nullable value type (`int?`,
+                // `Priority?`, the nullable form of any record, enum or
+                // choice) is such a substitution and is always defaultable,
+                // so it satisfies the constraint, and `new T()` there is
+                // `null`."
+                //
+                // The check below read the argument's DECLARATION (which
+                // carries the constructor-only property — §9.9 states it of
+                // the RECORD, not of its nullable form) without reading the
+                // argument's NULLABILITY, so it refused `CO?` with the
+                // non-nullable form's ground (MEASURED: "type argument `CO?`
+                // does not satisfy the constraint `where T: new()` (§14.2) —
+                // `CO?` is a constructor-only record (§9.9), which has no
+                // well-defined default value"), while the shared authority
+                // — and the TYPE-NAMING site, which reads only the authority
+                // — admitted the very same substitution.
+                if (argDecl && !argRef->nullable &&
+                    recordIsConstructorOnly(argDecl)) {
                     report("new()",
                            std::string(" — `") +
                                genericConstraintArgName(argRef) +
