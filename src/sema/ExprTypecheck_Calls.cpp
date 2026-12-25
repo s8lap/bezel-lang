@@ -20638,11 +20638,8 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             // initializer, the field store, the return and the extern call
             // site are decided by ONE rule, and none of them can disagree.
             //
-            // SCOPE. Only the FFI-boundary-buffer parameters are asked. The
-            // other §32.10 gaps (a `string` at an `int` parameter, a `char`
-            // at an `int` parameter) are the SAME defect at OTHER parameter
-            // types, and are tracked separately; widening this arm to every
-            // extern parameter is that follow-up's own change.
+            // fix #11403 (§32.10, §5.1, v0.377): every parameter is asked, not
+            // only the FFI buffers, with the check of an ordinary call.
             //
             // The `ref` / `out` boundary slots (§32.5's by-address rule) and
             // a discarded argument are not conversions, so they are left to
@@ -20658,7 +20655,12 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 const ast::Param& fp = eparams[i];
                 if (!fp.type) continue;
                 TypeRef* pt = ctx_.resolvedType(*fp.type);
-                if (!pt || !sema::isFfiBufferType(pt)) continue;
+                if (!pt) continue;
+                // A `ref` / `out` parameter is a LOCATION, not a value
+                // (§32.5's by-address rule): the argument must be an
+                // assignable storage location, which is §22.3's own
+                // question, not §5.1's conversion question.
+                if (!fp.modifier.empty()) continue;
                 const ast::CallArgument* ap = argForParam(i);
                 if (!ap) continue;
                 const ast::CallArgument& a = *ap;

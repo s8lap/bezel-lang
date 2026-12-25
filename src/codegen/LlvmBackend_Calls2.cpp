@@ -13814,12 +13814,39 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     bool wantInt = want->isIntegerTy();
                     bool havePtr = have->isPointerTy();
                     bool wantPtr = want->isPointerTy();
+                    // fix #11403 (§5.1, §32.10, v0.377): the value that crosses
+                    // is the source's, widened by the source's signedness. A
+                    // `bool` (i1) is 0 or 1.
+                    bool srcUnsigned = have->isIntegerTy(1);
+                    if (const sema::TypeRef* at = ctx_.exprType(*a.value)) {
+                        if (at->kind == sema::TypeRef::Kind::Primitive)
+                            srcUnsigned = srcUnsigned ||
+                                          isUnsignedPrim(at->primitive);
+                    }
                     if (haveInt && wantInt) {
                         unsigned hw = have->getIntegerBitWidth();
                         unsigned ww = want->getIntegerBitWidth();
-                        v = (hw < ww)
-                                ? builder_.CreateZExt(v, want, "ffi.zext")
-                                : builder_.CreateTrunc(v, want, "ffi.trunc");
+                        if (hw < ww) {
+                            v = srcUnsigned
+                                    ? builder_.CreateZExt(v, want, "ffi.zext")
+                                    : builder_.CreateSExt(v, want, "ffi.sext");
+                        } else if (hw > ww) {
+                            // Only a constant that fits (§5.1), or an extern
+                            // whose C function has a narrower parameter.
+                            v = builder_.CreateTrunc(v, want, "ffi.trunc");
+                        }
+                    } else if (haveInt && want->isFloatingPointTy()) {
+                        v = srcUnsigned
+                                ? builder_.CreateUIToFP(v, want, "ffi.uitofp")
+                                : builder_.CreateSIToFP(v, want, "ffi.sitofp");
+                    } else if (have->isFloatingPointTy() &&
+                               want->isFloatingPointTy()) {
+                        if (have->getPrimitiveSizeInBits() <
+                            want->getPrimitiveSizeInBits())
+                            v = builder_.CreateFPExt(v, want, "ffi.fpext");
+                        else if (have->getPrimitiveSizeInBits() >
+                                 want->getPrimitiveSizeInBits())
+                            v = builder_.CreateFPTrunc(v, want, "ffi.fptrunc");
                     } else if (haveInt && wantPtr) {
                         v = builder_.CreateIntToPtr(v, want, "ffi.i2p");
                     } else if (havePtr && wantInt) {

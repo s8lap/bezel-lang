@@ -110,18 +110,17 @@ BEZEL_TEST(ffi_acceptance_32, float_double_params_32_5) {
 // GAP: bool-to-bool marshalling end-to-end requires a custom C shim — no standard
 // C function takes a single bool parameter and produces observable output. This row
 // verifies bool production from FFI data (atoi returns int; int comparison produces
-// Bezel bool) and bool-to-int coercion across the FFI boundary via a variadic slot.
-BEZEL_TEST(ffi_acceptance_32, bool_to_int_variadic_coercion_32_5) {
+// Bezel bool), converted explicitly: §5.1 has no conversion from bool to int (#11403).
+BEZEL_TEST(ffi_acceptance_32, bool_converted_to_int_crosses_the_boundary_32_5) {
     // atoi("1") returns int 1. The comparison "1 <> 0" produces Bezel bool true.
-    // Passing that bool to printf with %d shows it coerces to int 1 at the FFI
-    // boundary (the variadic int slot receives the bool's int representation).
+    // `int(...)` makes it 1, and printf shows it with %d.
     std::string out = compileAndCapture(
         "module M; "
         "extern \"c\" public method atoi(s: CString): int; end; "
         "extern \"c\" public method printf(fmt: CString, arg: int): int; end; "
         "class C public static method Main(): int "
         "  var i := atoi(CString.From(\"1\")); "
-        "  _ := printf(CString.From(\"%d\\n\"), i <> 0); "
+        "  _ := printf(CString.From(\"%d\\n\"), int(i <> 0)); "
         "  return 0; "
         "end Main; end C;");
     BEZEL_EXPECT_EQ(out, std::string("1\n"));
