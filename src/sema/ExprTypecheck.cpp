@@ -15132,12 +15132,34 @@ void ExprTC::checkAssignableRows(
         // the USER class's own ancestor chain.
         std::string_view fromName = namedRefSimpleName(from);
         std::string_view toName = namedRefSimpleName(to);
+        // fix #11444 (§2.3 / §2.7 rule 1 / §5.1, v0.377): a TYPE PARAMETER
+        // is a type parameter by ORIGIN, not by name. §2.3's table marks the
+        // `Task` family (and every other always-available name but §3.4's
+        // row) SHADOWABLE, and §2.7 rule 1 puts the type parameters in scope
+        // ahead of the always-available set — so a type parameter named
+        // `Task` is NOT the built-in class, whatever its spelling.
+        //
+        // The predicate above answers the question by NAME, from the CURRENT
+        // scope's type-parameter names — which is the CALLER's scope when the
+        // question is asked about a callee's parameter type. So a callee that
+        // declares `method F<Task>(x: Task)` had its own type parameter read
+        // as the BUILT-IN class, and the §5.1 gate refused the conversion
+        // with "the target is the built-in class `Task`" — a statement about
+        // the WRONG entity (issue #11444: "the compiler's own two
+        // diagnostics disagree about which `Task` is meant").
+        //
+        // The resolver's own record is the authority: #6530's stamp
+        // (`TypeRef::typeParam`) says, per resolution, whether the spelling
+        // bound to a type parameter of the scope it was resolved in, and
+        // `isResolvedTypeParam()` reads it. A TypeRef the resolver recorded
+        // as a type parameter IS one, whatever the current scope's names say
+        // and whatever the name spells.
         bool fromIsTypeVar =
-            refMentionsTypeVariable(from) ||
+            refMentionsTypeVariable(from) || from->isResolvedTypeParam() ||
             (freeTypeParamNames && !fromName.empty() &&
              freeTypeParamNames->count(fromName));
         bool toIsTypeVar =
-            refMentionsTypeVariable(to) ||
+            refMentionsTypeVariable(to) || to->isResolvedTypeParam() ||
             (freeTypeParamNames && !toName.empty() &&
              freeTypeParamNames->count(toName));
         bool fromBuiltinClass =

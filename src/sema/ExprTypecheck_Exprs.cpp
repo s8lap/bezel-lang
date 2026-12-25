@@ -52,6 +52,87 @@ namespace bezel::sema {
 
 namespace {
 
+// fix #11444 (§2.3 / §2.7 rule 1 / §11.8, v0.377): the always-available
+// CLASS names, in EXPRESSION position.
+//
+// §2.3's table lists the always-available names, and the paragraph below it
+// says: "Only the first row's names cannot be shadowed (§3.4); every other
+// always-available name may be shadowed by local declarations under the
+// normal name-resolution rules". §2.7 rule 1 puts "the type parameters in
+// scope" among the types that rule finds — "a method's … in LOCAL SCOPE" —
+// so a type parameter SHADOWS an always-available name, and the always-
+// available set "stands in those rules where an imported bare name does".
+//
+// THE LIST is the one the expression-position visitor has always consulted;
+// it is spelled out HERE, once, so the visitor's arm can carry the #11444
+// guard (below) without repeating it.
+bool alwaysAvailableBuiltinClassName(std::string_view name) {
+    return name == "Console" || name == "Math" || name == "Convert" ||
+           name == "Environment" || name == "Random" ||
+           // §3 stdlib collection and helper classes:
+           name == "Array" || name == "OwningArray" ||
+           name == "Dictionary" || name == "OwningDictionary" ||
+           name == "Stack" || name == "OwningStack" ||
+           name == "Queue" || name == "OwningQueue" ||
+           name == "Set" || name == "OwningSet" ||
+           name == "LinkedList" || name == "OwningLinkedList" ||
+           name == "StringBuilder" || name == "Encoding" ||
+           name == "DateTime" || name == "TimeSpan" ||
+           // stdlib §2.5 / #1357: DateOnly and TimeOnly are auto-imported
+           // value-type builtins with static Parse/TryParse factory methods;
+           // recognized here so DateOnly.Parse(…)/TimeOnly.Parse(…) resolve.
+           name == "DateOnly" || name == "TimeOnly" ||
+           // stdlib §2.6: Guid is auto-imported (a builtin value type).
+           name == "Guid" ||
+           // stdlib §9.4 / issue #654: Boolean is auto-imported (a builtin
+           // record type, alias `bool`).  Needed for Boolean.TryParse.
+           name == "Boolean" ||
+           // stdlib §2.12 / issue #654: BitConverter — static class for
+           // IEEE 754 bit-reinterpretation (FloatToInt32Bits etc.).
+           name == "BitConverter" ||
+           // stdlib §9.3: Decimal is auto-imported (a builtin value type).
+           // fix #521: needed for Decimal.Parse, Decimal.Zero, etc.
+           name == "Decimal" || name == "decimal" ||
+           // §7 System.IO:
+           name == "File" || name == "Directory" || name == "Path" ||
+           // §4 Linq:
+           name == "Linq" ||
+           // §6.1 / §30.8 (stdlib §6.1): CancellationToken is auto-imported
+           // (§2.3); used in expression position for `CancellationToken.None`.
+           name == "CancellationToken" || name == "CancellationTokenSource" ||
+           // §30.10 / stdlib §6.7: the `Task` static-helper class is
+           // auto-imported (Task.Delay, Task.FromResult, …). Only used in
+           // expression position as the receiver of a static helper call.
+           name == "Task" ||
+           // §30.14 (#600): Domain is a static class auto-imported for
+           // Domain.Spawn; recognized here so Domain.Spawn(…) can resolve
+           // as a call on a known-class receiver.
+           name == "Domain" ||
+           // §8.1 / issue #646: Stopwatch — static factory StartNew() and
+           // instance methods. Recognized here so Stopwatch.StartNew() and
+           // sw.Start()/Stop()/… resolve as calls on a known-class receiver.
+           name == "Stopwatch" ||
+           // §8.2 / issue #646: Debug — static class for Assert/WriteLine.
+           // Recognized here so Debug.Assert(…) and Debug.WriteLine(…)
+           // resolve as calls on a known-class receiver.
+           name == "Debug" ||
+           // stdlib §10.1/§10.2/§10.3 / §32.6 / fix #977: CString, WString,
+           // RawBytes are FFI-boundary classes with static factory methods
+           // (CString.From(s), WString.From(s), RawBytes.From(buffer)).
+           // They resolve as builtin class receivers so member access on
+           // the type name (CString.From) is accepted in expression position.
+           name == "CString" || name == "WString" || name == "RawBytes" ||
+           // fix #3249 (§4.19, v0.186): FrozenArray<T> — the §4.19
+           // shared-read primitive has a static factory
+           // (`FrozenArray<T>.From(items: Array<T>)` — the spec's
+           // example at §10.4). Recognized here so the bare
+           // `FrozenArray<T>.From` member-access shape compiles and
+           // the IdentifierExpr's typeArgs path (line ~1211 below)
+           // builds the instantiated TypeRef against the
+           // builtinClassSym declaration.
+           name == "FrozenArray";
+}
+
 // §5: parse an integer literal's magnitude (ignoring base prefix,
 // underscores, and any type suffix). Returns true and the value via `out`
 // §4.3/§4.4 (v0.190, #1781): true iff the `m`/`M`-suffixed decimal literal
@@ -7632,78 +7713,12 @@ void ExprTC::visitExpr(const ast::Expr& e) {
             // (typeCall) resolves it. Silently pass so it is not reported as an
             // "unresolved identifier" — the spec's own §32.6/§32.7 null-handle
             // examples depend on `handle = IntPtr.Zero`.
-        } else if (id->name == "Console" || id->name == "Math" ||
-                   id->name == "Convert" || id->name == "Environment" ||
-                   id->name == "Random" ||
-                   // §3 stdlib collection and helper classes:
-                   id->name == "Array" || id->name == "OwningArray" ||
-                   id->name == "Dictionary" || id->name == "OwningDictionary" ||
-                   id->name == "Stack" || id->name == "OwningStack" ||
-                   id->name == "Queue" || id->name == "OwningQueue" ||
-                   id->name == "Set" || id->name == "OwningSet" ||
-                   id->name == "LinkedList" || id->name == "OwningLinkedList" ||
-                   id->name == "StringBuilder" || id->name == "Encoding" ||
-                   id->name == "DateTime" || id->name == "TimeSpan" ||
-                   // stdlib §2.5 / #1357: DateOnly and TimeOnly are auto-imported
-                   // value-type builtins with static Parse/TryParse factory methods;
-                   // recognized here so DateOnly.Parse(…)/TimeOnly.Parse(…) resolve.
-                   id->name == "DateOnly" || id->name == "TimeOnly" ||
-                   // stdlib §2.6: Guid is auto-imported (a builtin value type).
-                   id->name == "Guid" ||
-                   // stdlib §9.4 / issue #654: Boolean is auto-imported (a builtin
-                   // record type, alias `bool`).  Needed for Boolean.TryParse.
-                   id->name == "Boolean" ||
-                   // stdlib §2.12 / issue #654: BitConverter — static class for
-                   // IEEE 754 bit-reinterpretation (FloatToInt32Bits etc.).
-                   id->name == "BitConverter" ||
-                   // stdlib §9.3: Decimal is auto-imported (a builtin value type).
-                   // fix #521: needed for Decimal.Parse, Decimal.Zero, etc.
-                   id->name == "Decimal" || id->name == "decimal" ||
-                   // §7 System.IO:
-                   id->name == "File" || id->name == "Directory" ||
-                   id->name == "Path" ||
-                   // §4 Linq:
-                   id->name == "Linq" ||
-                   // §6.1 / §30.8 (stdlib §6.1): CancellationToken is auto-imported
-                   // (§2.3); used in expression position for `CancellationToken.None`.
-                   // CancellationTokenSource requires `import System.Threading` per
-                   // spec; import-gating not yet enforced (same stance as §4.8
-                   // KeyNotFoundException).
-                   id->name == "CancellationToken" ||
-                   id->name == "CancellationTokenSource" ||
-                   // §30.10 / stdlib §6.7: the `Task` static-helper class is
-                   // auto-imported (Task.Delay, Task.FromResult, …). Only used in
-                   // expression position as the receiver of a static helper call.
-                   id->name == "Task" ||
-                   // §30.14 (#600): Domain is a static class auto-imported for
-                   // Domain.Spawn; recognized here so Domain.Spawn(…) can resolve
-                   // as a call on a known-class receiver.
-                   id->name == "Domain" ||
-                   // §8.1 / issue #646: Stopwatch — static factory StartNew() and
-                   // instance methods. Recognized here so Stopwatch.StartNew() and
-                   // sw.Start()/Stop()/… resolve as calls on a known-class receiver.
-                   id->name == "Stopwatch" ||
-                   // §8.2 / issue #646: Debug — static class for Assert/WriteLine.
-                   // Recognized here so Debug.Assert(…) and Debug.WriteLine(…)
-                   // resolve as calls on a known-class receiver.
-                   id->name == "Debug" ||
-                   // stdlib §10.1/§10.2/§10.3 / §32.6 / fix #977: CString, WString,
-                   // RawBytes are FFI-boundary classes with static factory methods
-                   // (CString.From(s), WString.From(s), RawBytes.From(buffer)).
-                   // They resolve as builtin class receivers so member access on
-                   // the type name (CString.From) is accepted in expression position.
-                   id->name == "CString" ||
-                   id->name == "WString" ||
-                   id->name == "RawBytes" ||
-                   // fix #3249 (§4.19, v0.186): FrozenArray<T> — the §4.19
-                   // shared-read primitive has a static factory
-                   // (`FrozenArray<T>.From(items: Array<T>)` — the spec's
-                   // example at §10.4). Recognized here so the bare
-                   // `FrozenArray<T>.From` member-access shape compiles and
-                   // the IdentifierExpr's typeArgs path (line ~1211 below)
-                   // builds the instantiated TypeRef against the
-                   // builtinClassSym declaration.
-                   id->name == "FrozenArray") {
+        } else if (alwaysAvailableBuiltinClassName(id->name) &&
+                   // fix #11444 (§2.3 / §2.7 rule 1 / §11.8,
+                   // v0.377): a TYPE PARAMETER that SHADOWS an
+                   // always-available name wins — see the
+                   // helper's own comment.
+                   !(&e == maTargetHint_ && isInScopeTypeParam(id->name))) {
             // §2.3: these System classes are auto-imported and always
             // available without an explicit import. Give them a synthetic
             // TypeSymbol (null decl) so member access can proceed; the

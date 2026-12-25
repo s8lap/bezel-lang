@@ -22639,9 +22639,30 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                 // anything else that reaches here is a static call the stdlib
                 // does not declare on a type name, so report the same
                 // diagnostic the other builtin type names use and stop.
+                // fix #11444 (§2.3 / §2.7 rule 1 / §3.4, v0.377): this
+                // refusal is about the BUILT-IN collection, so it needs the
+                // BUILT-IN as its receiver. A type parameter that SHADOWS
+                // the collection's name is the type parameter (§2.7 rule 1:
+                // "the type parameters in scope are among the types this
+                // rule finds"), and the member access on it has already been
+                // refused by the §11.8 guard ("type parameter `Array` has no
+                // static member `New`") — so this arm stands down, and the
+                // call draws ONE diagnostic, the one that names the type
+                // parameter.
+                //
+                // It stands down by RETURNING (the arm's own exit), not by
+                // falling through: the arms below read `recvTy`, which is
+                // null for a type-parameter receiver (a type parameter
+                // declares no members of its own), and the collection-family
+                // path is where that null was first noticed (#6265).
+                const ast::Expr* colTarget = ma->target.get();
+                const bool colTargetIsTypeParam =
+                    dynamic_cast<GenericParamSymbol*>(
+                        ctx_.exprSymbol(*colTarget)) != nullptr;
                 if (!recvTy && !colName.empty() &&
-                    dynamic_cast<const ast::IdentifierExpr*>(ma->target.get()) &&
+                    dynamic_cast<const ast::IdentifierExpr*>(colTarget) &&
                     common::isArrLikeCollectionName(colName)) {
+                    if (colTargetIsTypeParam) return;  // the §11.8 guard spoke
                     ctx_.diagnostics().report(
                         Severity::Error, ce.span.begin,
                         "'" + std::string(colName) +
