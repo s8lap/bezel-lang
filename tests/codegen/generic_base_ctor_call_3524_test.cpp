@@ -369,6 +369,36 @@ end D;
                  "600\n");
 }
 
+// #2289, second program: `pad` and `wrote` of the base are filled at the
+// base's instantiation. Pre-fix: heap-buffer-overflow.
+BEZEL_TEST(codegen_generic_base_ctor_call_3524, inherited_fields_2289) {
+    expectOutput(program(R"(module M;
+public class G2<T>(p: T)
+  public pad: T := p;
+  public wrote: int := 0;
+  public virtual method Bump(n: int)
+    wrote += n;
+  end Bump;
+end G2;
+public class N2<T>(q: T): G2<T>(q)
+  public override method Bump(n: int)
+    wrote += n * 10;
+  end Bump;
+end N2;
+)",
+                         R"(
+    var total := 0;
+    for var i in 1 .. 200 do
+      using var b := new N2<bool>(false);
+      b.pad := true;
+      b.Bump(3);
+      total += b.wrote;
+    end for;
+    Console.WriteLine(total);
+)"),
+                 "6000\n");
+}
+
 const std::string kTwoChain = R"(module M;
 public record Two<T>(X: T, Y: T);
 public class A<T>
