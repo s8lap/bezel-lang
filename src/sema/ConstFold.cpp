@@ -416,12 +416,36 @@ std::optional<long long> foldIntConst(
         // folded to `1 << 8` = 256; it is now a compile error.
         //
         // Width inference returns 0 when the left expr's type is unavailable
-        // (e.g. a named-const identifier); the §6.5 domain cannot be decided
-        // here for those, and the typed check in ExprTypecheck covers them.
+        // (e.g. a named-const identifier) — see the fix below.
         // The C++-UB guard stays either way: a shift by >= 64 (or negative) on
         // a `long long` is UB in the host language regardless of the spec.
         if (b->op == "<<" || b->op == ">>") {
             int leftBits = inferIntWidthBitsForShift(*b->left);
+            bool leftSigned = inferIntSignednessForShift(*b->left);
+            // fix #11464 (§6.5, v0.377): the left operand's WIDTH is the
+            // authority for both the count's domain and the result — "A
+            // shift's result type is the type of its left operand. … Within
+            // the domain, bits shifted beyond the left operand's width are
+            // discarded silently". The AST-shape width helper reads a
+            // LITERAL's width; a named constant has no literal shape, so the
+            // helper answered 0 ("unknown") and the fold kept its 64-bit
+            // value: `const X: int := 1; const R: int := X << 31;` folded to
+            // 2147483648 and the declaration's range check refused it, while
+            // the literal twin `1 << 31` folded to int.MinValue and was
+            // accepted — two spellings of ONE expression disagreeing, and the
+            // refused one is the one the rule requires. The reference's own
+            // TYPE answers the width (and the signedness), through the
+            // `typeOfRef` channel fix #11349 opened for the complement.
+            if (leftBits <= 0 && typeOfRef) {
+                const auto p = constantExprType(*b->left, *typeOfRef);
+                if (p) {
+                    const int width = intPrimitiveWidth(*p);
+                    if (width > 0) {
+                        leftBits = width;
+                        leftSigned = !intPrimitiveUnsigned(*p);
+                    }
+                }
+            }
             if (leftBits > 0 && (*r < 0 || *r >= leftBits)) return std::nullopt;
             if (*r < 0 || *r >= 64) return std::nullopt;
             // fix #3078 (§6.5 / §17.14, v0.247): the fold computes in `long
@@ -431,9 +455,31 @@ std::optional<long long> foldIntConst(
             // range check at the const declaration reports the representable
             // value -2147483648 as a non-fit. Truncate here so the fold's
             // result is what the destination type will actually hold.
-            long long raw = (b->op == "<<") ? (*l << *r) : (*l >> *r);
-            return truncateShiftFoldToLeftWidth(
-                raw, leftBits, inferIntSignednessForShift(*b->left));
+            //
+            // fix #11464 (§6.5, v0.377): the shift itself is computed in the
+            // left operand's WIDTH, not in the host's 64-bit `long long`. The
+            // host's signed `<<` overflows on a left operand whose top bit is
+            // set — undefined behaviour, and on x86-64 the value it leaves
+            // behind is the WRONG bit pattern (`-1L << 1` yielded
+            // long.MinValue, where the operation keeps -2). The unsigned
+            // shift keeps every bit the operation keeps, and the width's
+            // sign is restored by the truncation below. A right shift is
+            // arithmetic for a signed left operand and logical for an
+            // unsigned one — §6.5's "the bits shifted in are zeros" for the
+            // unsigned type.
+            const unsigned long long ul =
+                static_cast<unsigned long long>(*l);
+            const unsigned long long ur =
+                static_cast<unsigned long long>(*r);
+            long long raw;
+            if (b->op == "<<") {
+                raw = static_cast<long long>(ul << ur);
+            } else if (leftSigned) {
+                raw = *l >> *r;
+            } else {
+                raw = static_cast<long long>(ul >> ur);
+            }
+            return truncateShiftFoldToLeftWidth(raw, leftBits, leftSigned);
         }
         if (b->op == "&") return *l & *r;
         if (b->op == "|") return *l | *r;
