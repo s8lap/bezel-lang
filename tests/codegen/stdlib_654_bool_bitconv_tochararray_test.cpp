@@ -179,14 +179,14 @@ BEZEL_TEST(codegen_1035_bool_parse, boolean_parse_name_spelling) {
 // stdlib §2.12: FloatToInt32Bits(0.0) == 0.
 BEZEL_TEST(codegen_654_bitconverter, float_to_int32bits_zero) {
     BEZEL_EXPECT_EQ(run(prog(
-        "var bits := BitConverter.FloatToInt32Bits(0.0); "
+        "var bits := BitConverter.FloatToInt32Bits(0.0f); "
         "return (if bits = 0 then 1 else 0); ")), 1);
 }
 
 // stdlib §2.12: FloatToInt32Bits(1.0) == 0x3F800000 (1065353216).
 BEZEL_TEST(codegen_654_bitconverter, float_to_int32bits_one) {
     BEZEL_EXPECT_EQ(run(prog(
-        "var bits := BitConverter.FloatToInt32Bits(1.0); "
+        "var bits := BitConverter.FloatToInt32Bits(1.0f); "
         "return (if bits = 1065353216 then 1 else 0); ")), 1);
 }
 

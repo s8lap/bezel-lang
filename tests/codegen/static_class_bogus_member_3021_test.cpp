@@ -363,7 +363,7 @@ BEZEL_TEST(static_class_bogus_member_3021,
     BEZEL_EXPECT_TRUE(ranCleanly(
         "module M; import System.Threading; "
         "class C public static method Main(): int "
-        "  var bits := BitConverter.FloatToInt32Bits(1.0); "
+        "  var bits := BitConverter.FloatToInt32Bits(1.0f); "
         "  _ := bits; "
         "  return 0; "
         "end Main; end C;"));
