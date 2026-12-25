@@ -49,6 +49,7 @@
 // ask, so the two arms of the §2.3 always-available collision decide the
 // arity question the same way.
 #include "sema/TypeResolution_impl.hpp"
+#include "sema/BuiltinTaskFamily.hpp"  // fix #11467 (§2.3 / §2.7 rule 2, v0.377) — builtinTaskFamilyHeadName: the ONE built-in Task-family predicate, shared with codegen
 
 namespace bezel::sema {
 
@@ -20742,7 +20743,7 @@ void ExprTC::checkPropertyWriteTarget(const ast::Expr& target,
              ma->member == "IsCancelled" || ma->member == "Result")) {
             const sema::TypeRef* rt = ctx_.exprType(*ma->target);
             if (rt && rt->kind == sema::TypeRef::Kind::Named) {
-                const std::string_view tn = taskFamilyHeadName(rt);
+                const std::string_view tn = builtinTaskFamilyHeadName(rt);
                 if (!tn.empty()) {
                     ctx_.diagnostics().report(
                         Severity::Error, loc,
@@ -25590,7 +25591,7 @@ Symbol* ExprTC::lookupExtensionMember(
     // `extension Object` now reaching a task (§26.2, §26.5 rule 2), a
     // same-named extension member would otherwise bind where rule 1 says
     // extension blocks are never consulted.
-    if (std::string_view tn = taskFamilyHeadName(receiver); !tn.empty()) {
+    if (std::string_view tn = builtinTaskFamilyHeadName(receiver); !tn.empty()) {
         if (name == "IsCompleted" || name == "IsFaulted" ||
             name == "IsCancelled" || name == "Wait" || name == "Dispose" ||
             name == "ToString" || name == "Equals" || name == "GetHashCode" ||

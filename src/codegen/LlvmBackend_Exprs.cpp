@@ -16,6 +16,7 @@
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
 #include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/BuiltinTaskFamily.hpp"  // fix #11467 (§2.3 / §2.7 rule 2, v0.377) — builtinTaskFamilyHeadName: the ONE built-in Task-family predicate, shared with sema
 #include "sema/WithFamily.hpp"  // fix #11173: builtinRecordComponents — §9.1/§31.4/stdlib §4.8 the built-in records' DECLARED components
 #include "sema/SubstArgs.hpp"  // fix #9916
 #include "sema/TypeSpelling.hpp"  // fix #9811 follow-up: the getter-table key
@@ -11437,12 +11438,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     const bool isOwningTaskReceiver = [&]() {
                         if (!tt || tt->kind != sema::TypeRef::Kind::Named)
                             return false;
-                        if (!tt->declaration)
-                            return tt->astNode && tt->astNode->name &&
-                                   !tt->astNode->name->parts.empty() &&
-                                   tt->headName() == "OwningTask";
-                        return !tt->declaration->decl &&
-                               tt->declaration->name == "OwningTask";
+                        // fix #11467 (§2.3 / §2.7 rule 2, v0.377): the ONE
+                        // shared predicate, so this site agrees with
+                        // `isTaskTypeName` about which type is the built-in
+                        // task family — a USER class named `OwningTask`
+                        // (declared here or imported) is not it.
+                        return sema::builtinTaskFamilyHeadName(tt) ==
+                               "OwningTask";
                     }();
                     // §30.4 / §30.9 (#1196): a BOUND task (`t.Result` where
                     // `t` is a local variable, not an anonymous CallExpr

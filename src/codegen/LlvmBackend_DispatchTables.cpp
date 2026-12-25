@@ -13,6 +13,7 @@
 #include "codegen/WitnessResolver.hpp"
 #include "sema/EnumerableElem.hpp"  // sema::userEnumerableElemType: is a boxed value a source (§29.2)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/BuiltinTaskFamily.hpp"  // fix #11467 (§2.3 / §2.7 rule 2, v0.377) — builtinTaskFamilyHeadName: the ONE built-in Task-family predicate, shared with sema
 
 #include "sema/TypeResolution.hpp"  // #2069: sema::typeArgRuntimeReified (strict oracle)
 #include "sema/WithFamily.hpp"  // fix #11371 / #10030: sema::isBuiltinRecordWithComponents — §8.6 the built-in records' ONE predicate
@@ -1148,14 +1149,20 @@ bool Emitter::isAsyncDisposableDisposeAsyncSignature(
         rt = ctx_.resolvedType(*md->returnType);
     }
     // Exactly the built-in `Task`: named, non-nullable, no type arguments
-    // (`Task<T>` is a different named type), and the built-in — either no
-    // declaration at all or the declaration-less builtin class symbol, as
-    // `isTaskTypeName` reads it. A USER type spelled `Task` has a `decl`.
+    // (`Task<T>` is a different named type), and the built-in — the ONE
+    // shared predicate (`sema::builtinTaskFamilyHeadName`,
+    // src/sema/BuiltinTaskFamily.hpp), so a USER type spelled `Task` — in
+    // this module or IMPORTED from another — is not it (§2.3's Task-family
+    // row is Shadowable=Yes; fix #11467).
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->nullable ||
         !rt->genericArgs.empty())
         return false;
-    if (rt->declaration)
-        return !rt->declaration->decl && rt->declaration->name == "Task";
+    if (rt->declaration) return sema::builtinTaskFamilyHeadName(rt) == "Task";
+    // The DECLARATION-LESS shape: the built-in's own spelling, read from the
+    // annotation or from the metadata (`importedName`) it was reconstructed
+    // with. The shared predicate deliberately does not admit that shape (a
+    // name alone cannot say whether it is the built-in's), so this site
+    // reads it itself.
     return rt->headName() == "Task";
 }
 

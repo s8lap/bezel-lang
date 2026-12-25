@@ -7,6 +7,7 @@
 
 #include "common/AwaitScan.hpp"
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
+#include "sema/BuiltinTaskFamily.hpp"  // fix #11467 (§2.3 / §2.7 rule 2, v0.377) — builtinTaskFamilyHeadName: the ONE built-in Task-family predicate, shared with sema
 
 namespace bezel::codegen {
 
@@ -769,11 +770,11 @@ llvm::Function* Emitter::patternAResultDisposerFor(
     // astNode), or a declaration with no user TypeDecl (name read from
     // declaration->name). Reuse it rather than re-deriving the check.
     if (!taskTypeRef || !isTaskTypeName(taskTypeRef)) return nullptr;
-    std::string_view name;
-    if (!taskTypeRef->declaration)
-        name = taskTypeRef->headName();
-    else if (!taskTypeRef->declaration->decl)
-        name = taskTypeRef->declaration->name;
+    // fix #11467 (§2.3 / §2.7 rule 2, v0.377): the head comes from the ONE
+    // shared predicate, so this site cannot disagree with `isTaskTypeName`
+    // about WHICH type is the built-in task family (a USER class named
+    // `Task` — imported or not — is not it).
+    const std::string_view name = sema::builtinTaskFamilyHeadName(taskTypeRef);
     if (name != "Task") return nullptr;  // excludes OwningTask (Pattern B)
     if (taskTypeRef->genericArgs.empty() || !taskTypeRef->genericArgs[0])
         return nullptr;

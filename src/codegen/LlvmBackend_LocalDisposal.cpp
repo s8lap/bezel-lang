@@ -8,6 +8,7 @@
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/BuiltinTaskFamily.hpp"  // fix #11467 (§2.3 / §2.7 rule 2, v0.377) — builtinTaskFamilyHeadName: the ONE built-in Task-family predicate, shared with sema
 
 #include "common/DisposalKind.hpp"   // §28.9/§28.12: the shared disposal anchor
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
@@ -12828,29 +12829,21 @@ const sema::TypeRef* Emitter::dictTypeOfLocal(const ast::LocalDecl* ld) {
 }
 
 
-// stdlib §6.7 / §30.5: true when `rt` is a Task / Task<T> or OwningTask<T> —
-// a builtin runtime-managed async task type with no user TypeDecl. Freed via
-// bz_task_free. Recognises the names "Task" and "OwningTask" in a TypeRef that
-// has no user declaration (declaration == null or declaration->decl == null
-// with name "Task"/"OwningTask") and no user TypeDecl entry.
+// stdlib §6.7 / §30.5: true when `rt` is the BUILT-IN Task / Task<T> or
+// OwningTask<T> — a builtin runtime-managed async task type with no user
+// TypeDecl. Freed via bz_task_free.
+//
+// fix #11467 (§2.3 / §2.7 rule 2 / §30.3, v0.377): the ONE predicate, shared
+// with sema (`sema::builtinTaskFamilyHeadName`, src/sema/BuiltinTaskFamily.hpp)
+// — the two sides must agree, because one ADMITS a program and the other
+// LOWERS it. §2.3's Task-family row is Shadowable=Yes, so a USER class named
+// `Task` is an ordinary type: the previous read ("the declaration has no
+// user `decl`") also held for an IMPORTED user class (ModuleLoader never
+// assigns `Symbol::decl` across the boundary, #3141), so `L.Task<T>` was
+// taken for the runtime task — the `Result` read blocked forever and the
+// scope-end disposal freed a user class instance as a task frame.
 bool Emitter::isTaskTypeName(const sema::TypeRef* rt) {
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
-    // Path A: no declaration at all — name is in astNode->name->parts[0].
-    if (!rt->declaration) {
-        if (rt->astNode && rt->astNode->name &&
-            !rt->astNode->name->parts.empty()) {
-            auto n = rt->headName();
-            return n == "Task" || n == "OwningTask";
-        }
-        return false;
-    }
-    // Path B: builtinClassSym — a declaration with no user-defined decl and
-    // whose name is "Task" or "OwningTask".
-    if (!rt->declaration->decl) {
-        return rt->declaration->name == "Task" ||
-               rt->declaration->name == "OwningTask";
-    }
-    return false;
+    return !sema::builtinTaskFamilyHeadName(rt).empty();
 }
 
 // stdlib §6.7 / §30.5: recover the Task/Task<T>/OwningTask<T> TypeRef for a

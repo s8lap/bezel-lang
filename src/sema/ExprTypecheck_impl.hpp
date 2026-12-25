@@ -74,13 +74,14 @@ bool typeRefEqual(const TypeRef* a, const TypeRef* b);
 bool selfComparableIface(SemaContext& ctx, const TypeRef* t,
                           const TypeSymbol* icomparable);
 
-// fix #7731 / #7782 (spec §30.3, v0.350): the head name ("Task" or
-// "OwningTask") of a `Task` / `Task<T>` / `OwningTask<T>` receiver type, empty
-// for any other type. None of the task types has a user TypeSymbol, so the
-// head is read from the annotation (declaration-less) or the builtin class
-// symbol -- the detection of codegen's isTaskTypeName (LlvmBackend_Setup.cpp).
-// Defined in ExprTypecheck_Calls.cpp.
-std::string_view taskFamilyHeadName(const TypeRef* rt);
+// fix #11467 (§2.3 / §2.7 rule 2 / §30.3, v0.377): the head name ("Task" or
+// "OwningTask") of a receiver type that names the BUILT-IN `Task` / `Task<T>`
+// / `OwningTask<T>`, empty for every other type.
+//
+// The predicate itself lives in `sema/BuiltinTaskFamily.hpp` — the ONE
+// definition sema and codegen share, because §2.3's Task-family row is
+// Shadowable=Yes: a USER class named `Task` (declared here or IMPORTED) is
+// an ordinary type, and the two sides must agree on which is which.
 
 // fix #5194 (§4.3/§5.2, v0.312): parse a `float` literal text to its correctly-
 // rounded IEEE-754 value.  A `float` literal must be rounded once, to nearest

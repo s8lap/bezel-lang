@@ -61,6 +61,7 @@
                                    // (stdlib §4.8 / §2.15 / §9.8, spec §31.4),
                                    // read by the `?.` member read over a built-in
                                    // record
+#include "sema/BuiltinTaskFamily.hpp"  // fix #11467 (§2.3 / §2.7 rule 2, v0.377) — builtinTaskFamilyHeadName: the ONE built-in Task-family predicate, shared with codegen
 
 // fix #4724 / #4801 (§4.4, §5.2, §6.4, v0.307): the compile-time float and
 // decimal folds reuse the runtime's decimal entry points — the SAME ops codegen
@@ -53414,19 +53415,6 @@ std::string ExprTC::bareStructuralOperatorReject(const TypeRef* receiver,
     return bareStructuralMemberReference(recv, name);
 }
 
-std::string_view taskFamilyHeadName(const TypeRef* rt) {
-    if (!rt || rt->kind != TypeRef::Kind::Named) return {};
-    std::string_view tn;
-    if (!rt->declaration) {
-        if (rt->astNode && rt->astNode->name &&
-            !rt->astNode->name->parts.empty())
-            tn = rt->headName();
-    } else if (!rt->declaration->decl) {
-        tn = rt->declaration->name;
-    }
-    return (tn == "Task" || tn == "OwningTask") ? tn : std::string_view{};
-}
-
 // fix #7731 / #7782 (spec §30.3, §17.1, v0.350): the closed-surface
 // diagnostic for a read of a member a task type does not declare, shared by
 // the `.` and `?.` spellings.
@@ -59204,7 +59192,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         //                                                   OwningTask consumes via await)
         if (ma.target) {
             auto* tt = ctx_.exprType(*ma.target);
-            std::string_view tn = taskFamilyHeadName(tt);
+            std::string_view tn = builtinTaskFamilyHeadName(tt);
             bool isAnyTask = !tn.empty();
             if (isAnyTask) {
                 const auto& mbr = ma.member;
@@ -65835,7 +65823,7 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
         // extension member (§26.5) was found above and never reaches here.
         // §7.5: the result is always nullable.
         if (!member && recvTy) {
-            std::string_view tn = taskFamilyHeadName(recvTy);
+            std::string_view tn = builtinTaskFamilyHeadName(recvTy);
             if (!tn.empty()) {
                 SourceLocation loc = nm.span.begin;
                 if (loc.line == 0 && nm.target) loc = nm.target->span.begin;
