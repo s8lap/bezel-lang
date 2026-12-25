@@ -670,10 +670,27 @@ end Program;
 // SPECIFIC diagnostic. Every one of these compiled after the first fix.
 // ===========================================================================
 
-// A bare METHOD REFERENCE as the continuation (`x?.Y.M`, no call) is not a
-// value the chain can yet lift: it keeps §7.4's refusal. The first fix
-// admitted it as a non-nullable function value and `g(1)` over a null `n`
-// died with SIGSEGV.
+// A bare METHOD REFERENCE as the continuation (`x?.Y.M`, no call) is ADMITTED
+// as a NULLABLE function value (§7.5: the chain's result is `null` when the
+// segment is null; §27.6: the member's own signature read as a function
+// type). The first fix admitted it as a NON-nullable function value and
+// `g(1)` over a null `n` died with SIGSEGV.
+//
+// fix #11310 (§7.5 / §27.6 / §7.4 / §7.6, v0.377): this row's REFUSAL
+// MOVES. The shape is no longer refused as a member access on a nullable
+// result ("member access `.Twice` on a nullable expression result requires
+// narrowing to non-null first (§7.4)") — the chain forms the reference. The
+// refusal that REMAINS is the one the VALUE asks for: the reference is
+// NULLABLE, so a call through it needs the narrowing §7.4 asks for
+// ("call through a nullable function value `g` requires narrowing it to
+// non-null first").
+//
+// FLIPPED ROW (named in the commit body, as the contract requires): the
+// expectation moves from "member access `.Twice`" to "call through a
+// nullable function value `g`". The shape is unchanged; the diagnostic is
+// the one the ADMITTED value draws.
+//
+// per §7.5 / §27.6 / §7.4 / §7.6 (issue #11310, v0.377)
 BEZEL_TEST(null_cond_chain_continuation_6070,
            bare_method_reference_continuation_keeps_the_narrowing_refusal_7_4) {
     auto r = runAot(R"bzl(
@@ -694,7 +711,9 @@ public class Program
 end Program;
 )bzl");
     BEZEL_EXPECT_TRUE(refusedAsNarrowing(r));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "member access `.Twice`"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "call through a nullable function value `g` requires narrowing it "
+           "to non-null first"));
     BEZEL_EXPECT_FALSE(r.ran);
 }
 

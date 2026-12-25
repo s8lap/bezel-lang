@@ -67252,26 +67252,32 @@ bool ExprTC::resolveNullCondChainContinuation(const ast::MemberAccessExpr& ma) {
     nullCondChainSynth_.push_back(std::move(dot));
     if (!clean) return false;
     if (!contTy) return false;  // no value member: nothing to continue at
-    // fix #6070 (§7.5, §27.6, §7.6, v0.357): a bare METHOD REFERENCE as the
-    // continuation (`x?.Y.M`, no call) is NOT admitted here — it keeps
-    // §7.4's refusal, as on the base.
+    // fix #11310 (§7.5 / §27.6 / §7.6, v0.377): a bare METHOD REFERENCE as
+    // the continuation (`x?.Y.M`, no call) IS admitted — the chain's result is
+    // `null` when the segment is null (§7.5: "If any segment of a chain is
+    // null, the remainder of the chain is skipped on the same terms and the
+    // whole chain's result is `null`"), so the reference is a NULLABLE
+    // function value (§7.6: "A function value of nullable function type may
+    // be invoked with `?(...)`"), and its formed type is the member's own
+    // signature read as a function type (§27.6).
     //
-    // The chain's result is `null` when the segment is null (§7.5: "the
-    // whole chain's result is `null`"), so a method-reference continuation
-    // would have to be a NULLABLE function value (§7.6: "A function value of
-    // nullable function type" exists — `((int) -> ())?`). The first cut of
-    // this fix typed it as the NON-nullable function type instead ("there is
-    // no `null` function value"), so `var g := n?.In.Twice; g(1);` over a
+    // The #6070 fix declined the shape because the bound-method formation
+    // through the chain's short-circuit was not implemented, and its first
+    // cut typed the value as the NON-nullable function type instead ("there
+    // is no `null` function value"), so `var g := n?.In.Twice; g(1);` over a
     // null `n` was ADMITTED and called a null function value (MEASURED:
-    // SIGSEGV, rc=139; the base rejected the program). The bound-method
-    // formation through the chain's short-circuit is not implemented (the
-    // direct `x?.M` method reference is not either), so the shape is declined
-    // rather than admitted unsoundly; #8441 tracks the remaining suffix forms.
+    // SIGSEGV, rc=139). The formation IS implemented now: the continuation
+    // is lowered through its `.` twin (the chain's own lowering,
+    // LlvmBackend_Exprs.cpp's `lowerNullCondChain`), which builds the bound
+    // §27.6 reference in the chain's NON-NULL arm and yields null in the null
+    // arm — the same shape the chain's value continuations already take.
+    // And the type is the NULLABLE one, so a call through it needs the
+    // narrowing §7.4 asks for (`g!(1)`) or the null-conditional call §7.6
+    // admits (`g?(1)`) — never a bare `g(1)`.
     //
     // A FUNCTION-TYPED FIELD or PROPERTY read (`x?.Y.Handler`) is an
     // ordinary value read: it falls through to the nullable lift below.
-    if (contTy->kind == TypeRef::Kind::Function &&
-        (!contSym || dynamic_cast<MethodSymbol*>(contSym)))
+    if (contTy->kind == TypeRef::Kind::Function && !contSym)
         return false;
     if (contSym) ctx_.setExprSymbol(&ma, contSym);
     // §7.5: the chain's result is nullable — it is `null` when the segment
