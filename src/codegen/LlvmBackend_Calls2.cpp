@@ -13205,6 +13205,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                            (paramRawStoreRetainArgs_.count(arg) &&
                             stringUnderActiveSubst(ctx_.exprType(*arg)));
                 case RcKind::Aggregate: {
+                    // §15.4: an inline array of `string` built from a literal
+                    // takes a reference for each element that is not fresh,
+                    // where the payload is built below.
+                    if (dynamic_cast<const ast::CollectionLiteralExpr*>(arg))
+                        return rt.kind == sema::TypeRef::Kind::InlineArray &&
+                               rt.arrayElement &&
+                               rcKindOf(rt.arrayElement) == RcKind::String;
                     auto* inner = dynamic_cast<const ast::CallExpr*>(arg);
                     auto* icc = inner && inner->callee
                                     ? dynamic_cast<sema::ChoiceCaseSymbol*>(
@@ -13359,9 +13366,52 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                     "payload yet (#11170, §37.8)");
                             return nullptr;
                         }
-                        const ManagedValue rawMv = lowerFnValue(*a->value);
-                        llvm::Value* raw = rawMv.value();
-                        protoRecordAdopt(rawMv, a->value.get());
+                        llvm::Value* raw = nullptr;
+                        // §37.8: the strings of this payload that arrived as a
+                        // borrow, so that the payload takes its own reference.
+                        std::vector<llvm::Value*> borrowedStrings;
+                        if (auto* lit = dynamic_cast<
+                                const ast::CollectionLiteralExpr*>(
+                                a->value.get())) {
+                            // §15.4: a collection literal has no type of its
+                            // own; the payload's declared type is its target
+                            // (§35.3: arguments bind "as to a parameter
+                            // list").
+                            raw = lowerReturnCollectionLiteral(lit, &payloadRt);
+                            // As in a declaration's literal, a `string` slot
+                            // owns its element, so the payload outlives a
+                            // later write to the element's source.
+                            if (raw && raw->getType()->isArrayTy() &&
+                                rcKindOf(payloadRt.arrayElement) ==
+                                    RcKind::String)
+                                for (unsigned k = 0; k < lit->elements.size();
+                                     ++k)
+                                    if (!isPlusOneStringProducer(
+                                            lit->elements[k].get()))
+                                        borrowedStrings.push_back(
+                                            builder_.CreateExtractValue(raw,
+                                                                        {k}));
+                        } else {
+                            const ManagedValue rawMv = lowerFnValue(*a->value);
+                            raw = rawMv.value();
+                            protoRecordAdopt(rawMv, a->value.get());
+                        }
+                        // §4.7: a unit argument has no lowered value.
+                        if (!raw) {
+                            raw = unitValueForTarget(raw, &payloadRt,
+                                                     a->value.get());
+                            raw = boxForTarget(raw, &payloadRt, a->value.get());
+                        }
+                        if (!raw && !diverged_ &&
+                            !ctx_.diagnostics().hasErrors()) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, a->value->span.begin,
+                                "the argument for payload `" +
+                                    std::string(pf.name) + "` of case `" +
+                                    std::string(cc->name) +
+                                    "` has no value here (§35.3)");
+                            return nullptr;
+                        }
                         payloadFields.push_back(fnValForObjectTarget(
                             raw, &payloadRt, a->value.get()));
                         // fix #6170 (§28.9 / §35.3 / §35.4, v0.338): a BORROW
@@ -13389,7 +13439,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 static_cast<const void*>(a->value.get())) &&
                             rcKindOf(&payloadRt) == RcKind::String &&
                             !isPlusOneStringProducer(a->value.get()))
-                            refs_->emitStringRetain(pv);
+                            borrowedStrings.push_back(pv);
+                        for (llvm::Value* s : borrowedStrings)
+                            refs_->emitStringRetain(s);
                     } else {
                         // Defensive — sema should reject; use undef of the
                         // right type so the InsertValue below stays well-

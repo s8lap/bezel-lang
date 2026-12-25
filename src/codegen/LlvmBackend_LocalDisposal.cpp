@@ -11347,13 +11347,9 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
         }
         return builder_.CreateLoad(aty, tmp, "ret.inlarr");
     }
-    // §15.4 heap-collection targets. `isDict || isDictTypeName` is the routing
-    // #534 established for the argument path, so an EMPTY `[]` against a dict
-    // target reaches the dict materializer rather than the sequence one.
-    if (cl->isDict || isDictTypeName(targetTy))
-        return cl->keys.empty() ? nullptr : materializeHeapDictLiteral(cl,
-                                                                       targetTy);
-    return materializeHeapCollectionLiteral(cl, targetTy);
+    // §15.4 heap-collection targets: the routing of an argument's literal, so
+    // that `[]` against a dictionary makes an empty dictionary here too.
+    return materializeCollectionLiteralForArg(cl, targetTy);
 }
 
 llvm::Value* Emitter::materializeCollectionLiteralForArg(
