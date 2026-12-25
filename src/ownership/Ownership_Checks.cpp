@@ -30950,10 +30950,36 @@ MethodOwnership::awaitTaskKind(const ast::UnaryExpr& await) const {
     const sema::TypeRef* ot = ctx_.exprType(*await.operand);
     if (!ot || ot->kind != sema::TypeRef::Kind::Named || ot->nullable)
         return AwaitTaskKind::NotTask;
-    if (!ot->astNode || !ot->astNode->name ||
+    // fix #11443 (§30.5, §2.8.2, v0.377): the HEAD must be read the
+    // alias-transparent way (`TypeRef::headName`, #1462), not off the
+    // syntactic node.
+    //
+    // An IMPORTED `OwningTask<T>` arrives as a declaration-less Named
+    // TypeRef whose `importedName` is the head and whose `astNode` is NULL —
+    // the built-in has no syntactic node to carry, and the metadata records
+    // the head by NAME (§2.8.3 rule 3). The astNode guard therefore
+    // classified the await as `NotTask`, and §30.5's Pattern B check — "the
+    // await must appear in an owned-consuming context" — never ran: an
+    // imported `OwningTask<T>` awaited as a bare statement dropped the
+    // ownership-transferring result without disposal, while the SAME program
+    // with the type declared in the awaiting module was refused.
+    //
+    // §2.8.2: an imported class has the rules of a local one, so the two
+    // modules must agree. The rule is a property of the AWAITED TYPE
+    // (`OwningTask<T>` is Pattern B), not of the module the type came from.
+    //
+    // MEASURED (fix #11443, v0.377): the imported spelling compiled clean and
+    // ran (exit 0, only the §21.9 unused-result warning) while the
+    // same-module spelling was refused with the §30.5 Pattern B diagnostic.
+    //
+    // A QUALIFIED spelling (`Tasks.OwningTask<T>`, more than one name part)
+    // is still declined: `headName()` reads the FIRST part, so the head
+    // itself is not what such a TypeRef names.
+    if (ot->astNode && ot->astNode->name &&
         ot->astNode->name->parts.size() != 1)
         return AwaitTaskKind::NotTask;
     std::string_view head = ot->headName();
+    if (head.empty()) return AwaitTaskKind::NotTask;
     auto resultIsClass = [&]() -> bool {
         if (ot->genericArgs.empty() || !ot->genericArgs.front()) return false;
         return taskResultArgIsClass(ot->genericArgs.front());
@@ -31149,9 +31175,25 @@ void MethodOwnership::checkResultSitesExpr(const ast::Expr& e,
             // ownership under a separate rule, §30.3) whose single-part name
             // head is literally "Task". Mirrors the detection `awaitTaskKind`
             // uses for the await operand. // per §30.3
+            //
+            // fix #11443 (§30.3, §30.5, §2.8.2, v0.377): the head is read
+            // the ALIAS-TRANSPARENT way (`TypeRef::headName`, #1462), the
+            // same read `awaitTaskKind` uses — §30.3's *`.Result` in
+            // lockstep*: "the admission applies identically to the
+            // completed-task `.Result` read". An IMPORTED `Task<T>` arrives
+            // with a NULL `astNode` and its head in `importedName`, so the
+            // `astNode`-bearing guard left the `.Result` read of an imported
+            // `Task<T>` unchecked while the SAME read of a local `Task<T>`
+            // was checked — the lockstep broken at the module boundary.
+            // §2.8.2: an imported class has the rules of a local one.
+            //
+            // The `parts.size() == 1` half of the old guard is kept for the
+            // syntactic-node spelling (a QUALIFIED spelling — more than one
+            // name part — names something else), and the imported spelling
+            // carries no name parts at all.
             if (tt && tt->kind == sema::TypeRef::Kind::Named && !tt->nullable &&
-                tt->astNode && tt->astNode->name &&
-                tt->astNode->name->parts.size() == 1 &&
+                !(tt->astNode && tt->astNode->name &&
+                  tt->astNode->name->parts.size() != 1) &&
                 tt->headName() == "Task" && !tt->genericArgs.empty() &&
                 taskResultArgIsClass(tt->genericArgs.front())) {
                 // §30.5/§28.3 (v0.182, #1570): admitted when the receiver is a

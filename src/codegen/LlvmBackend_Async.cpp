@@ -5778,13 +5778,49 @@ llvm::Value* Emitter::lowerAwait(const ast::UnaryExpr& un) {
     bool markSpentAfter = false;
     {
         const sema::TypeRef* taskTy = ctx_.exprType(*un.operand);
+        // fix #11443 (§30.5, §2.8.2, v0.377): the task head must be read the
+        // ALIAS-TRANSPARENT way (`TypeRef::headName`, #1462), not off the
+        // syntactic node.
+        //
+        // An IMPORTED `OwningTask<T>` arrives as a declaration-less Named
+        // TypeRef whose `importedName` is the head and whose `astNode` is
+        // NULL — the built-in has no syntactic node to carry, and the
+        // metadata records the head by NAME (§2.8.3 rule 3). The
+        // `astNode`-bearing guard therefore read the IMPORTED task as
+        // "not a task", and the two consequences that follow from it were
+        // both wrong:
+        //
+        //   * `takeResultAfter` stayed false, so the await did NOT clear the
+        //     task's result slot — the task's own result disposer then
+        //     disposed the value the await had already transferred to the
+        //     awaiter: a DOUBLE DISPOSE. MEASURED (fix #11443, v0.377):
+        //     `using var c := await b.Value;` over an IMPORTED
+        //     `OwningTask<C>` SEGV'd in `bz$elemDispose` (from
+        //     `bz_task_destroy`) on the BASE compiler, while the very same
+        //     program with the type declared in the awaiting module ran
+        //     clean — the local spelling takes the result and clears the
+        //     slot, the imported one did not;
+        //   * `markSpentAfter` stayed false, so the imported task was not
+        //     marked spent after its first await: §30.5's single-consumer
+        //     rule ("a second await raises `InvalidOperationException`")
+        //     did not reach the imported spelling.
+        //
+        // §2.8.2: an imported class has the rules of a local one, so the two
+        // modules must agree. The rule is a property of the AWAITED TYPE
+        // (`OwningTask<T>` is Pattern B), not of the module the type came
+        // from.
+        //
+        // The head read is the same one the sema-side classifier uses
+        // (`MethodOwnership::awaitTaskKind`), so the two agree on WHICH
+        // types are Pattern A / Pattern B. A QUALIFIED spelling
+        // (`Tasks.OwningTask<T>`, more than one name part) is still
+        // declined: `headName()` reads the FIRST part, so the head itself
+        // is not what such a TypeRef names.
         bool isOwnedTask = (taskTy && taskTy->kind == sema::TypeRef::Kind::Named &&
-            !taskTy->declaration && taskTy->astNode && taskTy->astNode->name &&
-            !taskTy->astNode->name->parts.empty() &&
+            !taskTy->declaration &&
             taskTy->headName() == "OwningTask");
         bool isPlainTask = (taskTy && taskTy->kind == sema::TypeRef::Kind::Named &&
-            !taskTy->declaration && taskTy->astNode && taskTy->astNode->name &&
-            !taskTy->astNode->name->parts.empty() &&
+            !taskTy->declaration &&
             taskTy->headName() == "Task");
         if (isOwnedTask && !freeTaskAfter) {
             markSpentAfter = true;
