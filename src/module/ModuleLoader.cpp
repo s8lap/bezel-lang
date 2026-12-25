@@ -2704,6 +2704,37 @@ static std::string buildSyntheticClassSource(
     return src;
 }
 
+// §27.6 (#10910), §2.8.2: a reference to a built-in type's method in a
+// re-parsed body, `s.ToUpper`. Its symbol and the body that stands for it
+// (`MethodSymbol::builtinAdapter`) belong to the fresh context and have no
+// counterpart here, so each is taken as it is. Called after the caller's own
+// remap, which goes by name: a member of the reconstructed class with the same
+// name and parameters is not what the reference denotes.
+static void carryBuiltinMethodRefs(const sema::SemaContext& freshCtx,
+                                   sema::SemaContext& mainCtx) {
+    const auto carry = [&](const sema::Symbol* sym) -> sema::MethodSymbol* {
+        auto* ms = const_cast<sema::MethodSymbol*>(
+            dynamic_cast<const sema::MethodSymbol*>(sym));
+        if (!ms || !ms->builtinAdapter) return nullptr;
+        mainCtx.setImportedReturnType(ms, freshCtx.importedReturnType(ms),
+                                      freshCtx.importedReturnOwned(ms));
+        const ast::LambdaExpr& adapter = *ms->builtinAdapter;
+        const std::vector<sema::Symbol*>* params =
+            freshCtx.lambdaParams(&adapter);
+        if (!params) return ms;
+        mainCtx.setLambdaParams(&adapter, *params);
+        const std::unordered_set<const sema::Symbol*> own(params->begin(),
+                                                          params->end());
+        for (const auto& [e, s] : freshCtx.allExprSymbols())
+            if (own.count(s)) mainCtx.setExprSymbol(e, s);
+        return ms;
+    };
+    for (const auto& [e, s] : freshCtx.allExprSymbols())
+        if (sema::MethodSymbol* ms = carry(s)) mainCtx.setExprSymbol(e, ms);
+    for (const auto& [e, ms] : freshCtx.allMethodRefSelectedOverloads())
+        carry(ms);
+}
+
 // Parse ctorBodyText for a constructor of an imported generic class, run the
 // three sema passes in a FRESH SemaContext, then walk the fresh exprSymbols to
 // build remapped entries in the MAIN context (mainCtx):
@@ -3049,6 +3080,7 @@ static bool parseAndAttachCtorBody(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -3320,6 +3352,7 @@ static bool parseAndAttachDtorBody(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -3694,6 +3727,7 @@ static bool parseAndAttachBaseCtorArgs(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -4756,6 +4790,7 @@ static bool parseAndAttachMethodBody(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -5232,6 +5267,7 @@ static bool parseAndAttachPropertyBody(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -5515,6 +5551,7 @@ static bool parseAndAttachExtensionPropertyBody(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -6109,6 +6146,7 @@ static void remapReconstructedExprs(
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -6857,6 +6895,7 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
         if (expr && ref) mainCtx.setExprType(expr, ref);
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
+    carryBuiltinMethodRefs(freshCtx, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
