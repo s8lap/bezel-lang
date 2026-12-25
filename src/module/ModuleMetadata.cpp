@@ -171,6 +171,11 @@ enum RecordCode : unsigned {
     // `parseAndAttachInvariants` closes, so a stale dependency degrades to
     // exactly what it did before rather than to anything new.
     REC_INVARIANT_TEXT = 16,
+    // §22.8 / §14.1 (fix #3524, additive within v7): TYPE_BLOCK — how the
+    // class's constructors reach the constructor of a GENERIC base
+    // (MetaTypeDecl::baseCtorReach), a string under its own code, emitted
+    // only when non-empty.
+    REC_BASE_CTOR_REACH = 22,
     // §9.2 "The `equality skip` clause" (v0.307, additive within v7; follow-up
     // to fix #4643): MEMBER_BLOCK — a storage member's `equality skip` clause
     // as a single scalar under its OWN code. Emitted only when TRUE, so a
@@ -562,6 +567,8 @@ void hashTypeDecl(std::uint64_t& h, const MetaTypeDecl& ty) {
     // moves the VBR-encoded header hash of every artifact for a change that
     // wrote nothing.
     if (!ty.ownInvariantText.empty()) hashStr(h, ty.ownInvariantText);
+    // fix #3524: an importer builds on it, so a change invalidates dependents.
+    if (!ty.baseCtorReach.empty()) hashStr(h, ty.baseCtorReach);
     // §12 / §31.4 (#2950): the built-in exception base. It decides the class's
     // LAYOUT on both sides of the boundary, so it is public-interface content
     // that staleness detection must track — a dependency that gains or loses
@@ -1030,6 +1037,7 @@ bool MetaTypeDecl::operator==(const MetaTypeDecl& o) const {
            // differing only in this text are NOT equal — this operator backs
            // the round-trip tests.
            ownInvariantText == o.ownInvariantText &&
+           baseCtorReach == o.baseCtorReach &&
            builtinExceptionBase == o.builtinExceptionBase &&
            builtinInterfaceBases == o.builtinInterfaceBases &&
            // §35.1 (#3144): the case list is part of a choice's identity.
@@ -1604,6 +1612,9 @@ void emitTypeDecl(llvm::BitstreamWriter& w, const MetaTypeDecl& ty) {
     // `hashTypeDecl` folds them in.
     if (!ty.ownInvariantText.empty())
         emitStringAs(w, REC_INVARIANT_TEXT, ty.ownInvariantText);
+    // fix #3524: the reach of a generic base's constructor, the same way.
+    if (!ty.baseCtorReach.empty())
+        emitStringAs(w, REC_BASE_CTOR_REACH, ty.baseCtorReach);
     // §12 / §31.4 (#2950): the built-in exception base, under its own record
     // code so it is independent of the trailing dtorBodyText string above.
     // Emitted only when non-empty, so a module with no exception subclass
@@ -2018,7 +2029,11 @@ bool finishBlockImpl(Reader& r, std::string* captureString,
                      // warns about. nullptrable, so this stays a strict
                      // extension of the previous API.
                      unsigned fourthCapturedCode = 0,
-                     std::string* fourthCodedCapture = nullptr) {
+                     std::string* fourthCodedCapture = nullptr,
+                     // fix #3524: a FIFTH coded string capture, for
+                     // REC_BASE_CTOR_REACH; the same shape as the others.
+                     unsigned fifthCapturedCode = 0,
+                     std::string* fifthCodedCapture = nullptr) {
     while (true) {
         unsigned id = 0;
         Next n = nextEntry(r, id);
@@ -2030,7 +2045,7 @@ bool finishBlockImpl(Reader& r, std::string* captureString,
         if (n == Next::Record) {
             if (captureString != nullptr || codedCapture != nullptr ||
                 disposeVerdict != nullptr || thirdCodedCapture != nullptr ||
-                fourthCodedCapture != nullptr) {
+                fourthCodedCapture != nullptr || fifthCodedCapture != nullptr) {
                 // Read this record; capture it if it is one we are waiting for.
                 llvm::SmallVector<std::uint64_t, 32> vals;
                 auto got = r.cursor.readRecord(id, vals);
@@ -2087,6 +2102,10 @@ bool finishBlockImpl(Reader& r, std::string* captureString,
                     // pre-fix reading.
                     dst = fourthCodedCapture;
                     fourthCodedCapture = nullptr;
+                } else if (fifthCodedCapture != nullptr &&
+                           code == fifthCapturedCode) {
+                    dst = fifthCodedCapture;
+                    fifthCodedCapture = nullptr;
                 }
                 if (dst != nullptr) {
                     dst->clear();
@@ -2762,7 +2781,8 @@ bool readTypeDeclBody(Reader& r, MetaTypeDecl& ty) {
         // absent leaves the field empty, the pre-fix reading, which is
         // exactly the #4592 silent-no-check defect the importer-side
         // `parseAndAttachInvariants` closes.
-        REC_INVARIANT_TEXT, &ty.ownInvariantText);
+        REC_INVARIANT_TEXT, &ty.ownInvariantText,
+        REC_BASE_CTOR_REACH, &ty.baseCtorReach);
 }
 
 bool readTypeDecl(Reader& r, MetaTypeDecl& ty) {

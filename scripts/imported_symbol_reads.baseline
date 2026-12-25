@@ -49,7 +49,7 @@
 1    src/codegen/LlvmBackend_LocalDisposal.cpp
 2    src/codegen/LlvmBackend_OwnedValues.cpp
 4    src/codegen/LlvmBackend_Serialization.cpp
-15   src/codegen/LlvmBackend_Setup.cpp
+13   src/codegen/LlvmBackend_Setup.cpp
 1    src/codegen/LlvmBackend_Stmts.cpp
 4    src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp

@@ -762,10 +762,17 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
             // non-nullable formal only once §7.4 has narrowed it, so its
             // `{i8, T}` carrier is unwrapped here; a `T?` formal takes the
             // carrier (§5.1).
-            fitUserOperatorArgs(opm, args, {opTy}, /*unwrap=*/true,
-                                {un.operand.get()});
-            llvm::Value* result =
-                emitMethodCall(opm, args, /*baseQualified=*/false);
+            llvm::Value* result = nullptr;
+            {
+                // §14.1: at the instantiation a derived operand names (see
+                // `fitUserOperatorArgs`).
+                TypeSubstitution::Scope operatorInst(
+                    subst_,
+                    fitUserOperatorArgs(opm, args,
+                                        {opTy},
+                                        /*unwrap=*/true, {un.operand.get()}));
+                result = emitMethodCall(opm, args, /*baseQualified=*/false);
+            }
             subst_.unscopedWrite().llvmTypes       = std::move(savedOpSubst);
             subst_.unscopedWrite().semaTypes = std::move(savedOpSema);
             return result;
@@ -9964,8 +9971,9 @@ void Emitter::storePrimaryCtorPositionalArgs(
 // lowered the arguments; stating them once is what keeps the evaluator and the
 // skipper from disagreeing about which of them runs (§2.8.3 rule 4).
 Emitter::BaseClauseExplicitCtor Emitter::baseClauseExplicitCtor(
-        const sema::TypeSymbol* base,
-        const std::vector<ast::CallArgument>& args) {
+        const sema::TypeSymbol* cls, const sema::TypeSymbol* base,
+        const std::vector<ast::CallArgument>& args,
+        const TypeSubstitution::Bindings* inst) {
     BaseClauseExplicitCtor r;
     if (!base || args.empty()) return r;
     bool clauseAllPositional = true;
@@ -10002,15 +10010,11 @@ Emitter::BaseClauseExplicitCtor Emitter::baseClauseExplicitCtor(
             r.cs = pub->ctor;
     }
     if (!r.cs) return r;
-    auto it = ctorFns_.find(r.cs);
-    // Declaring an imported constructor on demand is idempotent and is what
-    // `emitImplicitBase` did at this point already; doing it here means both
-    // readers see the same answer on the FIRST query, not only after the
-    // emitter happened to have declared it for some other reason.
-    if (it == ctorFns_.end() && ctx_.isImported(base)) {
-        declareImportedCtor(r.cs);
-        it = ctorFns_.find(r.cs);
-    }
+    // The function a construction calls: of the base's instantiation for a
+    // generic base (§14.1), declared on demand for an imported constructor.
+    // Both readers get the same answer on the first query.
+    llvm::Function* callee =
+        ctorFnFor(r.cs, inst, cls, &r.instantiation);
     // fix #3777 (§22.8 step 1 / §22.10 / §22.5, v0.286): the callable test is
     // against the resolved constructor's FORMAL count, not the base clause's
     // ARGUMENT count. `ctorForArgs` admits an omitted §22.5-defaulted tail (fix
@@ -10056,7 +10060,7 @@ Emitter::BaseClauseExplicitCtor Emitter::baseClauseExplicitCtor(
     // formal, the same discipline `emitImplicitBase` applies before reading it
     // — a disagreement costs the fix, never a wrong-slot store.
     const std::size_t nFormals = sema::formalParamCount(*r.cs);
-    if (it == ctorFns_.end() || it->second->arg_size() != nFormals + 1)
+    if (!callee || callee->arg_size() != nFormals + 1)
         return r;  // resolved, but NOT callable: the caller still owes the args
     if (!clauseAllPositional && nFormals != args.size()) {
         const sema::SemaContext::InheritanceClauseCtorBinding* pub =
@@ -10064,7 +10068,7 @@ Emitter::BaseClauseExplicitCtor Emitter::baseClauseExplicitCtor(
         if (!pub || pub->ctor != r.cs || pub->paramToArg.size() != nFormals)
             return r;  // resolved, but NOT callable
     }
-    r.fn = it->second;
+    r.fn = callee;
     return r;
 }
 
@@ -10102,6 +10106,11 @@ void Emitter::prePopulateBasePositionalFields(
             const_cast<sema::FieldSymbol*>(
                 static_cast<const sema::FieldSymbol*>(m)));
     if (basePosFields.empty()) return;
+
+    // §14.1: the instantiation of the base that this class's base clause
+    // names. A generic base is laid out, and constructs itself, at it.
+    const std::optional<TypeSubstitution::Bindings> baseInst =
+        baseInstantiation(t, baseTs);
 
     // Determine the arg values to store into the base's positional fields.
     // We look for them from two sources:
@@ -10242,8 +10251,10 @@ void Emitter::prePopulateBasePositionalFields(
     const bool baseClauseHasArgs =
         t->kind == ast::TypeDeclKind::Class && baseArgs && !baseArgs->empty();
     const BaseClauseExplicitCtor baseClauseBce =
-        baseClauseHasArgs ? baseClauseExplicitCtor(baseTs, *baseArgs)
-                           : BaseClauseExplicitCtor{};
+        baseClauseHasArgs
+            ? baseClauseExplicitCtor(t, baseTs, *baseArgs,
+                                     baseInst ? &*baseInst : nullptr)
+            : BaseClauseExplicitCtor{};
     if (baseClauseHasArgs && baseClauseBce.fn) chainedPrimaryOwnsSlots = true;
     if (baseClauseHasArgs && !baseClauseBce.fn) {
         // fix #4491 (§22.5 / §22.8 step 0 / §22.10, v0.306): install the
@@ -10389,7 +10400,7 @@ void Emitter::prePopulateBasePositionalFields(
             // no such hole to cover: `ctorForArgs` is the SAME selector
             // `emitChainCall` uses for a positional chain, and `emitChainCall`
             // — unlike `emitImplicitBase` — has no callability precondition to
-            // fail; on a `ctorFns_` miss or a false `fillOmittedCtorArgs` it
+            // fail; on a missing function or a false `fillOmittedCtorSlots` it
             // abandons the call, which would leave these slots calloc-zero.
             // No program reaching that state was constructible: the target
             // here is a LOCAL constructor (`ctorChainsViaThis` needs an
@@ -10519,34 +10530,10 @@ void Emitter::prePopulateBasePositionalFields(
     // it tries to release a corrupted pointer. The subst must also be saved
     // and restored so callers above this site (e.g. the outer `lowerNew` that
     // lowered ctor args under the caller's subst) are unaffected.
-    auto savedBaseStSubst = subst_.llvmTypes();
-    auto savedBaseStSemaTy = subst_.semaTypes();
-    if (!baseTs->genericParams.empty()) {
-        // Find the base ref that pins `baseTs` to its concrete type args.
-        const sema::TypeRef* baseRef = nullptr;
-        for (std::size_t bi = 0; bi < t->baseTypes.size(); ++bi) {
-            if (t->baseTypes[bi] == baseTs) {
-                baseRef = (bi < t->baseTypeRefs.size())
-                              ? t->baseTypeRefs[bi] : nullptr;
-                break;
-            }
-        }
-        if (baseRef) {
-            // fix #3143: shared walk — same one the §14.1 classStruct path uses.
-            const std::vector<std::string_view> gpNames =
-                sema::genericParamNames(baseTs);
-            if (!gpNames.empty() &&
-                gpNames.size() == baseRef->genericArgs.size()) {
-                for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
-                    const sema::TypeRef* arg = baseRef->genericArgs[gi];
-                    if (!arg) continue;
-                    subst_.unscopedWrite().llvmTypes[gpNames[gi]] =
-                        lowerTypeRef(arg);
-                    subst_.unscopedWrite().semaTypes[gpNames[gi]] = arg;
-                }
-            }
-        }
-    }
+    // The bindings are those of the base's instantiation, never the base
+    // clause's arguments as written: an argument that names a parameter of
+    // this class (`C<T>: B<Two<T>>`) would be substituted a second time.
+    TypeSubstitution::Scope baseLayout(subst_, baseInst);
     llvm::StructType* baseSt = classStruct(baseTs);
     // The subst STAYS installed through the store loops and the recursion
     // below: `isTypeParamStringStorageMember(fs)` resolves the bare-`T` field
@@ -10709,6 +10696,11 @@ void Emitter::prePopulateBasePositionalFields(
         builder_.CreateStore(v, builder_.CreateStructGEP(baseSt, obj, idxIt->second));
     }
 
+    // A generic base at a settled instantiation stores its own base call's
+    // arguments in its own constructor (`emitConstructorBody`), in its own
+    // frame; this walk stops at it.
+    if (baseInst) return;
+
     if (baseArgVals.empty()) {
         // No base-call args determined — nothing more to pre-populate.
         // Still recurse in case the base's own base needs pre-population.
@@ -10738,10 +10730,6 @@ void Emitter::prePopulateBasePositionalFields(
         baseCs = ctorByArity(baseTs, baseArgVals.size(), nullptr);
     }
     prePopulateBasePositionalFields(baseTs, obj, baseArgVals, baseCs);
-    // fix #4981: restore the outer subst before returning (the recursive call
-    // installs its own).
-    subst_.unscopedWrite().llvmTypes = std::move(savedBaseStSubst);
-    subst_.unscopedWrite().semaTypes = std::move(savedBaseStSemaTy);
 }
 
 
@@ -14315,6 +14303,20 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     // so that field types are computed with the concrete type arguments.
     auto savedSubst = subst_.llvmTypes();  // save outer subst (nested generics)
     auto savedSemaTy = subst_.semaTypes();
+    // In the erased body of a generic template the template's own type
+    // parameters are unbound and read as the placeholder `int`. These are
+    // the active bindings with that reading spelled out; no value anywhere
+    // else.
+    const std::optional<TypeSubstitution::Bindings> erasedBindings = [&] {
+        std::vector<std::string_view> names(templateGenericParamNames_.begin(),
+                                            templateGenericParamNames_.end());
+        if (const sema::TypeSymbol* owner = thisReceiverOwner().type)
+            for (std::string_view n : sema::genericParamNames(owner))
+                names.push_back(n);
+        return subst_.withPlaceholders(
+            names, i32(), ctx_.primitiveTypeRef(sema::PrimitiveType::Int));
+    }();
+    const bool erasedFrame = erasedBindings.has_value();
     // fix #10135 (§15.4 / §14.1, v0.361): the CONSTRUCTED CLASS's own
     // type-argument bindings, kept for the constructor-ARGUMENT lowering.
     //
@@ -14361,6 +14363,31 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             body();
             calleeFormalSubstParams_ = savedParams;
             calleeFormalSemaSubst_ = std::move(savedSema);
+        };
+    // Each by-value argument of a constructor call at the type its formal
+    // has in `fnTy` (`ctorArgAtFormal`). The active bindings are the
+    // constructed type's, so a `T` formal is read at the instantiation
+    // (§14.1).
+    auto convertCtorArgs =
+        [&](const sema::ConstructorSymbol& ctor, llvm::FunctionType* fnTy,
+            std::vector<llvm::Value*>& args,
+            const std::vector<const ast::Expr*>& argExprs) {
+            for (std::size_t pi = 0;
+                 pi < ctor.params.size() && pi + 1 < args.size() &&
+                 pi + 1 < fnTy->getNumParams();
+                 ++pi) {
+                auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctor.params[pi]);
+                if (ps && isByRefMod(ps->modifier)) continue;
+                const sema::TypeRef* formal =
+                    ps ? (ps->declType ? ctx_.resolvedType(*ps->declType)
+                                       : ps->resolvedDeclType)
+                       : nullptr;
+                args[pi + 1] = ctorArgAtFormal(
+                    args[pi + 1], formal,
+                    fnTy->getParamType(static_cast<unsigned>(pi) + 1),
+                    pi < argExprs.size() ? argExprs[pi] : nullptr,
+                    erasedFrame);
+            }
         };
     // fix #10155 (§15.4 / §14.1, v0.361): the RECORD path's twin of the
     // #10135 class-constructor fix above. A record is built on a SEPARATE
@@ -14464,14 +14491,22 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             if (!allUnbound) {
                 std::unordered_map<std::string_view, llvm::Type*> newSubst;
                 std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
+                {
+                // §14.1: each argument is closed over the caller's bindings
+                // at every depth (`Two<T>` as well as `T`), because the
+                // instantiation's constructor is lowered where the caller's
+                // bindings are no longer active. In a template's erased body
+                // the caller's bindings are its placeholder reading.
+                TypeSubstitution::Scope callerReading(subst_, erasedBindings);
                 for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
                     llvm::Type* concrTy = lowerTypeRef(rt->genericArgs[gi]);
                     std::string_view pname = gpNames[gi];
                     newSubst[pname] = concrTy;
                     // Record the sema TypeRef for the concrete arg so the
                     // binary `=` handler can distinguish string vs. class ptr.
-                    // §14.1 (#766): resolve a bare-param arg through the outer subst.
-                    newSema[pname] = resolveTypeParamRef(rt->genericArgs[gi]);
+                    newSema[pname] = resolveTypeParamRef(types_->substitute(
+                        rt->genericArgs[gi], subst_.semaTypes()));
+                }
                 }
                 // fix #10135 (§15.4 / §14.1): the constructed class's own
                 // bindings, for the constructor-argument lowering (see the
@@ -14540,6 +14575,16 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     // without threading a most-derived receiver through the recursion.
     // A no-op for a non-generic `t`, a `t` with no generic ancestor, and a
     // `class D<T> : B<T>` whose base already shares the name.
+    // §14.1: the instantiation of a generic `t` that is constructed here.
+    // Its constructors are compiled functions of that instantiation
+    // (`ctorFnFor`); none of their code is lowered in this frame.
+    const std::optional<TypeSubstitution::Bindings> newInst =
+        ctorClassSemaSubst.empty() ? std::nullopt : subst_.instantiationOf(t);
+    const TypeSubstitution::Bindings* newInstPtr = newInst ? &*newInst : nullptr;
+    // Whether the constructor called below stores its own base call's
+    // arguments (`ctorFnFor`): the constructor of an instantiation does,
+    // and so do an instantiation's primary and implicit constructors.
+    bool calleeStoresBaseArgs = newInst.has_value();
     mergeAncestorGenericSubst(t);
 
     llvm::StructType* st = classStruct(t);
@@ -14651,8 +14696,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     //     every field initializer — §22.8's "field initializers run exactly once
     //     per instance construction".
     //   - `ctorForArgs(t, ne.args) == nullptr`: an explicit constructor that DID
-    //     match runs steps 1+2 inside its own compiled body (locally via
-    //     `inlineCtorBody`, cross-module via `bz$<Type>$ctor`), so this is the
+    //     match runs steps 1+2 inside its own compiled body (locally its
+    //     compiled constructor, cross-module `bz$<Type>$ctor`), so this is the
     //     same once-only guard from the other side.
     const bool directPrimaryNew =
         t->kind == ast::TypeDeclKind::Class && t->hasPositionalFields &&
@@ -14947,10 +14992,12 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             // `carryCalleeUnitSubst`. Restored with the rest below.
             carryCalleeUnitSubst(ctorArgSemaSave);
             if (sema::ConstructorSymbol* earlyCs = ctorForArgs(t, ne.args)) {
-                auto earlyIt = ctorFns_.find(earlyCs);
+                llvm::Function* earlyFn =
+                    ctorFnFor(earlyCs, newInstPtr, /*from=*/nullptr,
+                              &calleeStoresBaseArgs);
                 auto* earlyCd =
                     dynamic_cast<const ast::ConstructorDecl*>(earlyCs->decl);
-                if (earlyIt != ctorFns_.end() && earlyCd) {
+                if (earlyFn && earlyCd) {
                     std::vector<llvm::Value*> eArgs;
                     eArgs.push_back(obj);
                     // Collect arg exprs for +1-string-release bookkeeping later.
@@ -15001,7 +15048,9 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         ok = buildOrderedArgs(earlyCd->params, ne.args, eArgs,
                                               &eArgExprs,
                                               /*nullTransferredOwned=*/true,
-                                              &accessorRefArgs, earlyCs);
+                                              &accessorRefArgs, earlyCs,
+                                              /*declarer=*/
+                                              ctx_.isImported(t) ? nullptr : t);
                     });
                     currentCallee_ = savedCtorCallee;
                     // fix #4945 (§14.1 / §7.10, v0.307): restore bare-`T`
@@ -15015,7 +15064,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         prebuiltCtorArgs  = std::move(eArgs);
                         prebuiltCtorExprs = std::move(eArgExprs);
                         prebuiltCtorCs    = earlyCs;
-                        prebuiltCtorFn    = earlyIt->second;
+                        prebuiltCtorFn    = earlyFn;
                         // fix #2319: forward the §22.3 bracket records so the
                         // ctor-call section can flush the setter after the body
                         // runs. The prebuilt args are reused verbatim below
@@ -15046,7 +15095,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         // `class A(p: int)` + `class B(n: int, s: string): A(n)`
                         // + `constructor(v: int) this(v, "conv");` printed
                         // `8 / conv / 0` instead of `8 / conv / 8`.
-                        if (!boundCtorChainsThis)
+                        //
+                        // The constructor of a generic instantiation does
+                        // this itself, in its own frame (§14.1).
+                        if (!boundCtorChainsThis && !calleeStoresBaseArgs)
                             prePopulateBasePositionalFields(
                                 t, obj, paramVals, earlyCs,
                                 /*ctorArgsByRefAbi=*/true);
@@ -15057,7 +15109,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     }
                 }
             }
-            if (prebuiltCtorArgs.empty() && !boundCtorChainsThis) {
+            if (prebuiltCtorArgs.empty() && !boundCtorChainsThis &&
+                !calleeStoresBaseArgs) {
                 // No explicit ctor (primary-ctor class with primaryBaseCtorArgs
                 // or no chain at all): still pre-populate from primaryBaseCtorArgs.
                 // (a): primaryBaseCtorArgs expressions reference primary-ctor
@@ -15149,7 +15202,9 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 builtArgs = buildOrderedArgs(cd->params, ne.args, args,
                                               &ctorArgExprs,
                                               /*nullTransferredOwned=*/true,
-                                              &accessorRefArgs, cs);
+                                              &accessorRefArgs, cs,
+                                              /*declarer=*/
+                                              ctx_.isImported(t) ? nullptr : t);
             });
             // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
             restoreCtorBareTParamCarriers(cd->params, bareTBase, args,
@@ -15158,42 +15213,15 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             subst_.unscopedWrite().llvmTypes = std::move(ctorArgSubst);
             subst_.unscopedWrite().semaTypes = std::move(ctorArgSemaTy);
             if (builtArgs && args.size() == cs->params.size() + 1) {
-                llvm::Value* savedThis = currentThis_;
-                auto savedLocals = locals_;
-                auto savedParams = paramSlots_;
-                auto savedRefParams = refParams_;  // fix #2283
-                llvm::BasicBlock* savedUnwindTarget = unwindTarget_;
-                std::size_t savedUnwindDepth = unwindScopeDepth_;
-                currentThis_ = obj;
-                locals_.clear();
-                paramSlots_.clear();
-                // Bind ctor params to the lowered arg values.
-                // fix #2283 / §22.3: a `ref`/`out` param's arg is the caller's
-                // storage ADDRESS (alias path via lvalueAddr) or the §22.3
-                // copy-in slot (bracket path) — register it in refParams_ so
-                // the inlined body's reads/writes dereference through it,
-                // exactly as bindParameters does for a compiled ctor's ref
-                // param. Binding it in paramSlots_ instead left the body
-                // loading the pointer itself (`add ptr, i32` — malformed IR).
-                for (std::size_t pi = 0; pi < cs->params.size(); ++pi) {
-                    auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                        cs->params[pi]);
-                    if (ps && isByRefMod(ps->modifier)) {
-                        llvm::Type* elemTy =
-                            ps->declType ? lowerType(ps->declType) : i32();
-                        refParams_[cs->params[pi]] = {args[pi + 1], elemTy};
-                    } else {
-                        // fix #9659: record the inlined body's binding.
-                        bindInlinedParam(cs->params[pi], args[pi + 1]);
-                    }
-                }
-                inlineCtorBody(cs, obj);
-                unwindTarget_ = savedUnwindTarget;
-                unwindScopeDepth_ = savedUnwindDepth;
-                currentThis_ = savedThis;
-                locals_ = std::move(savedLocals);
-                paramSlots_ = std::move(savedParams);
-                refParams_ = std::move(savedRefParams);
+                // The constructor of this instantiation, compiled in this
+                // module from the body that crossed the module boundary
+                // (§14.1, §2.5).
+                llvm::Function* ctorFn =
+                    ctorFnFor(cs, newInstPtr, /*from=*/nullptr, nullptr);
+                convertCtorArgs(*cs, ctorFn->getFunctionType(), args,
+                                ctorArgExprs);
+                builder_.CreateCall(ctorFn, args);
+                emitNewPendingCheck(obj);
                 // fix #2319 / §22.3: flush the copy-OUT half of every
                 // accessor-mediated `ref`/`out` argument. The body has now
                 // written the slot's final value (or thrown — `!diverged_`
@@ -15915,9 +15943,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // fix #5342 (a) (§4.6 / §28.9 "Fresh-class disposal" /
                 // §23.2 "Deferred visibility" / §14.1 "Owner substitution" /
                 // §2.5 "Library import", v0.313): the #429 ARGUMENT-PASS
-                // release, which BOTH in-module ctor sites already run
-                // (the `inlineCtorBody` arm at :8899 and the
-                // `ctorFns_`-declared call arm at :10094) and which
+                // release, which the in-module constructor call already runs
+                // and which
                 // `lowerCall` runs for an imported METHOD
                 // (LlvmBackend_Calls2.cpp:13943). This hand-rolled imported
                 // path is the missing twin: it evaluated every argument by
@@ -16289,9 +16316,10 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     // and field stores use the correct concrete types. This avoids the
     // ABI mismatch that results from calling a T→i32 ctor with f64 args.
     if (sema::ConstructorSymbol* cs = ctorForArgs(t, ne.args)) {
-        auto it = ctorFns_.find(cs);
+        llvm::Function* ctorFn =
+            ctorFnFor(cs, newInstPtr, /*from=*/nullptr, nullptr);
         auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
-        if (it != ctorFns_.end() && cd) {
+        if (ctorFn && cd) {
             std::vector<llvm::Value*> args;
             std::vector<const ast::Expr*> ctorArgExprs;
             bool builtArgs = false;
@@ -16305,7 +16333,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             // §11.1 / #873: reuse pre-evaluated ctor args from the
             // prePopulateBasePositionalFields step above (to avoid
             // double-evaluating side-effecting arg expressions).
-            if (cs == prebuiltCtorCs && it->second == prebuiltCtorFn &&
+            if (cs == prebuiltCtorCs && ctorFn == prebuiltCtorFn &&
                 !prebuiltCtorArgs.empty()) {
                 args        = std::move(prebuiltCtorArgs);
                 ctorArgExprs = std::move(prebuiltCtorExprs);
@@ -16370,7 +16398,9 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 builtArgs = buildOrderedArgs(cd->params, ne.args, args,
                                               &ctorArgExprs,
                                               /*nullTransferredOwned=*/true,
-                                              &accessorRefArgs, cs);
+                                              &accessorRefArgs, cs,
+                                              /*declarer=*/
+                                              ctx_.isImported(t) ? nullptr : t);
             });
             currentCallee_ = savedCtorCallee;
             // fix #4945 (§14.1 / §7.10, v0.307): see restoreCtorBareTParamCarriers.
@@ -16381,19 +16411,21 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             subst_.unscopedWrite().semaTypes = std::move(ctorArgSemaTy);
             }
             if (builtArgs &&
-                args.size() == it->second->arg_size()) {
-                // Check for type mismatch (generic substitution active).
-                bool typesMismatch = false;
-                auto* callFnTy = it->second->getFunctionType();
-                for (std::size_t ai = 0; ai < args.size(); ++ai)
-                    if (args[ai]->getType() != callFnTy->getParamType(ai))
-                        { typesMismatch = true; break; }
-                // CG-generic: even when all LLVM types match (e.g. ptr == ptr
-                // for function-typed fields), the struct layout may differ
-                // between the non-spec and spec versions.  Always inline
-                // constructors for generic classes when a substitution is
-                // active so GEPs use the spec struct layout.
-                bool needsInlineForLayout = !subst_.llvmTypes().empty();
+                args.size() == ctorFn->arg_size()) {
+                auto* callFnTy = ctorFn->getFunctionType();
+                auto typesMismatch = [&] {
+                    for (std::size_t ai = 0; ai < args.size(); ++ai)
+                        if (args[ai]->getType() != callFnTy->getParamType(ai))
+                            return true;
+                    return false;
+                };
+                // §5.1 / §7: an argument whose lowered type is not the
+                // formal's is converted to it: a payload into a nullable
+                // value formal, a number into a wider one. The formals of a
+                // generic instantiation's constructor are the
+                // instantiation's (§14.1), so this is where a `T` formal
+                // meets its argument.
+                convertCtorArgs(*cs, callFnTy, args, ctorArgExprs);
 
                 // fix #2305 / §28.14 / §27.5 / §28.9: same call-bounded
                 // closure ARGUMENT-PASS release as lowerCall's, transplanted
@@ -16404,7 +16436,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // `args[1..]` (args[0]=obj). Exclude the receiver and
                 // excluded-`out` slots via the parallel size check.
                 std::vector<llvm::Value*> ctorClosureArgs;
-                if (!diverged_ && !needsInlineForLayout) {
+                if (!diverged_) {
                     for (std::size_t pi = 0; pi < cd->params.size(); ++pi) {
                         const ast::Param& p = cd->params[pi];
                         if (!p.modifier.empty()) continue;
@@ -16444,24 +16476,15 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // instance); the helper wants both indexed with the receiver in
                 // place, so splice a leading nullptr through.
                 //
-                // fix-forward #5262-ff: the pin is HOISTED ABOVE the
-                // call/inline branch, so it covers BOTH arms. #5262 emitted it
-                // only inside the `!needsInlineForLayout` arm, and that left the
-                // INLINE arm (a generic class with an ACTIVE substitution, where
-                // `needsInlineForLayout = !subst_.llvmTypes().empty()` routes
-                // the body to `inlineCtorBody` in the CALLER's frame) a live
-                // use-after- free: with the body inlined there is no call edge
-                // to hang the pin off, but the hazard is IDENTICAL — the
-                // inlined body still stores over the aliased field twice, and
-                // the borrowed parameter (which owns no +1 of its own) is freed
-                // by the second store's release-old. MEASURED (v1 review,
+                // fix-forward #5262-ff: the pin covers the constructor of a
+                // generic instantiation as well: its body stores over the
+                // aliased field twice like any other, and the borrowed
+                // parameter (which owns no +1 of its own) would be freed by
+                // the second store's release-old. MEASURED (v1 review,
                 // r23-c28 d68dab26): `new Box<string>(h, h._v, "q" + i)`, 200
                 // iterations, SEGV on unknown address 0x10 in
                 // `bz_string_to_utf8z` (bezel_runtime_strings.cpp:1250), frame
-                // #1 `main`, printing only `a1` before dying. The
-                // `isStringPinFormalType` test is unchanged — only the CALL
-                // SITE differs (a call edge vs an inlined body), and the retain
-                // must span the body either way.
+                // #1 `main`, printing only `a1` before dying.
                 std::vector<const ast::Expr*> ctorArgExprsAligned;
                 ctorArgExprsAligned.reserve(args.size());
                 ctorArgExprsAligned.push_back(nullptr);  // args[0] = obj
@@ -16506,9 +16529,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // once.
                 //
                 // EXACTLY-ONCE. The cleanup block's only predecessors are the
-                // unwind edges emitted while it is installed (the call arm's
-                // `emitNewPendingCheck` edge, the inline arm's
-                // `inlineCtorBody` edges); each of them branches away from
+                // unwind edges emitted while it is installed (the call's
+                // `emitNewPendingCheck` edge); each of them branches away from
                 // the construction for good and never rejoins the
                 // normal-edge continuation, so the producer's reference is
                 // dropped on the unwind edge OR after the body on the normal
@@ -16556,7 +16578,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         return cleanupBB;
                     };
 
-                if (!typesMismatch && !needsInlineForLayout) {
+                if (!typesMismatch()) {
                     // fix #2305: install the unwind-edge cleanup so a
                     // propagating constructor (the ctor body throws, or its
                     // argument-eval threw and the new-arg-unwind cleanup
@@ -16566,7 +16588,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     llvm::BasicBlock* savedClArgUnwind = unwindTarget_;
                     if (!ctorClosureArgs.empty() && !protoUniformFn())
                         unwindTarget_ = closureArgUnwindCleanup(ctorClosureArgs);
-                    builder_.CreateCall(it->second, args);
+                    builder_.CreateCall(ctorFn, args);
                     unwindTarget_ = savedClArgUnwind;
                     // fix-forward #5262-ff (§4.6 / §28.3 "Exception-path
                     // discharge" / §28.9, v0.313): the SAME treatment for the
@@ -16641,211 +16663,15 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // shape and the ctor-throw gap is a known follow-up).
                     emitInvariantCheck(obj, rt->declaration,
                                         /*disposeAndFreeOnThrow=*/true);
-                } else {
-                    // Inline the constructor body with the generic
-                    // substitution so field stores use concrete types.
-                    //
-                    // §22.9 / §28.3 (FINDING [4]): the body is inlined into THIS
-                    // frame, so its exception edges route to this function's
-                    // unwind chain — not a dedicated ctor cleanup block.
-                    // inlineCtorBody builds that cleanup block (assigned owned
-                    // fields + base subobject + free, continuing to the
-                    // ENCLOSING unwind), runs the leading `base(...)`/`this(...)`
-                    // chain (§12 — recursively inlining a generic base ctor so
-                    // its field stores use the specialized layout, issue #585),
-                    // then lowers the remaining body. Without running the chain,
-                    // a generic base's inherited fields stayed calloc-zeroed
-                    // (the base ctor never ran), so a `protected` base field read
-                    // 0 in/through the derived class (#585).
-                    llvm::Value* savedThis = currentThis_;
-                    auto savedLocals = locals_;
-                    auto savedParams = paramSlots_;
-                    auto savedRefParams = refParams_;  // fix #2283
-                    llvm::BasicBlock* savedUnwindTarget = unwindTarget_;
-                    std::size_t savedUnwindDepth = unwindScopeDepth_;
-                    currentThis_ = obj;
-                    locals_.clear();
-                    paramSlots_.clear();
-                    // Bind constructor params to the concrete arg values.
-                    // fix #2283 / §22.3: a `ref`/`out` param's arg is the
-                    // caller's storage ADDRESS (alias) or the §22.3 copy-in
-                    // slot (bracket) — register it in refParams_ so the inlined
-                    // body dereferences through it, as bindParameters does for
-                    // a compiled ctor's ref param. paramSlots_ binding left the
-                    // body loading the pointer (`add ptr, i32` — malformed IR).
-                    for (std::size_t pi = 0; pi < cs->params.size(); ++pi) {
-                        auto* ps = dynamic_cast<sema::ParameterSymbol*>(
-                            cs->params[pi]);
-                        if (ps && isByRefMod(ps->modifier)) {
-                            llvm::Type* elemTy =
-                                ps->declType ? lowerType(ps->declType) : i32();
-                            refParams_[cs->params[pi]] = {args[pi + 1], elemTy};
-                        } else {
-                            // fix #5089 (§5.1 "Nullable conversions" / §14.1
-                            // "Generic declarations" / §22.7 "Constructors",
-                            // v0.307): the constructor-formal sibling of
-                            // #5046's generic-METHOD-formal fix. `new
-                            // Box<double>(a)` with `a: int?` and
-                            // `constructor(x: T?)` bound `x` (T -> double at
-                            // this instantiation) — `args[pi + 1]` arrives as
-                            // the CALLER's own `int?` tagged `{i8, i32}`
-                            // struct, not the `{i8, double}` the specialized
-                            // body's field stores / reads expect, and
-                            // `buildOrderedArgs`'s own per-arg nullable-wrap
-                            // (fix #4967) cannot catch this: it resolves the
-                            // formal under the ENCLOSING (caller) generic
-                            // substitution active at that call (see the
-                            // `subst_.llvmTypes() = savedSubst` bracket around
-                            // it above), where a bare `T?` formal does not yet
-                            // resolve to a concrete nullable value type. This
-                            // loop runs AFTER `subst_.llvmTypes()` is restored
-                            // to THIS type's own substitution (`ctorArgSubst`,
-                            // T -> double here), the same context
-                            // `emitInlineGenericMethod`'s twin binding uses,
-                            // so `wrapArgForNullableValueFormal`'s case
-                            // (B)/(C) resolution (`nullableTypeParamConcrete`
-                            // / `resolveTypeParamRef`, both reading the ACTIVE
-                            // `subst_.semaTypes()`) now sees the concrete
-                            // `double?` formal and lifts the payload
-                            // (`liftNullableValueToSlot`). `null` stays `null`.
-                            // `srcUnsigned` is threaded from `ctorArgExprs`
-                            // (parallel to `args[1..]`, see the comment where
-                            // it is built above) so an unsigned source (e.g.
-                            // `uint?`) zero-extends rather than sign-extends,
-                            // mirroring #5046's review correction.
-                            const sema::TypeRef* formal =
-                                ps ? (ps->declType
-                                          ? ctx_.resolvedType(*ps->declType)
-                                          : ps->resolvedDeclType)
-                                   : nullptr;
-                            bool argUns = pi < ctorArgExprs.size() &&
-                                          ctorArgExprs[pi] &&
-                                          isUnsignedTargetExpr(
-                                              *ctorArgExprs[pi]);
-                            llvm::Value* argVal = wrapArgForNullableValueFormal(
-                                args[pi + 1], formal, argUns);
-                            // fix #4823 (§5.1 "Implicit numeric conversions",
-                            // v0.307): `wrapArgForNullableValueFormal` only
-                            // handles a NULLABLE-value formal, so a plain
-                            // (non-`?`) numeric formal fell through
-                            // unwidened — a non-constant `int` argument at a
-                            // `double` ctor parameter bound the inlined
-                            // body's alloca at the ARGUMENT's own i32 width
-                            // while the body's uses of the formal (e.g.
-                            // `$"F{v}"`) expect double, so the inlined body
-                            // emitted a mismatched call parameter and
-                            // `verifyModule` rejected the module ("Call
-                            // parameter type does not match function
-                            // signature!"). #4046 covered only an int
-                            // LITERAL argument (constant-folded before this
-                            // point). Reuse `coerceExprValueToSlot` — the
-                            // same widening an ordinary compiled method-call
-                            // argument gets (LlvmBackend_Layout.cpp) —
-                            // rather than new logic; it is a no-op for a
-                            // non-numeric / already-matching value.
-                            if (formal) {
-                                llvm::Type* declLTy = lowerTypeRef(formal);
-                                if (declLTy && argVal->getType() != declLTy)
-                                    argVal = coerceExprValueToSlot(
-                                        argVal, declLTy,
-                                        pi < ctorArgExprs.size()
-                                            ? ctorArgExprs[pi]
-                                            : nullptr,
-                                        argUns);
-                            }
-                            // fix #9659: record the inlined body's binding.
-                            bindInlinedParam(cs->params[pi], argVal);
-                        }
-                    }
-                    // fix-forward #5262-ff (§4.6 / §28.3 "Exception-path
-                    // discharge" / §28.9, v0.313): the inline arm's EXCEPTION
-                    // edge. `inlineCtorBody` installs its own `unwindTarget_`
-                    // (the §22.9 ctor.inline.cleanup block, which disposes the
-                    // assigned owned fields + base subobject, frees `obj`, and
-                    // branches to the ENCLOSING unwind). Installing the pin
-                    // cleanup first means the inlined body's throw edges reach
-                    // it before the instance cleanup — the same order as the
-                    // call arm's chained cleanups. `savedUnwindTarget` was
-                    // captured even earlier, so the restore below leaves the
-                    // enclosing frame's target untouched.
-                    llvm::BasicBlock* savedInlinePinUnwind = unwindTarget_;
-                    if (!ctorStringPins.empty())
-                        unwindTarget_ = stringPinArgUnwindCleanup(ctorStringPins);
-                    // fix #9992 (§28.3 *Exception-path discharge* / §28.9,
-                    // v0.361): the same producer cleanup as the call arm
-                    // above. `inlineCtorBody` captures `unwindBB()` for its
-                    // own §22.9 instance-cleanup block AFTER the leading
-                    // chain call, so BOTH the chain call's throw edge and the
-                    // body's throw edge reach this cleanup first — the
-                    // producer's reference is dropped before the instance
-                    // block is reclaimed, and before the pins are dropped.
-                    if (!ctorProducerTemps.empty())
-                        unwindTarget_ =
-                            makeCtorProducerUnwindCleanup(ctorProducerTemps);
-                    inlineCtorBody(cs, obj);
-                    unwindTarget_ = savedInlinePinUnwind;
-                    unwindTarget_ = savedUnwindTarget;
-                    unwindScopeDepth_ = savedUnwindDepth;
-                    currentThis_ = savedThis;
-                    locals_ = std::move(savedLocals);
-                    paramSlots_ = std::move(savedParams);
-                    refParams_ = std::move(savedRefParams);
-                    // fix-forward #5262-ff (§4.6 / §28.9, v0.313): the inline
-                    // arm's NORMAL-edge release of the hoisted
-                    // `ctorStringPins`, exactly as the call arm releases the
-                    // same vector below its own `emitNewPendingCheck`. The
-                    // inlined body ran in THIS frame, so the borrow it held
-                    // ends here; `diverged_` means the body branched to the
-                    // unwind chain and this edge is unreachable (the
-                    // exception-edge half is fix-forward #5262-ff's third
-                    // change, installed around `inlineCtorBody` itself — this
-                    // block is the normal-return twin and the two are mutually
-                    // exclusive by construction).
-                    if (!diverged_) {
-                        releaseBorrowedStringArgPins(ctorStringPins);
-                    }
-                    // fix #6204 (§22.16, v0.338): construction exit on the
-                    // INLINE arm — the `new` site of a CONSTRUCTED GENERIC
-                    // class.
-                    //
-                    // §22.16, "The instrumentation set" (v0.338):
-                    //
-                    //   "- **Construction exit**: the normal completion of the
-                    //      **most-derived constructor** of a construction, of
-                    //      any visibility, after its body and its `ensures`
-                    //      clauses."
-                    //
-                    // The call arm above already emits this check, but
-                    // `needsInlineForLayout = !subst_.llvmTypes().empty()`
-                    // (LlvmBackend_Exprs2.cpp:10193) routes EVERY constructed
-                    // generic down the `inlineCtorBody` arm instead, and that
-                    // arm had no check at all — so §22.16's construction-exit
-                    // row was silently absent for every generic construction.
-                    // MEASURED on this HEAD before the fix: `class D<T>` with
-                    // `invariant(_x >= 0)` and a one-argument constructor,
-                    // `new D<int>(0 - 1)` inside a
-                    // `try`/`catch ContractViolationException`, completed
-                    // normally where §22.16 requires the exception.
-                    //
-                    // The generic substitution is STILL ACTIVE here — it is
-                    // restored only at the function's single exit
-                    // (`subst_ = std::move(savedSubst)`, ~10685) — so
-                    // the clause's `T`-typed reads lower against the same
-                    // substituted layout `inlineCtorBody` just wrote, exactly
-                    // as the setter arm's `invCls4614` check
-                    // (LlvmBackend_Assign.cpp) already relies on.
-                    //
-                    // `diverged_` is the "normal completion" test, mirroring the
-                    // call arm's `emitNewPendingCheck` branch: an inlined
-                    // constructor that throws routes here through the enclosing
-                    // unwind chain, and §22.16 says a throw exits check nothing.
-                    // `disposeAndFreeOnThrow = true` is the same flag the call
-                    // arm passes — at construction exit `obj` IS the allocation
-                    // the `new` site owns, so §22.9's unwind shape is
-                    // Dispose + free before the exception propagates.
-                    if (!diverged_)
-                        emitInvariantCheck(obj, rt->declaration,
-                                           /*disposeAndFreeOnThrow=*/true);
+                } else if (!ctx_.diagnostics().hasErrors()) {
+                    // No constructor body is lowered at a `new` in the
+                    // place of a call that cannot be made.
+                    ctx_.diagnostics().report(
+                        Severity::Error, ne.span.begin,
+                        "internal: cannot lower this `new` — a constructor "
+                        "argument could not be converted to the type of its "
+                        "parameter, so the constructor would not run (§22.5, "
+                        "§22.6, #3524)");
                 }
                 // fix #2319 / §22.3: flush the copy-OUT half of every
                 // accessor-mediated `ref`/`out` argument. Skipped on the
@@ -16917,6 +16743,13 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         // primary-ctor parameter (a captured positional field) resolves via
         // implicitFieldAddr against the NEW object, not the enclosing method's
         // `this` (which was restored after the vtable install above).
+        //
+        // §14.1: for a generic instantiation those two steps are a compiled
+        // function of the instantiation, the same one a derived class's
+        // construction calls. Nothing of them is lowered in this frame.
+        if (newInst) {
+            builder_.CreateCall(instCtorFnFor(nullptr, t, *newInst), {obj});
+        } else {
         llvm::Value* savedThisNoCtor = currentThis_;
         currentThis_ = obj;
         // fix #2860 (§2.8.2, v0.240): locate emitOwnFieldInit's "this imported
@@ -16930,7 +16763,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         // §22.7 step 2 (#1291): a throwing OWN field initializer must dispose the
         // earlier owned fields (whose initializers completed, in reverse
         // declaration order) and the base subobject, then reclaim the instance
-        // block — mirroring inlineCtorBody's cleanup for the explicit-ctor case.
+        // block — mirroring a compiled constructor's cleanup.
         // Without this the no-explicit-ctor path leaked the earlier owned fields:
         // emitNewPendingCheck below reclaims only the instance BLOCK, not its
         // owned field objects. The cleanup routes a throwing field init through
@@ -16959,6 +16792,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             unwindScopeDepth_ = savedDepth;
         }
         currentThis_ = savedThisNoCtor;
+        }
         // §22.9 / §28.3 (FINDING [4]): the implicit base ctor may throw; the
         // base ctor's own cleanup disposed the base subobject without freeing
         // `this`, so reclaim the instance block here on the throw edge.

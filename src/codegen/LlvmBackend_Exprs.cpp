@@ -8908,6 +8908,19 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     subst_.unscopedWrite().semaTypes =
                                         std::move(ncSema);
                                 }
+                            } else if (!ncPropSym->parent->genericParams.empty()) {
+                                // fix #3524 (§7.5 / §14.1 / §22.12, v0.376):
+                                // a receiver of a class DERIVED from the
+                                // generic class that declares the property
+                                // names the instantiation through its base
+                                // clauses, as the `.` spelling reads it
+                                // (`memberOwnerInstantiation`). Without it
+                                // the getter ran as the erased template.
+                                if (std::optional<TypeSubstitution::Bindings>
+                                        ownerInst = memberOwnerInstantiation(
+                                            *nm, ncPropSym->parent))
+                                    subst_.unscopedWrite() =
+                                        std::move(*ownerInst);
                             }
                         }
                         llvm::Value* ncSavedThis = currentThis_;
@@ -13416,6 +13429,21 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 if (!ps->isIndexer && !declaredFunc) {
                     llvm::Value* recv =
                         (ma && ma->target) ? lowerExpr(*ma->target) : currentThis_;
+                    // fix #3524 (§27.6 / §14.1 / §22.12, v0.376): a bare
+                    // name, and a static property through a class's NAME
+                    // (`D.P`, `class D: G<long>`), have no receiver type
+                    // for `makePropertyThunk` to read the declaring class's
+                    // instantiation from, so the getter would run as the
+                    // erased template. The reference names the member at the
+                    // instantiation every other access through that name
+                    // takes (`memberOwnerInstantiation`).
+                    std::optional<TypeSubstitution::Bindings> ownerInst;
+                    if (ps->parent &&
+                        (!ma || !ma->target ||
+                         (!ctx_.exprType(*ma->target) &&
+                          !isThisOrBaseExpr(*ma->target))))
+                        ownerInst = memberOwnerInstantiation(e, ps->parent);
+                    TypeSubstitution::Scope ownerScope(subst_, ownerInst);
                     if (llvm::Value* th = makePropertyThunk(ps, recv, ma))
                         return th;
                 }
@@ -13452,7 +13480,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     staticRaw = callComputedGetterFn(propSym, nullptr, ma);
                     emitPendingCheck();  // §31.1/§31.2 (FINDING [4])
                 } else {
-                    ComputedGetterInlineScope inlineScope(*this, propSym);
+                    // fix #3524 (§22.12 / §14.1, v0.376): the getter's body
+                    // is the declaring type's code, at the instantiation the
+                    // qualifier names (`G<long>.P`, `D.P` through the base
+                    // clauses): `memberOwnerInstantiation`, the reading
+                    // every static access takes.
+                    const std::optional<TypeSubstitution::Bindings> ownerInst =
+                        memberOwnerInstantiation(*ma, propSym->parent);
+                    TypeSubstitution::Scope ownerScope(subst_, ownerInst);
+                    ComputedGetterInlineScope inlineScope(
+                        *this, propSym, /*selfReceiver=*/false,
+                        /*receiverSubstInstalled=*/ownerInst.has_value());
                     staticRaw = lowerExpr(*getter);
                 }
                 // §23.2/§23.3 (#1168): wrap a bare-inner `T` body result to the
@@ -13911,9 +13949,19 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // SEAM-DEBT: #9224 AST-gated read of the static property's decl: null for an imported property, so the arm declines; drain onto a sema accessor
                     dynamic_cast<const ast::PropertyDecl*>(statPs->decl);
                 if (!statPd) return nullptr;
-                llvm::Function* getterFn = ensurePropertyBlockGetter(
-                    statPd, acc, /*ps=*/statPs, /*psKey=*/statPs,
-                    /*mintReaderRef=*/true);
+                llvm::Function* getterFn = nullptr;
+                {
+                    // fix #3524 (§22.12 / §14.1, v0.376): the getter of the
+                    // instantiation the qualifier names
+                    // (`memberOwnerInstantiation`); the memo is keyed on the
+                    // owner's instantiation (#5315).
+                    TypeSubstitution::Scope ownerScope(
+                        subst_,
+                        memberOwnerInstantiation(*ma, statPs->parent));
+                    getterFn = ensurePropertyBlockGetter(
+                        statPd, acc, /*ps=*/statPs, /*psKey=*/statPs,
+                        /*mintReaderRef=*/true);
+                }
                 if (!getterFn) return nullptr;
                 llvm::Value* res = builder_.CreateCall(
                     getterFn->getFunctionType(), getterFn, {});
@@ -16883,12 +16931,56 @@ llvm::Value* Emitter::lowerNullSafeRecordEquality(const ast::BinaryExpr& bin,
 }
 
 
-unsigned Emitter::fitUserOperatorArgs(
+std::optional<TypeSubstitution::Bindings> Emitter::derivedOperandInstantiation(
+        const sema::MethodSymbol* opm,
+        const std::vector<const sema::TypeRef*>& argTys) {
+    // fix #3524 (§25.1 / §14.1 / §22.12, v0.376): an operator that a GENERIC
+    // class declares, applied to an operand of a class DERIVED from it
+    // (`p + q` with `p, q: D`, `class D: G<long>`), is `G<long>`'s
+    // operator: the base clauses of the operand's class name the
+    // instantiation (§14.1), and its body reads that instantiation's static
+    // state (§22.12). No operand is of the generic class itself there, so no
+    // caller installs its type arguments, and the call would run the erased
+    // template body. The answer is for the caller to scope around the call.
+    if (!opm->parent || opm->parent->kind != ast::TypeDeclKind::Class ||
+        opm->parent->genericParams.empty())
+        return std::nullopt;
+    // `this` has no recorded type (`thisReceiverTypeRef`): it is asked last,
+    // after the operands that have one.
+    std::vector<const sema::TypeRef*> operandTys = argTys;
+    if (std::find(argTys.begin(), argTys.end(), nullptr) != argTys.end())
+        operandTys.push_back(thisReceiverTypeRef(nullptr));
+    for (const sema::TypeRef* t : operandTys) {
+        if (!t || t->kind != sema::TypeRef::Kind::Named || !t->declaration ||
+            t->declaration == opm->parent ||
+            t->declaration->kind != ast::TypeDeclKind::Class)
+            continue;
+        TypeSubstitution::Bindings inst;
+        if (!chainBuiltAtInstantiation(t, opm->parent) ||
+            !computeAncestorGenericSubst(t, opm->parent, inst.llvmTypes,
+                                         inst.semaTypes))
+            continue;
+        bool closed = true;
+        for (const sema::Symbol* gp : opm->parent->genericParams) {
+            auto llvmIt = inst.llvmTypes.find(gp->name);
+            auto semaIt = inst.semaTypes.find(gp->name);
+            if (llvmIt == inst.llvmTypes.end() || !llvmIt->second ||
+                semaIt == inst.semaTypes.end() || !semaIt->second ||
+                isUnboundTemplateArg(semaIt->second))
+                closed = false;
+        }
+        if (closed) return inst;
+    }
+    return std::nullopt;
+}
+
+std::optional<TypeSubstitution::Bindings> Emitter::fitUserOperatorArgs(
         const sema::MethodSymbol* opm, std::vector<llvm::Value*>& args,
         const std::vector<const sema::TypeRef*>& argTys, bool unwrap,
-        const std::vector<const ast::Expr*>& argExprs) {
-    unsigned wrapped = 0;
-    if (!opm) return wrapped;
+        const std::vector<const ast::Expr*>& argExprs, unsigned* wrapped) {
+    if (!opm) return std::nullopt;
+    const std::optional<TypeSubstitution::Bindings> inst =
+        derivedOperandInstantiation(opm, argTys);
     for (std::size_t i = 0; i < args.size() && i < argTys.size() &&
                             i < opm->params.size();
          ++i) {
@@ -16905,11 +16997,14 @@ unsigned Emitter::fitUserOperatorArgs(
             bool minted = false;
             std::vector<llvm::AllocaInst*> owned;
             args[i] = v = wrapEnumerableArg(
-                v, types_->substitute(pt, subst_.semaTypes()), ps->modifier,
+                v,
+                types_->substitute(
+                    pt, inst ? inst->semaTypes : subst_.semaTypes()),
+                ps->modifier,
                 argExprs[i], owned, &minted);
             dischargeOwnedArgWraps(owned);
             if (minted) {
-                wrapped |= 1u << i;
+                if (wrapped) *wrapped |= 1u << i;
                 continue;
             }
         }
@@ -16939,7 +17034,7 @@ unsigned Emitter::fitUserOperatorArgs(
         args[i] = coerceReturnToNullableValue(
             v, pt, typeRefIsUnsigned(resolveTypeParamRef(t)));
     }
-    return wrapped;
+    return inst;
 }
 
 // §6.2 (v0.344) mixed int/floating operator + §5.1 (v0.344) implicit
@@ -17261,12 +17356,19 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // (`p + new Pt(4, 4)` against `operator +(a: Pt?, b: Pt?)`) is
             // wrapped to the `{i8, T}` carrier the formal takes. The unwrap
             // half already ran in the #6758 block above.
-            const unsigned wrappedOperands = fitUserOperatorArgs(
-                opm, args,
-                {ctx_.exprType(*bin.left), ctx_.exprType(*bin.right)},
-                /*unwrap=*/false, {bin.left.get(), bin.right.get()});
-            llvm::Value* res =
-                emitMethodCall(opm, args, /*baseQualified=*/false);
+            unsigned wrappedOperands = 0;
+            llvm::Value* res = nullptr;
+            {
+                // §14.1: at the instantiation a derived operand names (see
+                // `fitUserOperatorArgs`).
+                TypeSubstitution::Scope operatorInst(
+                    subst_,
+                    fitUserOperatorArgs(opm, args,
+                                        {ctx_.exprType(*bin.left), ctx_.exprType(*bin.right)},
+                                        /*unwrap=*/false, {bin.left.get(), bin.right.get()},
+                                        &wrappedOperands));
+                res = emitMethodCall(opm, args, /*baseQualified=*/false);
+            }
             subst_.unscopedWrite().llvmTypes = std::move(savedOpSubst);
             subst_.unscopedWrite().semaTypes = std::move(savedOpSema);
             // §28.3 / §25.1 (#912, #965): an operand of a class-operator call

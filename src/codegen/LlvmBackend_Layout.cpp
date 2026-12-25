@@ -509,8 +509,13 @@ llvm::Value* Emitter::emitCompoundOpTyped(const std::string& op, llvm::Value* l,
         std::vector<llvm::Value*> args{l, r};
         // fix #6831 (§6.6, §7.11, §7.4, v0.340): a §7.4-narrowed nullable
         // record operand reaches a non-nullable formal as its payload.
-        fitUserOperatorArgs(om, args, {leftTy, rightTy}, /*unwrap=*/true,
-                            {nullptr, rightExpr});
+        // §14.1: at the instantiation a derived operand names (see
+        // `fitUserOperatorArgs`).
+        TypeSubstitution::Scope operatorInst(
+            subst_,
+            fitUserOperatorArgs(om, args,
+                                {leftTy, rightTy},
+                                /*unwrap=*/true, {nullptr, rightExpr}));
         return emitMethodCall(om, args, /*baseQualified=*/false);
     }
     r = unwrapNarrowedNullableOperand(r, rightTy);
@@ -2409,12 +2414,19 @@ void Emitter::patchConcreteDerivedGenericBaseItables() {
 
     auto savedSubst = subst_.llvmTypes();
     auto savedSema = subst_.semaTypes();
-    // fix #6377: this is now `installAncestorGenericSubstFor` — the SAME helper
-    // the class-VTABLE twin below calls, so the two passes cannot drift on what
-    // "the substitution `ts` supplies to `anc`" means.
+    // fix #6377: the instantiation of the generic ancestor `anc` that `ts`'s
+    // own base clauses name is `baseInstantiation`'s — the SAME reading the
+    // class-VTABLE twin below, the constructors and the static cells take, so
+    // no two of them can drift on what "the substitution `ts` supplies to
+    // `anc`" means. FALSE (substitution untouched) is the refusal: a
+    // non-generic `anc`, or a chain that does not settle every argument.
     auto installAncestorSubst = [&](const sema::TypeSymbol* ts,
                                     const sema::TypeSymbol* anc) {
-        return installAncestorGenericSubstFor(ts, anc);
+        std::optional<TypeSubstitution::Bindings> inst =
+            baseInstantiation(ts, anc);
+        if (!inst) return false;
+        subst_.unscopedWrite() = std::move(*inst);
+        return true;
     };
     auto restore = [&]() {
         subst_.unscopedWrite().llvmTypes = savedSubst;
@@ -2555,33 +2567,6 @@ void Emitter::patchConcreteDerivedGenericBaseItables() {
 }
 
 
-// fix #6377 (§14.1 / §12.1 / §23.4 / §2.8.3 rule 4, v0.338): install the
-// substitution `ts`'s OWN base clause induces on the GENERIC ancestor `anc`.
-// Shared by #4933's itable pass and #6377's vtable pass below so the two
-// cannot drift on what "the substitution `ts` supplies to `anc`" means — the
-// first version of each was a private lambda, and two copies of a walk that
-// decides which specialization is sound is exactly how a pair of twins drifts.
-//
-// FALSE (substitution untouched) is the refusal: no ancestor to walk, a
-// non-generic `anc`, or a chain `computeAncestorGenericSubst` declines to
-// resolve. The caller owns save/restore of subst_,
-// the discipline `mergeAncestorGenericSubst` (fix #2889) established.
-bool Emitter::installAncestorGenericSubstFor(const sema::TypeSymbol* ts,
-                                            const sema::TypeSymbol* anc) {
-    if (!ts || !anc || anc == ts || anc->genericParams.empty()) return false;
-    sema::TypeRef synth;
-    synth.kind = sema::TypeRef::Kind::Named;
-    synth.declaration = const_cast<sema::TypeSymbol*>(ts);
-    std::unordered_map<std::string_view, llvm::Type*> s;
-    std::unordered_map<std::string_view, const sema::TypeRef*> sm;
-    if (!computeAncestorGenericSubst(&synth, anc, s, sm) || s.empty())
-        return false;
-    subst_.unscopedWrite().llvmTypes = std::move(s);
-    subst_.unscopedWrite().semaTypes = std::move(sm);
-    return true;
-}
-
-
 // fix #6377 (§14.1 / §12.1 / §23.4 / §2.8.3 rule 4, v0.338). See the
 // declaration comment in LlvmBackend_impl.hpp.
 //
@@ -2649,9 +2634,21 @@ bool Emitter::installAncestorGenericSubstFor(const sema::TypeSymbol* ts,
 // body emission, and #2759 records why no body may be lowered before Pass D has
 // created every vtable global.
 //
-// A METHOD slot that holds the erased template gets the same treatment when its
-// signature does not mention the parameters (`GetEnumerator` of a class over
-// `GSrc<string>`): the call site types the slot by the erased signature.
+// THE METHOD AND OBJECT SLOTS (fix #3524, §22.12 / §14.1, v0.376). A virtual
+// METHOD slot, and the fixed `ToString` / `Equals` / `GetHashCode` slots
+// (§8.3, §8.5), are in the same position when the body they reach is declared
+// by a generic ancestor: `class D: G<long>` dispatches `o.ToString()` to the
+// erased template body of `G<T>.ToString`, which reads the TEMPLATE's static
+// cell, while `D`'s constructors run `G<long>`'s and write the cell of
+// `G<long>` (§22.12: "Each distinct instantiation has its own static
+// state"). Layout-equal is not body-equal (#4966, #4985): each such slot is
+// re-lowered at the instantiation the base clauses name, under the guard the
+// accessor slots have (only a slot that still holds the template, and only a
+// body whose signature the instantiation does not move).
+//
+// A METHOD slot is patched whether or not its body reads a static: the call
+// site types the slot by the erased signature, so `GetEnumerator` of a class
+// over `GSrc<string>` (#10009) has the same need.
 void Emitter::patchConcreteDerivedGenericBaseVtables() {
     // Deterministic order (#3020): vtables_ is keyed by pointers.
     std::vector<std::pair<const sema::TypeSymbol*, llvm::GlobalVariable*>>
@@ -2667,16 +2664,7 @@ void Emitter::patchConcreteDerivedGenericBaseVtables() {
         return a.second->getName() < b.second->getName();
     });
 
-    auto savedSubst = subst_.llvmTypes();
-    auto savedSema = subst_.semaTypes();
-    auto restore = [&]() {
-        subst_.unscopedWrite().llvmTypes = savedSubst;
-        subst_.unscopedWrite().semaTypes = savedSema;
-    };
-
     for (const auto& [ts, gv] : work) {
-        auto vmIt = vtableMethods_.find(ts);
-        if (vmIt == vtableMethods_.end()) continue;
         auto* init = llvm::cast<llvm::ConstantArray>(gv->getInitializer());
         unsigned nElems = init->getType()->getNumElements();
         std::vector<llvm::Constant*> elems;
@@ -2685,27 +2673,56 @@ void Emitter::patchConcreteDerivedGenericBaseVtables() {
             elems.push_back(init->getAggregateElement(i));
         bool changed = false;
 
-        for (std::size_t i = 0; i < vmIt->second.size(); ++i) {
+        // The body of `user`, a method that the generic ancestor of `ts`
+        // declares, at the instantiation of that ancestor which `ts`'s base
+        // clauses name (`baseInstantiation`) — when `erased`, the template
+        // body the slot holds, has the signature that instantiation gives
+        // the method. A slot's ABI is fixed by its callers, so a signature
+        // that moves under the instantiation is refused (null), as
+        // `specializedVtableFor` refuses it. Where the erased template's
+        // constructor builds that part of the object (an imported ancestor,
+        // `builtInstantiation`), the template's body stays.
+        auto bodyAtBaseInstantiation =
+            [&](sema::MethodSymbol* user,
+                llvm::Function* erased) -> llvm::Function* {
+            if (!user || !user->parent || !erased ||
+                user->parent->genericParams.empty())
+                return nullptr;
+            const std::optional<TypeSubstitution::Bindings> inst =
+                builtInstantiation(ts, user->parent);
+            if (!inst) return nullptr;
+            TypeSubstitution::Scope instScope(subst_, inst);
+            llvm::FunctionType* instTy = methodFnType(user);
+            CallableInfo ci;
+            if (!instTy || instTy != erased->getFunctionType() ||
+                !callableInfo(user, ci))
+                return nullptr;
+            llvm::Function* body = buildSpecializedMethodFn(
+                user, ci, {instTy->param_begin(), instTy->param_end()});
+            if (!body || body == erased || body->getFunctionType() != instTy)
+                return nullptr;
+            return body;
+        };
+
+        auto vmIt = vtableMethods_.find(ts);
+        const std::size_t nVirtual =
+            vmIt == vtableMethods_.end() ? 0 : vmIt->second.size();
+        for (std::size_t i = 0; i < nVirtual; ++i) {
             const VSlot& vs = vmIt->second[i];
             unsigned slot = kVirtualMethodsBase + static_cast<unsigned>(i);
             if (slot >= nElems) continue;
             if (vs.method) {
+                // A virtual METHOD slot that still holds the erased
+                // template body of a generic ancestor's method.
                 auto mit = methodFns_.find(vs.method);
-                if (mit == methodFns_.end() || elems[slot] != mit->second)
+                if (mit == methodFns_.end() || !mit->second ||
+                    elems[slot] != llvm::cast<llvm::Constant>(mit->second))
                     continue;
-                llvm::FunctionType* fnTy = mit->second->getFunctionType();
-                CallableInfo ci;
-                if (!callableInfo(vs.method, ci) ||
-                    !installAncestorGenericSubstFor(ts, vs.method->parent))
-                    continue;
-                llvm::Function* specFn =
-                    methodFnType(vs.method) == fnTy
-                        ? buildSpecializedMethodFn(vs.method, ci, fnTy->params())
-                        : nullptr;
-                restore();
-                if (!specFn) continue;
-                elems[slot] = specFn;
-                changed = true;
+                if (llvm::Function* body =
+                        bodyAtBaseInstantiation(vs.method, mit->second)) {
+                    elems[slot] = llvm::cast<llvm::Constant>(body);
+                    changed = true;
+                }
                 continue;
             }
             if (!vs.prop) continue;
@@ -2730,10 +2747,14 @@ void Emitter::patchConcreteDerivedGenericBaseVtables() {
                     : canon;
             if (elems[slot] != llvm::cast<llvm::Constant>(installedCanon))
                 continue;
-            if (!installAncestorGenericSubstFor(ts, impl->parent)) continue;
-            llvm::Function* specFn =
-                buildSpecializedAccessorFn(ts, impl, vs.isSet);
-            restore();
+            const std::optional<TypeSubstitution::Bindings> inst =
+                baseInstantiation(ts, impl->parent);
+            if (!inst) continue;
+            llvm::Function* specFn = nullptr;
+            {
+                TypeSubstitution::Scope instScope(subst_, inst);
+                specFn = buildSpecializedAccessorFn(ts, impl, vs.isSet);
+            }
             if (!specFn) continue;
             if (!vs.isSet && !impl->isIndexer)
                 specFn = ensureVirtualStringGetterOwnershipThunk(impl, specFn,
@@ -2742,6 +2763,62 @@ void Emitter::patchConcreteDerivedGenericBaseVtables() {
             elems[slot] = llvm::cast<llvm::Constant>(specFn);
             changed = true;
         }
+
+        // The fixed Object slots (§8.3, §8.5): a slot that still holds the
+        // class's thunk over the erased template body of a generic
+        // ancestor's `ToString` / `Equals` / `GetHashCode` gets a thunk
+        // over the body at the ancestor's instantiation.
+        auto objectSlot =
+            [&](unsigned slot,
+                const std::unordered_map<const sema::TypeSymbol*,
+                                         llvm::Function*>& templateThunks,
+                sema::MethodSymbol* user) {
+                if (slot >= nElems || !user) return;
+                auto tit = templateThunks.find(ts);
+                if (tit == templateThunks.end() || !tit->second ||
+                    elems[slot] != llvm::cast<llvm::Constant>(tit->second))
+                    return;
+                auto mit = methodFns_.find(user);
+                if (mit == methodFns_.end()) return;
+                llvm::Function* body =
+                    bodyAtBaseInstantiation(user, mit->second);
+                if (!body) return;
+                const std::string name =
+                    type_identity::mangledTypeName(ts) + "$inst";
+                llvm::Function* thunk = nullptr;
+                if (slot == kToStringSlot) {
+                    thunk = llvm::Function::Create(
+                        llvm::FunctionType::get(ptrTy(), {ptrTy()},
+                                                /*isVarArg=*/false),
+                        llvm::Function::InternalLinkage, "bz$tostr$" + name,
+                        module_.get());
+                    emitClassToStringThunkBody(ts, thunk, body);
+                } else if (slot == kEqualsSlot) {
+                    thunk = llvm::Function::Create(
+                        llvm::FunctionType::get(i1(), {ptrTy(), ptrTy()},
+                                                /*isVarArg=*/false),
+                        llvm::Function::InternalLinkage, "bz$eq$" + name,
+                        module_.get());
+                    // The argument test of §8.3 reads the declaring class's
+                    // descriptor at its instantiation (#10818).
+                    TypeSubstitution::Scope instScope(
+                        subst_, baseInstantiation(ts, user->parent));
+                    emitClassEqualsThunkBody(thunk, body, user, ts);
+                } else {
+                    thunk = llvm::Function::Create(
+                        llvm::FunctionType::get(i32(), {ptrTy()},
+                                                /*isVarArg=*/false),
+                        llvm::Function::InternalLinkage, "bz$hash$" + name,
+                        module_.get());
+                    emitClassHashCodeThunkBody(thunk, body);
+                }
+                elems[slot] = llvm::cast<llvm::Constant>(thunk);
+                changed = true;
+            };
+        objectSlot(kToStringSlot, classToStringFns_, classSlotToStringImpl(ts));
+        objectSlot(kEqualsSlot, classEqualsFns_, classSlotEqualsImpl(ts));
+        objectSlot(kGetHashCodeSlot, classHashCodeFns_,
+                   classSlotHashCodeImpl(ts));
 
         if (changed)
             gv->setInitializer(llvm::ConstantArray::get(init->getType(), elems));
@@ -3312,7 +3389,7 @@ llvm::StructType* Emitter::choiceStruct(const sema::TypeSymbol* t) {
 // assumed. The lambda rule generalises #6320's "non-generic only": a generic
 // enclosing type now answers when its substitution is in fact live (a lambda
 // emitted inline inside a specialization), and declines otherwise.
-Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
+Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() const {
     ThisReceiverOwner o;
     // fix #10433 (§12 / §14.1, v0.361): the class of the METHOD whose body is
     // being lowered — the RECEIVER's class for a `this`-rooted access. It is
@@ -3336,6 +3413,7 @@ Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
         const ThisReceiverFrame& f = thisReceiverFrames_.back();
         o.type = f.type;
         o.direct = f.direct;
+        o.bodyClass = f.type;
         o.genericLayoutLive = f.type && subst_.bindsParametersOf(f.type);
         return o;
     }
@@ -3361,6 +3439,13 @@ Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
         if (!o.type && !o.direct) {
             for (const auto& [cs, fn] : ctorFns_)
                 if (fn == currentFn_ && cs->parent) { o.type = cs->parent; break; }
+            // ... and a constructor of a generic instantiation (§14.1).
+            if (!o.type)
+                for (const InstCtorEntry& e : instCtorEntries_)
+                    if (e.fn == currentFn_ && !(e.cs && e.cs->isStatic)) {
+                        o.type = e.type;
+                        break;
+                    }
         }
         // 3. a PROPERTY accessor body (an accessor function is not in
         //    methodFns_ — it has its own memo, propAccessorFns_).
@@ -3395,6 +3480,7 @@ Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
             auto lit = lambdaFnEnclosingType_.find(currentFn_);
             if (lit != lambdaFnEnclosingType_.end() && lit->second) {
                 o.type = lit->second;
+                o.bodyClass = o.methodClass ? o.methodClass : o.type;
                 o.genericLayoutLive = subst_.bindsParametersOf(o.type);
                 return o;
             }
@@ -3424,6 +3510,7 @@ Emitter::ThisReceiverOwner Emitter::thisReceiverOwner() {
     //    answered by step 0.)
     if (!o.type && !o.direct && currentMethod_ && currentMethod_->parent)
         o.type = currentMethod_->parent;
+    o.bodyClass = o.methodClass ? o.methodClass : o.type;
     o.genericLayoutLive = o.type != nullptr;
     return o;
 }
@@ -10113,6 +10200,12 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
 llvm::Value* Emitter::makeGenericReceiverMRefThunk(
         sema::MethodSymbol* ms, llvm::Value* receiverVal,
         const sema::TypeRef* recvStaticTy) {
+    // fix #3524 (§27.6 / §14.1, v0.376): inside a generic body the receiver's
+    // type names the body's own type parameter (`SrcI<T>`). The cache key
+    // below must name the instantiation, or every instantiation of the body
+    // takes the thunk that the erased template made first.
+    if (!subst_.semaTypes().empty())
+        recvStaticTy = types_->substitute(recvStaticTy, subst_.semaTypes());
     // §14.1: the receiver's own type arguments bind the declaring type's
     // parameters. The guard installs them for the WHOLE construction below,
     // so the record's / choice's / class's layout (`recordStruct` /
@@ -10237,8 +10330,15 @@ llvm::Value* Emitter::makeGenericReceiverMRefThunk(
     // §14.1: the body is emitted under the receiver's instantiation — the
     // same path the DIRECT call takes (emitMethodCall's `parentIsGeneric`
     // arm), so the member's field offsets are the instantiation's.
+    // A virtual member is called through the receiver's dynamic type (§12.1).
     bool emitted = false;
-    llvm::Value* result = emitInlineGenericMethod(ms, callArgs, &emitted);
+    llvm::Value* result = nullptr;
+    if (vtableSlot_.count(ms)) {
+        result = emitMethodCall(ms, callArgs, /*baseQualified=*/false);
+        emitted = result != nullptr;
+    } else {
+        result = emitInlineGenericMethod(ms, callArgs, &emitted);
+    }
 
     if (retTy->isVoidTy()) {
         builder_.CreateRetVoid();
@@ -10465,6 +10565,37 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
             !thisTy->isPointerTy())
             receiverVal = builder_.CreateLoad(thisTy, receiverVal);
     }
+    // fix #3524 (§27.6 / §14.1 / §22.12, v0.376): a VIRTUAL member of a
+    // generic class whose signature moves under the instantiation
+    // (`Vt(x: T)` at `T = long`). The vtable slot holds the erased template
+    // there (a slot's ABI is fixed, so no table pass can replace it), and the
+    // direct call does not use the slot: it selects the instantiation's body
+    // by the receiver's descriptor (`emitMethodCall`). The reference makes
+    // that call.
+    if (origFn && refExpr && receiverVal && ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Class &&
+        ms->genericParams.empty() && !isExtensionMethod(ms) &&
+        vtableSlot_.count(ms)) {
+        if (const std::optional<TypeSubstitution::Bindings> inst =
+                memberOwnerInstantiation(*refExpr, ms->parent)) {
+            bool slotAbiMoves = false;
+            {
+                TypeSubstitution::Scope instScope(subst_, inst);
+                slotAbiMoves = methodFnType(ms) != origFn->getFunctionType();
+            }
+            if (slotAbiMoves) {
+                auto declarer = std::make_unique<sema::TypeRef>();
+                declarer->kind = sema::TypeRef::Kind::Named;
+                declarer->declaration = ms->parent;
+                for (const sema::Symbol* gp : ms->parent->genericParams)
+                    declarer->genericArgs.push_back(
+                        const_cast<sema::TypeRef*>(
+                            inst->semaTypes.at(gp->name)));
+                return makeGenericReceiverMRefThunk(
+                    ms, receiverVal, types_->adopt(std::move(declarer)));
+            }
+        }
+    }
     // §27.6 (#738): a method reference to a VIRTUAL or INTERFACE method dispatches
     // DYNAMICALLY through the receiver's vtable/itable when invoked (not the
     // statically-resolved origFn). An INTERFACE method has no concrete body /
@@ -10562,6 +10693,42 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
         ctx_.isImported(ms) && ms->parent &&
         ms->parent->kind == ast::TypeDeclKind::Interface)
         origFn = nullptr;
+    // fix #3524 (§27.6 / §14.1 / §22.12, v0.376): a reference to a member of a
+    // GENERIC class calls that member's body at the instantiation the
+    // reference names (`memberOwnerInstantiation`: the qualifier's type
+    // arguments, a derived receiver's base clauses, or the class whose body
+    // forms a bare reference) — §27.6 forms a reference "the same way" a
+    // call does, and the call runs the instantiation's body. The erased
+    // template body reads the TEMPLATE's static cells (§22.12), which no
+    // instantiation's constructor writes. A body whose signature moves under
+    // the instantiation keeps today's path (the thunk's slots are the erased
+    // ones); a virtual or interface member dispatches through the receiver's
+    // table, whose slots are the instantiation's.
+    std::string calleeInstKey;
+    if (origFn && !dynamicDispatch && refExpr && ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Class &&
+        !ms->parent->genericParams.empty() && ms->genericParams.empty() &&
+        !isExtensionMethod(ms) && !ms->extensionDecl) {
+        if (const std::optional<TypeSubstitution::Bindings> inst =
+                memberOwnerInstantiation(*refExpr, ms->parent)) {
+            TypeSubstitution::Scope instScope(subst_, inst);
+            llvm::FunctionType* instTy = methodFnType(ms);
+            CallableInfo ci;
+            if (instTy && instTy == origFn->getFunctionType() &&
+                callableInfo(ms, ci)) {
+                llvm::Function* body = buildSpecializedMethodFn(
+                    ms, ci, {instTy->param_begin(), instTy->param_end()});
+                if (body && body->getFunctionType() == instTy) {
+                    origFn = body;
+                    calleeInstKey = "class";
+                    for (const sema::Symbol* gp : ms->parent->genericParams)
+                        calleeInstKey +=
+                            "|" + type_identity::typeRefIdentityKey(
+                                      inst->semaTypes.at(gp->name));
+                }
+            }
+        }
+    }
     // fix #10800 (§27.6 / §14.2 / §11.1 / §11.2, v0.363): the interface
     // INSTANTIATION this reference's member is read at.
     //
@@ -11112,10 +11279,15 @@ llvm::Value* Emitter::makeMethodThunk(sema::MethodSymbol* ms,
     // and `IA<char>.Get` are both `i32` at the ABI). The discriminator is the
     // itab key's name — the SAME name the class's itmap is keyed by
     // (`ifaceInstItabKeyName`).
+    // fix #3524: likewise the CLASS instantiation whose body the thunk calls
+    // (`calleeInstKey`, above): `G<int>.M` and `G<long>.M` are two bodies
+    // with one LLVM signature. A reference is at an interface instantiation
+    // or at a class instantiation, never both.
     const std::string thunkIfaceInst =
         (!mrefIfaceArgs.empty() && type_identity::ifaceInstArgsConcrete(mrefIfaceArgs))
             ? type_identity::ifaceInstItabKeyName(ms->parent, mrefIfaceArgs)
-            : builtinKey;
+            : !builtinKey.empty() ? builtinKey
+                                  : calleeInstKey;
     if (auto cit = methodThunks_.find(
             {ms, extRef, thunkSig, thunkRecvPrim, thunkRecvVb, thunkIfaceInst});
         cit != methodThunks_.end())

@@ -438,16 +438,21 @@ BEZEL_TEST(spec_vtable_disposer_mangled_10469,
     writeSource(appSrc.path,
         "module App;\n"
         "import LibA;\n"
-        // `LibA.Box<Array<T>>` — the type argument is a CONSTRUCTED generic
-        // that still carries the importing class's own type parameter, so it
-        // is not a CONCRETE argument (§31.4's identity needs a concrete
-        // argument). That is the case in which the importer has no shared
-        // descriptor to borrow and mints the PRIVATE FALLBACK descriptor
-        // (`td$<name>$specN`) instead — the one member of the `td$` family
-        // this row can reach.
+        // `LibA.Box<Array<(T) -> T>>` — the type argument holds a FUNCTION
+        // type, which is not reified (§12.7), so it is not a CONCRETE
+        // argument (§31.4's identity needs a concrete argument). That is the
+        // case in which the importer has no shared descriptor to borrow and
+        // mints the PRIVATE FALLBACK descriptor (`td$<name>$specN`) instead —
+        // the one member of the `td$` family this row can reach.
+        //
+        // fix #3524: the row used to reach that descriptor with
+        // `LibA.Box<Array<T>>`, through the ERASED template of `Holder<T>`,
+        // where `T` was an open argument. The erased template now reads its
+        // own parameter as the placeholder `int` (§14.1), so that argument
+        // is the concrete `Array<int>` there as it is in `Holder<int>`.
         "public class Holder<T>\n"
-        "  public owned b: LibA.Box<Array<T>>;\n"
-        "  public constructor() this.b := new LibA.Box<Array<T>>(new Array<T>(2)); end constructor;\n"
+        "  public owned b: LibA.Box<Array<(T) -> T>>;\n"
+        "  public constructor() this.b := new LibA.Box<Array<(T) -> T>>(new Array<(T) -> T>(2)); end constructor;\n"
         "end Holder;\n"
         "class Program\n"
         "  public static method Main(): int\n"

@@ -817,6 +817,7 @@ struct Loader {
         // built-in base" to every layout consumer and the §31.4 header is
         // dropped on the importing side only.
         t->builtinExceptionBase = td.builtinExceptionBase;
+        t->baseCtorReach = td.baseCtorReach;  // fix #3524
         // fix #3191 (§3.6 / §28.9 / §21.9 / §2.8.2, family M2 of #3152): replay
         // the exporter's §3.6 trivial-dispose verdict. Without it this
         // reconstructed symbol has no `DestructorSymbol` (the destructor is not
@@ -7018,6 +7019,7 @@ static void registerNestedTypeShells(
         t->memberScope = ctx.newScope();
         // §9.2 (schema v4, issue #501): positional-record flag.
         t->hasPositionalFields = ntd.hasPositionalFields;
+        t->baseCtorReach = ntd.baseCtorReach;  // fix #3524
         // #1488 / §2.8.3 rule 3: a nested type declares in the same module
         // as its enclosing type (§11.6 — nesting is not a separate module).
         t->moduleName = parent.moduleName;
@@ -7073,6 +7075,7 @@ static void loadMetadataPass1(
         // itself, not of any resolvable base symbol — nothing about it needs
         // the other dependencies' shells to exist yet.
         t->builtinExceptionBase = td.builtinExceptionBase;
+        t->baseCtorReach = td.baseCtorReach;  // fix #3524
         // fix #3191 (§3.6 / §28.9 / §2.8.2, family M2 of #3152): the §3.6
         // trivial-dispose verdict, replayed here for the same reason as the
         // exception base above — it is a property of the class itself, computed

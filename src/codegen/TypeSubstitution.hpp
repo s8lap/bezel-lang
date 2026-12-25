@@ -3,6 +3,7 @@
 #include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "sema/Symbol.hpp"
 #include "sema/TypeRef.hpp"
@@ -43,6 +44,20 @@ public:
     // Does every type parameter that `ts` declares have a sema type? True for
     // a type that is not generic, false for null.
     bool bindsParametersOf(const sema::TypeSymbol* ts) const;
+
+    // The instantiation of generic `ts` that is being generated: the active
+    // bindings of the type parameters that `ts` declares, and of no other.
+    // No value when `ts` is not generic or one of them is not bound.
+    std::optional<Bindings> instantiationOf(const sema::TypeSymbol* ts) const;
+
+    // The active bindings, with each of `names` that is not bound now bound to
+    // the placeholder (`llvmType`, `semaType`). The erased body of a generic
+    // template has no bindings for the template's own type parameters and
+    // reads them as `int`; this spells that reading out, for naming the
+    // instantiations such a body uses. No value when every name is bound.
+    std::optional<Bindings> withPlaceholders(
+        const std::vector<std::string_view>& names, llvm::Type* llvmType,
+        const sema::TypeRef* semaType) const;
 
     // The bindings, for code that still saves, sets and restores them by hand.
     // New code uses a `Scope`.

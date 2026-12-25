@@ -404,7 +404,16 @@ void Emitter::emitDisposerCore(const sema::TypeSymbol* ts, llvm::Function* fn) {
         auto* dtorThrewBB =
             llvm::BasicBlock::Create(llvm_, "dtor.threw", fn);
         unwindTarget_ = dtorThrewBB;
-        bool bodyFellThrough = !lowerScopedBlock(dd->body);
+        bool bodyFellThrough = false;
+        {
+            // fix #3524 (§22.12 / §14.1, v0.376): the destructor's body is
+            // `ts`'s own member body, and the disposer is in none of the
+            // maps `thisReceiverOwner` reads: the frame says whose body it
+            // is, so a bare name of an inherited static is found through
+            // `ts` (`memberOwnerInstantiation`).
+            ThisReceiverScope dtorOwner(*this, ts);
+            bodyFellThrough = !lowerScopedBlock(dd->body);
+        }
         unwindTarget_ = savedUnwindTarget;
         emittingDisposerBody_ = false;
         disposerEntryExc_ = nullptr;
@@ -9602,86 +9611,46 @@ void Emitter::emitBaseDisposeChain(const sema::TypeSymbol* ts) {
         //       reads the WRONG offset (→ SEGV on a plain `D<long> : B<T>`). Note
         //       (a) is NOT subsumed by (b): a `T`=int owned type-param field leaves
         //       the layout identical to the i32 template yet is still skipped.
-        // In either case, bind the base's concrete type arguments — from
-        // ts->baseTypeRefs[bi], resolved under any active OUTER substitution — and
-        // call a SPECIALIZED base core emitted with that substitution active, so
-        // every owned base field is disposed exactly once at its CORRECT offset.
-        // The baseTypeRefs derivation covers BOTH `class Child<T> : Base<T>` (T
-        // already bound to e.g. Cell in the active subst) and the non-generic
-        // `class ConcreteChild : Base<Cell>` (Cell is concrete in baseTypeRefs) —
-        // the same per-base-arg map classStruct builds for inherited fields.
-        // fix #3143 (§14.1 / §2.5 / §28.4, v0.254): the base's parameter names
-        // through the one both-sources walk. Read off `base->decl` alone this
-        // whole block was skipped for an IMPORTED generic base — the case (a)
-        // and (b) hazards above are then live across a module boundary: an owned
-        // type-parameter field is never disposed (leak), and a width-varying
-        // value field ahead of an owned concrete one leaves the erased template
-        // disposer freeing the WRONG offset.
-        const std::vector<std::string_view> btdNames =
-            sema::genericParamNames(base);
-        if (!btdNames.empty() && bi < ts->baseTypeRefs.size() &&
-            ts->baseTypeRefs[bi] &&
-            btdNames.size() == ts->baseTypeRefs[bi]->genericArgs.size()) {
-            const sema::TypeRef* baseRef = ts->baseTypeRefs[bi];
-            std::unordered_map<std::string_view, llvm::Type*> newSubst;
-            std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
-            for (std::size_t gi = 0; gi < btdNames.size(); ++gi) {
-                // Resolve each base arg under the OUTER subst BEFORE installing
-                // the new one (so `Base<T>` with the outer T=Cell maps to Cell).
-                newSubst[btdNames[gi]] =
-                    lowerTypeRef(baseRef->genericArgs[gi]);
-                newSema[btdNames[gi]] =
-                    resolveTypeParamRef(baseRef->genericArgs[gi]);
+        // In either case a SPECIALIZED base core is called, emitted under the
+        // bindings of the base's instantiation, so every owned base field is
+        // disposed exactly once at its correct offset. The instantiation is
+        // the one the base clause names (§14.1): `baseInstantiation` closes
+        // it over this class's own arguments at every depth of a composed
+        // argument (`C<Two<T>>`), for `class Child<T> : Base<T>` as for the
+        // non-generic `class ConcreteChild : Base<Cell>`, and for an imported
+        // base as for a local one (#3143).
+        if (const std::optional<TypeSubstitution::Bindings> baseInst =
+                baseInstantiation(ts, base)) {
+            // #2019: the storage types of the base under the erased template
+            // (what disposerCoreFns_[base] was emitted with) and under the
+            // instantiation. Each slot is resolved under the substitution of
+            // the class that declares it (#2897), and the rest of a generic
+            // chain is composed first (#2889), so both sides see the layout
+            // the object has.
+            std::vector<llvm::Type*> tmplLayout;
+            {
+                TypeSubstitution::Scope erased(subst_,
+                                               TypeSubstitution::Bindings{});
+                tmplLayout = instanceStorageTypes(base);
             }
-            // #2019: compute the base's instance-field storage-type sequence under
-            // BOTH the erased template layout (empty subst → i32 placeholders, what
-            // disposerCoreFns_[base] was emitted with) and the concrete base subst.
-            // If the two sequences differ, the template disposer's field offsets
-            // are wrong for this instantiation and we MUST use a specialized core.
-            // (Comparing the storageType sequence is exact: identical field types ⇒
-            // identical offsets; llvm::Type* are context-unique so `==` is
-            // structural.) collectInstanceStorage/storageType only read the subst —
-            // no fieldIndex_ / classStruct side effects here.
-            // fix #2897 (§14.1 / §12 / §28.4, v0.240): resolve each slot under
-            // the substitution of the class that DECLARES it. With the flat
-            // name-keyed map, a base that REUSES a derived parameter's spelling
-            // for a different argument (`class Mid<T> : Base<string>`, `Base`'s
-            // parameter also `T`) measured the SAME i32 placeholder on both
-            // sides — the test concluded "identical ⇒ the erased template
-            // disposer is already right", and that disposer then read `owned
-            // cell` 8 bytes short of where the object (correct since #2897's
-            // allocation half) has it: `SEGV in __asan::Allocator::Deallocate`.
-            auto baseFieldLayout = [&]() {
-                return instanceStorageTypes(base);
-            };
-            auto savedSubst = subst_.llvmTypes();
-            auto savedSema = subst_.semaTypes();
-            subst_.unscopedWrite().llvmTypes.clear();
-            subst_.unscopedWrite().semaTypes.clear();
-            std::vector<llvm::Type*> tmplLayout = baseFieldLayout();
-            subst_.unscopedWrite().llvmTypes = std::move(newSubst);
-            subst_.unscopedWrite().semaTypes = std::move(newSema);
-            // fix #2889 (§14.1 / §12 / §28.4 step 3, v0.240): when `base` is
-            // ITSELF a generic derived class (`L<X> : M<W> : B<T>`), the
-            // substitution built just above binds only `M`'s parameter `W`.
-            // `baseFieldLayout` walks M's INHERITED storage too, and `v: T` is
-            // named in B's parameter — unbound here, so `storageType` produced
-            // the same i32 placeholder under BOTH substitutions and the #2019
-            // layout-identity test concluded "identical ⇒ the erased template
-            // disposer is already right". It is not: the object is laid out at
-            // the composed offsets, so the erased core read the wrong slot and
-            // the owned base field was never disposed — measured as a 16-byte
-            // Cell leak on a three-level generic chain, with no crash. Compose
-            // the rest of the chain so BOTH the comparison and the specialized
-            // core see the real layout.
-            mergeAncestorGenericSubst(base);
-            std::vector<llvm::Type*> specLayout = baseFieldLayout();
-            bool needSpec =
-                classHasOwnedTypeParamField(base) || (tmplLayout != specLayout);
-            llvm::Function* specCore =
-                needSpec ? specializedDisposerCoreFor(base) : nullptr;
-            subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
-            subst_.unscopedWrite().semaTypes = std::move(savedSema);
+            llvm::Function* specCore = nullptr;
+            {
+                TypeSubstitution::Scope instScope(subst_, baseInst);
+                mergeAncestorGenericSubst(base);
+                // A destructor of the base, or of a generic class above
+                // it, reads and writes the instantiation's static state
+                // whatever the layout (clause 2 of specializedVtableFor).
+                // An imported class keeps the disposer its module compiled,
+                // as its constructor keeps its route (`ctorFnFor`).
+                bool runsDestructor = false;
+                for (const sema::TypeSymbol* a = base; a && !runsDestructor;
+                     a = symbol_queries::baseClassOf(a))
+                    runsDestructor = !a->genericParams.empty() &&
+                                     !ctx_.isImported(a) && findDestructor(a);
+                if (runsDestructor || classHasOwnedTypeParamField(base) ||
+                    tmplLayout != instanceStorageTypes(base))
+                    specCore = specializedDisposerCoreFor(base);
+            }
             if (specCore) {
                 builder_.CreateCall(specCore, {currentThis_});
                 return;

@@ -4037,12 +4037,17 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // #6758 unwrap; the result is stored back into a `T?`
                     // target as the carrier (§5.1).
                     const sema::TypeRef* tgtTy6831 = ctx_.exprType(*as->target);
-                    fitUserOperatorArgs(
-                        opMethod, args,
-                        {tgtTy6831, ctx_.exprType(*as->value)},
-                        /*unwrap=*/true, {nullptr, as->value.get()});
-                    llvm::Value* res = emitMethodCall(
-                        opMethod, args, /*baseQualified=*/false);
+                    llvm::Value* res = nullptr;
+                    {
+                        // §14.1: at the instantiation a derived operand names (see
+                        // `fitUserOperatorArgs`).
+                        TypeSubstitution::Scope operatorInst(
+                            subst_,
+                            fitUserOperatorArgs(opMethod, args,
+                                                {tgtTy6831, ctx_.exprType(*as->value)},
+                                                /*unwrap=*/true, {nullptr, as->value.get()}));
+                        res = emitMethodCall(opMethod, args, /*baseQualified=*/false);
+                    }
                     if (res && tgtTy6831 && isNullableValueTy(tgtTy6831) &&
                         res->getType() != elemTy)
                         res = coerceReturnToNullableValue(

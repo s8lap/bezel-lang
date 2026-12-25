@@ -4046,8 +4046,7 @@ void Emitter::consumeLastLambdaCapturedCells(
         // fix #8765 (§27.5 / §28.9, v0.359): the depth above is the depth of
         // the scope the PARAMETER is declared in, and for an INLINED
         // constructor body that is NOT the function-body ROOT scope.
-        // `inlineCtorBody` lowers a generic class constructor, a record
-        // constructor and a `this(...)` chain target into the CALLER's frame,
+        // `buildRecordValue` lowers a record constructor into the CALLER's frame,
         // where the ctor body opens its OWN scope; the ctor's parameters are
         // declared in THAT scope and are invisible outside it (the caller's
         // frame never names them). So the capture site's depth is >= 2 even

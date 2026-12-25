@@ -52,19 +52,9 @@
 //
 // ── WHAT IS STILL NOT FIXED, AND WHY THIS IS `narrow` ───────────────────────
 //
-// The §22.10 INHERITANCE-CLAUSE spelling — `class D(): B<()>(C.Nothing())` —
-// still reports the #1386 ICE, and N7 PINS that it does. That site
-// (`emitImplicitBase`'s `primaryBaseCtorArgs` loop) calls the base ctor through
-// its ERASED template signature with no argument coercion at all, so it emits
-// malformed IR for a nullable formal at a base with an explicit constructor
-// whatever the type is — `class D(): B<int>(7)` over `constructor(u: T?)`, and
-// even the wholly non-generic `class D(): B(7)` over `constructor(u: int?)`,
-// both fail "Call parameter type does not match function signature" on this
-// tree. Rescuing the unit argument there would turn a LOUD compile error into a
-// malformed-IR failure or a silently wrong value, so the ICE is left standing
-// and the underlying gap is filed as #3524. N7 exists so that a later fix has
-// to come here and replace it with a value assertion, rather than the ICE
-// quietly turning into a wrong answer.
+// The §22.10 INHERITANCE-CLAUSE spelling, `class D(): B<()>(C.Nothing())`, was
+// a third residual, pinned by N7 as the #1386 ICE. #3524 fixed it, and N7 now
+// asserts the value.
 //
 // Two further shapes stay outside the rescue's reach, both measured and filed:
 //
@@ -97,14 +87,6 @@ constexpr const char* kNothing =
     "  public static method Nothing() "
     "    Console.WriteLine(\"side\"); "
     "  end Nothing; ";
-
-bool hasError(const bezel::test::JitResult& r, const char* needle) {
-    for (const auto& d : r.diagnostics.diagnostics())
-        if (d.severity == bezel::Severity::Error &&
-            d.message.find(needle) != std::string::npos)
-            return true;
-    return false;
-}
 
 }  // namespace
 
@@ -265,20 +247,10 @@ BEZEL_TEST(codegen_generic_unit_ctor_arg_3501,
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("True\nFalse\n"));
 }
 
-// ── N7 — THE RESIDUAL, PINNED AS A LOUD FAILURE. `class D(): B<()>(...)` — the
-// §22.10 inheritance-clause spelling — still reports the #1386 ICE. It is
-// pinned by its exact diagnostic TEXT (not `hasErrors()`, which cannot tell
-// this apart from any other error) so that the day it is fixed, this row has to
-// be replaced with a VALUE assertion. The alternative — leaving it unpinned —
-// is what would let a future change turn the loud error into a silent wrong
-// value, which is the failure mode #3502 was.
-//
-// See the file header for why the rescue is deliberately NOT extended to that
-// site: it calls the base constructor through the erased template signature
-// with no argument coercion, and fails identically for `int?` and for a wholly
-// non-generic base.
+// ── N7 — the §22.10 inheritance-clause spelling, `class D(): B<()>(...)`. It
+// reported the #1386 ICE until #3524.
 BEZEL_TEST(codegen_generic_unit_ctor_arg_3501,
-           inheritance_clause_spelling_still_reports_the_loud_ice_residual) {
+           inheritance_clause_spelling) {
     auto r = runAot(
         "module M3501g; "
         "class B<T> where T: value "
@@ -295,8 +267,7 @@ BEZEL_TEST(codegen_generic_unit_ctor_arg_3501,
         "    return 0; "
         "  end Main; "
         "end C;");
-    BEZEL_EXPECT_FALSE(r.ran);
-    BEZEL_EXPECT_TRUE(hasError(
-        r, "lowerExpr returned null for positional base-constructor argument"));
-    BEZEL_EXPECT_TRUE(hasError(r, "#1386"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("side\nTrue\n"));
 }

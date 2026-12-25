@@ -3514,14 +3514,7 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
     if (!ma || ma->member != "ToString" || !ma->target) return false;
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma->target.get());
     if (!id || id->name != "base") return false;
-    const sema::TypeSymbol* cls = nullptr;
-    for (const auto& kv : methodFns_)
-        if (kv.second == currentFn_ && kv.first) {
-            cls = kv.first->parent;
-            break;
-        }
-    if (!cls)
-        if (auto* m = owningReturns_->methodOf(currentFn_)) cls = m->parent;
+    const sema::TypeSymbol* cls = thisReceiverOwner().bodyClass;
     if (!cls) {
         const sema::TypeRef* rt = ctx_.exprType(*ma->target);
         if (rt && rt->kind == sema::TypeRef::Kind::Named)

@@ -7643,11 +7643,17 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
                 // fix #6831 (§6.6, §7.11, §7.4, v0.340): a §7.4-narrowed
                 // nullable record RHS reaches a non-nullable formal as its
                 // payload (the #6758 unwrap of the binary form).
-                fitUserOperatorArgs(opMethod, args,
-                                    {valTy, ctx_.exprType(*as.value)},
-                                    /*unwrap=*/true, {nullptr, as.value.get()});
-                llvm::Value* res =
-                    emitMethodCall(opMethod, args, /*baseQualified=*/false);
+                llvm::Value* res = nullptr;
+                {
+                    // §14.1: at the instantiation a derived operand names (see
+                    // `fitUserOperatorArgs`).
+                    TypeSubstitution::Scope operatorInst(
+                        subst_,
+                        fitUserOperatorArgs(opMethod, args,
+                                            {valTy, ctx_.exprType(*as.value)},
+                                            /*unwrap=*/true, {nullptr, as.value.get()}));
+                    res = emitMethodCall(opMethod, args, /*baseQualified=*/false);
+                }
                 if (!res) return false;
                 return lowerCollectionIndexerSet(*ix, res, /*valueExpr=*/nullptr);
             }
@@ -7830,10 +7836,16 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             // (#1299): the get read one slot and the set wrote another.
             std::vector<llvm::Value*> args{cur, rhs};
             // fix #6831 (§6.6, §7.11, §7.4, v0.340): see the dict branch.
-            fitUserOperatorArgs(opMethod, args,
-                                {elemTyRef, ctx_.exprType(*as.value)},
-                                /*unwrap=*/true, {nullptr, as.value.get()});
-            newVal = emitMethodCall(opMethod, args, /*baseQualified=*/false);
+            {
+                // §14.1: at the instantiation a derived operand names (see
+                // `fitUserOperatorArgs`).
+                TypeSubstitution::Scope operatorInst(
+                    subst_,
+                    fitUserOperatorArgs(opMethod, args,
+                                        {elemTyRef, ctx_.exprType(*as.value)},
+                                        /*unwrap=*/true, {nullptr, as.value.get()}));
+                newVal = emitMethodCall(opMethod, args, /*baseQualified=*/false);
+            }
             if (!newVal) return false;
         }
     }
@@ -12194,6 +12206,15 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
         inlinedAccessorEnd_ = accEndBB;
         bool term = false;
         {
+            // fix #3524 (§22.12 / §14.1, v0.376): the setter's body is the
+            // declaring type's code, at the instantiation the target names
+            // (`G<long>.P := v`, `D.P := v`, a bare `P := v`):
+            // `memberOwnerInstantiation`, the reading every static access
+            // takes. The frame records whose body this is, as the instance
+            // branch's does (#8127).
+            TypeSubstitution::Scope ownerInst(
+                subst_, memberOwnerInstantiation(target, ps->parent));
+            ThisReceiverScope thisRecvScope(*this, ps->parent);
             // fix #8762 (§27.5 / §28.9, v0.359): the closure-local scope-end
             // analysis for THIS setter body — the STATIC-property twin of the
             // instance path's block below. Same mechanism, same reason.
@@ -12386,6 +12407,27 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
                     substInstalledSet = true;
                 }
             }
+        }
+    }
+    // fix #3524 (§22.12 / §14.1 / §23.3, v0.376): the implicit-`this` target
+    // (`P := v`, `this.P := v`) inside a class DERIVED from the generic
+    // class that declares `P`. No receiver expression names the declaring
+    // class's type arguments, and the active bindings are the derived
+    // class's, so the setter body ran as the erased template: it wrote the
+    // template's static cells (§22.12), and a `T`-typed field at the
+    // template's offset. The property is named through the enclosing class,
+    // whose base clauses give the instantiation (`memberOwnerInstantiation`).
+    // Inside the declaring class's own body the active bindings already are
+    // that instantiation and stay as they are.
+    if (!substInstalledSet && !setRecvTy4973 &&
+        !ps->parent->genericParams.empty() &&
+        !subst_.bindsParametersOf(ps->parent)) {
+        if (std::optional<TypeSubstitution::Bindings> ownerInst =
+                memberOwnerInstantiation(target, ps->parent)) {
+            savedGSubstSet = std::move(subst_.unscopedWrite().llvmTypes);
+            savedGSemaSet = std::move(subst_.unscopedWrite().semaTypes);
+            subst_.unscopedWrite() = std::move(*ownerInst);
+            substInstalledSet = true;
         }
     }
     // Bind `value` — sema anchored its symbol's decl on the PropertyDecl.
@@ -20639,7 +20681,9 @@ bool Emitter::fillOmittedParamDefaults(
         const std::vector<ast::Param>& params,
         std::vector<llvm::Value*>& ordered,
         std::vector<const ast::Expr*>* orderedExprs,
-        const sema::ConstructorSymbol* importedCtor) {
+        const sema::ConstructorSymbol* importedCtor,
+        const sema::TypeSymbol* declarer,
+        const TypeSubstitution::Bindings* declarerInst) {
     // §22.5: a default-value expression may reference an EARLIER parameter
     // (e.g. `M(a, b := a + 1)`). At the call site the earlier parameters are
     // already lowered into `ordered[k]` (k < j). To make a reference to such a
@@ -20886,7 +20930,23 @@ bool Emitter::fillOmittedParamDefaults(
                         buildCollectionTempDisposal(slot, formalTy));
                 }
             } else {
-                ordered[j] = lowerExpr(*dv);
+                {
+                    // fix #3524 (§22.5 / §22.12 / §14.1, v0.376): a default
+                    // is an expression of the type that DECLARES the callee,
+                    // evaluated at the call. A name in it is found through
+                    // that type — at its instantiation at this call, when it
+                    // is generic — and not through the class whose body
+                    // holds the call (`memberOwnerInstantiation`).
+                    std::optional<ThisReceiverScope> declarerFrame;
+                    if (declarer) declarerFrame.emplace(*this, declarer);
+                    TypeSubstitution::Scope declarerScope(
+                        subst_,
+                        declarerInst
+                            ? std::optional<TypeSubstitution::Bindings>(
+                                  *declarerInst)
+                            : std::nullopt);
+                    ordered[j] = lowerExpr(*dv);
+                }
                 // fix #5978 (§8.1 / §22.5, v0.338): a function-valued
                 // default meets an `Object` formal as its object view, like
                 // the explicit argument it stands in for.
@@ -21123,7 +21183,9 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                       std::vector<const ast::Expr*>* outExprs,
                       bool nullTransferredOwned,
                       std::vector<AccessorRefArg>* accessorRefArgs,
-                      const sema::ConstructorSymbol* importedCtor) {
+                      const sema::ConstructorSymbol* importedCtor,
+                      const sema::TypeSymbol* declarer,
+                      const TypeSubstitution::Bindings* declarerInst) {
     std::vector<llvm::Value*> ordered(params.size(), nullptr);
     // issue #421 / #410: parallel source expression per parameter position, so
     // the caller can recover each argument's signedness for numeric widening.
@@ -22431,7 +22493,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
     // fix #3777: the §22.5 omitted-default fill is now `fillOmittedParamDefaults`
     // — the same body, stated once, so that `emitChainCall` fills a chain
     // call's omitted tail by the identical rule rather than by a second copy.
-    if (!fillOmittedParamDefaults(params, ordered, &orderedExprs, importedCtor))
+    if (!fillOmittedParamDefaults(params, ordered, &orderedExprs, importedCtor,
+                                  declarer, declarerInst))
         return false;
     for (std::size_t j = 0; j < params.size(); ++j) {
         out.push_back(ordered[j]);

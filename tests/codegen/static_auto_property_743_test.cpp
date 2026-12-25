@@ -400,33 +400,15 @@ BEZEL_TEST(static_auto_property_nonfoldable_init_3749,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
 }
 
-// T8 — KNOWN GAP, already tracked as issue #2861 (found by search before
-// this fix, NOT filed by it — LANE_RULES §15 "search first before gh issue
-// create"): a GENERIC type's static auto-property has no per-instantiation
-// backing storage at all — `staticFieldGlobal`'s auto-property arm
-// (`isStaticAutoProperty(sym_raw)` branch, LlvmBackend_Setup.cpp) keys
-// directly on `staticGlobals_[ps]`, the ONE template-level global, with no
-// `genericInstStaticGlobals_`-style per-instantiation redirection the
-// FieldSymbol path has (#709/#1513) — so every instantiation of `Box<T>.X`
-// ALIASES the same process-wide cell, contradicting §22.12's "Each distinct
-// instantiation has its own static state". #2861 pre-dates #3749 and
-// reproduces identically for the ALREADY-working #743 plain get/set case
-// with no initializer at all (confirmed on this lane's pre-#3749 HEAD) —
-// this fix's runtime store does not touch `staticFieldGlobal` at all, so it
-// neither causes nor repairs the sharing #2861 tracks.
-//
-// The PINNED VALUE below (4) is #3749-POST-fix only, not "unchanged before
-// and after": pre-#3749, EVERY static auto-property initializer was inert
-// (including this generic one), so both instantiations read a=b=0 and the
-// checksum was 0. Post-#3749 the ONE shared cell's initializer now actually
-// runs (exactly once, via the same run-once sfinit this fix wires up), so
-// both instantiations observe that one shared run's value (a=b=100) instead
-// of each independently running its own — checksum 4. #3749 therefore DOES
-// change this row's behavior (silently-inert -> silently-aliased), which is
-// real progress (the initializer runs at all now) but not a fix for #2861's
-// aliasing, which remains exactly as broken as before.
+// T8 — fix #2861 (§22.12 Static members, §23.1 Properties, v0.376): a
+// GENERIC type's static auto-property has a cell for each instantiation,
+// like a static field ("Each distinct instantiation has its own static
+// state"), so each instantiation runs the initializer for itself. Until
+// that fix the row pinned the known gap: one shared cell, the initializer
+// run once, both reads 100 (exit code 4, which is 100100 modulo 256). The
+// values are printed now: an exit code would truncate them.
 BEZEL_TEST(static_auto_property_nonfoldable_init_3749,
-           t8_known_gap_generic_instantiations_alias_one_shared_global_22_12) {
+           t8_generic_instantiations_have_their_own_cell_22_12) {
     auto r = runAotChecked(
         "module M; "
         "public class Log3749T8 "
@@ -443,16 +425,12 @@ BEZEL_TEST(static_auto_property_nonfoldable_init_3749,
         "  public static method Main(): int "
         "    var a := Box3749T8<int>.X; "
         "    var b := Box3749T8<string>.X; "
-        "    return a * 1000 + b; "
+        "    var c := Box3749T8<int>.X; "
+        "    Console.WriteLine($\"{a} {b} {c}\"); "
+        "    return 0; "
         "  end Main; "
         "end C3749T8;");
     BEZEL_EXPECT_TRUE(r.ran);
-    // KNOWN-GAP value: both instantiations share ONE global, so Get() runs
-    // exactly once (shared sfinit, correctly exactly-once per THIS fix) and
-    // both reads observe a=b=100 -- the untruncated stdout-free exit-code
-    // encoding of 100*1000+100=100100 modulo 256 (LANE_RULES §3) is 4. If a
-    // future fix gives each instantiation independent static state, a and b
-    // would differ (100 and 200) and this pinned value MUST change with it
-    // -- that is the intended signal, not a claim that 4 is correct.
-    BEZEL_EXPECT_EQ(r.exitCode, 4);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, "100 200 100\n");
 }

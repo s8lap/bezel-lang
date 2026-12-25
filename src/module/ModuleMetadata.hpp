@@ -436,7 +436,18 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // 16 -> 17 (§10.2, §17.14, v0.377): the metadata carries the evaluated value of
 // an enum constant. An older compiler wrote the implicit number for
 // `A := K.G`, and an importer cannot see the difference.
-inline constexpr std::uint32_t kProducerContentRevision = 17;
+//
+// fix #3524 (§14.1, §22.12, §2.8.3 rule 4, v0.377) bumped 17 -> 18: a class
+// of a module builds each generic base of the same module by the
+// constructor of the instantiation, which counts in the instantiation's
+// statics, and an importer runs the members of that base for an object of
+// such a class at the instantiation too. An artifact built before it built
+// those objects by the erased template's constructor, whose statics are the
+// template's. A program of an older library and a newer importer, or the
+// other way round, links and reads another cell than the constructor wrote
+// (measured: `0 0 2 2 2 2` for `2 2 2 2 2 2`). No byte of the metadata
+// changes.
+inline constexpr std::uint32_t kProducerContentRevision = 18;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
@@ -1613,6 +1624,20 @@ struct MetaTypeDecl {
     // additive-within-v7 precedent as `baseCtorArgsText` (#3916),
     // `builtinExceptionBase` (#2950) and `serializedShape` (#3179).
     std::string ownInvariantText;
+
+    // §22.8 / §14.1 / §2.8.3 rule 4 (fix #3524): how the constructors of a
+    // class whose base class is GENERIC reach that base's constructor:
+    // "base" (one of them names it by `base(...)`), "clause" (the
+    // inheritance clause binds an explicit constructor), "primary" (the
+    // clause binds the base's primary constructor), empty (the implicit
+    // base call, and every class whose base is not generic). Which
+    // constructor of a generic base built an object decides which static
+    // state its members read (§22.12), and a third module that derives from
+    // this class has to give the answer this class's module gave; the
+    // constructors' bodies of a class that is not generic do not cross.
+    // Carried as REC_BASE_CTOR_REACH under its own record code, only when
+    // non-empty, like the other optional strings of the block.
+    std::string baseCtorReach;
 
     // §12 / §31.4 / §2.8.2 (#2950, additive within v7): the name of the
     // BUILT-IN exception type this class names directly as its base

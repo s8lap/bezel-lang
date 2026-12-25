@@ -395,6 +395,15 @@ struct TypeSymbol : Symbol {
     // `builtinExceptionBaseOf` below, never directly, so the ancestor walk
     // stays in one place.
     std::string builtinExceptionBase;
+    // §22.8 / §14.1 (fix #3524): for an IMPORTED class, how its constructors
+    // reach the constructor of its base class: "base" when one of them names
+    // it (`base(...)`), "clause" when the inheritance clause binds an explicit
+    // constructor of the base, "primary" when it binds the base's primary
+    // constructor, empty for the implicit call. A class of this module reads
+    // its declarations instead. Codegen decides from it which constructor of
+    // a generic base built an object of this class
+    // (`Emitter::baseBuiltAtInstantiation`).
+    std::string baseCtorReach;
     // §3.6 / §28.9 / §21.9 / §2.8.2 (fix #3191, family M2 of umbrella #3152):
     // the §3.6 trivial-dispose verdict for an IMPORTED type, INVERTED — true
     // when the exporter computed this class to be NON-trivial-dispose.

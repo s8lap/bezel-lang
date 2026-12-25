@@ -1626,6 +1626,20 @@ Emitter::setupReceiverGenericSubst(const ast::Expr* target,
     // work often IS required, just to a different ancestor.
     const std::size_t nGP = sema::genericParamCount(parent);
     const sema::TypeRef* recvTy = memberSurfaceType(ctx_.exprType(*target));
+    // fix #3524 (§14.1 / §22.12 / §23.4, v0.376): `this[i]` / `base[i]`
+    // inside a class DERIVED from the class that declares the accessor.
+    // Sema gives the keyword no expression type, so nothing was installed
+    // and the accessor ran as the erased template: the template's static
+    // cells (§22.12), and a `T`-typed field at the template's offset. The
+    // receiver's class is the one whose body is being lowered
+    // (`thisReceiverTypeRef`), and the walk below reads the instantiation
+    // from its base clauses. In the declaring class's own body the active
+    // bindings already are that instantiation and stay as they are.
+    if (!recvTy && isThisOrBaseExpr(*target) && !ctx_.isImported(parent)) {
+        const sema::TypeSymbol* owner = thisReceiverOwner().type;
+        if (owner && owner != parent && subst_.bindsParametersOf(owner))
+            recvTy = thisReceiverTypeRef(target);
+    }
     if (!recvTy || recvTy->kind != sema::TypeRef::Kind::Named ||
         recvTy->declaration != parent || recvTy->genericArgs.empty()) {
         // fix #3346 / #3348 (§14.1 / §23.4 / §23.3, v0.278): three

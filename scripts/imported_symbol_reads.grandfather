@@ -46,7 +46,7 @@
 3    src/codegen/LlvmBackend_Layout.cpp
 1    src/codegen/LlvmBackend_LocalDisposal.cpp
 4    src/codegen/LlvmBackend_Serialization.cpp
-14   src/codegen/LlvmBackend_Setup.cpp
+13   src/codegen/LlvmBackend_Setup.cpp
 1    src/codegen/LlvmBackend_Stmts.cpp
 4    src/codegen/LlvmBackend_impl.hpp
 1    src/common/OwnershipFacts.cpp

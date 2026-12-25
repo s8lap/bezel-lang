@@ -16068,22 +16068,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // returns the runtime type's name, i.e. the enclosing class's name.
             if (auto* btid = dynamic_cast<const ast::IdentifierExpr*>(
                     cg_ma->target.get())) {
-                // The enclosing (derived) class is the owner of the method being
-                // emitted — recover it from currentFn_ via methodFns_ (the
-                // §8.5 type-name default is the runtime type's name, i.e. this
-                // class). When the class has no explicit base, `base` types as
-                // Object (no declaration), so the receiver's exprType is not a
-                // reliable source; the method-owner reverse-map is.
+                // The enclosing (derived) class is the one whose body is being
+                // emitted (`thisReceiverOwner`: also in a specialized body, a
+                // lambda, an accessor and a constructor, fix #3524). When the
+                // class has no explicit base, `base` types as Object (no
+                // declaration), so the receiver's exprType is not a reliable
+                // source.
                 const sema::TypeSymbol* cg_cls = nullptr;
                 if (btid->name == "base") {
-                    for (auto& kv : methodFns_)
-                        if (kv.second == currentFn_ && kv.first) {
-                            cg_cls = kv.first->parent;
-                            break;
-                        }
-                    if (!cg_cls)
-                        if (auto* m = owningReturns_->methodOf(currentFn_))
-                            cg_cls = m->parent;
+                    cg_cls = thisReceiverOwner().bodyClass;
                     if (!cg_cls) {
                         const sema::TypeRef* btRecvTy =
                             ctx_.exprType(*cg_ma->target);
@@ -16118,6 +16111,22 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     if (baseToStr) {
                         auto fit = methodFns_.find(baseToStr);
                         llvm::Value* brecv = lowerExpr(*cg_ma->target);
+                        // fix #3524 (§14.1 / §22.12, v0.376): the body of a
+                        // generic ancestor runs at the instantiation the base
+                        // clauses name, as every other `base.M()` does; in an
+                        // erased template (its parameters are not bound) and
+                        // where the template's constructor built that part
+                        // (`builtInstantiation`), the template's body.
+                        if (fit != methodFns_.end() && brecv &&
+                            subst_.bindsParametersOf(cg_cls)) {
+                            if (const auto inst = builtInstantiation(
+                                    cg_cls, baseToStr->parent)) {
+                                TypeSubstitution::Scope instScope(subst_, inst);
+                                std::vector<llvm::Value*> self{brecv};
+                                return emitMethodCall(baseToStr, self,
+                                                      /*baseQualified=*/true);
+                            }
+                        }
                         if (fit != methodFns_.end() && brecv)
                             return builder_.CreateCall(
                                 fit->second->getFunctionType(),
@@ -17029,17 +17038,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (auto* btid = dynamic_cast<const ast::IdentifierExpr*>(
                         ma->target.get())) {
                     if (btid->name == "base") {
-                        // Recover the enclosing (derived) class from currentFn_
-                        // via methodFns_ (reliable even when the class has no
-                        // explicit base, where `base` types as Object).
-                        const sema::TypeSymbol* beh_cls = nullptr;
-                        for (auto& kv : methodFns_)
-                            if (kv.second == currentFn_ && kv.first) {
-                                beh_cls = kv.first->parent; break;
-                            }
-                        if (!beh_cls)
-                            if (auto* m = owningReturns_->methodOf(currentFn_))
-                                beh_cls = m->parent;
+                        // The enclosing (derived) class, as for
+                        // `base.ToString()` (reliable even when the class has
+                        // no explicit base, where `base` types as Object).
+                        const sema::TypeSymbol* beh_cls =
+                            thisReceiverOwner().bodyClass;
                         if (!beh_cls) {
                             const sema::TypeRef* bty =
                                 ctx_.exprType(*ma->target);
@@ -20774,10 +20777,21 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             currentCalleeSym_ = ms;
             bareTParamUnwrapParams = &md->params;
             argBoxCallIdx = beginArgBoxCall();
+            // fix #3524 (§22.5 / §22.12 / §14.1, v0.376): an omitted default is the
+            // expression of the class that declares the callee, at that class's
+            // instantiation at this call (`memberOwnerInstantiation`).
+            std::optional<TypeSubstitution::Bindings> defaultsInst;
+            if (ms->parent && call.callee &&
+                call.args.size() < md->params.size() &&
+                (dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get()) ||
+                 dynamic_cast<const ast::IdentifierExpr*>(call.callee.get())))
+                defaultsInst = memberOwnerInstantiation(*call.callee, ms->parent);
             const bool argsBuilt =
                 buildOrderedArgs(md->params, call.args, args, &argExprs,
                                  /*nullTransferredOwned=*/true,
-                                 &accessorRefArgs);
+                                 &accessorRefArgs, /*importedCtor=*/nullptr,
+                                 ms->parent,
+                                 defaultsInst ? &*defaultsInst : nullptr);
             currentCalleeSym_ = savedCalleeSym8950;
             if (!argsBuilt) {
                 currentCallee_ = nullptr;
@@ -21595,14 +21609,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // return → wrong null). computeAncestorGenericSubst walks the base
                 // chain and returns false when there is nothing to bind, so it is
                 // safe to reach here for a concrete-derived receiver too.
-                std::unordered_map<std::string_view, llvm::Type*> ancSubst;
-                std::unordered_map<std::string_view, const sema::TypeRef*>
-                    ancSema;
-                if (computeAncestorGenericSubst(recvTy, ms->parent, ancSubst,
-                                                ancSema)) {
-                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
-                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
-                } else {
+                // The member's world is the one its part of the object was
+                // built in (`installInheritedCallInstantiation`, #3524).
+                if (!installInheritedCallInstantiation(ms, recvTy)) {
                     // fix #10512 (§14.1 / §11.2 / §12, v0.361): the member is
                     // INHERITED from a generic INTERFACE (`IChild<T>: IGet<T>`)
                     // and the receiver is typed at the DERIVED interface
@@ -21619,6 +21628,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // `IGet<string>`), so the inherited member's signature is
                     // substituted at the CALL SITE exactly as the direct
                     // spelling's is (§14.1).
+                    std::unordered_map<std::string_view, llvm::Type*> ancSubst;
+                    std::unordered_map<std::string_view, const sema::TypeRef*>
+                        ancSema;
                     std::unordered_map<std::string_view, const sema::TypeRef*>
                         declArgs;
                     std::vector<const sema::TypeRef*> recvArgs;
@@ -21813,19 +21825,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 const ThisReceiverOwner owner = thisReceiverOwner();
                 if (owner.type) enclosingCls = owner.type;
             }
-            if (enclosingCls && enclosingCls != ms->parent) {
-                sema::TypeRef synth;
-                synth.kind = sema::TypeRef::Kind::Named;
-                synth.declaration = const_cast<sema::TypeSymbol*>(enclosingCls);
-                std::unordered_map<std::string_view, llvm::Type*> ancSubst;
-                std::unordered_map<std::string_view, const sema::TypeRef*>
-                    ancSema;
-                if (computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
-                                                ancSema)) {
-                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
-                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
-                }
-            }
+            installBareCallInstantiation(ms, enclosingCls);
         }
     }
     // §26.5 (#714): a GENERIC EXTENSION METHOD (ms->parent == null,
@@ -22074,16 +22074,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     }
                 }
                 if (dTy && dTy->kind == sema::TypeRef::Kind::Named &&
-                    dTy->declaration && dTy->declaration != ms->parent) {
-                    std::unordered_map<std::string_view, llvm::Type*> ancSubst;
-                    std::unordered_map<std::string_view, const sema::TypeRef*>
-                        ancSema;
-                    if (computeAncestorGenericSubst(dTy, ms->parent, ancSubst,
-                                                    ancSema)) {
-                        subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
-                        subst_.unscopedWrite().semaTypes = std::move(ancSema);
-                    }
-                }
+                    dTy->declaration && dTy->declaration != ms->parent)
+                    installInheritedCallInstantiation(ms, dTy);
             }
         } else if (!ms->parent->genericParams.empty() &&
                    dynamic_cast<const ast::IdentifierExpr*>(
@@ -22132,19 +22124,19 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (!enclosingCls && currentSpecMethodSymbol_)
                     enclosingCls = currentSpecMethodSymbol_->parent;
             }
-            if (enclosingCls && enclosingCls != ms->parent) {
-                sema::TypeRef synth;
-                synth.kind = sema::TypeRef::Kind::Named;
-                synth.declaration = const_cast<sema::TypeSymbol*>(enclosingCls);
-                std::unordered_map<std::string_view, llvm::Type*> ancSubst;
-                std::unordered_map<std::string_view, const sema::TypeRef*>
-                    ancSema;
-                if (computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
-                                                ancSema)) {
-                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
-                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
-                }
+            // fix #3524 (§22.12 / §14.1, v0.376): the recovery above answers
+            // nothing in a static initializer, a static constructor or a
+            // destructor of the enclosing class (none of them is a method
+            // function), so the inherited static ran as the erased template
+            // there and counted in the template's cell. `thisReceiverOwner`
+            // is the ONE recovery of whose body is being lowered; consulted
+            // only when the recoveries above found nothing, as the bare
+            // instance arm does (#10075).
+            if (!enclosingCls) {
+                const ThisReceiverOwner owner = thisReceiverOwner();
+                if (owner.type) enclosingCls = owner.type;
             }
+            installBareCallInstantiation(ms, enclosingCls);
         }
     }
     // per §14.1/§14.2 (issue #1278): a generic *method* (its own `<T>`
@@ -24862,13 +24854,13 @@ bool Emitter::computeAncestorGenericSubst(
     // Dispatch" / §2.5 "Dependency resolution", v0.240): seed a GENERIC
     // receiver whose ref carries NO arguments from the ACTIVE substitution.
     //
-    // Every synthesized-receiver caller (emitLocalBaseFieldInit,
-    // emitSpecializedImplicitBaseCtor, emitImportedBaseFieldInit, the
+    // Every synthesized-receiver caller (baseInstantiation,
+    // emitImportedBaseFieldInit, the
     // `this`/`base`-keyword and bare-identifier dispatch branches, and #2889's
     // new classStruct caller) builds a bare `sema::TypeRef` carrying only
     // `declaration`. For a NON-generic derived class that is the 0 == 0 case and
     // the walk proceeds; for a GENERIC one (`class D<U> : B<U>` — the shape
-    // #2882's obligation 2 and emitLocalBaseFieldInit's comment both record as
+    // #2882's obligation 2 records as
     // unresolvable) `curParams.size() != 0` and the seed check below rejected it,
     // so every caller kept the erased T→i32 base layout: the base's own
     // initializers, its ctor body, its disposer and #2889's allocation all used
@@ -36574,11 +36566,27 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     const ast::MethodDecl* ncMd0 =
         dynamic_cast<const ast::MethodDecl*>(ms->decl);
     const bool ncMdOwnTypeParams = ncMd0 && !ncMd0->genericParams.empty();
-    if (ncMdOwnTypeParams || ncExtBnd || ncBoundRecv || ncValueRcvTy) {
+    // fix #3524 (§7.5 / §14.1 / §22.12, v0.376): a CLASS receiver. §7.5:
+    // `x?.M` "performs the access" `x.M` performs, and the `.` spelling
+    // runs a member of a generic class at the instantiation the receiver's
+    // type names — its own type arguments, or the base clauses of a derived
+    // class (`memberOwnerInstantiation`). This path installed nothing for
+    // a class receiver, so the member ran as the erased template, whose
+    // static cells are the template's (§22.12). Read in the CALLER's scope,
+    // like the receiver's other readings here. The RESULT SHAPE and the CALL
+    // both use it: a `T` that is `int?` is nullable already and is not lifted.
+    std::optional<TypeSubstitution::Bindings> ncClassInst;
+    if (!ncValueRcvTy && ms->parent &&
+        ms->parent->kind == ast::TypeDeclKind::Class &&
+        !ms->parent->genericParams.empty() && call.callee)
+        ncClassInst = memberOwnerInstantiation(*call.callee, ms->parent);
+    if (ncMdOwnTypeParams || ncExtBnd || ncBoundRecv || ncValueRcvTy ||
+        ncClassInst) {
         auto savedShapeSubst = subst_.llvmTypes();
         auto savedShapeSema = subst_.semaTypes();
         installNcExtBinding();
         installNcBoundRecv();
+        if (ncClassInst) subst_.unscopedWrite() = *ncClassInst;
         // fix #10428 (§14.1 / §14.2 / §9.2, v0.361): the VALUE TYPE's
         // own type parameters, for the RESULT SHAPE — the devirtualised
         // member's declared result is written in the VALUE type's own
@@ -36977,6 +36985,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                             std::move(savedNcArgSemaTy)};
         if (!md->genericParams.empty())
             applyMethodGenericSubst(call, ms);
+        // fix #3524 (§22.5 / §22.12): an omitted default is the expression of
+        // the class that declares the callee.
         const std::vector<ast::Param>* savedFormals = calleeFormalSubstParams_;
         std::swap(calleeFormalSemaSubst_, ncFormalBindings);
         calleeFormalSubstParams_ =
@@ -36984,7 +36994,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         const bool ncArgsBuilt =
             buildOrderedArgs(md->params, call.args, args, &argExprs,
                              /*nullTransferredOwned=*/true,
-                             &accessorRefArgs);
+                             &accessorRefArgs, /*importedCtor=*/nullptr,
+                             ms->parent);
         calleeFormalSubstParams_ = savedFormals;
         std::swap(calleeFormalSemaSubst_, ncFormalBindings);
         // fix #8950: the captured-cell gate's symbol is read only while the
@@ -37391,6 +37402,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     auto savedNcSemaTy = subst_.semaTypes();
     installNcExtBinding();
     installNcBoundRecv();  // fix #10079: see the result-shape block above
+    if (ncClassInst) subst_.unscopedWrite() = *ncClassInst;
     // fix #10428 (§14.1 / §14.2 / §12.4, v0.361): the VALUE TYPE's own type
     // parameters, for the CALL — the devirtualised member's formals and its
     // specialisation are written in the value type's own parameters

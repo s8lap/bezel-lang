@@ -3329,6 +3329,37 @@ MetaTypeDecl convertTypeDecl(const sema::TypeSymbol& t, sema::SemaContext& ctx,
         out.ownInvariantText = std::move(joined);
     }
 
+    // §22.8 / §14.1 (fix #3524): how this class's constructors reach the
+    // constructor of a GENERIC base class (MetaTypeDecl::baseCtorReach).
+    if (t.kind == ast::TypeDeclKind::Class && selfTd != nullptr) {
+        // The base class, when there is one, is the first base type.
+        const sema::TypeSymbol* base = nullptr;
+        for (const sema::TypeSymbol* b : t.baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Class) {
+                base = b;
+                break;
+            }
+        if (base && !base->genericParams.empty()) {
+            bool namesBase = false;
+            for (const auto& member : selfTd->members) {
+                const auto* cd =
+                    dynamic_cast<const ast::ConstructorDecl*>(member.get());
+                bool isThis = false;
+                if (cd && !cd->isStatic && !cd->body.empty() &&
+                    ast::chainCallOfStmt(*cd->body[0], isThis) && !isThis)
+                    namesBase = true;
+            }
+            if (namesBase)
+                out.baseCtorReach = "base";
+            else if (!selfTd->primaryBaseCtorArgs.empty())
+                out.baseCtorReach =
+                    ctx.inheritanceClauseCtorBinding(
+                        &selfTd->primaryBaseCtorArgs)
+                        ? "clause"
+                        : "primary";
+        }
+    }
+
     // §9.8 / §2.8.3 rule 4 (#3179, family F10 of umbrella #3152): the
     // §9.8 class wire SHAPE and `polymorphic(...)` REGISTRY, on the symbol
     // side (mirrors the place #3140's F2 work wrote them — see
