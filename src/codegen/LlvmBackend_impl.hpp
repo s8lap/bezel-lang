@@ -18518,6 +18518,13 @@ private:
     // pre-existing, safe behavior). Gated on stringReleaseEligibleFn_ (the same
     // analyzed-function contract as the string set).
     std::unordered_set<const void*> valueLikeChoiceStrReleaseEligible_;
+    // narrow #11170 (§35.3, §37.8, v0.377): the case construction that an
+    // owner local of the set above is being assigned
+    // (lowerValueLikeChoiceLocalReassign). That owner takes a reference for
+    // each `string` payload its argument does not mint and gives it back, so
+    // the construction itself may leave them borrowed. Compared by identity
+    // only, where the construction is lowered.
+    const ast::Expr* ownerTakenConstruction_ = nullptr;
 
     // fix #9628 (§35.3 / §28.9 / §28.3, v0.360): the CLOSURE twin of the set
     // above. The plain `var` value-like choice LocalDecl nodes whose

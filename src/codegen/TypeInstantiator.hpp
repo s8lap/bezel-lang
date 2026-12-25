@@ -3,6 +3,7 @@
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,21 @@ public:
     const sema::TypeRef* substitute(
         const sema::TypeRef* t,
         const std::unordered_map<std::string_view, const sema::TypeRef*>& map);
+
+    // §14.1: a type parameter is a name of its own declaration. The own
+    // substitution of the instantiation `inst` binds the declared parameters
+    // of its type to its arguments. It is keyed by name, like `body`, the
+    // substitution of the generic body that `inst` is written in. True when
+    // the own substitution gives a parameter of that body which `mentioned`
+    // names no type, or another type than `body` does: for `choice G<T>`,
+    // `G<U>` in a body over `U`. An expression of the body that is typed by
+    // such a parameter cannot be lowered under the own substitution.
+    // `unbound`: the parameters of a template body, which `body` does not
+    // bind; each stands for itself there.
+    bool ownSubstitutionMisbinds(
+        const sema::TypeRef* mentioned, const sema::TypeRef* inst,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>& body,
+        const std::unordered_set<std::string_view>* unbound = nullptr);
 
     // Every generic base class and interface `ts` reaches through its base
     // clauses with concrete arguments, as (declaration, arguments) pairs

@@ -13100,8 +13100,139 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // construction's resolved instantiation so choiceStruct and each
             // payload arg lower under it (otherwise the placeholder {i32} slot
             // rejects a `ptr`/`string` payload — an InsertValue type mismatch).
-            RecordSubstGuard choiceCtorSubst(this, ctx_.exprType(call));
-            auto* st = choiceStruct(choiceTy);
+            //
+            // narrow #11170 (§14.1, §35.3, v0.377): that substitution is the
+            // choice's OWN, keyed by the names of the choice's parameters, and
+            // it REPLACES the one of the enclosing generic body. The arguments
+            // are expressions of that body. Where the own substitution leaves a
+            // type parameter of the body that the written instantiation
+            // mentions without its type (`G<U>.A(a[0])` in a body over `U`,
+            // for `choice G<T>`: it binds `T` only), or gives it another one,
+            // the argument of a payload typed by that parameter cannot be
+            // lowered under it: `a[0]` had no element type there. Such an
+            // argument keeps the body's substitution. Every other argument,
+            // and every construction whose own substitution agrees with the
+            // body's, is lowered as before.
+            const sema::TypeRef* writtenTy = ctx_.exprType(call);
+            const sema::TypeRef* instTy =
+                types_->substitute(writtenTy, genericSubstSemaTy_);
+            const std::unordered_set<std::string_view>* templateParams =
+                emittingGenericTemplateBody_ && genericSubstSemaTy_.empty()
+                    ? &templateGenericParamNames_
+                    : nullptr;
+            const bool ownSubstMisbinds = types_->ownSubstitutionMisbinds(
+                writtenTy, instTy, genericSubstSemaTy_, templateParams);
+            const sema::TypeRef* ownTy = ownSubstMisbinds ? instTy : writtenTy;
+            llvm::StructType* st = nullptr;
+            {
+                RecordSubstGuard layoutSubst(this, ownTy);
+                st = choiceStruct(choiceTy);
+            }
+            // §37.8 (v0.377), *Held while referenced*: "a runtime-managed
+            // value is not reclaimed while any live location refers to it".
+            // A payload is such a location. Most arguments that are lowered
+            // under the body's substitution from here on could not be lowered
+            // at all before, so their payload is admitted only with a
+            // reference of its own, by the means a choice that is not generic
+            // has (the ones that could be are `readsLocalsOnly` below):
+            //   * the argument yields one: a constant, a fresh string;
+            //   * the owner the construction is bound to takes one and gives
+            //     it back: the local it initializes or is assigned to (#6170);
+            //   * the construction takes one where the argument is lowered,
+            //     because the value leaves the body (#9823, #10772);
+            //   * a choice built in place as the payload: each of its own
+            //     payloads, by the same list.
+            // Any other payload would be a borrow that nothing holds. What
+            // could hold it is the release of a temporary choice, which is
+            // #9543's: until then the construction is refused.
+            // The value of a local or a parameter is in its slot: such a
+            // name, `x!`, `a ?? b` of such names, and an element of such an
+            // inline array need no type parameter to be lowered. The bare
+            // name of a field or a property does (the type of `this`).
+            auto namesLocal = [&](const ast::Expr* e) {
+                if (!dynamic_cast<const ast::IdentifierExpr*>(e)) return false;
+                sema::Symbol* s = ctx_.exprSymbol(*e);
+                return dynamic_cast<sema::LocalSymbol*>(s) != nullptr ||
+                       dynamic_cast<sema::ParameterSymbol*>(s) != nullptr;
+            };
+            std::function<bool(const ast::Expr*)> readsLocalsOnly =
+                [&](const ast::Expr* e) -> bool {
+                if (namesLocal(e)) return true;
+                if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+                    return readsLocalsOnly(pb->operand.get());
+                if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(e))
+                    return bin->op == "??" &&
+                           readsLocalsOnly(bin->left.get()) &&
+                           readsLocalsOnly(bin->right.get());
+                auto* ix = dynamic_cast<const ast::IndexExpr*>(e);
+                if (!ix || !namesLocal(ix->target.get())) return false;
+                const sema::TypeRef* tt = ctx_.exprType(*ix->target);
+                return tt && tt->kind == sema::TypeRef::Kind::InlineArray;
+            };
+            std::function<bool(const ComponentPlan&)> planHoldsManaged =
+                [&](const ComponentPlan& p) -> bool {
+                auto holds = [&](const ComponentPlan::Component& c) {
+                    return c.leaf != RcKind::None ||
+                           (c.whole() && planHoldsManaged(*c.whole()));
+                };
+                for (const auto& f : p.fields)
+                    if (holds(f)) return true;
+                for (const auto& cs : p.cases)
+                    for (const auto& f : cs.payload)
+                        if (holds(f)) return true;
+                return p.shape == PlanShape::InlineArray && holds(p.element);
+            };
+            std::function<bool(const ast::CallExpr&, const ast::Expr*,
+                               const sema::TypeRef&)>
+                payloadHasItsReference =
+                    [&](const ast::CallExpr& ctor, const ast::Expr* arg,
+                        const sema::TypeRef& rt) -> bool {
+                // `null` holds nothing, whatever the payload's type is.
+                if (expr_queries::isNullLiteral(arg)) return true;
+                switch (rcKindOf(&rt)) {
+                case RcKind::None:
+                    // `rcKindOf` does not look inside a nullable aggregate
+                    // nor at an `Object` component. Both can hold a
+                    // runtime-managed value (§37.8).
+                    return !planHoldsManaged(componentPlanOf(&rt));
+                case RcKind::String:
+                    return dynamic_cast<const ast::StringLiteralExpr*>(arg) ||
+                           dynamic_cast<const ast::VerbatimStringExpr*>(arg) ||
+                           isPlusOneStringProducer(arg) ||
+                           &ctor == ownerTakenConstruction_ ||
+                           valueLikeChoiceStrReleaseEligible_.count(
+                               static_cast<const void*>(arg)) ||
+                           (paramRawStoreRetainArgs_.count(arg) &&
+                            stringUnderActiveSubst(ctx_.exprType(*arg)));
+                case RcKind::Aggregate: {
+                    auto* inner = dynamic_cast<const ast::CallExpr*>(arg);
+                    auto* icc = inner && inner->callee
+                                    ? dynamic_cast<sema::ChoiceCaseSymbol*>(
+                                          ctx_.exprSymbol(*inner->callee))
+                                    : nullptr;
+                    auto* ity = icc ? dynamic_cast<sema::TypeSymbol*>(icc->parent)
+                                    : nullptr;
+                    if (!ity || !icc->caseDecl || rt.declaration != ity)
+                        return false;
+                    for (std::size_t i = 0; i < icc->caseDecl->payload.size();
+                         ++i) {
+                        // Positional, as the walks that record a retain are.
+                        if (i >= inner->args.size() ||
+                            !inner->args[i].name.empty() ||
+                            !inner->args[i].value)
+                            return false;
+                        const sema::TypeRef irt = choicePayloadTypeResolved(
+                            icc->caseDecl->payload[i], ity, &rt);
+                        if (!payloadHasItsReference(
+                                *inner, inner->args[i].value.get(), irt))
+                            return false;
+                    }
+                    return true;
+                }
+                default:
+                    return false;
+                }
+            };
             // §35.3: payload arguments bind to the case's payload fields
             // as to a parameter list (per §35.3). Build the active case's
             // payload struct value from the call arguments, in declaration
@@ -13192,13 +13323,47 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // fix #5978 (§8.1, v0.338): a function value placed
                         // in an `Object` payload takes the object view.
                         const ast::Param& pf = cc->caseDecl->payload[fi];
+                        const sema::TypeRef payloadRt =
+                            choicePayloadTypeResolved(pf, choiceTy, instTy);
+                        // narrow #11170: is this payload typed by a parameter
+                        // of the body that the own substitution mis-binds?
+                        // Its argument keeps the body's substitution then;
+                        // every other argument takes the own one, as before.
+                        bool underBodySubst = false;
+                        if (ownSubstMisbinds) {
+                            const sema::TypeRef asWritten =
+                                choicePayloadTypeResolved(pf, choiceTy,
+                                                          writtenTy);
+                            underBodySubst = types_->ownSubstitutionMisbinds(
+                                &asWritten, instTy, genericSubstSemaTy_,
+                                templateParams);
+                        }
+                        std::optional<RecordSubstGuard> ownSubst;
+                        if (!underBodySubst) ownSubst.emplace(this, ownTy);
+                        // Such an argument was lowered before as well, so
+                        // the construction borrows as it did (and as
+                        // `G<T>.A(x)` in a body over `T` does).
+                        if (underBodySubst &&
+                            !readsLocalsOnly(a->value.get()) &&
+                            !payloadHasItsReference(call, a->value.get(),
+                                                    payloadRt)) {
+                            ctx_.diagnostics().report(
+                                Severity::Error, a->value->span.begin,
+                                "payload `" + std::string(pf.name) +
+                                    "` of case `" + std::string(cc->name) +
+                                    "` holds a runtime-managed value in this "
+                                    "instantiation, and this argument gives it "
+                                    "no reference of its own: a generic choice "
+                                    "built under the type parameters of the "
+                                    "enclosing body does not take such a "
+                                    "payload yet (#11170, §37.8)");
+                            return nullptr;
+                        }
                         const ManagedValue rawMv = lowerFnValue(*a->value);
                         llvm::Value* raw = rawMv.value();
                         protoRecordAdopt(rawMv, a->value.get());
                         payloadFields.push_back(fnValForObjectTarget(
-                            raw,
-                            pf.type ? ctx_.resolvedType(*pf.type) : nullptr,
-                            a->value.get()));
+                            raw, &payloadRt, a->value.get()));
                         // fix #6170 (§28.9 / §35.3 / §35.4, v0.338): a BORROW
                         // string arg of an armed value-like choice local's
                         // construction is retained, so the constructed value
@@ -13210,10 +13375,20 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // argument; with no matching release the retain is a
                         // leak, never a use-after-free — so it is NOT gated on
                         // `currentFn_` (an unmatched retain is the safe side).
+                        //
+                        // narrow #11170 (§14.1, v0.377): the owner walk may
+                        // have run without the instantiation and recorded the
+                        // argument of a payload typed by a bare type
+                        // parameter. Whether that payload is a `string`, and
+                        // whether the argument yields a reference of its own
+                        // there (`x.ToString()` is fresh at `int` and is `x`
+                        // at `string`), is known here.
                         llvm::Value* pv = payloadFields.back();
                         if (pv && pv->getType()->isPointerTy() &&
                             valueLikeChoiceStrReleaseEligible_.count(
-                                static_cast<const void*>(a->value.get())))
+                                static_cast<const void*>(a->value.get())) &&
+                            rcKindOf(&payloadRt) == RcKind::String &&
+                            !isPlusOneStringProducer(a->value.get()))
                             refs_->emitStringRetain(pv);
                     } else {
                         // Defensive — sema should reject; use undef of the

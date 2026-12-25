@@ -9,6 +9,7 @@
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
+#include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9213: the ONE built-in `Console.ReadLine()` classifier (lowering + consumer-side classification)
@@ -23129,6 +23130,15 @@ void Emitter::collectParamChoiceForeignStoreRetainArgs(
             const sema::TypeRef* ft = common::substitutedChoicePayloadType(
                 pf, rt->declaration, rt, ctx_);
             if (isBareTypeParamRef(ft)) genericPayload = true;
+            // narrow #11170 (§14.1, v0.377): and a payload that is a choice
+            // at arguments still open (`G<G<U>>.A(G<U>.A(x))`): the inner
+            // construction holds the borrow, and it is decided where it is
+            // lowered in the same way.
+            if (ft && !ft->nullable &&
+                ft->kind == sema::TypeRef::Kind::Named && ft->declaration &&
+                ft->declaration->kind == ast::TypeDeclKind::Choice &&
+                !type_identity::ifaceInstArgsConcrete({ft}))
+                genericPayload = true;
         }
         auto v = common::classifyChoiceType(rt, ctx_);
         if (!genericPayload &&

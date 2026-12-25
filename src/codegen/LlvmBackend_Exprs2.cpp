@@ -19913,18 +19913,14 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
                            arm.pattern.get())) {
             bindCaseArmSlot(bp, scrut, scrutTy, pm);
         }
-        // fix #1254 / §19.3 / §14.1: for a destructuring arm over a concrete
-        // generic record (e.g. `Wrapper(x) => x.v` where w: Wrapper<Item>),
-        // install the concrete type-param substitution so fieldAddr can resolve
-        // T-typed member accesses in the arm guard and body. Without this,
-        // sema's declType for the bound name `x` is the bare generic param `T`
-        // (not the concrete `Item`), so `x.v` finds no sema symbol and
-        // fieldAddr returns null — lowerExpr returns null — case.end is left
-        // unterminated (IR verification failure). The guard is destroyed at the
-        // end of the arm iteration, restoring the outer substitution.
-        RecordSubstGuard armSubst(this,
-            dynamic_cast<const ast::DestructuringPattern*>(arm.pattern.get())
-                ? scrutTy : nullptr);
+        // narrow #11170 (§14.1, v0.377): the guard and the body of the arm are
+        // code of the enclosing body and are lowered under ITS substitution,
+        // as the arms of the statement form are (`lowerCaseStmt`). Sema gives
+        // the pattern's bindings their types at the scrutinee's instantiation
+        // (`substitutedChoicePayloadType`, `substituteGenericFieldType`), so
+        // the scrutinee's own parameters have no meaning here. (fix #1254
+        // installed them, from before sema did that: `T` of the body then
+        // read as the argument of a `G<int>` that is matched.)
         if (arm.guard) {
             auto* guardBB =
                 llvm::BasicBlock::Create(llvm_, "case.guard", currentFn_);
@@ -20972,6 +20968,17 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     // (LlvmBackend_Disposal.cpp #2047) and the value-like
                     // string release (also #2047) install the same guard;
                     // this arm-binding path was the asymmetric omission.
+                    // narrow #11170: the scrutinee's type is resolved in the
+                    // enclosing body's substitution BEFORE the guard replaces
+                    // it. A nested pattern is matched under the guard, where
+                    // `T` of a payload type `G<Rc<T>>` would be the
+                    // choice's own parameter. (An uninstantiated template
+                    // body resolves nothing: a nested type is in ITS terms
+                    // there, and the guard's `T := G<T>` would nest it again.)
+                    if (!genericSubstSemaTy_.empty() &&
+                        !emittingGenericTemplateBody_)
+                        scrutTy =
+                            types_->substitute(scrutTy, genericSubstSemaTy_);
                     RecordSubstGuard choiceMatchSubst(this, scrutTy);
                     llvm::Value* tagVal =
                         builder_.CreateExtractValue(scrut, {0}, "choice.tag");
@@ -21712,8 +21719,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // generic-payload substitution. Fix #3899 (§14.1/§19.3, v0.294)
         // closed the CODEGEN side of that gap: the DestructuringPattern slot
         // loop below installs its own `RecordSubstGuard` (`destrSubst`, ~line
-        // 11590) BEFORE computing any slot's field type — a different guard
-        // from `armSubst` (~line 9771, for the arm BODY, fix #1254) — but the
+        // 11590) BEFORE computing any slot's field type, but the
         // three slot-type call sites read the bare, unsubstituted
         // `recordMemberType` instead of `recordMemberTypeResolved` (the
         // accessor that actually consults `destrSubst`), so `Box<int?>`'s
@@ -23026,6 +23032,10 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // field GEPs use the correct concrete element types. Without this the
         // unspecialized placeholder struct (T→i32) is used, which can mismatch
         // the actual runtime struct layout for non-int type arguments.
+        // As for a choice above (narrow #11170).
+        if (scrutTy && !genericSubstSemaTy_.empty() &&
+            !emittingGenericTemplateBody_)
+            scrutTy = types_->substitute(scrutTy, genericSubstSemaTy_);
         RecordSubstGuard destrSubst(this, scrutTy);
         // Ensure the record struct (and fieldIndex_) is populated.
         llvm::StructType* recSt = recordStruct(recTy);

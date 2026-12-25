@@ -8713,6 +8713,11 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsStringPayload(
     const sema::TypeRef* rt =
         v.type ? ctx_.resolvedType(*v.type) : ctx_.exprType(*v.init);
     rt = resolveTypeParamRef(rt);
+    // narrow #11170 (§14.1, §35.4, v0.377): a local of a generic body is an
+    // owner at the instantiation being lowered. `G<U>` over `U = string` is
+    // `G<string>` there and takes its path; read as written, its payload was
+    // no `string`, and the local neither retained nor released it.
+    rt = types_->substitute(rt, genericSubstSemaTy_);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration) {
         return nullptr;
     }
@@ -8809,6 +8814,16 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsStringPayload(
         // unchanged — the existing behavior.
         const sema::TypeRef* ft = common::substitutedChoicePayloadType(
             pf, choiceDecl, rt, ctx_);
+        // narrow #11170 (§14.1, v0.377): a payload still typed by a bare type
+        // parameter. This walk can run before the instantiation is in place;
+        // the construction is lowered under it. So the argument is recorded
+        // here, and the construction decides there whether the payload is a
+        // `string` and whether the argument is a borrow (§35.3 lowering).
+        if (isBareTypeParamRef(ft)) {
+            if (allPositional && i < call->args.size() && call->args[i].value)
+                borrowArgs.push_back(call->args[i].value.get());
+            continue;
+        }
         if (!ft || ft->kind != sema::TypeRef::Kind::Primitive ||
             ft->primitive != sema::PrimitiveType::String) {
             continue;  // non-string payload field — irrelevant to this walk

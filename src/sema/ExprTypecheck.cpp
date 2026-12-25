@@ -30351,7 +30351,13 @@ void ExprTC::bindNestedDestructuringNames(
             // types purely by NAME — the bare `T` (declared non-nullable)
             // reaches the gate, and `B(1..5)` is wrongly admitted at a
             // substituted nullable instantiation.
-            if (fieldTy) {
+            //
+            // narrow #11170 (§14.1, v0.377): a choice payload is substituted
+            // already (`substitutedChoicePayloadType` above). A second pass
+            // over the result reads the argument's own `T` as the choice's
+            // parameter: in a body over `T`, `d` of `A(A(d))` over
+            // `G<G<Rc<T>>>` became `Rc<Rc<T>>`.
+            if (fieldTy && !ndChoiceCase) {
                 fieldTy = substituteGenericFieldType(fieldTy, ndScrutTy);
             }
             // §19.3 (v0.294, #3692): same slot-declared-type gate, one

@@ -67,6 +67,46 @@ const sema::TypeRef* TypeInstantiator::substitute(
     return t;
 }
 
+bool TypeInstantiator::ownSubstitutionMisbinds(
+        const sema::TypeRef* mentioned, const sema::TypeRef* inst,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>& body,
+        const std::unordered_set<std::string_view>* unbound) {
+    if (!mentioned || !inst || !inst->declaration) return false;
+    const std::vector<std::string_view> names =
+        sema::genericParamNames(inst->declaration);
+    if (names.empty() || names.size() != inst->genericArgs.size())
+        return false;
+    auto ownOf = [&](std::string_view name) -> const sema::TypeRef* {
+        for (std::size_t i = 0; i < names.size(); ++i)
+            if (names[i] == name) return inst->genericArgs[i];
+        return nullptr;
+    };
+    // `substitute` returns its argument when it names no mapped parameter.
+    auto mentions = [&](std::string_view name, const sema::TypeRef* as) {
+        const std::unordered_map<std::string_view, const sema::TypeRef*> one{
+            {name, as}};
+        return substitute(mentioned, one) != mentioned;
+    };
+    for (const auto& [name, type] : body) {
+        if (!type || !mentions(name, type)) continue;
+        const sema::TypeRef* own = ownOf(name);
+        if (!own || type_identity::typeIdentitySpelling(own) !=
+                        type_identity::typeIdentitySpelling(type))
+            return true;
+    }
+    if (!unbound) return false;
+    for (std::string_view name : *unbound) {
+        if (body.count(name) || !mentions(name, inst)) continue;
+        const sema::TypeRef* own = ownOf(name);
+        const bool itself =
+            own && own->kind == sema::TypeRef::Kind::Named &&
+            !own->declaration && own->genericArgs.empty() && !own->nullable &&
+            own->headName() == name;
+        if (!itself) return true;
+    }
+    return false;
+}
+
 // Mints no descriptor, so it can size a descriptor global before that is
 // filled. The walk is bounded because a cyclic base clause survives error
 // recovery.

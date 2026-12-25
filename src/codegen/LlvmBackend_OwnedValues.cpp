@@ -4762,7 +4762,10 @@ bool Emitter::lowerValueLikeChoiceLocalReassign(const ast::AssignmentStmt& as) {
             "internal: value-like choice owner local has no slot (#6170)");
         return true;
     }
+    const ast::Expr* const outerConstruction =
+        std::exchange(ownerTakenConstruction_, as.value.get());
     llvm::Value* nv = lowerExpr(*as.value);
+    ownerTakenConstruction_ = outerConstruction;
     if (!nv) return true;  // lowering already reported
     retainValueLikeChoiceValue(as.value.get(), nv, rt);
     emitValueLikeChoiceActiveCaseStrRelease(slot, rt->declaration, rt,
