@@ -10267,7 +10267,9 @@ Emitter::BaseClauseExplicitCtor Emitter::baseClauseExplicitCtor(
     // type-class rejection, which is what stops a chain from binding a
     // wrongly-typed same-arity sibling), so no program that resolves today
     // can resolve differently here.
-    if (!r.cs && !clauseAllPositional) {
+    if (!r.cs && !clauseAllPositional &&
+        ctx_.newCtorSelection(&args) !=
+            sema::SemaContext::NewCtorSelection::Primary) {
         if (const sema::SemaContext::InheritanceClauseCtorBinding* pub =
                 ctx_.inheritanceClauseCtorBinding(&args))
             r.cs = pub->ctor;
@@ -14927,10 +14929,12 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         // that carries a body — with several constructors the first-declared
         // pick bound the wrong parameter list, failed to build the arguments,
         // and ran no constructor body at all, silently.
-        if (auto* pick = ctorForArgs(t, ne.args);
-            pick && !pick->isStatic && pick->decl != nullptr)
+        // Where the body of that constructor did not cross the module boundary,
+        // the construction is refused below: no other constructor stands in.
+        auto* pick = ctorForArgs(t, ne.args);
+        if (pick && !pick->isStatic && pick->decl != nullptr)
             importedGenericExplicitCs = pick;
-        if (!importedGenericExplicitCs) {
+        if (!pick) {
             for (sema::Symbol* m : t->members) {
                 auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
                 if (cs && !cs->isStatic && cs->decl != nullptr) {

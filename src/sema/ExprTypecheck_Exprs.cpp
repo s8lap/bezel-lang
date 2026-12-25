@@ -18170,6 +18170,21 @@ const TypeRef* ExprTC::retypeOverloadLambda(const ast::LambdaExpr& lam,
     return lt->funcReturn;
 }
 
+void ExprTC::visitBranchValue(const ast::Expr& e) {
+    visitExpr(e);
+    // §7.4: "`ref` parameters do not narrow", nor does a path rooted at one.
+    const ast::Expr* root = &e;
+    while (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(root))
+        root = ma->target.get();
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(root);
+    auto* ps =
+        id ? dynamic_cast<ParameterSymbol*>(lookupName(id->name)) : nullptr;
+    if (isNarrowedNonNullRead(&e) && !(ps && ps->modifier == "ref"))
+        narrowedBranchReads_.insert(&e);
+    else
+        narrowedBranchReads_.erase(&e);
+}
+
 void ExprTC::visitChildren(const ast::Expr& e) {
     if (auto* be = dynamic_cast<const ast::BinaryExpr*>(&e)) {
         if (be->left) visitExpr(*be->left);
@@ -23087,7 +23102,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             collectNarrowings(ce->condition.get(), /*forTrueBranch=*/true);
             markedArmSlot_ = ce->thenValue.get();
             if (thenDead) ++constDeadOperandDepth_;
-            visitExpr(*ce->thenValue);
+            visitBranchValue(*ce->thenValue);
             if (thenDead) --constDeadOperandDepth_;
             thenExitNull = nullNarrowed_;
             thenExitInit = initNarrowed_;
@@ -23103,7 +23118,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
             collectNarrowings(ce->condition.get(), /*forTrueBranch=*/false);
             markedArmSlot_ = ce->elseValue.get();
             if (elseDead) ++constDeadOperandDepth_;
-            visitExpr(*ce->elseValue);
+            visitBranchValue(*ce->elseValue);
             if (elseDead) --constDeadOperandDepth_;
         }
         markedArmSlot_ = savedSlot;
@@ -25326,7 +25341,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // position — announce the exact child node.
                         const ast::Expr* savedMtSlot = markedArmSlot_;
                         markedArmSlot_ = arm.exprBody.get();
-                        visitExpr(*arm.exprBody);
+                        visitBranchValue(*arm.exprBody);
                         markedArmSlot_ = savedMtSlot;
                     }
                     for (const auto& s : arm.stmts) if (s) visitStmt(*s);
@@ -25520,7 +25535,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                 // marked-transfer admission position.
                                 const ast::Expr* savedMtSlot = markedArmSlot_;
                                 markedArmSlot_ = arm.exprBody.get();
-                                visitExpr(*arm.exprBody);
+                                visitBranchValue(*arm.exprBody);
                                 markedArmSlot_ = savedMtSlot;
                             }
                             for (const auto& bs : arm.stmts)
@@ -25989,7 +26004,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // position — announce the exact child node.
                         const ast::Expr* savedMtSlot = markedArmSlot_;
                         markedArmSlot_ = arm.exprBody.get();
-                        visitExpr(*arm.exprBody);
+                        visitBranchValue(*arm.exprBody);
                         markedArmSlot_ = savedMtSlot;
                     }
                     for (const auto& s : arm.stmts) if (s) visitStmt(*s);
@@ -26050,7 +26065,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // position — announce the exact child node.
                         const ast::Expr* savedMtSlot = markedArmSlot_;
                         markedArmSlot_ = arm.exprBody.get();
-                        visitExpr(*arm.exprBody);
+                        visitBranchValue(*arm.exprBody);
                         markedArmSlot_ = savedMtSlot;
                     }
                     for (const auto& s : arm.stmts) if (s) visitStmt(*s);

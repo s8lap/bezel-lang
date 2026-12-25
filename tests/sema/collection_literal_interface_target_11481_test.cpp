@@ -75,6 +75,7 @@
 
 using bezel::test::JitResult;
 using bezel::test::ModuleSource;
+using bezel::test::diagnosticMessageContains;
 using bezel::test::failedAtCompileTimeWithRealLocation;
 using bezel::test::runAot;
 using bezel::test::runAotModules;
@@ -245,8 +246,9 @@ BEZEL_TEST(sema_collection_literal_interface_target_11481,
 }
 
 // An IMPORTED class with BOTH a primary constructor and an explicit one: the
-// call binds the explicit constructor, whose parameter is
-// `IEnumerable<int>`. Pre-fix the literal was admitted.
+// two are ranked (§22.6, #11104) and neither takes the literal, so the refusal
+// is the one that the same class gets in one module. Pre-fix the literal was
+// admitted.
 BEZEL_TEST(sema_collection_literal_interface_target_11481,
            imported_class_with_primary_and_explicit_ctor_refused_spec_15_4) {
     const auto r = runAotModules(
@@ -260,7 +262,10 @@ BEZEL_TEST(sema_collection_literal_interface_target_11481,
              "end C; ",
              "using var c := new OLib.C([1, 2, 3]); Console.WriteLine(c.N);"),
         "M");
-    BEZEL_EXPECT_TRUE(refusedByRule15_4(r, "IEnumerable"));
+    BEZEL_EXPECT_EQ(r.ran, false);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(r));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "no overload of `new C` is applicable"));
 }
 
 // A USER-declared interface at an IMPORTED constructor's parameter: pre-fix

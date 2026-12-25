@@ -505,18 +505,6 @@ static bool isOpenTypeParamRef(const TypeRef* t) {
            t->genericArgs.empty() && t->isResolvedTypeParam();
 }
 
-// A type parameter the resolver recorded, at any depth of `t`.
-static bool mentionsOpenTypeParamRef(const TypeRef* t) {
-    if (!t) return false;
-    if (isOpenTypeParamRef(t)) return true;
-    for (const TypeRef* ga : t->genericArgs)
-        if (mentionsOpenTypeParamRef(ga)) return true;
-    if (mentionsOpenTypeParamRef(t->arrayElement)) return true;
-    for (const TypeRef::FuncParam& fp : t->funcParams)
-        if (mentionsOpenTypeParamRef(fp.type)) return true;
-    return mentionsOpenTypeParamRef(t->funcReturn);
-}
-
 // fix #8742 / #8741 (§14.2 *Type-parameter bounds*, v0.359): `where S: U`,
 // where U's substitution has NO declaration to walk -- a primitive, or an
 // opaque type parameter in scope. "A substitution S for `T` satisfies
@@ -5180,7 +5168,10 @@ ExprTC::CellGrade ExprTC::gradeTypeCell(const TypeRef* from, const TypeRef* to,
                  : common::isBuiltinInterfaceHead(to->headName()));
         if (toLibraryInterface && isBuiltinExceptionRef(from) &&
             namedTypeSimpleName(to) == "IFailure")
-            return G::Unknown;
+            return common::isBuiltinFailureMarkedException(
+                       namedTypeSimpleName(from))
+                       ? G::Convert
+                       : G::NotApplicable;
         if (classifyArgDecides(to) &&
             !(toLibraryInterface && isStdlibValueBuiltinType(from)))
             return G::NotApplicable;
@@ -5220,6 +5211,8 @@ ExprTC::CellGrade ExprTC::gradeTypeCell(const TypeRef* from, const TypeRef* to,
                 /*includeDeclarationless=*/true);
         return reached ? G::Convert : G::NotApplicable;
     }
+    // Nothing else converts to a type parameter (§5.1): `Array<T>` is no `T`.
+    if (!isGenericCandidate && typeParam(to)) return G::NotApplicable;
     if (differentInvariantInstantiations(from, to)) return G::NotApplicable;
     if (reach == GenericHeadReach::Converts) return G::Convert;
     if (reach == GenericHeadReach::OtherArgs ||
@@ -5463,50 +5456,18 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // type arguments apart — and 57 codegen rows went red. The
     // `genericArgs.empty()` guard below keeps that population out.
     //
-    // fix #10652 (§22.6, v0.368): a column where every candidate's parameter
-    // is the argument's own type is exact at each of them and asks for no
-    // judgement of that population, so it does not leave the other columns (a
-    // collection literal beside it) to the declaration order. At a `new`
-    // site only (no `isGeneric`): the method path ranks beside such an
-    // argument in `resolveMethodOverload`.
-    const auto exactAtEveryCandidate = [&](std::size_t i) {
-        if (!isGeneric.empty() || !argTypes[i]) return false;
-        for (const auto& pts : paramTypes)
-            if (i >= pts.size() || !pts[i] ||
-                gradeTypeCell(argTypes[i], pts[i], false) != CellGrade::Exact ||
-                // The ref of a lazy sequence does not say whether it is
-                // ordered: that grade is no certain one.
-                orderIsUnknownAt(argTypes[i], pts[i]))
-                return false;
-        return true;
-    };
-    // Beside a collection literal a plain argument of such a type is graded
-    // as the method path grades it, so the call is ranked and is not left to
-    // the declaration order. Only where every candidate's cell has a grade and
-    // no parameter there names a type parameter (a `this(...)` / `base(...)`
-    // row is not substituted); any other column leaves the call undecided as
-    // before (#6690).
-    const bool besideLiteral =
-        std::any_of(collectionCol.begin(), collectionCol.end(),
-                    [](const auto* cl) { return cl != nullptr; });
-    const auto gradedBesideLiteral = [&](std::size_t i) {
-        if (!besideLiteral || !isGeneric.empty() || !argTypes[i]) return false;
-        const ast::Expr* arg = i < argExprs.size() ? argExprs[i] : nullptr;
-        for (const auto& pts : paramTypes) {
-            if (i >= pts.size() || !pts[i] || mentionsOpenTypeParamRef(pts[i]))
-                return false;
-            if (gradeArgumentCell(arg, argTypes[i], pts[i],
-                                  i < refOutCol.size() && refOutCol[i],
-                                  /*isGenericCandidate=*/false) ==
-                CellGrade::Unknown)
-                return false;
-        }
-        return true;
-    };
+    // fix #11104, #6690 (§22.6, §5.1, v0.377): at a CONSTRUCTOR call (no
+    // `isGeneric`: a constructor is never a generic candidate, §14.5) an
+    // argument of any type is a graded column. `gradeArgumentCell` reads the
+    // type arguments of a constructed type and the interfaces of a built-in
+    // one, as it does for a method (`resolveMethodOverload`); a cell it leaves
+    // open is `openCell` below. The method path ranks beside such an argument
+    // in `resolveMethodOverload`, so for a method the guard stands.
+    const bool constructorCall = isGeneric.empty();
     for (std::size_t i = 0; i < nArg; ++i)
         if (!lambdaCol[i] && !collectionCol[i] &&
-            !classifyArgDecides(argTypes[i]) && !exactAtEveryCandidate(i) &&
-            !gradedBesideLiteral(i)) {
+            !classifyArgDecides(argTypes[i]) &&
+            !(constructorCall && argTypes[i])) {
             // fix #NNNN (§22.6, v0.298): all candidates are inapplicable when
             // the argument types themselves can't be judged.
             res.applicable.assign(nCand, false);
@@ -5523,7 +5484,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // per §22.6, never a silent first-declared pick), which can reject a call
     // that previously compiled by picking the first-declared overload; the
     // flips are listed in the #5862 commit bodies.
-    for (std::size_t i = 0; i < nArg; ++i) {
+    for (std::size_t i = 0; i < nArg && !constructorCall; ++i) {
         if (!isBuiltinExceptionRef(argTypes[i])) continue;
         for (const auto& pts : paramTypes) {
             const TypeRef* pt = i < pts.size() ? pts[i] : nullptr;
@@ -5567,8 +5528,10 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // boxing conversions to generic interfaces) or returns NotApplicable (for
     // truly unrankable type pairs), which is the same outcome the guard gave
     // them — just reached through the normal classification path.
-    // fix #6642: candidate c has a lambda cell this grid cannot judge.
-    std::vector<bool> lambdaUnknown(nCand, false);
+    // fix #6642, #11104: candidate c has a cell this grid cannot judge: a
+    // lambda whose type at c is not known here, or a plain argument of a
+    // constructor call that `gradeArgumentCell` leaves open.
+    std::vector<bool> openCell(nCand, false);
     // fix #10611 (§15.4 / §22.6, v0.361): candidate c has a collection-literal
     // cell this grid cannot judge (`collectionUnknown`).
     std::vector<bool> collectionUnknown(nCand, false);
@@ -5591,6 +5554,18 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                     continue;
                 }
                 ArgMatch m = ArgMatch::Exact;
+                // §5.1: of the types that are no function type a closure
+                // reaches `Object` alone, by a conversion.
+                if (const TypeRef* slot = paramTypes[c][i];
+                    constructorCall && slot &&
+                    slot->kind != TypeRef::Kind::Function &&
+                    slot->kind != TypeRef::Kind::Error) {
+                    const bool toObject = slot->kind == TypeRef::Kind::Primitive;
+                    grid[c][i] =
+                        toObject ? ArgMatch::Convert : ArgMatch::NotApplicable;
+                    if (!toObject) res.applicable[c] = false;
+                    continue;
+                }
                 // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*,
                 // §14.5 *Function-typed arguments, left to right*, v0.363):
                 // the cell's grade comes from the resolution's §14.5 phase-2
@@ -5604,7 +5579,8 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                     g = (*lambdaGrades)[c][i];
                     haveGrade = true;
                 } else {
-                    g = gradeLambdaLiteralCell(*lambdaCol[i], paramTypes[c][i]);
+                    g = gradeLambdaLiteralCell(*lambdaCol[i], paramTypes[c][i],
+                                               constructorCall);
                 }
                 switch (g) {
                     case LambdaCellGrade::Unknown:
@@ -5622,7 +5598,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                         // columns, the defaulted-arity tie-break and the
                         // non-generic preference decide.
                         if (neutralLambdaCols) break;
-                        lambdaUnknown[c] = true;
+                        openCell[c] = true;
                         break;
                     case LambdaCellGrade::NotApplicable:
                         m = ArgMatch::NotApplicable;
@@ -5657,6 +5633,35 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                 g = CellGrade::NotApplicable;
             if (collectionCol[i] && g == CellGrade::Unknown)
                 collectionUnknown[c] = true;
+            // §5.1, §7.3: a `T?` converts to no non-nullable type.
+            if (const TypeRef* at = argStaticTypeForOverload(arg, argTypes[i]);
+                constructorCall && !collectionCol[i] &&
+                g == CellGrade::Convert && at && at->nullable &&
+                paramTypes[c][i] && !paramTypes[c][i]->nullable)
+                g = CellGrade::NotApplicable;
+            if (constructorCall && !collectionCol[i]) {
+                const TypeRef* at = argTypes[i];
+                const bool atOrdered = orderIsUnknownAt(at, paramTypes[c][i]);
+                if (isUnnamedLazySequence(at) && g == CellGrade::Exact) {
+                    // A lazy sequence is exact at the one interface it is: the
+                    // ordered one after `OrderBy` (stdlib §5).
+                    if (atOrdered != at->orderedLazy) g = CellGrade::Convert;
+                    if (atOrdered && !at->orderedLazy) openCell[c] = true;
+                } else if (atOrdered && g != CellGrade::NotApplicable) {
+                    // Inside another type its order is not known: the cell may
+                    // be exact, and no candidate is preferred to this one here.
+                    openCell[c] = true;
+                    g = CellGrade::Exact;
+                } else if (g == CellGrade::Unknown && paramTypes[c][i] &&
+                           (!classifyArgDecides(at) ||
+                            isBuiltinExceptionRef(at))) {
+                    // Any other open cell is a pair of types that differ: it
+                    // converts or does not apply, so an exact candidate is
+                    // better than it.
+                    openCell[c] = true;
+                    g = CellGrade::Convert;
+                }
+            }
             // An unknown parameter type filters no candidate; an argument that
             // reaches a known one by no conversion found does not apply.
             const bool filters = paramTypes[c][i] && !collectionCol[i];
@@ -5670,16 +5675,6 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
         }
     }
 
-    // fix #6642: a candidate some other cell already rules out is
-    // inapplicable whatever its lambda cell would be; an otherwise-applicable
-    // one with an ungraded lambda cell leaves the ranking undecided, as it was
-    // before the column was graded.
-    for (std::size_t c = 0; c < nCand; ++c)
-        if (res.applicable[c] && lambdaUnknown[c]) {
-            res.outcome = OverloadOutcome::Undecidable;
-            return res;
-        }
-
     // fix #10652 (§22.6 *Collection-literal arguments*, v0.368): what is left
     // of the literal column's "cannot decide".
     //
@@ -5691,6 +5686,11 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     bool unranked = false;
     for (std::size_t c = 0; c < nCand; ++c)
         if (res.applicable[c] && collectionUnknown[c]) unranked = true;
+    // fix #6642, #11104: a candidate some other cell already rules out is
+    // inapplicable whatever its open cell would be.
+    bool anyOpen = false;
+    for (std::size_t c = 0; c < nCand; ++c)
+        if (res.applicable[c] && openCell[c]) anyOpen = true;
 
     std::vector<std::size_t> appl;
     for (std::size_t c = 0; c < nCand; ++c)
@@ -5813,7 +5813,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
         return res;
     }
     for (std::size_t cx : appl) {
-        bool dominatesAll = !unranked;
+        bool dominatesAll = !unranked && !openCell[cx];
         for (std::size_t cy : appl) {
             if (cx == cy) continue;
             if (!unambiguouslyBetter(cx, cy)) { dominatesAll = false; break; }
@@ -5824,6 +5824,25 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
             publishWinnerNarrowing(res.winnerIndex);
             return res;
         }
+    }
+
+    // An open cell may still rule its candidate out, so no ambiguity is
+    // certain. Among the candidates without one the best is taken: a lambda is
+    // typed for one candidate, and at the others its cell is the open one.
+    if (anyOpen) {
+        for (std::size_t cx : appl)
+            if (!openCell[cx] &&
+                std::all_of(appl.begin(), appl.end(), [&](std::size_t cy) {
+                    return cx == cy || openCell[cy] ||
+                           unambiguouslyBetter(cx, cy);
+                })) {
+                res.outcome = OverloadOutcome::Resolved;
+                res.winnerIndex = cx;
+                publishWinnerNarrowing(cx);
+                return res;
+            }
+        res.outcome = OverloadOutcome::Undecidable;
+        return res;
     }
 
     // §22.6 step 3: no candidate is unambiguously better → ambiguous,
@@ -6558,6 +6577,7 @@ static std::string spelledResolvedTypeForSignature(const TypeRef* t) {
             else if (t->declaration)
                 nm = t->declaration->name;
             s.append(nm.data(), nm.size());
+            if (nm.empty()) s += t->headName();  // an imported built-in head
             if (!t->genericArgs.empty()) {
                 s += '<';
                 for (std::size_t i = 0; i < t->genericArgs.size(); ++i) {
@@ -7266,13 +7286,21 @@ static bool lambdaBodyIsBareNull(const ast::Expr* arg, const TypeRef* lamTy) {
 // not widen to (§5.1 constant narrowing may still admit it), and any slot or
 // return type the grid's type-pair grading does not judge.
 ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
-    const ast::LambdaExpr& lam, const TypeRef* slot) {
+    const ast::LambdaExpr& lam, const TypeRef* slot, bool constructorCall) {
     using G = LambdaCellGrade;
-    if (!slot || slot->kind != TypeRef::Kind::Function || lam.isAsync)
-        return G::Unknown;
+    if (!slot || slot->kind != TypeRef::Kind::Function) return G::Unknown;
+    if (constructorCall && lam.params.size() != slot->funcParams.size())
+        return G::NotApplicable;
+    // §30.6: an `async` lambda returns a task, never a primitive.
+    if (constructorCall && lam.isAsync && slot->funcReturn &&
+        slot->funcReturn->kind == TypeRef::Kind::Primitive &&
+        slot->funcReturn->primitive != PrimitiveType::Object)
+        return G::NotApplicable;
+    if (lam.isAsync && !constructorCall) return G::Unknown;
     if (lam.params.size() != slot->funcParams.size()) return G::NotApplicable;
     const TypeRef* lt = ctx_.exprType(lam);
-    if (!lt || lt->kind != TypeRef::Kind::Function || !lt->funcReturn ||
+    if (!lt || lt->kind != TypeRef::Kind::Function ||
+        (!constructorCall && !lt->funcReturn) ||
         lt->funcParams.size() != lam.params.size() || !slot->funcReturn)
         return G::Unknown;
     // The same type pairs `resolveOverload`'s `judgeable` admits.
@@ -7319,10 +7347,24 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
         if (p.destructure) return G::Unknown;
         const TypeRef* lp = lt->funcParams[k].type;
         const TypeRef* sp = slot->funcParams[k].type;
-        if (!lp || !sp || !judgeable(lp) || !judgeable(sp)) return G::Unknown;
+        if (!lp || !sp) return G::Unknown;
+        // §27.1: a written parameter type is written with its modifier.
+        if (constructorCall && p.type &&
+            (p.modifier == "ref") != (slot->funcParams[k].modifier == "ref"))
+            return G::NotApplicable;
+        if (!constructorCall && (!judgeable(lp) || !judgeable(sp)))
+            return G::Unknown;
         if (sameTypeBySpelling(lp, sp) && lp->nullable == sp->nullable)
             continue;
         if (!p.type) return G::Unknown;
+        // fix #11104 (§27.1.1): two different primitives are no identity, and
+        // `string` converts to no other.
+        if (constructorCall && lp->kind == TypeRef::Kind::Primitive &&
+            sp->kind == TypeRef::Kind::Primitive &&
+            lp->primitive != sp->primitive &&
+            lp->primitive != PrimitiveType::Object &&
+            sp->primitive != PrimitiveType::Object)
+            return G::NotApplicable;
         if (lp->kind == TypeRef::Kind::Primitive &&
             sp->kind == TypeRef::Kind::Primitive &&
             lp->primitive != PrimitiveType::Object &&
@@ -7334,6 +7376,11 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
     }
     const TypeRef* r = lt->funcReturn;
     const TypeRef* sr = slot->funcReturn;
+    // §5.1: `null` converts to no slot without the `?`.
+    if (constructorCall && !lam.isAsync && !sr->nullable &&
+        lambdaBodyIsBareNull(&lam, lt) && judgeable(sr))
+        return G::NotApplicable;
+    if (!r) return G::Unknown;
     bool hasValueReturn = false;
     bool intLiteralReturn = false;
     if (lam.isBlockBody)
@@ -7353,6 +7400,33 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
             e = u->operand.get();
         if (dynamic_cast<const ast::IntLiteralExpr*>(e)) intLiteralReturn = true;
     }
+    // §30.6: the value an `async` lambda returns is judged at the `T` of the
+    // slot's `Task<T>`; one that returns none is a `Task`.
+    if (lam.isAsync) {
+        const auto task = [](const TypeRef* t) {
+            return t->kind == TypeRef::Kind::Named && t->headName() == "Task";
+        };
+        if (!task(sr)) return G::Unknown;
+        const TypeRef* have = !task(r)                 ? r
+                              : r->genericArgs.empty() ? nullptr
+                                                       : r->genericArgs[0];
+        const bool value = lam.isBlockBody
+                               ? hasValueReturn
+                               : have && have->kind != TypeRef::Kind::Unit;
+        if (sr->genericArgs.empty()) return value ? G::Convert : G::Exact;
+        if (!value) return lam.isBlockBody ? G::Unknown : G::NotApplicable;
+        const TypeRef* want = sr->genericArgs[0];
+        if (!have || !want) return G::Unknown;
+        if (intLiteralReturn && isIntegerParamForOverload(want))
+            return want->primitive == PrimitiveType::Int ? G::Exact
+                                                         : G::Convert;
+        switch (gradeTypeCell(have, want, /*isGenericCandidate=*/false)) {
+            case CellGrade::Exact: return G::Exact;
+            case CellGrade::Convert: return G::Convert;
+            case CellGrade::NotApplicable: return G::NotApplicable;
+            case CellGrade::Unknown: return G::Unknown;
+        }
+    }
     if (lambdaBodyIsBareNull(&lam, lt)) return G::Unknown;
     // A block body with no value-carrying `return` whose recorded return is
     // not `()` diverges (the `int` placeholder): not judged (#6161).
@@ -7366,7 +7440,10 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
         if (r->kind == TypeRef::Kind::Primitive &&
             sr->kind == TypeRef::Kind::Primitive)
             return G::NotApplicable;
-        return G::Unknown;
+        return constructorCall &&
+                       gradeTypeCell(r, sr, false) == CellGrade::NotApplicable
+                   ? G::NotApplicable
+                   : G::Unknown;
     }
     if (sr->kind == TypeRef::Kind::Unit) {
         if (r->kind == TypeRef::Kind::Unit) return G::Exact;
@@ -7380,7 +7457,19 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
         // concrete-slot predicate).
         return judgeable(sr) ? G::NotApplicable : G::Unknown;
     }
-    if (!judgeable(r) || !judgeable(sr)) return G::Unknown;
+    if (!judgeable(r) || !judgeable(sr)) {
+        // fix #11104: any other pair of types is graded as an argument's is. A
+        // collection literal has no type of its own (§15.4).
+        if (!constructorCall || lam.isBlockBody ||
+            dynamic_cast<const ast::CollectionLiteralExpr*>(lam.exprBody.get()))
+            return G::Unknown;
+        switch (gradeTypeCell(r, sr, /*isGenericCandidate=*/false)) {
+            case CellGrade::Exact: return G::Exact;
+            case CellGrade::Convert: return G::Convert;
+            case CellGrade::NotApplicable: return G::NotApplicable;
+            case CellGrade::Unknown: return G::Unknown;
+        }
+    }
     // fix #10654 (§12.9 / §22.6, v0.361): two DIFFERENT instantiations of one
     // INVARIANT head are related by no §5.1 conversion (§12.9 — a user class
     // and a user record are invariant in their type arguments). The
@@ -37175,6 +37264,31 @@ void ExprTC::checkChainRefOutModifiers(const ast::ConstructorDecl& cd) {
             "only for a `ref`/`out` parameter)");
 }
 
+const TypeRef* ExprTC::baseInstantiationAt(const TypeSymbol& derived,
+                                            const TypeSymbol& base) {
+    for (std::size_t i = 0; i < derived.baseTypeRefs.size() &&
+                            i < derived.baseTypes.size();
+         ++i)
+        if (derived.baseTypes[i] == &base) return derived.baseTypeRefs[i];
+    return nullptr;
+}
+
+void ExprTC::checkConstructorChain(const ast::ConstructorDecl& cd) {
+    // fix #3583 (§22.8 step 0 / §22.10 / §22.5, v0.286): publish the §22.5
+    // binding of a `this(...)` chain to this class's PRIMARY constructor, which
+    // is where §22.8 puts step 0 for such a constructor.
+    publishPrimaryCtorChainBinding(cd);
+    // narrow #4791 (§12.8 / §22.5 / §22.6, v0.307): the typed half of the
+    // #3793 self-chain check, for the named chains the resolver defers.
+    checkDeferredNamedThisChain(cd);
+    // fix #4905 (§22.3, v0.307): the call-site `ref`/`out` rule at the
+    // chain call, which no other check applies to a chain.
+    checkChainRefOutModifiers(cd);
+    // fix #4824 (§22.5 / §12.8, v0.307): a chain call no candidate
+    // constructor binds (the silent zero-fill).
+    checkChainCallBinding(cd);
+}
+
 // fix #4824 (§22.5 "Optional parameters and named arguments" / §22.6 /
 // §12.8, v0.307): §22.5 binding at a `this(...)` / `base(...)` chain call
 // whose target is an EXPLICIT constructor. §22.5: "Every parameter that
@@ -37210,9 +37324,10 @@ void ExprTC::checkChainRefOutModifiers(const ast::ConstructorDecl& cd) {
 //   * a zero-argument `base()` into a base with no primary list
 //     (`reportNoParameterlessBaseCtor`, #4549);
 //   * a misplaced or duplicated chain call (the resolver's §12.8 errors).
-// An imported target with a primary list is skipped too: no per-field
-// default crosses the wire for it (#3202), so the binder would call a
-// defaulted primary parameter required.
+// An imported target with a primary list is not reported on, and is ranked only
+// where that list's defaults do not matter: no per-field default crosses the
+// wire for it (#3202), so the binder would call a defaulted primary parameter
+// required.
 // // per §22.5, fix #4824
 void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
     if (!currentType_ || cd.isStatic || cd.body.empty() || !cd.body[0])
@@ -37220,6 +37335,7 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
     bool isThis = false;
     const ast::CallExpr* chain = ast::chainCallOfStmt(*cd.body[0], isThis);
     if (!chain) return;
+    ctx_.forgetSelectedCtor(&chain->args);
     for (std::size_t i = 1; i < cd.body.size(); ++i) {
         bool ignored = false;
         if (cd.body[i] && ast::chainCallOfStmt(*cd.body[i], ignored)) return;
@@ -37317,7 +37433,6 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
                                      baseRef);
         return;
     }
-    if (target->hasPositionalFields && ctx_.isImported(target)) return;
     // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the BASE class's
     // INSTANTIATION at this site. The base's own type parameters are written
     // in the base's scope, so a formal declared in terms of them is read at
@@ -37330,15 +37445,8 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
     // no parallel entry (an IMPORTED base — its `baseTypeRefs` are absent,
     // see the note in `ExprTypecheck_Calls.cpp`'s override-signature walk)
     // leaves this null, and the §5.1 check stays deferred, as it was.
-    const TypeRef* baseInst = nullptr;
-    if (!isThis && currentType_) {
-        for (std::size_t bi = 0; bi < currentType_->baseTypes.size(); ++bi) {
-            if (currentType_->baseTypes[bi] != target) continue;
-            if (bi < currentType_->baseTypeRefs.size())
-                baseInst = currentType_->baseTypeRefs[bi];
-            break;
-        }
-    }
+    const TypeRef* baseInst =
+        isThis ? nullptr : baseInstantiationAt(*currentType_, *target);
     const std::size_t n = chain->args.size();
 
     std::vector<ConstructorSymbol*> ctors;
@@ -37348,7 +37456,15 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
         if (!cs || cs->isStatic) continue;
         if (isThis && cs->decl == &cd) continue;  // §12.8: another ctor
         ctors.push_back(cs);
-        if (cs->params.size() == n) arityMatch = true;
+        // §22.5: a constructor that fills the rest from its defaults takes the
+        // call too.
+        if (cs->params.size() == n ||
+            (cs->params.size() > n &&
+             bindArgsToParams(sema::FormalsView::of(*cs), chain->args,
+                              chain->span.begin, std::string(),
+                              /*emit=*/false)
+                 .ok))
+            arityMatch = true;
     }
     if (isThis) {
         // The #3793 self-chain domain (TypeResolution_Checks.cpp), including
@@ -37374,13 +37490,13 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
     const std::vector<ast::CallArgument>& args = chain->args;
     const SourceLocation loc = chain->span.begin;
     std::vector<const Symbol*> fields;
+    bool primaryBinds = false;
     if (target->hasPositionalFields) {
         fields = recordPositionalFieldSymbols(target);
-        if (!fields.empty() &&
-            bindArgsToParams(sema::FormalsView::of(fields), args, loc, desc,
-                             /*emit=*/false)
-                .ok)
-            return;
+        primaryBinds = !fields.empty() &&
+                       bindArgsToParams(sema::FormalsView::of(fields), args,
+                                        loc, desc, /*emit=*/false)
+                           .ok;
     }
     // §22.7: a class declaring no constructor at all has the implicit
     // parameterless one (only reachable as a `base(...)` target here).
@@ -37395,9 +37511,26 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
                              /*emit=*/false)
                 .ok)
             binders.push_back(cs);
+    if (target->hasPositionalFields && ctx_.isImported(target) &&
+        (binders.empty() || (!primaryBinds && fields.size() > n)))
+        return;
+    if (primaryBinds) {
+        // The primary alone is checked by its own arm (#3623).
+        if (binders.empty()) return;
+        // fix #11104 (§22.6, §22.7): beside a declared constructor that binds
+        // too it is one candidate of the call.
+        binders.insert(binders.begin(), nullptr);
+    }
     if (!binders.empty()) {
-        checkChainCallApplicability(*chain, *target, isThis, binders, desc,
-                                    baseInst);
+        (void)resolveConstructorCall(args, loc, *target, binders, desc,
+                                     isThis ? "this" : "base", baseInst);
+        // §22.5: the primary constructor was chosen beside declared ones.
+        if (ctx_.newCtorSelection(&args) ==
+            SemaContext::NewCtorSelection::Primary)
+            ctx_.setPositionalBinding(
+                chain, bindArgsToParams(sema::FormalsView::of(fields), args,
+                                        loc, desc, /*emit=*/false)
+                           .paramToArg);
         return;
     }
 
@@ -37495,31 +37628,113 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
 //     exact diagnostics a lone-constructor `new T(...)` of the same shape gets;
 //   * several — `resolveOverload` over the bound argument rows, which reports
 //     "no overload … is applicable" (§22.6 step 1) or the ambiguity.
-// Deliberately NOT checked here, each conservative (it can only leave a
-// program accepted that is accepted today, never add a false reject):
-//   * a call carrying any `ref`/`out`/`owned`/discard argument — §22.3's
-//     call-site rule is `checkChainRefOutModifiers`' (#4905), and `new`'s
-//     overloaded arm skips modifiers the same way; a candidate that binds a
-//     plain argument to a `ref`/`out` formal is dropped as inapplicable;
-//   * several candidates when one declares an `owned`/`scoped` formal —
-//     §22.6 stage 4 is not modelled by `resolveOverload`;
-//   * a `base(...)` into a GENERIC base class — the base's type arguments are
-//     not on `baseTypes`' TypeSymbol, so a `T` parameter cannot be
-//     substituted here;
-//   * a candidate with no `ast::ConstructorDecl` (an imported base) —
-//     `checkArgsAgainstParams` / the §22.6 rows read declared `ast::Param`s;
-//   * the primary parameter list — `checkChainCallBinding` returns before
-//     this when it binds (its §5.1 check is #3623's, via
-//     `checkPositionalArgsAssignable`);
-//   * the winner of a resolved §22.6 ranking is not published for codegen
-//     (the `setResolvedNewCtor` twin of #4853): `ctorForArgs` still selects.
+// fix #11104 (§22.6, §22.7, §22.10, v0.377): it serves every constructor call
+// that is not an `ast::NewExpr` of a local class: an inheritance clause and a
+// `new` of an imported type too. `owned`, `scoped`, an imported constructor and
+// the primary one are ranked, and the constructor is recorded for codegen.
 // // per §22.6, fix #4854
-void ExprTC::checkChainCallApplicability(
-    const ast::CallExpr& chain, const TypeSymbol& target, bool isThis,
-    const std::vector<ConstructorSymbol*>& binders, const std::string& desc,
-    const TypeRef* baseInstantiation) {
-    for (const ast::CallArgument& a : chain.args)
-        if (!a.modifier.empty() || a.isDiscard || !a.value) return;
+void ExprTC::checkRankedArguments(const std::vector<ast::CallArgument>& args,
+                                  const std::vector<const TypeRef*>& formals,
+                                  const std::function<void()>& check) {
+    const std::size_t mark = ctx_.diagnostics().diagnostics().size();
+    check();
+    const auto& all = ctx_.diagnostics().diagnostics();
+    if (all.size() == mark) return;
+    const std::vector<Diagnostic> found(all.begin() + mark, all.end());
+    // Each argument with its parameter type, and each element of a literal with
+    // the element type.
+    std::vector<std::pair<const ast::Expr*, const TypeRef*>> cells;
+    for (std::size_t i = 0; i < args.size() && i < formals.size(); ++i)
+        cells.emplace_back(args[i].value.get(), formals[i]);
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        const auto [value, to] = cells[i];
+        const auto* literal =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+        if (!literal || literal->isDict || !to || to->genericArgs.size() != 1)
+            continue;
+        for (const auto& element : literal->elements)
+            cells.emplace_back(element.get(), to->genericArgs[0]);
+    }
+    const auto rankingAdmits = [&](const Diagnostic& d) {
+        if (d.message.find("not implicitly convertible") == std::string::npos)
+            return false;
+        for (const auto& [value, to] : cells) {
+            if (!value || d.location.line != value->span.begin.line ||
+                d.location.column != value->span.begin.column)
+                continue;
+            const TypeRef* from = ctx_.exprType(*value);
+            if (!from || !to || from->kind != TypeRef::Kind::Named ||
+                to->kind != TypeRef::Kind::Named || from->nullable)
+                continue;
+            const CellGrade g = gradeTypeCell(from, to, false);
+            if (g == CellGrade::Exact || g == CellGrade::Convert) return true;
+        }
+        return false;
+    };
+    ctx_.diagnostics().rollbackTo(mark);
+    for (const Diagnostic& d : found)
+        if (!rankingAdmits(d))
+            ctx_.diagnostics().report(d.severity, d.location, d.message);
+}
+
+ExprTC::ConstructorLambdaGrades ExprTC::gradeConstructorLambdas(
+    const std::vector<const ast::Expr*>& args,
+    const std::vector<std::vector<const TypeRef*>>& paramTypes) {
+    ConstructorLambdaGrades out;
+    std::vector<std::pair<std::size_t, const ast::LambdaExpr*>> open;
+    for (std::size_t i = 0; i < args.size(); ++i)
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(args[i]))
+            if (std::any_of(lam->params.begin(), lam->params.end(),
+                            [](const auto& p) { return !p.type; }))
+                open.emplace_back(i, lam);
+    if (open.empty()) return out;
+    const auto typeAt = [this, paramTypes](std::size_t c, std::size_t i,
+                                           const ast::LambdaExpr& lam) {
+        const TypeRef* slot = paramTypes[c][i];
+        return slot && slot->kind == TypeRef::Kind::Function &&
+               slot->funcParams.size() == lam.params.size() &&
+               retypeOverloadLambda(lam, slot) != nullptr;
+    };
+    out.grades.resize(paramTypes.size());
+    for (std::size_t c = 0; c < paramTypes.size(); ++c) {
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            auto* lam = dynamic_cast<const ast::LambdaExpr*>(args[i]);
+            out.grades[c].push_back(
+                lam ? gradeLambdaLiteralCell(*lam, paramTypes[c][i],
+                                             /*constructorCall=*/true)
+                    : LambdaCellGrade::Unknown);
+        }
+        for (const auto& [i, lam] : open) {
+            TypeRef* const recorded = ctx_.exprType(*lam);
+            const std::size_t mark = ctx_.diagnostics().diagnostics().size();
+            const std::size_t errors = ctx_.diagnostics().errorCount();
+            const bool typed = typeAt(c, i, *lam);
+            const bool failed = ctx_.diagnostics().errorCount() > errors;
+            ctx_.diagnostics().rollbackTo(mark);
+            if (failed)
+                out.grades[c][i] = LambdaCellGrade::NotApplicable;
+            else if (typed)
+                out.grades[c][i] = gradeLambdaLiteralCell(
+                    *lam, paramTypes[c][i], /*constructorCall=*/true);
+            ctx_.setExprType(const_cast<ast::LambdaExpr*>(lam), recorded);
+        }
+    }
+    out.retypeAt = [open, typeAt](std::size_t c) {
+        for (const auto& [i, lam] : open) (void)typeAt(c, i, *lam);
+    };
+    return out;
+}
+
+bool ExprTC::resolveConstructorCall(
+    const std::vector<ast::CallArgument>& args, SourceLocation loc,
+    const TypeSymbol& target, const std::vector<ConstructorSymbol*>& binders,
+    const std::string& desc, const std::string& callName,
+    const TypeRef* instantiation) {
+    bool anyModifier = false;
+    for (const ast::CallArgument& a : args) {
+        if (!a.value && !a.isDiscard) return true;
+        if (a.isDiscard || !a.modifier.empty()) anyModifier = true;
+    }
     // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the `base(...)` call into
     // a GENERIC base was NOT checked at all — the line below used to return
     // unconditionally, so no argument of such a call was ever compared with
@@ -37562,111 +37777,175 @@ void ExprTC::checkChainCallApplicability(
     // formal is the identity row and stays admitted; `null` at a `V?` and
     // `default(V)` at a `V` stay admitted; a base whose instantiation this
     // site does not record (an IMPORTED base) keeps the deferral.
-    const bool genericBase = !isThis && !target.genericParams.empty();
-    if (genericBase && !baseInstantiation) return;
-    const SourceLocation loc = chain.span.begin;
-    // §22.6 stage 3 counts the `ref`/`out` modifiers: every argument here is
-    // plain, so a candidate binding one to a `ref`/`out` formal is
-    // inapplicable (the one predicate `ctorForArgs` also uses, #4924). With
-    // none left, `checkChainRefOutModifiers` has already reported.
-    std::vector<const ast::ConstructorDecl*> decls;
-    bool anyParamModifier = false;
+    const bool generic = callName != "this" && !target.genericParams.empty();
+    if (generic && !instantiation) return true;
+    const bool imported = ctx_.isImported(&target);
+    // fix #11104 (§22.6, v0.377): the candidates are read off their symbols, so
+    // an imported base's constructors are ranked as a local one's are. A null
+    // entry of `binders` is the PRIMARY constructor, a candidate like any other
+    // (§22.7, §22.10).
+    const std::vector<const Symbol*> fields = recordPositionalFieldSymbols(&target);
+    const auto formalsOf = [&](const ConstructorSymbol* cs) {
+        return cs ? sema::FormalsView::of(*cs) : sema::FormalsView::of(fields);
+    };
+    // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): a formal of a generic base is
+    // read at THIS site's instantiation of it, so the argument is graded
+    // against the formal it really binds.
+    const auto formalType = [&](const ConstructorSymbol* cs, std::size_t j) {
+        const TypeRef* t = nullptr;
+        // SEAM-ACCESSOR: an imported constructor answers by its symbol.
+        auto* od = cs ? dynamic_cast<const ast::ConstructorDecl*>(cs->decl)
+                      : nullptr;
+        if (!cs)
+            t = sema::storageComponentType(fields[j], ctx_);
+        else if (od && od->params[j].type)
+            t = ctx_.resolvedType(*od->params[j].type);
+        if (cs && !t) t = sema::formalParamResolvedType(*cs, j);
+        return t && generic
+                   ? sema::typeAtInstantiation(t, &target, instantiation, ctx_)
+                   : t;
+    };
+    // §22.6 stage 3 counts the `ref`/`out` modifiers. `owned` and `scoped`
+    // never distinguish overloads (§22.6, v0.370).
+    std::vector<ConstructorSymbol*> cands;
+    std::vector<BindResult> binds;
     for (ConstructorSymbol* cs : binders) {
-        // SEAM-ACCESSOR: a null decl (imported constructor) defers the check.
-        auto* od = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
-        if (!od) return;
-        const BindResult b = bindArgsToParams(od->params, chain.args, loc,
-                                              desc, /*emit=*/false);
-        bool refOutOk = b.ok;
-        for (std::size_t j = 0; refOutOk && j < od->params.size(); ++j) {
-            const int ai = j < b.paramToArg.size() ? b.paramToArg[j] : -1;
-            if (ai >= 0 && !sema::callSiteRefOutMatches(
-                               std::string_view{}, od->params[j].modifier))
-                refOutOk = false;
-        }
-        if (!refOutOk) continue;
-        for (const ast::Param& p : od->params)
-            if (!p.modifier.empty()) anyParamModifier = true;
-        decls.push_back(od);
+        BindResult b = bindArgsToParams(formalsOf(cs), args, loc, desc,
+                                        /*emit=*/false);
+        bool applies = b.ok;
+        for (std::size_t j = 0; applies && j < b.paramToArg.size(); ++j)
+            applies = b.paramToArg[j] < 0 ||
+                      refOutArgumentApplies(
+                          args[static_cast<std::size_t>(b.paramToArg[j])],
+                          cs ? sema::formalParamModifier(*cs, j)
+                             : std::string_view{},
+                          formalType(cs, j));
+        if (!applies) continue;
+        cands.push_back(cs);
+        binds.push_back(std::move(b));
     }
-    if (decls.empty()) return;
-    if (decls.size() == 1) {
-        // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the base's formal types
-        // are read at THIS site's instantiation of the base — `classParent` is
-        // the BASE class (the receiver of the chain call) and
-        // `baseInstantiation` the arguments this site supplies it with, and
-        // `checkArgsAgainstParams` substitutes the base's own type parameters
-        // through them before the §5.1 comparison. Both are null for the
-        // `this(...)` twin, whose target is the class itself and whose
-        // formals are written in this scope already.
-        checkArgsAgainstParams(
-            decls[0]->params, chain.args, loc, desc,
-            /*classTarget=*/nullptr,
-            /*classParent=*/genericBase ? const_cast<TypeSymbol*>(&target)
+    if (cands.empty()) return false;
+    // The §5.1 check of every argument against candidate `c`.
+    const auto checkEach = [&](std::size_t c) {
+        const ConstructorSymbol* cs = cands[c];
+        const bool byDecl = cs && !imported && !anyModifier;
+        // SEAM-ACCESSOR: an imported constructor is checked by its symbol.
+        auto* od = byDecl ? dynamic_cast<const ast::ConstructorDecl*>(cs->decl)
+                          : nullptr;
+        if (od) {
+            // fix #11357: `classParent` is the BASE class (the receiver of the
+            // chain call); both are null for the `this(...)` twin, whose
+            // formals are written in this scope already.
+            checkArgsAgainstParams(
+                od->params, args, loc, desc,
+                /*classTarget=*/nullptr,
+                /*classParent=*/generic ? const_cast<TypeSymbol*>(&target)
                                         : nullptr,
-            /*calleeMethodDecl=*/nullptr, /*extBinding=*/nullptr,
-            /*explicitSubst=*/nullptr, /*inferredSubst=*/nullptr,
-            /*constraintBound=*/nullptr,
-            /*baseInstantiation=*/genericBase ? baseInstantiation : nullptr);
-        return;
-    }
-    // §22.6 stage 4 (`owned` / ownership-mode applicability) is not modelled
-    // by `resolveOverload`, so a set with any `owned`/`scoped` formal defers.
-    if (anyParamModifier) return;
-    // §22.6 over the bound rows, built as `checkNewExprArgs`' overloaded arm
-    // builds them (parameter order, defaulted slots dropped).
-    std::vector<std::vector<const TypeRef*>> paramTypes(decls.size());
-    std::vector<std::vector<const TypeRef*>> argTypeRows(decls.size());
-    std::vector<std::vector<int>> argIdxRows(decls.size());
-    std::vector<std::string> candNames(decls.size());
-    std::vector<bool> fillsDefault(decls.size(), false);
-    for (std::size_t c = 0; c < decls.size(); ++c) {
-        const auto& params = decls[c]->params;
-        const BindResult b = bindArgsToParams(params, chain.args, loc, desc,
-                                              /*emit=*/false);
-        if (!b.ok) return;  // cannot happen: `binders` all bound
-        for (std::size_t j = 0; j < params.size(); ++j) {
-            const int ai = j < b.paramToArg.size() ? b.paramToArg[j] : -1;
-            if (ai < 0) { fillsDefault[c] = true; continue; }
-            const TypeRef* pt =
-                params[j].type ? ctx_.resolvedType(*params[j].type) : nullptr;
-            // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): the base's
-            // formal types are read at THIS site's instantiation of the base,
-            // the same substitution the single-candidate arm above runs — so
-            // the §22.6 ranking grades the argument against the formal it
-            // really binds, not against the base's own (uninstantiated) type
-            // parameter.
-            const ast::Expr* av =
-                chain.args[static_cast<std::size_t>(ai)].value.get();
-            if (pt && genericBase && baseInstantiation)
-                pt = const_cast<TypeRef*>(sema::typeAtInstantiation(
-                    pt, &target, baseInstantiation, ctx_));
-            paramTypes[c].push_back(pt);
-            argTypeRows[c].push_back(av ? ctx_.exprType(*av) : nullptr);
-            argIdxRows[c].push_back(ai);
+                /*calleeMethodDecl=*/nullptr, /*extBinding=*/nullptr,
+                /*explicitSubst=*/nullptr, /*inferredSubst=*/nullptr,
+                /*constraintBound=*/nullptr,
+                /*baseInstantiation=*/generic ? instantiation : nullptr);
+            return;
         }
-        candNames[c] = std::string(isThis ? "this" : "base") +
-                       methodSignatureString("", params);
+        for (std::size_t j = 0; j < binds[c].paramToArg.size(); ++j) {
+            const int ai = binds[c].paramToArg[j];
+            const TypeRef* formal = ai < 0 ? nullptr : formalType(cs, j);
+            if (!formal) continue;
+            const ast::CallArgument& a = args[static_cast<std::size_t>(ai)];
+            if (a.isDiscard || !a.modifier.empty()) continue;
+            const ast::Expr* av = a.value.get();
+            checkAssignable(ctx_.exprType(*av), const_cast<TypeRef*>(formal),
+                            av->span.begin,
+                            argumentSiteWhat(formalsOf(cs).name(j), desc), av);
+        }
+    };
+    const auto checkAgainst = [&](std::size_t c) {
+        std::vector<const TypeRef*> formals(args.size(), nullptr);
+        for (std::size_t j = 0; j < binds[c].paramToArg.size(); ++j)
+            if (const int ai = binds[c].paramToArg[j]; ai >= 0)
+                formals[static_cast<std::size_t>(ai)] = formalType(cands[c], j);
+        checkRankedArguments(args, formals, [&] { checkEach(c); });
+    };
+    // The constructor of the call is recorded for codegen, which lowers it
+    // and does not choose one (`Emitter::ctorForArgs`).
+    const auto record = [&](std::size_t c) {
+        if (cands[c])
+            ctx_.setResolvedNewCtor(&args, cands[c]);
+        else
+            ctx_.setNewCtorSelection(&args,
+                                     SemaContext::NewCtorSelection::Primary);
+    };
+    if (cands.size() == 1) {
+        record(0);
+        checkAgainst(0);
+        return true;
     }
-    // resolveOverload shares one argument vector across candidates; defer if
-    // the bound shapes diverge (as `checkNewExprArgs` does).
-    for (std::size_t c = 1; c < decls.size(); ++c)
-        if (argIdxRows[c] != argIdxRows[0]) return;
-    // Row order, so `argExprs[i]` is the argument behind `argTypeRows[0][i]`
-    // (the §5.1 constant-narrowing re-type indexes the two together).
+    // §22.6 over the bound rows, in call-argument order (a candidate that binds
+    // the arguments in another order is ranked too).
+    std::vector<std::vector<const TypeRef*>> paramTypes(cands.size());
+    std::vector<std::string> candNames(cands.size());
+    std::vector<bool> fillsDefault(cands.size(), false);
+    for (std::size_t c = 0; c < cands.size(); ++c) {
+        paramTypes[c].assign(args.size(), nullptr);
+        std::vector<const TypeRef*> formals;
+        for (std::size_t j = 0; j < binds[c].paramToArg.size(); ++j) {
+            const int ai = binds[c].paramToArg[j];
+            formals.push_back(formalType(cands[c], j));
+            if (ai < 0)
+                fillsDefault[c] = true;
+            else
+                paramTypes[c][static_cast<std::size_t>(ai)] = formals.back();
+        }
+        // SEAM-ACCESSOR: an imported constructor is cited by its symbol.
+        auto* od = cands[c] ? dynamic_cast<const ast::ConstructorDecl*>(
+                                  cands[c]->decl)
+                            : nullptr;
+        candNames[c] = callName;
+        if (od) {
+            candNames[c] = methodSignatureString(candNames[c], od->params);
+            continue;
+        }
+        candNames[c] += "(";
+        for (std::size_t j = 0; j < formals.size(); ++j)
+            candNames[c] += (j ? ", " : "") +
+                            spelledResolvedTypeForSignature(formals[j]);
+        candNames[c] += ")";
+    }
+    std::vector<const TypeRef*> argTypes;
     std::vector<const ast::Expr*> argExprs;
-    for (int ai : argIdxRows[0])
-        argExprs.push_back(chain.args[static_cast<std::size_t>(ai)].value.get());
-    // fix #6593 (a): a `ref`/`out` column keeps the declared type (§22.6).
     std::vector<bool> refOutCol;
-    for (int ai : argIdxRows[0])
-        refOutCol.push_back(isRefOutArgModifier(
-            chain.args[static_cast<std::size_t>(ai)].modifier));
-    (void)resolveOverload(paramTypes, argTypeRows[0], fillsDefault, candNames,
-                          loc, desc, /*extraNote=*/std::string(), argExprs,
-                          /*isGeneric=*/std::vector<bool>(),
-                          /*inferenceFailed=*/std::vector<bool>(),
-                          /*gradeLambdaArgs=*/false, refOutCol);
+    for (const ast::CallArgument& a : args) {
+        argTypes.push_back(a.value ? ctx_.exprType(*a.value) : nullptr);
+        argExprs.push_back(a.value.get());
+        refOutCol.push_back(isRefOutArgModifier(a.modifier));
+    }
+    dropInlineOutColumns(args, paramTypes, argTypes, argExprs, refOutCol);
+    const ConstructorLambdaGrades lambdas =
+        gradeConstructorLambdas(argExprs, paramTypes);
+    const OverloadResult r = resolveOverload(
+        paramTypes, argTypes, fillsDefault, candNames, loc, desc,
+        /*extraNote=*/std::string(), argExprs,
+        /*isGeneric=*/std::vector<bool>(),
+        /*inferenceFailed=*/std::vector<bool>(), /*gradeLambdaArgs=*/true,
+        refOutCol, /*neutralLambdaCols=*/false,
+        lambdas.grades.empty() ? nullptr : &lambdas.grades);
+    if (r.outcome != OverloadOutcome::Resolved) return true;
+    if (lambdas.retypeAt) lambdas.retypeAt(r.winnerIndex);
+    record(r.winnerIndex);
+    checkAgainst(r.winnerIndex);
+    return true;
+}
+
+bool ExprTC::refOutArgumentApplies(const ast::CallArgument& a,
+                                   std::string_view formalModifier,
+                                   const TypeRef* formal) {
+    if (!sema::callSiteRefOutMatches(a.modifier, formalModifier)) return false;
+    // §22.4: a recipient declared in the call takes its type from the formal.
+    if (!isRefOutArgModifier(a.modifier) || !a.value ||
+        a.modifier.find("var") != std::string_view::npos)
+        return true;
+    const TypeRef* own = ctx_.exprType(*a.value);
+    return !own || !formal || typeRefEqual(own, formal);
 }
 
 // fix #4484 (§22.5 "Optional parameters and named arguments" / §22.8 step 0 /
@@ -45592,7 +45871,8 @@ void ExprTC::dropInlineOutColumns(
     std::vector<const TypeRef*>& argTypes,
     std::vector<const ast::Expr*>& argExprs, std::vector<bool>& refOutCol) {
     for (std::size_t i = args.size(); i-- > 0;) {
-        if (args[i].modifier != "out var" && args[i].modifier != "out using var")
+        if (!args[i].isDiscard && args[i].modifier != "out var" &&
+            args[i].modifier != "out using var")
             continue;
         const auto at = static_cast<std::ptrdiff_t>(i);
         for (auto& row : paramTypes) row.erase(row.begin() + at);
@@ -45651,10 +45931,8 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
     // SEAM-DEBT: #4988 see the function comment above.
     auto* td = dynamic_cast<const ast::TypeDecl*>(t->decl);
     if (!td || td->positionalFields.empty()) return false;
-    // A call-site modifier or a discard is outside this ranking, exactly as
-    // for the body-constructor overload set below: defer.
     for (const auto& a : ne.args)
-        if (!a.modifier.empty() || a.isDiscard || !a.value) return false;
+        if (!a.value && !a.isDiscard) return false;
     const std::size_t nSupplied = ne.args.size();
     // fix #8134 (§22.6 "Overloading" / §22.15 "The throw carve-out", v0.355):
     // the §22.6 WINNER this ranking computes is PUBLISHED for the pure-body
@@ -45687,6 +45965,9 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
         BindResult pb = bindArgsToParams(td->positionalFields, ne.args,
                                          ne.span.begin, std::string(),
                                          /*emit=*/false);
+        // §22.3: no primary parameter takes a `ref` or `out` argument.
+        for (const auto& a : ne.args)
+            if (isRefOutArgModifier(a.modifier)) pb.ok = false;
         if (!pb.ok) {
             // fix #8852 (§9.1 / §28.3.8, v0.359): the PRIMARY does not bind
             // the call, so it is not a candidate (§22.5) and the invoked
@@ -45702,12 +45983,13 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
             // instead of re-deriving one.
             ctx_.setNewCtorSelection(
                 &ne.args, SemaContext::NewCtorSelection::Declared);
-            return false;  // the primary is not a candidate: no tie
+        } else {
+            cands.push_back(&td->positionalFields);
+            binds.push_back(std::move(pb));
+            candCtors.push_back(nullptr);
         }
-        cands.push_back(&td->positionalFields);
-        binds.push_back(std::move(pb));
-        candCtors.push_back(nullptr);
     }
+    const bool primaryBinds = !cands.empty();
     for (Symbol* m : t->members) {
         auto* cs = dynamic_cast<ConstructorSymbol*>(m);
         if (!cs || cs->isStatic) continue;
@@ -45715,11 +45997,45 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
         if (!cd) continue;
         BindResult b = bindArgsToParams(cd->params, ne.args, ne.span.begin,
                                         std::string(), /*emit=*/false);
+        for (std::size_t j = 0; b.ok && j < b.paramToArg.size(); ++j) {
+            const ast::Param& p = cd->params[j];
+            b.ok = b.paramToArg[j] < 0 ||
+                   refOutArgumentApplies(
+                       ne.args[static_cast<std::size_t>(b.paramToArg[j])],
+                       p.modifier,
+                       p.type ? substituteMemberType(
+                                    ctx_.resolvedType(*p.type), &ne, t)
+                              : nullptr);
+        }
         if (!b.ok) continue;
         cands.push_back(&cd->params);
         binds.push_back(std::move(b));
         candCtors.push_back(cs);
     }
+    // The declared constructor of the call is recorded for codegen, which
+    // lowers it and does not choose one (`Emitter::ctorForArgs`).
+    const auto select = [&](std::size_t c) {
+        ctx_.setResolvedNewCtor(&ne.args, candCtors[c]);
+        typeInlineOutArguments(ne, t, *candCtors[c], binds[c].paramToArg);
+        std::vector<const TypeRef*> formals(ne.args.size(), nullptr);
+        for (std::size_t j = 0; j < binds[c].paramToArg.size(); ++j) {
+            const ast::Param& p = (*cands[c])[j];
+            if (const int ai = binds[c].paramToArg[j]; ai >= 0 && p.type)
+                formals[static_cast<std::size_t>(ai)] = substituteMemberType(
+                    ctx_.resolvedType(*p.type), &ne, t);
+        }
+        checkRankedArguments(ne.args, formals, [&] {
+            checkArgsAgainstParams(*cands[c], ne.args, ne.span.begin,
+                                   std::string("`new ") +
+                                       std::string(t->name) + "`",
+                                   &ne, t);
+        });
+    };
+    if (cands.size() == 1 && !primaryBinds) {
+        select(0);
+        return false;
+    }
+    if (cands.empty()) return false;  // reported by the caller (§22.5)
     if (cands.size() < 2) {
         // ONE candidate — the class PRIMARY: it binds and NO body constructor
         // does, so the PRIMARY is the invoked constructor (§22.10). It
@@ -45736,22 +46052,14 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
 
     // Lay every candidate's bound parameters out in call-argument order (the
     // shared column order resolveOverload needs; §22.5 binds each supplied
-    // argument to exactly one parameter). Bail, leaving the call deferred,
-    // where this ranking would be incomplete:
-    //  - a `ref`/`out` formal at a bound position: §22.3 makes it
-    //    inapplicable to a modifier-free argument (the §22.6 pipeline's
-    //    step 3), which resolveOverload does not model;
-    //  - candidates whose modifiers differ at one argument (an ordinary-
-    //    `owned` or `scoped` difference): §22.6's ownership-mode
-    //    applicability decides those, which resolveOverload does not model.
+    // argument to exactly one parameter). `owned` and `scoped` never
+    // distinguish overloads (§22.6, v0.370).
     std::vector<std::vector<const TypeRef*>> paramTypes(cands.size());
-    std::vector<std::vector<std::string_view>> mods(cands.size());
     std::vector<bool> fillsDefault(cands.size(), false);
     std::vector<std::string> candNames(cands.size());
     for (std::size_t c = 0; c < cands.size(); ++c) {
         const auto& params = *cands[c];
         paramTypes[c].assign(nSupplied, nullptr);
-        mods[c].assign(nSupplied, std::string_view{});
         std::vector<bool> seen(nSupplied, false);
         // fix #10548 (§22.6 *Overloading*, §14.1, v0.361): the candidate is
         // cited by its SUBSTITUTED signature — the types the ranking below
@@ -45789,25 +46097,20 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
             const auto a = static_cast<std::size_t>(ai);
             if (a >= nSupplied || seen[a]) return false;
             seen[a] = true;
-            const std::string_view pm = params[j].modifier;
-            if (pm == "ref" || pm == "out" || pm == "out owned") return false;
-            mods[c][a] = pm;
             paramTypes[c][a] = substTypes[j];
         }
         for (std::size_t a = 0; a < nSupplied; ++a)
             if (!seen[a]) return false;
         candNames[c] = std::string("new ") + std::string(t->name) +
                        methodSignatureString("", params, substParams) +
-                       (c == 0 ? " (primary constructor)" : "");
+                       (candCtors[c] ? "" : " (primary constructor)");
     }
-    for (std::size_t c = 1; c < cands.size(); ++c)
-        if (mods[c] != mods[0]) return false;
 
     std::vector<const TypeRef*> argTypes(nSupplied, nullptr);
     std::vector<const ast::Expr*> argExprs(nSupplied, nullptr);
     for (std::size_t i = 0; i < nSupplied; ++i) {
         argExprs[i] = ne.args[i].value.get();
-        argTypes[i] = ctx_.exprType(*ne.args[i].value);
+        if (argExprs[i]) argTypes[i] = ctx_.exprType(*argExprs[i]);
     }
     // resolveOverload re-types an in-range int constant for a narrower-int
     // parameter (§5.1 constant narrowing) as it classifies. This call only
@@ -45818,16 +46121,19 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
     std::vector<bool> refOutCol(nSupplied, false);
     for (std::size_t i = 0; i < nSupplied; ++i)
         refOutCol[i] = isRefOutArgModifier(ne.args[i].modifier);
+    dropInlineOutColumns(ne.args, paramTypes, argTypes, argExprs, refOutCol);
     OverloadResult res = resolveOverload(
         paramTypes, argTypes, fillsDefault, candNames, ne.span.begin,
         std::string("`new ") + std::string(t->name) + "`",
         /*extraNote=*/std::string(), argExprs,
         /*isGeneric=*/std::vector<bool>(),
         /*inferenceFailed=*/std::vector<bool>(),
-        /*gradeLambdaArgs=*/false, refOutCol);
-    for (std::size_t i = 0; i < nSupplied; ++i)
+        /*gradeLambdaArgs=*/true, refOutCol);
+    for (std::size_t i = 0; i < argExprs.size(); ++i)
         ctx_.setExprType(const_cast<ast::Expr*>(argExprs[i]),
                          const_cast<TypeRef*>(argTypes[i]));
+    if (res.outcome == OverloadOutcome::Resolved && candCtors[res.winnerIndex])
+        select(res.winnerIndex);
     // fix #8134 (§22.6 / §22.15, v0.355): the §22.6 WINNER is published for
     // the pure-body throw carve-out — the compiler's own answer, so the
     // carve-out never re-derives it. A UNIQUE winner only: an ambiguous or
@@ -45915,6 +46221,7 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
 }
 
 void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
+    ctx_.forgetSelectedCtor(&ne.args);
     // A class with a primary constructor (parenthesized params after
     // the name) carries those params on the TypeDecl rather than as
     // a ConstructorSymbol, and may combine with chained body
@@ -46031,7 +46338,11 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                             /*emit=*/true);
                     }
                 }
-                (void)resolvePrimaryBodyCtorOverload(ne, t);
+                if (const auto binders = importedNewBinders(ne, *t);
+                    ctx_.isImported(t) && binders.size() > 1)
+                    resolveImportedNew(ne, t, binders);
+                else
+                    (void)resolvePrimaryBodyCtorOverload(ne, t);
                 return;
             }
             // The positional fields are the constructor's parameter list
@@ -46243,6 +46554,8 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                 std::string("`new ") + std::string(t->name) + "`";
             int arityMatches = 0;
             ConstructorSymbol* boundCs = nullptr;
+            // fix #11104 (§22.6, §22.7): several that bind are ranked.
+            const auto binders = importedNewBinders(ne, *t);
             for (ConstructorSymbol* cs : ctors) {
                 BindResult b = bindArgsToParams(
                     sema::FormalsView::of(*cs), ne.args, ne.span.begin,
@@ -46251,6 +46564,10 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                     arityMatches++;
                     boundCs = cs;
                 }
+            }
+            if (binders.size() > 1) {
+                resolveImportedNew(ne, t, binders);
+                return;
             }
             if (arityMatches == 1 && boundCs) {
                 // Re-run with emit=true — publishes the §22.5 side-table
@@ -46331,9 +46648,6 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                                     a.value.get());  // per §7.4 / §27.6 (#1191)
                 }
                 return;
-            }
-            if (arityMatches > 1) {
-                return;  // overloaded explicit ctors — defer
             }
             // 0 matches — no explicit ctor matched the call. The CASCADE's
             // `else if` structure does NOT fall through to the primary-only
@@ -46687,7 +47001,6 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
         // expression to grade: defer, as before.
         bool anyRefOutArg = false;
         for (const auto& a : ne.args) {
-            if (a.isDiscard) return;
             if (!a.modifier.empty()) {
                 if (!isRefOutArgModifier(a.modifier)) return;
                 anyRefOutArg = true;
@@ -47077,18 +47390,15 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
             // §27.3 target checks because the formal it was typed against
             // belonged to one member of the set (#6161). Judge the arguments
             // against the CHOSEN constructor's signature, as the
-            // single-candidate arm does. A call with no lambda argument keeps
-            // the grid's verdict alone (every cell already exact or a §5.1
-            // conversion).
-            bool anyLambdaArg = false;
-            for (const auto& a : ne.args)
-                if (dynamic_cast<const ast::LambdaExpr*>(a.value.get()))
-                    anyLambdaArg = true;
-            if (anyLambdaArg)
-                checkArgsAgainstParams(
-                    decls[newRes.winnerIndex]->params, ne.args, ne.span.begin,
-                    std::string("`new ") + std::string(t->name) + "`", &ne,
-                    t);
+            // single-candidate arm and a method call do (#11104).
+            checkRankedArguments(
+                ne.args, paramTypes[newRes.winnerIndex], [&] {
+                    checkArgsAgainstParams(
+                        decls[newRes.winnerIndex]->params, ne.args,
+                        ne.span.begin,
+                        std::string("`new ") + std::string(t->name) + "`",
+                        &ne, t);
+                });
         }
         return;
     }
@@ -47546,6 +47856,69 @@ TypeRef* ExprTC::substitutePositionalFieldType(TypeRef* declared,
 // (§5.1) are checked. Multiple imported ctors (overloads) and named/modifier
 // arguments are conservatively skipped (cross-module ctor overload resolution is
 // deferred, as for imported method calls).
+std::vector<ConstructorSymbol*> ExprTC::importedNewBinders(
+    const ast::NewExpr& ne, const TypeSymbol& t) {
+    const auto binds = [&](sema::FormalsView formals) {
+        return bindArgsToParams(formals, ne.args, ne.span.begin, std::string(),
+                                /*emit=*/false)
+            .ok;
+    };
+    std::vector<ConstructorSymbol*> binders;
+    const std::vector<const Symbol*> primary = recordPositionalFieldSymbols(&t);
+    if (!primary.empty() && binds(sema::FormalsView::of(primary)))
+        binders.push_back(nullptr);
+    for (Symbol* m : t.members)
+        if (auto* cs = dynamic_cast<ConstructorSymbol*>(m);
+            cs && !cs->isStatic && binds(sema::FormalsView::of(*cs)))
+            binders.push_back(cs);
+    return binders;
+}
+
+void ExprTC::reportConstructorBodyNotExported(const ast::NewExpr& ne,
+                                              const TypeSymbol& t) {
+    ctx_.diagnostics().report(
+        Severity::Error, ne.span.begin,
+        std::string("constructing an imported generic type (`new ") +
+            std::string(t.name) +
+            "<...>`) requires the constructor body to have been exported "
+            "in the dependency's metadata (\xC2\xA7""14/#662 foundation C); "
+            "a zero-argument implicit-constructor generic class is accepted "
+            "(#662 foundation A)");
+}
+
+void ExprTC::resolveImportedNew(
+    const ast::NewExpr& ne, TypeSymbol* t,
+    const std::vector<ConstructorSymbol*>& binders) {
+    const std::string callName = "new " + std::string(t->name);
+    if (!resolveConstructorCall(
+            ne.args, ne.span.begin, *t, binders, "`" + callName + "`", callName,
+            ne.type ? ctx_.resolvedType(*ne.type) : nullptr)) {
+        ctx_.diagnostics().report(
+            Severity::Error, ne.span.begin,
+            "call to `" + callName +
+                "` has a call-site `ref`/`out` mismatch: no constructor takes "
+                "these arguments with these modifiers (§22.3, §22.6)");
+        return;
+    }
+    if (const ConstructorSymbol* cs = ctx_.resolvedNewCtor(&ne.args)) {
+        // §14.1, §2.8.2: an instantiation is compiled here from the body.
+        if (t->kind == ast::TypeDeclKind::Class && !t->genericParams.empty() &&
+            !cs->decl) {
+            reportConstructorBodyNotExported(ne, *t);
+            return;
+        }
+        // The §22.5 binding, in which the lowering orders the arguments.
+        const BindResult b =
+            bindArgsToParams(sema::FormalsView::of(*cs), ne.args, ne.span.begin,
+                             std::string(), /*emit=*/false);
+        ctx_.setNewExprPositionalBinding(&ne, b.paramToArg);
+        typeInlineOutArguments(ne, t, *cs, b.paramToArg);
+    } else if (ctx_.newCtorSelection(&ne.args) ==
+               SemaContext::NewCtorSelection::Primary) {
+        checkPositionalNewArgsFromSymbols(ne, t);
+    }
+}
+
 void ExprTC::checkImportedNewExprArgs(
     const ast::NewExpr& ne, TypeSymbol* t,
     const std::vector<ConstructorSymbol*>& ctors) {
@@ -47626,14 +47999,7 @@ void ExprTC::checkImportedNewExprArgs(
             // Foundation C: ctor body was loaded — fall through to arg-check.
         } else {
             // Still-gated shape: explicit ctor present but body not yet loaded.
-            ctx_.diagnostics().report(
-                Severity::Error, ne.span.begin,
-                std::string("constructing an imported generic type (`new ") +
-                    std::string(t->name) +
-                    "<...>`) requires the constructor body to have been exported "
-                    "in the dependency's metadata (\xC2\xA7""14/#662 foundation C); "
-                    "a zero-argument implicit-constructor generic class is accepted "
-                    "(#662 foundation A)");
+            reportConstructorBodyNotExported(ne, *t);
             return;
         }
     }
@@ -47722,21 +48088,8 @@ void ExprTC::checkImportedNewExprArgs(
         // whichever artifact declared the type). Mirrors the LOCAL overload
         // arm of `checkNewExprArgs`: the §22.5 binder filters, then §22.6
         // ranking (`resolveOverload`) reports the no-applicable / ambiguous
-        // diagnostic. Diagnosis only: the winner is NOT published, so
-        // codegen's imported-ctor lowering is unchanged. A call with a
-        // call-site modifier or discard stays deferred, as on the local arm.
-        for (const auto& a : ne.args)
-            if (!a.modifier.empty() || a.isDiscard) return;
-        std::vector<ConstructorSymbol*> cands;
-        std::vector<BindResult> binds;
-        for (ConstructorSymbol* c : ctors) {
-            BindResult b = bindArgsToParams(sema::FormalsView::of(*c), ne.args,
-                                            ne.span.begin, std::string(),
-                                            /*emit=*/false);
-            if (!b.ok) continue;
-            cands.push_back(c);
-            binds.push_back(std::move(b));
-        }
+        // diagnostic and publishes the winner (fix #5213, #11104).
+        const auto cands = importedNewBinders(ne, *t);
         const std::string newDesc =
             std::string("`new ") + std::string(t->name) + "`";
         if (cands.empty()) {
@@ -47762,195 +48115,7 @@ void ExprTC::checkImportedNewExprArgs(
                     "names, or takes fewer arguments (§22.5, §22.6)");
             return;
         }
-        // Per-candidate parameter types laid out in CALL-ARGUMENT order (the
-        // local arm's #4780 re-indexing); defaulted slots carry no pressure.
-        const std::size_t nSupplied = ne.args.size();
-        std::vector<std::vector<const TypeRef*>> paramTypes(cands.size());
-        std::vector<std::string> candNames(cands.size());
-        std::vector<bool> fillsDefault(cands.size(), false);
-        for (std::size_t c = 0; c < cands.size(); ++c) {
-            std::vector<const TypeRef*> byArg(nSupplied, nullptr);
-            std::vector<bool> seen(nSupplied, false);
-            const std::size_t np = sema::FormalsView::of(*cands[c]).size();
-            for (std::size_t j = 0; j < np; ++j) {
-                const int ai = binds[c].paramToArg[j];
-                if (ai < 0) { fillsDefault[c] = true; continue; }
-                if (static_cast<std::size_t>(ai) >= nSupplied ||
-                    seen[static_cast<std::size_t>(ai)])
-                    return;  // not a bijection onto the arguments: defer
-                seen[static_cast<std::size_t>(ai)] = true;
-                auto* ps = dynamic_cast<ParameterSymbol*>(cands[c]->params[j]);
-                TypeRef* pt = ps && ps->resolvedDeclType
-                                  ? substituteMemberType(ps->resolvedDeclType,
-                                                         &ne, t)
-                                  : nullptr;
-                // fix #6722 (§22.6, v0.340): no per-candidate re-type here.
-                // It left the LAST candidate's narrowing as the argument type
-                // every candidate was then graded from; `resolveOverload`
-                // re-types per cell from the argument's own type instead.
-                byArg[static_cast<std::size_t>(ai)] = pt;
-            }
-            paramTypes[c].swap(byArg);
-            std::string sig;
-            for (std::size_t j = 0; j < np; ++j) {
-                if (j) sig += ", ";
-                sig += std::string(sema::formalParamName(*cands[c], j));
-            }
-            candNames[c] = std::string("new ") + std::string(t->name) + "(" +
-                           sig + ")";
-        }
-        // fix #10851 (§2.8.2 clause 2, §2.8.3 rule 4, §5.1 / §22.6,
-        // v0.363): the IMPORTED OVERLOAD arm must refuse a non-conforming
-        // argument the way the ONE-MODULE overload arm refuses it. The
-        // local arm's `decls.size() == 1` case decides the call by the
-        // §5.1 PER-ARGUMENT check alone (`checkArgsAgainstParams`), so a
-        // `new Two("a")` against an overloaded one-module class is refused
-        // with
-        //
-        //   "the argument `n` to `new Two` has a type that is not
-        //    implicitly convertible to the target type (§5.1)"
-        //
-        // while the imported arm had NO such arm: it went straight to
-        // `resolveOverload`, whose §22.6 stage-4 diagnostic says
-        //
-        //   "no overload of `new Two` is applicable to these arguments;
-        //    every candidate would require a conversion that §5.1 does
-        //    not admit as implicit (§22.6)"
-        //
-        // — the SAME refusal in TWO SPELLINGS, and the imported one names
-        // no formal at all. §2.8.2 clause 2: "An external instantiation
-        // behaves identically to a same-module instantiation of the same
-        // generic at the same arguments"; §2.8.3 rule 4: the program types
-        // the same way whichever artifact declared the type. It is the
-        // twin rule #10823 enforced for the imported METHOD-call channel
-        // and #10843 for the imported SINGLE-constructor channel.
-        //
-        // The check is the imported SINGLE-constructor arm's own check
-        // (`checkImportedNewExprArgs`'s `ctors.size() == 1` arm): the
-        // candidate's formal type — substituted through this
-        // construction's concrete type arguments (#4543) — against the
-        // argument's own type, reported through `argumentSiteWhat` so the
-        // report names the FORMAL.
-        //
-        // It runs BEFORE the ranking, and a refusal STOPS the arm (ONE
-        // diagnostic, as in the one-module channel). An admissible argument
-        // falls through to the ranking UNCHANGED, so the §22.6 ranking, the
-        // collection-literal column (#10611) and the narrowed-read publish
-        // (#10655) keep their behaviour.
-        if (cands.size() == 1) {
-            const std::size_t errsBefore = ctx_.diagnostics().errorCount();
-            for (std::size_t j = 0; j < cands[0]->params.size(); ++j) {
-                if (j >= binds[0].paramToArg.size()) break;
-                const int ai = binds[0].paramToArg[j];
-                if (ai < 0) continue;  // a defaulted formal takes its default
-                if (static_cast<std::size_t>(ai) >= nSupplied) continue;
-                const ast::CallArgument& a =
-                    ne.args[static_cast<std::size_t>(ai)];
-                if (!a.value || a.isDiscard) continue;
-                auto* ps = dynamic_cast<ParameterSymbol*>(cands[0]->params[j]);
-                if (!ps || !ps->resolvedDeclType) continue;
-                // fix #4543 (§14.1 / §5.1 / §2.8.3 rule 4, v0.306): the
-                // formal is substituted through THIS construction's concrete
-                // type arguments, exactly as the imported single-constructor
-                // arm below does.
-                TypeRef* formal =
-                    substituteMemberType(ps->resolvedDeclType, &ne, t);
-                if (!formal) continue;
-                // fix #11481 (§15.4 / §2.8.3 rule 4, v0.377): the §15.4
-                // collection-literal target question, asked with the CANDIDATE
-                // constructor's own formal type — the same body the
-                // single-constructor arm below and the same-module
-                // constructor call ask.
-                if (checkCollectionLiteralArgTarget(*a.value, formal)) continue;
-                checkAssignable(ctx_.exprType(*a.value), formal,
-                                a.value->span.begin,
-                                argumentSiteWhat(
-                                    sema::formalParamName(*cands[0], j), newDesc),
-                                a.value.get());  // per §7.4 / §27.6 (#1191)
-            }
-            if (ctx_.diagnostics().errorCount() != errsBefore) return;
-        }
-        std::vector<const TypeRef*> argTypes(nSupplied, nullptr);
-        std::vector<const ast::Expr*> argExprs;
-        argExprs.reserve(nSupplied);
-        for (std::size_t i = 0; i < nSupplied; ++i) {
-            if (ne.args[i].value)
-                argTypes[i] = ctx_.exprType(*ne.args[i].value);
-            argExprs.push_back(ne.args[i].value.get());
-        }
-        // resolveOverload reports the ambiguous / unreachable diagnostic
-        // itself; Undecidable (unresolved types) defers, as before.
-        //
-        // fix #5213 (§22.5 / §22.6, v0.313; §2.5): the §22.6 winner is
-        // PUBLISHED for codegen (`ctx_.setResolvedNewCtor`, the imported twin
-        // of the local arm's #4853 publication), so the imported `new` lowers
-        // the constructor sema chose instead of re-selecting through
-        // `ctorForArgs`'s proxy (which missed generic-parameter and named-arg
-        // shapes and silently ran no constructor body).
-        // fix #6593 (a): a `ref`/`out` column keeps the declared type.
-        std::vector<bool> refOutCol(nSupplied, false);
-        for (std::size_t i = 0; i < nSupplied; ++i)
-            refOutCol[i] = isRefOutArgModifier(ne.args[i].modifier);
-        OverloadResult impRes = resolveOverload(
-            paramTypes, argTypes, fillsDefault, candNames, ne.span.begin,
-            newDesc, std::string(), argExprs,
-            /*isGeneric=*/std::vector<bool>(),
-            /*inferenceFailed=*/std::vector<bool>(),
-            /*gradeLambdaArgs=*/false, refOutCol);
-        if (impRes.outcome == OverloadOutcome::Resolved &&
-            impRes.winnerIndex < cands.size()) {
-            ctx_.setResolvedNewCtor(&ne.args, cands[impRes.winnerIndex]);
-            // The winner's §22.5 binding (formal -> call-argument index) rides
-            // the same side table the single-constructor arm writes, so the
-            // named-argument lowering reorders to declaration order.
-            ctx_.setNewExprPositionalBinding(
-                &ne, binds[impRes.winnerIndex].paramToArg);
-            // fix #10655 (§22.6 *The argument's static type* / §7.4, v0.361;
-            // §2.8.3 rule 4): "a read of a binding §7.4 has narrowed non-null
-            // is of its non-nullable type". Sema keeps such a read's exprType
-            // at its declared `T?` and PUBLISHES it where it meets a
-            // non-nullable value position, so `Emitter::lowerExpr` extracts
-            // the payload of the `{i8 hasValue; T}` carrier the read still
-            // loads (SemaContext::markNarrowedValueRead). `checkAssignable`
-            // is that publishing site (#6674), and the single-constructor
-            // arm below runs it per argument; this arm only ranked the
-            // candidates and published the winner — so a narrowed `int?`
-            // reaching the winner's `int` formal was handed to the imported
-            // constructor as the raw carrier and the LLVM verifier refused
-            // the module.
-            // Judge exactly those arguments against the WINNER's formal (the
-            // winner is applicable, so no diagnostic follows; the call only
-            // publishes the read).
-            ConstructorSymbol* win = cands[impRes.winnerIndex];
-            const auto& winP2A = binds[impRes.winnerIndex].paramToArg;
-            for (std::size_t j = 0;
-                 j < winP2A.size() && j < win->params.size(); ++j) {
-                const int ai = winP2A[j];
-                if (ai < 0 || static_cast<std::size_t>(ai) >= nSupplied)
-                    continue;
-                const ast::Expr* av =
-                    ne.args[static_cast<std::size_t>(ai)].value.get();
-                if (!av) continue;
-                TypeRef* at = ctx_.exprType(*av);
-                if (!at || !at->nullable || !isNarrowedNonNullRead(av))
-                    continue;
-                auto* ps = dynamic_cast<ParameterSymbol*>(win->params[j]);
-                if (!ps || !ps->resolvedDeclType) continue;
-                TypeRef* formal =
-                    substituteMemberType(ps->resolvedDeclType, &ne, t);
-                if (!formal || formal->nullable) continue;
-                checkAssignable(at, formal, av->span.begin,
-                                // fix #10843 (§2.8.2 clause 2, §2.8.3 rule 4,
-                                // §5.1, v0.363): the FORMAL's name, through
-                                // the SAME formatter the one-module channel
-                                // uses — the imported constructor channel
-                                // spelled the argument site with the POSITION
-                                // ("the `new Box`: argument 1 ...").
-                                argumentSiteWhat(
-                                    sema::formalParamName(*win, j), newDesc),
-                                av);  // per §7.4 / §22.6 (#10655)
-            }
-        }
+        resolveImportedNew(ne, t, cands);
         return;
     }
     ConstructorSymbol* cs = ctors[0];

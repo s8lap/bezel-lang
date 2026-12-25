@@ -1,5 +1,6 @@
 #include "sema/PureChecker.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -1251,11 +1252,16 @@ void PureBodyWalker::checkPureCtorChainPurity(
     // last-match-wins tie-break is untouched wherever it had a match to break.
     const ast::ConstructorDecl* declTarget = nullptr;
     const ConstructorSymbol* symTarget = nullptr;
+    // §22.6: the constructor that the typecheck resolved is the target; the
+    // number of arguments decides only where it recorded none.
+    const ConstructorSymbol* resolved = ctx_.resolvedNewCtor(&call->args);
+    const bool selectsPrimary = ctx_.newCtorSelection(&call->args) ==
+                                SemaContext::NewCtorSelection::Primary;
     for (Symbol* m : targetClass->members) {
         auto* ct = dynamic_cast<ConstructorSymbol*>(m);
-        if (!ct || ct->isStatic) continue;
+        if (!ct || ct->isStatic || selectsPrimary) continue;
         if (ct == &cs) continue;  // `this(...)` cannot recurse to itself
-        if (ct->params.size() != arity) continue;
+        if (resolved ? ct != resolved : ct->params.size() != arity) continue;
         symTarget = ct;
         if (const auto* cd2 =
                 dynamic_cast<const ast::ConstructorDecl*>(ct->decl))
@@ -1312,7 +1318,19 @@ void PureBodyWalker::checkPureCtorChainPurity(
                 dynamic_cast<const ast::TypeDecl*>(targetClass->decl);
             if (td && td->kind == ast::TypeDeclKind::Class &&
                 td->hasPositionalFields) {
+                // Several pure constructors may chain to it: say it once.
+                const std::size_t mark =
+                    ctx_.diagnostics().diagnostics().size();
                 checkPrimaryCtorConstructionContent(*td, targetClass);
+                const auto& all = ctx_.diagnostics().diagnostics();
+                const auto isNew = all.begin() + mark;
+                if (isNew != all.end() &&
+                    std::any_of(all.begin(), isNew, [&](const Diagnostic& d) {
+                        return d.location.offset == isNew->location.offset &&
+                               d.location.line == isNew->location.line &&
+                               d.message == isNew->message;
+                    }))
+                    ctx_.diagnostics().rollbackTo(mark);
             }
         }
         return;

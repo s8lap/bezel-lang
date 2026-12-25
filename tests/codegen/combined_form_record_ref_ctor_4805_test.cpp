@@ -17,12 +17,14 @@ namespace {
 
 // Row 1: ICE repro — combined-form record with ref-param, literal arg → clean §22.3
 BEZEL_TEST(rec_ref_ctor_4805, combined_form_literal_arg_rejects_clean_22_3) {
-    // The exact repro from #4805: combined-form record with explicit ctor
+    // The repro from #4805: combined-form record with explicit ctor
     // `constructor(ref x: int)`, called with literal `6` instead of `ref v`.
     // Must reject with the clean §22.3 diagnostic, NOT the #1386 ICE.
+    // The primary has two parameters since #11104, which ranks it too: with
+    // `(X: int)` the literal selects it (the next row).
     const char src[] = R"(
 module M;
-public record RefMod4775(X: int)
+public record RefMod4775(X: int, Y: int)
   public constructor(ref x: int)
     X := x;
   end constructor;
@@ -56,6 +58,30 @@ end Program;
     BEZEL_EXPECT_TRUE(hasParamRef);
     BEZEL_EXPECT_TRUE(hasSection);
     BEZEL_EXPECT_FALSE(hasIce);
+}
+
+// Row 1b, the exact repro from #4805. fix #11104 (§22.6, §22.3, v0.377): "The
+// caller writes `ref` at the call site", so a plain `6` does not reach
+// `constructor(ref x: int)`, and the primary constructor `(X: int)` is the one
+// candidate that applies.
+BEZEL_TEST(rec_ref_ctor_4805, combined_form_literal_arg_selects_the_primary_22_6) {
+    const char src[] = R"(
+module M;
+public record RefMod4775(X: int)
+  public constructor(ref x: int)
+    X := x + 1;
+  end constructor;
+end RefMod4775;
+public class Program
+  public static method Main(): int
+    var v := new RefMod4775(6);
+    return v.X;
+  end Main;
+end Program;
+)";
+    const auto r = runAot(src);
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 6);
 }
 
 // Row 2: accept case — combined-form record with ref-param, caller uses `ref v`

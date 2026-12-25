@@ -289,6 +289,10 @@ symbol_queries::ConstructorChoice calledConstructor(
             return {cd, nullptr};
         return {nullptr, cs};
     }
+    // §22.6: the primary constructor has no symbol and no declaration.
+    if (ctx.newCtorSelection(&creation.args) ==
+        sema::SemaContext::NewCtorSelection::Primary)
+        return {};
     if (!created || !created->declaration) return {};
     return symbol_queries::constructorByArity(created->declaration,
                                               creation.args.size());

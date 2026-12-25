@@ -1406,6 +1406,14 @@ private:
     // for the §22.8 rule that initializers may not observe instance
     // state (`this`, `base`, instance members).
     bool inFieldInitializer_ = false;
+    // §22.10: true while the arguments of a class's inheritance clause are
+    // typed. A name of the class's own parameter list reads the parameter there,
+    // which §7.4 narrows; its symbol is the positional field.
+    bool inInheritanceClause_ = false;
+    bool isInheritanceClauseParameter(const FieldSymbol* fs) const {
+        return inInheritanceClause_ && fs && fs->posParam &&
+               fs->parent == currentType_;
+    }
     // fix #3227 (§22.10 / §22.5 / §22.8 step 0, v0.254): true while walking a
     // primary-ctor parameter's `:= Expr` default. The default may read earlier
     // primary-ctor parameters (§22.5 "Permitted default-value expressions"),
@@ -1460,6 +1468,12 @@ private:
     // NESTED inside an admitted child (`(if c then f(owned x) else y)`) is
     // still rejected — admission is the exact arm position, not the subtree.
     const ast::Expr* markedArmSlot_ = nullptr;
+    // §7.4, §20: the branches and arms that read a binding which their own
+    // condition has narrowed non-null. The narrowing ends with the branch, so
+    // the common type asks here.
+    std::unordered_set<const ast::Expr*> narrowedBranchReads_;
+    // Visits the value of an `if` expression's branch or a `case` arm.
+    void visitBranchValue(const ast::Expr& e);
     // §35.5 (v0.209/#2080 F4): the case-SCRUTINEE node currently being
     // visited (CaseExpr/CaseStmt). A MarkedTransferExpr here is the separate
     // owning-match scrutinee production — routed to the §35.5 targeted
@@ -6447,23 +6461,55 @@ private:
     // type §22.5-binds (an unbound required parameter, an unknown name, too
     // many arguments). See the definition in ExprTypecheck_Calls.cpp.
     void checkChainCallBinding(const ast::ConstructorDecl& cd);
+    // The four checks of the chain call that begins `cd`. They run in the
+    // scope of the call: the ranking types a lambda argument at each candidate
+    // (§22.6) and reads what §7.4 has narrowed.
+    void checkConstructorChain(const ast::ConstructorDecl& cd);
+    // The constructor whose chain call `runMethodBody` checks after the first
+    // statement.
+    const ast::ConstructorDecl* uncheckedChain_ = nullptr;
     // fix #4854 (§12.8 / §22.5 / §22.6 / §5.1, v0.307): the §5.1 / §22.6
     // applicability of a chain call that `binders` (explicit constructors of
     // `target`) §22.5-bind — `checkArgsAgainstParams` for one candidate,
-    // `resolveOverload` for several. Called only from `checkChainCallBinding`.
+    // `resolveOverload` for several.
     // See the definition in ExprTypecheck_Calls.cpp.
     //
-    // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): `baseInstantiation` is the
+    // fix #11357 (§14.1 / §5.1 / §12.8, v0.376): `instantiation` is the
     // BASE class's instantiation AT THIS SITE (`TypeSymbol::baseTypeRefs`,
-    // parallel to `baseTypes`), non-null only for a `base(...)` chain call
-    // into a generic base. The base's own formal types are written in terms
+    // parallel to `baseTypes`), for a `base(...)` chain call into a generic
+    // base. The base's own formal types are written in terms
     // of the BASE's type parameters, so they are read at this site's
     // arguments (§14.1) — the substitution the §5.1 check needs, and the
     // reason the call was not checked at all before this fix.
-    void checkChainCallApplicability(
-        const ast::CallExpr& chain, const TypeSymbol& target, bool isThis,
+    // It is `baseInstantiationAt`'s answer; null where the site records none.
+    static const TypeRef* baseInstantiationAt(const TypeSymbol& derived,
+                                              const TypeSymbol& base);
+    //
+    // fix #11104 (§22.6 / §22.10, v0.377): `args` belongs to a chain call, an
+    // inheritance clause or a `new` of an imported type. A null entry of
+    // `binders` is the target's primary constructor. `callName` ("this",
+    // "base", "new K") cites a candidate. The constructor of the call is
+    // recorded on the SemaContext under `&args` for codegen. False when no
+    // binder takes the arguments' `ref`/`out` modifiers; nothing is reported.
+    bool resolveConstructorCall(
+        const std::vector<ast::CallArgument>& args, SourceLocation loc,
+        const TypeSymbol& target,
         const std::vector<ConstructorSymbol*>& binders,
-        const std::string& desc, const TypeRef* baseInstantiation = nullptr);
+        const std::string& desc, const std::string& callName,
+        const TypeRef* instantiation);
+    // §22.6, §5.1: runs `check`, the assignment check of the arguments against
+    // the selected constructor. `formals` are its parameter types in argument
+    // order. The ranking reads what the standard library declares for its own
+    // types (`TimeoutException` is an `IFailure`), and the assignment check
+    // does not: its error is dropped for an argument that the ranking admitted.
+    void checkRankedArguments(const std::vector<ast::CallArgument>& args,
+                              const std::vector<const TypeRef*>& formals,
+                              const std::function<void()>& check);
+    // §22.3, §22.6: may `a` bind a formal with this modifier and type? The
+    // modifiers agree, and a `ref` or `out` argument has the formal's type.
+    bool refOutArgumentApplies(const ast::CallArgument& a,
+                               std::string_view formalModifier,
+                               const TypeRef* formal);
     // fix #4484 (§22.5 / §22.8 step 0 / §22.10, v0.306): the `base(...)` twin
     // of the above — the §22.5 binding of a derived constructor's leading
     // `base(...)` arguments to the BASE class's primary-constructor parameter
@@ -6837,9 +6883,23 @@ private:
     // here (an unannotated or destructured lambda parameter, an `async`
     // lambda, a non-function or generic slot, a return type the grid cannot
     // judge): one on a candidate that is otherwise applicable leaves the
-    // whole call `Undecidable`, exactly as before the column was graded.
+    // whole call `Undecidable`, exactly as before the column was graded. A
+    // `constructorCall` judges more pairs of types (#11104); a method call
+    // types the lambda at each candidate instead (#10604).
     LambdaCellGrade gradeLambdaLiteralCell(const ast::LambdaExpr& lam,
-                                           const TypeRef* slot);
+                                           const TypeRef* slot,
+                                           bool constructorCall = false);
+    // §22.6 *Lambda-literal arguments*: the grades of the lambda arguments of a
+    // constructor call, per candidate. A lambda with an unannotated parameter is
+    // typed at each candidate's parameter type (§27.4). `retypeAt(c)` types it at
+    // the selected one. Runs in the scope of the call.
+    struct ConstructorLambdaGrades {
+        std::vector<std::vector<LambdaCellGrade>> grades;
+        std::function<void(std::size_t)> retypeAt;
+    };
+    ConstructorLambdaGrades gradeConstructorLambdas(
+        const std::vector<const ast::Expr*>& args,
+        const std::vector<std::vector<const TypeRef*>>& paramTypes);
     // The grade of an argument at one candidate's parameter (§22.6 *Implicit
     // conversions and tie-breaking*). The values are ordered, so that the grade
     // of a collection literal is the lowest grade of its elements. Two types
@@ -8110,6 +8170,15 @@ private:
     // against an imported type's reconstructed constructor signatures (no
     // ast::ConstructorDecl; ParameterSymbol resolved types). Single-ctor,
     // all-positional case; overloads/named args deferred.
+    // Rank `binders` (null: the primary constructor) for a `new` of an imported
+    // type and publish the winner with its §22.5 binding (#11104).
+    std::vector<ConstructorSymbol*> importedNewBinders(const ast::NewExpr& ne,
+                                                       const TypeSymbol& t);
+    // Refuse a `new` whose constructor has no body here to instantiate.
+    void reportConstructorBodyNotExported(const ast::NewExpr& ne,
+                                          const TypeSymbol& t);
+    void resolveImportedNew(const ast::NewExpr& ne, TypeSymbol* t,
+                            const std::vector<ConstructorSymbol*>& binders);
     void checkImportedNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t,
                                   const std::vector<ConstructorSymbol*>& ctors);
 

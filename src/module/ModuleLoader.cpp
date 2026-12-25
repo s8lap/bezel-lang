@@ -2622,8 +2622,23 @@ static void rebindSelfTypeRefsIn(sema::SemaContext& freshCtx,
 //     private method computeConst(): int => 0;
 //     public constructor(v : T) _slot := v; end constructor;
 //   end Box;
+// The instance constructor `mm` as a declaration with its parameters only: a
+// body that constructs the type, or chains to a sibling, is checked against it.
+static std::string buildConstructorStub(const MetaMember& mm) {
+    if (mm.kind != MetaMemberKind::Constructor) return {};
+    for (const std::string& mod : mm.modifiers)
+        if (mod == "static") return {};
+    std::string s = "  " + metaVisibilityToKeyword(mm.visibility) + " constructor(";
+    for (std::size_t pi = 0; pi < mm.params.size(); ++pi) {
+        if (pi) s += ", ";
+        s += mm.params[pi].name + ": " + metaTypeToSourceText(mm.params[pi].type);
+    }
+    return s + ") end constructor;\n";
+}
+
 static std::string buildSyntheticClassSource(
-    const MetaTypeDecl& td, const std::string& ctorBodyText) {
+    const MetaTypeDecl& td, const std::string& ctorBodyText,
+    bool everyConstructor) {
     std::string src = "module _662c_reparsed_;\n";
     // Record constructors must be reconstructed as records: buildRecordValue
     // binds `this` to the by-value storage and inlines this declaration.
@@ -2700,6 +2715,12 @@ static std::string buildSyntheticClassSource(
     }
     // The ctor body (verbatim from the exporter's span extraction).
     src += "  " + ctorBodyText + "\n";
+    // The other constructors, after the one with the body (the caller takes
+    // the first): `this(...)` chooses among them (§22.6, fix #11104).
+    for (const MetaMember& mm : td.members)
+        if (&mm.ctorBodyText != &ctorBodyText &&
+            (everyConstructor || methodSignatureIsStubSafe(mm, td)))
+            src += buildConstructorStub(mm);
     src += "end " + td.name + ";\n";
     return src;
 }
@@ -2735,6 +2756,59 @@ static void carryBuiltinMethodRefs(const sema::SemaContext& freshCtx,
         carry(ms);
 }
 
+// §22.6 (fix #11104), §2.8.2: the constructor that sema chose for each
+// `new C(...)` and `this(...)` of a re-parsed body, for the lowering. One of
+// the reconstructed class `freshType` is mapped to the imported class's by its
+// parameter types. Nothing is carried for that class if its constructors were
+// not all there to choose from as they are declared: a primary one, one with a
+// default or a `ref`/`out` parameter, or one whose stub was left out.
+static void carryConstructorCalls(const sema::SemaContext& freshCtx,
+                                  const sema::TypeSymbol* freshType,
+                                  const MetaTypeDecl& td,
+                                  const sema::TypeSymbol& importedType,
+                                  sema::SemaContext& mainCtx) {
+    const auto keyOf = [](const sema::ConstructorSymbol& cs, bool fresh) {
+        std::string key;
+        for (const sema::Symbol* p : cs.params) {
+            const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
+            key += !ps     ? "?"
+                   : fresh ? astTypeToSigText(ps->declType)
+                           : typeRefSigText(ps->resolvedDeclType);
+            key += ',';
+        }
+        return key;
+    };
+    std::unordered_set<std::string> freshKeys;
+    for (const sema::Symbol* m : freshType->members)
+        if (auto* cs = dynamic_cast<const sema::ConstructorSymbol*>(m);
+            cs && !cs->isStatic)
+            freshKeys.insert(keyOf(*cs, /*fresh=*/true));
+    bool faithful = !importedType.hasPositionalFields;
+    for (const MetaMember& mm : td.members)
+        if (mm.kind == MetaMemberKind::Constructor)
+            for (const MetaParam& p : mm.params)
+                if (p.hasDefault || p.modifier == "ref" ||
+                    p.modifier.compare(0, 3, "out") == 0)
+                    faithful = false;
+    std::unordered_map<std::string, sema::ConstructorSymbol*> imported;
+    for (sema::Symbol* m : importedType.members)
+        if (auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
+            cs && !cs->isStatic) {
+            const std::string key = keyOf(*cs, /*fresh=*/false);
+            if (!freshKeys.count(key) || !imported.emplace(key, cs).second)
+                faithful = false;
+        }
+    for (const auto& [args, cs] : freshCtx.allResolvedNewCtors()) {
+        if (cs->parent != freshType) {
+            mainCtx.setResolvedNewCtor(args, cs);
+        } else if (faithful) {
+            auto it = imported.find(keyOf(*cs, /*fresh=*/true));
+            if (it != imported.end())
+                mainCtx.setResolvedNewCtor(args, it->second);
+        }
+    }
+}
+
 // Parse ctorBodyText for a constructor of an imported generic class, run the
 // three sema passes in a FRESH SemaContext, then walk the fresh exprSymbols to
 // build remapped entries in the MAIN context (mainCtx):
@@ -2755,8 +2829,16 @@ static bool parseAndAttachCtorBody(
     const std::string& ctorBodyText,
     sema::ConstructorSymbol* importedCs,
     const sema::TypeSymbol& importedType,
-    sema::SemaContext& mainCtx) {
+    sema::SemaContext& mainCtx,
+    bool everyConstructor = true) {
     sema::ReparsedBounds bounds;
+    // A sibling constructor can name a type that the source does not declare.
+    // The body is then taken without the declarations of such constructors.
+    const auto withoutThem = [&] {
+        return everyConstructor &&
+               parseAndAttachCtorBody(td, ctorBodyText, importedCs, importedType,
+                                      mainCtx, /*everyConstructor=*/false);
+    };
     // fix #2842 (§14.1/§2.5, v0.240): if any sibling method's signature names a
     // type the synthetic source does not declare, that method's stub is skipped
     // (so resolveTypes succeeds for the class). A ctor body that CALLED the
@@ -2774,14 +2856,15 @@ static bool parseAndAttachCtorBody(
         if (mmItem.isOperator) continue;
         if (!methodSignatureIsStubSafe(mmItem, td)) return false;
     }
-    std::string source = buildSyntheticClassSource(td, ctorBodyText);
+    std::string source =
+        buildSyntheticClassSource(td, ctorBodyText, everyConstructor);
 
     // Fresh diagnostics/lexer/parser for the mini class.
     DiagnosticEngine freshDiag;
     Lexer freshLex(source, freshDiag);
     Parser freshParser(freshLex, freshDiag);
     auto sf = freshParser.parseCompilationUnit();
-    if (!sf || freshDiag.hasErrors()) return false;
+    if (!sf || freshDiag.hasErrors()) return withoutThem();
 
     // §14/#662c / #2290: the fresh context AND its diagnostics must OUTLIVE
     // this function, exactly as in #783's parseAndAttachMethodBody — codegen
@@ -2806,9 +2889,9 @@ static bool parseAndAttachCtorBody(
     auto freshCtxPtr = std::make_shared<sema::SemaContext>(*semaDiag, /*importedReparse=*/true);
     sema::SemaContext& freshCtx = *freshCtxPtr;
     sema::collectSymbols(*sf, freshCtx);
-    if (semaDiag->hasErrors()) return false;
+    if (semaDiag->hasErrors()) return withoutThem();
     sema::resolveTypes(*sf, freshCtx);
-    if (semaDiag->hasErrors()) return false;
+    if (semaDiag->hasErrors()) return withoutThem();
     sema::typecheckExpressions(*sf, freshCtx);
     // Note: sema may emit errors for unsupported constructs (e.g. `base(...)`
     // chain on unknown base); tolerate those — we only need the exprSymbols.
@@ -3081,6 +3164,7 @@ static bool parseAndAttachCtorBody(
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -3353,6 +3437,7 @@ static bool parseAndAttachDtorBody(
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -3728,6 +3813,7 @@ static bool parseAndAttachBaseCtorArgs(
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -4019,21 +4105,7 @@ static std::string buildSyntheticMethodSource(const MetaTypeDecl& td,
     // type>) end constructor;` matches the named-arg construction
     // (`new T(a := ..., b := ...)`) the operator body uses. The instance fields
     // are exactly the members of kind Field in this kind==Record type.
-    for (const MetaMember& mm : td.members) {
-        if (mm.kind != MetaMemberKind::Constructor) continue;
-        bool isStatic = false;
-        for (const std::string& mod : mm.modifiers)
-            if (mod == "static") { isStatic = true; break; }
-        if (isStatic) continue;
-        src += "  " + metaVisibilityToKeyword(mm.visibility);
-        src += " constructor(";
-        for (std::size_t pi = 0; pi < mm.params.size(); ++pi) {
-            if (pi) src += ", ";
-            src += mm.params[pi].name + ": " +
-                   metaTypeToSourceText(mm.params[pi].type);
-        }
-        src += ") end constructor;\n";
-    }
+    for (const MetaMember& mm : td.members) src += buildConstructorStub(mm);
     if (td.kind == MetaTypeDeclKind::Record) {
         src += "  public constructor(";
         bool first = true;
@@ -4791,6 +4863,7 @@ static bool parseAndAttachMethodBody(
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -5268,6 +5341,7 @@ static bool parseAndAttachPropertyBody(
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -6147,6 +6221,7 @@ static void remapReconstructedExprs(
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())
@@ -6896,6 +6971,7 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
     for (const auto& [mrExpr, mrMs] : freshCtx.allMethodRefSelectedOverloads())
         if (mrExpr && mrMs) mainCtx.setMethodRefSelectedOverload(mrExpr, mrMs);
     carryBuiltinMethodRefs(freshCtx, mainCtx);
+    carryConstructorCalls(freshCtx, freshType, td, importedType, mainCtx);
     for (const auto& [mfExpr, mf] : freshCtx.allMethodRefFormations())
         mainCtx.setMethodRefFormation(mfExpr, mf.source, mf.target);  // #5208
     for (const auto& [tqRef, tqGetter] : freshCtx.allTypeQualifiedPropertyRefs())

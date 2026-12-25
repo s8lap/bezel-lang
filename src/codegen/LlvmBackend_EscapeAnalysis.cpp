@@ -1373,6 +1373,11 @@ inline bool newExprRoutesThroughNullingCtor(const sema::SemaContext& ctx,
     // double-free — see the inline nulling-notes in each ctor's lowering).
     if (!nt->declaration) return nt->headName() == "Shared";
     if (ctx.isImported(nt->declaration)) return false;  // imported → manual lower
+    // §22.6: a call that selects the primary constructor is not one, whatever
+    // the other constructors of the class take.
+    if (ctx.newCtorSelection(&n->args) ==
+        sema::SemaContext::NewCtorSelection::Primary)
+        return false;
     for (sema::Symbol* m : nt->declaration->members) {
         auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
         if (!cs || cs->isStatic) continue;
@@ -9934,6 +9939,11 @@ struct StringEscapeWalker {
                 ++matchCount;
                 if (matchCount > 1) break;
             }
+        }
+        // §22.6: the constructor that sema resolved is the one that is called.
+        if (sema::ConstructorSymbol* called = ctx.resolvedNewCtor(&ne->args)) {
+            chosen = called;
+            matchCount = called->params.size() >= ne->args.size() ? 1 : 0;
         }
         if (matchCount != 1 || !chosen) {
             walkAllEscape();  // 0 or >1 ctors of this arity — ambiguous

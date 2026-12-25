@@ -18237,8 +18237,10 @@ void ExprTC::typeConditional(const ast::ConditionalExpr& cnd,
     // §7.4's null-narrowing is a FLOW FACT and deliberately does NOT rewrite
     // the carrier's published type (the nullable layout must stay visible to
     // codegen), so the branch's type is read through §7.11 here.
-    const bool thenNarrowed = isNarrowedNonNullRead(cnd.thenValue.get());
-    const bool elseNarrowed = isNarrowedNonNullRead(cnd.elseValue.get());
+    // The branch's own condition may be what narrowed it (§7.4), and that
+    // narrowing has ended here: the visit of the branch recorded it.
+    const bool thenNarrowed = narrowedBranchReads_.count(cnd.thenValue.get());
+    const bool elseNarrowed = narrowedBranchReads_.count(cnd.elseValue.get());
     tt = narrowedReadTypeAt(ctx_, tt, thenNarrowed);
     et = narrowedReadTypeAt(ctx_, et, elseNarrowed);
     // §20 / §7.4 (#1089): a bare `null` branch does not impose a type — it makes
@@ -18392,7 +18394,7 @@ void ExprTC::typeCase(const ast::CaseExpr& cse, const ast::Expr& e) {
         // `case` expression's type is "the left-fold of its arm-body types
         // under the §20 common-type rule"), the same rule the `if` expression's
         // branches take (§20).
-        const bool armNarrowed = isNarrowedNonNullRead(arm.exprBody.get());
+        const bool armNarrowed = narrowedBranchReads_.count(arm.exprBody.get());
         at = narrowedReadTypeAt(ctx_, at, armNarrowed);
         if (armNarrowed) narrowedArms.push_back(arm.exprBody.get());
         if (!isNullLit) {
@@ -31722,7 +31724,8 @@ ExprTC::readonlyFieldPathOf(const ast::Expr* e, bool assignIds) {
         if (id->name == "this" || id->name == "base") return std::nullopt;
         if (!id->typeArgs.empty()) return std::nullopt;
         auto* fs = dynamic_cast<FieldSymbol*>(ctx_.exprSymbol(*id));
-        if (!fs || !isReadonlyField(fs)) return std::nullopt;
+        if (!fs || (!isReadonlyField(fs) && !isInheritanceClauseParameter(fs)))
+            return std::nullopt;
         TypeRef* ft = fieldTypeOf(fs);
         if (!ft || !ft->nullable) return std::nullopt;
         return keyFor(nullptr, fs);
@@ -31804,7 +31807,8 @@ bool ExprTC::narrowFromFieldNullTest(const ast::Expr* cond, bool forTrueBranch) 
     // (base-first construction, §22.8) and narrows soundly, and a field of an
     // unrelated type held in a local is not in its own construction window.
     if ((inConstructor_ || inFieldInitializer_) &&
-        fsProbe->parent == currentType_)
+        fsProbe->parent == currentType_ &&
+        !(probeId && isInheritanceClauseParameter(fsProbe)))
         return false;
     auto key = readonlyFieldPathOf(varSide, /*assignIds=*/true);
     if (!key) return false;
@@ -32308,6 +32312,7 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
             !td->primaryBaseCtorArgs.empty()) {
             bool saveIFI = inFieldInitializer_;
             inFieldInitializer_ = true;
+            inInheritanceClause_ = true;
             Scope* saveScope = currentScope_;
             if (!currentScope_) currentScope_ = moduleScope_.get();
             // fix #3750 (§22.10 "primary constructors" / §22.5 "Defaults and
@@ -33051,6 +33056,46 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
                             "default (§22.5)");
                 }
             }
+            // fix #11104 (§22.6, §22.7, §22.10, v0.377): a clause that a declared
+            // constructor of the base binds is ranked as a `base(...)` call is,
+            // now that its arguments are typed; the base's primary constructor
+            // is a candidate too. The blocks above choose by arity and names.
+            if (baseTs && td->primaryBaseCtorArgs[0].value) {
+                const auto& clauseArgs = td->primaryBaseCtorArgs;
+                ctx_.forgetSelectedCtor(&clauseArgs);
+                const SourceLocation at = clauseArgs[0].value->span.begin;
+                const std::string desc = "inheritance-clause base call to `" +
+                                         std::string(baseTs->name) + "`";
+                const auto binding = [&](sema::FormalsView formals) {
+                    return bindArgsToParams(formals, clauseArgs, at, desc,
+                                            /*emit=*/false);
+                };
+                std::vector<ConstructorSymbol*> binders;
+                for (Symbol* m : baseTs->members)
+                    if (auto* cs = dynamic_cast<ConstructorSymbol*>(m);
+                        cs && !cs->isStatic &&
+                        binding(sema::FormalsView::of(*cs)).ok)
+                        binders.push_back(cs);
+                const std::vector<const Symbol*> primary =
+                    recordPositionalFieldSymbols(baseTs);
+                if (!binders.empty()) {
+                    if (!primary.empty() &&
+                        binding(sema::FormalsView::of(primary)).ok)
+                        binders.insert(binders.begin(), nullptr);
+                    (void)resolveConstructorCall(
+                        clauseArgs, at, *baseTs, binders, desc, "base",
+                        baseInstantiationAt(*currentType_, *baseTs));
+                    if (auto* cs = ctx_.resolvedNewCtor(&clauseArgs))
+                        ctx_.setInheritanceClauseCtorBinding(
+                            &clauseArgs, cs,
+                            binding(sema::FormalsView::of(*cs)).paramToArg);
+                    if (ctx_.newCtorSelection(&clauseArgs) ==
+                        SemaContext::NewCtorSelection::Primary)
+                        ctx_.setInheritanceClauseBinding(
+                            &clauseArgs,
+                            binding(sema::FormalsView::of(primary)).paramToArg);
+                }
+            }
             // fix #7233 (§22.5 / §22.6 / §22.10 / §31.4 / §5.1 / §7.3,
             // v0.377): the §22.10 INHERITANCE-CLAUSE site of a BUILT-IN
             // exception base — the THIRD construction site of a built-in
@@ -33143,6 +33188,7 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
             }
             currentScope_ = saveScope;
             inFieldInitializer_ = saveIFI;
+            inInheritanceClause_ = false;
         }
         // fix #3202 (§22.10 "primary constructors" / §22.5 "Optional
         // parameters and named arguments" / §22.8 step 0; v0.254): visit
@@ -34916,6 +34962,10 @@ void ExprTC::runMethodBody(
     if (stmts) {
         for (const auto& s : *stmts) {
             if (s) visitStmt(*s);
+            // §22.6: the chain call is the first statement, and its arguments
+            // are typed now.
+            if (const auto* cd = std::exchange(uncheckedChain_, nullptr))
+                checkConstructorChain(*cd);
         }
     }
     // §7.4 / §22.16 (#2188, mirroring the #2116 pre-gate review's field-set
@@ -36432,22 +36482,10 @@ void ExprTC::visitMember(const ast::Member& m) {
         // (requires/ensures). Sema (later slice) additionally rejects `this`
         // reads in a ctor's `requires` per §22.7; this slice types + bool-
         // verifies the expressions only.
+        uncheckedChain_ = cd;
         runMethodBody(cd->params, &cd->body, nullptr,
                       paramSymbolsOf(m), &cd->contractClauses);
-        // fix #3583 (§22.8 step 0 / §22.10 / §22.5, v0.286): after the body
-        // walk (so the chain arguments are typed), publish the §22.5 binding
-        // of a `this(...)` chain to this class's PRIMARY constructor, which is
-        // where §22.8 puts step 0 for such a constructor.
-        publishPrimaryCtorChainBinding(*cd);
-        // narrow #4791 (§12.8 / §22.5 / §22.6, v0.307): the typed half of the
-        // #3793 self-chain check, for the named chains the resolver defers.
-        checkDeferredNamedThisChain(*cd);
-        // fix #4905 (§22.3, v0.307): the call-site `ref`/`out` rule at the
-        // chain call, which no other check applies to a chain.
-        checkChainRefOutModifiers(*cd);
-        // fix #4824 (§22.5 / §12.8, v0.307): a chain call no candidate
-        // constructor binds (the silent zero-fill).
-        checkChainCallBinding(*cd);
+        uncheckedChain_ = nullptr;
         returnCtx_ = saveRet;
         inStaticMember_ = saveStatic;
         inConstructor_ = saveCtor;

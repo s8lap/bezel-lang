@@ -13372,7 +13372,8 @@ bool Emitter::baseBuiltAtInstantiation(const sema::TypeSymbol* cls,
             sema::primaryBaseCtorArgsOf(cls);
         !recorded && clause && !clause->empty()) {
         target = ctorForArgs(base, *clause);
-        if (!target)
+        if (!target && ctx_.newCtorSelection(clause) !=
+                           sema::SemaContext::NewCtorSelection::Primary)
             if (const sema::SemaContext::InheritanceClauseCtorBinding* pub =
                     ctx_.inheritanceClauseCtorBinding(clause))
                 target = pub->ctor;
@@ -16086,9 +16087,10 @@ sema::ConstructorSymbol* Emitter::ctorForArgs(
     // exact `(d: Dog)`, and a `(n: int)` constructor, INAPPLICABLE under
     // §5.1, for a `long` argument (silent truncation). Adopted only when
     // it is a non-static constructor of `cls` itself and not `exclude`;
-    // any other shape keeps the proxy. Never consulted for a chain call,
-    // whose argument vector is not a `new` site's.
-    if (!chainCall) {
+    // any other shape keeps the proxy. A chain call and an inheritance clause
+    // are recorded the same way, each under its own argument vector
+    // (`ExprTC::resolveConstructorCall`, fix #11104).
+    {
         if (sema::ConstructorSymbol* rc = ctx_.resolvedNewCtor(&args)) {
             if (!rc->isStatic && rc != exclude) {
                 for (sema::Symbol* m : cls->members)
@@ -16175,6 +16177,32 @@ sema::ConstructorSymbol* Emitter::ctorForArgs(
             ctx_.newCtorSelection(&args) ==
                 sema::SemaContext::NewCtorSelection::Primary)
             return nullptr;
+    }
+    // fix #11104 (§22.6, v0.377): sema chooses among several constructors. A
+    // call that reaches this point with more than one that its arguments fill,
+    // and none recorded, is refused: the search below would take the first
+    // one whose types look alike. Not for an imported class: a body of it
+    // that is checked again here can have no choice to carry
+    // (`carryConstructorCalls`), and keeps the search.
+    if (!args.empty() && !ctx_.isImported(cls)) {
+        sema::ConstructorSymbol* first = nullptr;
+        std::size_t fitting = 0;
+        for (sema::Symbol* m : cls->members) {
+            auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
+            if (!cs || cs->isStatic || cs == exclude ||
+                !argsCanFillSymbolic(*cs, args))
+                continue;
+            if (!fitting++) first = cs;
+        }
+        if (fitting > 1) {
+            ctx_.diagnostics().report(
+                Severity::Error,
+                args[0].value ? args[0].value->span.begin : cls->declLoc,
+                "internal: the constructor of `" + std::string(cls->name) +
+                    "` that this call selects was not resolved (§22.6)");
+            ctx_.setResolvedNewCtor(&args, first);
+            return first;
+        }
     }
     // fix #3760 (§22.10 / §12.8 / §22.8, v0.287): a SINGLE explicit
     // constructor whose arity matches the chain call still has to

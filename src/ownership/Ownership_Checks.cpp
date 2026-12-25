@@ -543,14 +543,23 @@ CalleeFormals formalsOfCtor(sema::ConstructorSymbol* cs) {
 CalleeFormals resolveCtorFormals(const sema::TypeSymbol* cls,
                                  const std::vector<ast::CallArgument>& args,
                                  const sema::ConstructorSymbol* exclude,
-                                 CtorSelect select) {
+                                 CtorSelect select,
+                                 const sema::SemaContext& ctx) {
     if (!cls) return {};
+    // §22.6: the constructor that sema resolved for this call, which codegen
+    // calls. The passes below answer for a call that has none recorded.
+    if (sema::ConstructorSymbol* called = ctx.resolvedNewCtor(&args);
+        called && called->parent == cls)
+        return formalsOfCtor(called);
+    const bool selectsPrimary = ctx.newCtorSelection(&args) ==
+                                sema::SemaContext::NewCtorSelection::Primary;
     const std::size_t nArgs = args.size();
     // §22.7: a static constructor is not part of the call surface.
     // §22.10: a convenience constructor may not chain to itself.
     auto candidate = [&](sema::Symbol* m) -> sema::ConstructorSymbol* {
         auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
-        if (!cs || cs->isStatic || cs == exclude) return nullptr;
+        if (!cs || cs->isStatic || cs == exclude || selectsPrimary)
+            return nullptr;
         return cs;
     };
 
@@ -629,7 +638,7 @@ CalleeFormals resolveCtorParams(const ast::NewExpr& ne, sema::SemaContext& ctx) 
     const sema::TypeRef* rt = ctx.resolvedType(*ne.type);
     if (!rt) return {};
     return resolveCtorFormals(rt->declaration, ne.args,
-                              /*exclude=*/nullptr, CtorSelect::NewSite);
+                              /*exclude=*/nullptr, CtorSelect::NewSite, ctx);
 }
 
 // §22.5 (v0.184, #1973): the parameter index the argument at source position
@@ -986,7 +995,7 @@ CalleeFormals MethodOwnership::resolveChainCtorParams(
     // shape is still excluded on both sides.
     if (id->name == "this")
         return resolveCtorFormals(owner, args, /*exclude=*/enclosingCtor_,
-                                  CtorSelect::ChainSite);
+                                  CtorSelect::ChainSite, ctx_);
     if (id->name == "base") {
         // Codegen's `symbol_queries::baseClassOf`: the first CLASS entry of
         // `baseTypes` (interfaces sit in the same list and are not chain
@@ -994,7 +1003,7 @@ CalleeFormals MethodOwnership::resolveChainCtorParams(
         for (const sema::TypeSymbol* b : owner->baseTypes)
             if (b && b->kind == ast::TypeDeclKind::Class)
                 return resolveCtorFormals(b, args, /*exclude=*/nullptr,
-                                          CtorSelect::ChainSite);
+                                          CtorSelect::ChainSite, ctx_);
     }
     return {};
 }
@@ -16480,6 +16489,32 @@ void MethodOwnership::scanBaseArgsForFieldReadArgs(const ast::TypeDecl& td) {
     disposalWalkIsStructural_ = localsHaveNoDataflow_ = true;
     for (const auto& arg : td.primaryBaseCtorArgs)
         if (arg.value) scanFieldReadArgsInExpr(*arg.value);
+    // §28.8, §22.10: the clause is a call of a base constructor. A primary
+    // parameter without `owned` holds a borrow, so it cannot fill an `owned`
+    // parameter of the constructor that the clause selects (§22.6).
+    const sema::TypeSymbol* self = typeSymbolOf(&td, ctx_);
+    if (!self || td.primaryBaseCtorArgs.empty()) return;
+    const auto base = std::find_if(
+        self->baseTypes.begin(), self->baseTypes.end(),
+        [](const sema::TypeSymbol* b) {
+            return b && b->kind == ast::TypeDeclKind::Class;
+        });
+    if (base == self->baseTypes.end()) return;
+    const CalleeFormals formals =
+        resolveCtorFormals(*base, td.primaryBaseCtorArgs, /*exclude=*/nullptr,
+                           CtorSelect::NewSite, ctx_);
+    for (std::size_t i = 0; i < td.primaryBaseCtorArgs.size(); ++i) {
+        const ast::Expr* value = td.primaryBaseCtorArgs[i].value.get();
+        if (!dynamic_cast<const ast::IdentifierExpr*>(value)) continue;
+        const auto* field =
+            dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*value));
+        if (!field || !field->posParam || field->posParam->modifier == "owned")
+            continue;
+        const std::size_t at =
+            boundParamIndex(td.primaryBaseCtorArgs, i, formals);
+        if (at < formals.size() && formals.modifier(at) == "owned")
+            checkOwnedArgSource(*value, value->span.begin);
+    }
 }
 
 // issue #7693: the member-level driver — every executable expression position

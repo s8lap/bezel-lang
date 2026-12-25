@@ -525,16 +525,18 @@ public:
     // Keyed by the ADDRESS of the `NewExpr::args` vector, the one handle
     // `ctorForArgs(cls, args)` has on its call site (every `new`-site caller
     // passes `ne.args` by reference) — the same key shape, for the same
-    // reason, as `inheritanceClauseBindings_` above. A caller that passes any
-    // other vector (a chain call's `CallExpr::args`, a synthesized list)
-    // finds no entry and keeps the proxy: a miss costs the fix, never a
-    // wrong pick. The consumer also checks the symbol is a member of the
-    // class it is resolving. That check guards CLASS identity only: it
-    // cannot tell whether an entry belongs to the `new` expression now
-    // being lowered. Soundness of the key itself rests on every `NewExpr`
-    // (and so its `args` vector) outliving the compile — no AST node is
-    // freed while sema and codegen run, so no address is reused for another
-    // site's arguments.
+    // reason, as `inheritanceClauseBindings_` above. A chain call is keyed by
+    // its `CallExpr::args` and an inheritance clause by its argument list
+    // (fix #11104); a synthesized list finds no entry. The consumer also
+    // checks that the symbol is a member of the class it is resolving, which
+    // guards the class only. An address can come back: the re-parsed copy of
+    // an imported body that is not taken is freed. So each of the three sites
+    // drops what an earlier one left before it resolves
+    // (`forgetSelectedCtor`).
+    void forgetSelectedCtor(const std::vector<ast::CallArgument>* args) {
+        resolvedNewCtors_.erase(args);
+        newCtorSelections_.erase(args);
+    }
     void setResolvedNewCtor(const std::vector<ast::CallArgument>* newArgs,
                             ConstructorSymbol* ctor) {
         if (newArgs && ctor) resolvedNewCtors_[newArgs] = ctor;
@@ -544,6 +546,11 @@ public:
         if (!newArgs) return nullptr;
         auto it = resolvedNewCtors_.find(newArgs);
         return it == resolvedNewCtors_.end() ? nullptr : it->second;
+    }
+    const std::unordered_map<const std::vector<ast::CallArgument>*,
+                             ConstructorSymbol*>&
+    allResolvedNewCtors() const {
+        return resolvedNewCtors_;
     }
     // fix #8134 (§22.6 "Overloading" / §22.15 "The throw carve-out" /
     // §22.10 "Primary constructors", v0.355): the §22.6 WINNER of a
