@@ -21097,34 +21097,13 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         " := ` prefix and pass the argument positionally "
                         "(\xC2\xA7""27.1)");
             }
-            // Defer modifier / discard arguments (by-ref delegate binding
-            // is not modeled here), mirroring checkImportedCallArity.
-            bool simple = true;
-            for (const auto& a : ce.args)
-                if (!a.modifier.empty() || a.isDiscard) {
-                    simple = false;
-                    break;
-                }
-            if (simple) {
-                if (ce.args.size() != ft->funcParams.size()) {
-                    ctx_.diagnostics().report(
-                        Severity::Error, ce.span.begin,
-                        "call supplies " + std::to_string(ce.args.size()) +
-                        " argument(s) but the function value expects " +
-                        std::to_string(ft->funcParams.size()) + " (§5.1)");
-                } else {
-                    for (std::size_t i = 0; i < ce.args.size(); ++i) {
-                        if (!ce.args[i].value || !ft->funcParams[i].type) continue;
-                        checkAssignable(
-                            ctx_.exprType(*ce.args[i].value),
-                            ft->funcParams[i].type,
-                            ce.args[i].value->span.begin,
-                            "argument " + std::to_string(i + 1) +
-                                " of the function call",
-                            ce.args[i].value.get());  // per §7.4 / §27.6 (#1191)
-                    }
-                }
-            }
+            // fix #9984 / #10876 / #10877 (§27.1 / §22.3 / §5.1, v0.377): the
+            // rules for a call through a function-typed VALUE — the arity, the
+            // call-site `ref`/`out` MARKER, §22.3's *Exact referent type* and
+            // §5.1's assignability — used to run only while NO argument
+            // carried a modifier or a discard, so one `ref` argument turned
+            // the whole check off. See `checkFunctionValueCallArgs`.
+            checkFunctionValueCallArgs(ce, ft);
         }
     }
     // #7927 (§8.7, v0.350): the type-name call `E.Dispose()` — enums and
@@ -34845,6 +34824,284 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     }
 }
 
+namespace {
+
+// fix #9984 / #10877 (§22.3 *Exact referent type* / §14.5, v0.377): does
+// this type mention a TYPE PARAMETER that the current scope does not
+// declare?
+//
+// A type parameter resolves to a declaration-less Named ref — §14.1: it
+// names no type of its own — so a declaration-less Named ref with no
+// generic arguments is a type-parameter mention. An alias-qualified
+// builtin is excluded (§2.2, #5241: the alias is a qualifier, not a
+// rename, and no same-named type parameter may capture it).
+//
+// `scopeNames` are the type parameters the CURRENT scope declares
+// (`ExprTC::currentScopeGenericParamNames`): the enclosing class's own, the
+// enclosing method's own, and an enclosing extension's target-type
+// parameter.
+//
+//   * a mention whose name IS among them is a type of its own HERE (§14.5)
+//     — the check applies, and `int` is not exactly `T` (#10877);
+//   * a mention whose name is NOT among them belongs to another
+//     declaration: the type is not decidable here, so the caller DEFERS —
+//     the conservative direction, since a deferral can only narrow what a
+//     check reports and never widen it.
+//
+// The deferral is the answer for a member read through a constrained type
+// parameter whose own type parameter the instantiation did not substitute:
+// the referent type there is a type of ANOTHER declaration, and this
+// compiler's TypeRef carries no identity for a type parameter beyond its
+// spelling (§27.8's `typeRefEqualSameScope` says the same). The member-read
+// substitution (`memberTypeAtReceiverSubst`) resolves the ordinary shapes —
+// a concrete receiver, a bare type-parameter receiver with a class or
+// interface bound, an inherited member — so the residual case is the one
+// this defers.
+bool mentionsUndeclaredTypeParam(
+    const TypeRef* t, const std::unordered_set<std::string_view>& scopeNames) {
+    if (!t) return false;
+    if (t->kind == TypeRef::Kind::Named && !t->declaration &&
+        t->genericArgs.empty() && !t->isAliasQualifiedBuiltin()) {
+        if (!scopeNames.count(t->headName())) return true;
+    }
+    for (auto* ga : t->genericArgs)
+        if (mentionsUndeclaredTypeParam(ga, scopeNames)) return true;
+    if (mentionsUndeclaredTypeParam(t->arrayElement, scopeNames)) return true;
+    for (const auto& fp : t->funcParams)
+        if (mentionsUndeclaredTypeParam(fp.type, scopeNames)) return true;
+    return mentionsUndeclaredTypeParam(t->funcReturn, scopeNames);
+}
+
+}  // namespace
+
+// fix #9984 / #10877 (§22.3 *Exact referent type*, v0.377): the SHARED
+// comparison and diagnostic for a `ref`/`out` argument at a call site.
+//
+// §22.3, verbatim: "The argument's static type must be exactly the
+// parameter's referent type. Because the parameter aliases the caller's
+// location, no §5.1 implicit conversion is admitted — not even a widening
+// one that an ordinary by-value argument would take at the §22.6
+// applicability check."
+//
+// Returns true when the two types do not match (the diagnostic is then
+// emitted). The METHOD path (`checkArgsAgainstParams`) and the
+// function-VALUE path (`checkFunctionValueCallArgs`) both read it, so the
+// two say the same sentence.
+bool ExprTC::refOutReferentTypeMismatch(const ast::Expr& argValue,
+                                        const TypeRef* argTy,
+                                        const TypeRef* referentTy,
+                                        std::string_view argModifier,
+                                        const std::string& paramDesc,
+                                        const std::string& calleeDesc) {
+    if (!argTy || !referentTy) return false;
+    if (typeRefEqual(argTy, referentTy)) return false;
+    ctx_.diagnostics().report(
+        Severity::Error, argValue.span.begin,
+        std::string("the `") + std::string(argModifier) +
+            "` argument for parameter " + paramDesc + " to " + calleeDesc +
+            " does not match the parameter's referent type — "
+            "a `ref`/`out` argument aliases the caller's "
+            "location (§22.3), so the type must match exactly and "
+            "no implicit conversion is admitted (§14.5)" +
+            refOutNarrowedCopyOutHint(argValue, referentTy, argModifier));
+    return true;
+}
+
+// fix #9984 / #10876 / #10877 (§27.1 / §22.3 / §5.1, v0.377): the rules for
+// a call through a function-typed VALUE.
+//
+// WHAT THE DOCUMENTS REQUIRE.
+//
+//   * §27.1 (v0.377): "Function types may include parameter names. Names are
+//     documentation only; they do not affect type identity … Calls are
+//     positional." A function type declares no DEFAULT value — §22.5's
+//     defaults are a method-declaration feature and §27.1's type has no
+//     slot for one — so the argument count must match the type's parameter
+//     count.
+//   * §22.3 *Parameter modifiers* (v0.377): "`ref` — pass by reference. The
+//     caller writes `ref` at the call site." and "`out` — output parameter.
+//     The caller writes `out`." So a `ref` parameter is filled only by a
+//     `ref` argument, an `out`/`out owned` parameter only by an `out`-family
+//     argument (§22.4's inline declarations), and a plain (or `owned`)
+//     parameter only by an argument carrying no `ref`/`out`.
+//   * §22.3 *Exact referent type* (v0.377): "The argument's static type must
+//     be exactly the parameter's referent type."
+//   * §5.1: every OTHER argument must be assignable to its parameter.
+//
+// A function VALUE's parameter modifier is part of its TYPE — §27.1
+// (v0.377): "Function types may include the parameter modifiers `owned`,
+// `ref`, `out`, `scoped`, and the combination `out owned`. The modifier is
+// part of the type" — so all four rules hold at a call through one.
+//
+// THE DEFECT (MEASURED on the base, bezelc 0.0.0 at staging 609a272f4).
+//
+// The function-VALUE path checked the arity and the per-argument
+// assignability ONLY while NO argument carried a modifier or a discard — one
+// `ref` argument turned the whole check off — and it never applied §22.3's
+// marker rule or its exact-referent rule at all:
+//
+//   * `var g := lambda(ref x: int) => x; Console.WriteLine(g(1));` compiled
+//     (exit 0) and printed NOTHING: the call did not lower and the
+//     statement that used its result was dropped (#9984's repro).
+//   * the same call with a VARIABLE argument (`g(a)`) compiled clean and
+//     printed the value — the `ref` parameter silently received a COPY.
+//   * `g(ref a)` at a PLAIN parameter compiled clean and printed GARBAGE.
+//   * `g(ref a)` where the parameter is `ref long` and the argument an
+//     `int` compiled clean and read eight bytes out of the caller's
+//     four-byte slot.
+//   * `var g := lambda(ref x: int, y: int) => x + y; g(ref a, "str");`
+//     compiled clean and printed a garbage number (#10876).
+//   * `g(ref a)` at `(ref int, int) -> int` compiled clean and the
+//     statement emitted nothing (#10876's arity rows).
+//   * `static method Run<T>(f: (ref T) -> T, v: T): T` with `f(ref i)`
+//     over an `int` compiled clean and SEGFAULTED (#10877).
+//
+// THE FIX.
+//
+// ONE loop, in place of the all-or-nothing bail-out: the arity always, then
+// per argument the marker the parameter asks for, then §22.3's exact referent
+// type for a `ref`/`out` argument, then §5.1's assignability for every
+// other argument — a `scoped`/`owned` argument included, since it passes a
+// VALUE and takes the same check a bare argument does (as the method path
+// does since #1974).
+//
+// The rules are the METHOD form's own: the marker rule reads the HOUSE
+// predicate `sema::callSiteRefOutMatches` (the one sema's chain-call check
+// and codegen's constructor selector read) and says the same sentence the
+// method path says; the referent-type rule reads `typeRefEqual` through the
+// shared helper `refOutReferentTypeMismatch`, which the method path
+// (`checkArgsAgainstParams`) reads too.
+//
+// RECORDED INTERPRETATIONS.
+//
+//   * The arity answer is the diagnostic: with a different count there is no
+//     positional binding for the surplus or the missing argument, so the
+//     per-argument rules have nothing to say (#10876's arity rows).
+//   * A function type may spell no parameter NAMES (§27.1: "Names are
+//     documentation only"), so where the type carries no name the
+//     diagnostic names the POSITION ("parameter 1").
+//   * A type parameter the current scope DECLARES is a type of its own
+//     here (§14.5), so `int` is not exactly `T` and the check applies
+//     (#10877). A type parameter from ANOTHER declaration is not decidable
+//     here — this compiler's TypeRef carries no identity for a type
+//     parameter beyond its spelling — so the check DEFERS there, the
+//     conservative direction: a deferral can only narrow what this check
+//     reports, never widen it. The member-read substitution resolves the
+//     ordinary shapes, so the deferred case is a member read whose own
+//     type parameter the instantiation did not substitute.
+void ExprTC::checkFunctionValueCallArgs(const ast::CallExpr& ce,
+                                        const TypeRef* ft) {
+    if (!ft || ft->kind != TypeRef::Kind::Function) return;
+    // §27.1: the call is POSITIONAL and the type declares no defaults, so
+    // the argument count must match the parameter count.
+    if (ce.args.size() != ft->funcParams.size()) {
+        ctx_.diagnostics().report(
+            Severity::Error, ce.span.begin,
+            "call supplies " + std::to_string(ce.args.size()) +
+                " argument(s) but the function value expects " +
+                std::to_string(ft->funcParams.size()) + " (§27.1)");
+        return;
+    }
+    // The callee's own name, for the diagnostics — the METHOD path's
+    // sentences name the callee ("call to `Inc` has a call-site ..."). A
+    // function value has no name at every site (a call through an index
+    // result, say), and the diagnostic says "the function value" there.
+    std::string calleeDesc;
+    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(ce.callee.get()))
+        calleeDesc = "call to `" + std::string(id->name) + "`";
+    else if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                 ce.callee.get()))
+        calleeDesc = "call to `" + std::string(ma->member) + "`";
+    else
+        calleeDesc = "the function value";
+    // The type parameters the CURRENT scope declares (§14.1).
+    const std::unordered_set<std::string_view> scopeNames =
+        currentScopeGenericParamNames();
+    for (std::size_t i = 0; i < ce.args.size(); ++i) {
+        const ast::CallArgument& a = ce.args[i];
+        const TypeRef::FuncParam& fp = ft->funcParams[i];
+        const std::string_view pm = fp.modifier;
+        const std::string_view am = a.modifier;
+        // The parameter's own name, where the function type spells one (a
+        // lambda's inferred type carries its parameter's name); the POSITION
+        // otherwise — §27.1: "Names are documentation only".
+        const std::string paramDesc =
+            fp.name.empty()
+                ? std::to_string(i + 1)
+                : "`" + std::string(fp.name) + "`";
+        // §22.3 *Parameter modifiers*: the call-site MARKER rule. The HOUSE
+        // predicate `sema::callSiteRefOutMatches` is the one sema's
+        // chain-call check and codegen's constructor selector read, so the
+        // call paths cannot drift.
+        if (!sema::callSiteRefOutMatches(am, pm)) {
+            const bool paramRefOut =
+                pm == "ref" || pm == "out" || pm == "out owned";
+            std::string detail;
+            if (paramRefOut && am.empty())
+                detail = "parameter " + paramDesc + " is `" +
+                         std::string(pm) + "` — pass the argument with `" +
+                         // per §A.4 / §22.4 (v0.289 L2, fix #3842): an
+                         // `out owned` parameter takes an `out var` recipient.
+                         (pm == "out owned" ? std::string("out var")
+                                            : std::string(pm)) +
+                         "` at the call site";
+            else if (!paramRefOut && !am.empty())
+                detail = "parameter " + paramDesc +
+                         " is not `ref`/`out` — remove the `" +
+                         std::string(am) + "` at the call site";
+            else
+                detail = "the `" + std::string(am) +
+                         "` argument does not match parameter " + paramDesc +
+                         "'s `" + std::string(pm) + "` modifier";
+            ctx_.diagnostics().report(
+                Severity::Error, ce.span.begin,
+                calleeDesc + " has a call-site `ref`/`out` mismatch: " +
+                    detail +
+                    " (§22.3 — the caller writes `ref`/`out` at the call site, "
+                    "and only for a `ref`/`out` parameter)");
+            return;
+        }
+        // §22.3 *Exact referent type*: a `ref`/`out` argument aliases the
+        // caller's location, so no §5.1 implicit conversion is admitted.
+        if (am == "ref" || am == "out") {
+            if (!a.value) continue;
+            const TypeRef* referentTy = fp.type;
+            if (!referentTy) continue;
+            const TypeRef* argTy = ctx_.exprType(*a.value);
+            if (!argTy) continue;
+            // §14.5: the referent type must be DECIDABLE here. A type
+            // parameter the current scope DECLARES is a type of its own
+            // here — so `int` is not exactly `T` (#10877) — while a type
+            // parameter from ANOTHER declaration is not decidable here, and
+            // neither is an argument whose own static type mentions one:
+            // the check DEFERS there.
+            if (mentionsUndeclaredTypeParam(referentTy, scopeNames) ||
+                mentionsUndeclaredTypeParam(argTy, scopeNames))
+                continue;
+            if (refOutReferentTypeMismatch(*a.value, argTy, referentTy, am,
+                                           paramDesc, calleeDesc))
+                return;
+            continue;
+        }
+        // §22.4: the inline-declaration family (`out var x`, `out using var
+        // x`, `out owned var x`) declares a NEW local whose type is INFERRED
+        // from the parameter, so it matches the referent type by
+        // construction — the method path skips those slots too.
+        if (am == "out var" || am == "out using var" ||
+            am == "out owned var")
+            continue;
+        // §5.1: every other argument must be assignable to its parameter —
+        // whatever its neighbours carry. An `owned`/`scoped` argument passes
+        // a VALUE and takes the same §5.1 check a bare argument does (the
+        // method path, since #1974).
+        if (!a.value || !fp.type) continue;
+        checkAssignable(
+            ctx_.exprType(*a.value), fp.type, a.value->span.begin,
+            "argument " + std::to_string(i + 1) + " of the function call",
+            a.value.get());  // per §7.4 / §27.6 (#1191)
+    }
+}
+
 // fix #4843 / §5.3 / §17.14 (v0.307): the nullable primitive-cast form
 // `T?(x)` carries "its constant-operand compile error (§5.2, §5.4)" per
 // §5.3 — a nullable target does NOT lift the constant-operand fault, so
@@ -44536,18 +44793,13 @@ void ExprTC::checkArgsAgainstParams(
             }
             if (refOutParamTypeMentionsTypeParam(rparamTy, tpNames)) continue;
             TypeRef* rargTy = ctx_.exprType(*a.value);
-            if (rparamTy && rargTy && !typeRefEqual(rargTy, rparamTy)) {
-                ctx_.diagnostics().report(
-                    Severity::Error, a.value->span.begin,
-                    std::string("the `") + std::string(am) +
-                        "` argument for parameter `" + std::string(rp.name) +
-                        "` to " + calleeDesc +
-                        " does not match the parameter's referent type — "
-                        "a `ref`/`out` argument aliases the caller's "
-                        "location (§22.3), so the type must match exactly and "
-                        "no implicit conversion is admitted (§14.5)" +
-                        refOutNarrowedCopyOutHint(*a.value, rparamTy, am));
-            }
+            // fix #9984 / #10876 / #10877 (§22.3 *Exact referent type*,
+            // v0.377): the comparison and the diagnostic are the SHARED ones
+            // (`refOutReferentTypeMismatch`) — the function-VALUE path reads
+            // them too, so the two paths say the same sentence.
+            refOutReferentTypeMismatch(*a.value, rargTy, rparamTy, am,
+                                       "`" + std::string(rp.name) + "`",
+                                       calleeDesc);
             continue;
         }
         // The inline-declaration family (`out var`, `out using var`,

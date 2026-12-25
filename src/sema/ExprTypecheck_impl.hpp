@@ -7241,6 +7241,32 @@ private:
         // whose parameters it substitutes.
         const TypeRef* baseInstantiation = nullptr);
 
+    // fix #9984 / #10876 / #10877 (§27.1 / §22.3 / §5.1, v0.377): the rules
+    // for a call through a function-typed VALUE — the arity (§27.1: calls
+    // are positional and a function type declares no default), the call-site
+    // MARKER rule (§22.3: a `ref` parameter is filled by a `ref` argument),
+    // §22.3's *Exact referent type* for a `ref`/`out` argument, and §5.1's
+    // assignability for every other argument.
+    void checkFunctionValueCallArgs(const ast::CallExpr& ce, const TypeRef* ft);
+
+    // fix #9984 / #10876 / #10877 (§22.3 *Exact referent type*, v0.377): the
+    // SHARED comparison and diagnostic for a `ref`/`out` argument at a call
+    // site — "The argument's static type must be exactly the parameter's
+    // referent type". Returns true when the types do not match (the
+    // diagnostic is then emitted). Read by the METHOD path
+    // (`checkArgsAgainstParams`) and by the function-VALUE path
+    // (`checkFunctionValueCallArgs`), so the two paths say the same thing.
+    //
+    // `paramDesc` is the parameter's own description — its name in backticks
+    // (the method path's spelling) or its POSITION, where a function type
+    // spells no name (§27.1: "Names are documentation only").
+    bool refOutReferentTypeMismatch(const ast::Expr& argValue,
+                                    const TypeRef* argTy,
+                                    const TypeRef* referentTy,
+                                    std::string_view argModifier,
+                                    const std::string& paramDesc,
+                                    const std::string& calleeDesc);
+
     // fix-forward #5469 (§14.2 / §5.1, v0.315): the CONSTRAINT's own
     // substitution map for a receiver that is ITSELF an unsubstituted type
     // parameter. `substituteMemberType` resolves a receiver CLASS's params
