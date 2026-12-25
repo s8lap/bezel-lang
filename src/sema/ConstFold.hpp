@@ -28,6 +28,33 @@ namespace bezel::sema {
 using ConstRefTypeResolver =
     std::function<std::optional<PrimitiveType>(const ast::Expr&)>;
 
+// fix #11445 (§17.14 / §20, v0.377): the `if` expression's CONDITION
+// decision — §20's question ("Conditions are evaluated in textual order; the
+// first `true` condition selects its branch, the `else` branch is selected
+// when none holds, and only the selected branch is evaluated") asked of ONE
+// folder.
+//
+// The TYPED folder answers it: `ExprTC::foldBoolConstTC` decides a boolean
+// literal, a `not`, an `and`/`or`, a comparison over constants of any type
+// (through `ExprTC::foldComparisonTC` — integers, `char`, `string`, `bool`,
+// an enum member, a local or class `const`, an imported `const`), a `bool`
+// `const` reference, and a nested `if`. The shared folder ASKS: it takes the
+// decider as a callback and never decides the condition itself, so there is no
+// second, narrower folder that can disagree with the typed one about which
+// branch an `if` expression selects — a disagreement that would make the
+// shared fault probe report a fault in a branch the compile-time evaluation
+// never evaluates.
+//
+// `depth` is the caller's fold depth, so the decider keeps the typed folder's
+// own depth guard in force.
+//
+// A caller with no typed folder — the type-resolution sites, which run BEFORE
+// the expression pass — passes none. The shared folder then keeps the
+// historical behaviour: no branch is selected, so no branch's fault is charged
+// to the expression, and the expression has no value.
+using ConstIfDecider =
+    std::function<std::optional<bool>(const ast::Expr&, int depth)>;
+
 // fix #11348 / #11349 (§4.2 / §4.3 / §4.4 / §6.2, v0.376): the primitive
 // type of a constant expression, decided from its AST shape:
 //   * an integer literal — `int`, or the type its suffix names (`long`,
@@ -76,6 +103,13 @@ std::optional<PrimitiveType> constantExprType(
 // (§6.3). Nullopt (the default) keeps the historical shape-only behaviour:
 // the complement at the `int` width, and every un-foldable divisor treated
 // as a possible zero.
+//
+// fix #11445 (§17.14 / §20, v0.377): an optional `decider` callback answers
+// the `if` expression's condition (see `ConstIfDecider`) — the TYPED folder
+// decides it, so the value this folder returns and the fault the sibling
+// probe reports are the SAME branch. Nullopt (the default) keeps the
+// historical behaviour: an `if` expression has no value here, and the fault
+// probe does not look into its branches.
 std::optional<long long> foldIntConst(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
@@ -84,7 +118,8 @@ std::optional<long long> foldIntConst(
     std::function<std::optional<long long>(
         const ast::Expr& base, std::string_view member, bool& errorSeen)>
         resolveMemberAccess = nullptr,
-    const ConstRefTypeResolver* typeOfRef = nullptr);
+    const ConstRefTypeResolver* typeOfRef = nullptr,
+    const ConstIfDecider* decider = nullptr);
 
 // §17.14 (v0.184, #1688): does the compile-time-constant value `v` fit the
 // representable range of integer-family primitive type `p`? Shared by every
@@ -120,12 +155,24 @@ bool fitsConstIntRange(long long v, PrimitiveType p);
 //     reading (reported as a possible division by zero).
 // Without `typeOfRef` (the default) the probe is the historical one: every
 // un-foldable divisor is reported.
+//
+// fix #11445 (§17.14 / §20, v0.377): an optional `decider` callback answers
+// the `if` expression's condition (see `ConstIfDecider`). §20's Evaluation —
+// "only the selected branch is evaluated" — and §17.14's Evaluation — "an
+// operand that would not be evaluated at run time is not evaluated at compile
+// time and contributes no fault" — make the SELECTED branch the only branch
+// whose fault is this expression's fault. The TYPED folder decides the
+// condition, so this probe and the value fold agree on the branch. Nullopt
+// (the default) keeps the historical behaviour: the probe does not look into
+// an `if` expression's branches at all, so no branch's fault is charged to
+// the expression.
 bool containsConstDivByZero(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
         resolveIdent,
     int depth = 0,
-    const ConstRefTypeResolver* typeOfRef = nullptr);
+    const ConstRefTypeResolver* typeOfRef = nullptr,
+    const ConstIfDecider* decider = nullptr);
 
 // per §6.5 (v0.242, #3045): the shift count's DOMAIN is `0 .. width−1`, where
 // width is the bit width of the **left (shifted) operand's type** — 8 for

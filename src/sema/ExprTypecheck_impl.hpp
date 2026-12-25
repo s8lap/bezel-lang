@@ -34,6 +34,7 @@
 
 #include "ast/Node.hpp"
 #include "sema/BuiltinPropertyRead.hpp"
+#include "sema/ConstFold.hpp"  // ConstIfDecider (fix #11445)
 #include "sema/ImportedConstant.hpp"
 #include "sema/SemaContext.hpp"
 #include "sema/SymbolCollection.hpp"
@@ -5367,6 +5368,30 @@ private:
     // a comparison, a `bool` const reference, an `(if …)`), or nullopt. Decides
     // the dead operands above.
     std::optional<bool> foldBoolConstTC(const ast::Expr& e, int depth = 0);
+    // fix #11445 (§17.14 / §20, v0.377): the `if` expression's condition
+    // decision, handed to the SHARED folder (`sema::foldIntConst`,
+    // `sema::containsConstDivByZero`). The typed folder decides it — one
+    // rule, one decision — and the shared folder asks, so the branch a
+    // `const` folds to and the branch the shared fault probe reports are
+    // the SAME branch (§20: "only the selected branch is evaluated"). The
+    // shared folder never decides the condition itself; a caller with no
+    // typed folder passes no decider and the shared folder keeps its
+    // historical behaviour.
+    ConstIfDecider ifDecider() {
+        return [this](const ast::Expr& e, int depth) {
+            return foldBoolConstTC(e, depth);
+        };
+    }
+    // The type of a reference to a named constant, as the shared folder asks for
+    // it: the recorded type of the node, or nullopt.
+    ConstRefTypeResolver constRefType() {
+        return [this](const ast::Expr& ref) -> std::optional<PrimitiveType> {
+            const TypeRef* t = ctx_.exprType(ref);
+            if (!t || t->kind != TypeRef::Kind::Primitive || t->nullable)
+                return std::nullopt;
+            return t->primitive;
+        };
+    }
     // The parts of constantValueTC that the typed folds share: the `char` and
     // `string` forms, a comparison of any two constants, and a reference to a
     // `const` — local, member, qualified or imported — whose value is converted

@@ -29038,12 +29038,17 @@ std::optional<long long> ExprTC::foldConstIdentTC(std::string_view name,
         // fix #4856 (§17.14 / §2.8.3, v0.307): a class const's initializer is
         // folded in its DECLARING scope, not the use site's.
         return inConstDeclScope(s, [&] {
+            // fix #11445 (§17.14 / §20, v0.377): the shared folder is handed
+            // the TYPED folder's condition decision, so an `if` expression
+            // folds to its SELECTED branch's value (§20: "only the selected
+            // branch is evaluated").
+            const ConstIfDecider decider = ifDecider();
             return foldIntConst(
                 *val,
                 [this](std::string_view n, int d) {
                     return foldConstIdentTC(n, d);
                 },
-                depth + 1);
+                depth + 1, nullptr, nullptr, &decider);
         });
     // fix #3230 (§17.14 / §5.1 / §22.12; family M11 of umbrella #3152):
     // an IMPORTED class member const has no AST ConstDecl — the symbol
@@ -29074,13 +29079,7 @@ std::optional<long long> ExprTC::foldIntConstExprTC(const ast::Expr& e) {
     // `uint` const's initializer holds the value the expression has at run
     // time. A reference whose type is not recorded yet (the node has not been
     // visited) answers nullopt, and the fold keeps its historical behaviour.
-    const ConstRefTypeResolver typeOfRef =
-        [this](const ast::Expr& ref) -> std::optional<PrimitiveType> {
-        const TypeRef* t = ctx_.exprType(ref);
-        if (!t || t->kind != TypeRef::Kind::Primitive || t->nullable)
-            return std::nullopt;
-        return t->primitive;
-    };
+    const ConstRefTypeResolver typeOfRef = constRefType();
     // fix #2986 (§17.14 / §5.1 / §22.12, v0.240): admit a qualified class
     // const `C.GK` as a compile-time integer constant so it can drive §5.1
     // narrowing. The bare-name resolver above walks lexical / enclosing-type
@@ -29117,10 +29116,19 @@ std::optional<long long> ExprTC::foldIntConstExprTC(const ast::Expr& e) {
         // fix #4856 (§17.14 / §2.8.3, v0.307): fold `C.K`'s initializer in
         // C's (the declaring type's) scope, not the use site's.
         return inConstDeclScope(cms, [&] {
-            return foldIntConst(*cd->value, resolve, 1, nullptr, &typeOfRef);
+            // fix #11445 (§17.14 / §20, v0.377): the typed folder's condition
+            // decision, so an `if` expression folds to its SELECTED branch's
+            // value.
+            const ConstIfDecider decider = ifDecider();
+            return foldIntConst(*cd->value, resolve, 1, nullptr, &typeOfRef,
+                                &decider);
         });
     }
-    return foldIntConst(e, resolve, 0, nullptr, &typeOfRef);
+    // fix #11445 (§17.14 / §20, v0.377): the typed folder's condition
+    // decision — the shared folder asks it which branch an `if` expression
+    // selects (§20: "only the selected branch is evaluated").
+    const ConstIfDecider decider = ifDecider();
+    return foldIntConst(e, resolve, 0, nullptr, &typeOfRef, &decider);
 }
 
 // fix #6869 / #6913 / #6915 (§17.14, §6.1, §4.2, v0.340): see the contract
@@ -29493,7 +29501,14 @@ bool ExprTC::localConstDivByZeroTC(const ast::Expr& e) {
         [this](std::string_view name, int d) -> std::optional<long long> {
         return foldConstIdentTC(name, d);
     };
-    return containsConstDivByZero(e, resolve);
+    // fix #11445 (§17.14 / §20, v0.377): the shared probe is handed the TYPED
+    // folder's condition decision, so it follows the branch §20 selects ("only
+    // the selected branch is evaluated") — the same branch the value fold
+    // takes. The untaken branch's fault is not this expression's fault.
+    // The types tell a `double` divisor, which never faults (§6.3).
+    const ConstIfDecider decider = ifDecider();
+    const ConstRefTypeResolver typeOfRef = constRefType();
+    return containsConstDivByZero(e, resolve, 0, &typeOfRef, &decider);
 }
 
 // §6.5 / §17.14 (v0.242, #3045) — see the declaration for the rule. Reports
@@ -29505,6 +29520,27 @@ void ExprTC::checkShiftCountDomain(const TypeRef* leftTy,
                                    std::string_view opSpelling,
                                    SourceLocation fallbackLoc) {
     if (!leftTy || leftTy->kind != TypeRef::Kind::Primitive) return;
+    // fix #11445 (§17.14 / §20, v0.377): an operand a constant
+    // SHORT-CIRCUITS contributes no fault. §17.14's Evaluation: "§20's and
+    // the boolean operators' short-circuiting (an operand that would not be
+    // evaluated at run time is not evaluated at compile time and contributes
+    // no fault)". §20's Evaluation: "only the selected branch is evaluated".
+    //
+    // `constDeadOperandDepth_` is the house's record of a dead operand: it is
+    // raised around the DEAD branch of an `if` expression and around the dead
+    // right operand of `and`/`or` (ExprTypecheck_Exprs.cpp). The overflow
+    // check already reads it (the sibling sentence in `checkConstEvalFault`);
+    // the SHIFT-domain check did not, so a shift count outside the domain was
+    // reported inside a branch the compile-time evaluation never evaluates —
+    // the program was refused for a fault the constant expression does not
+    // have.
+    //
+    // MEASURED (fix #11445, v0.377): `const C: int := (if true then 0 else
+    // 1 << 64);` was REFUSED with "shift count 64 is outside the domain
+    // `0..31` of the left operand's type `int`", although the `else` branch
+    // is not evaluated (the condition is `true`) and the constant's value is
+    // 0.
+    if (constDeadOperandDepth_ > 0) return;
     const int width = shiftCountDomainWidth(leftTy->primitive);
     if (width <= 0) return;   // not an integer left operand — §6.5 rejects it
                               // on its own operand-kind rule
@@ -29582,7 +29618,13 @@ void ExprTC::foldLocalConstArraySize(TypeRef* declType) {
         [this](std::string_view name, int d) -> std::optional<long long> {
         return foldConstIdentTC(name, d);
     };
-    if (auto v = foldIntConst(*declType->arraySize, resolve, 0)) {
+    // fix #11445 (§17.14 / §20, v0.377): the typed folder's condition
+    // decision — so a size written as an `if` expression folds to the
+    // SELECTED branch's value (§20: "only the selected branch is evaluated"),
+    // and the size is a size.
+    const ConstIfDecider decider = ifDecider();
+    if (auto v = foldIntConst(*declType->arraySize, resolve, 0, nullptr,
+                              nullptr, &decider)) {
         // §15.1 (#953): N must be greater than zero. A local-`const`-sized
         // `[N]T` with N <= 0 reaches here (member/literal sizes are caught at
         // type resolution). Report once, using the size expression's location.
@@ -34129,6 +34171,57 @@ void ExprTC::runMethodBody(
         visitExpr(*params[i].defaultValue);
         currentLiteralTargetType_ = savedDefaultTarget;
         inDefaultValueExpr_ = saveDefault;
+        // fix #11445 (§17.14 / §22.5, v0.377): a default value that IS a
+        // §17.14 constant expression is evaluated at compile time, so its
+        // evaluation FAULT is a compile error at the constant expression and
+        // never a deferred run-time fault — §17.14's Evaluation: "An
+        // evaluation fault — integer or `decimal` overflow, division or `mod`
+        // by zero, a shift count outside the §6.5 domain — is a compile error
+        // at the constant expression, never a deferred runtime fault".
+        //
+        // §22.5's *Permitted default-value expressions* admits "a literal,
+        // constant, or `default(T)`" — so a constant default IS a §17.14
+        // constant expression and carries that rule. A default that is NOT
+        // constant (`TimeSpan.FromSeconds(30)`, `DateTime.Now`) is evaluated
+        // at each call site (§22.5's *Evaluation timing*) and is not touched
+        // here.
+        //
+        // The probe is the SAME shared one the `const` declaration sites run
+        // (`ExprTC::localConstDivByZeroTC` → `sema::containsConstDivByZero`),
+        // so there is no second copy of the rule — and it follows the
+        // SELECTED branch of an `if` expression (§20's "only the selected
+        // branch is evaluated"), the branch the TYPED folder decides.
+        //
+        // The INTEGER-family guard is the local `const` site's own (§17.14's
+        // checked integer arithmetic): §6.3 gives a binary-float division no
+        // division fault (`1.0 / 0.0` is `Infinity`), so a `double` default
+        // is not this rule's business.
+        //
+        // MEASURED (fix #11445, v0.377): `method Take(x: int := 5 / 0)`
+        // compiled clean and died at RUN time with "Unhandled exception:
+        // System.DivideByZeroException" (exit 70) — the same fault the
+        // `const` declaration sites report at compile time.
+        {
+            const TypeRef* dvt =
+                params[i].type ? ctx_.resolvedType(*params[i].type) : nullptr;
+            using P = PrimitiveType;
+            const bool defaultIsInt =
+                dvt && dvt->kind == TypeRef::Kind::Primitive &&
+                (dvt->primitive == P::Byte || dvt->primitive == P::SByte ||
+                 dvt->primitive == P::Short || dvt->primitive == P::UShort ||
+                 dvt->primitive == P::Int || dvt->primitive == P::UInt ||
+                 dvt->primitive == P::Long || dvt->primitive == P::ULong);
+            if (defaultIsInt && isConstInitExpr(*params[i].defaultValue) &&
+                localConstDivByZeroTC(*params[i].defaultValue)) {
+                ctx_.diagnostics().report(
+                    Severity::Error, params[i].defaultValue->span.begin,
+                    "the default value of parameter `" +
+                    std::string(params[i].name) +
+                    "` contains a division or modulo by zero — a default "
+                    "value that is a compile-time constant must fold to a "
+                    "representable value (§22.5, §17.14)");
+            }
+        }
         // fix #XXXX (§22.5, v0.334): a default-value expression may not
         // reference instance state — instance fields, instance properties.
         // `lookupName` records the name hit in `defaultValueInstanceStateRef_`.

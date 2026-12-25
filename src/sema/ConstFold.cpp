@@ -247,7 +247,8 @@ std::optional<long long> foldIntConst(
     std::function<std::optional<long long>(
         const ast::Expr& base, std::string_view member, bool& errorSeen)>
         resolveMemberAccess,
-    const ConstRefTypeResolver* typeOfRef) {
+    const ConstRefTypeResolver* typeOfRef,
+    const ConstIfDecider* decider) {
     if (depth > 64) return std::nullopt;  // cyclic / runaway const reference
 
     // Integer literal — the leaf case.
@@ -285,7 +286,7 @@ std::optional<long long> foldIntConst(
         // absent operand declines to fold instead of dereferencing null.
         if (!u->operand) return std::nullopt;
         auto v = foldIntConst(*u->operand, resolveIdent, depth + 1,
-                              resolveMemberAccess, typeOfRef);
+                              resolveMemberAccess, typeOfRef, decider);
         if (!v) return std::nullopt;
         if (u->op == "-") return -*v;
         if (u->op == "+") return *v;
@@ -333,9 +334,9 @@ std::optional<long long> foldIntConst(
         // null.
         if (!b->left || !b->right) return std::nullopt;
         auto l = foldIntConst(*b->left, resolveIdent, depth + 1,
-                              resolveMemberAccess, typeOfRef);
+                              resolveMemberAccess, typeOfRef, decider);
         auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
-                              resolveMemberAccess, typeOfRef);
+                              resolveMemberAccess, typeOfRef, decider);
         if (!l || !r) return std::nullopt;
         if (b->op == "+") return *l + *r;
         if (b->op == "-") return *l - *r;
@@ -393,6 +394,46 @@ std::optional<long long> foldIntConst(
         return resolveIdent(id->name, depth);
     }
 
+    // fix #11445 (§17.14 / §20, v0.377): the `if` expression `(if c then a
+    // else b)` is a constant expression — §17.14's list: "the `if` expression
+    // `(if c then a else b)` (§20) whose condition and both branches are
+    // constant expressions" — so the folder follows it.
+    //
+    // §20's Evaluation decides WHICH branch: "Conditions are evaluated in
+    // textual order; the first `true` condition selects its branch, the `else`
+    // branch is selected when none holds, and only the selected branch is
+    // evaluated." §17.14's Evaluation adds the compile-time consequence:
+    // "§20's and the boolean operators' short-circuiting (an operand that
+    // would not be evaluated at run time is not evaluated at compile time and
+    // contributes no fault)".
+    //
+    // So the fold takes the SELECTED branch's value, and the untaken branch
+    // contributes neither a value nor a fault. An `elif` chain needs no
+    // special case: the `else` branch of a chain link is the next link, an
+    // `if` expression itself, so the recursion walks it.
+    //
+    // The DECISION is not made here: `decider` is the TYPED folder's
+    // (`ExprTC::foldBoolConstTC`), so this folder and the sibling fault probe
+    // agree on the branch (see `ConstIfDecider`). A caller with no typed
+    // folder passes none, and the expression has no value here — the
+    // historical behaviour.
+    //
+    // BEFORE THIS, the `if` expression was not folded at all: the folder
+    // declined it, so a `const` initialized with one had NO compile-time
+    // value — its inline-array size did not fold (the size stayed -1 and
+    // codegen emitted MALFORMED IR, "Invalid indices for GEP pointer
+    // type!"), and §5.1's constant narrowing refused the reference.
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (!c->condition || !c->thenValue || !c->elseValue)
+            return std::nullopt;
+        if (!decider) return std::nullopt;  // no typed folder: no decision
+        const std::optional<bool> cond = (*decider)(*c->condition, depth + 1);
+        if (!cond) return std::nullopt;
+        const ast::Expr& selected = *cond ? *c->thenValue : *c->elseValue;
+        return foldIntConst(selected, resolveIdent, depth + 1,
+                            resolveMemberAccess, typeOfRef, decider);
+    }
+
     // fix #5402 (§10.2, v0.315): a qualified enum-constant reference `E.A`
     // in an enum value initializer. The caller-supplied `resolveMemberAccess`
     // callback resolves the base expression to the enum type and looks up the
@@ -444,7 +485,8 @@ bool containsConstDivByZero(
     const std::function<std::optional<long long>(std::string_view, int)>&
         resolveIdent,
     int depth,
-    const ConstRefTypeResolver* typeOfRef) {
+    const ConstRefTypeResolver* typeOfRef,
+    const ConstIfDecider* decider) {
     if (depth > 64) return false;  // cyclic / runaway const reference
     if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
         if (!b->left || !b->right) return false;
@@ -469,7 +511,7 @@ bool containsConstDivByZero(
             }
             if (report) {
                 auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
-                                      nullptr, typeOfRef);
+                                      nullptr, typeOfRef, decider);
                 // §17.14 (v0.184, #1688): a division/modulo-by-zero in a const
                 // initializer is a compile error. When `foldIntConst` returns a
                 // value, check if it is zero. When it returns nullopt (the
@@ -480,15 +522,65 @@ bool containsConstDivByZero(
                 if (!r || *r == 0) return true;
             }
         }
+        // An operand that short-circuiting skips contributes no fault (§17.14).
+        if (decider && (b->op == "and" || b->op == "or")) {
+            const std::optional<bool> left = (*decider)(*b->left, depth + 1);
+            if (left && *left == (b->op == "or"))
+                return containsConstDivByZero(*b->left, resolveIdent, depth + 1,
+                                             typeOfRef, decider);
+        }
         return containsConstDivByZero(*b->left, resolveIdent, depth + 1,
-                                     typeOfRef) ||
+                                     typeOfRef, decider) ||
                containsConstDivByZero(*b->right, resolveIdent, depth + 1,
-                                     typeOfRef);
+                                     typeOfRef, decider);
     }
     if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
         return u->operand &&
                containsConstDivByZero(*u->operand, resolveIdent, depth + 1,
-                                      typeOfRef);
+                                      typeOfRef, decider);
+    // fix #11445 (§17.14 / §20, v0.377): the `if` expression.
+    //
+    // §20's Evaluation: "Conditions are evaluated in textual order; the first
+    // `true` condition selects its branch, the `else` branch is selected when
+    // none holds, and only the selected branch is evaluated." §17.14's
+    // Evaluation: "§20's and the boolean operators' short-circuiting (an
+    // operand that would not be evaluated at run time is not evaluated at
+    // compile time and contributes no fault)".
+    //
+    // So the probe follows the SELECTED branch: the untaken branch's fault
+    // is not a fault of the constant expression, because the constant
+    // expression never evaluates it. The CONDITION is evaluated, so its own
+    // fault counts.
+    //
+    // The DECISION is not made here: `decider` is the TYPED folder's
+    // (`ExprTC::foldBoolConstTC`), the same folder that decides the branch
+    // the value fold takes (see `ConstIfDecider`) — one rule, one decision,
+    // so the value and the fault can never disagree about which branch the
+    // compile-time evaluation follows.
+    //
+    // A caller with no typed folder (the type-resolution sites, which run
+    // BEFORE the expression pass) passes none, and the probe keeps the
+    // historical behaviour: it does not look into an `if` expression's
+    // branches at all, so no branch's fault is charged to the expression.
+    //
+    // MEASURED (fix #11445, v0.377): `const C: int := (if true then 5 / 0
+    // else 1);` compiled clean and died at RUN time with
+    // "Unhandled exception: System.DivideByZeroException" (exit 70), while
+    // the same initializer WITHOUT the `if` was refused at compile time
+    // ("const `C` initializer contains a division or modulo by zero …").
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (!c->condition || !c->thenValue || !c->elseValue) return false;
+        // The condition is EVALUATED — its fault is the expression's fault.
+        if (containsConstDivByZero(*c->condition, resolveIdent, depth + 1,
+                                   typeOfRef, decider))
+            return true;
+        if (!decider) return false;  // no typed folder: no branch is selected
+        const std::optional<bool> cond = (*decider)(*c->condition, depth + 1);
+        if (!cond) return false;     // undecided: no branch is selected
+        return containsConstDivByZero(*cond ? *c->thenValue : *c->elseValue,
+                                      resolveIdent, depth + 1, typeOfRef,
+                                      decider);
+    }
     return false;
 }
 
