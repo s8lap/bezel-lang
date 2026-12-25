@@ -4292,6 +4292,61 @@ void Resolver::recordImportedOwningElementObligations(TypeSymbol* tsym,
 // spelling runs `checkGenericConstraints` (which needs the node), the
 // static-receiver spelling already runs `checkGenericConstraintsAtExpr`
 // (#3160/#4465) from ExprTypecheck, and running both here would double-report.
+// fix #11440 (§14.1 / §14.2 / §2.2 / §2.7 rule 2, v0.377) — see the
+// declaration comment in TypeResolution_impl.hpp.
+//
+// THE SITE WORK OF A GENERIC TYPE'S INSTANTIATION, ASKED OF EVERY SPELLING.
+//
+// §14.2 (v0.377) puts the `where`-constraint check at the instantiation
+// site: "The `where` clause restricts the substitutions a type parameter
+// accepts ... The diagnostic is at the instantiation site, naming the class
+// and the constraint". §2.2's rule and §2.7 rule 2 make a QUALIFIED
+// spelling the SAME reference as the BARE one — "a qualified name denotes
+// the same entity as the bare one" (§2.7 rule 2) — so the check is asked
+// at both spellings, or at neither.
+//
+// BEFORE THIS, the qualified spellings skipped the site work entirely:
+// `resolveNamed`'s module-prefix arm and its import-alias arm RETURNED
+// right after building the reference, so `checkGenericConstraints` (the
+// §14.2 check) never ran there.
+//
+// MEASURED (fix #11440, v0.377): with `public class Box<T> where T: IThing`
+// in an imported module `Lib`, the importer's `new Lib.Box<int>()` was
+// ADMITTED with no diagnostic at any severity, while the very same
+// instantiation spelled BARE (`new Box<int>()`, under `import Lib;`) and the
+// very same class declared in the importing module were both REFUSED with
+// "type argument `int` does not satisfy the constraint `where T: IThing`
+// (§14.2)". The same held for the import-ALIAS spelling (`import Lib as L;`
+// then `L.Box<int>`) and for the SELF-qualified spelling (a qualified name
+// inside the declaring module itself).
+//
+// THE CHECK IS THE BARE SPELLING'S OWN. `checkGenericConstraints` is the
+// §14.2 check the type-node spelling runs — ONE function, asked at every
+// spelling, so no second copy of a rule is introduced here.
+//
+// The RECORDING IS NOT THIS HELPER'S. `recordGenericInstantiation` is fix
+// #4582's ONE shared recorder, which the §3.6 rule-2 Pass-2 family reads,
+// and it is made by the BARE spelling's own site work (see the tail of
+// `resolveNamed`). Fix #11099's follow-up (commit 465579288, ALREADY in
+// this tree) records the QUALIFIED spelling's instantiation in the
+// module-prefix arm — at the same place this check now runs. This commit
+// therefore adds ONLY the §14.2 constraint check there, so the two compose:
+// the constraint check and the recording each happen once, and neither
+// duplicates the other.
+void Resolver::checkInstantiationSite(const ast::Type& t, TypeSymbol* tsym,
+                                      const std::vector<TypeRef*>& argRefs,
+                                      Scope* scope) {
+    // §14.1: a reference supplies EXACTLY the declared number of type
+    // arguments. A mismatch is diagnosed by the arity check at the
+    // reference's own site, and re-checking a misaligned argument list
+    // would only add noise — the BARE spelling's posture, kept here.
+    if (!tsym || t.genericArgs.empty() ||
+        t.genericArgs.size() != tsym->genericParams.size())
+        return;
+    // §14.2: the constraint check at the instantiation site.
+    checkGenericConstraints(t, tsym, argRefs, scope);
+}
+
 void Resolver::recordGenericInstantiation(
     TypeSymbol* tsym, const std::vector<TypeRef*>& argRefs,
     const std::vector<const ast::Type*>& argAsts, const ast::Type* siteType,
@@ -7211,6 +7266,14 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     if (!ga) continue;
                     ref.genericArgs.push_back(resolveType(*ga, scope));
                 }
+                // fix #11440 (§14.1 / §14.2 / §2.2 / §2.7 rule 2, v0.377):
+                // the IMPORT-ALIAS spelling is the same reference as the bare
+                // one (§2.2: "the alias is an additional qualifier, not a
+                // rename"; §2.7 rule 2: "a qualified name denotes the same
+                // entity as the bare one"), so the instantiation site's
+                // §14.2 constraint check is asked here too, through the SAME
+                // helper the bare spelling uses.
+                checkInstantiationSite(t, tsymAlias, ref.genericArgs, scope);
                 return;
             }
         }
@@ -7397,6 +7460,21 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                                                argAsts, /*siteType=*/&t,
                                                /*siteKey=*/&t, t.span.begin);
                 }
+                // fix #11440 (§14.1 / §14.2 / §2.2 / §2.7 rule 2, v0.377):
+                // the MODULE-QUALIFIED spelling is the same reference as the
+                // bare one (§2.2's rule, §2.7 rule 2: "a qualified name
+                // denotes the same entity as the bare one"), so the
+                // instantiation site's §14.2 constraint check is asked here
+                // too, through the SAME helper the bare spelling uses. No
+                // second copy of a rule.
+                //
+                // The RECORDING of this instantiation is fix #11099's
+                // follow-up (commit 465579288), which is ALREADY in this
+                // tree and sits at this very place; this commit adds only
+                // the §14.2 check, so the two compose: the constraint check
+                // and the recording each happen once, and neither duplicates
+                // the other.
+                checkInstantiationSite(t, tsymMod, ref.genericArgs, scope);
                 return;
             }
         }
@@ -8495,15 +8573,23 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
     // satisfies the constraints declared on its type parameter. Only for a
     // resolved user TypeSymbol whose arity matches (a mismatch is already
     // diagnosed above; checking a misaligned arg list would be noise).
+    //
+    // fix #11440 (§14.1 / §14.2 / §2.2 / §2.7 rule 2, v0.377): the site work
+    // is asked of the QUALIFIED spellings too, through the SAME helper — the
+    // §14.2 constraint check — so the two spellings of one reference cannot
+    // disagree about it.
+    checkInstantiationSite(t, tsym, ref.genericArgs, scope);
+    // fix #4582: the ONE shared recorder, made by the BARE spelling's own
+    // site work. (The QUALIFIED spelling's recording is fix #11099's
+    // follow-up — commit 465579288 — which is ALREADY in this tree, in the
+    // module-prefix arm; this commit adds only the §14.2 check there, so the
+    // two compose and neither duplicates the other.)
     if (tsym && !t.genericArgs.empty() &&
         t.genericArgs.size() == tsym->genericParams.size()) {
-        checkGenericConstraints(t, tsym, ref.genericArgs, scope);
-        // fix #4582: collect the spelled argument AST nodes and hand the
-        // whole instantiation to the ONE shared recorder, which the
-        // static-member-access receiver path calls too.
         std::vector<const ast::Type*> argAsts;
         argAsts.reserve(t.genericArgs.size());
-        for (const auto& ga : t.genericArgs) argAsts.push_back(ga.get());
+        for (const auto& ga : t.genericArgs)
+            if (ga) argAsts.push_back(ga.get());
         recordGenericInstantiation(tsym, ref.genericArgs, argAsts,
                                    /*siteType=*/&t, /*siteKey=*/&t,
                                    t.span.begin);

@@ -1004,6 +1004,43 @@ private:
         const std::vector<const ast::Type*>& argAsts,
         const ast::Type* siteType, const void* siteKey, SourceLocation loc);
 
+    // fix #11440 (§14.1 / §14.2 / §2.2 / §2.7 rule 2, v0.377) — THE
+    // instantiation site of a generic TYPE, in ONE place.
+    //
+    // §14.2 puts the `where`-constraint check at the INSTANTIATION SITE
+    // ("The diagnostic is at the instantiation site, naming the class and the
+    // constraint"), and §2.2's rule / §2.7 rule 2 make a QUALIFIED spelling
+    // (`Lib.Box<int>`, `L.Box<int>`) the SAME reference as the BARE one
+    // ("a qualified name denotes the same entity as the bare one") — so the
+    // site work is asked at both spellings, or at neither.
+    //
+    // This helper asks exactly what the BARE spelling asks:
+    // `checkGenericConstraints` (the §14.2 constraint check, which needs this
+    // `ast::Type` node). Nothing else lives here: no second copy of the
+    // §14.2 rule, and no spelling of one reference that can disagree with
+    // another.
+    //
+    // The RECORDING (fix #4582's one shared recorder) is NOT made here: it
+    // stays with the BARE spelling's own site work, and the QUALIFIED
+    // spelling's recording is fix #11099's follow-up (commit 465579288,
+    // which is ALREADY in this tree, in the module-prefix arm) — so this
+    // helper cannot duplicate it.
+    //
+    // MEASURED (fix #11440): with `public class Box<T> where T: IThing` in an
+    // imported module `Lib`, the importer's `new Lib.Box<int>()` was ADMITTED
+    // with no diagnostic at any severity, while the very same instantiation
+    // spelled BARE (`new Box<int>()`, under `import Lib;`) and the very same
+    // class declared in the importing module were both REFUSED with §14.2's
+    // diagnostic.
+    //
+    // The arity guard is the BARE spelling's: a reference whose type-argument
+    // count does not match the declaration's parameter count is diagnosed as
+    // an arity error elsewhere, and re-checking a misaligned argument list
+    // would only add noise (§14.1).
+    void checkInstantiationSite(const ast::Type& t, TypeSymbol* tsym,
+                                const std::vector<TypeRef*>& argRefs,
+                                Scope* scope);
+
     // fix #4582: record the instantiation a static-member-access receiver
     // spells (`Fac<string>.Make(…)`). Runs from the `resolveTypesInExpr`
     // body walk — i.e. inside `resolveTopDecl`, which strictly precedes every
