@@ -164,9 +164,14 @@ const char* kLocalSrc =
 // its getter's visibility, and the abstract short form a setter (#11266, §12.1).
 // 13 -> 14: the itmap keys of the event faces have another name (#11309).
 // 14 -> 15: a class names the record of its type for the type tests (#10987, §12.7).
+//
+// #9543 / fix #10178 (§37.8, §15.1, v0.375) bumped the stamp 15 -> 16 (the
+// reference-count convention of a `[N]string` result, by-value parameter
+// and class field crosses a module boundary: a pair of artifacts compiled on
+// the two sides of that change disagrees on who holds a slot's reference).
 // The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 15)";
+const char* kStampMismatchPair = "(got 3, expected 16)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable

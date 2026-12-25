@@ -418,7 +418,21 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // names the record of its type, by which a type test decides whether the type
 // converts to an instantiation of an interface. A value whose class an older
 // compiler built has none, and such a test would answer false for it.
-inline constexpr std::uint32_t kProducerContentRevision = 15;
+//
+// #9543 / fix #10178 (§37.8 *Held while referenced*, §15.1, v0.375) bumped
+// 15 -> 16: the reference-count convention of an inline array of strings
+// crosses a module boundary in three places, and each is importer-visible
+// codegen ABI in this stamp's sense. A `[N]string` RESULT now carries one
+// reference in every slot (before: only in a slot that was a fresh string or
+// one of the callee's own string parameters); a by-value `[N]string`
+// PARAMETER is now lent by a caller that releases its own copy, because the
+// callee takes its own references (before: the callee stored the caller's
+// bare); and a class's disposer now releases the slots of such a FIELD, so a
+// store into it releases what it displaces (before: nothing released them).
+// A pair of artifacts compiled on the two sides of this change disagrees on
+// who holds a slot's reference: read under the same stamp, the newer side
+// releases a reference the older side never took (a use-after-free).
+inline constexpr std::uint32_t kProducerContentRevision = 16;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 
