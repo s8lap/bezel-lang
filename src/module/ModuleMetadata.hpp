@@ -432,7 +432,11 @@ inline constexpr std::uint32_t kSchemaVersion = 7;
 // A pair of artifacts compiled on the two sides of this change disagrees on
 // who holds a slot's reference: read under the same stamp, the newer side
 // releases a reference the older side never took (a use-after-free).
-inline constexpr std::uint32_t kProducerContentRevision = 16;
+//
+// 16 -> 17 (§10.2, §17.14, v0.377): the metadata carries the evaluated value of
+// an enum constant. An older compiler wrote the implicit number for
+// `A := K.G`, and an importer cannot see the difference.
+inline constexpr std::uint32_t kProducerContentRevision = 17;
 
 // --- Type representation (decoupled mirror of sema::TypeRef) ----------------
 

@@ -169,9 +169,10 @@ const char* kLocalSrc =
 // reference-count convention of a `[N]string` result, by-value parameter
 // and class field crosses a module boundary: a pair of artifacts compiled on
 // the two sides of that change disagrees on who holds a slot's reference).
+// 16 -> 17: an enum constant carries its evaluated value (#11351, §10.2).
 // The forged artifact still says 3.
 const char* kStampMismatchText = "different metadata content revision";
-const char* kStampMismatchPair = "(got 3, expected 16)";
+const char* kStampMismatchPair = "(got 3, expected 17)";
 
 struct ForgedDep {
     bool ok = false;              // false → the toolchain was unavailable
