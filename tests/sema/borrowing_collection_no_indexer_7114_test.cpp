@@ -348,3 +348,116 @@ BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 42);
 }
+
+// ===========================================================================
+// T5 — the BOUND spelling. The receiver's static type is a type PARAMETER
+// and the active monomorphization binds it to a collection that declares NO
+// indexer, so the front end's refusal (which reads the receiver's DECLARED
+// type) does not fire.
+//
+// fix #7114 (§23.4 / §3.6 rule 2 / §14.1 / §14.2, v0.376): the bound
+// spelling was MORE PERMISSIVE than the concrete spelling of the very same
+// index — it compiled, ran, and printed a WRONG answer (a `Stack`'s BOTTOM
+// element, where the type's own `Peek()` names the TOP) or a silent zero.
+// The two spellings must AGREE, so the bound is resolved (spec §3.6 rule 2 —
+// "For a generic type or member, the property is evaluated at each
+// instantiation, after substituting the type arguments") and a bound that
+// declares no indexer is refused with the concrete spelling's own §23.4
+// diagnostic.
+//
+// The legal twin is in the same matrix: a bound that DOES declare an int
+// indexer (stdlib §4.4's `Array<T>`) must keep reading its element.
+// ===========================================================================
+namespace {
+void expectBoundRefusedWithSection234(const std::string& src,
+                                       const char* typeSpelling) {
+    auto r = runAot(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, (std::string("type `") + typeSpelling +
+            "<T>` does not declare an indexer")
+               .c_str()));
+    BEZEL_EXPECT_TRUE(
+        diagnosticMessageContains(r, std::string(kSec234).c_str()));
+    // NOT the pre-fix symptom: the #2434 internal degraded-lowering notice.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "#2434"));
+    BEZEL_EXPECT_FALSE(
+        diagnosticMessageContains(r, "degraded to a zero-initialized value"));
+    // NOT a crash, NOT a codegen failure, NOT a signal or a timeout: a fix
+    // that made the compiler abort would satisfy a "did not run" row.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "IR verification failed"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "compiler CRASHED"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "terminated by signal"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "Assertion"));
+}
+
+// A generic method whose type PARAMETER is `paramName`, indexing its
+// parameter, called with a `bound` value.
+std::string boundSrc(const char* paramName, const char* bound,
+                     const char* literal) {
+    std::string s =
+        "module M; "
+        "class C "
+        "  public static method Main(): int "
+        "    using var a: ";
+    s += bound;
+    s += " := ";
+    s += literal;
+    s += "; "
+        "Console.WriteLine(F<";
+    s += bound;
+    s += ">(a)); "
+        "return 0; "
+        "  end Main; "
+        "  public static method F<";
+    s += paramName;
+    s += ">(x: ";
+    s += paramName;
+    s += "): int "
+        "var v: int := x[0]; "
+        "return v; "
+        "  end F; "
+        "end C;";
+    return s;
+}
+}  // namespace
+
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t5_bound_stack_is_refused_spec_23_4) {
+    // Pre-fix: COMPILED, RAN, printed 7 — the BOTTOM element of the stack,
+    // while the stack's own `Peek()` prints the TOP.
+    expectBoundRefusedWithSection234(
+        boundSrc("T", "Stack<int>", "[7, 8, 9]"), "Stack");
+}
+
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t5_bound_queue_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        boundSrc("T", "Queue<int>", "[7, 8, 9]"), "Queue");
+}
+
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t5_bound_set_is_refused_spec_23_4) {
+    // Pre-fix: COMPILED, RAN, printed 0 — the #2434 degradation, a silent
+    // wrong answer where the set held 1, 2 and 3.
+    expectBoundRefusedWithSection234(
+        boundSrc("T", "Set<int>", "[1, 2, 3]"), "Set");
+}
+
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t5_bound_linked_list_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        boundSrc("T", "LinkedList<int>", "[1, 2, 3]"), "LinkedList");
+}
+
+// THE LEGAL TWIN. stdlib §4.4's `Array<T>` DOES declare
+// `public property [i: int]: T`, so a parameter bound to `Array<int>` keeps
+// reading its element — the refusal must not reach the bounds that declare
+// one.
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t5_bound_array_still_reads_its_element_stdlib_4_4) {
+    auto r = runAotChecked(boundSrc("T", "Array<int>", "[7, 8, 9]"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_TRUE(r.stdoutText.find("7") != std::string::npos);
+}

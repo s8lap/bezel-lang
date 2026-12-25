@@ -261,6 +261,15 @@ bool isIteratorFormatDispatchHead(std::string_view head);
 // per §4.4–§4.7 / §4.14
 bool isArrayBackedCollectionName(std::string_view n);
 
+// fix #7114 (§23.4, stdlib §4.6 / §4.10 / §4.11 / §4.18 / §4.21, v0.376):
+// the built-in collections that declare NO indexer — `LinkedList` / `Stack` /
+// `Queue` / `Set` / `SortedSet` / `OwningSlotMap` and the owning halves of
+// each. An index expression on one of these has no member to dispatch to
+// (§23.4), whether the receiver's static type is the collection itself or a
+// type PARAMETER bound to it.
+// per §23.4 / §4.6 / §4.10 / §4.11 / §4.18 / §4.21
+bool isNoIndexerCollectionName(std::string_view n);
+
 // bz_dict_t*-backed collections (K-indexed get/set).  Backs isDictTypeName.
 // per §4.8 / §4.17
 bool isDictionaryName(std::string_view n);

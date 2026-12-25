@@ -8255,6 +8255,20 @@ private:
     // built-in heap collection (the caller falls through to other paths).
     llvm::Value* lowerCollectionIndexerGet(const ast::IndexExpr& ix);
 
+    // fix #7114 (§23.4 / §3.6 rule 2 / §14.1 / §14.2, v0.376): the receiver's
+    // type for a built-in collection indexer access, read through the BOUND
+    // the active monomorphization binds a type PARAMETER to, with the
+    // §23.4 REFUSAL for a bound that declares no indexer.
+    //
+    // The shared resolution step is `collectionIndexerReceiverType`
+    // (src/codegen/LlvmBackend_Assign.cpp); this wrapper adds the one thing
+    // that helper does not do — it REFUSES, where the helper DECLINES.
+    // Returns the receiver's resolved type, or null when the access is
+    // refused (the §23.4 diagnostic has then been reported) or when the
+    // collection path does not apply.
+    const sema::TypeRef* collectionIndexerReceiverTypeChecked(
+        const ast::IndexExpr& ix);
+
     // fix #682/#1079 / stdlib §4.4 / spec §16.3 (v0.182, #1579): the shared
     // Range-slice logic behind `arr[r]` (an Array<T> indexer get whose index
     // is Range-typed) AND the named `Array<T>.Slice(r)` method — spec §16.3

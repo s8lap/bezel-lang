@@ -374,6 +374,7 @@ const sema::TypeRef* indexerArgExpectedFuncTy(
 }
 }  // namespace
 
+
 // fix #2437/#2442 (§11.2/§23.4, v0.235): find the class `ts`'s (or an
 // inherited base's) indexer whose FULL parameter list — arity AND every
 // parameter type (§23.4: "Indexers may be overloaded by parameter type
@@ -659,15 +660,126 @@ const sema::TypeRef* collectionIndexerReceiverType(
     // the BOUND's runtime representation, never the parameter's name: an
     // ARRAY-backed bound (Array/Stack/Queue) keeps its resolved bound and its
     // correctly sized slot.
-    if (bound->kind == sema::TypeRef::Kind::Named && !bound->declaration) {
-        std::string_view boundHead = bound->headName();
-        if (boundHead == "Set" || boundHead == "OwningSet" ||
-            boundHead == "SortedSet")
-            return nullptr;
-    }
+    //
+    // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1, v0.376): the DECLINE
+    // above is now a REFUSAL, and the refusal is the RIGHT answer for this
+    // family AND for the rest of it (stdlib §4.11's `Stack` / `Queue`, stdlib
+    // §4.6's `LinkedList`): the CONCRETE spelling of the very same index is
+    // refused by the front end with "type `Set<T>` does not declare an
+    // indexer — `a[i]` requires an indexer (§23.4)", so the bound spelling
+    // must agree with it rather than be MORE PERMISSIVE. The Set-family
+    // decline is therefore GONE from here, and the whole no-indexer family
+    // is resolved by `Emitter::collectionIndexerReceiverTypeChecked`, which
+    // reads the bound this helper returns and REFUSES it (§23.4).
+    //
+    // The Set family's DICT representation is still the reason its read was
+    // never safe: a `bz_dict_t*` read as a `bz_array_t*` is a wild read at
+    // the dictionary's first bucket, and the refusal is what keeps it from
+    // happening.
     return bound;
 }
+
+
 }  // namespace
+
+// fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1 / §14.2, v0.376): the §23.4
+// REFUSAL for an index expression whose receiver's static type is a type
+// PARAMETER bound to a collection that declares NO indexer.
+//
+// THE DEFECT. The front end refuses the CONCRETE spelling — `s[0]` where
+// `s: Stack<int>` is "type `Stack<T>` does not declare an indexer — `a[i]`
+// requires an indexer (§23.4)" (`src/sema/ExprTypecheck_Exprs.cpp`'s #7114 /
+// #5588 arms) — but the BOUND spelling reached the compiler with the
+// receiver's static type being the type PARAMETER, whose own spelling says
+// nothing about an indexer, so that refusal never fired.
+//
+// MEASURED on this lane's base (`d74ba724b`, spec v0.376), `build/bezelc`
+// rebuilt at that tip:
+//
+//   public static method F<T>(x: T): int
+//     var v: int := x[0];
+//     return v;
+//   end F;
+//   // F<Stack<int>>(s)  -> COMPILED, RAN, printed 7 — the BOTTOM element,
+//   //                     while the stack's own `Peek()` prints the TOP (9);
+//   // F<Queue<int>>(q)  -> COMPILED, RAN, printed the FRONT element;
+//   // F<LinkedList<int>>(l) -> COMPILED, RAN, printed 0 where the list held
+   //                     7 — the #2434 degradation;
+//   // F<Set<int>>(st)   -> COMPILED, RAN, printed 0.
+//
+// So the bound spelling was MORE PERMISSIVE than the concrete spelling of
+// the very same index, and it produced a WRONG ANSWER (a Stack's bottom
+// element, where the type's own accessor names the top) or a silent zero.
+//
+// THE FIX. The discriminator is the BOUND's DECLARED SURFACE, never the
+// parameter's spelling: §23.4 asks "does this type declare an indexer?", and
+// the bound is where the type lives. The bound is resolved by the shared
+// step `collectionIndexerReceiverType` (the same resolution #7203's fix
+// introduced), and a bound that declares no indexer is REFUSED with the
+// concrete spelling's own §23.4 diagnostic — so the two spellings of one
+// operation agree.
+//
+// THE LEGAL TWINS. A bound that DOES declare an int indexer keeps working:
+// stdlib §4.4's `Array<T>` (and §4.5's `OwningArray<T>`, §4.14's
+// `OwningBuffer<T>`, §4.19's `FrozenArray<T>`, and the §4.1–§4.3 list
+// interfaces), and a type parameter CONSTRAINED to an indexer-bearing
+// interface (spec §14.2), whose receiver resolves through the constraint's
+// own indexer and never reaches this path.
+//
+// WHERE THE REFUSAL LIVES. In the CODEGEN, at the monomorphization: the
+// bound is only known once the specialization is instantiated, so the
+// decision belongs where the bound is resolved. A program that never
+// instantiates the generic member is never refused — the erased template
+// body carries no bound and is left alone.
+const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
+        const ast::IndexExpr& ix) {
+    if (!ix.target) return nullptr;
+    const sema::TypeRef* origTy = ctx_.exprType(*ix.target);
+    const sema::TypeRef* recvTy = collectionIndexerReceiverType(
+        origTy, genericSubstSemaTy_, templateGenericParamNames_,
+        emittingGenericTemplateBody_);
+    if (!recvTy) return nullptr;
+    // The ERASED template body carries no binding of its own, so there is no
+    // bound to ask about: the body is dead code and is left alone.
+    if (emittingGenericTemplateBody_) return recvTy;
+    // The receiver's static type must be a TYPE PARAMETER for the bound to
+    // be the thing that decides. A concrete receiver is the front end's
+    // question (its §23.4 refusal has already fired, or the type declares an
+    // indexer), and a USER type's surface is the front end's question too.
+    if (!origTy || origTy->kind != sema::TypeRef::Kind::Named) return recvTy;
+    if (origTy->declaration || !origTy->genericArgs.empty()) return recvTy;
+    const std::string_view paramName = origTy->headName();
+    if (paramName.empty()) return recvTy;
+    // The active monomorphization must BIND this type parameter; an unbound
+    // one has no bound to resolve.
+    if (genericSubstSemaTy_.count(paramName) == 0) return recvTy;
+    // The resolved BOUND: a built-in collection that declares no indexer.
+    if (recvTy->kind != sema::TypeRef::Kind::Named) return recvTy;
+    if (recvTy->declaration && (recvTy->declaration->decl ||
+                                !recvTy->declaration->moduleName.empty()))
+        return recvTy;  // a USER type: the front end owns its surface
+    const std::string_view head = builtinTypeName(recvTy);
+    if (head.empty() || !common::isNoIndexerCollectionName(head)) return recvTy;
+    // THE REFUSAL — the CONCRETE spelling's own diagnostic, so the two
+    // spellings of one operation read alike. ONE diagnostic per access: the
+    // collection path is reached from the get, the set, the compound-assign
+    // and the increment/decrement lowerings, and more than one of them can
+    // see the same expression, so a refusal already reported at this
+    // location is not repeated.
+    for (const auto& d : ctx_.diagnostics().diagnostics()) {
+        if (d.severity != Severity::Error) continue;
+        if (d.location.line != ix.span.begin.line) continue;
+        if (d.location.offset < ix.span.begin.offset) continue;
+        if (d.location.offset > ix.span.end.offset) continue;
+        return nullptr;
+    }
+    ctx_.diagnostics().report(
+        Severity::Error, ix.span.begin,
+        std::string("type `") + std::string(head) +
+            "<T>` does not declare an indexer — "
+            "`a[i]` requires an indexer (§23.4)");
+    return nullptr;
+}
 
 // fix #682/#1079 / stdlib §4.4 / spec §16.3 (v0.182, #1579): Range-slice an
 // Array<T> — extracted from lowerCollectionIndexerGet's `arr[r]` handling so
@@ -1295,15 +1407,16 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return nullptr;
-    const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
     // fix #7203 (spec §3.6 rule 2 / §14.1 / stdlib §4.4, v0.343): a receiver whose static type is a
     // generic type PARAMETER is read through the bound the active
     // monomorphization binds it to — never through the head name the
     // parameter happens to spell (a parameter named `Set` is not the stdlib
     // `Set<T>`). See collectionIndexerReceiverType above.
-    recvTy = collectionIndexerReceiverType(recvTy, genericSubstSemaTy_,
-                                           templateGenericParamNames_,
-                                           emittingGenericTemplateBody_);
+    // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1, v0.376): the bound is
+    // also where the §23.4 QUESTION is decided — a bound that declares no
+    // indexer is REFUSED, so the bound spelling agrees with the concrete
+    // spelling. See collectionIndexerReceiverTypeChecked above.
+    const sema::TypeRef* recvTy = collectionIndexerReceiverTypeChecked(ix);
 
     // §3.3 (#883): ReadOnlyStringSpan[i] → the (Start + i)-th CODE POINT of the
     // source string (a char), bounds-checked against the span's Length AND
@@ -1940,14 +2053,15 @@ llvm::Value* Emitter::lowerMoveFromCollectionSlot(const ast::IndexExpr& ix) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return nullptr;
-    const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
     // fix #7203 (spec §3.6 rule 2 / §14.1 / stdlib §4.4, v0.343): resolve a generic type-PARAMETER
     // receiver through the active monomorphization before its shape (and the
     // element size derived from it) is read — see
     // collectionIndexerReceiverType above.
-    recvTy = collectionIndexerReceiverType(recvTy, genericSubstSemaTy_,
-                                           templateGenericParamNames_,
-                                           emittingGenericTemplateBody_);
+    // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1, v0.376): the bound is
+    // also where the §23.4 QUESTION is decided — a bound that declares no
+    // indexer is REFUSED, so the bound spelling agrees with the concrete
+    // spelling. See collectionIndexerReceiverTypeChecked above.
+    const sema::TypeRef* recvTy = collectionIndexerReceiverTypeChecked(ix);
     // §15.3 / §28.11 (#747): `move a[i]` on a move-only OWNING inline array
     // ([N owned]T? / [N owned]T). Read the owned element out of the slot and
     // leave the slot NULL (moved-from), so the array's scope-end slot disposal
@@ -2286,14 +2400,15 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // #9543 step F1: the stored value with its cleanup's handle, read before
     // the receiver and the index are lowered (each replaces the register).
     ManagedValue valMv = followManaged(ManagedValue{}, val);
-    const sema::TypeRef* recvTy = ctx_.exprType(*ix.target);
     // fix #7203 (spec §3.6 rule 2 / §14.1 / stdlib §4.4, v0.343): resolve a generic type-PARAMETER
     // receiver through the active monomorphization before its shape (and the
     // element size derived from it) is read — see
     // collectionIndexerReceiverType above.
-    recvTy = collectionIndexerReceiverType(recvTy, genericSubstSemaTy_,
-                                           templateGenericParamNames_,
-                                           emittingGenericTemplateBody_);
+    // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1, v0.376): the bound is
+    // also where the §23.4 QUESTION is decided — a bound that declares no
+    // indexer is REFUSED, so the bound spelling agrees with the concrete
+    // spelling. See collectionIndexerReceiverTypeChecked above.
+    const sema::TypeRef* recvTy = collectionIndexerReceiverTypeChecked(ix);
 
     // §4.15 (#549): ArraySpan<T>[i] := value — borrowing-set; no disposal.
     // §4.14 (#779): the OWNING Span<T>[i] := value over an OwningBuffer DISPOSES
@@ -7221,14 +7336,15 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
     auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get());
     if (!ix || !ix->target || ix->indices.empty() || !ix->indices[0].value)
         return false;
-    const sema::TypeRef* recvTy = ctx_.exprType(*ix->target);
     // fix #7203 (spec §3.6 rule 2 / §14.1 / stdlib §4.4, v0.343): resolve a generic type-PARAMETER
     // receiver through the active monomorphization before its shape (and the
     // element size derived from it) is read — see
     // collectionIndexerReceiverType above.
-    recvTy = collectionIndexerReceiverType(recvTy, genericSubstSemaTy_,
-                                           templateGenericParamNames_,
-                                           emittingGenericTemplateBody_);
+    // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1, v0.376): the bound is
+    // also where the §23.4 QUESTION is decided — a bound that declares no
+    // indexer is REFUSED, so the bound spelling agrees with the concrete
+    // spelling. See collectionIndexerReceiverTypeChecked above.
+    const sema::TypeRef* recvTy = collectionIndexerReceiverTypeChecked(*ix);
     // Handle Array<T>/OwningArray<T> and list-interface receivers (§4.1-§4.3)
     // as before, and also Dictionary<K,V>/OwningDictionary<K,V> (fix #613 / §4.8).
     bool isArr  = isCollectionTypeName(recvTy) || isListInterfaceName(recvTy);
@@ -7695,14 +7811,15 @@ bool Emitter::lowerCollectionIndexerIncrDecr(
     auto* ix = dynamic_cast<const ast::IndexExpr*>(inc.target.get());
     if (!ix || !ix->target || ix->indices.empty() || !ix->indices[0].value)
         return false;
-    const sema::TypeRef* recvTy = ctx_.exprType(*ix->target);
     // fix #7203 (spec §3.6 rule 2 / §14.1 / stdlib §4.4, v0.343): resolve a generic type-PARAMETER
     // receiver through the active monomorphization before its shape (and the
     // element size derived from it) is read — see
     // collectionIndexerReceiverType above.
-    recvTy = collectionIndexerReceiverType(recvTy, genericSubstSemaTy_,
-                                           templateGenericParamNames_,
-                                           emittingGenericTemplateBody_);
+    // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1, v0.376): the bound is
+    // also where the §23.4 QUESTION is decided — a bound that declares no
+    // indexer is REFUSED, so the bound spelling agrees with the concrete
+    // spelling. See collectionIndexerReceiverTypeChecked above.
+    const sema::TypeRef* recvTy = collectionIndexerReceiverTypeChecked(*ix);
     bool isArr  = isCollectionTypeName(recvTy) || isListInterfaceName(recvTy);
     bool isDict = isDictTypeName(recvTy);
     if (!isArr && !isDict) return false;

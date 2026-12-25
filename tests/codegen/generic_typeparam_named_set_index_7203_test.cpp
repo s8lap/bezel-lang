@@ -77,6 +77,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
@@ -131,6 +132,44 @@ const char* kSetSet =
     "    x[0] := 42; "
     "  end G; "
     "end C;";
+
+// The REFUSAL twin of `runAsanOut`: the program must be REJECTED, and the
+// rejection must name the §23.4 diagnostic and the BOUND's type.
+//
+// fix #7114 (§23.4 / §3.6 rule 2 / §14.1, v0.376): the BOUND spelling of an
+// index expression on a collection that declares NO indexer was MORE
+// PERMISSIVE than the concrete spelling of the very same index — the
+// concrete spelling is refused by the front end with "type `Stack<T>` does
+// not declare an indexer — `a[i]` requires an indexer (§23.4)", while the
+// bound spelling compiled, ran, and printed a WRONG answer (a Stack's
+// BOTTOM element, where the type's own `Peek()` names the TOP) or a silent
+// zero. The rows this helper replaced PINNED THAT DEFECT.
+//
+// The verdict is the DIAGNOSTIC, not the absence of output: a program that
+// stopped running for any other reason would satisfy a row that only checked
+// "it did not print 7". The assertion names the type and the section, and
+// excludes the crash / IR-failure shapes a wrong fix could produce.
+void expectBoundRefusedWithSection234(const std::string& src,
+                                       const char* typeSpelling) {
+    bezel::codegen::CodegenOptions opts;
+    opts.sanitizeAddress = true;
+    JitResult r = runAot(src, opts);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, (std::string("type `") + typeSpelling +
+            "<T>` does not declare an indexer")
+               .c_str()));
+    BEZEL_EXPECT_TRUE(
+        bezel::test::diagnosticMessageContains(r, "\xC2\xA7" "23.4"));
+    // NOT a crash, NOT an IR failure, NOT a signal: a wrong fix that made
+    // the compiler abort would satisfy a "did not run" row.
+    BEZEL_EXPECT_FALSE(
+        bezel::test::diagnosticMessageContains(r, "IR verification failed"));
+    BEZEL_EXPECT_FALSE(
+        bezel::test::diagnosticMessageContains(r, "compiler CRASHED"));
+    BEZEL_EXPECT_FALSE(
+        bezel::test::diagnosticMessageContains(r, "terminated by signal"));
+}
 
 // The CRASH MATRIX shape: a generic method whose type PARAMETER is named
 // `paramName`, indexing its parameter, called with a `bound` value.
@@ -281,46 +320,65 @@ BEZEL_TEST(generic_typeparam_named_set_index_7203,
 // `Set`-named spellings sized the slot from the HEAD (8 bytes) into a 4-byte
 // slot (ASan: stack-buffer-overflow) and the `T`-named spellings degraded to
 // 0.
+//
+// fix #7114 (§23.4 / §3.6 rule 2 / §14.1, v0.376): THOSE ROWS PINNED A
+// DEFECT, NOT A CONTRACT. `Stack<T>` and `Queue<T>` declare NO indexer
+// (stdlib §4.11), so the CONCRETE spelling of the very same index is
+// refused by the front end ("type `Stack<T>` does not declare an indexer —
+// `a[i]` requires an indexer (§23.4)"), and the BOUND spelling must agree
+// with it: the bound is where the type lives (spec §3.6 rule 2 — "For a
+// generic type or member, the property is evaluated at each instantiation,
+// after substituting the type arguments"), and §23.4 asks whether THAT type
+// declares an indexer.
+//
+// So these four rows are now REFUSAL rows, and the verdict is the
+// DIAGNOSTIC: "it no longer prints 7" would also be satisfied by a fix that
+// made the program print 0, which is the very defect being closed.
 BEZEL_TEST(generic_typeparam_named_set_index_7203,
-           set_named_param_bound_to_stack_int_reads_first_element) {
-    BEZEL_EXPECT_EQ(runAsanOut(matrixSrc("Set", "Stack<int>", "[7, 8, 9]")),
-                    "7");
+           set_named_param_bound_to_stack_int_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        matrixSrc("Set", "Stack<int>", "[7, 8, 9]"), "Stack");
 }
 
 BEZEL_TEST(generic_typeparam_named_set_index_7203,
-           set_named_param_bound_to_queue_int_reads_first_element) {
-    BEZEL_EXPECT_EQ(runAsanOut(matrixSrc("Set", "Queue<int>", "[7, 8, 9]")),
-                    "7");
+           set_named_param_bound_to_queue_int_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        matrixSrc("Set", "Queue<int>", "[7, 8, 9]"), "Queue");
 }
 
 BEZEL_TEST(generic_typeparam_named_set_index_7203,
-           t_named_param_bound_to_stack_int_reads_first_element) {
-    BEZEL_EXPECT_EQ(runAsanOut(matrixSrc("T", "Stack<int>", "[7, 8, 9]")), "7");
+           t_named_param_bound_to_stack_int_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        matrixSrc("T", "Stack<int>", "[7, 8, 9]"), "Stack");
 }
 
 BEZEL_TEST(generic_typeparam_named_set_index_7203,
-           t_named_param_bound_to_queue_int_reads_first_element) {
-    BEZEL_EXPECT_EQ(runAsanOut(matrixSrc("T", "Queue<int>", "[7, 8, 9]")), "7");
+           t_named_param_bound_to_queue_int_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        matrixSrc("T", "Queue<int>", "[7, 8, 9]"), "Queue");
 }
 
 // stdlib §4.10 / §4.18 (v0.343): the DICT-BACKED bound. `Set<T>` is a
 // hash-based set with no indexer, so the collection-indexer path must
-// DECLINE it (spec §23.4 defines an indexer as "a property whose name is
+// REFUSE it (spec §23.4 defines an indexer as "a property whose name is
 // replaced by `[parameters]`") rather than read the hash table as the dense
-// array the path assumes. The read degrades to 0 — the way a `T`-named
-// parameter already degrades — and NO shape may crash: the `Set`-named
-// spelling overflowed the stack slot on this lane's base (ASan:
-// stack-buffer-overflow, WRITE of size 8), and the `T`-named spelling read a
-// `bz_dict_t*` as a `bz_array_t*` (ASan: SEGV on a read at the dictionary's
-// first bucket).
+// array the path assumes.
+//
+// fix #7114 (§23.4 / §3.6 rule 2 / §14.1, v0.376): this row used to pin a
+// DEGRADED VALUE — `0`, the #2434 fallback — which the coordinator's note on
+// the issue names as "a defect, not a contract". The Set-family bound must
+// END UP REJECTED, exactly like the `Stack` / `Queue` bounds above, and the
+// verdict is the DIAGNOSTIC.
 BEZEL_TEST(generic_typeparam_named_set_index_7203,
-           set_named_param_bound_to_dict_backed_set_int_does_not_crash) {
-    BEZEL_EXPECT_EQ(runAsanOut(matrixSrc("Set", "Set<int>", "[1, 2, 3]")), "0");
+           set_named_param_bound_to_dict_backed_set_int_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        matrixSrc("Set", "Set<int>", "[1, 2, 3]"), "Set");
 }
 
 BEZEL_TEST(generic_typeparam_named_set_index_7203,
-           t_named_param_bound_to_dict_backed_set_int_does_not_crash) {
-    BEZEL_EXPECT_EQ(runAsanOut(matrixSrc("T", "Set<int>", "[1, 2, 3]")), "0");
+           t_named_param_bound_to_dict_backed_set_int_is_refused_spec_23_4) {
+    expectBoundRefusedWithSection234(
+        matrixSrc("T", "Set<int>", "[1, 2, 3]"), "Set");
 }
 
 // spec §14.2 / §23.4 (v0.343): THE LEGAL PROGRAM THE FIX MUST NOT REJECT.

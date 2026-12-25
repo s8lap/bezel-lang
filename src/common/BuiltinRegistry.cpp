@@ -255,6 +255,20 @@ constexpr std::array<std::string_view, 11> kArrayBackedCollections = {
     "FrozenArray",
 };
 
+// fix #7114 (§23.4, stdlib §4.6 / §4.10 / §4.11 / §4.18 / §4.21, v0.376):
+// the built-in collections that declare NO indexer — the CONVERSE of the
+// array-backed gate above for the families it names: `Array` / `OwningArray`
+// / `OwningBuffer` / `FrozenArray` DO declare `property [i: int]: T`, and
+// `Stack` / `Queue` / `Set` / `SortedSet` / `LinkedList` (and the owning
+// halves of each) do NOT.
+constexpr std::array<std::string_view, 10> kNoIndexerCollections = {
+    "LinkedList", "OwningLinkedList",
+    "Stack",      "OwningStack",
+    "Queue",      "OwningQueue",
+    "Set",        "OwningSet",
+    "SortedSet",  "OwningSlotMap",
+};
+
 // §4.8 / §4.17: the bz_dict_t*-backed collections (isDictTypeName).
 constexpr std::array<std::string_view, 3> kDictionaryNames = {
     "Dictionary", "OwningDictionary", "SortedDictionary",
@@ -2404,6 +2418,40 @@ bool isIteratorFormatDispatchHead(std::string_view head) {
 bool isArrayBackedCollectionName(std::string_view n) {
     return contains(kArrayBackedCollections, n);
 }  // per §4.4–§4.7 / §4.14 — bz_array_t*-backed collection names
+
+// fix #7114 (§23.4, stdlib §4.6 / §4.10 / §4.11 / §4.18 / §4.21, v0.376):
+// the built-in collections whose DECLARATION lists NO indexer — so an index
+// expression on one has no member to dispatch to (spec §23.4: "An indexer is
+// a property whose name is replaced by `[parameters]`"), exactly as for a
+// USER type that declares none.
+//
+// THE SET. The standard library's own declaration blocks, transcribed:
+//
+//   stdlib §4.6  `LinkedList<T>`        — no `property [i: int]`
+//   stdlib §4.10 `Set<T>` / `OwningSet<T>` — no `property [i: int]`
+//   stdlib §4.11 `Stack<T>` / `OwningStack<T>` / `Queue<T>` /
+//               `OwningQueue<T>`      — no `property [i: int]`
+//   stdlib §4.18 `SortedSet<T>`        — no `property [i: int]`
+//   stdlib §4.21 `OwningSlotMap<T>`    — no `property [i: int]`
+//
+// The heads that DO declare one are stdlib §4.4's `Array<T>` / §4.5's
+// `OwningArray<T>` (`public property [i: int]: T`), §4.14's `OwningBuffer<T>`
+// and the span views, §4.19's `FrozenArray<T>`, and §4.1–§4.3's list
+// interfaces — so an index expression on those is legal and must keep
+// working.
+//
+// THE SEMA TWIN. The CONCRETE spelling of an access on one of these heads is
+// refused by the front end (`src/sema/ExprTypecheck_Exprs.cpp`'s #7114 /
+// #5588 arms, which name the borrowing and the owning halves of the family
+// and report "type `X<T>` does not declare an indexer — `a[i]` requires an
+// indexer (§23.4)"). This predicate is the CODEGEN half of the same fact:
+// the receiver whose static type is a type PARAMETER reaches codegen with
+// the parameter's own spelling, not the bound's, so the front end's refusal
+// does not fire for it — the bound is resolved HERE, and a bound that
+// declares no indexer is refused with the same §23.4 diagnostic.
+bool isNoIndexerCollectionName(std::string_view n) {
+    return contains(kNoIndexerCollections, n);
+}  // per §23.4 / §4.6 / §4.10 / §4.11 / §4.18 / §4.21 — fix #7114
 
 bool isDictionaryName(std::string_view n) {
     return contains(kDictionaryNames, n);
