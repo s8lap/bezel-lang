@@ -8,6 +8,7 @@
 #include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/RefCounting.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -3313,7 +3314,7 @@ void Emitter::emitExportedPropertyGetters() {
             // (or no body at all). Virtual, NON-OVERRIDE, NON-ABSTRACT
             // properties are now exported too — see the fix #3231 banner
             // below.
-            if (isVirtualProperty(ps)) {
+            if (symbol_queries::isVirtualProperty(ps)) {
                 // An `override` of a virtual base property carries the same
                 // body kind as the base (the override's body is the entry
                 // the importer's `derived-class slot` needs), so we still
@@ -3535,7 +3536,7 @@ void Emitter::emitExportedPropertySetters() {
             if (!ps || ps->isIndexer) continue;
             // Skip override/abstract/static — same widening as the getter
             // twin above (#3231, see banner there for the rationale).
-            if (isVirtualProperty(ps)) {
+            if (symbol_queries::isVirtualProperty(ps)) {
                 bool isOverride = false;
                 bool isAbstract = false;
                 for (auto mod : ps->modifiers) {
@@ -7494,12 +7495,6 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         pendingArgsDisposal_->collectionElemDisposer = stringElementReleaseThunk();
     } else {
         bindParameters(fn, /*hasThis=*/!symbol_queries::isStaticMethod(ms), &ms->params);
-        // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string`-returning
-        // callable records its by-value string parameters, so each `return`
-        // can give a slot that IS one of them a reference of its own.
-        armResultIdentityParams(fn, sema::methodReturnResolvedType(*ms, ctx_),
-                                &ms->params, symbol_queries::isStaticMethod(ms) ? 0u : 1u,
-                                &ms->genericParams);
     }
     // fix #2696 / §28.1 / §28.9: an ASSIGNED-TO `string` parameter's slot must
     // own an independent +1, or the assignment's drop-on-overwrite release
@@ -7796,6 +7791,10 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         // disposed (§28.3), then control leaves.
         disposeStack_.emplace_back();
         const std::size_t arrowBodyScopeDepth = disposeStack_.size() - 1;
+        // #9543 (§22.3, v0.375): the root scope of an arrow body releases what
+        // its by-value parameters took when they were bound.
+        for (auto& [psym, slot] : pendingOwnedParams_)
+            ownStringSlotsOf(psym, slot, /*bind=*/false);
         // fix #633 / §33.4: the same root-scope drain `lowerScopedBlock`
         // performs — Main's args-array disposal is queued in the prolog,
         // before any scope exists. Draining it here gives the array the same
@@ -8563,7 +8562,7 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
                                           cl->elements[i].get());
                         // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                         // (see lowerLocalDecl's inline-array literal arm, #10620).
-                        ev = coerceArrayElementToElementType(ev, elemSemaTy,
+                        ev = inlineArraySlotValue(ev, elemSemaTy,
                                                              cl->elements[i].get());
                         if (ev->getType() != elemTy &&
                             ev->getType()->isIntegerTy() &&
@@ -9684,10 +9683,6 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs, llvm::Function* f
     // which dominates every assignment in the body.
     collectStringReleaseEligible(cd->body);
     stringReleaseEligibleFn_ = fn;
-    // fix #10481 (§28.9 / §15.1, v0.361): the constructor face of
-    // emitMethodBody's call — only the lent-argument record
-    // (resultIdentityLentArgs_); a constructor returns no `[N]string`.
-    armResultIdentityParams(fn, nullptr, &cs->params, 1u);
     retainAssignedStringParams(cd->body, cs->params);
     // fix #4068 / §28.3 / §28.9 / stdlib §5 (v0.295): the constructor body
     // was running ONLY the string-release eligibility walk — every other
@@ -10438,7 +10433,7 @@ void Emitter::emitOwnFieldInitSeq(const sema::TypeSymbol* t, llvm::Value* obj,
                     }
                     // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                     // (see lowerLocalDecl's inline-array literal arm, #10620).
-                    ev = coerceArrayElementToElementType(ev, (fieldRt && fieldRt->kind == sema::TypeRef::Kind::InlineArray) ? fieldRt->arrayElement : nullptr,
+                    ev = inlineArraySlotValue(ev, (fieldRt && fieldRt->kind == sema::TypeRef::Kind::InlineArray) ? fieldRt->arrayElement : nullptr,
                                                          cl->elements[i].get());
                     if (ev->getType() != elemTy &&
                         ev->getType()->isIntegerTy() &&
@@ -14525,6 +14520,11 @@ void Emitter::bindParameters(llvm::Function* fn, bool hasThis,
             // registers pendingOwnedParams_ into the outermost scope), since no
             // scope is open yet here.
             if (psym) pendingOwnedParams_.push_back({psym, slot});
+            // #9543 (§22.3, §37.8, v0.375): a by-value inline array of
+            // strings takes its own references HERE, where every body kind
+            // binds its parameters; the body's root scope releases them. (A
+            // frame body keeps its parameters in the frame, as before.)
+            if (!smStateStruct_) ownStringSlotsOf(psym, slot, /*bind=*/true);
         }
         ++paramIdx;
     }
@@ -15001,8 +15001,11 @@ bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& bo
     if (disposeStack_.size() == 1 && !pendingOwnedParams_.empty()) {
         auto pending = std::move(pendingOwnedParams_);
         pendingOwnedParams_.clear();
-        for (auto& [psym, slot] : pending)
+        for (auto& [psym, slot] : pending) {
+            // #9543: see holdsStringSlots
+            ownStringSlotsOf(psym, slot, /*bind=*/false);
             registerUnwindOwnedParam(psym, slot);
+        }
     }
     // fix-forward (rev-m07 finding 1) / §22.13 / §28.3 (v0.361): the
     // PER-INSTANTIATION ensureinit a GENERIC class's static method runs before

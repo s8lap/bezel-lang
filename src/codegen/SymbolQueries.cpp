@@ -53,6 +53,16 @@ bool isRecordComponent(const sema::Symbol* m) {
     return fs->posParam != nullptr;    // a positional field
 }
 
+bool isVirtualProperty(const sema::PropertySymbol* ps) {
+    if (!ps || ps->isIndexer) return false;
+    for (auto mod : ps->modifiers) {
+        if (mod == "static") return false;
+        if (mod == "virtual" || mod == "override" || mod == "abstract")
+            return true;
+    }
+    return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
+}
+
 ConstructorChoice constructorByArity(const sema::TypeSymbol* type,
                                      std::size_t argCount) {
     std::vector<const ast::ConstructorDecl*> decls;

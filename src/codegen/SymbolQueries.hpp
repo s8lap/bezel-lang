@@ -40,6 +40,12 @@ bool isStaticMethod(const sema::MethodSymbol* ms);
 // members a record has.
 bool isRecordComponent(const sema::Symbol* m);
 
+// Is the named property `ps` called through a slot when it is read or written
+// on an object (§12.1, §12.5)? One declared `virtual`, `override` or
+// `abstract` is, and so is every property of an interface (§11.2). Not an
+// indexer (`Emitter::isVirtualIndexer`), and not null.
+bool isVirtualProperty(const sema::PropertySymbol* ps);
+
 // One constructor: by its declaration, or by its symbol when it is imported
 // and has no declaration. Both null: none found.
 struct ConstructorChoice {

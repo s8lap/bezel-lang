@@ -1,8 +1,46 @@
 #include "codegen/ExprQueries.hpp"
 
+#include <algorithm>
+
 #include "codegen/SymbolQueries.hpp"
 
 namespace bezel::codegen::expr_queries {
+
+bool goesThroughWrittenAccessor(const ast::Expr& e,
+                                const sema::SemaContext& ctx) {
+    auto* ps = dynamic_cast<const sema::PropertySymbol*>(ctx.exprSymbol(e));
+    if (!ps) return false;
+    if (ps->isIndexer) return true;
+    if (symbol_queries::isVirtualProperty(ps)) {
+        // §12.3: `base.P` calls the accessor of the class it names.
+        auto* access = dynamic_cast<const ast::MemberAccessExpr*>(&e);
+        auto* object = access ? dynamic_cast<const ast::IdentifierExpr*>(
+                                    access->target.get())
+                              : nullptr;
+        if (!object || object->name != "base") return false;
+    }
+    // SEAM-ACCESSOR: a property of this compilation shows its form; the
+    // record of an imported one says whether it is the storage of an object.
+    if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl))
+        return pd->bodyKind != ast::PropertyBodyKind::Auto;
+    return ctx.isImported(ps) && !ctx.importedPropertyIsAutoStorage(ps) &&
+           std::find(ps->modifiers.begin(), ps->modifiers.end(), "static") ==
+               ps->modifiers.end();
+}
+
+const ast::Expr* setterValueReadInPlace(const ast::AssignmentStmt& set,
+                                        const sema::SemaContext& ctx) {
+    if (set.op != ":=" || !set.target || !set.value ||
+        !goesThroughWrittenAccessor(*set.target, ctx))
+        return nullptr;
+    auto* id = dynamic_cast<const ast::IdentifierExpr*>(set.value.get());
+    if (!id) return nullptr;
+    const sema::Symbol* sym = ctx.exprSymbol(*id);
+    return dynamic_cast<const sema::LocalSymbol*>(sym) ||
+                   dynamic_cast<const sema::ParameterSymbol*>(sym)
+               ? set.value.get()
+               : nullptr;
+}
 
 // fix #5173 / §28.11 (v0.315): TRUE when every element source of a collection
 // literal is a FRESH producer — a `new` expression, or a nested collection

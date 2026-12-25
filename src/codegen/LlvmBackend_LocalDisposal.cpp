@@ -55,58 +55,6 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     const ast::Type* declType) {
                         LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
                         LegacyOwnership legacyBox(*this, RcKind::Box);  // #9543 P0.4
-    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string?` local in the
-    // identity-release set — capture the by-value string arguments of its
-    // initializer call (see inlineArrayStringCallResultIdentityRelease_).
-    struct ResultIdentityArgCaptureScope {
-        Emitter& em;
-        std::vector<llvm::Value*>* savedCapture;
-        const ast::Expr* savedAnchor;
-        const ast::Expr* savedGiveBack;
-        llvm::AllocaInst* savedShadow;
-        std::vector<llvm::Value*>* savedHeld;
-        std::vector<llvm::Value*> captured;
-        std::vector<llvm::Value*> held;
-        bool givesBack = false;
-        explicit ResultIdentityArgCaptureScope(Emitter& e)
-            : em(e), savedCapture(e.resultIdentityArgCapture_),
-              savedAnchor(e.resultIdentityArgCaptureAnchor_),
-              savedGiveBack(e.resultIdentityGiveBackCall_),
-              savedShadow(e.resultIdentityGiveBackShadow_),
-              savedHeld(e.resultIdentityGiveBackHeld_) {
-            em.resultIdentityArgCapture_ = nullptr;
-            em.resultIdentityArgCaptureAnchor_ = nullptr;
-            em.resultIdentityGiveBackCall_ = nullptr;
-            em.resultIdentityGiveBackShadow_ = nullptr;
-            em.resultIdentityGiveBackHeld_ = nullptr;
-        }
-        ~ResultIdentityArgCaptureScope() {
-            em.resultIdentityArgCapture_ = savedCapture;
-            em.resultIdentityArgCaptureAnchor_ = savedAnchor;
-            em.resultIdentityGiveBackCall_ = savedGiveBack;
-            em.resultIdentityGiveBackShadow_ = savedShadow;
-            em.resultIdentityGiveBackHeld_ = savedHeld;
-        }
-    } identityArgs(*this);
-    // ... and a local nothing releases, bound from such a call: the
-    // reference of a slot that is one of THIS function's lent arguments is
-    // held for the local in a shadow beside it (resultIdentityLentArgs_).
-    if (declNode && init && resultIdentityDiscardCandidate(init) &&
-        resultIdentityLocalGivesBack(static_cast<const void*>(declNode))) {
-        identityArgs.givesBack = true;
-        resultIdentityGiveBackCall_ = init;
-        resultIdentityGiveBackHeld_ = &identityArgs.held;
-    }
-    if (declNode && init &&
-        currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
-        inlineArrayStringCallResultIdentityRelease_.count(
-            static_cast<const void*>(declNode))) {
-        if (auto* ic = dynamic_cast<const ast::CallExpr*>(init);
-            ic && !ic->args.empty() && ic->args[0].value) {
-            resultIdentityArgCapture_ = &identityArgs.captured;
-            resultIdentityArgCaptureAnchor_ = ic->args[0].value.get();
-        }
-    }
     // §27.5 / §28.9 (#969): record this local's block-nesting depth so the
     // boxedCellFree registration can tell whether a captured local lives in an
     // enclosing scope (and must not have its capture cell freed at an inner
@@ -606,7 +554,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                     // element gets the widened PAYLOAD here; the carrier is
                     // lifted by `coerceToNullableSlot` below.
                     if (elemSemaTy)
-                        ev = coerceArrayElementToElementType(
+                        ev = inlineArraySlotValue(
                             ev, elemSemaTy, cl->elements[i].get());
                 }
                 // Coerce element to the array's element type if needed.
@@ -616,45 +564,6 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                         unsigned db = elemTy->getIntegerBitWidth();
                         ev = db > eb ? builder_.CreateSExt(ev, elemTy)
                                      : builder_.CreateTrunc(ev, elemTy);
-                    }
-                }
-                // fix #4296 follow-on (§9.7 / §28.3 / §28.9, v0.298): when the
-                // element type is `string` and the LITERAL ELEMENT SOURCE is a
-                // BORROW (an IdentifierExpr / MemberAccessExpr / other
-                // non-+1-producer shape — NOT a sentinel, NOT a +1 producer
-                // like `+`/`??`/`case`/conditional/range-slice/ToString), the
-                // literal slot would otherwise alias the source's +1 reference
-                // — `outer := [s]` would share `s`'s +1 with `outer[0]`,
-                // and the matching scope-end `inlineArrayStringFields` release
-                // the new collector admits would double-free the shared
-                // reference. Retain at the store for borrowed sources so the
-                // array slot owns its own +1 — symmetric with
-                // `calleeReturnMayAliasStringArgUnretained`'s caller-side
-                // suppression for the CALL path. `emitStringRetain` is
-                // null/sentinel-safe, so the `+1`-producer and sentinel arms
-                // (skipped by the producer/literal gates below) do not over-
-                // retain. A nullable `[N]T?` element is excluded — its slot
-                // is the `{i8, T}` wrapper, not a bare string ptr, so the
-                // element-source type check naturally rejects it.
-                if (elemTy == ptrTy() &&
-                    cl->elements[i] &&
-                    !dynamic_cast<const ast::StringLiteralExpr*>(
-                        cl->elements[i].get()) &&
-                    !isPlusOneStringProducer(cl->elements[i].get())) {
-                    const sema::TypeRef* arrSemaTyForRetain =
-                        declType ? ctx_.resolvedType(*declType) : nullptr;
-                    const sema::TypeRef* elemSemaTyForRetain =
-                        (arrSemaTyForRetain &&
-                         arrSemaTyForRetain->kind ==
-                             sema::TypeRef::Kind::InlineArray)
-                            ? arrSemaTyForRetain->arrayElement
-                            : nullptr;
-                    if (elemSemaTyForRetain &&
-                        elemSemaTyForRetain->kind ==
-                            sema::TypeRef::Kind::Primitive &&
-                        elemSemaTyForRetain->primitive ==
-                            sema::PrimitiveType::String) {
-                        refs_->emitStringRetain(ev);
                     }
                 }
                 // §28.9 (v0.361): an inline `[N]F` element keeps the
@@ -669,35 +578,25 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
                 // `{i8, T}` for an `[N]T?` literal initializer.
                 builder_.CreateStore(coerceToNullableSlot(elemTy, ev), gep);
             }
-            // fix #5357 (§15.1 / §28.3, v0.313): a literal-initialized `[N]string`
-            // (or `[N]Rec` / `[N]Choice`) local must have its element disposer
-            // registered at scope end.  The non-literal registration lives in
-            // `registerLocalDisposal' at the end of `lowerLocalDecl' (LlvmBackend_
-            // Setup.cpp ~18860), but THIS early-return path bypasses it entirely.
-            // Add the same registration here so a non-escaping literal-initialized
-            // inline array gets the same `inlineArrayStringFields` disposal as its
-            // call-result counterpart.  Gating on
-            // `inlineArrayStringCallResultReleaseEligible_' (populated by
-            // `collectInlineArrayStringCallResultReleaseEligible' during
-            // `collectFunctionBody') mirrors the non-literal path exactly; the
-            // escape walk ran on the full function body before any `lowerLocalDecl'
-            // was entered, so literals are already classified correctly.
+            // #9543 (§37.8, §15.1, v0.375): the local's slots are its own; its
+            // scope end releases them (`holdsStringSlots`). A record or choice
+            // element keeps the walk-gated release of #5357 until the
+            // aggregate step of #9543 gives it the same rule.
             {
                 const sema::TypeRef* tr = nullptr;
                 if (declType) tr = ctx_.resolvedType(*declType);
                 if (!tr && !cl->elements.empty() && cl->elements[0])
                     tr = ctx_.exprType(*cl->elements[0]);
-                if (tr && !tr->nullable &&
+                if (holdsStringSlots(tr)) {
+                    if (!smStateStruct_) registerInlineArrayRelease(slot, tr);
+                } else if (tr && !tr->nullable &&
                     tr->kind == sema::TypeRef::Kind::InlineArray &&
-                    inlineArrayLocalCarriesString(tr) &&
+                    inlineArrayElementCarriesString(tr) &&
                     currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
                     inlineArrayStringCallResultReleaseEligible_.count(
                         static_cast<const void*>(declNode)) &&
                     !disposeStack_.empty()) {
-                    Disposal d{slot, nullptr};
-                    d.inlineArrayStringFields = true;
-                    d.inlineArrayElemType = tr;
-                    disposeStack_.back().push_back(d);
+                    registerInlineArrayRelease(slot, tr);
                 }
             }
             return;
@@ -3310,93 +3209,27 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             disposeStack_.back().push_back(d);
         }
     }
-    // fix #4296 (§9.7 / §28.3, v0.298): if this plain `var` INLINE-ARRAY
-    // local was bound from a call returning an inline array type whose
-    // element type carries strings, and proven NON-escaping by the
-    // conservative escape walk (inlineArrayStringCallResultReleaseEligible_),
-    // register a scope-end release of each string element
-    // (inlineArrayStringFields Disposal — the arbitrary-depth walker that
-    // emitInlineArrayStringReleases already provides; this is the missing
-    // wiring that admits the ordinary user-local shape into it).
-    // Mirrors the recordCallResultReleaseEligible_ / recordStringFields pair
-    // exactly, and the valueLikeChoiceCallResultReleaseEligible_ /
-    // choiceStringFields pair. Gated on currentFn_ matching the analyzed
-    // function, mirroring every other eligibility-set consumer.
-    // fix #10481 (§28.9 / §15.1, v0.361): the identity-release twin — the
-    // slots identical to a captured string argument, and only those.
-    if (v && !identityArgs.captured.empty() && !disposeStack_.empty() &&
-        llvm::isa<llvm::AllocaInst>(slot)) {
-        auto* aty = llvm::dyn_cast<llvm::ArrayType>(
-            llvm::cast<llvm::AllocaInst>(slot)->getAllocatedType());
-        if (aty && aty->getElementType() == ptrTy()) {
-            Disposal d{slot, nullptr};
-            for (llvm::Value* a : identityArgs.captured) {
-                llvm::AllocaInst* as = allocCleanupSlot();
-                builder_.CreateStore(a, as);
-                d.inlineArrayStringSlotsIdenticalTo.push_back(as);
-            }
-            disposeStack_.back().push_back(d);
-        }
-    }
-    // ... and the LENT twin's shadow (resultIdentityGiveBackShadows_): made
-    // at the declaration of every local the walk admits, whatever binds it
-    // first, so a later `v := Mk(p);` finds it. Nulled here on every pass
-    // (a loop body's next iteration starts with nothing held).
-    if (declNode && !disposeStack_.empty() && currentFn_ && slot &&
-        !smStateStruct_) {
-        auto* aty = llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType());
-        bool gives = identityArgs.givesBack;
-        if (!gives && aty && aty->getElementType() == ptrTy()) {
-            const sema::TypeRef* gtr = nullptr;
-            if (declType) gtr = ctx_.resolvedType(*declType);
-            if (!gtr && init) gtr = ctx_.exprType(*init);
-            gives = inlineArrayOfStringResultTypeHere(gtr) &&
-                    resultIdentityLocalGivesBack(
-                        static_cast<const void*>(declNode));
-        }
-        if (gives && aty && aty->getElementType() == ptrTy()) {
-            const unsigned n = static_cast<unsigned>(aty->getNumElements());
-            llvm::AllocaInst* shadow = entryAlloca(aty);
-            {
-                // Null from the entry block on, so a disposal pass reached
-                // before the first bind releases nothing (#2733's reason).
-                llvm::IRBuilder<> eb(shadow->getParent(),
-                                     std::next(shadow->getIterator()));
-                eb.CreateStore(llvm::ConstantAggregateZero::get(aty), shadow);
-            }
-            const bool bound = identityArgs.held.size() == n;
-            for (unsigned i = 0; i < n; ++i) {
-                llvm::Value* gep = builder_.CreateGEP(
-                    aty, shadow, {builder_.getInt32(0), builder_.getInt32(i)});
-                builder_.CreateStore(
-                    bound ? identityArgs.held[i]
-                          : llvm::ConstantPointerNull::get(ptrTy()),
-                    gep);
-            }
-            Disposal d{shadow, nullptr};
-            d.inlineArrayStringSlotsHeld = true;
-            disposeStack_.back().push_back(d);
-            resultIdentityGiveBackShadows_[currentFn_]
-                                          [static_cast<const void*>(declNode)] =
-                shadow;
-        }
-    }
-    if ((v || inlineArrayStringDeclareThenAssignSite_.count(
-                   static_cast<const void*>(declNode))) &&
-        currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
-        inlineArrayStringCallResultReleaseEligible_.count(
-            static_cast<const void*>(declNode)) &&
-        !disposeStack_.empty()) {
+    // #9543 (§37.8, §15.1, v0.375): an inline array of strings releases its
+    // slots when its scope ends, whatever initialised it (`holdsStringSlots`);
+    // one declared with no initialiser holds defaults until it is assigned.
+    // A frame-resident local keeps its references (a leak): a frame's end
+    // does not run this release yet. A record or choice element keeps the
+    // walk-gated release of #4296 until the aggregate step of #9543.
+    {
         const sema::TypeRef* tr = nullptr;
         if (declType) tr = ctx_.resolvedType(*declType);
         if (!tr && init) tr = ctx_.exprType(*init);
-        if (tr && !tr->nullable &&
-            tr->kind == sema::TypeRef::Kind::InlineArray &&
-            inlineArrayLocalCarriesString(tr)) {
-            Disposal d{slot, nullptr};
-            d.inlineArrayStringFields = true;
-            d.inlineArrayElemType = tr;
-            disposeStack_.back().push_back(d);
+        if (holdsStringSlots(tr)) {
+            if (!smStateStruct_) registerInlineArrayRelease(slot, tr);
+        } else if ((v || inlineArrayStringDeclareThenAssignSite_.count(
+                             static_cast<const void*>(declNode))) &&
+                   currentFn_ == inlineArrayStringCallResultReleaseEligibleFn_ &&
+                   inlineArrayStringCallResultReleaseEligible_.count(
+                       static_cast<const void*>(declNode)) &&
+                   !disposeStack_.empty() && tr && !tr->nullable &&
+                   tr->kind == sema::TypeRef::Kind::InlineArray &&
+                   inlineArrayElementCarriesString(tr)) {
+            registerInlineArrayRelease(slot, tr);
         }
     }
 }
@@ -11304,7 +11137,7 @@ llvm::Value* Emitter::lowerReturnCollectionLiteral(
             }
             // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
             // (see lowerLocalDecl's inline-array literal arm, #10620).
-            ev = coerceArrayElementToElementType(ev, targetTy->arrayElement,
+            ev = inlineArraySlotValue(ev, targetTy->arrayElement,
                                                  cl->elements[i].get());
             if (ev->getType() != elemTy && ev->getType()->isIntegerTy() &&
                 elemTy->isIntegerTy()) {
@@ -11430,7 +11263,7 @@ llvm::Value* Emitter::importedCollectionLiteralForFormal(
                 if (!ev) continue;
                 // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                 // (see lowerLocalDecl's inline-array literal arm, #10620).
-                ev = coerceArrayElementToElementType(ev, formalTy->arrayElement,
+                ev = inlineArraySlotValue(ev, formalTy->arrayElement,
                                                      lit->elements[k].get());
                 if (ev->getType() != elemTy &&
                     ev->getType()->isIntegerTy() && elemTy->isIntegerTy()) {
@@ -11451,7 +11284,8 @@ llvm::Value* Emitter::importedCollectionLiteralForFormal(
                                         builder_.getInt32(
                                             static_cast<unsigned>(k))}));
             }
-            v = builder_.CreateLoad(aty, slot);
+            v = inlineArrayLiteralLeaving(
+                lit, builder_.CreateLoad(aty, slot), formalTy);
         }
     }
     // The HEAP-collection family (§15.4): the SAME materializer the

@@ -96,6 +96,11 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     static const ast::Expr* const kMultiStmtProducerSentinel =
         reinterpret_cast<const ast::Expr*>(1);
     if (init == kMultiStmtProducerSentinel) return true;
+    // #9543 (§41.1, v0.375): the read of a slot of an inline array of
+    // strings is "reference out" — it takes a reference for its reader
+    // (`inlineArrayValueLeaving`), so no borrow of the slot's string
+    // outlives a later store to the slot.
+    if (readsStringSlot(init)) return true;
     // fix #9871 / #8734 (§7.8, §28.9, v0.360): postfix `!` yields its
     // operand's value itself once the null check passes (lowerExprInner's
     // CG23 arm; a null raises and carries no reference), so `Get(i)!` over

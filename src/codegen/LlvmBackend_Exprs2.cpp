@@ -2714,7 +2714,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         paramSlots_[sym] = newSlot;  // rebind to the ptr cell-holder
         if (ce.typeParamStringCell && newSlot)  // fix #9060
             typeParamStringCellHolders_.insert(newSlot);
-        rebindDisposalSlot(slot, newSlot);
+        // #9543 (§37.8, §27.5, v0.375): the cell of a captured inline array
+        // of strings holds its slots' references: the old holder's, or its
+        // own when that holder owned none (`ownStringSlotsOf`).
+        if (!rebindDisposalSlot(slot, newSlot) && !alreadyBoxed)
+            ownStringSlotsOf(sym, slot, /*bind=*/true);
         // §30 / #1377: same smAllocaToField_ update as for local captures above
         // — a captured param of an async method that is a suspend-local needs its
         // cell holder tracked for correct spill/restore across await points.
@@ -3813,7 +3817,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             builder_.CreateStore(current, ce.envValue);
         }
         locals_[decl] = newSlot;  // rebind to the ptr cell-holder
-        rebindDisposalSlot(slot, newSlot);
+        // #9543: as for a captured parameter above.
+        if (!rebindDisposalSlot(slot, newSlot) && !alreadyBoxed)
+            ownStringSlotsOf(declSym, slot, /*bind=*/true);
         // fix-forward #9717 (§22.4 / §28.9, v0.360): an inline-`out`
         // recipient of the condition of a `while` whose body this is, whose
         // reference the capture just moved into the pass's cell (#9691). The
@@ -6154,13 +6160,6 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 lambdaOwnedParams.push_back({psym, slot});
         }
     }
-    // fix #10481 (§28.9 / §15.1, v0.361): the lambda face of
-    // emitMethodBody's call. A lambda's caller reaches it through a function
-    // value and releases its string argument; argument 0 is the environment.
-    armResultIdentityParams(fn, retSemaTy, paramSyms, 1u);
-    // An async lambda's body runs in a frame that outlives this call, so its
-    // arguments are not lent to the body (resultIdentityLentArgs_).
-    if (lam.isAsync) resultIdentityLentArgs_.erase(fn);
 
     // fix #2817 / #2807 / #429 / §4.6 / §28.9 / §28.3 / §27.3 (v0.240): run the
     // `var` STRING-local refcount analysis for the LAMBDA's own block body and
@@ -7174,7 +7173,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                                 }
                                 // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                                 // (see lowerLocalDecl's inline-array literal arm, #10620).
-                                ev = coerceArrayElementToElementType(ev, rt->arrayElement,
+                                ev = inlineArraySlotValue(ev, rt->arrayElement,
                                                                      cl->elements[i].get());
                                 if (ev->getType() != elemTy &&
                                     ev->getType()->isIntegerTy() &&
@@ -8704,7 +8703,7 @@ llvm::Value* Emitter::lowerWith(const ast::WithExpr& we) {
                         {
                             const sema::TypeRef* withMemTy = recordMemberTypeResolved(m);
                             if (withMemTy && withMemTy->kind == sema::TypeRef::Kind::InlineArray)
-                                ev = coerceArrayElementToElementType(
+                                ev = inlineArraySlotValue(
                                     ev, withMemTy->arrayElement, cl->elements[k].get());
                         }
                         if (ev->getType() != elTy &&
@@ -9085,7 +9084,7 @@ llvm::Value* Emitter::positionalParamDefaultValue(
                     }
                     // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                     // (see lowerLocalDecl's inline-array literal arm, #10620).
-                    ev = coerceArrayElementToElementType(ev, litFldTy->arrayElement,
+                    ev = inlineArraySlotValue(ev, litFldTy->arrayElement,
                                                          cl->elements[k].get());
                     if (ev->getType() != elTy &&
                         ev->getType()->isIntegerTy() &&
@@ -9630,7 +9629,7 @@ void Emitter::storePrimaryCtorPositionalArgs(
                                       // v0.361): the ONE element conversion
                                       // (see lowerLocalDecl's inline-array
                                       // literal arm, #10620).
-                                      ev = coerceArrayElementToElementType(
+                                      ev = inlineArraySlotValue(
                                           ev, fldTy->arrayElement,
                                           argLit->elements[k].get());
                                       if (ev->getType() != elTy &&
@@ -18310,7 +18309,7 @@ llvm::Value* Emitter::buildRecordValue(
                         ev = boxForTarget(ev, elemSemaTy, cl->elements[k].get());
                         // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                         // (see lowerLocalDecl's inline-array literal arm, #10620).
-                        ev = coerceArrayElementToElementType(ev, elemSemaTy,
+                        ev = inlineArraySlotValue(ev, elemSemaTy,
                                                              cl->elements[k].get());
                         if (ev->getType() != elemTy &&
                             ev->getType()->isIntegerTy() &&
@@ -18744,7 +18743,7 @@ llvm::Value* Emitter::buildRecordValue(
                                     {
                                         const sema::TypeRef* recMemTy = recordMemberTypeResolved(posFields[i]);
                                         if (recMemTy && recMemTy->kind == sema::TypeRef::Kind::InlineArray)
-                                            ev = coerceArrayElementToElementType(
+                                            ev = inlineArraySlotValue(
                                                 ev, recMemTy->arrayElement, cl->elements[k].get());
                                     }
                                     if (ev->getType() != elemTy &&

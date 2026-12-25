@@ -4987,8 +4987,8 @@ static std::string buildSyntheticPropertySource(const MetaTypeDecl& td,
 }
 
 // fix #10665 (§2.8.2 / §14.1 / §23.2, v0.361): whether an IMPORTED property
-// is VIRTUAL. This is the codegen's `Emitter::isVirtualProperty` predicate
-// (LlvmBackend_impl.hpp) spelled out on the IMPORTER side, because the
+// is VIRTUAL. This is the codegen's `symbol_queries::isVirtualProperty`
+// predicate (codegen/SymbolQueries.hpp) spelled out on the IMPORTER side, because the
 // importer must make the SAME call the codegen will: a `virtual` /
 // `override` / `abstract` property — and an INTERFACE's property (§13 / §23,
 // implicitly virtual) — is read through the VTABLE, and for an imported

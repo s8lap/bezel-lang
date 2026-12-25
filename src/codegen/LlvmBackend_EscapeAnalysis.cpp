@@ -5715,52 +5715,14 @@ bool isSequenceEqualSpanNonRetainingArg(const ast::Expr* callee, size_t i,
 //   * `returnTy` — the enclosing method's RETURN type: the slot a
 //     `return [s];` stores its literal into.
 struct StringSlotPolicy {
-    // fix-forward #9361 (review r43-rev-m204-9361, REGRESSION): the STORE
-    // POSITION a literal is stored at — §15.4's target-type contexts.
-    //
-    // The INLINE ARRAY is the ONE kind whose take half is position-
-    // dependent, and the difference is a REAL ownership difference, not a
-    // bookkeeping one:
-    //   * DECLARATION (`var a: [1]string := [s];`, and its `const` twin) —
-    //     `lowerLocalDecl`'s inline-array literal arm RETAINS a borrowed
-    //     element (fix #4296's follow-on: "Retain at the store for borrowed
-    //     sources so the array slot owns its own +1"), and the array's
-    //     scope-end `inlineArrayStringFields` release gives that reference
-    //     back (fix #5357's registration). The slot owns a reference of its
-    //     own, so the SOURCE local keeps its own and releases it.
-    //   * ASSIGNMENT (`var outer: [1]string; outer := [s];`) / RETURN
-    //     (`return [s];` against a `[1]string` return type) / CALL ARGUMENT
-    //     (`Take([s])` against a `[1]string` formal) — the element is stored
-    //     with a BARE `CreateStore` and NO retain (the assignment arm's
-    //     #736 element loop, the ReturnStmt inline-array materialization
-    //     fix #4265 names, and `buildOrderedArgs`' inline-array arm), so the
-    //     slot holds the SOURCE's own reference and the source must NOT
-    //     release it.
-    //   * COMPARISON (`a = [s]`, #11361) — the comparison's TEMPORARY is
-    //     discarded the moment the comparison is over, and it gives back ONLY
-    //     what the LITERAL minted (a +1 producer's reference; a fresh
-    //     construction's minted payload).  A BORROWED element's reference
-    //     stays the SOURCE's, so the source keeps its own reference and
-    //     releases it at its scope end — the same verdict the DECLARATION
-    //     position reaches, by a different mechanism (the declaration's
-    //     store RETAINS the borrowed element; the comparison's store does
-    //     not, and the source's own release is what gives the reference
-    //     back).
-    //
-    // Reading the inline-array slot as reference-taking at those positions
-    // arms the source local's scope-end release while the slot holds the
-    // SAME single reference — two releases for one reference. MEASURED (the
-    // review's repro `var outer: [1]string; outer := [s];`): `bezel: fatal:
-    // refcount over-release (string) — two releases for one reference`,
-    // exit 134, and a heap-use-after-free READ under forced ASan; the two
-    // existing rows that pin the shape
-    // (`inline_array_string_call_result_release_eligible_4296.
-    // direct_inline_construction_releases_strings` and
-    // `inline_array_string_call_result_param_alias_uaf_4265.
-    // narrow_scope_inline_construction_control_stays_clean`) went RED.
-    enum class Store { Declaration, Assignment, Return, Argument, Comparison };
-
-    std::function<bool(const sema::TypeRef*, bool, Store)> slotTakesOwnRef;
+    // Does a slot of the literal's target take a reference of its own to a
+    // `string` element (the collection, then whether it is a dictionary's
+    // KEY slot)? The same answer at every store position (§15.4's target-type
+    // contexts): an inline array's slot takes its reference in
+    // `Emitter::inlineArraySlotValue` wherever the literal is written
+    // (#9543; until then only the declaration form took one, and the walk
+    // read the position to know).
+    std::function<bool(const sema::TypeRef*, bool)> slotTakesOwnRef;
     const sema::TypeRef* returnTy = nullptr;
 };
 
@@ -6019,20 +5981,6 @@ struct StringEscapeWalker {
     // opt in (the string / record / choice walks), leaving them bit-identical.
     const std::function<bool(const ast::Expr*, const void*)>*
         freshCollectionProducer = nullptr;
-    // fix #10221 (§28.9 / §15.1, v0.361): OPT-IN gate for the inline-array
-    // release walk of a NULLABLE-`string`-element local (`[N]string?`). A
-    // SLOT assignment into the tracked array (`v[i] := e`) is a bare store
-    // that neither retains `e` nor releases the displaced value (#10178 /
-    // #10189), so the scope-end release of the array's slots is sound only
-    // when `e` hands the slot a reference nobody else releases (the
-    // predicate decides which right-hand sides qualify: a string literal or
-    // `null`, nothing to release; an interpolation or a `+` concat, a +1
-    // transferred, #10189). Any other right-hand side — a local, a parameter, a field,
-    // another slot — keeps a second owner of the same reference, so the
-    // assignment is an ESCAPE and the array is left unreleased (the safe,
-    // leak-not-double-free direction). Null for every other walk.
-    const std::function<bool(const ast::Expr*)>*
-        nullableStringSlotStoreFresh = nullptr;
     // fix #3706 (§28.9 / §28.11 / §29.2 "Iterator yield ownership", v0.294):
     // OPT-IN, borrowingArrayMode-ADJACENT gate — a `yield return` of the bare
     // tracked identifier is a borrow-position read, not an escape. Set ONLY
@@ -9217,8 +9165,7 @@ struct StringEscapeWalker {
             // their verdicts are unchanged.
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     a.value.get())) {
-                exprCollectionLiteral(cl, callFormalType(ms, i),
-                                      StringSlotPolicy::Store::Argument);
+                exprCollectionLiteral(cl, callFormalType(ms, i));
                 continue;
             }
             // fix #10524 (§22.3 / §9.7 / §28.9, v0.361): a `ref` argument
@@ -9388,9 +9335,13 @@ struct StringEscapeWalker {
     // and this RELEASE half read one predicate and cannot drift apart: a
     // release without the retain would free a value the collection still
     // holds.
+    //
+    // `comparisonTemp` (#11361, §15.4): the literal is an operand of `=` or
+    // `<>`. Its array gives back every reference it holds when the comparison
+    // is over, so the source keeps its own whatever the element type is.
     void exprCollectionLiteral(const ast::CollectionLiteralExpr* cl,
                                const sema::TypeRef* targetTy,
-                               StringSlotPolicy::Store store) {
+                               bool comparisonTemp = false) {
         if (!cl) return;
         const bool hasPolicy =
             stringReleaseMode && slotPolicy && slotPolicy->slotTakesOwnRef;
@@ -9412,10 +9363,11 @@ struct StringEscapeWalker {
         }
         const bool elemTakesRef =
             hasPolicy && targetTy &&
-            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/false, store);
+            (comparisonTemp ||
+             slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/false));
         const bool keyTakesRef =
             hasPolicy && targetTy &&
-            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/true, store);
+            slotPolicy->slotTakesOwnRef(targetTy, /*isKeySlot=*/true);
         for (auto& el : cl->elements) {
             if (!el) continue;
             // A NESTED literal's target is THIS literal's element slot type
@@ -9423,7 +9375,7 @@ struct StringEscapeWalker {
             // are the ones that take the references).
             if (auto* nested =
                     dynamic_cast<const ast::CollectionLiteralExpr*>(el.get())) {
-                exprCollectionLiteral(nested, elemSlotTy, store);
+                exprCollectionLiteral(nested, elemSlotTy);
                 continue;
             }
             // The relief applies to the TARGET's own read: a value that is
@@ -10205,8 +10157,8 @@ struct StringEscapeWalker {
             // WHY THE VERDICT IS "THE SOURCE KEEPS ITS OWN REFERENCE".
             // The comparison's TEMPORARY is discarded the moment the
             // comparison is over, and it gives back ONLY what the LITERAL
-            // minted: a +1 producer's reference, and a fresh construction's
-            // minted payload (the two the temporary's own discharge owns —
+            // took or minted: the reference of each `string` slot, and a fresh
+            // construction's minted payload (what the temporary's discharge owns —
             // see the Emitter's `emitInlineArrayLiteralTempDischarge`).  A
             // BORROWED element — a local, a parameter, a field read — holds a
             // reference its SOURCE owns (§36.1: a copy of a reference does not
@@ -10234,8 +10186,7 @@ struct StringEscapeWalker {
                     if (!ty ||
                         ty->kind != sema::TypeRef::Kind::InlineArray)
                         continue;
-                    exprCollectionLiteral(
-                        cl, ty, StringSlotPolicy::Store::Comparison);
+                    exprCollectionLiteral(cl, ty, /*comparisonTemp=*/true);
                     side = nullptr;
                 }
                 for (auto* side : sides)
@@ -11222,8 +11173,7 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     ld->initializer.get())) {
                 exprCollectionLiteral(
-                    cl, ld->type ? ctx.resolvedType(*ld->type) : nullptr,
-                    StringSlotPolicy::Store::Declaration);
+                    cl, ld->type ? ctx.resolvedType(*ld->type) : nullptr);
                 return;
             }
             expr(ld->initializer.get(), /*safeRead=*/false);
@@ -11380,8 +11330,7 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     lc->value.get())) {
                 exprCollectionLiteral(
-                    cl, lc->type ? ctx.resolvedType(*lc->type) : nullptr,
-                    StringSlotPolicy::Store::Declaration);
+                    cl, lc->type ? ctx.resolvedType(*lc->type) : nullptr);
                 return;
             }
             expr(lc->value.get(), /*safeRead=*/false); return;
@@ -11400,8 +11349,7 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     r->value.get())) {
                 exprCollectionLiteral(
-                    cl, slotPolicy ? slotPolicy->returnTy : nullptr,
-                    StringSlotPolicy::Store::Return);
+                    cl, slotPolicy ? slotPolicy->returnTy : nullptr);
                 return;
             }
             expr(r->value.get(), /*safeRead=*/false); return;
@@ -11477,18 +11425,6 @@ struct StringEscapeWalker {
                         expr(as->value.get(), /*safeRead=*/false);
                         return;
                     }
-                }
-            }
-            // fix #10221: a slot store into the tracked `[N]string?` array
-            // — see `nullableStringSlotStoreFresh`.
-            if (nullableStringSlotStoreFresh) {
-                if (auto* ix =
-                        dynamic_cast<const ast::IndexExpr*>(as->target.get());
-                    ix && ix->target && isTargetIdent(ix->target.get()) &&
-                    (as->op != ":=" ||
-                     !(*nullableStringSlotStoreFresh)(as->value.get()))) {
-                    escaped = true;
-                    return;
                 }
             }
             // §4.6 / §28.9 (#1486): a string compound-assign `X += Y` (the only
@@ -11791,6 +11727,28 @@ struct StringEscapeWalker {
             // inline-array walk is not the string-release walk: the
             // string-valued slot's arm is gated on that mode, and this one
             // on the inline-array one.
+            // #9543 (§37.8, §15.1, v0.375): a store into a slot of an inline
+            // array of strings takes the slot's own reference
+            // (`Emitter::storeStringSlot`), so the stored value's holder
+            // keeps its own and releases it.
+            if (as->op == ":=") {
+                if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
+                        as->target.get());
+                    ix && ix->target) {
+                    const sema::TypeRef* at = valueTypeOf(ix->target.get());
+                    const sema::TypeRef* el =
+                        at && at->kind == sema::TypeRef::Kind::InlineArray &&
+                                !at->arrayOwned
+                            ? at->arrayElement
+                            : nullptr;
+                    if (el && el->kind == sema::TypeRef::Kind::Primitive &&
+                        el->primitive == sema::PrimitiveType::String) {
+                        expr(as->target.get(), /*safeRead=*/false);
+                        expr(as->value.get(), /*safeRead=*/true);
+                        return;
+                    }
+                }
+            }
             bool builtinDictInlineArrayIdxSet = false;
             if (inlineArrayReleaseMode && !inLambda) {
                 if (auto* ix = dynamic_cast<const ast::IndexExpr*>(
@@ -12479,8 +12437,7 @@ struct StringEscapeWalker {
             if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
                     as->value.get())) {
                 expr(as->target.get(), /*safeRead=*/false);
-                exprCollectionLiteral(cl, ctx.exprType(*as->target),
-                                      StringSlotPolicy::Store::Assignment);
+                exprCollectionLiteral(cl, ctx.exprType(*as->target));
                 return;
             }
             // fix #10506 (§9 / §9.7 / §28.9, v0.361): the SOURCE side of the
@@ -21701,71 +21658,29 @@ void Emitter::collectStringReleaseEligible(
     //     dictionary is excluded.
     //   * Inline array — §15.4's FIRST target type, and a VALUE type rather
     //     than a §28.11 borrowing-family slot, but its `string` element slot
-    //     takes a reference of its OWN by the same rule IN THE DECLARATION
-    //     FORM: the literal store RETAINS a borrowed element (fix #4296's
-    //     follow-on — "Retain at the store for borrowed sources so the array
-    //     slot owns its own +1") and the array's scope-end
-    //     `inlineArrayStringFields` release gives that reference back (fix
-    //     #5357's registration). So the SOURCE local keeps its own reference
-    //     and releases it at its scope end. The ASSIGNMENT / RETURN /
-    //     CALL-ARGUMENT stores do NOT retain (a bare `CreateStore`), so in
-    //     those forms the slot holds the source's own reference and the
-    //     source must not release it — see `StringSlotPolicy::Store`.
+    //     takes a reference of its OWN by the same rule, at every store
+    //     position (`Emitter::inlineArraySlotValue`, #9543), and its holder
+    //     gives it back. So the SOURCE local keeps its own reference and
+    //     releases it at its scope end.
     StringSlotPolicy slotPolicy{
-        [this](const sema::TypeRef* collTy, bool isKeySlot,
-               StringSlotPolicy::Store store) -> bool {
+        [this](const sema::TypeRef* collTy, bool isKeySlot) -> bool {
             if (!collTy) return false;
             // The INLINE ARRAY (§15.1) — a VALUE type, so its element type
             // is `arrayElement`, not a generic argument. Checked FIRST: the
-            // shape has no `genericArgs` at all.
-            //
-            // fix-forward #9361 (review r43-rev-m204-9361, REGRESSION): the
-            // DECLARATION store only. `lowerLocalDecl`'s inline-array literal
-            // arm RETAINS a borrowed element (fix #4296's follow-on), so the
-            // slot owns a reference of its own there; the ASSIGNMENT / RETURN
-            // / CALL-ARGUMENT stores use a bare `CreateStore` and NO retain
-            // (the assignment arm's #736 element loop, the ReturnStmt
-            // inline-array materialization fix #4265 names, and
-            // `buildOrderedArgs`' inline-array arm), so in those forms the
-            // slot holds the SOURCE's own reference and the source must NOT
-            // release it — reading them as reference-taking arms the local's
-            // scope-end release while the slot holds the SAME single
-            // reference, and the string is released twice (the review's
-            // repro: `bezel: fatal: refcount over-release (string)`, exit
-            // 134, and a heap-use-after-free READ under forced ASan).
+            // shape has no `genericArgs` at all. Its slot takes its own
+            // reference at every store position
+            // (`Emitter::inlineArraySlotValue`, #9543).
             if (collTy->kind == sema::TypeRef::Kind::InlineArray) {
                 // An OWNED element (`[N owned]string`) is a TRANSFER, not a
                 // retained copy, so it is excluded.
                 if (collTy->arrayOwned) return false;
-                const sema::TypeRef* el = collTy->arrayElement;
-                if (!el) return false;
-                // fix #11361 round 2 (§15.4 / §37.8, v0.377): the
-                // COMPARISON position (`a = [s]`).  The comparison's
-                // TEMPORARY is discarded the moment the comparison is over,
-                // and it gives back ONLY what the LITERAL minted (a +1
-                // producer's reference; a fresh construction's minted
-                // payload).  A BORROWED element's reference stays the
-                // SOURCE's — the temporary is a borrower of it — so the
-                // source keeps its own reference and releases it at its own
-                // scope end: the element's read is a SAFE read.
-                //
-                // (The DECLARATION position reaches the same verdict by a
-                // different mechanism: its store RETAINS the borrowed
-                // element, so the array slot owns a reference of its own and
-                // the source keeps its own.)
-                //
-                // The verdict is asked PER ELEMENT TYPE, and the answer is
-                // the same for every element type the comparison can
-                // materialise: the temporary never takes over a borrowed
-                // element's reference.
-                if (store == StringSlotPolicy::Store::Comparison) return true;
-                if (store != StringSlotPolicy::Store::Declaration) return false;
                 // fix #10221 (§28.9 / §7.1, v0.361): a `string?` element
                 // too — the declaration arm retains it the same way, and the
                 // scope-end walker now releases it for a local
                 // (inlineArrayLocalCarriesString), so the source local
                 // keeps its own reference here as well.
-                return el->kind == sema::TypeRef::Kind::Primitive &&
+                const sema::TypeRef* el = collTy->arrayElement;
+                return el && el->kind == sema::TypeRef::Kind::Primitive &&
                        el->primitive == sema::PrimitiveType::String &&
                        elementPolicyFor(el, /*owning=*/false).cat ==
                            ElementPolicy::Category::RuntimeManaged;
@@ -25779,86 +25694,6 @@ void Emitter::collectValueLikeChoiceCallResultReleaseEligible(
 }
 
 
-// fix #10221 (§28.9 / §15.1 / §7.1, v0.361): see the declaration. Only a
-// statically bound local method is read (a virtual / abstract / override or
-// interface member runs a body chosen at run time; an imported method has
-// none), and every `return` in its body must be a non-dictionary collection
-// literal whose every element is `null`, a string literal or a +1 producer
-// (transferred into its slot), so the caller's copy is the sole owner of
-// its slots. Anything else — a field, a
-// parameter, a local copy, another call — is answered false, and the caller
-// leaves the `[N]string?` result unreleased (a leak, never a double free).
-bool Emitter::isFreshInlineArrayLiteralFactoryCall(
-        const ast::CallExpr* call) const {
-            LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
-    if (!call || !call->callee) return false;
-    auto* ms = dynamic_cast<const sema::MethodSymbol*>(
-        ctx_.exprSymbol(*call->callee));
-    if (!ms || ctx_.isImported(ms)) return false;
-    if (ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface)
-        return false;
-    for (std::string_view mod : ms->modifiers)
-        if (mod == "virtual" || mod == "abstract" || mod == "override")
-            return false;
-    // The body is read through calleeBodyDecl, the sanctioned AST read (a
-    // body walk needs the AST; an imported callee was declined above).
-    const ast::MethodDecl* md = calleeBodyDecl(ms);
-    if (!md) return false;
-    // Each ELEMENT must own itself too: the return-literal store does not
-    // retain a borrowed FIELD element (MEASURED on r30-c1 for the non-
-    // nullable `[2]string` twin `return [Name, "z"];`: refcount over-release
-    // abort), so only `null`, a string literal, an interpolation or a `+`
-    // concat is admitted. Any other element leaves the result unreleased.
-    auto freshLiteral = [this](const ast::Expr* e) {
-        auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(e);
-        if (!cl || cl->isDict) return false;
-        for (const auto& el : cl->elements) {
-            const ast::Expr* x = el.get();
-            if (dynamic_cast<const ast::NullLiteralExpr*>(x) ||
-                dynamic_cast<const ast::StringLiteralExpr*>(x) ||
-                dynamic_cast<const ast::InterpolatedStringExpr*>(x))
-                continue;
-            auto* bin = dynamic_cast<const ast::BinaryExpr*>(x);
-            if (bin && bin->op == "+" && isPlusOneStringProducer(x)) continue;
-            return false;
-        }
-        return true;
-    };
-    if (md->bodyKind == ast::MethodBodyKind::Expression)
-        return freshLiteral(md->exprBody.get());
-    if (md->bodyKind != ast::MethodBodyKind::Block) return false;
-    bool sawReturn = false;
-    bool allFresh = true;
-    std::function<void(const ast::Stmt*)> scan = [&](const ast::Stmt* s) {
-        if (!s || !allFresh) return;
-        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
-            sawReturn = true;
-            if (!freshLiteral(rs->value.get())) allFresh = false;
-        } else if (auto* is = dynamic_cast<const ast::IfStmt*>(s)) {
-            for (auto& b : is->ifBranch.body) scan(b.get());
-            for (auto& br : is->elifBranches)
-                for (auto& b : br.body) scan(b.get());
-            for (auto& b : is->elseBody) scan(b.get());
-        } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(s)) {
-            for (auto& b : ws->body) scan(b.get());
-        } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(s)) {
-            for (auto& b : fs->body) scan(b.get());
-        } else if (auto* d = dynamic_cast<const ast::DoEndBlock*>(s)) {
-            for (auto& b : d->body) scan(b.get());
-        } else if (auto* ts = dynamic_cast<const ast::TryStmt*>(s)) {
-            for (auto& b : ts->body) scan(b.get());
-            for (auto& c : ts->catches) scan(c.body.get());
-            for (auto& b : ts->finallyBody) scan(b.get());
-        } else if (auto* cs = dynamic_cast<const ast::CaseStmt*>(s)) {
-            for (auto& arm : cs->arms)
-                for (auto& a : arm.stmts) scan(a.get());
-        }
-    };
-    for (auto& st : md->stmts) scan(st.get());
-    return sawReturn && allFresh;
-}
-
-
 // fix #10660 / #10255 (§28.9, §28.11, §15.1, v0.361): does a call to an
 // inline-array-returning method hand its caller a BIT COPY of a field the
 // callee does not own on the caller's behalf — `Get(): [2]string => return
@@ -26012,32 +25847,16 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {
             LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     inlineArrayStringCallResultReleaseEligible_.clear();
-    inlineArrayStringCallResultIdentityRelease_.clear();  // fix #10481
     inlineArrayStringDeclareThenAssignSite_.clear();
 
-    // fix #10221 (§28.9 / §15.1, v0.361): the slot-store freshness test the
-    // walk of a `[N]string?` local applies (`nullableStringSlotStoreFresh`).
-    const std::function<bool(const ast::Expr*)> nullableSlotStoreFresh =
-        [this](const ast::Expr* e) -> bool {
-            if (!e) return false;
-            // `null` and a string literal hand the slot nothing to release.
-            if (dynamic_cast<const ast::NullLiteralExpr*>(e) ||
-                dynamic_cast<const ast::StringLiteralExpr*>(e))
-                return true;
-            // fix #10189 (§28.9 / §28.11, v0.361): an interpolation or a `+`
-            // concat mints a fresh +1 that nothing else holds, and the bare
-            // slot store transfers it into the slot, so the array's
-            // scope-end release gives it back exactly once. Only these two
-            // codegen-internal producers are admitted; every other
-            // right-hand side (a local, a parameter, a field, another slot,
-            // a call) stays an escape (a leak, never a double free).
-            if (dynamic_cast<const ast::InterpolatedStringExpr*>(e))
-                return true;
-            auto* bin = dynamic_cast<const ast::BinaryExpr*>(e);
-            return bin && bin->op == "+" && isPlusOneStringProducer(e);
-        };
-    auto nullableStringElement = [](const sema::TypeRef* tr) {
-        return tr && tr->arrayElement && tr->arrayElement->nullable;
+    // #9543 (§37.8, §15.1, v0.375): an inline array of strings is not a
+    // candidate. Its local releases its slots whatever its uses are
+    // (`Emitter::holdsStringSlots`); this walk still decides the release of
+    // an array whose ELEMENT is a record or a choice that holds strings.
+    auto candidate = [this](const sema::TypeRef* tr) {
+        return tr && !tr->nullable &&
+               tr->kind == sema::TypeRef::Kind::InlineArray &&
+               !holdsStringSlots(tr) && inlineArrayElementCarriesString(tr);
     };
     // fix #10660 / #10255: the field copy-out decline below applies to every
     // non-nullable element kind — a `[N]string` result (#10660) and an inline
@@ -26085,35 +25904,9 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     const sema::TypeRef* tr = nullptr;
                     if (v.type) tr = ctx_.resolvedType(*v.type);
                     if (!tr) tr = ctx_.exprType(*v.init);
-                    // fix #10221: a `[N]string?` call result is admitted
-                    // only from a literal-returning factory.
-                    const bool nullableElem = nullableStringElement(tr);
                     auto* initCall =
                         dynamic_cast<const ast::CallExpr*>(v.init);
-                    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string?`
-                    // result #10221 declines is still walked when the callee
-                    // is DECLARED to return it — a slot identical to a string
-                    // argument holds a reference of its own (the callee half
-                    // of inlineArrayOfStringResultType), and exactly those
-                    // slots are released (the identity set, not the
-                    // every-slot one).
-                    bool identityOnly = false;
-                    if (nullableElem && initCall && initCall->callee &&
-                        !initCall->args.empty() &&
-                        !isFreshInlineArrayLiteralFactoryCall(initCall)) {
-                        auto* cms = dynamic_cast<const sema::MethodSymbol*>(
-                            ctx_.exprSymbol(*initCall->callee));
-                        identityOnly =
-                            cms && inlineArrayOfStringResultType(
-                                       sema::methodReturnResolvedType(*cms,
-                                                                      ctx_));
-                    }
-                    if (tr && !tr->nullable &&
-                        tr->kind == sema::TypeRef::Kind::InlineArray &&
-                        inlineArrayLocalCarriesString(tr) &&
-                        (identityOnly ||
-                         !(nullableElem && initCall &&
-                           !isFreshInlineArrayLiteralFactoryCall(initCall)))) {
+                    if (candidate(tr)) {
                         // fix #10660 / #10255: a copy-out of a field is
                         // declined below unless the walk sees a write.
                         const bool copyOut =
@@ -26123,14 +25916,8 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                         // The escape walk for inline arrays uses the same
                         // StringEscapeWalker infrastructure as records.
                         StringEscapeWalker w{ctx_, static_cast<const void*>(s)};
-                        // fix #10481: an identity-released local must not be
-                        // written either — a stored slot is not the call's.
-                        if (copyOut || identityOnly)
-                            w.targetWrittenOut = &written;
+                        if (copyOut) w.targetWrittenOut = &written;
                         w.recordFieldReleaseMode = true;
-                        if (nullableElem)
-                            w.nullableStringSlotStoreFresh =
-                                &nullableSlotStoreFresh;
                         // fix #7804 (§15.1.2 / §26.2, v0.353): the tracked
                         // local is an INLINE ARRAY, whose member surface is
                         // fixed and compiler-provided — so a member read on it
@@ -26142,11 +25929,7 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                             w.stmt(bs.get());
                             if (w.escaped) break;
                         }
-                        if (identityOnly) {
-                            if (!w.escaped && !written)
-                                inlineArrayStringCallResultIdentityRelease_
-                                    .insert(static_cast<const void*>(s));
-                        } else if (!w.escaped && !(copyOut && !written))
+                        if (!w.escaped && !(copyOut && !written))
                             inlineArrayStringCallResultReleaseEligible_.insert(
                                 static_cast<const void*>(s));
                     }
@@ -26158,10 +25941,7 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                 // LOCALDECL-ONLY: no const local can ever reach here (above).
                 if (dynamic_cast<const ast::LocalDecl*>(s) && v.type) {
                     if (const sema::TypeRef* tr = ctx_.resolvedType(*v.type)) {
-                        if (!tr->nullable &&
-                            tr->kind == sema::TypeRef::Kind::InlineArray &&
-                            inlineArrayLocalCarriesString(tr))
-                            noInitDecls[s].declaredType = tr;
+                        if (candidate(tr)) noInitDecls[s].declaredType = tr;
                     }
                 }
             }
@@ -26219,15 +25999,9 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
             // soundness argument.
             if (dynamic_cast<const ast::CallExpr*>(as->value.get()) ||
                 dynamic_cast<const ast::CollectionLiteralExpr*>(as->value.get())) {
-                // fix #10221: as on the initializer side above.
-                const bool nullableElem = nullableStringElement(tr);
                 auto* assignCall =
                     dynamic_cast<const ast::CallExpr*>(as->value.get());
-                if (tr && !tr->nullable &&
-                    tr->kind == sema::TypeRef::Kind::InlineArray &&
-                    inlineArrayLocalCarriesString(tr) &&
-                    !(nullableElem && assignCall &&
-                      !isFreshInlineArrayLiteralFactoryCall(assignCall))) {
+                if (candidate(tr)) {
                     // fix #10660 / #10255: as on the initializer side.
                     const bool copyOut =
                         assignCall && nonNullableElement(tr) &&
@@ -26236,9 +26010,6 @@ void Emitter::collectInlineArrayStringCallResultReleaseEligible(
                     StringEscapeWalker w{ctx_, static_cast<const void*>(kv.first)};
                     if (copyOut) w.targetWrittenOut = &written;
                     w.recordFieldReleaseMode = true;
-                    if (nullableElem)
-                        w.nullableStringSlotStoreFresh =
-                            &nullableSlotStoreFresh;
                     // fix #7804 (§15.1.2 / §26.2, v0.353): the INLINE-ARRAY
                     // member-read relaxation — see the init-side candidate
                     // loop's own comment.

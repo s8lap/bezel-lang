@@ -8869,12 +8869,32 @@ void Emitter::redirectSlotToCellHolder(llvm::AllocaInst* slot,
 
 
 // §27.5: rebind a boxed `using var`'s pending disposal to its new slot.
-void Emitter::rebindDisposalSlot(llvm::AllocaInst* oldSlot,
+bool Emitter::rebindDisposalSlot(llvm::AllocaInst* oldSlot,
                                  llvm::AllocaInst* newSlot) {
-    if (oldSlot == newSlot) return;
-    for (auto& scope : disposeStack_)
+    if (oldSlot == newSlot) return false;
+    // #9543 (§37.8, §27.5, v0.375): a captured inline array lives in its
+    // cell, which holds the slots' references from here on; the cell's end
+    // does not release them yet (a leak), so the local's own release goes.
+    // The answer says whether the old holder owned such references: when it
+    // did not, the cell takes its own (`ownStringSlotsOf`).
+    const bool arrayHolder =
+        newSlot && llvm::isa<llvm::ArrayType>(newSlot->getAllocatedType());
+    bool ownedSlots = false;
+    for (auto& scope : disposeStack_) {
+        for (const Disposal& d : scope)
+            ownedSlots = ownedSlots ||
+                         (d.slot == oldSlot && d.inlineArrayStringFields);
+        if (!arrayHolder)
+            scope.erase(std::remove_if(scope.begin(), scope.end(),
+                                       [&](const Disposal& d) {
+                                           return d.slot == oldSlot &&
+                                                  d.inlineArrayStringFields;
+                                       }),
+                        scope.end());
         for (auto& d : scope)
             if (d.slot == oldSlot) d.slot = newSlot;
+    }
+    return ownedSlots;
 }
 
 
@@ -9654,9 +9674,6 @@ llvm::Value* Emitter::makeGenericMethodThunk(sema::MethodSymbol* ms,
     genericSubstSemaTy_ = std::move(newSema);
     bool emitted = false;
     llvm::Value* result = emitInlineGenericMethod(ms, callArgs, &emitted);
-    // fix #10481 (§28.9 / §15.1, v0.361): a `[N]T` result at `T := string`
-    // keeps the `[N]string` result contract of the function value's type.
-    if (emitted) retainGenericThunkResultIdentity(ms, thunk, result);
     // fix #8121 (§27.6 / §28.9, v0.355): a closure CALL returns +1 for a
     // RUNTIME-MANAGED result (`closureResultMint`: a `string` of either
     // nullability, or a function-typed value) — the contract a lambda body

@@ -5,6 +5,7 @@
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/InterfaceVariance.hpp"
 #include "codegen/RefCounting.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -12175,57 +12176,6 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
         callerSemaTy) {
             LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     std::vector<llvm::Value*> temps;
-    // fix #10481 (§28.9 / §15.1, v0.361): hand the by-value string arguments
-    // of THIS call to the `[N]string?` local it initializes (see
-    // inlineArrayStringCallResultIdentityRelease_), or to the statement that
-    // discards its result (resultIdentityDiscardCall_). Exactly the formals
-    // the callee half is armed for (armResultIdentityParams): a formal
-    // DECLARED `string` of a callee DECLARED to return `[N]string` /
-    // `[N]string?`; and, for a NON-generic method of a generic class declared
-    // `[N]T`, a formal declared that `T` whose argument here is a `string`.
-    const sema::TypeRef* identityRet =
-        resultIdentityArgCapture_ && ms
-            ? sema::methodReturnResolvedType(*ms, ctx_)
-            : nullptr;
-    const bool identityDeclaredP = inlineArrayOfStringResultType(identityRet);
-    const bool identityClassP =
-        identityRet && !identityDeclaredP && ms->genericParams.empty() &&
-        identityRet->kind == sema::TypeRef::Kind::InlineArray &&
-        !identityRet->arrayOwned && identityRet->arrayElement &&
-        isBareTypeParamRef(identityRet->arrayElement);
-    if (resultIdentityArgCapture_ && ms &&
-        std::find(argExprs.begin(), argExprs.end(),
-                  resultIdentityArgCaptureAnchor_) != argExprs.end() &&
-        (identityDeclaredP || identityClassP)) {
-        const std::size_t off = symbol_queries::isStaticMethod(ms) ? 0 : 1;
-        for (std::size_t ai = 0;
-             ai < ms->params.size() && ai + off < args.size(); ++ai) {
-            auto* fp = dynamic_cast<const sema::ParameterSymbol*>(
-                ms->params[ai]);
-            if (!fp || !fp->modifier.empty() || fp->destructure) continue;
-            const sema::TypeRef* ft = fp->resolvedDeclType;
-            if (!ft && fp->declType && !ctx_.isImported(ms))
-                ft = ctx_.resolvedType(*fp->declType);
-            if (!ft) continue;
-            auto isString = [](const sema::TypeRef* t) {
-                return t && t->kind == sema::TypeRef::Kind::Primitive &&
-                       t->primitive == sema::PrimitiveType::String;
-            };
-            if (!isString(ft)) {
-                if (!identityClassP || !isBareTypeParamRef(ft) ||
-                    ft->headName() != identityRet->arrayElement->headName())
-                    continue;
-                const ast::Expr* ae = ai + off < argExprs.size()
-                                          ? argExprs[ai + off]
-                                          : nullptr;
-                if (!ae || !isString(ctx_.exprType(*ae))) continue;
-            }
-            llvm::Value* a = args[ai + off];
-            if (a && a->getType() == ptrTy())
-                resultIdentityArgCapture_->push_back(a);
-        }
-        resultIdentityArgCapture_ = nullptr;  // one call, once
-    }
     if (diverged_ || args.empty()) return temps;
     // fix-forward #10459 (§14.1, §28.3 *Bare-type-parameter returns* clause
     // 1, §28.9, v0.361): the PRODUCER question is asked in the CALLER's
@@ -12351,10 +12301,25 @@ std::vector<llvm::Value*> Emitter::prepareCallArgProducerRelease(
                recordCallResultInitOutermostClassWithRecordField_)
             : /* a function VALUE: the alias hazard is taken for every shape */
               true);
+    // A `ref` / `out` argument passes a LOCATION (§22.3, v0.375): nothing was
+    // read from it, so no reference came with it — also where the location
+    // is a slot whose read would take one (`readsStringSlot`). An `owned`
+    // argument is a value like any other.
+    auto passesLocation = [&](std::size_t ai) {
+        const std::size_t pi = ai - argOffset;
+        if (ms) {
+            auto* ps = pi < ms->params.size()
+                ? dynamic_cast<const sema::ParameterSymbol*>(ms->params[pi])
+                : nullptr;
+            return ps && isByRefMod(ps->modifier);
+        }
+        return fnType && pi < fnType->funcParams.size() &&
+               isByRefMod(fnType->funcParams[pi].modifier);
+    };
     for (std::size_t ai = argOffset; ai < args.size() && ai < argExprs.size();
          ++ai) {
         if (!argExprs[ai] || !argIsProducer[ai] ||
-            suppressForCallResultClaim)
+            suppressForCallResultClaim || passesLocation(ai))
             continue;
         // fix #8307 (§28.9 / §8.6 / §28.3, v0.357): the "the callee's
         // field store retains" premise is FALSE for an `Object`/interface
@@ -13206,8 +13171,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             stringUnderActiveSubst(ctx_.exprType(*arg)));
                 case RcKind::Aggregate: {
                     // §15.4: an inline array of `string` built from a literal
-                    // takes a reference for each element that is not fresh,
-                    // where the payload is built below.
+                    // takes a reference for each element that is not fresh
+                    // (`inlineArraySlotValue`).
                     if (dynamic_cast<const ast::CollectionLiteralExpr*>(arg))
                         return rt.kind == sema::TypeRef::Kind::InlineArray &&
                                rt.arrayElement &&
@@ -13367,30 +13332,17 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             return nullptr;
                         }
                         llvm::Value* raw = nullptr;
-                        // §37.8: the strings of this payload that arrived as a
-                        // borrow, so that the payload takes its own reference.
-                        std::vector<llvm::Value*> borrowedStrings;
                         if (auto* lit = dynamic_cast<
                                 const ast::CollectionLiteralExpr*>(
                                 a->value.get())) {
                             // §15.4: a collection literal has no type of its
                             // own; the payload's declared type is its target
                             // (§35.3: arguments bind "as to a parameter
-                            // list").
+                            // list"). A `string` slot of an inline array
+                            // takes its own reference there
+                            // (`inlineArraySlotValue`, §37.8), so the payload
+                            // outlives a later write to the element's source.
                             raw = lowerReturnCollectionLiteral(lit, &payloadRt);
-                            // As in a declaration's literal, a `string` slot
-                            // owns its element, so the payload outlives a
-                            // later write to the element's source.
-                            if (raw && raw->getType()->isArrayTy() &&
-                                rcKindOf(payloadRt.arrayElement) ==
-                                    RcKind::String)
-                                for (unsigned k = 0; k < lit->elements.size();
-                                     ++k)
-                                    if (!isPlusOneStringProducer(
-                                            lit->elements[k].get()))
-                                        borrowedStrings.push_back(
-                                            builder_.CreateExtractValue(raw,
-                                                                        {k}));
                         } else {
                             const ManagedValue rawMv = lowerFnValue(*a->value);
                             raw = rawMv.value();
@@ -13439,9 +13391,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 static_cast<const void*>(a->value.get())) &&
                             rcKindOf(&payloadRt) == RcKind::String &&
                             !isPlusOneStringProducer(a->value.get()))
-                            borrowedStrings.push_back(pv);
-                        for (llvm::Value* s : borrowedStrings)
-                            refs_->emitStringRetain(s);
+                            refs_->emitStringRetain(pv);
                     } else {
                         // Defensive — sema should reject; use undef of the
                         // right type so the InsertValue below stays well-
@@ -17557,7 +17507,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 sourceIsNamed =
                                     sema::isAutoPropertyStorageSymbol(
                                         ps, ctx_) ||
-                                    (!isVirtualProperty(ps) &&
+                                    (!symbol_queries::isVirtualProperty(ps) &&
                                      propertyReadIsLend(ps, ma->target.get()));
                             }
                         }
@@ -20965,7 +20915,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 if (!ev) continue;
                                 // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                                 // (see lowerLocalDecl's inline-array literal arm, #10620).
-                                ev = coerceArrayElementToElementType(ev, formalTy->arrayElement,
+                                ev = inlineArraySlotValue(ev, formalTy->arrayElement,
                                                                      argLit->elements[k].get());
                                 if (ev->getType() != elemTy &&
                                     ev->getType()->isIntegerTy() &&
@@ -20985,7 +20935,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                                                static_cast<unsigned>(
                                                                    k))}));
                             }
-                            v = builder_.CreateLoad(aty, slot);
+                            v = inlineArrayLiteralLeaving(
+                                argLit, builder_.CreateLoad(aty, slot),
+                                formalTy);
                         }
                     }
                     // fix #5309 / §15.4, §28.3 *Unbound owned temporaries*
@@ -31623,14 +31575,6 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // bindParameters sets it from arg 0 when hasThis is true.
     currentThis_ = nullptr;
     bindParameters(specFn, /*hasThis=*/!symbol_queries::isStaticMethod(ms), &ms->params);
-    // fix #10481 (§28.9 / §15.1, v0.361): the specialisation face of
-    // emitMethodBody's call. A generic method is armed on its DECLARED
-    // signature — `Mk<T>(s: string, x: T): [2]string` for `s`, and
-    // `Mk<T>(x: T): [2]T` not at all — exactly as its caller reads it
-    // (armResultIdentityParams, `ownTypeParams`).
-    armResultIdentityParams(specFn, sema::methodReturnResolvedType(*ms, ctx_),
-                            &ms->params, symbol_queries::isStaticMethod(ms) ? 0u : 1u,
-                            &ms->genericParams);
 
     // fix #2807 / #429 / §4.6 / §28.9 / §28.3 (v0.240): populate the `var`
     // STRING-local refcount state for THIS specialized function, mirroring the
@@ -31849,6 +31793,10 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // temps are discharged just before the return, after the mint.
         disposeStack_.emplace_back();
         const std::size_t specArrowScopeDepth = disposeStack_.size() - 1;
+        // #9543 (§22.3, v0.375): the root scope of an arrow body releases what
+        // its by-value parameters took when they were bound.
+        for (auto& [psym, slot] : pendingOwnedParams_)
+            ownStringSlotsOf(psym, slot, /*bind=*/false);
         // fix-forward (rev-m07 finding 1) / §28.3 (v0.361): the deferred
         // per-instantiation guard runs INSIDE the arrow body's own scope, so a
         // raising initializer unwinds through a scope that exists (the block

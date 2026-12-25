@@ -7,6 +7,7 @@
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/InterfaceVariance.hpp"
 #include "codegen/RefCounting.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -156,7 +157,7 @@ void Emitter::buildVtable(const sema::TypeSymbol* t) {
             // INDEXER accessor builder (its signature carries the index params),
             // and lowerIndexerGet/Set dispatch through it.
             bool vIdx = isVirtualIndexer(ps);
-            if (!isVirtualProperty(ps) && !vIdx) continue;
+            if (!symbol_queries::isVirtualProperty(ps) && !vIdx) continue;
             std::string key = vIdx ? indexerSlotKey(ps) : std::string(ps->name);
             propGetSlot_[ps] = assignSlot(key, VSlot{nullptr, ps, false});
             if (propertyHasSetter(ps))
@@ -11810,17 +11811,6 @@ bool Emitter::isVtableSlotPlaceholder(const sema::MethodSymbol* ms) {
         if (mod == "vslot") return true;
     }
     return false;
-}
-
-bool Emitter::isVirtualProperty(const sema::PropertySymbol* ps) {
-    if (!ps || ps->isIndexer) return false;
-    for (auto mod : ps->modifiers) {
-        if (mod == "static") return false;
-        if (mod == "virtual" || mod == "override" || mod == "abstract")
-            return true;
-    }
-    // An interface property is implicitly virtual (§13 / §23).
-    return ps->parent && ps->parent->kind == ast::TypeDeclKind::Interface;
 }
 
 bool Emitter::isVirtualIndexer(const sema::PropertySymbol* ps) const {

@@ -1,6 +1,7 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/RefCounting.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -2954,7 +2955,8 @@ bool Emitter::materializeSourceIsNamed(const ast::Expr& recvExpr) {
             return true;
         if (auto* ps = dynamic_cast<sema::PropertySymbol*>(sym))
             return sema::isAutoPropertyStorageSymbol(ps, ctx_) ||
-                   (!isVirtualProperty(ps) && propertyReadIsLend(ps, x));
+                   (!symbol_queries::isVirtualProperty(ps) &&
+                    propertyReadIsLend(ps, x));
         return false;
     }
     return dynamic_cast<const ast::MemberAccessExpr*>(x) != nullptr;
@@ -9947,7 +9949,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                 }
                                 // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                                 // (see lowerLocalDecl's inline-array literal arm, #10620).
-                                ev = coerceArrayElementToElementType(ev, elemTy->arrayElement,
+                                ev = inlineArraySlotValue(ev, elemTy->arrayElement,
                                                                      cl->elements[k].get());
                                 if (ev->getType() != elTy &&
                                     ev->getType()->isIntegerTy() &&
@@ -10029,7 +10031,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
                                 }
                                 // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                                 // (see lowerLocalDecl's inline-array literal arm, #10620).
-                                ev = coerceArrayElementToElementType(ev, elemTy->arrayElement,
+                                ev = inlineArraySlotValue(ev, elemTy->arrayElement,
                                                                      cl->elements[k].get());
                                 if (ev->getType() != elTy &&
                                     ev->getType()->isIntegerTy() &&

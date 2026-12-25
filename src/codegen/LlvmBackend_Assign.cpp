@@ -2,6 +2,7 @@
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/RefCounting.hpp"
+#include "codegen/SymbolQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
@@ -3190,6 +3191,9 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                 } else if (valTyR &&
                            valTyR->kind == sema::TypeRef::Kind::InlineArray &&
                            valTyR->arrayElement &&
+                           // #9543: an inline array of strings arrives with
+                           // its slots' references (`holdsStringSlots`).
+                           !holdsStringSlots(valTyR) &&
                            inlineArrayElementCarriesString(
                                valTyR->arrayElement) &&
                            !common::isOwningPrefixedName(recvTy->headName()) &&
@@ -3882,7 +3886,7 @@ bool Emitter::rejectImportedVirtualBaseProperty(
     if (dynamic_cast<const ast::PropertyDecl*>(ps->decl)) return false;
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
     if (!id || id->name != "base") return false;
-    if (!isVirtualProperty(ps)) return false;
+    if (!symbol_queries::isVirtualProperty(ps)) return false;
     // fix #3231 (§12.3 / §23 / §2.8.2, v0.252): the widened
     // emitExportedPropertyGetters / -Setters now define
     // `bz$<Class>$<Prop>$propget` / `$propset` for VIRTUAL members too, and
@@ -4091,7 +4095,8 @@ bool Emitter::rejectUnfitExportedBody(SourceLocation at,
         // A virtual accessor is reached through a slot, which is asked where
         // it is filled (buildImportedGenericVtable, with `forSlot`).
         (!forSlot && ps &&
-         (ps->isIndexer ? isVirtualIndexer(ps) : isVirtualProperty(ps))))
+         (ps->isIndexer ? isVirtualIndexer(ps)
+                        : symbol_queries::isVirtualProperty(ps))))
         return false;
     const sema::TypeRef* receiver = target ? ctx_.exprType(*target) : objectType;
     const sema::TypeRef* surface = memberSurfaceType(receiver);
@@ -8564,7 +8569,8 @@ bool Emitter::propertyGetterIsProvenLend(sema::PropertySymbol* ps,
     // 200 allocation(s). (The one-hop `get => _f` precedent in
     // `propertyReadIsLend` predates this rule and is not widened by it; its
     // override face is issue #6403's.)
-    if (!refDeclared(readTy) && isVirtualProperty(ps)) return false;
+    if (!refDeclared(readTy) && symbol_queries::isVirtualProperty(ps))
+        return false;
     // fix-forward #6447 (review r42-rev-f20-6438 F2): a USER-CLASS-typed
     // `virtual` property reads whichever override the object carries, and
     // this body is only the static symbol's. No override can widen to an
@@ -8580,7 +8586,7 @@ bool Emitter::propertyGetterIsProvenLend(sema::PropertySymbol* ps,
     // declared in a module that imports this one is not visible; such an
     // override returning a fresh value is the #6428 program, illegal under
     // §28.9.
-    if (isVirtualProperty(ps)) {
+    if (symbol_queries::isVirtualProperty(ps)) {
         const sema::TypeSymbol* owner = ps->parent;
         if (!owner || owner->kind != ast::TypeDeclKind::Class) return false;
         std::function<bool(const sema::TypeSymbol*, unsigned)> derives =
@@ -11729,7 +11735,7 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                     }
                     // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                     // (see lowerLocalDecl's inline-array literal arm, #10620).
-                    ev = coerceArrayElementToElementType(ev, propTy->arrayElement,
+                    ev = inlineArraySlotValue(ev, propTy->arrayElement,
                                                          cl->elements[i].get());
                     if (ev->getType() != elemTy &&
                         ev->getType()->isIntegerTy() &&
@@ -11752,7 +11758,8 @@ bool Emitter::lowerPropertySet(const ast::Expr& target, const ast::Expr& value) 
                          builder_.getInt32((unsigned)i)});
                     builder_.CreateStore(ev, gep);
                 }
-                v = builder_.CreateLoad(aty, tmp, "pset.inlarr");
+                v = inlineArrayLiteralLeaving(
+                    cl, builder_.CreateLoad(aty, tmp, "pset.inlarr"), propTy);
             }
         } else if (propTy && !cl->isDict) {
             v = materializeHeapCollectionLiteral(cl, propTy);
@@ -12655,7 +12662,7 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
                     }
                     // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                     // (see lowerLocalDecl's inline-array literal arm, #10620).
-                    ev = coerceArrayElementToElementType(ev, propTy->arrayElement,
+                    ev = inlineArraySlotValue(ev, propTy->arrayElement,
                                                          cl->elements[i].get());
                     if (ev->getType() != elemTy &&
                         ev->getType()->isIntegerTy() &&
@@ -12671,7 +12678,8 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
                          builder_.getInt32((unsigned)i)});
                     builder_.CreateStore(ev, gep);
                 }
-                v = builder_.CreateLoad(aty, tmp, "ipset.inlarr");
+                v = inlineArrayLiteralLeaving(
+                    cl, builder_.CreateLoad(aty, tmp, "ipset.inlarr"), propTy);
             }
         } else if (propTy && !cl->isDict) {
             v = materializeHeapCollectionLiteral(cl, propTy);
@@ -19393,7 +19401,9 @@ llvm::Value* Emitter::emitAccessorRefArgCopyIn(
                                                : GetterOwn::Unknown;
         }
         auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(target));
-        return ps && !isVirtualProperty(ps) ? propOwn(ps) : GetterOwn::Unknown;
+        return ps && !symbol_queries::isVirtualProperty(ps)
+                   ? propOwn(ps)
+                   : GetterOwn::Unknown;
     };
     GetterOwn getterOwn = GetterOwn::Borrow;
     if (calleeStoreOwnsSlot && !isOut &&
@@ -20611,7 +20621,7 @@ bool Emitter::fillOmittedParamDefaults(
                         }
                         // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                         // (see lowerLocalDecl's inline-array literal arm, #10620).
-                        ev = coerceArrayElementToElementType(ev, formalTy->arrayElement,
+                        ev = inlineArraySlotValue(ev, formalTy->arrayElement,
                                                              cl->elements[k].get());
                         if (ev->getType() != elTy &&
                             ev->getType()->isIntegerTy() &&
@@ -21494,7 +21504,7 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                         }
                         // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element conversion
                         // (see lowerLocalDecl's inline-array literal arm, #10620).
-                        ev = coerceArrayElementToElementType(ev, pt->arrayElement,
+                        ev = inlineArraySlotValue(ev, pt->arrayElement,
                                                              cl->elements[k].get());
                         if (ev->getType() != elTy &&
                             ev->getType()->isIntegerTy() &&
@@ -21511,7 +21521,8 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                                 {builder_.getInt32(0),
                                  builder_.getInt32(static_cast<unsigned>(k))}));
                     }
-                    v = builder_.CreateLoad(aty, aslot);
+                    v = inlineArrayLiteralLeaving(
+                        cl, builder_.CreateLoad(aty, aslot), pt);
                 } else {
                     // fix #4514 (§15.1 / §2.8.3 rule 3, v0.306): sema says the
                     // formal IS an inline array, but `lowerTypeRef` answered

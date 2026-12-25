@@ -31,6 +31,25 @@ symbol_queries::ConstructorChoice calledConstructor(
     const ast::NewExpr& creation, const sema::TypeRef* created,
     const sema::SemaContext& ctx);
 
+// Is the accessor that `e` reads or writes through certain to be one that
+// someone wrote (§23.3)? Not the storage of an auto-property, of an object or
+// static: the accessors of such a property, where it has any, are the
+// compiler's. Not a property called through a slot either (§12.5, §11.2): the
+// type that fills the slot may do so with an auto-property. Not an imported
+// static property, whose record does not say which it is. An indexer has no
+// such form (§23.4), so its accessor is a written one in every type.
+bool goesThroughWrittenAccessor(const ast::Expr& e,
+                                const sema::SemaContext& ctx);
+
+// The value of the assignment `set` when a written setter may read it where
+// it stands, with no reference of its own: `set` stores through a written
+// accessor and the value names a local or a by-value parameter. Any other
+// value would give its references back at the next full-expression
+// boundary, and the receiver and the index of the target are lowered after
+// the value: before the setter runs. Null otherwise.
+const ast::Expr* setterValueReadInPlace(const ast::AssignmentStmt& set,
+                                        const sema::SemaContext& ctx);
+
 // §22.4: the type of the variable that the inline `out` argument at `pos` of
 // `creation` declares: the variable's own type, else that of the parameter of
 // the called constructor there. Null when there is no such constructor.

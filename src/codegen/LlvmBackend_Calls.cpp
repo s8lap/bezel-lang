@@ -359,6 +359,9 @@ bool Emitter::tryLowerConsoleCall(const ast::CallExpr& call) {
     llvm::Value* savedBoxMint = lastBoxMint_;
     lastBoxMint_ = nullptr;
     lastStampedFnCell_ = nullptr;   // #5943: see the Function arm below
+    // #9543 (§37.8, v0.375): the console reads its argument and keeps
+    // nothing of it (see `holdsStringSlots`).
+    LentArrayOperand lentArg(*this, call.args[0].value.get());
     llvm::Value* arg = lowerExpr(*call.args[0].value);
     // #5943: the argument is itself a forming expression — a fresh function
     // cell nothing binds (`lowerFnValObjectMemberCall`'s freshness proof).
@@ -14475,6 +14478,10 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                                valTyR->kind ==
                                    sema::TypeRef::Kind::InlineArray &&
                                valTyR->arrayElement &&
+                               // #9543: an inline array of strings arrives
+                               // with its slots' references
+                               // (`holdsStringSlots`).
+                               !holdsStringSlots(valTyR) &&
                                inlineArrayElementCarriesString(
                                    valTyR->arrayElement) &&
                                !dictValIsOwning &&

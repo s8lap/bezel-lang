@@ -653,19 +653,12 @@ inline bool genericMethodReturnsScalarPrimitive(const sema::SemaContext& ctx,
            rt->primitive != sema::PrimitiveType::None;
 }
 
-// fix #10481 (§28.9 / §15.1, v0.361): THE one type test both sides of a call
-// read for a `[N]string` / `[N]string?` result. The CALLEE reads it on its
-// own declared return type and, when it holds, gives every returned slot that
-// IS one of its plain by-value `string` parameters a reference of its own
-// (Emitter::retainReturnedSlotsIdenticalToStringParams). The CALLER reads it
-// on the callee's declared return type and, when it holds, releases its
-// string argument like any other argument
-// (calleeReturnMayAliasStringArgUnretained below answers false). Nothing in
-// the decision reads a callee BODY, so a virtual, interface, imported or
-// function-value callee gets the same answer on both sides.
-//
-// The DECLARED type: `Mk<T>(x: T): [2]T` at `T := string` is not this shape
-// on either side (its element is the type parameter).
+// A result DECLARED `[N]string` / `[N]string?`. Every slot of such a result
+// holds a reference of its own (#9543, `Emitter::holdsStringSlots`), so no
+// slot aliases an argument of the call: the caller releases its string
+// argument like any other (calleeReturnMayAliasStringArgUnretained below
+// answers false). Read off the DECLARED type, so a virtual, interface,
+// imported or function-value callee gets the same answer.
 inline bool inlineArrayOfStringResultType(const sema::TypeRef* t) {
     return t && t->kind == sema::TypeRef::Kind::InlineArray &&
            !t->arrayOwned && t->arrayElement &&
@@ -931,16 +924,11 @@ inline bool calleeReturnMayAliasStringArgUnretained(
     }
     if (crt && crt->kind == sema::TypeRef::Kind::InlineArray &&
         elementMayEmbedStringArgUnretained(crt->arrayElement)) {
-        // fix #10481 (§28.9 / §15.1, v0.361): a `[N]string` result never
-        // aliases a by-value string ARGUMENT unretained — the callee gives
-        // every returned slot that is one of its string parameters a
-        // reference of its own (inlineArrayOfStringResultType above, the
-        // test both sides read). So the caller releases its argument: a
-        // named local at its scope end, a temporary after the call. Before
-        // this, the named local's release was withheld here while the
-        // temporary's was not, and the issue's repro
-        // (`Mk("a" + i.ToString())` with `Mk(s) return [s, "q"]`) freed the
-        // string under the result — a measured heap-use-after-free.
+        // #9543 (§37.8, §15.1, v0.375): a `[N]string` result never aliases a
+        // by-value string ARGUMENT unretained — every slot of a returned
+        // array holds a reference of its own (`Emitter::holdsStringSlots`).
+        // So the caller releases its argument: a named local at its scope
+        // end, a temporary after the call.
         if (!receiverFace && inlineArrayOfStringResultType(crt)) return false;
         return true;
     }
@@ -5934,14 +5922,6 @@ private:
     // source can call it.
     static bool isVtableSlotPlaceholder(const sema::MethodSymbol* ms);
 
-    // #481 / §12.1 / §12.5: a PROPERTY participates in virtual dispatch if it
-    // is `virtual`, `override`, or `abstract`. A property declared on an
-    // interface is implicitly virtual (an interface member, like an interface
-    // method — §13 / §23). Static and indexer properties are excluded here
-    // (indexers dispatch via their own §22.10 path; this gates plain
-    // get/set properties). Returns false for a null symbol.
-    bool isVirtualProperty(const sema::PropertySymbol* ps);
-
     // fix #2885 (§22.12/§22.13/§23, v0.240): a STATIC property — one whose
     // accessors run with no receiver (§22.12: "Static methods, properties,
     // fields, and constructors are declared with `static`"). The one place the
@@ -5953,8 +5933,9 @@ private:
 
     // #1080 / §23.4: a virtual/override/abstract (or interface) INDEXER needs a
     // vtable slot so `base[i]` and `this[i]` dispatch to the most-derived getter
-    // — the indexer analog of isVirtualProperty (the non-indexer guard there
-    // deliberately excludes indexers, which historically had no slot).
+    // — the indexer analog of symbol_queries::isVirtualProperty (the
+    // non-indexer guard there deliberately excludes indexers, which
+    // historically had no slot).
     // #2449: marked `const` (pure predicate over `ps`, no Emitter state
     // touched) so the const `findIndexer`/`indexerCandidateWireable` below
     // can call it.
@@ -14488,11 +14469,11 @@ private:
     // COMPARISON's TEMPORARY discharge — the references the temporary OWNS,
     // given back when the comparison is over.
     //
-    // The temporary holds COPIES of the literal's elements, so it owns a
-    // reference only where the LITERAL minted one (a +1 producer's; a fresh
-    // record / choice construction's minted payload).  The discharge is the
-    // machinery's own per-kind walkers (`releaseSlot` — the plan walk's leaf
-    // release; `emitRecordStringFieldReleases` /
+    // The temporary holds COPIES of the literal's elements. A `string` slot
+    // has a reference of its own (`inlineArraySlotValue`, #9543); a record or
+    // choice slot owns one only where the LITERAL minted it (a fresh
+    // construction's payload).  The discharge is the
+    // machinery's own per-kind walkers (`releaseStringSlotsAt`; `emitRecordStringFieldReleases` /
     // `emitChoiceStringFieldReleases` — the arbitrary-depth and
     // tag-switched component walkers) and the machinery's own classifier
     // (`classifyFreshValueShapedTemp` — the same predicate the DISCARD and
@@ -15066,15 +15047,6 @@ private:
         const sema::MethodSymbol* ms, const sema::TypeSymbol* recTs,
         bool admitThisPassthrough = false,
         bool admitFactoryParamPassthrough = true) const;
-
-    // fix #10221 (§28.9 / §15.1 / §7.1, v0.361): is `call` a statically
-    // bound call to a local method whose EVERY `return` yields a fresh inline-
-    // array COLLECTION LITERAL? The call-result admission of a `[N]string?`
-    // local (collectInlineArrayStringCallResultReleaseEligible) requires it:
-    // a by-value return is a bit copy that touches no refcount, so a callee
-    // that returns a FIELD or a PARAMETER array hands the caller references
-    // somebody else still releases. See the definition.
-    bool isFreshInlineArrayLiteralFactoryCall(const ast::CallExpr* call) const;
 
     // fix #2428 / §9.8 / §28.9 / §35.4, generalized by fix #2448 / §9.7: is
     // `call` a call to SOME type's own SYNTHESIZED `Deserialize` factory?
@@ -22135,6 +22107,93 @@ private:
     // calleeReturnMayAliasStringArgUnretained never held back.)
     bool instantiatedAsStringHere(const sema::TypeRef* t) const;
     bool inlineArrayOfStringResultTypeHere(const sema::TypeRef* t) const;
+
+    // ---- #9543 (§37.8 *Held while referenced*, §15.1, v0.375): the slots of
+    // an inline array of strings (LlvmBackend_InlineArraySlots.cpp) ----
+    // "A runtime-managed value is not reclaimed while any live location
+    // refers to it ... a slot ... of an inline array whose holder has not
+    // released it" (§37.8). This implementation counts references, so the
+    // rule is one sentence: EVERY slot of a `[N]string` / `[N]string?` holds
+    // a reference of its own, whoever wrote it. Nothing here asks how the
+    // source was spelled:
+    //   * a VALUE of such a type that leaves `lowerExpr` holds one reference
+    //     per slot (`inlineArrayValueLeaving`): a read of a place is retained,
+    //     a call result has them from the callee's `return`, a literal slot
+    //     took its own (`inlineArraySlotValue`). So every store ADOPTS;
+    //   * a consumer that does not store LENDS instead (`lentArrayOperands_`):
+    //     a read of a place is then not retained, and any other value gives
+    //     its references back at the end of the full expression (§37.6);
+    //   * the read of one slot takes a reference (§41.1's "reference out"),
+    //     so no borrow of a slot's string outlives a later store to the slot;
+    //   * a local releases its slots when its scope ends, and what a slot
+    //     store or a whole assignment displaces.
+    // The type test: `[N]string`, `[N]string?`, and `[N]T` where the active
+    // substitution makes `T` one of them.
+    bool holdsStringSlots(const sema::TypeRef* arrTy) const;
+    // `e` reads one slot of such an array.
+    bool readsStringSlot(const ast::Expr* e) const;
+    // Does the value of `e` arrive with one reference per slot (its
+    // producer's contract)? Any other value is read like a place.
+    bool carriesOwnSlots(const ast::Expr& e) const;
+    // The value `v` of `e` on its way out of `lowerExpr`.
+    llvm::Value* inlineArrayValueLeaving(const ast::Expr& e, llvm::Value* v);
+    // The operands of `e` that `e` only reads: pushed when `lowerExpr` enters
+    // `e`, dropped when it leaves. A statement that only reads its operand
+    // (a discard, a `for` source) pushes it with `LentArrayOperand`.
+    std::vector<const ast::Expr*> lentArrayOperands_;
+    void noteLentArrayOperands(const ast::Expr& e);
+    struct LentArrayOperand {
+        Emitter& em;
+        std::size_t mark;
+        LentArrayOperand(Emitter& e, const ast::Expr* operand)
+            : em(e), mark(e.lentArrayOperands_.size()) {
+            if (operand) em.lentArrayOperands_.push_back(operand);
+        }
+        LentArrayOperand(const LentArrayOperand&) = delete;
+        LentArrayOperand& operator=(const LentArrayOperand&) = delete;
+        ~LentArrayOperand() { em.lentArrayOperands_.resize(mark); }
+    };
+    // One slot's value on its way into a literal: converted to the element
+    // type (`coerceArrayElementToElementType`), with the slot's reference.
+    llvm::Value* inlineArraySlotValue(llvm::Value* v,
+                                      const sema::TypeRef* elemTy,
+                                      const ast::Expr* elemExpr);
+    // A literal's value `arr`, of type `arrTy`, once every slot is filled:
+    // a literal that is only read (an argument `lowerExpr` lent) gives its
+    // references back at the end of the full expression.
+    llvm::Value* inlineArrayLiteralLeaving(const ast::Expr* lit,
+                                           llvm::Value* arr,
+                                           const sema::TypeRef* arrTy);
+    // The reference a slot takes to the string `s` that `src` produced.
+    void takeStringSlotReference(llvm::Value* s, const ast::Expr* src);
+    void retainStringSlots(llvm::Value* arr);
+    void releaseStringSlotsAtFullExprEnd(llvm::Value* arr);
+    // Release, and null, every slot of the array stored at `addr`; false
+    // when `arrTy` is not such an array.
+    bool releaseStringSlotsAt(llvm::Value* addr, const sema::TypeRef* arrTy);
+    // The scope-end release of the inline-array local at `slot`, the one
+    // registration of it: every slot of an array of strings, or the string
+    // leaves of a record or choice element (`emitInlineArrayStringReleases`).
+    void registerInlineArrayRelease(llvm::AllocaInst* slot,
+                                    const sema::TypeRef* arrTy);
+    // A by-value parameter: its references where it is bound (`bind`), their
+    // release once the body's root scope is open (`!bind`). Also the
+    // references the cell of a captured parameter or local takes when its
+    // old holder owned none (`bind`).
+    void ownStringSlotsOf(const sema::Symbol* sym, llvm::AllocaInst* slot,
+                          bool bind);
+    // The disposer's release of the instance fields of class `ts` that are
+    // such arrays (own members; a base class releases its own).
+    void releaseStringSlotFields(const sema::TypeSymbol* ts);
+    // Does the end of the holder `place` names (at `addr`) release its slots?
+    bool placeReleasesSlots(const ast::Expr& place, llvm::Value* addr) const;
+    // `array[i] := value` once `rhs` and the slot's address are known:
+    // take the new reference, store, release the displaced one.
+    void storeStringSlot(const ast::Expr& array, llvm::Value* slotAddr,
+                         llvm::Value* rhs, const ast::Expr* valueExpr);
+    // `target := value`, before the store: release what it displaces.
+    void releaseDisplacedStringSlots(const ast::Expr& target,
+                                     llvm::Value* addr, llvm::Type* slotTy);
     //
     // `ownTypeParams` are the callable's OWN type parameters (a generic
     // method's `<T>`). A formal or a result element declared at one of them
@@ -23500,7 +23559,7 @@ private:
     // §27.5: when a `using var` local is boxed for capture its storage slot
     // changes; update any pending disposal entry so scope-end disposal loads
     // the object through the new (cell-holder) slot.
-    void rebindDisposalSlot(llvm::AllocaInst* oldSlot, llvm::AllocaInst* newSlot);
+    bool rebindDisposalSlot(llvm::AllocaInst* oldSlot, llvm::AllocaInst* newSlot);
 
     // §27.5: collect the local/parameter symbols a lambda body references
     // from the enclosing scope (its capture set). Nested lambdas contribute

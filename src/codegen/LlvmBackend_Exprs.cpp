@@ -545,25 +545,10 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     // #9543 step P0.2 (design note 5 rule 6): a full expression no scope
     // encloses opens its root cleanup scope; see RootCleanupScope.
     RootCleanupScope rootScope(*this);
-    // fix #10481 (§28.9 / §15.1, v0.361): see resultIdentityDiscardCall_
-    // and ResultIdentityDeferFrame. A full expression opens its own frame, or
-    // none; an operand inherits the open one.
-    ResultIdentityDeferFrame identityDefer;
-    ResultIdentityDeferFrame* const outerIdentityDefer =
-        resultIdentityDeferFrame_;
-    const bool opensBoundary = (fullExprDepth_ == 1 || parentFn != thisFn);
-    if (opensBoundary) {
-        identityDefer.fn = thisFn;
-        resultIdentityDeferFrame_ =
-            resultIdentityDeferOpens(e) ? &identityDefer : nullptr;
-    }
-    noteResultIdentityDeferAdmits(e);
-    ResultIdentityDeferFrame* const identityAncestry =
-        (resultIdentityDeferFrame_ && resultIdentityDeferFrame_->fn == thisFn)
-            ? resultIdentityDeferFrame_
-            : nullptr;
-    if (identityAncestry) identityAncestry->stack.push_back(&e);
-    ResultIdentityDiscardScope identityDiscard(*this, e);
+    // #9543 (§37.8, v0.375): the operands `e` only reads; see
+    // `holdsStringSlots`.
+    const std::size_t lentMark = lentArrayOperands_.size();
+    noteLentArrayOperands(e);
     noteFnAtObjectChildren(e);   // #5978: see `fnAtObject_`
     // fix #7592 (§8.5, §8.1, §12.7 *Function-typed targets*, stdlib §3.1,
     // v0.353): the `Object`-position
@@ -1064,13 +1049,16 @@ llvm::Value* Emitter::lowerExpr(const ast::Expr& e) {
     if (checkedDisposal_ && v) {
         if (!cdBenign_.count(&e) && cdExprMarkable(e)) emitCdMarkEscaped(v);
     }
-    identityDiscard.finish(v);   // fix #10481
-    if (identityAncestry) identityAncestry->stack.pop_back();
-    if (opensBoundary) resultIdentityDeferFrame_ = outerIdentityDefer;
+    lentArrayOperands_.resize(lentMark);
     --fullExprDepth_;
     fullExprFn_ = parentFn;
     if (fullExprRoot) fullExprRefOutLocals_.swap(outerRefOutLocals);
     const bool atBoundary = (fullExprDepth_ == 0 || parentFn != thisFn);
+    // #9543 (§37.8, §37.6, v0.375): the value's own references are taken
+    // BEFORE this boundary gives back what the expression's temporaries
+    // hold, so the read of a slot of a temporary array (`_ := Mk()[0]`)
+    // retains its string while the array still holds it.
+    v = inlineArrayValueLeaving(e, v);
     if (!ffiExprTemps_.empty() && atBoundary)
         flushFfiExprTemps();
     // fix #3070 / §30.5 + §28.3 (v0.249): the same K8 boundary discharges an
@@ -18046,10 +18034,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     // BOUND positions use, so the temporary is discharged identically however
     // it is reached:
     //
-    //   * a `string` / `string?` element: the slot is a bare pointer, and the
-    //     slot's own release runs (`releaseSlot` — the same one the plan
-    //     walk's leaf runs).  The GATE is `isPlusOneStringProducer` — the
-    //     classification every other consumer of a fresh string asks;
+    //   * a `string` / `string?` element: every slot took a reference of its
+    //     own when the literal was built (`inlineArraySlotValue`, #9543), and
+    //     every slot gives it back (`releaseStringSlotsAt`);
     //   * a RECORD element: the EXISTING classifier
     //     (`classifyFreshValueShapedTemp`, #9530's — the SAME predicate the
     //     DISCARD and the CONDITION positions read, so the three positions
@@ -19128,7 +19115,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             l, r, llvm::cast<llvm::ArrayType>(l->getType()), elemTy);
         // fix #11361 (§37.8 / §15.1, v0.377): the TEMPORARY literal array is
         // discarded the moment the comparison is over, so the `string` slots
-        // it OWNS (the +1 producers) are released here — after the comparison
+        // it holds are released here — after the comparison
         // has read them.
         releaseLiteralTempStrings();
         return op == "=" ? eq : builder_.CreateNot(eq);

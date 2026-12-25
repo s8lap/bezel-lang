@@ -2619,6 +2619,10 @@ void Emitter::emitOwnedFieldDisposals(const sema::TypeSymbol* ts) {
         }
     }
 
+    // #9543 (§37.8, §15.1, v0.375): and every slot of an inline-array-of-
+    // strings field (LlvmBackend_InlineArraySlots.cpp).
+    releaseStringSlotFields(ts);
+
     // #429 (closure FIELD-STORE category) / §27.5 / §28.9: release every CLOSURE
     // field / auto-property of THIS class (own members only; an inherited slot
     // is released by the base CORE disposer via emitBaseDisposeChain — so
@@ -20422,6 +20426,9 @@ void Emitter::emitChoiceStringFieldReleases(llvm::Value* choiceAddr,
 void Emitter::emitInlineArrayStringReleases(llvm::Value* arrAddr,
                                             const sema::TypeRef* arrayTy,
                                             bool admitNullableString) {
+    // #9543: an inline array of strings releases every slot it holds
+    // (LlvmBackend_InlineArraySlots.cpp).
+    if (releaseStringSlotsAt(arrAddr, arrayTy)) return;
     emitInlineArrayStringReleases_impl(arrAddr, arrayTy,
                                        admitNullableString);
 }
@@ -20446,14 +20453,9 @@ void Emitter::emitInlineArrayStringRetains(llvm::Value* arrAddr,
 // not own it).  The temporary may therefore give a reference back ONLY when
 // the LITERAL minted it:
 //
-//   * a `string` / `string?` element: a +1 PRODUCER's reference is
-//     TRANSFERRED into the slot (the materializer's store is a bare copy,
-//     and the producer's +1 has no other owner) — so the temporary owns it
-//     and gives it back here.  A BORROWED element (a local, a parameter, a
-//     field read) holds a reference its SOURCE owns: the temporary borrows
-//     it, must NOT give it back, and the source releases it at its own
-//     scope end.  The gate is `isPlusOneStringProducer` — the
-//     classification every other consumer of a fresh string asks;
+//   * a `string` / `string?` element: every slot has a reference of its own,
+//     as in any other literal (`inlineArraySlotValue`, #9543), so the
+//     temporary gives every one back; the source keeps the one it holds;
 //   * a RECORD or CHOICE element: the construction's payload is MINTED by
 //     the construction (a fresh `new` whose string arguments are +1
 //     producers; a copyable choice's fresh case) — so the temporary owns it
@@ -20466,7 +20468,7 @@ void Emitter::emitInlineArrayStringRetains(llvm::Value* arrAddr,
 // ones a DECLARED inline array's scope-end `inlineArrayStringFields`
 // release uses:
 //
-//   * a `string` slot: `releaseSlot` — the plan walk's leaf release;
+//   * a `string` slot: `releaseStringSlotsAt`, over the whole array;
 //   * a RECORD element: `emitRecordStringFieldReleases` — the record's own
 //     string storage members, plus a nested record / choice / inline-array
 //     component's (the arbitrary-depth walker);
@@ -20500,23 +20502,15 @@ void Emitter::emitInlineArrayLiteralTempDischarge(
     if (!elem) return;
     auto* aty = llvm::dyn_cast<llvm::ArrayType>(tempSlot->getAllocatedType());
     if (!aty) return;
-    // A `string` / `string?` element: the slot is a bare pointer (a nullable
-    // string's slot is a pointer too — §7.2's tagged carrier is for nullable
-    // VALUE types, and a string is a reference type).
-    const bool directString =
-        elem->kind == sema::TypeRef::Kind::Primitive &&
-        elem->primitive == sema::PrimitiveType::String;
+    // Each slot of an inline array of strings took its own reference when the
+    // literal was built.
+    if (releaseStringSlotsAt(tempSlot, arrayTy)) return;
     for (std::size_t i = 0; i < lit->elements.size(); ++i) {
         const ast::Expr* el = lit->elements[i].get();
         if (!el) continue;
         llvm::Value* slotAddr = builder_.CreateConstGEP2_64(
             aty, tempSlot, 0, i, "cmp.lit.slot");
         if (!slotAddr) continue;
-        if (directString) {
-            if (!isPlusOneStringProducer(el)) continue;
-            releaseSlot(slotAddr, RcKind::String, elem, "cmp.lit.str");
-            continue;
-        }
         // A RECORD or CHOICE element: the machinery's own classifier answers
         // the one question that decides the discharge — does this
         // construction PROVABLY OWN the runtime-managed payload it holds?

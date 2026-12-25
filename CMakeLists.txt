@@ -538,6 +538,7 @@ add_library(bezel_core STATIC
     src/codegen/LlvmBackend_OwnedValues.cpp
     src/codegen/LlvmBackend_Disposal.cpp
     src/codegen/LlvmBackend_ElementPolicy.cpp
+    src/codegen/LlvmBackend_InlineArraySlots.cpp
     src/codegen/LlvmBackend_String.cpp
     src/codegen/LlvmBackend_Layout.cpp
     src/codegen/LlvmBackend_Assign.cpp
