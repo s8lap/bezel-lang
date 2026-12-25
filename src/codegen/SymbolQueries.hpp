@@ -4,6 +4,7 @@
 // the types it writes, answer.
 
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -45,6 +46,30 @@ bool isRecordComponent(const sema::Symbol* m);
 // `abstract` is, and so is every property of an interface (§11.2). Not an
 // indexer (`Emitter::isVirtualIndexer`), and not null.
 bool isVirtualProperty(const sema::PropertySymbol* ps);
+// §9.8 "Constructor selection" (v0.377): the unique constructor of `type`
+// whose parameter list binds EXACTLY the components to be bound.
+//
+// `compNamesLower` holds the lowercased DECLARED identifiers of the
+// components to be bound (the match is by name, order-insensitive and
+// case-insensitively — §9.8; `serialized "<name>"` renames do not affect it,
+// which uses the declared identifiers). The candidates are the type's
+// non-static EXPLICIT constructors; the auto-generated primary of a record
+// declaring positional fields is not one (it has no declaration) and is
+// consulted by the CALLER when no explicit constructor matches (§9.8 step 2).
+//
+// THE ONE matcher both synthesized-`Deserialize` paths read — the record path
+// (emitRecordDeserialize) and the class path (emitClassDeserialize) — so the
+// two cannot disagree about which constructor a component set selects. The
+// sema check that reports "no constructor has parameter names matching the
+// serialized component set" (TypeResolution_Checks.cpp) reads the same rule.
+//
+// Null when no explicit constructor matches. An AMBIGUOUS match (more than
+// one) is a compile error at the conformance declaration (§9.8), reported by
+// the sema before codegen runs; the first match is returned here so the
+// lowering is never the place that decides an ambiguity.
+sema::ConstructorSymbol* selectDeserializeConstructor(
+    const sema::TypeSymbol* type,
+    const std::vector<std::string>& compNamesLower);
 
 // One constructor: by its declaration, or by its symbol when it is imported
 // and has no declaration. Both null: none found.

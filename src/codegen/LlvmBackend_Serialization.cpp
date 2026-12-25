@@ -1078,6 +1078,14 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         const sema::TypeRef* ty;
         bool isSkip = false;
         bool isOptional = false; // `serialized optional`: missing → default(T)
+        // fix #8080 (§9.8 step 2, v0.377): a RECORD COMPONENT — the
+        // members §9.8 step 2 binds ("the record's components -- the
+        // serialized components together with every `serialized skip`
+        // component"). DISTINCT from `isSkip`, which says the member carries
+        // no WIRE value: a `serialized skip` component is a component (it
+        // binds its `default(T)`), and an EXPLICIT field is neither a
+        // component nor on the wire.
+        bool isComponent = false;
         unsigned storageIdx;    // index into the struct (ExtractValue / InsertValue)
     };
     std::vector<Component> components;
@@ -1109,6 +1117,15 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         comp.declName   = std::string(sym->name);
         comp.isSkip     = !isComponent || clause.skip;
         comp.isOptional = isComponent && clause.optional;
+        // fix #8080 (§9.8 step 2, v0.377): the RECORD COMPONENT
+        // predicate — the members §9.8 step 2 binds, and the set sema's
+        // constructor-selection check (TypeResolution_Checks.cpp) matches a
+        // constructor against: an auto-property or a positional field, an
+        // EXPLICIT field never. It is NOT the wire predicate above (a
+        // `serialized skip` component is on neither wire nor bound set, but
+        // it IS a component and binds its `default(T)`; a COMBINED record's
+        // body auto-property is a component that the wire does not carry).
+        comp.isComponent = symbol_queries::isRecordComponent(sym);
         comp.wireName   = comp.isSkip ? "" : std::string(clause.wireName);
         comp.ty         = recordMemberTypeResolved(sym);
         components.push_back(std::move(comp));
@@ -1550,27 +1567,35 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
     // The pre-fix code labelled this branch as the no-explicit-ctor case
     // only and was silent on the synthesized-primary fallback; #5149 makes
     // branch (2) explicit.
+    // fix #8080 (§9.8 step 2, v0.377): the components BOUND are the
+    // record's COMPONENTS — the auto-properties and the positional fields —
+    // and NOT every storage member. The pre-fix code compared the
+    // constructor's parameter count against `components.size()`, which counts
+    // EVERY storage member (the vector is 1:1 with the record's struct), so a
+    // record with an EXPLICIT field never matched a constructor and the
+    // synthesized `Deserialize` fell through to the storage-level
+    // construction — the constructor's body never ran, and the explicit
+    // field (and every normalization the constructor performs) was lost.
+    //
+    // The bound set is the SAME set sema's constructor-selection check
+    // matches against (TypeResolution_Checks.cpp: the positional fields plus
+    // the body's auto-properties), so the check that admits a program and the
+    // lowering that constructs it read one list.
     std::unordered_map<std::string, unsigned> compByNameLower;
-    for (unsigned ci = 0; ci < components.size(); ++ci)
-        compByNameLower[toLowerAscii(components[ci].declName)] = ci;
-
-    sema::ConstructorSymbol* matchedCtor = nullptr;
-    for (Symbol* m : ts->members) {
-        auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
-        if (!cs || cs->isStatic) continue;
-        auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
-        if (!cd) continue;
-        if (cd->params.size() != components.size()) continue;
-        bool allMatch = true;
-        for (const auto& p : cd->params) {
-            if (compByNameLower.find(toLowerAscii(p.name)) ==
-                    compByNameLower.end()) {
-                allMatch = false;
-                break;
-            }
-        }
-        if (allMatch) { matchedCtor = cs; break; }
+    std::vector<std::string> boundNamesLower;
+    for (unsigned ci = 0; ci < components.size(); ++ci) {
+        if (!components[ci].isComponent) continue;
+        const std::string lower = toLowerAscii(components[ci].declName);
+        compByNameLower[lower] = ci;
+        boundNamesLower.push_back(lower);
     }
+
+    // §9.8 "Constructor selection": the ONE matcher both synthesized-
+    // `Deserialize` paths read (the class path's emitClassDeserialize reads
+    // this same helper), so the two cannot disagree about which constructor
+    // a component set selects.
+    sema::ConstructorSymbol* matchedCtor =
+        symbol_queries::selectDeserializeConstructor(ts, boundNamesLower);
 
     llvm::Value* result = nullptr;
     if (matchedCtor) {
@@ -4644,8 +4669,12 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
     // binds `M`, etc.  We normalise to lowercase for the map key so that
     // `tag` and `Tag` resolve to the same component.
     std::unordered_map<std::string, std::size_t> compByNameLower;
-    for (std::size_t ci = 0; ci < comps.size(); ++ci)
-        compByNameLower[toLowerAscii(comps[ci].declName)] = ci;
+    std::vector<std::string> boundNamesLower;
+    for (std::size_t ci = 0; ci < comps.size(); ++ci) {
+        const std::string lower = toLowerAscii(comps[ci].declName);
+        compByNameLower[lower] = ci;
+        boundNamesLower.push_back(lower);
+    }
 
     // §9.8 / #2325: the class's PRIMARY constructor (§11.1) is itself a
     // match candidate — see the parallel sema check
@@ -4770,27 +4799,14 @@ llvm::Value* Emitter::emitClassDeserialize(const TypeSymbol* ts,
 
     sema::ConstructorSymbol* matchedCtor = nullptr;
     if (!primaryCtorUsed) {
-        for (Symbol* m : ts->members) {
-            auto* cs = dynamic_cast<sema::ConstructorSymbol*>(m);
-            if (!cs || cs->isStatic) continue;
-            auto* cd = dynamic_cast<const ast::ConstructorDecl*>(cs->decl);
-            if (!cd) continue;
-            // Match: param count == component count AND every param name
-            // (lowered) maps to a distinct component (bijection).
-            if (cd->params.size() != comps.size()) continue;
-            bool allMatch = true;
-            for (const auto& p : cd->params) {
-                if (compByNameLower.find(toLowerAscii(p.name)) ==
-                        compByNameLower.end()) {
-                    allMatch = false;
-                    break;
-                }
-            }
-            if (allMatch) {
-                matchedCtor = cs;
-                break;
-            }
-        }
+        // fix #8080 (§9.8 "Constructor selection", v0.377): the ONE
+        // matcher both synthesized-`Deserialize` paths read — the record
+        // path's emitRecordDeserialize reads this same helper, so the two
+        // cannot disagree about which constructor a component set selects.
+        // Match: param count == component count AND every param name
+        // (lowered) maps to a distinct component (bijection).
+        matchedCtor = symbol_queries::selectDeserializeConstructor(
+            ts, boundNamesLower);
     }
 
     if (matchedCtor) {
