@@ -7746,6 +7746,14 @@ private:
     // that position — identity, widening and the value-based constant
     // narrowing alike.
     void checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce);
+    // fix #11466 (stdlib §6.7, §22.5, §22.6, v0.377): the ARITY of a `Task`
+    // static factory. The declared forms are read out of the ONE built-in
+    // parameter table (`kBuiltinParams`, the rows fix #11466 transcribed from
+    // stdlib §6.7's class block) at EVERY arity, and the call's argument
+    // count is matched against each form's arity range; a count no declared
+    // form takes is a compile error, refused with the SHARED §22.5 binder's
+    // own sentence — the one a USER method call draws for the same mistake.
+    void checkBuiltinTaskCallArity(const ast::CallExpr& ce);
     // Is the argument at `p` admissible at a parameter whose DECLARED type
     // is `kind`? `std::nullopt` means "this position is not the admission
     // question" (an untyped argument, a discard, or a `ref`/`out` slot).

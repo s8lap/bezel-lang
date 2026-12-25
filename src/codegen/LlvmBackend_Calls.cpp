@@ -22948,12 +22948,34 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
     // interrupt is a deferred refinement (future increment).
     if (cls == "Task") {
         if (m == "Delay" && !call.args.empty() && call.args[0].value) {
-            llvm::Value* arg = lowerExpr(*call.args[0].value);
+            // fix #11466 (stdlib §6.7, §22.5, v0.377): the §22.5 BINDING of
+            // the member's arguments — the SOURCE argument index each
+            // PARAMETER takes. stdlib §6.7 declares `Delay(milliseconds: int,
+            // token: CancellationToken := CancellationToken.None)`, and
+            // §22.5 says "Named arguments may appear in any order after
+            // positional arguments", so `Task.Delay(token := t, milliseconds
+            // := 5)` binds the `milliseconds` parameter to the SECOND
+            // argument and the `token` parameter to the first. The arm reads
+            // the parameter's SOURCE argument instead of the argument at the
+            // parameter's own position. The published binding is the IDENTITY
+            // for a positional or an in-order call, so the reads below are
+            // byte for byte the ones they always were.
+            const auto* dbnd = ctx_.builtinCallBinding(call);
+            const std::size_t dMs =
+                builtinParamSourceArg(dbnd, 0, call.args.size());
+            const std::size_t dTok =
+                builtinParamSourceArg(dbnd, 1, call.args.size());
+            if (dMs >= call.args.size() || !call.args[dMs].value) return nullptr;
+            // §22.5: the arguments are evaluated in textual order.
+            const bool hasTok = dTok < call.args.size() && call.args[dTok].value;
+            llvm::Value* tokArg = nullptr;
+            if (hasTok && dTok < dMs) tokArg = lowerExpr(*call.args[dTok].value);
+            llvm::Value* arg = lowerExpr(*call.args[dMs].value);
             if (!arg) return nullptr;
             // Determine ms. An `int` (i32) arg is milliseconds directly; a
             // TimeSpan arg is an i64 tick count (100-ns units) → ms = ticks/10000.
             llvm::Value* ms = nullptr;
-            auto* argTy = ctx_.exprType(*call.args[0].value);
+            auto* argTy = ctx_.exprType(*call.args[dMs].value);
             bool isTimeSpan = argTy && argTy->kind == sema::TypeRef::Kind::Named &&
                               builtinTypeName(argTy) == "TimeSpan";
             if (isTimeSpan) {
@@ -22970,8 +22992,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // If a second argument is provided and it is a CancellationToken
             // (not None — the None sentinel is a null pointer and disables
             // cancellation checks), dispatch to bz_task_delay_cancelable.
-            if (call.args.size() >= 2 && call.args[1].value) {
-                llvm::Value* tokArg = lowerExpr(*call.args[1].value);
+            if (hasTok) {
+                if (dTok > dMs) tokArg = lowerExpr(*call.args[dTok].value);
                 if (tokArg) {
                     // Retrieve the OperationCanceledException vtable for the
                     // runtime to construct the OCE object if cancelled.

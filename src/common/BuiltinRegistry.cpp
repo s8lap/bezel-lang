@@ -801,7 +801,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 502> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 501> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -1986,63 +1986,95 @@ constexpr std::array<BuiltinParamRow, 502> kBuiltinParams = {{
     {"BitConverter", "Int32BitsToFloat", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Int32BitsToFloat(value: int): float"},
     {"BitConverter", "DoubleToInt64Bits", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTDouble, 0, 0, 0, 0, 0, 0, 0}, "DoubleToInt64Bits(value: double): long"},
     {"BitConverter", "Int64BitsToDouble", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTLong, 0, 0, 0, 0, 0, 0, 0}, "Int64BitsToDouble(value: long): double"},
-    {"Task", "Delay", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int): Task"},
-    {"Task", "Delay", 2, 2, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int, token: CancellationToken): Task"},
-    // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): the REST of the
-    // `Task` family's declared parameter types — the members #7200's rows
-    // did not reach.
+    // fix #11466 (stdlib §6.7, §22.5, §22.6, v0.377): the `Task` static
+    // helpers' DECLARED FORMS, transcribed from stdlib §6.7's own class
+    // block. Before this, the table carried only `Task.Delay`, with NO
+    // parameter NAMES, so:
     //
-    // THE DEFECT, MEASURED on this lane's base (`73022ecbf`, spec v0.377),
-    // `build/bezelc` rebuilt at that tip:
+    //   * the ARITY of every other `Task` factory was unchecked — a call
+    //     with MORE arguments than the declaration has was ACCEPTED, the
+    //     surplus argument taken and discarded (`Task.FromCancelled<int>(5)`
+    //     against stdlib §6.7's `FromCancelled<T>(): Task<T>`, which declares
+    //     NO parameter at all — issue #11466); and
+    //   * the §22.5 NAME surface was absent, so a named argument on a `Task`
+    //     factory was neither matched nor rejected and the argument bound
+    //     POSITIONALLY — `Task.Delay(token := t, milliseconds := 5)` bound
+    //     the TOKEN to `milliseconds` and was falsely refused by the §5.1
+    //     gate, while `Task.Delay(milliseconds := 5)` was accepted by
+    //     accident and `Task.Delay(bogus := 5)` was accepted too.
     //
-    //   var i: int := 5;  var t := Task.WhenAll(i);
-    //     -> the COMPILER ABORTED: "Call parameter type does not match
-    //        function signature! … bezelc: codegen error: IR verification
-    //        failed (malformed IR emitted)". The call was emitted with an
-    //        `i32` where the runtime function wants a pointer.
-    //   var i: int := 5;  var t := Task.WhenAny(i);   -> the same abort.
-    //   var i: int := 5;  var t := Task.WhenEach(i);   -> the same abort.
-    //   var t := Task.FromException(5);                 -> the same abort.
-    //   var i: int := 5;  Task.FireAndForget(i);       -> the same abort.
+    // THE ROWS. One row per DECLARED FORM, each carrying that form's
+    // §22.5 parameter NAMES, its arity range and (where the table's
+    // vocabulary can express it) its §5.1 parameter TYPE. The declared
+    // forms, from stdlib §6.7's class block and its `WhenEach` subsection:
     //
-    // Every one of those is a program the standard library's document does
-    // not define, and §5.1 decides each of them: the `Task` family's
-    // declared parameter types are `Array<Task>` / `Array<Task<T>>` /
-    // `OwningArray<...>`, an `Exception` and a `Task`-family value
-    // (`FireAndForget`), and an `int` is none of them: §5.1's table lists
-    // no row from an integer to any of them, and no reference conversion
-    // reaches them either. (The task family's declared parameter types are
-    // the standard library document's own list.)
+    //   FromResult<T>(value: T): Task<T>                     — 1 parameter
+    //   FromOwnedResult<T>(owned value: T): OwningTask<T>     — 1 parameter
+    //   FromException<T>(owned exception: Exception): Task<T> — 1 parameter
+    //   FromException(owned exception: Exception): Task       — 1 parameter
+    //   FromCancelled<T>(): Task<T>                           — NO parameter
+    //   FromCancelled(): Task                                 — NO parameter
+    //   Delay(milliseconds: int, token: CancellationToken := CancellationToken.None): Task
+    //   Delay(duration: TimeSpan, token: CancellationToken := CancellationToken.None): Task
+    //                                                          — 2, one defaulted
+    //   WhenAll(tasks: Array<Task>): Task                    — 1 parameter
+    //   WhenAll<T>(tasks: Array<Task<T>>): Task<Array<T>>    — 1 parameter
+    //   WhenAll<T>(owned tasks: OwningArray<OwningTask<T>>): OwningTask<OwningArray<T>>
+    //   WhenAll(owned tasks: OwningArray<Task>): Task        — 1 parameter
+    //   WhenAll<T>(owned tasks: OwningArray<Task<T>>): Task<Array<T>>
+    //   WhenAny(tasks: Array<Task>): Task<int>               — 1 parameter
+    //   FireAndForget(owned task: Task)                      — 1 parameter
+    //   WhenEach(tasks: Array<Task>): IAsyncEnumerable<Task>           (§6.7)
+    //   WhenEach<T>(tasks: Array<Task<T>>): IAsyncEnumerable<Task<T>>   (§6.7)
+    //   WhenEach<T>(owned tasks: OwningArray<OwningTask<T>>): IOwningAsyncEnumerable<OwningTask<T>>
     //
-    // THE ROWS. One row per DECLARED FORM (stdlib §6.7's own list), each
-    // carrying the declared type of its single parameter in the table's own
-    // §5.1 vocabulary. The `WhenAll` family declares FIVE forms with
-    // DIFFERENT parameter types, so the §5.1 gate admits an argument at
-    // that position when ANY of the forms admits it (§22.6's overload
-    // selection) — a gate that read only the first form would refuse the
-    // legal `Array<Task<int>>` argument at the generic form.
+    // WHERE THE FORMS SHARE A SHAPE, ONE ROW CARRIES THEM: `FromResult`,
+    // `FromException`, `FromCancelled`, `WhenAll`, `WhenAny`, `WhenEach` and
+    // `FireAndForget` declare overloads that differ in their type ARGUMENT
+    // and their parameter TYPE but agree on their PARAMETER COUNT and their
+    // PARAMETER NAME (`tasks`, `value`, `exception`, `task`), and the
+    // §22.5 surface of one overload is the surface of the other — so one row
+    // per MEMBER is the whole surface, and the §22.6 overload choice (which
+    // overload the argument's TYPE selects) is not this table's question.
     //
-    // THE PARAMETER NAMES ARE EMPTY on purpose, exactly as #7200's rows
-    // are: `builtinParamNameCandidates` skips a row that carries no §22.5
-    // name, so these rows add NO named-argument surface.
+    // `Delay` is the ONE member whose two declared forms disagree on the
+    // first parameter's NAME (`milliseconds` on the `int` form, `duration` on
+    // the `TimeSpan` form), so it carries a row per form. The `TimeSpan`
+    // form's row carries NO type opinion: the table's vocabulary has no
+    // `TimeSpan` bit, and the §5.1 gate admits a `TimeSpan` argument at that
+    // position by the OVERLOAD it selects (§22.6) — the rule the `int` form's
+    // row already carried before this fix.
     //
-    // `Task.FromResult<T>(value: T)` and `Task.FromOwnedResult<T>(owned
-    // value: T)` declare a BARE TYPE PARAMETER, which §14.5 phase 1 binds
-    // to the argument's own type — so those positions carry NO type opinion
-    // (`kBPTAny`) and no row is transcribed for them. `Task.FromCancelled`
-    // declares no parameter at all.
-    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll(tasks: Array<Task>): Task"},
-    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll<T>(tasks: Array<Task<T>>): Task<Array<T>>"},
-    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll<T>(owned tasks: OwningArray<OwningTask<T>>): OwningTask<OwningArray<T>>"},
-    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll(owned tasks: OwningArray<Task>): Task"},
-    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll<T>(owned tasks: OwningArray<Task<T>>): Task<Array<T>>"},
-    {"Task", "WhenAny", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAny(tasks: Array<Task>): Task<int>"},
-    {"Task", "WhenEach", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach(tasks: Array<Task>): IAsyncEnumerable<Task>"},
-    {"Task", "WhenEach", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach<T>(tasks: Array<Task<T>>): IAsyncEnumerable<Task<T>>"},
-    {"Task", "WhenEach", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach<T>(owned tasks: OwningArray<OwningTask<T>>): IAsyncEnumerable<OwningTask<T>>"},
-    {"Task", "FromException", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTException, 0, 0, 0, 0, 0, 0, 0}, "FromException(owned exception: Exception): Task"},
-    {"Task", "FromException", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTException, 0, 0, 0, 0, 0, 0, 0}, "FromException<T>(owned exception: Exception): Task<T>"},
-    {"Task", "FireAndForget", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskFamily, 0, 0, 0, 0, 0, 0, 0}, "FireAndForget(owned task: Task)"},
+    // THE ARITY RANGE. stdlib §1's "Optional trailing argument" rule: an
+    // optional trailing parameter is ONE signature carrying a `:=` default,
+    // not an overload pair. So `Delay`'s rows carry `required` = 1 and
+    // `total` = 2, and the ONE-argument row (which carries the §7.3
+    // nullability opinion for that count, the `int` overload's own) keeps
+    // the count-1 shape the table has always carried.
+    //
+    // `WhenAllOwned` / `WhenEachOwned` are the compiler's OLD spellings for
+    // the owning forms stdlib §6.7 merged into `WhenAll` / `WhenEach` (the
+    // current stdlib declares no `WhenAllOwned`); the compiler still lowers
+    // them, so their arity is checked here too rather than left unchecked.
+    // The divergence is reported to the coordinator.
+    //
+    // The `kinds` column (§5.1; fix #11406, #7200) says what the declared
+    // forms of a member have in common: an array of the task family, an
+    // `Exception`, a task. A type parameter (`FromResult`) binds to the
+    // argument's own type (§14.5), so those rows have no opinion.
+    {"Task", "Delay", 1, 1, 0x01, {"milliseconds", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int): Task"},
+    {"Task", "Delay", 2, 1, 0x01, {"milliseconds", "token", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int, token: CancellationToken := CancellationToken.None): Task"},
+    {"Task", "Delay", 2, 1, 0x01, {"duration", "token", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "Delay(duration: TimeSpan, token: CancellationToken := CancellationToken.None): Task"},
+    {"Task", "FromResult", 1, 1, 0x00, {"value", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "FromResult<T>(value: T): Task<T>"},
+    {"Task", "FromOwnedResult", 1, 1, 0x00, {"value", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "FromOwnedResult<T>(owned value: T): OwningTask<T>"},
+    {"Task", "FromException", 1, 1, 0x01, {"exception", "", "", "", "", "", "", ""}, {kBPTException, 0, 0, 0, 0, 0, 0, 0}, "FromException<T>(owned exception: Exception): Task<T>"},
+    {"Task", "FromCancelled", 0, 0, 0x00, {"", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "FromCancelled<T>(): Task<T>"},
+    {"Task", "WhenAll", 1, 1, 0x01, {"tasks", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll(tasks: Array<Task>): Task"},
+    {"Task", "WhenAny", 1, 1, 0x01, {"tasks", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAny(tasks: Array<Task>): Task<int>"},
+    {"Task", "FireAndForget", 1, 1, 0x01, {"task", "", "", "", "", "", "", ""}, {kBPTTaskFamily, 0, 0, 0, 0, 0, 0, 0}, "FireAndForget(owned task: Task)"},
+    {"Task", "WhenEach", 1, 1, 0x01, {"tasks", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach(tasks: Array<Task>): IAsyncEnumerable<Task>"},
+    {"Task", "WhenAllOwned", 1, 1, 0x00, {"tasks", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "WhenAllOwned<T>(owned tasks: OwningArray<OwningTask<T>>): OwningTask<OwningArray<T>>"},
+    {"Task", "WhenEachOwned", 1, 1, 0x00, {"tasks", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "WhenEachOwned<T>(owned tasks: OwningArray<OwningTask<T>>): IOwningAsyncEnumerable<OwningTask<T>>"},
 }};
 
 

@@ -34456,6 +34456,15 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
     // type is known", and stdlib §2.2 / §2.3 declare it.
     checkBuiltinMathConvertCallArgs(ce);
 
+    // fix #11466 (stdlib §6.7, §22.5, §22.6, v0.377): the ARITY of a `Task`
+    // static factory. It runs BEFORE the §22.5 named-argument binder below,
+    // because the ARITY is the FIRST question (§22.6's first stage) and
+    // because a call at a count the standard library declares no form for
+    // has no parameter to name — so the binder's own "named arguments are
+    // not supported on this built-in member" limitation must not be drawn
+    // over the arity refusal.
+    checkBuiltinTaskCallArity(ce);
+
     // §22.5 (v0.283, #3398): the BINDING twin of the three per-argument
     // builtin checks around it. Those answer "is this argument's TYPE
     // admissible"; none of them asks which PARAMETER an argument binds to,
@@ -42494,12 +42503,31 @@ void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
     //
     // The refusal still names ONE declared type — the first form's own
     // opinion at that position — so the message reads like the house one.
+    //
+    // fix #11466 (stdlib §6.7, §22.5, v0.377): the SOURCE ARGUMENT of each
+    // parameter. §22.5: "a named argument binds the parameter it NAMES" — so
+    // the argument at the parameter's own INDEX is not the argument that
+    // parameter receives when the call carries a named argument. The §22.5
+    // binding (published by `checkBuiltinNamedArgs`, which runs earlier in
+    // `typeCall`) is read here; it is null for a positional call, and the
+    // parameter's own index IS its source argument then.
+    const std::vector<int>* bnd = ctx_.builtinCallBinding(ce);
     std::size_t maxPos = 0;
     for (const auto& f : forms)
         if (f.total > maxPos) maxPos = f.total;
     for (std::size_t p = 0; p < maxPos; ++p) {
         if (p >= ce.args.size()) break;
-        const ast::CallArgument& arg = ce.args[p];
+        // The SOURCE argument index of this parameter, or -1 when the
+        // parameter is unbound (its default is taken).
+        std::size_t src = p;
+        if (bnd) {
+            if (p >= bnd->size()) continue;
+            const int ai = (*bnd)[p];
+            if (ai < 0) continue;  // unbound: the default is taken
+            src = static_cast<std::size_t>(ai);
+            if (src >= ce.args.size()) continue;
+        }
+        const ast::CallArgument& arg = ce.args[src];
         if (!arg.value || arg.isDiscard) continue;
         // §22.3: a `ref`/`out`/`owned`/`scoped` modifier aliases or transfers
         // the caller's slot under its own rule.
@@ -42553,6 +42581,149 @@ void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
                 builtinParamTypeSpelling(kinds) + " (\xC2\xA7""5.1) (#7200)");
         return;
     }
+}
+
+// fix #11466 (stdlib §6.7, §22.5, §22.6, v0.377): the ARITY of a `Task`
+// static factory — the DEFECT, the fix, and what it does NOT change.
+//
+// THE DEFECT, MEASURED (base 51cdea943, `build/bezelc`):
+//
+//   var t := Task.FromCancelled<int>(5);
+//     -> COMPILED, exit 0, printed "ok"
+//
+// stdlib §6.7 (v0.377) declares `public static method FromCancelled<T>():
+// Task<T>;` — a factory with NO parameter — and the same section's note
+// spells the intended spelling out: "`Task<int>` is wanted write
+// `FromException<int>(ex)` or `FromCancelled<int>()`." The surplus argument
+// was taken and DISCARDED, and the program ran.
+//
+// WHY NO GATE REFUSED IT. A built-in member has no MethodSymbol, so
+// `checkCallArity` — the §22.5 binder every user call goes through — never
+// ran for it, and the ONE built-in parameter table (`common::kBuiltinParams`)
+// carried NO row for `FromCancelled` at all: its `Task` rows were `Delay`
+// alone, with NO parameter NAMES. `checkBuiltinStaticDeclaredParams` (#7200)
+// asks the §5.1 question at each position of a DECLARED form and STANDS DOWN
+// when the table declares no form at that argument count
+// (`common::builtinParamForms(head, member, ce.args.size())` is empty) — so
+// an argument count the standard library does not declare was not a question
+// anyone asked.
+//
+// THE FIX. The declared forms of stdlib §6.7's `Task` class block are
+// transcribed into the ONE built-in parameter table (fix #11466's rows), so
+// the arity question has an answer to read, and THIS gate asks it: the
+// forms are read at `kBuiltinAnyArity` (the arity question is not the
+// exact-arity question), each form's arity RANGE is computed the way
+// `builtinFormMinArity` computes it (an `out` slot is an argument and
+// carries no default, so it widens the minimum), and the call's argument
+// count is matched against them.
+//
+// THE REFUSAL is the SHARED §22.5 BINDER's own sentence — the one a USER
+// method call draws for the same mistake — because the binder is what the
+// user path binds with:
+//
+//   Task.FromCancelled<int>(5)   -> "call to built-in `Task.FromCancelled`
+//                                   supplies 1 argument(s) but the parameter
+//                                   list has 0 (§22.5)"
+//   Task.FromResult<int>()      -> "call to built-in `Task.FromResult`:
+//                                   required parameter `value` is not supplied
+//                                   (§22.5)"
+//
+// which are byte for byte the sentences `M(x)` / `M()` draw at a user
+// method — §22.5's own rule ("Each supplied argument binds exactly one
+// parameter and each parameter is bound by at most one supplied argument")
+// and §22.6's ("with no applicable candidate at all, the no-candidate
+// error").
+//
+// WHAT IT DOES NOT CHANGE. A call whose argument count a declared form
+// admits is untouched — the OPTIONAL trailing parameter included (stdlib
+// §1's rule: `Task.Delay(milliseconds: int, token: CancellationToken :=
+// CancellationToken.None)` is ONE signature, so `Task.Delay(5)` is legal and
+// stays legal). A member the standard library does not declare as a `Task`
+// factory is untouched too: the gate reads the DECLARED forms and stands
+// down when there are none, so a name the compiler still lowers (the old
+// `WhenAllOwned` / `WhenEachOwned` spellings) keeps its own behaviour.
+//
+// THE HEAD is identified by its RESOLVED SYMBOL, never by its spelling: the
+// bare `Task`, the generic `Task<int>` and the module-qualified
+// `System.Threading.Task` are the one head (§2.7 rule 2: a qualified name
+// denotes the same entity), and a USER class named `Task` carries a
+// declaration and is checked by the ordinary user-method machinery — the
+// same discriminator `checkBuiltinStaticDeclaredParams` uses.
+void ExprTC::checkBuiltinTaskCallArity(const ast::CallExpr& ce) {
+    auto [tgt, member] = builtinInstanceCallee(ce.callee.get());
+    if (!tgt || member.empty()) return;
+    // THE HEAD: the built-in `Task` class — by its RESOLVED SYMBOL, so the
+    // bare, the generic (`Task<int>`) and the module-qualified
+    // (`System.Threading.Task`) spellings are all the one head, and a USER
+    // class named `Task` (which carries a declaration) is not.
+    const TypeSymbol* ts =
+        dynamic_cast<TypeSymbol*>(ctx_.exprSymbol(*tgt));
+    if (!ts) {
+        // a generic instantiation (`Task<int>`): the receiver's TYPE carries
+        // the class symbol.
+        const TypeRef* rt = ctx_.exprType(*tgt);
+        if (!rt || rt->kind != TypeRef::Kind::Named) return;
+        ts = rt->declaration;
+    }
+    if (!ts) return;
+    if (ts->decl != nullptr || !ts->moduleName.empty()) return;  // a USER type
+    if (ts != ctx_.builtinClassSym("Task")) return;
+    // ONE diagnostic per call: a check that already spoke about THIS call
+    // has the first word (the §7.3 nullability gate, the §5.1 gates and the
+    // §22.5 binder all report at a location inside this call's span).
+    for (const auto& d : ctx_.diagnostics().diagnostics()) {
+        if (d.severity != Severity::Error) continue;
+        if (d.location.line != ce.span.begin.line) continue;
+        if (d.location.offset < ce.span.begin.offset) continue;
+        if (d.location.offset > ce.span.end.offset) continue;
+        return;
+    }
+    // THE DECLARED FORMS of this factory, at EVERY arity: the arity
+    // question is not the exact-arity question (§22.6's first stage), so the
+    // forms are read at `kBuiltinAnyArity`.
+    const std::vector<common::BuiltinParamForm> forms =
+        common::builtinParamForms("Task", member, common::kBuiltinAnyArity);
+    if (forms.empty()) return;  // not a declared factory: today's behaviour
+    const std::size_t n = ce.args.size();
+    // THE ARITY: does a declared form admit this argument count?
+    const common::BuiltinParamForm* widest = nullptr;    // the most
+                                                            // parameters
+    const common::BuiltinParamForm* narrowest = nullptr;  // the fewest
+                                                            // required
+    bool admitted = false;
+    for (const auto& f : forms) {
+        const std::size_t lo = builtinFormMinArity(f);
+        if (lo <= n && n <= f.total) {
+            admitted = true;
+            break;
+        }
+        if (!widest || f.total > widest->total) widest = &f;
+        if (!narrowest || lo < builtinFormMinArity(*narrowest)) narrowest = &f;
+        else if (lo == builtinFormMinArity(*narrowest)) {
+            // Two forms demand the same minimum: prefer the one whose §22.5
+            // name surface NAMES the parameter the refusal names, so the
+            // message says `milliseconds` and not an empty name.
+            auto names = [](const common::BuiltinParamForm* g) {
+                return !g->names.empty() && !g->names[0].empty();
+            };
+            if (names(&f) && !names(narrowest)) narrowest = &f;
+        }
+    }
+    if (admitted) return;
+    // THE FORM TO REPORT AGAINST: over-supply is reported against the widest
+    // declared form ("supplies N argument(s) but the parameter list has M"),
+    // under-supply against the narrowest ("required parameter `p` is not
+    // supplied") — the two shapes the shared binder produces.
+    const common::BuiltinParamForm* pick =
+        (widest && n > widest->total) ? widest : narrowest;
+    if (!pick) return;
+    // THE SHARED §22.5 BINDER, with reporting ON: the sentence is the one a
+    // USER method call draws for the same mistake, byte for byte.
+    bindArgsToParams(
+        sema::FormalsView::ofNames(pick->names, pick->required), ce.args,
+        ce.span.begin,
+        "call to built-in `Task." + std::string(member) + "`",
+        /*emit=*/true);
 }
 
 // fix #3424 / #3425 (§22.5 "Optional parameters and named arguments",
@@ -42672,6 +42843,30 @@ void ExprTC::checkBuiltinNamedArgs(const ast::CallExpr& ce, Symbol* calleeSym) {
     std::string_view head =
         builtinCallHeadHonouringArgNames(ctx_, ce, &honoured);
     if (!honoured) return;
+
+    // ONE diagnostic per call — for the `Task` head ONLY (fix #11466, stdlib
+    // §6.7, §22.5, v0.377). The `Task` ARITY gate runs immediately above
+    // and refuses a call at an argument count the standard library declares
+    // no form for; such a call has NO parameter to name, so this binder's
+    // LIMITATION-1 sentence — "named arguments are not supported on this
+    // built-in member — the compiler carries no parameter names for it at N
+    // argument(s)" — would be a SECOND diagnostic on the same call, and a
+    // FALSE one (the table DOES carry the names, at the declared arities).
+    //
+    // The suppression is scoped to the `Task` head on purpose: the sentence
+    // is the binder's own answer for a head whose names the table does not
+    // carry, and every OTHER head keeps it. (`Math.DivRem(a := 17, b := 5)`
+    // — #8023's row — is refused by the §22.6 no-candidate gate AND carries
+    // this sentence; both are reported, as they were before.)
+    if (head == "Task") {
+        for (const auto& d : ctx_.diagnostics().diagnostics()) {
+            if (d.severity != Severity::Error) continue;
+            if (d.location.line != ce.span.begin.line) continue;
+            if (d.location.offset < ce.span.begin.offset) continue;
+            if (d.location.offset > ce.span.end.offset) continue;
+            return;
+        }
+    }
 
     // fix #6882 (§22.5, §22.6, stdlib §2.1, v0.377): where the CONSOLE arm
     // has refused the NUMBER OF ARGUMENTS, this binder stands down.
