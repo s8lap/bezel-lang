@@ -35551,6 +35551,34 @@ void Emitter::collectBoxStorageFields() {
     // The map is keyed by the SYMBOL (not by a void*) so that the initializer
     // phase can reach the declaration through the same entry.
     std::unordered_map<const sema::Symbol*, bool> ok;
+    // fix #11468 (§22.10 / §37.8 / §8.6, v0.377): a CLASS's primary-
+    // constructor PARAMETER is a storage member whose occupant is supplied by
+    // the CALLER — the constructor argument §22.8 step 0 stores into it. That
+    // store is IMPLICIT: it is not an AssignmentStmt, and a positional
+    // parameter carries no FieldDecl initializer, so the join below (over the
+    // module's visible stores plus the field's own initializer) could not see
+    // it and was VACUOUS for such a field — the field came out of PHASE 1
+    // "box only" and the generated Dispose() released the slot with
+    // `bz_box_release` although the slot holds whatever the caller passed: a
+    // `string` (a SEGV — the release writes the box refcount into the
+    // string's own length word), a class instance (a fatal refcount
+    // over-release), a boxed value, or null.
+    //
+    // §37.8 names the discipline for a location declared `Object` or an
+    // interface type: "a location declared `Object` or an interface type
+    // cannot tell a box from a class instance statically, so an
+    // implementation that counts references tests the occupant at run time
+    // at each store into and release of such a location". The dynamic box
+    // discipline (`emitObjectSlotBoxOp`, #8215) IS that test, and it leaves
+    // every non-box occupant alone — a mis-classification is a leak, never a
+    // release of a non-box.
+    //
+    // The set below names those fields; PHASE 5 gives them the dynamic
+    // discipline instead of the box-only one. The DECLARED field's twin
+    // (`public V: Object;` written by a body store) already reaches the same
+    // verdict through the join: an `Object`-typed source is not a boxable
+    // value type, so the join excludes it and the dynamic arm takes over.
+    std::unordered_set<const sema::Symbol*> primaryCtorParamFields;
     for (auto& sym : ctx_.symbols()) {
         auto* ts = dynamic_cast<const sema::TypeSymbol*>(sym.get());
         if (!ts || ts->kind != ast::TypeDeclKind::Class) continue;
@@ -35561,6 +35589,13 @@ void Emitter::collectBoxStorageFields() {
             const sema::TypeRef* ft = recordMemberType(m);
             if (!ft || !isObjectOrInterfaceTarget(ft)) continue;
             ok[m] = true;   // "box only" until a store says otherwise
+            // fix #11468: a class's positional parameter is a primary-
+            // constructor parameter (§22.10) — the caller supplies its
+            // occupant. A RECORD's positional field is not one (its value is
+            // the record's own storage, §9.1), and this loop only walks
+            // classes.
+            if (auto* fs = dynamic_cast<const sema::FieldSymbol*>(m))
+                if (fs->posParam) primaryCtorParamFields.insert(m);
         }
     }
     if (ok.empty()) {
@@ -35959,6 +35994,22 @@ void Emitter::collectBoxStorageFields() {
 
     // PHASE 5 — add the fields that survived as box-only to boxStorageFields_.
     for (auto& [m, isOk] : ok) {
+        // fix #11468 (§22.10 / §37.8 / §8.6, v0.377): a primary-constructor
+        // parameter is NEVER box-only. Its occupant is the CALLER's argument
+        // (§22.8 step 0), so the join above cannot classify it: the slot may
+        // hold a `string`, a class instance, a boxed value, a function value
+        // or null, and the release must tell them apart at run time (§37.8's
+        // implementation note). The dynamic discipline is that test, and it
+        // leaves every non-box occupant alone.
+        //
+        // The balance is the base's own: the box a caller passes is the
+        // caller's +1 (the escape analysis keeps the caller's local from
+        // releasing it — the constructor argument ESCAPES), so the dynamic
+        // release drops that one +1 exactly as the box-only release did. A
+        // non-box occupant is left alone, which is the fix: the base handed a
+        // class instance and a string to `bz_box_release` (a fatal
+        // over-release and a SEGV respectively).
+        const bool isPrimaryCtorParam = primaryCtorParamFields.count(m) != 0;
         // fix #8438 (§28.9 / §8.6, v0.357): a field an IMPORTER can write is
         // not box-ONLY when the dynamic discipline is available for it. The
         // join above is over this module's writes; an importing module's
@@ -35969,7 +36020,7 @@ void Emitter::collectBoxStorageFields() {
         // is blocked for keeps the classification it had.
         const bool extDyn =
             isOk && !dynBlocked[m] && isExternallyWritableBoxField(m);
-        if (isOk && !extDyn)
+        if (isOk && !extDyn && !isPrimaryCtorParam)
             boxStorageFields_.insert(static_cast<const void*>(m));
         // fix #8215 (§28.9 / §8.6, v0.357): a field the box-only join
         // excluded that nevertheless holds boxes (some store or the
@@ -35977,7 +36028,13 @@ void Emitter::collectBoxStorageFields() {
         // (dynBoxStorageFields_), provided every one of its writes is one the
         // store sites handle. Before this the field's boxes were never
         // released: every Holder leaked its last box.
-        else if ((sawBox[m] || extDyn) && !dynBlocked[m])
+        //
+        // fix #11468: a primary-constructor parameter joins that arm even
+        // when the join above saw no store at all — its store is the
+        // constructor argument, which the join cannot see. The two
+        // disciplines are disjoint (a box is not a function value), so a
+        // field that is in both sets releases exactly the occupant it holds.
+        else if ((sawBox[m] || extDyn || isPrimaryCtorParam) && !dynBlocked[m])
             dynBoxStorageFields_.insert(static_cast<const void*>(m));
         // fix #9061 (§28.9 / §8.1, v0.359): a field a function value can
         // reach gets the dynamic function-value discipline, provided every
