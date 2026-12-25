@@ -11,6 +11,7 @@
 #include "codegen/TypeInstantiator.hpp"
 #include "codegen/WitnessResolver.hpp"
 #include "codegen/LlvmBackend_ExtHeadThis.hpp"  // fix #10151: the ONE `this`-in-extension-body receiver type (§26.4 positional head binding)
+#include "codegen/InlineGenericFrames.hpp"  // fix #11451: the inline route's frames — the re-entrancy guard of a recursive generic method (§14.1 / §22.2)
 #include "codegen/LlvmBackend_Console.hpp"  // fix #9213: the ONE built-in `Console.ReadLine()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_CallBoundedDecl.hpp"  // fix #9150 / #9151: the ONE §28.14 call-bounded declaration proof (no-body + imported callee)
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
@@ -33827,6 +33828,32 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     if (emitted) *emitted = false;
     CallableInfo ci;
     if (!callableInfo(ms, ci)) return nullptr;
+    // fix #11451 (§14.1 / §22.2, v0.377): the RE-ENTRANCY guard. A method
+    // whose body is ALREADY being inlined (see `inlineGenericFrames`) must
+    // not be inlined again: the inline route expands the callee's body at
+    // the call site, so a generic method that calls ITSELF — directly, or
+    // through a cycle of generic methods — expands forever and the compiler
+    // dies of a stack overflow (SIGSEGV) with no diagnostic at all.
+    //
+    // The re-entrant call takes the MONOMORPHISATION route instead
+    // (`emitGenericSpecialization` -> `buildSpecializedMethodFn`), which
+    // mints a REAL per-instantiation function; the call inside that function
+    // then hits `specializedMethods_`'s cache and is an ordinary recursive
+    // call in the GENERATED program. This is the route the BLOCK-bodied twin
+    // of a recursive generic method already takes (§22.2: "`=> expression`
+    // replaces the block" — the two spellings must agree), and it is the
+    // route the arrow body's own #10617 fallback takes when the inline
+    // produced nothing.
+    //
+    // The guard is placed BEFORE the state save below, because the inline
+    // route's state save/restore exists for the INLINE (the body is lowered
+    // into the CALLER's function); the monomorphisation route saves and
+    // restores its own state inside `buildSpecializedMethodFn`.
+    if (inlineGenericFrameInProgress(ms)) {
+        llvm::Value* r = emitGenericSpecialization(ms, args, ci, argExprs);
+        if (emitted) *emitted = (r != nullptr);
+        return r;
+    }
     // fix #5009 (§14.1 / §14.2 / §2.8.3 rule 4, v0.307): the constraint-route
     // BACKSTOP. ModuleLoader attaches such a body only once every reference in
     // it binds, and refuses lambdas and nested generic calls outright, but
@@ -34111,6 +34138,13 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         dynamic_cast<const ast::CollectionLiteralExpr*>(ci.exprBody) != nullptr;
     if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody &&
         !asyncExprBody && !arrowBodyIsCollectionLiteral) {
+        // fix #11451 (§14.1 / §22.2, v0.377): mark this method's body as
+        // BEING INLINED for the duration of the body's lowering. A call back
+        // into the same method (the self-call of a recursive generic method)
+        // reaches `emitInlineGenericMethod` again and finds the method on
+        // the inline route's frames — the re-entrancy guard above turns it
+        // into a monomorphised call instead of an unbounded inline.
+        const InlineGenericFrameScope inlineFrameScope(ms);
         // fix #3497: #2963's discriminator, taken around the body's lowering.
         // A value came back ⇒ the body lowered. No value but real work emitted
         // ⇒ the body lowered and its result is unit — the shape that ran twice.

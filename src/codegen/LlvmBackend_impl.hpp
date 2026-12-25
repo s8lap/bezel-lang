@@ -4706,6 +4706,12 @@ private:
                         std::vector<llvm::Type*>>,
              llvm::Function*>
         specializedMethods_;
+    // fix #11451 (§14.1 / §22.2, v0.377): the methods whose body is being
+    // INLINED into a caller right now live in `codegen/InlineGenericFrames.hpp`
+    // — the inline route's frames, with the re-entrancy guard that keeps a
+    // recursive generic method from being inlined forever. They are the
+    // guard's own state, so they are kept out of `Emitter` (a member here is
+    // visible to every codegen file; docs/ops/lane-contract.md, item 7b).
     // localGenericSubst_[decl] = concrete subst when local was created.
     // Populated when a local is assigned from a generic expression. Used
     // to recover the concrete type args when calling methods on that local.
