@@ -2113,6 +2113,97 @@ bool ExprTC::rejectNewOnNonInstantiableKind(const ast::NewExpr& ne,
     return false;
 }
 
+// fix #8552 (§31.4 "Constructor surface, for every type in the taxonomy",
+// §17.7 "Standard-library builtins have a closed constructor surface",
+// v0.361): the built-in exception types' CONSTRUCTOR SURFACE is closed —
+// and it is closed PER TYPE, because §31.4's rule has two arms.
+//
+// §31.4, verbatim: "An exception type this specification or the standard
+// library declares whose declaration shows no constructor carries exactly
+// `Exception`'s three — `()`, `(message: string)`, and `(message: string,
+// cause: Exception)` — with the purity classification and the snapshot
+// chaining stated above; a type whose declaration does show constructors
+// carries exactly the ones it shows, under §17.7's closed-constructor-
+// surface rule, which is why `new ArgumentException()` is a compile
+// error."
+//
+// So the surface of a built-in exception type is the ONE parameter
+// table's rows for the head (`common::builtinParamForms`), and this
+// function asks the §17.7 question of the ARGUMENT LIST: does it match one
+// of the DECLARED forms? The parameterless form is admitted for the types
+// that carry `Exception`'s three and refused for the ones whose declaration
+// shows constructors (`ArgumentException`, `ArgumentOutOfRangeException`,
+// `ContractViolationException` — which is §31.4's own worked example,
+// "which is why `new ArgumentException()` is a compile error"); the
+// two-argument form is admitted for every type but the two whose
+// declaration shows fewer forms (`KeyNotFoundException` shows `()` and
+// `(message: string)`, `ContractViolationException` shows one).
+//
+// WHAT THIS ARM REPLACES. fix #3261 (v0.357) added the three-or-more
+// arm — the MINIMUM that restored the rule-corpus case `s31_4_0007`
+// ("no Exception constructor accepts a SupersededChain argument"), which
+// the base rejected only because `cause.SupersededChain` was ITSELF an
+// error. That arm refused three or more arguments and NOTHING else: the
+// parameterless form and the argument TYPES were unchecked, so
+// `new ArgumentException()` compiled and `new Exception("a", "b")` — a
+// `string` where an `Exception` is declared — compiled too.
+//
+// MEASURED on the base (r30-c1 @ 8fa9c705b): `new ArgumentException()`
+// compiled; `new Exception("a", "b")` compiled; `new Exception("a", 42)`
+// compiled and then reached CODEGEN, which read the `cause` slot as an
+// exception object from an `int` slot and aborted the LLVM verifier
+// ("Load operand must be a pointer") — a miscompile, not a diagnostic.
+//
+// fix #6824 (§22.6, §31.4, v0.376): the function reads the ARGUMENT LIST and
+// the SITE's own subject phrase, so the `new` site and the `base(...)` chain
+// site of a built-in exception ask the SAME question of the SAME rows. The
+// chain site reached NO arity check at all before this: `base(a, b, c)` into
+// a built-in exception compiled, and codegen dropped the surplus silently.
+//
+// Returns TRUE when the argument list matches no declared form (the
+// diagnostic has been reported); FALSE when the list is admitted.
+bool ExprTC::checkBuiltinExceptionCtorSurface(
+    const std::vector<ast::CallArgument>& args, const SourceLocation& loc,
+    const std::string& head, const std::string& what) {
+    if (!common::isBuiltinExceptionName(head)) return false;
+    const auto forms = common::builtinParamForms(
+        head, /*member=*/"", common::kBuiltinAnyArity);
+    const std::size_t argc = args.size();
+    bool admitted = false;
+    for (const auto& f : forms) {
+        if (argc >= f.required && argc <= f.total) {
+            admitted = true;
+            break;
+        }
+    }
+    if (admitted) return false;
+    std::string declared;
+    for (const auto& f : forms) {
+        if (!declared.empty()) declared += ", ";
+        declared += f.sig.empty() ? (head + "(...)") : std::string(f.sig);
+    }
+    // §31.4's two arms, named: the reader learns WHY this type has
+    // the surface it has, not merely that the argument list misses.
+    const bool showsOwn = common::builtinExceptionShowsOwnConstructors(head);
+    ctx_.diagnostics().report(
+        Severity::Error, loc,
+        what + " with " + std::to_string(argc) +
+        (argc == 1 ? " argument" : " arguments") +
+        " matches no constructor \xC2\xA7""31.4 declares for `" + head +
+        "`: " +
+        (showsOwn
+             ? "its declaration shows constructors, so it carries "
+               "exactly the ones it shows"
+             : "its declaration shows no constructor, so it carries "
+               "exactly `Exception`'s three") +
+        " \xE2\x80\x94 declared: " + declared +
+        " (\xC2\xA7""31.4, v0.361; \xC2\xA7""17.7 closed constructor "
+        "surface)");
+    // fix #3425: the arity is already wrong, so binding names against
+    // a declared list would only cascade. One diagnostic per site.
+    return true;
+}
+
 void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
     // Resolved exactly as `lowerNew` resolves it (and as codegen's #2974 twin
     // does): the explicit `ne.type` when present, else the §17.7 `new(...)`
@@ -2286,81 +2377,14 @@ void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
     // v0.361): the built-in exception types' CONSTRUCTOR SURFACE is closed —
     // and it is closed PER TYPE, because §31.4's rule has two arms.
     //
-    // §31.4, verbatim: "An exception type this specification or the standard
-    // library declares whose declaration shows no constructor carries exactly
-    // `Exception`'s three — `()`, `(message: string)`, and `(message: string,
-    // cause: Exception)` — with the purity classification and the snapshot
-    // chaining stated above; a type whose declaration does show constructors
-    // carries exactly the ones it shows, under §17.7's closed-constructor-
-    // surface rule, which is why `new ArgumentException()` is a compile
-    // error."
-    //
-    // So the surface of a built-in exception type is the ONE parameter
-    // table's rows for the head (`common::builtinParamForms`), and this arm
-    // asks the §17.7 question of the ARGUMENT LIST: does it match one of the
-    // DECLARED forms? The parameterless form is admitted for the types that
-    // carry `Exception`'s three and refused for the ones whose declaration
-    // shows constructors (`ArgumentException`, `ArgumentOutOfRangeException`,
-    // `ContractViolationException` — which is §31.4's own worked example,
-    // "which is why `new ArgumentException()` is a compile error"); the
-    // two-argument form is admitted for every type but the two whose
-    // declaration shows fewer forms (`KeyNotFoundException` shows `()` and
-    // `(message: string)`, `ContractViolationException` shows one).
-    //
-    // WHAT THIS ARM REPLACES. fix #3261 (v0.357) added the three-or-more
-    // arm — the MINIMUM that restored the rule-corpus case `s31_4_0007`
-    // ("no Exception constructor accepts a SupersededChain argument"), which
-    // the base rejected only because `cause.SupersededChain` was ITSELF an
-    // error. That arm refused three or more arguments and NOTHING else: the
-    // parameterless form and the argument TYPES were unchecked, so
-    // `new ArgumentException()` compiled and `new Exception("a", "b")` — a
-    // `string` where an `Exception` is declared — compiled too.
-    //
-    // MEASURED on the base (r30-c1 @ 8fa9c705b): `new ArgumentException()`
-    // compiled; `new Exception("a", "b")` compiled; `new Exception("a", 42)`
-    // compiled and then reached CODEGEN, which read the `cause` slot as an
-    // exception object from an `int` slot and aborted the LLVM verifier
-    // ("Load operand must be a pointer") — a miscompile, not a diagnostic.
-    if (common::isBuiltinExceptionName(n)) {
-        const auto forms = common::builtinParamForms(
-            n, /*member=*/"", common::kBuiltinAnyArity);
-        const std::size_t argc = ne.args.size();
-        bool admitted = false;
-        for (const auto& f : forms) {
-            if (argc >= f.required && argc <= f.total) {
-                admitted = true;
-                break;
-            }
-        }
-        if (!admitted) {
-            std::string declared;
-            for (const auto& f : forms) {
-                if (!declared.empty()) declared += ", ";
-                declared += f.sig.empty() ? (n + "(...)") : std::string(f.sig);
-            }
-            // §31.4's two arms, named: the reader learns WHY this type has
-            // the surface it has, not merely that the argument list misses.
-            const bool showsOwn =
-                common::builtinExceptionShowsOwnConstructors(n);
-            ctx_.diagnostics().report(
-                Severity::Error, ne.span.begin,
-                "`new " + n + "(...)` with " + std::to_string(argc) +
-                (argc == 1 ? " argument" : " arguments") +
-                " matches no constructor \xC2\xA7""31.4 declares for `" + n +
-                "`: " +
-                (showsOwn
-                     ? "its declaration shows constructors, so it carries "
-                       "exactly the ones it shows"
-                     : "its declaration shows no constructor, so it carries "
-                       "exactly `Exception`'s three") +
-                " \xE2\x80\x94 declared: " + declared +
-                " (\xC2\xA7""31.4, v0.361; \xC2\xA7""17.7 closed constructor "
-                "surface)");
-            // fix #3425: the arity is already wrong, so binding names against a
-            // declared list would only cascade. One diagnostic per `new`.
-            return;
-        }
-    }
+    // The arm's BODY is `checkBuiltinExceptionCtorSurface` — ONE function,
+    // asked of the ARGUMENT LIST, so the `new` site and the `base(...)` chain
+    // site of a built-in exception cannot disagree about which argument lists
+    // the §31.4 surface admits (fix #6824).
+    if (checkBuiltinExceptionCtorSurface(
+            ne.args, ne.span.begin, n,
+            /*what=*/"`new " + n + "(...)`"))
+        return;
 
     // fix #7502 (spec §22.5 "Every parameter that declares no default must be
     // bound" and §17.7, v0.350; stdlib §2.5): the §2.5 date/time constructors
@@ -2503,15 +2527,22 @@ void ExprTC::checkBuiltinClosedConstructorSurface(const ast::NewExpr& ne) {
     // this built-in constructor. Reached with `n` already established as a
     // built-in head that is NOT a user type, NOT a generic type parameter, and
     // whose §17.7 closed-surface arms above did not already reject the call.
-    checkBuiltinCtorNamedArgs(ne, n);
+    //
+    // fix #6824 (§22.5, v0.376): the `new` site and the `base(...)` chain site
+    // of a built-in constructor share ONE body — the check reads the ARGUMENT
+    // LIST and the SITE node the §22.5 binding is published on.
+    checkBuiltinCtorNamedArgs(ne.args, ne.span.begin, n, /*site=*/&ne);
     // fix #6782 (§7, §7.3, v0.340): the positional §7 null check for the
     // declared non-nullable parameters of this built-in constructor.
     checkBuiltinNullableCtorArgs(ne.args, n);
     // fix #7820 (§5.1, §22.6, v0.350): the TYPE of each argument against the
     // declared parameter type. Run only when the checks above spoke nothing, so
     // a call they already rejected draws one diagnostic.
+    //
+    // fix #6824 (§5.1, v0.376): the TARGET type is passed in, so the chain
+    // site asks the same question of the same rows.
     if (ctx_.diagnostics().diagnostics().size() == diagsAtEntry)
-        checkBuiltinCtorArgTypes(ne, n);
+        checkBuiltinCtorArgTypes(ne.args, ne.span.begin, n, rt);
 }
 
 // fix #6782 (spec §7 "parameter pass" and §7.3 "Assigning `null` to a
@@ -2592,8 +2623,9 @@ bool ExprTC::builtinExceptionBoundTypeParam(const TypeRef* ty) {
     return !typeParamBuiltinExceptionBase(n).empty();
 }
 
-void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
-                                      const std::string& head) {
+void ExprTC::checkBuiltinCtorArgTypes(
+    const std::vector<ast::CallArgument>& args, const SourceLocation& loc,
+    const std::string& head, const TypeRef* ctorTarget) {
     // fix #9146 (stdlib §4.14, §27.1.1 fourth bullet, §28.3.5 rows 1 and 4,
     // v0.359): the built-in CONSTRUCTOR arm's parameter check. A built-in
     // constructor has no `ast::Param` list, so its arguments never reach
@@ -2612,10 +2644,9 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
     // arm (#9127) and with the built-in METHOD arm
     // (`checkBuiltinOwnedFnArg`), so the three cannot drift.
     {
-        const TypeRef* tgt =
-            ne.type ? ctx_.resolvedType(*ne.type) : ctx_.exprType(ne);
+        const TypeRef* tgt = ctorTarget;
         const std::string what = "argument to `" + head + "` constructor";
-        if (checkBuiltinOwnedFnArg(head, /*member=*/"", ne.args, tgt, what))
+        if (checkBuiltinOwnedFnArg(head, /*member=*/"", args, tgt, what))
             return;
     }
     // fix #8136 (stdlib §4.8, v0.355; §5.1 / §22.6 / §7): a positional-ctor-only
@@ -2667,8 +2698,7 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         genericCtorArity = common::singleNamedCtorArityOfBuiltinClass(head);
     if (genericCtorArity >= 1) {
         const std::size_t arity = genericCtorArity;
-        const sema::TypeRef* tgt = ne.type ? ctx_.resolvedType(*ne.type)
-                                            : ctx_.exprType(ne);
+        const sema::TypeRef* tgt = ctorTarget;
         if (tgt && tgt->kind == TypeRef::Kind::Named && !tgt->declaration &&
             arity >= 1 && tgt->genericArgs.size() == arity) {
             const std::string what =
@@ -2678,20 +2708,20 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
             // parameter names"), so the §22.5 binder binds `Key :=` / `Value :=`
             // exactly as it binds a positional list.
             const std::vector<common::BuiltinFormals> cands =
-                common::builtinCtorParamNameCandidates(head, ne.args.size());
+                common::builtinCtorParamNameCandidates(head, args.size());
             if (!cands.empty() && cands.front().names.size() == arity) {
                 const std::vector<std::string_view>& names =
                     cands.front().names;
                 BindResult br =
                     bindArgsToParams(sema::FormalsView::ofNames(names, arity),
-                                     ne.args, ne.span.begin, what,
+                                     args, loc, what,
                                      /*emit=*/false);
                 if (!br.ok) return;  // `checkBuiltinCtorNamedArgs` owns it
                 for (std::size_t p = 0; p < arity; ++p) {
                     const int ai = br.paramToArg[p];
-                    if (ai < 0 || static_cast<std::size_t>(ai) >= ne.args.size())
+                    if (ai < 0 || static_cast<std::size_t>(ai) >= args.size())
                         continue;
-                    const auto& arg = ne.args[static_cast<std::size_t>(ai)];
+                    const auto& arg = args[static_cast<std::size_t>(ai)];
                     if (!arg.value || arg.isDiscard || !arg.modifier.empty())
                         continue;
                     TypeRef* pty = tgt->genericArgs[p];
@@ -2787,12 +2817,12 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         // supported on this built-in constructor" diagnostic rather than an
         // arity one.
         static constexpr std::size_t kJsonOptionsArity = 5;
-        if (ne.args.size() != kJsonOptionsArity) {
-            if (ne.args.empty()) {
+        if (args.size() != kJsonOptionsArity) {
+            if (args.empty()) {
                 // Parameterless: the §17.7 wording fix #2994 introduced, kept
                 // VERBATIM so the house text (and its lit pin) does not drift.
                 ctx_.diagnostics().report(
-                    Severity::Error, ne.span.begin,
+                    Severity::Error, loc,
                     "`new " + head +
                         "()` is not a declared constructor of `" + head +
                         "` -- its only declared constructor is its positional "
@@ -2804,13 +2834,13 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
                         "(\xC2\xA7""17.7)");
             } else {
                 ctx_.diagnostics().report(
-                    Severity::Error, ne.span.begin,
+                    Severity::Error, loc,
                     "`new " + head +
                         "(...)` is not a declared constructor of `" + head +
                         "` -- its only declared constructor is its positional "
                         "primary constructor, which takes 5 positional fields, "
-                        "so the supplied " + std::to_string(ne.args.size()) +
-                        (ne.args.size() == 1 ? " argument does"
+                        "so the supplied " + std::to_string(args.size()) +
+                        (args.size() == 1 ? " argument does"
                                              : " arguments do") +
                         " not match it (rejected exactly as it would be for "
                         "an identically-shaped user record; supply every "
@@ -2827,8 +2857,8 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
             {0, "Indented"}, {1, "IndentWidth"}, {2, "AllowTrailingCommas"},
             {3, "IgnoreUnknownFields"}, {4, "MaxDepth"}};
         for (const auto& [idx, pname] : kComponents) {
-            if (idx >= ne.args.size()) continue;
-            const auto& arg = ne.args[idx];
+            if (idx >= args.size()) continue;
+            const auto& arg = args[idx];
             if (!arg.value || arg.isDiscard || !arg.modifier.empty() ||
                 !arg.name.empty())
                 continue;
@@ -2913,20 +2943,20 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
     // The other arities read `args[0]` as the tick count and ignore the rest
     // -- that is issue #7682's arity gate, not this one's.
     if (head == "TimeSpan") {
-        if (ne.args.empty()) return;
+        if (args.empty()) return;
         static constexpr std::string_view kTickCountName = "ticks";
         static constexpr std::string_view kComponentNames[3] = {
             "hours", "minutes", "seconds"};
         std::size_t count = 1;
-        if (ne.args.size() == 3) {
+        if (args.size() == 3) {
             count = 3;
-        } else if (ne.args.size() != 1) {
+        } else if (args.size() != 1) {
             return;  // #7682's arity: the other arities are not this one's
         }
         for (std::size_t p = 0; p < count; ++p) {
             const std::string_view pname =
                 count == 1 ? kTickCountName : kComponentNames[p];
-            const auto& arg = ne.args[p];
+            const auto& arg = args[p];
             if (!arg.value || arg.isDiscard || !arg.modifier.empty() ||
                 !arg.name.empty())
                 continue;
@@ -2952,8 +2982,8 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         }
         return;
     }
-    if (ne.args.empty()) return;
-    const std::size_t argc = ne.args.size();
+    if (args.empty()) return;
+    const std::size_t argc = args.size();
     std::vector<common::BuiltinParamForm> forms;
     for (auto& f : common::builtinParamForms(head, /*member=*/"",
                                              common::kBuiltinAnyArity))
@@ -2970,8 +3000,8 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
     std::vector<Bound> bound;
     for (const auto& f : forms) {
         BindResult br = bindArgsToParams(
-            sema::FormalsView::ofNames(f.names, f.required), ne.args,
-            ne.span.begin, "constructor of built-in `" + head + "`",
+            sema::FormalsView::ofNames(f.names, f.required), args,
+            loc, "constructor of built-in `" + head + "`",
             /*emit=*/false);
         if (br.ok) bound.push_back({&f, std::move(br.paramToArg)});
     }
@@ -2994,7 +3024,7 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
         if (p >= map.size() || map[p] < 0 ||
             static_cast<std::size_t>(map[p]) >= argc)
             continue;  // the parameter takes its default
-        const auto& arg = ne.args[static_cast<std::size_t>(map[p])];
+        const auto& arg = args[static_cast<std::size_t>(map[p])];
         if (!arg.value || arg.isDiscard || !arg.modifier.empty()) continue;
         TypeRef* argTy = ctx_.exprType(*arg.value);
         if (!argTy || argTy->kind == TypeRef::Kind::Error) continue;
@@ -3267,12 +3297,14 @@ void ExprTC::checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
 // "The `new` operator", v0.283): see the header for the hole this closes, the
 // measured wrong values, and why the two #3398 limitation-rejections hold here
 // too.
-void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
-                                       const std::string& head) {
+void ExprTC::checkBuiltinCtorNamedArgs(
+    const std::vector<ast::CallArgument>& args, const SourceLocation& loc,
+    const std::string& head, const ast::Expr* site,
+    const std::vector<ast::CallArgument>* clauseSite) {
     // Positional-only constructions are entirely unchanged — this check exists
     // for the named form and claims nothing else.
     bool anyNamed = false;
-    for (const auto& a : ne.args)
+    for (const auto& a : args)
         if (!a.name.empty()) { anyNamed = true; break; }
     if (!anyNamed) return;
 
@@ -3314,26 +3346,90 @@ void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
 
     const std::string desc = "constructor of built-in `" + head + "`";
     std::vector<common::BuiltinFormals> cands =
-        common::builtinCtorParamNameCandidates(head, ne.args.size());
+        common::builtinCtorParamNameCandidates(head, args.size());
     if (cands.empty()) {
         // Limitation 1 (the #3398 discipline): no complete parameter-name list
         // for this constructor, so the name can be neither matched nor
         // rejected and the binding cannot be trusted. Reject loudly rather
         // than bind positionally behind the caller's back.
         ctx_.diagnostics().report(
-            Severity::Error, ne.span.begin,
+            Severity::Error, loc,
             desc + ": named arguments are not supported on this built-in "
                    "constructor — the compiler carries no parameter names for "
-                   "it at " + std::to_string(ne.args.size()) +
+                   "it at " + std::to_string(args.size()) +
                 " argument(s), so a name can be neither matched nor rejected "
                 "(\xC2\xA7""22.5, \xC2\xA7""17.7, #3425). Pass the arguments "
                 "positionally.");
         return;
     }
 
+    // fix #7233 (§22.5, §22.6, §31.4, v0.377): the bind is SILENT first, so
+    // the TRUE-REASON probe can decide whether the shared binder's sentence
+    // is FALSE before it is drawn.
+    //
+    // The candidate set above (`common::builtinCtorParamNameCandidates`) is
+    // FILTERED BY THE CALL'S ARITY (`collectRows` keeps the rows whose
+    // `[required, total]` window admits the written count), so a name that
+    // belongs to a form of a DIFFERENT arity is not among the candidates —
+    // and the shared binder's "has no parameter named `X`" sentence is FALSE
+    // there. `X` IS a declared parameter of a declared form of this head.
+    //
+    // MEASURED (the review's Finding 3): `new ArgumentException(paramName :=
+    // "p")` and `base(paramName := p)` into an `ArgumentException` were
+    // refused with "constructor of built-in `ArgumentException` has no
+    // parameter named `paramName` (§22.5)" — but §31.4 declares
+    // `constructor(message: string, paramName: string)`, so `paramName` IS a
+    // declared parameter. The TRUE reason is §22.5's own: the form that HAS
+    // `paramName` also REQUIRES `message`, which the call leaves unbound, so
+    // the candidate is inapplicable (§22.6) and no candidate survives.
+    //
+    // THE PROBE. Only the "unknown name" failure can be a FALSE sentence —
+    // the other three (a positional argument after a named one, too many
+    // arguments, a parameter bound twice) are true whatever the arity, and
+    // the shared binder's wording for them is right. So the probe runs only
+    // for that one failure, and only when a declared form of the head
+    // CARRIES the unknown name: that form's own failure is then the true
+    // reason, and the shared binder reports IT — "required parameter
+    // `message` is not supplied (§22.5)" — the very sentence the user path
+    // draws for the same §22.5 violation.
+    //
+    // A name that NO declared form carries is NOT touched: the "has no
+    // parameter named" sentence is TRUE there, and it stands.
     BuiltinBind bb;
-    if (!bindBuiltinCandidates(cands, ne.args, ne.span.begin, desc, bb))
+    if (!bindBuiltinCandidates(cands, args, loc, desc, bb, /*emit=*/false)) {
+        if (bb.bind.reason == BindResult::Reason::UnknownName &&
+            !bb.bind.reasonParam.empty()) {
+            bool reported = false;
+            for (const auto& f : common::builtinParamForms(
+                     head, /*member=*/"", common::kBuiltinAnyArity)) {
+                bool carries = false;
+                for (const auto& n : f.names)
+                    if (!n.empty() && n == bb.bind.reasonParam) {
+                        carries = true;
+                        break;
+                    }
+                if (!carries) continue;
+                // The form that carries the name: does it fail for the
+                // "required parameter not supplied" reason? That is the true
+                // reason; any other failure keeps the shared binder's own
+                // sentence.
+                const BindResult probe = bindArgsToParams(
+                    sema::FormalsView::ofNames(f.names, f.required), args, loc,
+                    desc, /*emit=*/false);
+                if (probe.reason != BindResult::Reason::MissingRequired)
+                    continue;
+                bindArgsToParams(sema::FormalsView::ofNames(f.names, f.required),
+                                 args, loc, desc, /*emit=*/true);
+                reported = true;
+                break;
+            }
+            if (reported) return;  // the true reason is reported; no cascade
+        }
+        // No true reason to report: the shared binder's own sentence stands,
+        // drawn by the very same body that drew it before.
+        bindBuiltinCandidates(cands, args, loc, desc, bb, /*emit=*/true);
         return;  // the helper reported; no cascade
+    }
 
     // fix #7692 (§7, §7.3, §7.4, §22.5, v0.350): the §7 null check of the
     // positional arguments (`checkBuiltinNullableCtorArgs`) skips a NAMED one
@@ -3344,9 +3440,9 @@ void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
         const std::string what = "argument to `" + head + "` constructor";
         for (std::size_t j = 0; j < bb.bind.paramToArg.size(); ++j) {
             const int ai = bb.bind.paramToArg[j];
-            if (ai < 0 || static_cast<std::size_t>(ai) >= ne.args.size())
+            if (ai < 0 || static_cast<std::size_t>(ai) >= args.size())
                 continue;
-            const auto& a = ne.args[static_cast<std::size_t>(ai)];
+            const auto& a = args[static_cast<std::size_t>(ai)];
             if (!a.value || a.isDiscard || !a.modifier.empty() ||
                 a.name.empty())
                 continue;
@@ -3359,7 +3455,7 @@ void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
             // query's `position < argCount` clause answered "not claimed" and
             // the null reached the parameter unchecked. The bound position
             // itself is the least count that reaches it.
-            const std::size_t selCount = std::max(ne.args.size(), j + 1);
+            const std::size_t selCount = std::max(args.size(), j + 1);
             if (!common::builtinParamIsNonNullable(head, /*member=*/"",
                                                    selCount, j))
                 continue;
@@ -3369,7 +3465,7 @@ void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
     }
 
     // fix #3423 (§22.5, v0.283): same fix as checkBuiltinNamedArgs. Codegen
-    // lowers a builtin construction by argument POSITION (`ne.args[i]`), so a
+    // lowers a builtin construction by argument POSITION (`args[i]`), so a
     // non-identity binding was honoured by sema and ignored by codegen — the
     // silent wrong value this fix removes. Publish the binding and let codegen
     // pre-evaluate args in textual order; §22.5 evaluation order is honoured.
@@ -3390,7 +3486,17 @@ void ExprTC::checkBuiltinCtorNamedArgs(const ast::NewExpr& ne,
         // Publish the binding: codegen will pre-evaluate args in textual order
         // and pin each result, then dispatch the builtin arm with the binding
         // applied so each parameter receives the correct source argument value.
-        ctx_.setBuiltinCallBinding(&ne, bb.bind.paramToArg);
+        //
+        // fix #7233 (§22.5, §22.10, v0.377): the §22.10 inheritance-clause
+        // site has no `ast::Expr` node to key the binding on, so it publishes
+        // through the CLAUSE channel instead (`SemaContext::
+        // setInheritanceClauseBinding`) — the same channel the USER-base
+        // clause site uses, and the one codegen's clause arm reads.
+        if (clauseSite) {
+            ctx_.setInheritanceClauseBinding(clauseSite, bb.bind.paramToArg);
+        } else if (site) {
+            ctx_.setBuiltinCallBinding(site, bb.bind.paramToArg);
+        }
     }
 }
 

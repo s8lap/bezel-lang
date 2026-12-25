@@ -32714,6 +32714,96 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
                             "default (§22.5)");
                 }
             }
+            // fix #7233 (§22.5 / §22.6 / §22.10 / §31.4 / §5.1 / §7.3,
+            // v0.377): the §22.10 INHERITANCE-CLAUSE site of a BUILT-IN
+            // exception base — the THIRD construction site of a built-in
+            // constructor, and the one the `base(...)` chain fix left with
+            // all four of the chain site's old faults.
+            //
+            // §22.10: "When a class with a primary constructor has a base
+            // class, the base call appears in the inheritance clause … This
+            // replaces an explicit `base(...)` call." So the clause IS the base
+            // call, and §22.5's binding and §31.4's closed surface reach it
+            // exactly as they reach the chain.
+            //
+            // MEASURED on the base of this fix (r49-m72-7233-r2 @ ac9ad0e16),
+            // every one of these compiled and ran WRONG:
+            //
+            //   class MyEx(m: int): Exception(m)
+            //     → reached CODEGEN and aborted the LLVM verifier ("Call
+            //       parameter type does not match function signature!" /
+            //       "IR verification failed") — a miscompile, not a
+            //       diagnostic;
+            //   class MyEx(m: string): Exception(nope := m)
+            //     → compiled; the name named no parameter and was neither
+            //       matched nor rejected;
+            //   class MyEx(m, x, y: string): Exception(m, x, y)
+            //     → compiled; the surplus arguments were dropped in silence;
+            //   class MyEx(m, c): Exception(cause := c, message := m)
+            //     → compiled and then died with a SIGSEGV: the clause bound
+            //       its arguments POSITIONALLY, so the CAUSE was stored in
+            //       the message slot.
+            //
+            // The repair is the SAME four bodies the `new` site and the
+            // `base(...)` chain site run — one function answers for all three
+            // construction sites of one built-in constructor, and they cannot
+            // disagree about ADMISSION:
+            //
+            //   * `checkBuiltinExceptionCtorSurface` (§17.7, §31.4) — the
+            //     closed constructor surface;
+            //   * `checkBuiltinCtorNamedArgs` (§22.5) — the names, and the
+            //     §22.5 BINDING, published through the CLAUSE channel
+            //     (`SemaContext::inheritanceClauseBinding`), which codegen's
+            //     clause arm reads back;
+            //   * `checkBuiltinNullableCtorArgs` (§7.3) — the declared
+            //     non-nullable positions;
+            //   * `checkBuiltinCtorArgTypes` (§5.1) — the declared parameter
+            //     types.
+            //
+            // The ORDER is the chain site's order (the `new` site's order):
+            // the closed surface first (the arity is already wrong, so
+            // binding names against a declared list would only cascade), then
+            // the §22.5 names, then the §7.3 nullability, then the §5.1 types
+            // (the last only when the earlier ones spoke nothing, so a clause
+            // they already rejected draws ONE diagnostic).
+            //
+            // The arm fires only where the clause really binds the built-in
+            // base: the class has NO user class base (`baseTs` is null — the
+            // clause would bind THAT base otherwise, and the USER-base clause
+            // arms above own it) and the class's own base list names a
+            // built-in exception.
+            if (!baseTs && !td->primaryBaseCtorArgs.empty() &&
+                td->primaryBaseCtorArgs[0].value && currentType_) {
+                std::string baseHead;
+                const TypeRef* baseRef = nullptr;
+                for (const TypeRef* br : nonSymbolBaseRefsOf(currentType_)) {
+                    if (!isBuiltinExceptionRef(br)) continue;
+                    baseHead = std::string(namedRefSimpleName(br));
+                    baseRef = br;
+                    break;
+                }
+                if (!baseHead.empty()) {
+                    const SourceLocation at =
+                        td->primaryBaseCtorArgs[0].value->span.begin;
+                    const std::string siteWhat =
+                        "§22.10 inheritance-clause base call into `" +
+                        baseHead + "`";
+                    if (!checkBuiltinExceptionCtorSurface(
+                            td->primaryBaseCtorArgs, at, baseHead, siteWhat)) {
+                        const std::size_t diagsAtEntry =
+                            ctx_.diagnostics().diagnostics().size();
+                        checkBuiltinCtorNamedArgs(
+                            td->primaryBaseCtorArgs, at, baseHead,
+                            /*site=*/nullptr, &td->primaryBaseCtorArgs);
+                        checkBuiltinNullableCtorArgs(td->primaryBaseCtorArgs,
+                                                     baseHead);
+                        if (ctx_.diagnostics().diagnostics().size() ==
+                            diagsAtEntry)
+                            checkBuiltinCtorArgTypes(td->primaryBaseCtorArgs,
+                                                     at, baseHead, baseRef);
+                    }
+                }
+            }
             currentScope_ = saveScope;
             inFieldInitializer_ = saveIFI;
         }

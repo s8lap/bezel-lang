@@ -11319,10 +11319,88 @@ bool Emitter::fillOmittedCtorSlots(const sema::ConstructorSymbol& target,
 // is null for both; only the chain had an arm for it, and the clause form
 // returned early and dropped its arguments (empty `e.Message`).
 void Emitter::emitBuiltinExceptionBaseArgs(
-    const std::vector<ast::CallArgument>& args, llvm::Value* obj) {
+    const std::vector<ast::CallArgument>& args, llvm::Value* obj,
+    const std::vector<int>* binding) {
         LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
         auto* i8Ty = llvm::Type::getInt8Ty(llvm_);
-        llvm::Value* msgVal = lowerExpr(*args[0].value);
+    // fix #7233 (§22.5 "Evaluation order", v0.377): the TEXTUAL-order
+    // pre-pass — the ONE body the `new` site, this chain site and the §22.10
+    // inheritance-clause site now run (`pinCtorArgsInTextualOrder`).
+    //
+    // §22.5: "A call's supplied argument expressions are evaluated in
+    // call-site textual order — left to right as written, for positional and
+    // named arguments alike; naming an argument changes which parameter it
+    // binds to, never when it runs." This arm reads its slots in PARAMETER
+    // order (the `message` slot first, the second slot second), so without
+    // the pins it ran the arguments in the order the PARAMETERS are declared
+    // — the wrong one for a reordered named call. MEASURED on the base of
+    // this fix (r49-m72-7233-r2 @ ac9ad0e16): `base(cause := s.NewCause(),
+    // message := s.Msg)` printed the trace `13` (the message ran first) where
+    // §22.5 requires `31`; the `new` site of the SAME constructor printed
+    // `31`.
+    //
+    // The pins are dropped when this function returns, so the next lowering
+    // of the same node sees no stale value.
+    //
+    // fix #7233 (§37.6 *Unbound owned temporaries* / §36.1 *A callee that
+    // stores a plain argument* / §37.8 / §12.8, v0.377): the channel the
+    // FRESH OWNED CLASS ARGUMENT TEMPORARIES are registered on.
+    //
+    // THE CHANNEL. The leading chain call — and the §22.10 inheritance clause
+    // — run BEFORE the constructor body's own root scope exists, so the
+    // disposal is registered on a ROOT CLEANUP SCOPE opened here (the same
+    // scope the USER-base chain site opens for its arguments,
+    // `Emitter::RootCleanupScope`): it closes at the end of this function, so
+    // the value is released as soon as the construction is done — the same
+    // moment the `new` site releases it (`emitDisposeAndReclaim` right after
+    // the cause snapshot) — and, when a LATER argument throws, the scope's
+    // UNWIND pass releases it: §36.1's exception-path paragraph ("an argument
+    // that throws after an earlier one was evaluated must release the earlier
+    // one") holds at this site.
+    //
+    // When a scope DOES enclose the chain (a chain call written inside a
+    // constructor's body scope), the enclosing scope's own disposal channel
+    // is the right one — it fires at that scope's end, on the normal edge and
+    // on the unwind edge alike.
+    RootCleanupScope chainRoot(*this);
+    // Asked at each registration, never held: lowering an argument can emit a
+    // generic body, whose own scope reallocates `disposeStack_`.
+    auto ownedTempSink = [this]() -> std::vector<Disposal>& {
+        return disposeStack_.empty() ? pendingChainOutDisposals_
+                                     : disposeStack_.back();
+    };
+    CtorArgPins ctorArgPins(*this);
+    const bool prePassed = pinCtorArgsInTextualOrder(args, binding,
+                                                       ctorArgPins,
+                                                       ownedTempSink);
+    // fix #6824 (§22.5, v0.376): the §22.5 BINDING of the call, when the
+    // call carried NAMED arguments that bind a parameter other than their own
+    // position. `binding[p]` is the ARGUMENT INDEX the parameter `p` is bound
+    // to — the same vector the `new` site's own built-in-exception arm reads
+    // (`LlvmBackend_Exprs2.cpp`, #3423). Without it a reordered named chain
+    // call would store the wrong argument in the message slot.
+    //
+    // The chain site published it (sema's `checkBuiltinCtorNamedArgs`, the
+    // `new` site's OWN body); the §22.10 inheritance-clause site publishes it
+    // through the clause channel (`SemaContext::inheritanceClauseBinding`,
+    // the same channel the USER-base clause site uses) — before this fix the
+    // clause site bound its arguments POSITIONALLY, so `class MyEx(m, c):
+    // Exception(cause := c, message := m)` stored the CAUSE in the message
+    // slot and the program died with a SIGSEGV.
+    std::size_t msgIdx = 0;
+    std::size_t pnIdx = 1;
+    if (binding && binding->size() == args.size()) {
+        const int m = (*binding)[0];
+        if (m >= 0 && static_cast<std::size_t>(m) < args.size())
+            msgIdx = static_cast<std::size_t>(m);
+        if (args.size() >= 2) {
+            const int p = (*binding)[1];
+            if (p >= 0 && static_cast<std::size_t>(p) < args.size())
+                pnIdx = static_cast<std::size_t>(p);
+        }
+    }
+    if (msgIdx >= args.size() || !args[msgIdx].value) return;
+    llvm::Value* msgVal = lowerExpr(*args[msgIdx].value);
         if (msgVal) {
             // fix #2902 (§31.1 / §28.9 / §22.8 / §28.1, v0.240): the
             // exception OWNS its Message, exactly as the direct-`new`
@@ -11379,7 +11457,7 @@ void Emitter::emitBuiltinExceptionBaseArgs(
             // in `bz$TsLib2867T1.MyEx2867$DisposeCore` — the existing
             // xmod_object_tostring_producer_residual_2867 test. Releasing is
             // only sound once the two modules agree on the layout.
-            if (!isPlusOneStringProducer(args[0].value.get()))
+            if (!isPlusOneStringProducer(args[msgIdx].value.get()))
                 refs_->emitStringRetain(msgVal);
             // message_ptr is at byte offset 8 — store directly via byte GEP.
             llvm::Value* msgSlot = builder_.CreateGEP(
@@ -11395,19 +11473,19 @@ void Emitter::emitBuiltinExceptionBaseArgs(
         // mirrors the full built-in header (classStruct), so these byte
         // offsets are in-bounds. The cause here is normally the user
         // ctor's own borrowed parameter — never disposed by this path.
-        if (args.size() >= 2 && args[1].value) {
-            const sema::TypeRef* a1ty = ctx_.exprType(*args[1].value);
+        if (args.size() >= 2 && pnIdx < args.size() && args[pnIdx].value) {
+            const sema::TypeRef* a1ty = ctx_.exprType(*args[pnIdx].value);
             bool argIsString = a1ty &&
                 a1ty->kind == sema::TypeRef::Kind::Primitive &&
                 a1ty->primitive == sema::PrimitiveType::String;
             if (argIsString) {
-                llvm::Value* pn = lowerExpr(*args[1].value);
+                llvm::Value* pn = lowerExpr(*args[pnIdx].value);
                 if (pn) {
                     // fix #2902 (§31.4 / §28.9, v0.240): ParamName is the
                     // same owned string slot under the same retain/transfer
                     // model as the Message above — and the direct-`new`
                     // built-in path retains here too.
-                    if (!isPlusOneStringProducer(args[1].value.get()))
+                    if (!isPlusOneStringProducer(args[pnIdx].value.get()))
                         refs_->emitStringRetain(pn);
                     llvm::Value* pnSlot = builder_.CreateGEP(
                         i8Ty, obj,
@@ -11415,8 +11493,39 @@ void Emitter::emitBuiltinExceptionBaseArgs(
                     builder_.CreateStore(pn, pnSlot);
                 }
             } else {
-                llvm::Value* cause = lowerExpr(*args[1].value);
+                llvm::Value* cause = lowerExpr(*args[pnIdx].value);
                 if (cause) {
+                    // fix #7233 (§37.6 *Unbound owned temporaries* / §36.1
+                    // *A callee that stores a plain argument* / §37.8 / §31.4,
+                    // v0.377): a FRESH OWNED cause argument — a `new` expression
+                    // or an `owned`-returning call — is owned by NOBODY after
+                    // the snapshot (§31.4: "The cause instance is never
+                    // retained"), so this site must release it. It is
+                    // registered on the scope's disposal channel, the SAME
+                    // pair (`isFreshOwnedClassArgProducer` /
+                    // `registerFreshOwnedClassArgTemp`) the `new` site's
+                    // `buildOrderedArgs` and the USER-base chain site read
+                    // (#1019 / #10616): the disposal fires at the scope end on
+                    // the normal edge AND on the unwind edge, so the value is
+                    // released exactly once — and a LATER argument that throws
+                    // after this one was evaluated releases it too.
+                    //
+                    // MEASURED on the base of this fix (r49-m72-7233-r2 @
+                    // ac9ad0e16): `base(cause := s.FreshCause(), message := "m")`
+                    // over 200 iterations leaked "14400 byte(s) in 200
+                    // object(s)" — the fresh cause, owned by nobody. The
+                    // pre-pass registered it already when it ran (the
+                    // reordered spelling); this arm registers it when the
+                    // pre-pass did NOT run (the positional spelling, whose
+                    // arguments the arm lowers itself, in textual order).
+                    if (!prePassed &&
+                        isFreshOwnedClassArgProducer(args[pnIdx].value.get(),
+                                                     /*transferredOwnedSlotNulled=*/false,
+                                                     /*argWrapperMinted=*/false))
+                        registerFreshOwnedClassArgTemp(args[pnIdx].value.get(),
+                                                       cause,
+                                                       /*formalModifier=*/"",
+                                                       ownedTempSink());
                     bool hasHdr = isBuiltinExceptionType(a1ty) ||
                         (a1ty && a1ty->declaration &&
                          hasBuiltinExceptionBase(a1ty->declaration));
@@ -11446,9 +11555,20 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
         // ptr slot at struct slot 1 / byte offset 8 so `e.Message` returns it.
         // Only applies to a `base(...)` chain (isThis==false) on a class whose
         // direct AST base is a built-in exception.
-        if (!isThis && !call->args.empty() && call->args[0].value &&
+        //
+        // fix #6824 (§22.5, v0.376): the §22.5 BINDING of a chain call whose
+        // NAMED arguments bind a parameter other than their own position. The
+        // binding was published by sema (`checkBuiltinCtorNamedArgs` — the
+        // `new` site's OWN body, now asked of the chain site too), and the
+        // built-in-exception arm reads it, so `base(cause := c, message := m)`
+        // stores `m` in the message slot and `c` in the cause slot instead of
+        // the positional reading the arm used to do.
+        const std::vector<int>* chainBinding =
+            isThis ? nullptr : ctx_.builtinCallBinding(*call);
+        if (!isThis && !call->args.empty() &&
             hasBuiltinExceptionBase(cs->parent) && currentThis_) {
-            emitBuiltinExceptionBaseArgs(call->args, currentThis_);
+            emitBuiltinExceptionBaseArgs(call->args, currentThis_,
+                                         chainBinding);
         }
         return;
     }
@@ -13399,7 +13519,18 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
             if (const std::vector<ast::CallArgument>* clsBaseArgs =
                     sema::primaryBaseCtorArgsOf(cls)) {
                 if (!clsBaseArgs->empty() && (*clsBaseArgs)[0].value)
-                    emitBuiltinExceptionBaseArgs(*clsBaseArgs, obj);
+                    // fix #7233 (§22.5 / §22.10, v0.377): the clause's §22.5
+                    // BINDING, published by sema through the clause channel
+                    // (`SemaContext::inheritanceClauseBinding` — the same
+                    // channel the USER-base clause site uses). Before this
+                    // fix the clause site read its slots POSITIONALLY, so
+                    // `class MyEx(m, c): Exception(cause := c, message := m)`
+                    // stored the CAUSE in the message slot and the program
+                    // died with a SIGSEGV; §22.5 binds the argument to the
+                    // parameter it NAMES, wherever it sits in the list.
+                    emitBuiltinExceptionBaseArgs(
+                        *clsBaseArgs, obj,
+                        ctx_.inheritanceClauseBinding(clsBaseArgs));
             }
         }
         return;

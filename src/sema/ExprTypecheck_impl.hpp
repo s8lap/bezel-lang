@@ -6244,6 +6244,26 @@ private:
         // paramToArg[p] = index into `args` filling parameter p, or -1 when
         // the parameter takes its default (valid only when `ok`).
         std::vector<int> paramToArg;
+        // fix #7233 (§22.5, §22.6, v0.377): WHY the binding failed. The
+        // shared binder reports five distinct violations, and a caller that
+        // has to REPLACE the report (the built-in constructor's TRUE-REASON
+        // probe) must know which one it is looking at: only the
+        // `UnknownName` failure can be a FALSE sentence — the name may be a
+        // parameter of a declared form of a DIFFERENT arity, which the
+        // arity filter kept out of the candidate set.
+        enum class Reason {
+            None,
+            PositionalAfterNamed,
+            TooManyArguments,
+            UnknownName,
+            BoundTwice,
+            MissingRequired,
+        };
+        Reason reason = Reason::None;
+        // The parameter the failure names — the unknown name (`UnknownName`),
+        // the twice-bound parameter (`BoundTwice`) or the unbound required
+        // parameter (`MissingRequired`).
+        std::string reasonParam;
     };
     // fix #3178 / #3173 (§22.5 / §2.5, v0.254): the binder takes a
     // `sema::FormalsView`, so the SAME rule and the SAME five diagnostic
@@ -6369,10 +6389,18 @@ private:
     // one of them. Shared by the member (#3398) and constructor (#3425) paths
     // so the candidate rule has exactly one spelling.
     // per §22.5, fix #3424 / #3425
+    //
+    // fix #7233 (§22.5, §22.6, v0.377): `emit=false` binds SILENTLY — no
+    // diagnostic is drawn — and the reason the bind failed is recorded in
+    // `out.bind` either way. The built-in constructor's TRUE-REASON probe
+    // needs that: it has to decide whether the shared binder's "has no
+    // parameter named `X`" sentence is FALSE (X is a parameter of a declared
+    // form of a DIFFERENT arity, which the arity filter kept out of the
+    // candidate set) BEFORE the sentence is drawn.
     bool bindBuiltinCandidates(
         const std::vector<common::BuiltinFormals>& cands,
         const std::vector<ast::CallArgument>& args, SourceLocation loc,
-        const std::string& desc, BuiltinBind& out);
+        const std::string& desc, BuiltinBind& out, bool emit = true);
 
     // fix #3425 (§22.5 / §17.7 "The `new` operator", v0.283): the `new T(...)`
     // twin of #3398's `checkBuiltinNamedArgs`.
@@ -6407,7 +6435,25 @@ private:
     //
     // `head` is the resolved built-in type name, already established as NOT a
     // user type by the caller. // per §22.5 / §17.7, fix #3425
-    void checkBuiltinCtorNamedArgs(const ast::NewExpr& ne, const std::string& head);
+    //
+    // fix #6824 (§22.5, §22.6, v0.376): the check reads the ARGUMENT LIST
+    // and the SITE node, so the `new` site and the `base(...)` chain site of a
+    // built-in constructor share ONE body. `site` is the node the §22.5
+    // binding is PUBLISHED on (`SemaContext::setBuiltinCallBinding`), so
+    // codegen can read it back at either site.
+    //
+    // fix #7233 (§22.5, §22.10, v0.377): the §22.10 INHERITANCE-CLAUSE site
+    // of a built-in exception base joins them, and a clause has no `ast::Expr`
+    // node to key the binding on — its arguments are a bare
+    // `std::vector<ast::CallArgument>`. `clauseSite` is that vector: when it
+    // is non-null the §22.5 binding is published through the CLAUSE channel
+    // (`SemaContext::setInheritanceClauseBinding`, the same channel the
+    // USER-base clause site uses), and `site` is ignored. Exactly one of the
+    // two is non-null at every call site.
+    void checkBuiltinCtorNamedArgs(
+        const std::vector<ast::CallArgument>& args, const SourceLocation& loc,
+        const std::string& head, const ast::Expr* site,
+        const std::vector<ast::CallArgument>* clauseSite = nullptr);
     // fix #6782 (§7, §7.3, v0.340): the positional twin of the member check
     // below, for the declared non-nullable parameters of `head`. The check
     // reads the ARGUMENT LIST, so the `new` site and the `base(...)` chain
@@ -6416,8 +6462,26 @@ private:
         const std::vector<ast::CallArgument>& args, const std::string& head);
     // fix #7820 (§5.1, §22.6, v0.350): the argument TYPES of a built-in
     // constructor against the declared parameter types in the registry rows.
-    void checkBuiltinCtorArgTypes(const ast::NewExpr& ne,
-                                  const std::string& head);
+    //
+    // fix #6824 (§22.5, §22.6, v0.376): the check reads the ARGUMENT LIST
+    // and the TARGET type, so the `new` site and the `base(...)` chain site of
+    // a built-in constructor share ONE body.
+    void checkBuiltinCtorArgTypes(
+        const std::vector<ast::CallArgument>& args, const SourceLocation& loc,
+        const std::string& head, const TypeRef* target);
+    // fix #6824 (§22.6, §31.4, v0.376): the CLOSED CONSTRUCTOR SURFACE of a
+    // built-in exception type (§17.7, §31.4) — the declared forms of the
+    // head, and the refusal of an argument list that matches none of them.
+    // The check reads the ARGUMENT LIST, so the `new` site and the `base(...)`
+    // chain site of a built-in exception share ONE body.
+    //
+    // `what` names the site in the diagnostic ("`new Exception(...)`" at the
+    // `new` site, "`base(...)`" at the chain site). Returns TRUE when the
+    // argument list matches no declared form (the diagnostic has been
+    // reported).
+    bool checkBuiltinExceptionCtorSurface(
+        const std::vector<ast::CallArgument>& args, const SourceLocation& loc,
+        const std::string& head, const std::string& what);
 
     // §5.1: is a value of static type `from` implicitly convertible to
     // `to`? Identity is NOT counted here (that is the "exact" relation,

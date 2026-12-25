@@ -10800,6 +10800,105 @@ bool Emitter::rejectUnimplementedComparerCtor(const ast::NewExpr& ne,
     return true;
 }
 
+// fix #7233 (§22.5 "Evaluation order", v0.377): the ONE textual-order
+// pre-pass for a CONSTRUCTION SITE's arguments.
+//
+// §22.5: "A call's supplied argument expressions are evaluated in call-site
+// textual order — left to right as written, for positional and named
+// arguments alike; naming an argument changes which parameter it binds to,
+// never when it runs." The sentence is NORMATIVE and observable ("The order
+// is observable through side-effecting arguments and non-constant defaults …
+// and is normative"), and §22.5 says where it reaches: "every construction
+// site in the language reaches it through the same binding — a call, a `new`
+// expression, and a record construction alike".
+//
+// THE DEFECT THIS BODY REPAIRS. The built-in `base(...)` chain site
+// (`Emitter::emitBuiltinExceptionBaseArgs`) reads its two slots in PARAMETER
+// order — the `message` slot first, the second slot second — and lowers the
+// argument expression of each slot where it reads it. So a reordered named
+// chain call ran its arguments in the order the PARAMETERS are declared, not
+// the order they are WRITTEN: `base(cause := s.NewCause(), message := s.Msg)`
+// ran `s.Msg` first and `s.NewCause()` second, where §22.5 requires the
+// written order (`s.NewCause()` first). MEASURED on the base of this fix
+// (r49-m72-7233-r2 @ ac9ad0e16): the trace the program printed was `13`
+// (the message ran first) where §22.5 requires `31`; the `new` site of the
+// SAME constructor printed `31`.
+//
+// THE SHAPE. Lower every supplied argument ONCE, in TEXTUAL order, and pin
+// each result in `exprValueOverride_`; the site's own arm then reads the pins
+// (its `lowerExpr` of a pinned expression returns the pinned value) and
+// stores each value in the slot §22.5 BINDS it to. This is the shape the
+// `new` site has used since #3423, and the shape the USER-base chain site
+// has used since #4484 (`Emitter::prePopulateBasePositionalFields`, whose own
+// loop is source-indexed and re-keys only the STORE) — this body is the ONE
+// function all three now run.
+//
+// WHEN PINS ARE NEEDED. `binding` is the §22.5 binding sema published for the
+// site (`paramToArg[p]` = the argument index bound to parameter `p`). A null
+// binding, or an IDENTITY one (every parameter bound to its own position),
+// needs no pins: the site's textual read of the slots IS the parameter order
+// then, and the pre-pass would only add work.
+//
+// Each argument is lowered exactly once, and the pins are dropped when the
+// caller's `CtorArgPins` is destroyed — so a second lowering of the same
+// node (a monomorphized clone) never sees a stale value.
+//
+// fix #7233 (§37.6 *Unbound owned temporaries* / §36.1 *A callee that
+// stores a plain argument* / §37.8 / §12.8, v0.377): the FRESH OWNED CLASS
+// ARGUMENT TEMPORARIES are registered HERE, as each argument is lowered, on
+// the channel the caller names (`ownedTempSink`) — the SAME pair
+// (`isFreshOwnedClassArgProducer` / `registerFreshOwnedClassArgTemp`) the
+// `new` site's `buildOrderedArgs` and the USER-base chain site read (#1019 /
+// #10616). The registration is what makes §36.1's exception-path paragraph
+// hold at a construction site: "an argument that throws after an earlier one
+// was evaluated must release the earlier one" — the earlier one's disposal
+// fires on the UNWIND edge (the sink's disposal fires on the normal edge and
+// on the unwind edge, and a given exit goes one way only), so the fresh owned
+// temporary is released exactly once whichever way the construction leaves.
+//
+// The registration is a BORROW-formal one (the built-in exception
+// constructor's parameters are borrows — §31.4: "The cause instance is never
+// retained"), so the value is disposed at the scope end of the scope the
+// construction is written in, and NOT handed to the callee.
+bool Emitter::pinCtorArgsInTextualOrder(
+        const std::vector<ast::CallArgument>& args,
+        const std::vector<int>* binding, CtorArgPins& pins,
+        llvm::function_ref<std::vector<Disposal>&()> ownedTempSink) {
+    if (!binding) return false;
+    bool isNonIdentity = false;
+    for (std::size_t j = 0; j < binding->size(); ++j) {
+        if ((*binding)[j] != static_cast<int>(j)) { isNonIdentity = true; break; }
+    }
+    if (!isNonIdentity) return false;
+    for (const auto& arg : args) {
+        if (!arg.value) continue;
+        // A `ref`/`out` argument and a discard are positional-only, and the
+        // table's rows never bind them to another parameter — skip them, as
+        // the `new` site's own pre-pass has always done.
+        if (arg.isDiscard || !arg.modifier.empty()) continue;
+        if (exprValueOverride_.count(arg.value.get())) continue;
+        if (llvm::Value* pv = lowerExpr(*arg.value)) {
+            pinExprValue(arg.value.get(), pv);
+            pins.pins.push_back(arg.value.get());
+            // fix #7233 (ownership): the fresh owned class argument
+            // temporary is registered HERE — before the NEXT argument runs —
+            // so a later argument's throw releases it.
+            if (ownedTempSink &&
+                isFreshOwnedClassArgProducer(arg.value.get(),
+                                             /*transferredOwnedSlotNulled=*/false,
+                                             /*argWrapperMinted=*/false))
+                registerFreshOwnedClassArgTemp(arg.value.get(), pv,
+                                               /*formalModifier=*/"",
+                                               ownedTempSink());
+        }
+    }
+    return true;
+}
+
+Emitter::CtorArgPins::~CtorArgPins() {
+    for (const ast::Expr* e : pins) em.exprValueOverride_.erase(e);
+}
+
 llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // §17.7 `new(args)` shorthand: there is no explicit `ne.type` — the target
@@ -11123,6 +11222,11 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
     // value the constructor wrote (the call-site analogue of ensureOutVarSlots).
     ensureCtorOutVarSlots(ne, rt);
     if (!rt->declaration) {
+        // fix #7233 (§22.5 "Evaluation order", v0.377): the textual-order
+        // pre-pass is now the ONE body every construction site runs — see
+        // `pinCtorArgsInTextualOrder` (defined below this function) and the
+        // built-in `base(...)` chain site, which reads the same pins.
+        //
         // fix #3423 (§22.5, v0.283): same pre-pass as lowerCallDispatch.
         // A non-identity builtin ctor binding (published by sema's
         // checkBuiltinCtorNamedArgs) means named args bind to different parameter
@@ -11139,29 +11243,14 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
         // The pins belong to THIS lowering of `ne` and are dropped when the
         // block exits, whichever return the arm takes, so a second lowering of
         // the same node (a monomorphized clone) never sees a stale value.
-        struct CtorArgPins {
-            std::unordered_map<const ast::Expr*, PinnedValue>& map;
-            std::vector<const ast::Expr*> pins;
-            ~CtorArgPins() { for (const ast::Expr* e : pins) map.erase(e); }
-        } ctorArgPins{exprValueOverride_, {}};
-        if (const auto* bnd = ctx_.builtinCallBinding(ne)) {
-            bool isNonIdentity = false;
-            for (std::size_t j = 0; j < bnd->size(); ++j) {
-                if ((*bnd)[j] != static_cast<int>(j)) { isNonIdentity = true; break; }
-            }
-            if (isNonIdentity) {
-                for (const auto& arg : ne.args) {
-                    if (arg.value) {
-                        if (arg.isDiscard || !arg.modifier.empty()) continue;
-                        if (exprValueOverride_.count(arg.value.get())) continue;
-                        if (llvm::Value* pv = lowerExpr(*arg.value)) {
-                            pinExprValue(arg.value.get(), pv);
-                            ctorArgPins.pins.push_back(arg.value.get());
-                        }
-                    }
-                }
-            }
-        }
+        // fix #7233 (§22.5 "Evaluation order", v0.377): the pre-pass is now
+        // the ONE body every construction site runs (`pinCtorArgsInTextual-
+        // Order`), so the `new` site, the built-in `base(...)` chain site and
+        // the §22.10 inheritance-clause site cannot disagree about WHEN an
+        // argument runs.
+        CtorArgPins ctorArgPins(*this);
+        pinCtorArgsInTextualOrder(ne.args, ctx_.builtinCallBinding(ne),
+                                  ctorArgPins);
         // §6.5 / §24 (#1646): user construction of a producer-side event source
         // — `new EventSource<T>()` / `new AsyncEventSource<T>()` (the constructors
         // are public as of stdlib §6.5, v0.187). These have no user TypeSymbol
@@ -11214,11 +11303,18 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 std::size_t msgArgIdx = 0;
                 std::size_t pnArgIdx = 1;
                 if (bnd && bnd->size() == ne.args.size()) {
-                    msgArgIdx = (*bnd)[0];
-                    if (ne.args.size() >= 2) pnArgIdx = (*bnd)[1];
+                    // fix #7233 (§22.5, v0.377): a binding entry of -1 means
+                    // "this parameter is bound by no argument"; the index is
+                    // read as an `int` and only then narrowed, so the range
+                    // check below is the one that keeps an unbound parameter
+                    // from indexing the argument list out of bounds.
+                    if ((*bnd)[0] >= 0)
+                        msgArgIdx = static_cast<std::size_t>((*bnd)[0]);
+                    if (ne.args.size() >= 2 && (*bnd)[1] >= 0)
+                        pnArgIdx = static_cast<std::size_t>((*bnd)[1]);
                 }
                 // arg0 = message (string).
-                if (!ne.args.empty() && ne.args[msgArgIdx].value) {
+                if (msgArgIdx < ne.args.size() && ne.args[msgArgIdx].value) {
                     llvm::Value* msgStr = lowerExpr(*ne.args[msgArgIdx].value);
                     if (msgStr) {
                         // §31.1 / §28.9 (#1033): the exception OWNS its Message.
@@ -11241,7 +11337,8 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // (§31.4): a `string` second argument is ArgumentException's
                 // paramName (→ ParamName@32); anything else is the (message,
                 // cause) overload's cause, snapshotted into CauseChain@24 (#811).
-                if (ne.args.size() >= 2 && ne.args[pnArgIdx].value) {
+                if (ne.args.size() >= 2 && pnArgIdx < ne.args.size() &&
+                    ne.args[pnArgIdx].value) {
                     const sema::TypeRef* a1ty = ctx_.exprType(*ne.args[pnArgIdx].value);
                     bool argIsString = a1ty &&
                         a1ty->kind == sema::TypeRef::Kind::Primitive &&
@@ -11278,8 +11375,23 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                             // no one afterwards — dispose+reclaim it now (its data
                             // is already copied). A named variable / field cause
                             // stays with its own owner (not a NewExpr → skipped).
+                            //
+                            // fix #7233 (§22.5 / §37.8, v0.377): the argument
+                            // read here is the one §22.5 BOUND to the second
+                            // parameter (`pnArgIdx`), not the argument in
+                            // POSITION 1. Before this fix a reordered named
+                            // construction (`new Exception(cause := new
+                            // Exception("c"), message := "m")`) read the
+                            // MESSAGE argument here, saw that it is not a
+                            // `new` expression, and left the fresh CAUSE
+                            // undisposed — it was owned by nobody and leaked
+                            // ("14400 byte(s) in 200 object(s)" over 200
+                            // iterations, MEASURED on the base of this fix at
+                            // r49-m72-7233-r2 @ ac9ad0e16). The `new` site and
+                            // the `base(...)` chain site must agree on WHICH
+                            // argument is the cause.
                             if (dynamic_cast<const ast::NewExpr*>(
-                                    ne.args[1].value.get()))
+                                    ne.args[pnArgIdx].value.get()))
                                 emitDisposeAndReclaim(cause);
                         }
                     }

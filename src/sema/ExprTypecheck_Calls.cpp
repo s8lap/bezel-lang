@@ -35676,9 +35676,14 @@ ExprTC::BindResult ExprTC::bindArgsToParams(
     const std::string& calleeDesc, bool emit) {
     BindResult res;
     res.paramToArg.assign(params.size(), -1);
-    auto fail = [&](const std::string& msg) -> BindResult {
+    // fix #7233 (§22.5, §22.6, v0.377): the reason the failure names, so a
+    // caller that has to REPLACE the report can tell the violations apart.
+    auto fail = [&](const std::string& msg, BindResult::Reason why,
+                    std::string param = std::string()) -> BindResult {
         if (emit) ctx_.diagnostics().report(Severity::Error, loc, msg);
         res.ok = false;
+        res.reason = why;
+        res.reasonParam = std::move(param);
         return res;
     };
 
@@ -35692,12 +35697,14 @@ ExprTC::BindResult ExprTC::bindArgsToParams(
                 return fail(calleeDesc +
                             ": a positional argument may not follow a named "
                             "argument (§22.5 — named arguments come after all "
-                            "positional arguments)");
+                            "positional arguments)",
+                            BindResult::Reason::PositionalAfterNamed);
             if (pos >= params.size())
                 return fail(calleeDesc + " supplies " +
                             std::to_string(args.size()) +
                             " argument(s) but the parameter list has " +
-                            std::to_string(params.size()) + " (§22.5)");
+                            std::to_string(params.size()) + " (§22.5)",
+                            BindResult::Reason::TooManyArguments);
             res.paramToArg[pos] = static_cast<int>(ai);
             ++pos;
         } else {
@@ -35708,13 +35715,17 @@ ExprTC::BindResult ExprTC::bindArgsToParams(
             // per §22.5: a named argument names an existing parameter.
             if (idx >= params.size())
                 return fail(calleeDesc + " has no parameter named `" +
-                            std::string(a.name) + "` (§22.5)");
+                            std::string(a.name) + "` (§22.5)",
+                            BindResult::Reason::UnknownName,
+                            std::string(a.name));
             // per §22.5: no parameter may be bound twice (positionally then
             // by name, or by two named arguments).
             if (res.paramToArg[idx] != -1)
                 return fail(calleeDesc + ": parameter `" +
                             std::string(a.name) +
-                            "` is bound more than once (§22.5)");
+                            "` is bound more than once (§22.5)",
+                            BindResult::Reason::BoundTwice,
+                            std::string(a.name));
             res.paramToArg[idx] = static_cast<int>(ai);
         }
     }
@@ -35726,7 +35737,9 @@ ExprTC::BindResult ExprTC::bindArgsToParams(
         if (res.paramToArg[j] == -1 && !params.hasDefault(j))
             return fail(calleeDesc + ": required parameter `" +
                         std::string(params.name(j)) +
-                        "` is not supplied (§22.5)");
+                        "` is not supplied (§22.5)",
+                        BindResult::Reason::MissingRequired,
+                        std::string(params.name(j)));
     }
 
     res.ok = true;
@@ -36611,13 +36624,60 @@ void ExprTC::checkChainCallBinding(const ast::ConstructorDecl& cd) {
         // copy of the §7.3 rule is introduced.
         if (isThis) return;
         std::string baseHead;
+        const TypeRef* baseRef = nullptr;
         for (const TypeRef* br : nonSymbolBaseRefsOf(currentType_)) {
             if (!isBuiltinExceptionRef(br)) continue;
             baseHead = std::string(namedRefSimpleName(br));
+            baseRef = br;
             break;
         }
         if (baseHead.empty()) return;
+        //
+        // fix #6824 (§5.1, §22.5, §22.6, §31.4, v0.376): the REST of the
+        // same hole. The §7.3 nullability check above is ONE of the FOUR
+        // checks the `new` site of the SAME constructor runs; the other
+        // three reached the chain site NOWHERE:
+        //
+        //  * the CLOSED CONSTRUCTOR SURFACE (§17.7, §31.4): `base(a, b, c)`
+        //    into a built-in exception compiled, and codegen dropped the
+        //    surplus silently — the chain call's argument list was read at
+        //    `args[0]` / `args[1]` and the rest was never looked at.
+        //  * the ARGUMENT TYPES (§5.1, §22.6): `base(m)` with `m: int` at a
+        //    declared `message: string` compiled and reached CODEGEN, which
+        //    read the message slot as a string and aborted the LLVM
+        //    verifier — a miscompile, not a diagnostic.
+        //  * the ARGUMENT NAMES (§22.5): `base(m := m)` compiled — the name
+        //    named no parameter of the declared constructor and was neither
+        //    matched nor rejected.
+        //
+        // So the chain call is led into the `new` site's OWN bodies: one
+        // function answers for both construction sites of one built-in
+        // constructor, and the two cannot disagree about ADMISSION.
+        //
+        // The ORDER is the `new` site's order: the closed surface first (the
+        // arity is already wrong, so binding names against a declared list
+        // would only cascade — #3425), then the §22.5 names, then the §7.3
+        // nullability, then the §5.1 types (the last only when the earlier
+        // ones spoke nothing, so a call they already rejected draws ONE
+        // diagnostic).
+        const std::string siteWhat =
+            "`base(...)` chain call into `" + baseHead + "`";
+        if (checkBuiltinExceptionCtorSurface(chain->args, chain->span.begin,
+                                              baseHead, siteWhat))
+            return;
+        const std::size_t diagsAtEntry =
+            ctx_.diagnostics().diagnostics().size();
+        // §22.5: the names, bound by the `new` site's OWN binder. The
+        // binding is published on the CHAIN CALL node, which is what
+        // codegen's chain-call arm reads back.
+        checkBuiltinCtorNamedArgs(chain->args, chain->span.begin, baseHead,
+                                  /*site=*/chain);
+        // §7.3: the declared non-nullable positions.
         checkBuiltinNullableCtorArgs(chain->args, baseHead);
+        // §5.1: the declared parameter types.
+        if (ctx_.diagnostics().diagnostics().size() == diagsAtEntry)
+            checkBuiltinCtorArgTypes(chain->args, chain->span.begin, baseHead,
+                                     baseRef);
         return;
     }
     if (target->hasPositionalFields && ctx_.isImported(target)) return;
@@ -41970,7 +42030,7 @@ void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
 bool ExprTC::bindBuiltinCandidates(
     const std::vector<common::BuiltinFormals>& cands,
     const std::vector<ast::CallArgument>& args, SourceLocation loc,
-    const std::string& desc, BuiltinBind& out) {
+    const std::string& desc, BuiltinBind& out, bool emit) {
     for (const auto& f : cands) {
         // Silent first: a candidate that does not bind is not an error while
         // another candidate may still claim the call (`emit=false` is the same
@@ -41987,32 +42047,41 @@ bool ExprTC::bindBuiltinCandidates(
         // One candidate: re-run it with reporting on, so the reader gets the
         // SHARED binder's diagnostic — byte-identical to the one a
         // user-declared callee draws for the same §22.5 violation.
-        bindArgsToParams(
+        //
+        // fix #7233 (§22.5, §22.6, v0.377): the report is SUPPRESSED when
+        // the caller asked for a silent bind (`emit=false`) — the built-in
+        // constructor's TRUE-REASON probe has to decide whether the shared
+        // binder's sentence is FALSE before it is drawn — and the reason the
+        // bind failed is recorded in `out.bind` either way.
+        BindResult b = bindArgsToParams(
             sema::FormalsView::ofNames(cands[0].names, cands[0].required), args,
-            loc, desc, /*emit=*/true);
+            loc, desc, /*emit=*/emit);
+        out.bind = std::move(b);
         return false;
     }
     // Several candidates and none binds: the shared binder can only name one
     // of them, and naming an arbitrary one would tell the reader that the
     // OTHER overload's names are unknown when they are simply not the ones
     // they wrote. List every declared spelling instead.
-    std::string lists;
-    for (std::size_t i = 0; i < cands.size(); ++i) {
-        if (i) lists += " | ";
-        lists += "(";
-        for (std::size_t j = 0; j < cands[i].names.size(); ++j) {
-            if (j) lists += ", ";
-            lists += std::string(cands[i].names[j]);
+    if (emit) {
+        std::string lists;
+        for (std::size_t i = 0; i < cands.size(); ++i) {
+            if (i) lists += " | ";
+            lists += "(";
+            for (std::size_t j = 0; j < cands[i].names.size(); ++j) {
+                if (j) lists += ", ";
+                lists += std::string(cands[i].names[j]);
+            }
+            lists += ")";
         }
-        lists += ")";
+        ctx_.diagnostics().report(
+            Severity::Error, loc,
+            desc + ": the named arguments match none of the declared overloads at "
+                 + std::to_string(args.size()) +
+            " argument(s) — the standard library declares " + lists +
+            " (\xC2\xA7""22.5). Use one overload's parameter names, in declaration "
+            "order, or pass the arguments positionally.");
     }
-    ctx_.diagnostics().report(
-        Severity::Error, loc,
-        desc + ": the named arguments match none of the declared overloads at "
-             + std::to_string(args.size()) +
-        " argument(s) — the standard library declares " + lists +
-        " (\xC2\xA7""22.5). Use one overload's parameter names, in declaration "
-        "order, or pass the arguments positionally.");
     return false;
 }
 

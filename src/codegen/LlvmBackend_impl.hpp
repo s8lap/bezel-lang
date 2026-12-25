@@ -17971,8 +17971,14 @@ private:
     // receiver is the 0 == 0 case) and resolves `U -> int` then `T -> string`.
     // fix #6704: stores a built-in exception base call's message / paramName /
     // cause into the inherited §31.4 header slots of `obj`.
+    //
+    // fix #6824 (§22.5, v0.376): `binding` is the §22.5 binding the call's
+    // NAMED arguments produced (`SemaContext::builtinCallBinding`), mapping a
+    // PARAMETER index to the ARGUMENT index bound to it. `nullptr` means the
+    // call bound positionally.
     void emitBuiltinExceptionBaseArgs(
-        const std::vector<ast::CallArgument>& args, llvm::Value* obj);
+        const std::vector<ast::CallArgument>& args, llvm::Value* obj,
+        const std::vector<int>* binding = nullptr);
 
     void emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                           const sema::TypeSymbol* root = nullptr);
@@ -26701,6 +26707,59 @@ private:
         CallArgPins(const CallArgPins&) = delete;
         CallArgPins& operator=(const CallArgPins&) = delete;
     };
+
+    // fix #7233 (§22.5 "Evaluation order", v0.377): the ONE textual-order
+    // pre-pass for a CONSTRUCTION SITE's arguments — the `new` expression, the
+    // `base(...)` chain and the §22.10 inheritance clause alike.
+    //
+    // §22.5: "A call's supplied argument expressions are evaluated in call-site
+    // textual order — left to right as written, for positional and named
+    // arguments alike; naming an argument changes which parameter it binds to,
+    // never when it runs."
+    //
+    // The pre-pass lowers every supplied argument ONCE, in TEXTUAL order, and
+    // pins each result in `exprValueOverride_`; the site's own arm then reads
+    // the pins (through `lowerExpr`) and stores each value in the slot §22.5
+    // BINDS it to. Without it an arm that reads its slots in PARAMETER order
+    // (the message slot before the second slot) runs the arguments in the
+    // wrong order — the defect the built-in `base(...)` chain site had.
+    //
+    // The pins live for the construction site's lowering only: the RAII
+    // `CtorArgPins` drops them when it is destroyed, so a second lowering of
+    // the same node (a monomorphized clone) never sees a stale value.
+    struct CtorArgPins {
+        Emitter& em;
+        std::vector<const ast::Expr*> pins;
+        explicit CtorArgPins(Emitter& e) : em(e) {}
+        ~CtorArgPins();
+        CtorArgPins(const CtorArgPins&) = delete;
+        CtorArgPins& operator=(const CtorArgPins&) = delete;
+    };
+    // The pre-pass itself: lower every supplied argument in textual order and
+    // pin it. `binding` is the §22.5 binding sema published for the site
+    // (`paramToArg[p]` = the argument index bound to parameter `p`); a null
+    // binding, or an IDENTITY one (every parameter bound to its own position),
+    // needs no pins — the site's own textual read is already the parameter
+    // order.
+    //
+    // fix #7233 (§37.6 *Unbound owned temporaries* / §36.1 *A callee that
+    // stores a plain argument* / §37.8 / §12.8, v0.377): `ownedTempSink`, when
+    // non-null, is the channel the FRESH OWNED CLASS ARGUMENT TEMPORARIES are
+    // registered on — the SAME pair (`isFreshOwnedClassArgProducer` /
+    // `registerFreshOwnedClassArgTemp`) the `new` site's `buildOrderedArgs` and
+    // the USER-base chain site read (#1019 / #10616). The registration happens
+    // HERE, as each argument is lowered, so a LATER argument that throws
+    // releases the earlier one: the sink's disposal fires on the unwind edge
+    // as well as on the normal edge (§36.1's exception-path paragraph).
+    //
+    // The pre-pass RETURNS whether it ran (it does not run for a null or
+    // IDENTITY binding), so the caller knows whether an argument it lowers
+    // itself has already been registered.
+    bool pinCtorArgsInTextualOrder(const std::vector<ast::CallArgument>& args,
+                                   const std::vector<int>* binding,
+                                   CtorArgPins& pins,
+                                   llvm::function_ref<std::vector<Disposal>&()>
+                                       ownedTempSink = nullptr);
 
     // Is an arrow body that produced no value valid (§21.7, §4.7)? Yes if the
     // declared return type produces no value, or if none is declared and the
