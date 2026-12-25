@@ -1689,6 +1689,16 @@ private:
     ConstShiftDomainFault findConstShiftDomainFaultInScope(const ast::Expr& e,
                                                            Scope* scope);
 
+    // fix #11461 (§6.1 / §17.14, v0.377): the second fault probe paired with
+    // `foldIntConstExpr` — for the ONE integer division whose quotient is not
+    // representable (`long.MinValue / -1` is 2^63). The fold performs the
+    // division in the host's widest signed integer, where that pair is
+    // undefined behaviour and traps, so the fold declines it and this probe
+    // finds the fault. Same identifier resolution
+    // (`resolveConstIdentInScope`), so the walk sees the same const values
+    // the fold sees.
+    bool findConstDivOverflowInScope(const ast::Expr& e, Scope* scope);
+
     void resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref);
 
     // fix #4764 (§27.8, v0.307): the alias-transparency arm of resolveNamed

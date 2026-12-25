@@ -3672,6 +3672,22 @@ TypeRef* Resolver::resolveType(const ast::Type& t, Scope* scope) {
                         "(§6.5/§17.14); write `(k & " +
                         std::to_string(sf.width - 1) +
                         ")` if the modular count is intended");
+                } else if (findConstDivOverflowInScope(*sz, scope)) {
+                    // fix #11461 (§6.1 / §17.14, v0.377): the size divides
+                    // the most negative `long` value by -1 — the one integer
+                    // division whose quotient is not representable. The fold
+                    // declines it (the host's signed division traps on that
+                    // pair, and the compiler used to die with a SIGFPE and no
+                    // diagnostic), so without this probe the size would
+                    // silently degrade to codegen's scalar fallback. As with
+                    // the shift-domain fault above, an inline-array SIZE
+                    // expression is not visited by ExprTC, so this is the
+                    // only place the fault can be reported.
+                    ctx_.diagnostics().report(
+                        Severity::Error, sz->span.begin,
+                        "an inline-array size overflows: " +
+                        sema::constDivOverflowFaultText());
+                    ref->arraySizeFaultReported = true;
                 }
             }
             break;
@@ -4106,6 +4122,16 @@ ConstShiftDomainFault Resolver::findConstShiftDomainFaultInScope(
             return resolveConstIdentInScope(name, d, scope);
         };
     return findConstShiftDomainFault(e, resolve);
+}
+
+// fix #11461 (§6.1 / §17.14, v0.377): the sibling probe — the ONE integer
+// division whose quotient is not representable (`long.MinValue / -1`).
+bool Resolver::findConstDivOverflowInScope(const ast::Expr& e, Scope* scope) {
+    std::function<std::optional<long long>(std::string_view, int)> resolve =
+        [this, scope](std::string_view name, int d) {
+            return resolveConstIdentInScope(name, d, scope);
+        };
+    return sema::containsConstDivOverflow(e, resolve);
 }
 
 // fix #4188 (§27.8, v0.298): see the declaration comment in

@@ -29456,8 +29456,19 @@ void ExprTC::checkConstEvalFault(const ast::Expr& e) {
     // The root of a const initializer whose own range check reports the same
     // value (a local compile-time const, an explicitly typed class const)
     // keeps that diagnostic; a nested overflow is reported here.
+    //
+    // fix #11461 (§6.1 / §17.14, v0.377): the declaration's own range check
+    // reports the root's overflow only when the AST-level fold produced a
+    // VALUE for that root — the check rejects a value against the declared
+    // type. A root whose fold DECLINED has no value: `long.MinValue / -1`,
+    // the one integer division whose quotient is not representable, is an
+    // evaluation fault (§6.1) and the AST-level fold leaves it without one
+    // (the host's signed `/` is undefined behaviour on that pair, and traps).
+    // Nothing is left for the declaration's range check to reject, so the
+    // fault is reported HERE, at the constant expression, as §17.14 requires.
     if (auto it = constInitRoots_.find(&e);
-        it != constInitRoots_.end() && (!it->second || *it->second == p))
+        it != constInitRoots_.end() && (!it->second || *it->second == p) &&
+        foldIntConstExprTC(e).has_value())
         return;
     // §17.14: an operand a constant short-circuits contributes no fault.
     if (constDeadOperandDepth_ > 0) return;
@@ -29659,6 +29670,24 @@ void ExprTC::foldLocalConstArraySize(TypeRef* declType) {
         } else {
             declType->arraySizeValue = *v;
         }
+    } else if (!declType->arraySizeFaultReported &&
+               containsConstDivOverflow(*declType->arraySize, resolve, 0)) {
+        // fix #11461 (§6.1 / §17.14, v0.377): the size divides the most
+        // negative `long` value by -1 — the one integer division whose
+        // quotient is not representable. The fold declines it (the host's
+        // signed division traps on that pair, and the compiler used to die
+        // with a SIGFPE and no diagnostic at all), so without this probe the
+        // size would silently degrade to codegen's scalar fallback. The
+        // resolver's own inline-array site reports the same fault for a
+        // member/module const's size — the local const's size is folded HERE,
+        // because the local was not bound at type-resolution time, so this is
+        // the only place that can report it. `arraySizeFaultReported` keeps
+        // the two folds from reporting it twice.
+        ctx_.diagnostics().report(
+            Severity::Error, declType->arraySize->span.begin,
+            "an inline-array size overflows: " +
+                constDivOverflowFaultText());
+        declType->arraySizeFaultReported = true;
     }
 }
 

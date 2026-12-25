@@ -288,7 +288,31 @@ std::optional<long long> foldIntConst(
         auto v = foldIntConst(*u->operand, resolveIdent, depth + 1,
                               resolveMemberAccess, typeOfRef, decider);
         if (!v) return std::nullopt;
-        if (u->op == "-") return -*v;
+        if (u->op == "-") {
+            // fix #11461 (§6.1 / §17.14, v0.377): unary `-` is checked for
+            // overflow, so the negation of a value whose negation has no
+            // representable result is an EVALUATION FAULT — "a compile error
+            // at the constant expression, never a deferred runtime fault". The
+            // faulting expression has no value, so the fold declines and the
+            // caller reports it (the typed fold, `ExprTC::checkConstEvalFault`,
+            // reports it at the expression).
+            //
+            // §4.2's boundary carve-out is NOT a fault: the immediate literal
+            // operand of unary `-` is read as its negation, so
+            // `-9223372036854775808L` denotes `long.MinValue` and
+            // `-2147483648` denotes `int.MinValue`. Those magnitudes are not
+            // representable as a POSITIVE value, so the host's signed `-` on
+            // the folded bit pattern is undefined behaviour; the two's-
+            // complement negation in UNSIGNED arithmetic is well defined for
+            // every input and yields the very same bits.
+            const bool literalOperand = dynamic_cast<
+                const ast::IntLiteralExpr*>(u->operand.get()) != nullptr;
+            if (!literalOperand &&
+                *v == std::numeric_limits<long long>::min())
+                return std::nullopt;  // `-long.MinValue` overflows (§6.1)
+            return static_cast<long long>(
+                0ULL - static_cast<unsigned long long>(*v));
+        }
         if (u->op == "+") return *v;
         if (u->op == "~") {
             // fix #11349 (§6.5, v0.376): the complement is taken over the
@@ -341,12 +365,42 @@ std::optional<long long> foldIntConst(
         if (b->op == "+") return *l + *r;
         if (b->op == "-") return *l - *r;
         if (b->op == "*") return *l * *r;
-        if (b->op == "/")
-            return *r == 0 ? std::nullopt : std::optional<long long>(*l / *r);
+        // fix #11461 (§6.1 / §17.14, v0.377): the ONE integer division whose
+        // mathematical result is not representable — `long.MinValue / -1` is
+        // 2^63 — OVERFLOWS, so it is an evaluation fault: "a compile error at
+        // the constant expression, never a deferred runtime fault". The host's
+        // signed `/` is undefined behaviour on that pair, and on x86-64 it is
+        // an `idiv` that TRAPS: the constant folder used to SIGFPE the
+        // compiler, with no diagnostic at all. The faulting expression has no
+        // value, so the fold declines and the caller reports it.
+        //
+        // The narrower widths do not fault HERE: `int.MinValue / -1` is
+        // 2^31, which the fold (which computes in the host's `long long`)
+        // represents, and the declaration's own range check rejects the value
+        // against the declared `int` type — the diagnostic that shape has
+        // always had (§6.1 / Appendix C.11).
+        if (b->op == "/") {
+            if (*r == 0) return std::nullopt;
+            if (*r == -1 && *l == std::numeric_limits<long long>::min())
+                return std::nullopt;  // the quotient overflows (§6.1)
+            return *l / *r;
+        }
         // §2 / §22.12 (#1211): `mod` is Bezel's modulo keyword; it maps to
         // the same C++ `%` operation with the same zero-divisor guard.
-        if (b->op == "%" || b->op == "mod")
-            return *r == 0 ? std::nullopt : std::optional<long long>(*l % *r);
+        //
+        // fix #11461 (§6.1, v0.377): `mod`'s mathematical result on the
+        // `MinValue / -1` pair is 0, which IS representable, so `mod` does
+        // NOT raise there — the runtime's own lowering selects 0 on that one
+        // path (codegen's `mod` emits `srem` against a substituted divisor
+        // and selects 0, so that `srem` is never the undefined-behaviour
+        // pair). The host's signed `%` IS undefined behaviour on that pair
+        // (and traps), so the result is computed without it.
+        if (b->op == "%" || b->op == "mod") {
+            if (*r == 0) return std::nullopt;
+            if (*r == -1 && *l == std::numeric_limits<long long>::min())
+                return 0;  // the remainder is 0 (§6.1)
+            return *l % *r;
+        }
         // §6.5 / §17.14 (v0.242, #3045): a shift count outside the left
         // operand's `0 .. width−1` domain is an evaluation FAULT — §17.14:
         // "An evaluation fault — integer or `decimal` overflow, division or
@@ -582,6 +636,60 @@ bool containsConstDivByZero(
                                       decider);
     }
     return false;
+}
+
+// fix #11461 (§6.1 / §17.14, v0.377): the sibling of containsConstDivByZero
+// for the ONE integer division whose quotient is not representable —
+// `long.MinValue / -1` is 2^63, which no 64-bit type holds. §6.1: "An
+// operation whose mathematical result is not representable in the result type
+// raises OverflowException" — and at compile time that fault is the compile
+// error §17.14 names, reported AT the constant expression.
+//
+// The `mod` spelling is NOT a fault on that pair: its mathematical result is
+// 0, which IS representable, so the walk reports the division only.
+//
+// `resolveIdent` must be the SAME resolver passed to the sibling
+// `foldIntConst` call, so both walks see consistent const values.
+bool containsConstDivOverflow(
+    const ast::Expr& e,
+    const std::function<std::optional<long long>(std::string_view, int)>&
+        resolveIdent,
+    int depth,
+    const ConstRefTypeResolver* typeOfRef) {
+    if (depth > 64) return false;  // cyclic / runaway const reference
+    if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        if (!b->left || !b->right) return false;
+        if (b->op == "/") {
+            const auto l = foldIntConst(*b->left, resolveIdent, depth + 1,
+                                        nullptr, typeOfRef);
+            const auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
+                                        nullptr, typeOfRef);
+            if (l && r && *l == std::numeric_limits<long long>::min() &&
+                *r == -1)
+                return true;
+        }
+        return containsConstDivOverflow(*b->left, resolveIdent, depth + 1,
+                                        typeOfRef) ||
+               containsConstDivOverflow(*b->right, resolveIdent, depth + 1,
+                                        typeOfRef);
+    }
+    if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
+        return u->operand &&
+               containsConstDivOverflow(*u->operand, resolveIdent, depth + 1,
+                                        typeOfRef);
+    return false;
+}
+
+// fix #11461 (§6.1 / §17.14, v0.377): the ONE diagnostic text for the
+// division-overflow fault, shared by the sites that report it — the
+// inline-array size, in the resolver (a member/module const's size) and in
+// ExprTC (a local const's size, which the resolver could not fold because
+// the local was not bound yet). One spelling of one decision.
+std::string constDivOverflowFaultText() {
+    return "the division's quotient is not representable — the most negative "
+           "`long` value divided by `-1` is 2^63 — and a constant expression "
+           "that faults is a compile error at the constant expression "
+           "(§6.1 / §17.14)";
 }
 
 // per §6.5 (v0.242, #3045). The eight integer-family primitives are the only

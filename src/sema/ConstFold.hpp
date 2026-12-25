@@ -174,6 +174,36 @@ bool containsConstDivByZero(
     const ConstRefTypeResolver* typeOfRef = nullptr,
     const ConstIfDecider* decider = nullptr);
 
+// fix #11461 (§6.1 / §17.14, v0.377): the sibling of `containsConstDivByZero`
+// for the ONE integer division whose quotient is not representable —
+// `long.MinValue / -1` is 2^63, which no 64-bit type holds. §6.1: "An
+// operation whose mathematical result is not representable in the result type
+// raises OverflowException" — and at compile time that fault is the compile
+// error §17.14 names, reported AT the constant expression. The constant
+// folder performs the division in the host's widest signed integer, where
+// that one pair is undefined behaviour and traps (the compiler died with a
+// SIGFPE, with no diagnostic at all), so the fold DECLINES it and this probe
+// finds it.
+//
+// The `mod` spelling is NOT a fault on that pair: its mathematical result is
+// 0, which IS representable — the walk reports the division only.
+//
+// `resolveIdent` should be the SAME resolver passed to the sibling
+// `foldIntConst` call so both walks see consistent const values.
+bool containsConstDivOverflow(
+    const ast::Expr& e,
+    const std::function<std::optional<long long>(std::string_view, int)>&
+        resolveIdent,
+    int depth = 0,
+    const ConstRefTypeResolver* typeOfRef = nullptr);
+
+// fix #11461 (§6.1 / §17.14, v0.377): the ONE diagnostic text for the
+// division-overflow fault, shared by the sites that report it (the
+// inline-array size — in the resolver for a member/module const's size, and
+// in ExprTC for a local const's size, which the resolver could not fold
+// because the local was not bound yet). One spelling of one decision.
+std::string constDivOverflowFaultText();
+
 // per §6.5 (v0.242, #3045): the shift count's DOMAIN is `0 .. width−1`, where
 // width is the bit width of the **left (shifted) operand's type** — 8 for
 // `byte`/`sbyte`, 16 for `short`/`ushort`, 32 for `int`/`uint`, 64 for

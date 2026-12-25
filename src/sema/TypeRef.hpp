@@ -197,6 +197,14 @@ struct TypeRef {
     // member-level `const` whose initializer is an int literal. -1 = not folded
     // (codegen falls back to the IntLiteralExpr text, or to a scalar default).
     long long arraySizeValue = -1;
+    // fix #11461 (§6.1 / §17.14, v0.377): the size expression's evaluation
+    // FAULT was already reported (the one integer division whose quotient is
+    // not representable). The size is folded in TWO places — at type
+    // resolution (a member/module const's size) and in ExprTC (a local
+    // const's size, which the resolver could not fold because the local was
+    // not bound yet) — and the second fold would report the same fault a
+    // second time. The flag is the ONE record that the fault was reported.
+    bool arraySizeFaultReported = false;
     bool arrayOwned = false;
     TypeRef* arrayElement = nullptr;
 
