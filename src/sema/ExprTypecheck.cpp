@@ -11281,6 +11281,45 @@ static bool isBuiltinMemberReference(const SemaContext& ctx,
     return dynamic_cast<TypeSymbol*>(ctx.exprSymbol(*id)) != nullptr;
 }
 
+// fix #10652 (§22.6, §27.1.1, §27.6, v0.368): see the header.
+ExprTC::CellGrade ExprTC::gradeFunctionCell(const ast::Expr* arg,
+                                            const TypeRef* from,
+                                            const TypeRef* to, bool formed,
+                                            bool isGenericCandidate) {
+    auto* method =
+        arg ? dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*arg)) : nullptr;
+    const bool toFunction = to->kind == TypeRef::Kind::Function;
+    if (method && !formed &&
+        (toFunction || to->kind == TypeRef::Kind::Primitive) &&
+        methodRefOverloadCandidates(method, arg).size() > 1)
+        // An extension member is not formed per candidate
+        // (`narrowIntConstantToTarget`), so nothing is known of it here.
+        return toFunction && !method->parent ? CellGrade::Unknown
+                                             : CellGrade::NotApplicable;
+    // Two different function types are related by §27.1.1 and §27.6 alone,
+    // which the rows of `gradeTypeCell` do not hold.
+    const CellGrade byType = gradeTypeCell(from, to, isGenericCandidate);
+    if (!toFunction || byType >= CellGrade::Convert ||
+        (from->nullable && !to->nullable))
+        return byType;
+    if (!method && !(arg && isBuiltinMemberReference(ctx_, arg)))
+        return functionTypesConvertible(from, to, isSubtype)
+                   ? CellGrade::Convert
+                   : CellGrade::NotApplicable;
+    const auto bridges = [this](const TypeRef* source, const TypeRef* target) {
+        return functionSlotTypeRefEqual(source, target) ||
+               implicitlyConvertible(source, target);
+    };
+    if (from->funcParams.size() != to->funcParams.size())
+        return CellGrade::NotApplicable;
+    for (std::size_t i = 0; i < from->funcParams.size(); ++i)
+        if (from->funcParams[i].modifier != to->funcParams[i].modifier ||
+            !bridges(to->funcParams[i].type, from->funcParams[i].type))
+            return CellGrade::NotApplicable;
+    return bridges(from->funcReturn, to->funcReturn) ? CellGrade::Convert
+                                                     : CellGrade::NotApplicable;
+}
+
 // fix #10520 (§5.1 "Reference conversions" / §12.9 / §22.6 stage 3, v0.363):
 // the §5.1 CONVERSION TABLE's own refusal of a BUILT-IN GENERIC target, as a
 // pure predicate. See the declaration's comment (ExprTypecheck_impl.hpp) for
@@ -23152,6 +23191,11 @@ ExprTC::GenericHeadReach ExprTC::genericHeadReach(
     if (!from || !to || from->kind != TypeRef::Kind::Named ||
         to->kind != TypeRef::Kind::Named || to->genericArgs.empty())
         return R::Unknown;
+    // per §5.1, §14.2: every declaration of `from` was read and none names
+    // the head of `to` (sema/DeclaredSupertypes.hpp).
+    if (DeclaredSupertypes(ctx_).reach(from, to).verdict ==
+        SupertypeReach::NotReached)
+        return R::NotReached;
     if (!to->declaration) {
         const std::string_view toName = namedTypeSimpleName(to);
         if (toName.empty()) return R::Unknown;
@@ -23200,6 +23244,47 @@ ExprTC::GenericHeadReach ExprTC::genericHeadReach(
 // interface-scrutinee counterpart of typeTestGenericInstantiationImpossible,
 // reasoning over the pattern class's conforming interface instantiations rather
 // than a single class-chain projection.
+// per §5.1 *Reference conversions*, §12.9, §14.2 (v0.370): the grade the
+// declared-supertype relation gives a pair of named types (sema/
+// DeclaredSupertypes.hpp). `Unknown` means that the relation does not decide
+// the pair: a declaration on the way is outside it, the types differ in their
+// type arguments only, or the arguments may name a generic candidate's own type
+// parameters. It never says "not applicable" from a list it has not read in
+// full. An identical pair is the caller's row.
+ExprTC::CellGrade ExprTC::gradeDeclaredSupertype(const TypeRef* from,
+                                                 const TypeRef* to,
+                                                 bool isGenericCandidate) {
+    using G = CellGrade;
+    const DeclaredSupertypes::Reach reach =
+        DeclaredSupertypes(ctx_).reach(from, to);
+    if (reach.verdict == SupertypeReach::Unknown) return G::Unknown;
+    // A downcast is not reached either. An argument that a type test has
+    // narrowed is recorded with its narrowed type (§7.4), so the grade is
+    // read from the type the value has at the call.
+    if (reach.verdict == SupertypeReach::NotReached) return G::NotApplicable;
+    // §7: no implicit conversion from a nullable to a non-nullable type.
+    if (from->nullable && !to->nullable) return G::NotApplicable;
+    if (to->genericArgs.empty()) return G::Convert;
+    if (isGenericCandidate) return G::Unknown;
+    // The head is reached; §12.9 decides between its instantiations.
+    switch (genericHeadReach(from, to, nullptr)) {
+        case GenericHeadReach::Converts: return G::Convert;
+        case GenericHeadReach::OtherArgs: return G::NotApplicable;
+        case GenericHeadReach::NotReached:
+        case GenericHeadReach::Unknown: break;
+    }
+    for (const TypeRef* declared : reach.instantiations)
+        if (variantGenericAssignable(ctx_, const_cast<TypeRef*>(declared), to,
+                                     isSubtype, nullptr))
+            return G::Convert;
+    // None converts. The list holds every instantiation of the head that
+    // `from` reaches when `from` is one itself or its declarations were read
+    // in full, and then the pair is not applicable.
+    return DeclaredSupertypes(ctx_).sameHead(from, to) || reach.closure.complete
+               ? G::NotApplicable
+               : G::Unknown;
+}
+
 bool ExprTC::typeTestInterfaceInstantiationImpossible(const TypeRef* scrutTy,
                                                       const TypeRef* patTy) {
     if (!scrutTy || !patTy) return false;

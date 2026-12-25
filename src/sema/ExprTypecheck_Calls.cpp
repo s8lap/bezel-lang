@@ -499,6 +499,18 @@ static bool isOpenTypeParamRef(const TypeRef* t) {
            t->genericArgs.empty() && t->isResolvedTypeParam();
 }
 
+// A type parameter the resolver recorded, at any depth of `t`.
+static bool mentionsOpenTypeParamRef(const TypeRef* t) {
+    if (!t) return false;
+    if (isOpenTypeParamRef(t)) return true;
+    for (const TypeRef* ga : t->genericArgs)
+        if (mentionsOpenTypeParamRef(ga)) return true;
+    if (mentionsOpenTypeParamRef(t->arrayElement)) return true;
+    for (const TypeRef::FuncParam& fp : t->funcParams)
+        if (mentionsOpenTypeParamRef(fp.type)) return true;
+    return mentionsOpenTypeParamRef(t->funcReturn);
+}
+
 // fix #8742 / #8741 (§14.2 *Type-parameter bounds*, v0.359): `where S: U`,
 // where U's substitution has NO declaration to walk -- a primitive, or an
 // opaque type parameter in scope. "A substitution S for `T` satisfies
@@ -4192,8 +4204,10 @@ ExprTC::ArgMatch ExprTC::classifyArg(const TypeRef* argTy,
     // target (§7). `implicitlyConvertible` below already owns the lift and
     // the refusal for the pair (its #10719 arm), so this arm adds only the
     // IDENTITY the two spellings were missing. The head is read through
-    // #10719's authority, so a USER type of the same name is not one.
-    {
+    // #10719's authority, so a USER type of the same name is not one. A head
+    // with type arguments (`Range<int>`, `Range<long>`) does not name one type
+    // and is not compared here (#10652).
+    if (argTy->genericArgs.empty() && paramTy->genericArgs.empty()) {
         const std::string_view vbh = stdlibValueBuiltinHeadName(argTy);
         if (!vbh.empty() && vbh == stdlibValueBuiltinHeadName(paramTy)) {
             if (argTy->nullable && !paramTy->nullable)
@@ -4687,7 +4701,7 @@ static bool isNonIntegerTargetForTargetTypedConstant(const TypeRef* pt) {
 static std::string overloadAmbiguityMessage(
     const std::string& calleeDesc, const std::vector<std::string>& candNames,
     const std::vector<std::size_t>& appl, const std::vector<bool>& fillsDefault,
-    const std::string& extraNote) {
+    const std::string& extraNote, bool literalSeparates = false) {
     std::string msg = "ambiguous call to " + calleeDesc +
                       ": no overload is unambiguously better (§22.6); "
                       "candidates:";
@@ -4707,7 +4721,13 @@ static std::string overloadAmbiguityMessage(
             allFillDefaults = false;
             break;
         }
-    if (allFillDefaults) {
+    if (literalSeparates) {
+        // §22.6 *Collection-literal arguments* (v0.368): "A literal has no
+        // static type to cast, so the diagnostic names the remedy that works".
+        msg += "\nbind the collection literal to a local of the intended type "
+               "and pass the local, so exactly one candidate is an exact match "
+               "(a collection literal has no static type to cast)";
+    } else if (allFillDefaults) {
         msg += "\nsupply the omitted optional argument(s) explicitly (§22.5) "
                "so only one candidate's defaults apply — an explicit cast "
                "cannot resolve a tie between candidates that differ only in "
@@ -4718,6 +4738,27 @@ static std::string overloadAmbiguityMessage(
     }
     msg += extraNote;
     return msg;
+}
+
+// Do the candidates `appl` differ in the parameter type a collection-literal
+// argument meets? Then binding the literal to a typed local separates them.
+static bool collectionLiteralSeparates(
+    const std::vector<const ast::Expr*>& argExprs,
+    const std::vector<std::vector<const TypeRef*>>& paramTypes,
+    const std::vector<std::size_t>& appl) {
+    for (std::size_t i = 0; i < argExprs.size(); ++i) {
+        if (!dynamic_cast<const ast::CollectionLiteralExpr*>(argExprs[i]))
+            continue;
+        const TypeRef* first = paramTypes[appl.front()][i];
+        for (std::size_t c : appl) {
+            const TypeRef* pt = paramTypes[c][i];
+            if (first && pt &&
+                (!sameTypeBySpelling(first, pt) ||
+                 first->nullable != pt->nullable))
+                return true;
+        }
+    }
+    return false;
 }
 
 // fix #6593 (a) (§22.6 *The argument's static type*, v0.361): see the header.
@@ -4768,6 +4809,368 @@ static bool lambdaSlotAdmitsNoClosure(const TypeRef* slot) {
     return slot->primitive != PrimitiveType::Object;
 }
 
+// The lazy `IEnumerable<T>` that a deferred stdlib §5 operator yields: a named
+// ref with a type argument and no name (the test of `checkAssignableRows`,
+// #7625, #8098).
+static bool isUnnamedLazySequence(const TypeRef* t) {
+    return t && t->kind == TypeRef::Kind::Named && !t->declaration &&
+           !t->astNode && !t->genericArgs.empty() && t->importedName.empty();
+}
+
+// The types `classifyArg` decides: a primitive, the unit type, a declared type
+// without type arguments, a built-in exception class (#5862) and a stdlib value
+// type (#10658). It reads neither the type arguments of a constructed type nor
+// the interfaces of a built-in one.
+bool ExprTC::classifyArgDecides(const TypeRef* t) {
+    if (!t) return false;
+    if (t->kind == TypeRef::Kind::Primitive || t->kind == TypeRef::Kind::Unit)
+        return true;
+    if (t->kind != TypeRef::Kind::Named || !t->genericArgs.empty()) return false;
+    return t->declaration || isBuiltinExceptionRef(t) ||
+           !stdlibValueBuiltinHeadName(t).empty();
+}
+
+// Does `test` hold of a type inside `t`, at any depth?
+template <typename Test>
+static bool anyPartOfType(const TypeRef* t, const Test& test) {
+    if (!t) return false;
+    const auto holds = [&](const TypeRef* part) {
+        return part && (test(part) || anyPartOfType(part, test));
+    };
+    return std::any_of(t->genericArgs.begin(), t->genericArgs.end(), holds) ||
+           std::any_of(t->funcParams.begin(), t->funcParams.end(),
+                       [&](const auto& param) { return holds(param.type); }) ||
+           holds(t->arrayElement) || holds(t->funcReturn);
+}
+
+// Does a type inside `t` have no name: `Array<...>` of a lazy sequence, a
+// function that returns one? The conversion check knows no such type either.
+static bool hidesLazySequence(const TypeRef* t) {
+    return anyPartOfType(t, isUnnamedLazySequence);
+}
+
+// Is `arg` a lazy sequence, or a type with one inside, at a parameter type that
+// names `IOrderedEnumerable`? Its ref does not say whether it is ordered.
+static bool orderIsUnknownAt(const TypeRef* arg, const TypeRef* to) {
+    const auto ordered = [](const TypeRef* t) {
+        return namedTypeSimpleName(t) == "IOrderedEnumerable";
+    };
+    return (isUnnamedLazySequence(arg) || hidesLazySequence(arg)) &&
+           (ordered(to) || anyPartOfType(to, ordered));
+}
+
+// `t` with every standard-library type in it, at any depth, in the
+// declaration-less spelling an annotation resolves to (#10719). A library
+// interface that has a symbol has it in both spellings; a lazy sequence, which
+// has no name, is the `IEnumerable<T>` it is.
+const TypeRef* ExprTC::underLibraryName(const TypeRef* t) {
+    if (!t) return t;
+    TypeRef named = *t;
+    bool changed = false;
+    const auto respell = [&](auto& part) {
+        const TypeRef* spelled = underLibraryName(part);
+        if (spelled == part) return;
+        part = const_cast<TypeRef*>(spelled);
+        changed = true;
+    };
+    switch (t->kind) {
+        case TypeRef::Kind::Named:
+            if (t->declaration && !isUserDeclaredTypeSym(t->declaration) &&
+                !t->declaration->isSynthesizedBuiltinInterface) {
+                named.importedName = t->declaration->name;
+                named.declaration = nullptr;
+                named.astNode = nullptr;
+                changed = true;
+            } else if (isUnnamedLazySequence(t)) {
+                named.importedName = "IEnumerable";
+                changed = true;
+            }
+            for (auto& arg : named.genericArgs) respell(arg);
+            break;
+        case TypeRef::Kind::InlineArray:
+            respell(named.arrayElement);
+            break;
+        case TypeRef::Kind::Function:
+            for (auto& param : named.funcParams) respell(param.type);
+            respell(named.funcReturn);
+            break;
+        default:
+            break;
+    }
+    return changed ? ctx_.makeTypeRef(std::move(named)) : t;
+}
+
+// The grade of an argument of type `from` at a parameter of type `to`, read
+// from the two types alone (§5.1, §12.9, §22.6). `Unknown` is the grade of a
+// pair of named types whose declarations could not be read in full: the caller
+// then leaves the call as undecided as it was before this grade existed.
+ExprTC::CellGrade ExprTC::gradeTypeCell(const TypeRef* from, const TypeRef* to,
+                                        bool isGenericCandidate) {
+    using G = CellGrade;
+    if (!from || !to || from->kind == TypeRef::Kind::Error ||
+        to->kind == TypeRef::Kind::Error)
+        return G::Unknown;
+    // The result of a deferred stdlib §5 operator (`xs.Where(...)`) is an
+    // `IEnumerable<T>` whose ref carries no head name (#7625, #8098), and
+    // `sameTypeBySpelling` calls a ref without a name equal to every built-in
+    // head with the same type arguments. It is graded under its name. The ref
+    // does not say whether an ordering operator made it, so it is graded at
+    // `IOrderedEnumerable<T>` as at `IEnumerable<T>`: a call with a candidate
+    // for each stays ambiguous.
+    if (isUnnamedLazySequence(from)) {
+        if (to->kind == TypeRef::Kind::Named && to->isResolvedTypeParam())
+            return G::Unknown;
+        TypeRef named = *from;
+        named.importedName =
+            to->kind == TypeRef::Kind::Named &&
+                    namedTypeSimpleName(to) == "IOrderedEnumerable"
+                ? "IOrderedEnumerable"
+                : "IEnumerable";
+        return gradeTypeCell(&named, to, isGenericCandidate);
+    }
+    // Inside another type the sequence is graded under its name too, at the
+    // same rule for `IOrderedEnumerable<T>`. A function that returns one is left
+    // open: its type does not say that the sequence it returns is a new object.
+    if (hidesLazySequence(from)) {
+        if (from->kind == TypeRef::Kind::Function) return G::Unknown;
+        if (orderIsUnknownAt(from, to))
+            return sameTypeBySpelling(from, to) ? G::Exact : G::Unknown;
+    }
+    // A standard-library type read from a library member (`DateTime.UtcNow`,
+    // `Stopwatch.StartNew()`) carries the compiler's own symbol, an annotated
+    // one only its name (#10719). Both are graded under the name.
+    from = underLibraryName(from);
+    to = underLibraryName(to);
+    if (sameTypeBySpelling(from, to)) return G::Exact;
+    // §5.1 *Reference conversions*: a named type reaches another along its
+    // declarations, and where every declaration was read the relation decides.
+    const G declared = gradeDeclaredSupertype(from, to, isGenericCandidate);
+    if (declared != G::Unknown) return declared;
+    // fix #6709 (§12.9): the generic head `to` names is reached at other type
+    // arguments only (`DogBox: Box<Dog>` at `IBox<string>`). A generic
+    // candidate's row may still name its own type parameters, so it is left to
+    // the inference.
+    const GenericHeadReach reach = isGenericCandidate
+                                       ? GenericHeadReach::Unknown
+                                       : genericHeadReach(from, to, nullptr);
+    if (classifyArgDecides(from)) {
+        switch (classifyArg(from, to)) {
+            case ArgMatch::Exact: return G::Exact;
+            case ArgMatch::Convert:
+                return reach == GenericHeadReach::OtherArgs ||
+                               reach == GenericHeadReach::NotReached
+                           ? G::NotApplicable
+                           : G::Convert;
+            case ArgMatch::NotApplicable: break;
+        }
+        // Which exception classes carry `IFailure` is stated in prose (§31.4,
+        // #8414), and the library interfaces of a standard-library value type
+        // are read below: `classifyArg` knows neither.
+        const bool toLibraryInterface =
+            to->kind == TypeRef::Kind::Named &&
+            (to->declaration
+                 ? to->declaration->isSynthesizedBuiltinInterface
+                 : common::isBuiltinInterfaceHead(to->headName()));
+        if (toLibraryInterface && isBuiltinExceptionRef(from) &&
+            namedTypeSimpleName(to) == "IFailure")
+            return G::Unknown;
+        if (classifyArgDecides(to) &&
+            !(toLibraryInterface && isStdlibValueBuiltinType(from)))
+            return G::NotApplicable;
+    }
+    if (sameTypeBySpelling(from, to)) return G::Exact;
+    // §7: no implicit conversion from a nullable to a non-nullable type.
+    if (from->nullable && !to->nullable) return G::NotApplicable;
+    // §5.1 *Nullable conversions*: `T` converts to `T?`.
+    if (from->nullable != to->nullable) {
+        TypeRef bare = *to;
+        bare.nullable = from->nullable;
+        if (sameTypeBySpelling(from, &bare)) return G::Convert;
+    }
+    if (to->kind == TypeRef::Kind::Primitive &&
+        to->primitive == PrimitiveType::Object)
+        return G::Convert;
+    // §5.1: "a type parameter to an interface or class its constraints
+    // guarantee conformance to", "directly or through a `where T: U` chain":
+    // it reaches what one of its bounds is or converts to.
+    const auto typeParam = [&](const TypeRef* t) {
+        return t->kind == TypeRef::Kind::Named && !t->declaration &&
+               t->genericArgs.empty() && !t->isResolvedNonTypeParam() &&
+               isInScopeTypeParam(t->headName());
+    };
+    if (typeParam(from)) {
+        bool reached = typeParam(to) &&
+                       typeParamIsSubtypeOfTypeParam(from->headName(),
+                                                     to->headName());
+        if (!reached)
+            forEachConstraintBound(
+                from->headName(),
+                [&](TypeRef* bound) {
+                    reached = bound && !typeParam(bound) &&
+                              gradeTypeCell(bound, to, false) >= G::Convert;
+                    return reached;
+                },
+                /*includeDeclarationless=*/true);
+        return reached ? G::Convert : G::NotApplicable;
+    }
+    if (differentInvariantInstantiations(from, to)) return G::NotApplicable;
+    if (reach == GenericHeadReach::Converts) return G::Convert;
+    if (reach == GenericHeadReach::OtherArgs ||
+        reach == GenericHeadReach::NotReached)
+        return G::NotApplicable;
+    if (from->kind == TypeRef::Kind::Named && to->kind == TypeRef::Kind::Named) {
+        // §5.1 "a type to an interface it implements or conforms to": a
+        // declared type reaches a built-in generic head at the instantiations
+        // its own bases carry (§14.2 *Interface conformance* rule 1).
+        if (from->declaration && isUserDeclaredTypeSym(from->declaration) &&
+            !to->declaration && !to->genericArgs.empty()) {
+            std::vector<TypeRef*> impls;
+            std::vector<std::unique_ptr<TypeRef>> owned;
+            collectUserBuiltinInstantiationsOf(from, namedTypeSimpleName(to),
+                                               impls, owned);
+            for (TypeRef* impl : impls)
+                if (gradeTypeCell(impl, to, false) >= G::Convert)
+                    return isGenericCandidate ? G::Unknown : G::Convert;
+        }
+        // §12.9: an instantiation of the same interface that `reach` does not
+        // refuse differs by the variance the interface declares.
+        if (from->declaration && to->declaration &&
+            (from->declaration == to->declaration ||
+             isSubtype(from->declaration, to->declaration)))
+            return isGenericCandidate ? G::Unknown : G::Convert;
+        // A built-in type names its ancestors by spelling (`Task<int>` reaches
+        // `Task`, a user class `IDisposable`).
+        if (!to->declaration && to->genericArgs.empty() &&
+            hasNamedAncestor(const_cast<TypeRef*>(from), namedRefSimpleName(to)))
+            return G::Convert;
+    }
+    // §14.2 *Interface conformance* rule 2, read at the standard library's own
+    // declaration: a standard-library value type conforms to the built-in
+    // interfaces that declaration lists and to no other. The relation does not
+    // read a record's interfaces; these two predicates do, and the assignment
+    // check asks the first of them for the same pair.
+    if (isStdlibValueBuiltinType(from) &&
+        to->kind == TypeRef::Kind::Named && !to->isResolvedTypeParam()) {
+        TypeRef bare = *from;
+        bare.nullable = false;
+        if (!to->declaration && common::isBuiltinInterfaceHead(to->headName())) {
+            switch (candidateConformsToDeclLessBuiltinIface(ctx_, &bare, to)) {
+                case DeclLessBuiltinIfaceConformance::Conforms: return G::Convert;
+                case DeclLessBuiltinIfaceConformance::Rejects:
+                    return G::NotApplicable;
+                case DeclLessBuiltinIfaceConformance::Defer: break;
+            }
+        } else if (to->declaration &&
+                   to->declaration->isSynthesizedBuiltinInterface) {
+            switch (stdlibValueBuiltinConformsToBuiltinIface(&bare, to, &ctx_)) {
+                case StdlibValueBuiltinIfaceConformance::Conforms:
+                    return G::Convert;
+                case StdlibValueBuiltinIfaceConformance::Rejects:
+                    return G::NotApplicable;
+                case StdlibValueBuiltinIfaceConformance::Defer: break;
+            }
+        }
+    }
+    // Two named types that no row above relates, and whose declarations the
+    // relation could not read in full (a span, a built-in the standard library
+    // document does not declare, an exception class at `IFailure`): no
+    // conversion may be denied from an incomplete list.
+    if (from->kind == TypeRef::Kind::Named && to->kind == TypeRef::Kind::Named)
+        return G::Unknown;
+    // §22.6 grades every position exact, converting or not applicable. Of any
+    // other pair one side is a primitive, a function type, the unit type or an
+    // inline array, whose conversions §5.1 lists in full and the rows above
+    // apply: a pair none of them relates is not applicable.
+    return G::NotApplicable;
+}
+
+// The grade of one argument expression at one candidate's parameter (§22.6
+// *Implicit conversions and tie-breaking*): `arg`, whose recorded type is
+// `argTy`, at `paramTy`. It is the only grader of an expression: the ranked
+// grid (`resolveOverload`) and the arm that ranks beside a built-in generic
+// argument (`resolveMethodOverload`) read it for an argument, and a collection
+// literal reads it for each of its elements, which §22.6 grades "as this section
+// grades an argument".
+//
+// The grade is a probe: §5.1's constant narrowing and the formation of a
+// method reference re-type the expression, so its recorded type is restored
+// afterwards (#6561, #6722). The winner's narrowing is published once, by
+// `publishWinnerNarrowing`.
+ExprTC::CellGrade ExprTC::gradeArgumentCell(const ast::Expr* arg,
+                                            const TypeRef* argTy,
+                                            const TypeRef* paramTy,
+                                            bool isRefOut,
+                                            bool isGenericCandidate) {
+    using G = CellGrade;
+    if (!paramTy || paramTy->kind == TypeRef::Kind::Error) return G::Unknown;
+    // Three literals have no static type of their own (§22.6).
+    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(arg))
+        return gradeCollectionLiteralCell(*cl, paramTy);
+    // "It is applicable at every nullable parameter and at no non-nullable one,
+    // and is graded alike at every candidate it reaches."
+    if (dynamic_cast<const ast::NullLiteralExpr*>(arg))
+        return paramTy->nullable ? G::Convert : G::NotApplicable;
+    if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(arg)) {
+        if (lambdaSlotAdmitsNoClosure(paramTy)) return G::NotApplicable;
+        switch (gradeLambdaLiteralCell(*lam, paramTy)) {
+            case LambdaCellGrade::Exact: return G::Exact;
+            case LambdaCellGrade::Convert: return G::Convert;
+            case LambdaCellGrade::NotApplicable: return G::NotApplicable;
+            case LambdaCellGrade::Unknown: break;  // judged by its type
+        }
+    }
+    if (!argTy) return G::Unknown;
+    // A range literal is "exact at a parameter of that type and converting at
+    // every other `Range<T>` parameter its target typing reaches".
+    if (auto* range = dynamic_cast<const ast::RangeExpr*>(arg);
+        range && (range->lo || range->hi) && paramTy->headName() == "Range" &&
+        paramTy->genericArgs.size() == 1 && !sameTypeBySpelling(argTy, paramTy)) {
+        G grade = G::Convert;
+        for (const ast::Expr* end : {range->lo.get(), range->hi.get()})
+            if (end)
+                grade = std::min(
+                    grade, gradeArgumentCell(end, ctx_.exprType(*end),
+                                             paramTy->genericArgs[0],
+                                             /*isRefOut=*/false,
+                                             isGenericCandidate));
+        return grade;
+    }
+    const TypeRef* graded = argTy;
+    if (arg) {
+        auto* e = const_cast<ast::Expr*>(arg);
+        auto* recorded = const_cast<TypeRef*>(argTy);
+        ctx_.setExprType(e, recorded);
+        graded = narrowIntConstantToTarget(arg, recorded,
+                                           const_cast<TypeRef*>(paramTy));
+        ctx_.setExprType(e, recorded);
+    }
+    // A re-typed integer constant converts, never exact: "§5.1's constant
+    // narrowing enters resolution as an applicability rule only" (#6554,
+    // #6722).
+    const bool narrowed =
+        graded != argTy && argTy->kind == TypeRef::Kind::Primitive;
+    // A read of a binding narrowed non-null is of its non-nullable type; a
+    // `ref` or `out` argument names the declared location (#6593).
+    if (arg && graded && graded->nullable && !isRefOut)
+        graded = argStaticTypeForOverload(arg, graded);
+    G grade = graded->kind == TypeRef::Kind::Function &&
+                      !hidesLazySequence(graded)
+                  ? gradeFunctionCell(arg, graded, paramTy,
+                                      /*formed=*/graded != argTy,
+                                      isGenericCandidate)
+                  : gradeTypeCell(graded, paramTy, isGenericCandidate);
+    if (grade == G::Exact && narrowed) grade = G::Convert;
+    // §4.2: a target-typed integer constant converts at every integer type
+    // that holds it, and reaches no other type (#6722).
+    if (isTargetTypedIntConstantArg(arg)) {
+        if (grade == G::Exact && isIntegerParamForOverload(paramTy))
+            grade = G::Convert;
+        if (isNonIntegerTargetForTargetTypedConstant(paramTy))
+            grade = G::NotApplicable;
+    }
+    return grade;
+}
+
 // §22.6 overload resolution among same-arity, all-positional candidates.
 ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::vector<std::vector<const TypeRef*>>& paramTypes,
@@ -4778,7 +5181,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     const std::vector<const ast::Expr*>& argExprs,
     const std::vector<bool>& isGeneric,
     const std::vector<bool>& inferenceFailed, bool gradeLambdaArgs,
-    bool gradeCollectionArgs, const std::vector<bool>& refOutCol,
+    const std::vector<bool>& refOutCol,
     bool neutralLambdaCols,
     const std::vector<std::vector<LambdaCellGrade>>* lambdaGrades) {
     OverloadResult res;
@@ -4795,25 +5198,14 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     if (gradeLambdaArgs || neutralLambdaCols)
         for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i)
             lambdaCol[i] = dynamic_cast<const ast::LambdaExpr*>(argExprs[i]);
-    // fix #10611 (§15.4 *Collection literals* / §22.6, v0.361): with
-    // `gradeCollectionArgs`, a COLLECTION-LITERAL argument's column is graded
-    // per candidate by `gradeCollectionLiteralCell` instead of being left
-    // unjudgeable. §15.4: "A collection literal has no standalone type. It is
-    // well-typed only in a context that provides the target type" — so the
-    // literal has no recorded type to grade from, and the `judgeable` guard
-    // below used to declare the WHOLE grid `Undecidable`: no candidate was
-    // selected, sema published no constructor for the `new` site, and
-    // codegen's `ctorForArgs` proxy adopted the first exact-arity candidate
-    // (whose parameter cannot admit the literal at all). fix #10629
-    // (§15.4 / §22.6, v0.362) passes the flag on the METHOD overload path
-    // too: there the arity fallback adopted the exact-arity candidate and the
-    // call was rejected by §15.4's own "cannot target" diagnostic.
+    // fix #10611, #10629, #10652 (§22.6 *Collection-literal arguments*,
+    // v0.368): a collection literal has no type to grade from; its elements
+    // decide its column, candidate by candidate (`gradeCollectionLiteralCell`).
     std::vector<const ast::CollectionLiteralExpr*> collectionCol(nArg,
                                                                   nullptr);
-    if (gradeCollectionArgs)
-        for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i)
-            collectionCol[i] =
-                dynamic_cast<const ast::CollectionLiteralExpr*>(argExprs[i]);
+    for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i)
+        collectionCol[i] =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(argExprs[i]);
 
     // Undecidable guard: §22.6 ranking is reliable only for the type pairs
     // checkAssignable judges — primitive↔primitive and non-generic
@@ -4863,24 +5255,51 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // `typeRefEqual` cannot tell two declaration-less refs with the same
     // type arguments apart — and 57 codegen rows went red. The
     // `genericArgs.empty()` guard below keeps that population out.
-    auto judgeable = [](const TypeRef* t) {
-        if (!t) return false;
-        switch (t->kind) {
-            case TypeRef::Kind::Primitive:
-            case TypeRef::Kind::Unit:
-                return true;
-            case TypeRef::Kind::Named:
-                // Non-generic, resolved named types only.
-                return (t->declaration != nullptr && t->genericArgs.empty()) ||
-                       isBuiltinExceptionRef(t) ||
-                       (t->genericArgs.empty() &&
-                        !stdlibValueBuiltinHeadName(t).empty());
-            default:
-                return false;  // Error, InlineArray, Function
+    //
+    // fix #10652 (§22.6, v0.368): a column where every candidate's parameter
+    // is the argument's own type is exact at each of them and asks for no
+    // judgement of that population, so it does not leave the other columns (a
+    // collection literal beside it) to the declaration order. At a `new`
+    // site only (no `isGeneric`): the method path ranks beside such an
+    // argument in `resolveMethodOverload`.
+    const auto exactAtEveryCandidate = [&](std::size_t i) {
+        if (!isGeneric.empty() || !argTypes[i]) return false;
+        for (const auto& pts : paramTypes)
+            if (i >= pts.size() || !pts[i] ||
+                gradeTypeCell(argTypes[i], pts[i], false) != CellGrade::Exact ||
+                // The ref of a lazy sequence does not say whether it is
+                // ordered: that grade is no certain one.
+                orderIsUnknownAt(argTypes[i], pts[i]))
+                return false;
+        return true;
+    };
+    // Beside a collection literal a plain argument of such a type is graded
+    // as the method path grades it, so the call is ranked and is not left to
+    // the declaration order. Only where every candidate's cell has a grade and
+    // no parameter there names a type parameter (a `this(...)` / `base(...)`
+    // row is not substituted); any other column leaves the call undecided as
+    // before (#6690).
+    const bool besideLiteral =
+        std::any_of(collectionCol.begin(), collectionCol.end(),
+                    [](const auto* cl) { return cl != nullptr; });
+    const auto gradedBesideLiteral = [&](std::size_t i) {
+        if (!besideLiteral || !isGeneric.empty() || !argTypes[i]) return false;
+        const ast::Expr* arg = i < argExprs.size() ? argExprs[i] : nullptr;
+        for (const auto& pts : paramTypes) {
+            if (i >= pts.size() || !pts[i] || mentionsOpenTypeParamRef(pts[i]))
+                return false;
+            if (gradeArgumentCell(arg, argTypes[i], pts[i],
+                                  i < refOutCol.size() && refOutCol[i],
+                                  /*isGenericCandidate=*/false) ==
+                CellGrade::Unknown)
+                return false;
         }
+        return true;
     };
     for (std::size_t i = 0; i < nArg; ++i)
-        if (!lambdaCol[i] && !collectionCol[i] && !judgeable(argTypes[i])) {
+        if (!lambdaCol[i] && !collectionCol[i] &&
+            !classifyArgDecides(argTypes[i]) && !exactAtEveryCandidate(i) &&
+            !gradedBesideLiteral(i)) {
             // fix #NNNN (§22.6, v0.298): all candidates are inapplicable when
             // the argument types themselves can't be judged.
             res.applicable.assign(nCand, false);
@@ -4901,7 +5320,7 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
         if (!isBuiltinExceptionRef(argTypes[i])) continue;
         for (const auto& pts : paramTypes) {
             const TypeRef* pt = i < pts.size() ? pts[i] : nullptr;
-            if (!pt || !judgeable(pt)) {
+            if (!pt || !classifyArgDecides(pt)) {
                 res.applicable.assign(nCand, false);
                 res.outcome = OverloadOutcome::Undecidable;
                 return res;
@@ -4944,44 +5363,11 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // fix #6642: candidate c has a lambda cell this grid cannot judge.
     std::vector<bool> lambdaUnknown(nCand, false);
     // fix #10611 (§15.4 / §22.6, v0.361): candidate c has a collection-literal
-    // cell this grid cannot judge (`collectionUnknown`), and candidate c's
-    // collection-literal cell ADMITS the literal (`collectionAdmits`) — the
-    // cell the §22.6 ranking needs to tell the collection-taking candidate
-    // from the one whose parameter cannot be the literal's target.
+    // cell this grid cannot judge (`collectionUnknown`).
     std::vector<bool> collectionUnknown(nCand, false);
-    std::vector<bool> collectionAdmits(nCand, false);
-    bool anyCollectionAdmits = false;
-    bool anyCollectionColumn = false;
-    for (std::size_t i = 0; i < nArg; ++i)
-        if (collectionCol[i]) anyCollectionColumn = true;
     for (std::size_t c = 0; c < nCand; ++c) {
         grid[c].resize(nArg);
         for (std::size_t i = 0; i < nArg; ++i) {
-            if (collectionCol[i]) {
-                // fix #10611 (§15.4 / §22.6, v0.361): a COLLECTION-LITERAL
-                // argument is graded against THIS candidate's formal: the
-                // literal is well-typed where the formal's type is a §15.4
-                // target it can be materialized against, and inapplicable
-                // where it is not. The cell is Exact (the literal's type IS
-                // the formal's type — §15.4's context typing).
-                ArgMatch m = ArgMatch::Exact;
-                switch (gradeCollectionLiteralCell(*collectionCol[i],
-                                                   paramTypes[c][i])) {
-                    case CollectionCellGrade::Unknown:
-                        collectionUnknown[c] = true;
-                        break;
-                    case CollectionCellGrade::NotApplicable:
-                        m = ArgMatch::NotApplicable;
-                        break;
-                    case CollectionCellGrade::Exact:
-                        collectionAdmits[c] = true;
-                        anyCollectionAdmits = true;
-                        break;
-                }
-                grid[c][i] = m;
-                if (m == ArgMatch::NotApplicable) res.applicable[c] = false;
-                continue;
-            }
             if (lambdaCol[i]) {
                 // fix #10806 (§22.6 *Lambda-literal arguments*, §5.1): a
                 // closure does not reach a PRIMITIVE parameter (§5.1 admits
@@ -5051,187 +5437,29 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                 if (m == ArgMatch::NotApplicable) res.applicable[c] = false;
                 continue;
             }
-            // fix #2985 (§22.6 + §5.1 v0.240 *Constant narrowing*): delegate
-            // to narrowIntConstantToTarget first so an in-range compile-time
-            // int constant (literal, local / member const, enum constant of
-            // the underlying type) is re-typed against THIS candidate's
-            // parameter TYPE before classifyArg judges Exact / Convert /
-            // NotApplicable. Without the call, `Pick(3)` against
-            // `Pick(byte)`/`Pick(string)` sees the literal's `int` typed as
-            // such against every candidate: `int → byte` is a NARROWING, not
-            // in §5.1's widening table, so it is NotApplicable; `int →
-            // string` is NotApplicable; both are rejected; the unique-winner
-            // resolution that §5.1's own worked example (`Set(level: byte)`
-            // called as `Set(3)`) promises fails. The narrower int types
-            // (byte / sbyte / short / ushort / uint / ulong) are precisely
-            // those narrowIntConstantToTarget re-types for; everything
-            // else (widening int, non-int target) returns `from` unchanged,
-            // preserving the prior behaviour and the §5.1 widening-table
-            // membership (without this delegation the inner classifyArg
-            // would still be the authority for the widening arm, exactly
-            // as before). Empty `argExprs` (the pre-#2985 call shape on any
-            // site that does not yet supply the AST arguments) skips the
-            // re-type and keeps the old behaviour verbatim.
-            const TypeRef* argTy = argTypes[i];
-            // fix #6554: whether THIS cell's grade was produced by a re-type,
-            // and the source type that re-type came from. Null unless the
-            // pre-pass below fired, so the Convert cap in the grading step
-            // never applies to a cell no conversion produced.
-            const PrimitiveType* narrowFromPrim = nullptr;
-            bool narrowFired = false;
-            if (!argExprs.empty() && i < argExprs.size() && argExprs[i]) {
-                // fix-forward #6561 (§5.1 "Constant narrowing" + §22.6,
-                // v0.338) — WHY THIS CELL'S RESULT IS A PROBE, NOT A
-                // PUBLICATION. narrowIntConstantToTarget MUTATES the shared
-                // `ctx_` record (setExprType) and every cell of this grid
-                // reads the SAME `argTypes[i]` entry, so the type that
-                // survives the loop is the LAST cell's, not the WINNER's.
-                //
-                // MEASURED on 1c5191ab (the rejected #6554 tip) by tracing
-                // every call — `Pick(short)` declared before `Pick(byte)`,
-                // called with `const N: int := 5`:
-                //
-                //   c=0  from=int  to=short  -> re-types, ctx_ := short
-                //   c=1  from=short to=byte  -> re-types, ctx_ := byte
-                //   §22.6 winner: c=0 (short, graded Exact)
-                //   recorded type left behind: BYTE   <-- disagrees
-                //
-                // §22.6 picks the RIGHT candidate; the recorded type then
-                // disagrees with the winning signature, and codegen's
-                // `coerceExprValueToSlot` gate (LlvmBackend_Layout.cpp) only
-                // narrows when `ctx_.exprType(arg)` IS the parameter width —
-                // it saw `byte` where the winner wanted `short`, declined,
-                // and emitted `i32 %5` into an `i16` parameter:
-                // "Call parameter type does not match function signature!"
-                // (IR verify failure). Reverse declaration order is
-                // unaffected because the last cell there agrees with the
-                // winner — so the defect is invisible to any single-order
-                // fixture, which is exactly the blind spot that let #6554
-                // through review.
-                //
-                // #6561 left grading order-dependent and published the
-                // winner's narrowing ONCE, after ranking — see
-                // `publishWinnerNarrowing` below. Since #6722 the recorded
-                // type is restored before every cell (below): with an
-                // `int`-sourced re-type graded Exact, the restore had turned
-                // `Pick(int)` / `Pick(byte)` ambiguous; v0.340 grades that
-                // re-type Convert, so `Pick(int)` is the identity winner.
-                //
-                // narrowIntConstantToTarget's signature takes TypeRef* (the
-                // #2925 mutating re-typing variant); both argTypes[i] and
-                // paramTypes[c][i] are const TypeRef*, so const_cast matches
-                // the existing pre-pass at line ~1141's pattern. The
-                // function may setExprType on the expression when the rule
-                // applies (a side effect that the existing pre-pass already
-                // documents); the AST itself is not touched.
-                // fix #6722 (§22.6, §5.1, v0.340): every cell is graded from
-                // the argument's own static type. Without this restore a cell
-                // saw the previous cell's re-type, and
-                // `narrowIntConstantToTarget` (which re-types only an
-                // expression whose recorded type IS `from`) declined: the
-                // second of `Pick(short)` / `Pick(byte)` on an `int` constant
-                // was graded inapplicable, and the first-declared won.
-                if (argTypes[i])
-                    ctx_.setExprType(const_cast<ast::Expr*>(argExprs[i]),
-                                     const_cast<TypeRef*>(argTypes[i]));
-                argTy = narrowIntConstantToTarget(
-                    argExprs[i],
-                    const_cast<TypeRef*>(argTypes[i]),
-                    const_cast<TypeRef*>(paramTypes[c][i]));
-                // "Fired" means the rule actually re-typed the argument —
-                // narrowIntConstantToTarget returns `from` untouched when it
-                // does not apply. A returned pointer differing from the input
-                // is that signal; the pointer compare, not the grade, is what
-                // the Convert cap below keys on.
-                narrowFired = (argTy != argTypes[i]);
-                if (narrowFired && argTypes[i] &&
-                    argTypes[i]->kind == TypeRef::Kind::Primitive)
-                    narrowFromPrim = &argTypes[i]->primitive;
-            }
-            // fix #6593 (a) (§22.6 *The argument's static type*, v0.361):
-            // "a read of a binding §7.4 has narrowed non-null is of its
-            // non-nullable type ... so a narrowed `d: Dog?` is exact at a
-            // `Dog` parameter and converts to an `Animal` or a `Dog?` one —
-            // `L(Dog)` beside `L(Animal)` selects the first, and `F(x: T)`
-            // beside `F(x: T?)` on a narrowed `T?` argument selects `F(T)`".
-            // Every cell is graded at that type, not at the declared one; a
-            // `ref`/`out` argument "names the binding's declared location
-            // instead" and keeps the declared type. This generalizes the
-            // #5862 arm (a narrowed built-in exception argument) and retires
-            // the #6002 regrade below, which graded such a read only when no
-            // candidate applied, and then as a conversion even to its own
-            // non-nullable type.
-            if (argTy && argTy->nullable && i < argExprs.size() &&
-                argExprs[i] && !(i < refOutCol.size() && refOutCol[i]))
-                argTy = argStaticTypeForOverload(argExprs[i], argTy);
-            ArgMatch m = classifyArg(argTy, paramTypes[c][i]);
-            // fix #6709 (§22.6, §12.9, §5.1, v0.339): `implicitlyConvertible`
-            // grades a declared `from` against a declared generic `to` by the
-            // HEADS alone (`isSubtype(DogBox, IBox)`), so `DogBox: Box<Dog>`
-            // was a Convert at `IBox<string>` too, and `F(IBox<Dog>)` beside
-            // `F(IBox<string>)` was reported ambiguous. A type converts to a
-            // generic interface only at an instantiation it reaches, varied
-            // only per §12.9 — `checkAssignable`'s #4892 arm, whose
-            // certain-mismatch half `genericHeadReach` reports as OtherArgs.
-            // A candidate with method type parameters of its own is left
-            // alone: its row may still name them free (an unbound `T`), and
-            // this grid has no list of them.
-            if (m == ArgMatch::Convert && argTy && paramTypes[c][i] &&
-                argTy->kind == TypeRef::Kind::Named && argTy->declaration &&
-                paramTypes[c][i]->kind == TypeRef::Kind::Named &&
-                paramTypes[c][i]->declaration &&
-                !paramTypes[c][i]->genericArgs.empty() &&
-                !(c < isGeneric.size() && isGeneric[c]) &&
-                genericHeadReach(argTy, paramTypes[c][i], nullptr) ==
-                    GenericHeadReach::OtherArgs)
-                m = ArgMatch::NotApplicable;
-            // fix #6554 (§5.1 "Constant narrowing" + §22.6, v0.338): §5.1 says
-            // the rule "participates in overload-resolution APPLICABILITY
-            // (§22.6)" — it never says the resulting cell is an EXACT match.
-            // #2985 could grade the re-typed cell Exact without harm because
-            // its whole population was `int`-SOURCED, where §4.2's
-            // target-typed integer constant means the literal has no type of
-            // its own: re-typing it to the parameter IS the identity, and the
-            // §5.1 worked example (`Set(level: byte)` called as `Set(3)`)
-            // depends on that. #6554 widened the SOURCE population to
-            // constants of ANY integer type, and for a constant with a real,
-            // DECLARED wider type (`const N: long := 42;`, `42L`) the
-            // narrowing to `int` is a genuine CONVERSION, not an identity.
-            // Grading it Exact ties with the candidate the argument already
-            // matches identically, and §22.6 then leaves the winner to
-            // DECLARATION ORDER. MEASURED on this tip — §22.6 Example 1:
-            //
-            //   Log(level: int): int / Log(level: long): bool; Log(42L)
-            //     long declared FIRST  -> compiles (bool)
-            //     int  declared FIRST  -> "the initializer for `x` … between
-            //                              integers and `bool` is never
-            //                              implicit" (§5.1)
-            //
-            // because `Log(int)` won the tie and returned `int`. Capping the
-            // re-typed cell at Convert restores §22.6's Exact-beats-Convert
-            // ranking, so the identity match wins in EITHER order.
-            //
-            // fix #6722 (§22.6 *The argument's static type*, v0.340): the cap
-            // applies to an `int` source too. "A compile-time integer
-            // constant ... is read at its own static type too — `int` for an
-            // unsuffixed literal that fits `int` ... — and §5.1's constant
-            // narrowing enters resolution as an *applicability* rule only: a
-            // candidate the narrowing reaches *converts* at that position,
-            // never exact". So `M(3)` against `M(int)` / `M(byte)` selects
-            // `M(int)`, and against `M(byte)` / `M(short)` is ambiguous.
-            if (m == ArgMatch::Exact && narrowFired && narrowFromPrim)
-                m = ArgMatch::Convert;
-            if (m == ArgMatch::Exact && i < argExprs.size() &&
-                isIntegerParamForOverload(paramTypes[c][i]) &&
-                isTargetTypedIntConstantArg(argExprs[i]))
-                m = ArgMatch::Convert;
-            // fix-forward #6722 (§4.2): integer targets only.
-            if (m != ArgMatch::NotApplicable && i < argExprs.size() &&
-                isNonIntegerTargetForTargetTypedConstant(paramTypes[c][i]) &&
-                isTargetTypedIntConstantArg(argExprs[i]))
-                m = ArgMatch::NotApplicable;
-            grid[c][i] = m;
-            if (m == ArgMatch::NotApplicable) res.applicable[c] = false;
+            const ast::Expr* arg = i < argExprs.size() ? argExprs[i] : nullptr;
+            CellGrade g = gradeArgumentCell(
+                arg, argTypes[i], paramTypes[c][i],
+                i < refOutCol.size() && refOutCol[i],
+                c < isGeneric.size() && isGeneric[c]);
+            // §14.5: "a candidate whose inference fails is inapplicable and
+            // drops out". A `T?` whose `T` nothing bound is not a nullable
+            // parameter that a `null` reaches (#6157).
+            if (c < inferenceFailed.size() && inferenceFailed[c] &&
+                dynamic_cast<const ast::NullLiteralExpr*>(arg))
+                g = CellGrade::NotApplicable;
+            if (collectionCol[i] && g == CellGrade::Unknown)
+                collectionUnknown[c] = true;
+            // An unknown parameter type filters no candidate; an argument that
+            // reaches a known one by no conversion found does not apply.
+            const bool filters = paramTypes[c][i] && !collectionCol[i];
+            grid[c][i] =
+                g == CellGrade::Convert ? ArgMatch::Convert
+                : g == CellGrade::NotApplicable ||
+                        (g == CellGrade::Unknown && filters)
+                    ? ArgMatch::NotApplicable
+                    : ArgMatch::Exact;
+            if (grid[c][i] == ArgMatch::NotApplicable) res.applicable[c] = false;
         }
     }
 
@@ -5245,33 +5473,17 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
             return res;
         }
 
-    // fix #10611 (§15.4 / §22.6, v0.361): the collection-literal column's
-    // two "cannot decide" arms, both of which leave the call EXACTLY as it
-    // was before the column was graded (the `Undecidable` fallback, so the
-    // call keeps the base's behaviour instead of becoming a reject):
+    // fix #10652 (§22.6 *Collection-literal arguments*, v0.368): what is left
+    // of the literal column's "cannot decide".
     //
-    //  * a candidate some other cell already ruled out is inapplicable
-    //    whatever its collection cell would be; an otherwise-applicable one
-    //    whose collection cell this grid cannot judge (an opaque type
-    //    parameter, a nested literal with no known target type) leaves the
-    //    ranking undecided — the same posture the lambda column takes
-    //    above;
-    //  * when NO candidate's parameter can be the literal's target, the
-    //    column decides NOTHING: the call was `Undecidable` before (the
-    //    literal has no type to grade from) and stays `Undecidable` now, so
-    //    a program that BUILT on the base still builds — the residual is
-    //    reported by the importer's #2658 loudness warning, as before.
+    // A literal with an element this compiler cannot grade (a lambda that
+    // `gradeLambdaLiteralCell` leaves open, an expression without a type)
+    // leaves its candidate applicable and unranked. §22.6 "never silently
+    // selects one": alone, that candidate is the call's; beside another
+    // applicable one the call is ambiguous, with the literal's remedy.
+    bool unranked = false;
     for (std::size_t c = 0; c < nCand; ++c)
-        if (res.applicable[c] && collectionUnknown[c]) {
-            res.applicable.assign(nCand, false);
-            res.outcome = OverloadOutcome::Undecidable;
-            return res;
-        }
-    if (gradeCollectionArgs && anyCollectionColumn && !anyCollectionAdmits) {
-        res.applicable.assign(nCand, false);
-        res.outcome = OverloadOutcome::Undecidable;
-        return res;
-    }
+        if (res.applicable[c] && collectionUnknown[c]) unranked = true;
 
     std::vector<std::size_t> appl;
     for (std::size_t c = 0; c < nCand; ++c)
@@ -5312,54 +5524,17 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
         }
     };
 
-    // fix #6157 (§22.6 / §7, v0.338): a bare `null` argument is typed as the
-    // nullable-`Object` sentinel, which `classifyArg` relates to no nullable
-    // parameter other than `Object?` itself, so `G(null)` beside `G(T)` /
-    // `G(T?)` had no applicable candidate. Reached only when ordinary grading
-    // found none: `null` is then applicable to every nullable parameter, as a
-    // conversion (it is no parameter type's exact match), and to no
-    // non-nullable one. A call ordinary grading already resolves is never
-    // regraded, so no selection that compiled before changes.
-    if (appl.empty() && !argExprs.empty()) {
-        bool regraded = false;
-        std::vector<std::vector<ArgMatch>> g2 = grid;
-        for (std::size_t i = 0; i < nArg && i < argExprs.size(); ++i) {
-            // A §7.4-narrowed read is no longer regraded here (#6002): the
-            // grid above already grades it at its non-nullable static type
-            // (fix #6593 (a)).
-            if (!dynamic_cast<const ast::NullLiteralExpr*>(argExprs[i]))
-                continue;
-            regraded = true;
-            for (std::size_t c = 0; c < nCand; ++c) {
-                const TypeRef* pt = paramTypes[c][i];
-                g2[c][i] = !pt || pt->nullable ? ArgMatch::Convert
-                                               : ArgMatch::NotApplicable;
-            }
-        }
-        if (regraded) {
-            for (std::size_t c = 0; c < nCand; ++c) {
-                // §14.5: "a candidate whose inference fails is inapplicable
-                // and drops out" — a `T?` whose `T` nothing bound is not a
-                // nullable parameter the `null` can be graded against.
-                if (c < inferenceFailed.size() && inferenceFailed[c])
-                    continue;
-                bool ok = true;
-                for (std::size_t i = 0; i < nArg; ++i)
-                    if (g2[c][i] == ArgMatch::NotApplicable) ok = false;
-                if (ok) appl.push_back(c);
-            }
-            if (!appl.empty()) {
-                grid = std::move(g2);
-                for (std::size_t c = 0; c < nCand; ++c)
-                    res.applicable[c] = false;
-                for (std::size_t c : appl) res.applicable[c] = true;
-            }
-        }
-    }
-
     // §22.6 step 4: no applicable candidate → unreachable, no candidates
     // cited.
     if (appl.empty()) {
+        // A literal whose element's own error is already reported is not
+        // reported twice.
+        if (ctx_.diagnostics().hasErrors() &&
+            std::any_of(collectionCol.begin(), collectionCol.end(),
+                        [](const auto* cl) { return cl != nullptr; })) {
+            res.outcome = OverloadOutcome::Unreachable;
+            return res;
+        }
         ctx_.diagnostics().report(
             Severity::Error, loc,
             "no overload of " + calleeDesc +
@@ -5424,8 +5599,14 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
                y < isGeneric.size() && !isGeneric[x] && isGeneric[y];
     };
 
+    // An element whose own error is already reported is not reported twice.
+    if (unranked && ctx_.diagnostics().hasErrors()) {
+        res.applicable.assign(nCand, false);
+        res.outcome = OverloadOutcome::Undecidable;
+        return res;
+    }
     for (std::size_t cx : appl) {
-        bool dominatesAll = true;
+        bool dominatesAll = !unranked;
         for (std::size_t cy : appl) {
             if (cx == cy) continue;
             if (!unambiguouslyBetter(cx, cy)) { dominatesAll = false; break; }
@@ -5442,8 +5623,9 @@ ExprTC::OverloadResult ExprTC::resolveOverload(
     // cite the applicable candidates.
     ctx_.diagnostics().report(
         Severity::Error, loc,
-        overloadAmbiguityMessage(calleeDesc, candNames, appl, fillsDefault,
-                                 extraNote));
+        overloadAmbiguityMessage(
+            calleeDesc, candNames, appl, fillsDefault, extraNote,
+            collectionLiteralSeparates(argExprs, paramTypes, appl)));
     res.outcome = OverloadOutcome::Ambiguous;
     return res;
 }
@@ -7017,143 +7199,95 @@ ExprTC::LambdaCellGrade ExprTC::gradeLambdaLiteralCell(
     return G::NotApplicable;
 }
 
-// fix #10611 (§15.4 *Collection literals* / §22.6 *Implicit conversions and
-// tie-breaking*, v0.361): the grade of a COLLECTION-LITERAL argument at a
-// candidate's formal `slot`, for `resolveOverload`'s grid.
-//
-// §15.4 (v0.361), verbatim: "A collection literal has no standalone type. It
-// is well-typed only in a context that provides the target type". The
-// candidate set IS such a context: each candidate's formal type is a
-// candidate target type for the literal, so the §22.6 applicability step
-// ("Applicability over the (substituted) signatures") can be decided per
-// candidate — the candidate whose formal is a §15.4 target the literal can be
-// materialized against is APPLICABLE at that position, and the candidate whose
-// formal is not is INAPPLICABLE there.
-//
-// Before this rule the literal carried no recorded type at all (it has no
-// standalone type), so `resolveOverload`'s grid could not judge the column:
-// the whole call was `Undecidable`, sema published no constructor for the
-// `new` site, and codegen's `ctorForArgs` proxy adopted the first
-// exact-arity candidate — the one whose parameter cannot admit the literal at
-// all.
-//
-// §15.4's target list is CLOSED (an inline array, the builtin collection
-// heads, or a user type that opted in through `FromCollectionLiteral`), and
-// the literal's FORM must match the target (a dict literal only at the
-// dictionary family; the empty literal at every target on the list). The
-// ELEMENT types must convert to the target's element type (§5.1) — the same
-// per-element rule `checkCollectionLiteralElementAssignability` applies, here
-// read WITHOUT the diagnostics (the reporting sites are unchanged).
-ExprTC::CollectionCellGrade ExprTC::gradeCollectionLiteralCell(
+// The element type a collection literal takes at the user type `slot`. §15.4.1:
+// "The element type is the conformance's `T` — read from the declaration, not
+// inferred". A class is a target by its own conformance at `TSelf` = itself
+// alone, so an inherited one is not read. Null when there is none.
+static const TypeRef* userLiteralElementType(SemaContext& ctx,
+                                             const TypeRef* slot) {
+    for (const TypeRef* base : nonSymbolBaseRefsOf(slot->declaration)) {
+        if (!base || base->genericArgs.size() != 2 ||
+            (base->headName() != "ICollectionLiteralTarget" &&
+             base->headName() != "IOwningCollectionLiteralTarget") ||
+            !base->genericArgs[0] ||
+            base->genericArgs[0]->declaration != slot->declaration)
+            continue;
+        const std::vector<std::string_view> names =
+            genericParamNames(slot->declaration);
+        if (names.size() != slot->genericArgs.size()) return nullptr;
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        for (std::size_t i = 0; i < names.size(); ++i)
+            subst[names[i]] = slot->genericArgs[i];
+        return substituteGenericArgs(base->genericArgs[1],
+                                     SubstArgs{ctx, subst});
+    }
+    return nullptr;
+}
+
+// fix #10611, #10652 (§22.6 *Collection-literal arguments*, v0.368): the grade
+// of the literal `cl` at a candidate's parameter type `slot`. "A candidate is
+// applicable at the position when its parameter type, after substitution, is a
+// target the literal can have: the literal's form fits (sequence or
+// `key: value`), an inline array's length equals the element count, and every
+// element expression is applicable at the target's element type, a key and a
+// value each at its own. The candidate is exact at the position when every
+// element is exact at that type, and converting otherwise". The collection
+// type itself is not ranked, and an empty literal is exact.
+ExprTC::CellGrade ExprTC::gradeCollectionLiteralCell(
     const ast::CollectionLiteralExpr& cl, const TypeRef* slot) {
-    using G = CollectionCellGrade;
-    if (!slot) return G::Unknown;
-    // An ERROR sentinel is not a type this rule can judge.
-    if (slot->kind == TypeRef::Kind::Error) return G::Unknown;
-    // An INLINE array (`[N]T`, §15.1) is a §15.4 target for the SEQUENCE
-    // form only, and it needs at least one element (§15.4's last paragraph —
-    // the empty-literal carve-out does not reach an inline array).
-    //
-    // fix #10629 (§15.4 / §22.6, v0.362): the EXTENT is part of the target,
-    // too — §15.4's inline-array bullet: "Inline arrays `[N]T`, `[N]T?`,
-    // `[N owned]T`, `[N owned]T?` (the literal must have exactly N elements;
-    // for owning targets, each element expression must produce an owned
-    // value)". A literal whose element count differs from the target's is
-    // NOT well-typed at that target (the same rule the one funnel
-    // `checkCollectionLiteralElementAssignability` reports: "inline-array
-    // initializer has N element(s) but the type requires exactly M (§15.4)"),
-    // so the candidate is inapplicable (§22.6 step 3).
-    //
-    // The extent must be FOLDED (`arraySizeValue >= 0`) to be compared: an
-    // inline array whose size is not a compile-time constant has no known
-    // extent, and §15.4's sentence cannot be decided there — that cell stays
-    // `Unknown`, exactly as the rule's other undecidable inputs do.
+    using G = CellGrade;
+    if (!slot || slot->kind == TypeRef::Kind::Error) return G::Unknown;
+    G grade = G::Exact;
     if (slot->kind == TypeRef::Kind::InlineArray) {
+        // §15.4: an inline array takes the sequence form, exactly N elements
+        // and at least one. An extent that does not fold is not compared.
         if (cl.isDict || cl.elements.empty()) return G::NotApplicable;
         if (!slot->arrayElement) return G::Unknown;
         if (slot->arraySizeValue >= 0 &&
-            slot->arraySizeValue !=
-                static_cast<long long>(cl.elements.size()))
+            slot->arraySizeValue != static_cast<long long>(cl.elements.size()))
             return G::NotApplicable;
-        if (!collectionLiteralElementsConvert(cl, slot->arrayElement, false))
+        grade = gradeCollectionLiteralElements(cl.elements, slot->arrayElement);
+    } else {
+        // §15.4's target list is closed: no primitive, function type or unit.
+        if (slot->kind != TypeRef::Kind::Named) return G::NotApplicable;
+        // A type with neither a declaration nor a head name is not judged.
+        if (!slot->declaration && slot->headName().empty()) return G::Unknown;
+        const bool isEmpty = !cl.isDict && cl.elements.empty();
+        if (isEmpty ? !isCollectionLiteralEmptyAdmissibleTarget(slot)
+                    : !isCollectionLiteralAdmissibleTarget(slot, cl.isDict))
             return G::NotApplicable;
-        return G::Exact;
-    }
-    // A primitive (`string`, `int`, ...), a function type, a unit: §15.4's
-    // closed target list names none of them, so the literal cannot be typed
-    // at such a position.
-    if (slot->kind != TypeRef::Kind::Named) return G::NotApplicable;
-    // An OPAQUE named type — a bare type parameter, a type this module did
-    // not resolve — is not judged here: §14.5's inference may still bind it
-    // to a collection, and this rule's inputs do not decide it. An IMPORTED
-    // type is NOT opaque: §2.8.3's wire carries its name, and `headName()`
-    // reads it (`importedName`).
-    if (!slot->declaration && slot->headName().empty()) return G::Unknown;
-    const bool isEmpty = !cl.isDict && cl.elements.empty();
-    const bool admitted =
-        isEmpty ? isCollectionLiteralEmptyAdmissibleTarget(slot)
-                : isCollectionLiteralAdmissibleTarget(slot, cl.isDict);
-    if (!admitted) return G::NotApplicable;
-    // The element types (§5.1). A builtin collection carries its element type
-    // in `genericArgs[0]` (the dictionary family: the key in `genericArgs[0]`
-    // and the value in `genericArgs[1]`); a `FromCollectionLiteral` user type
-    // exposes no element type, so nothing is decided there.
-    if (slot->declaration) return G::Exact;
-    if (!slot->genericArgs.empty()) {
-        const TypeRef* elemTy = slot->genericArgs[0];
-        if (!elemTy) return G::Unknown;
-        if (slot->headName() == "Dictionary" ||
-            slot->headName() == "OwningDictionary") {
-            if (slot->genericArgs.size() < 2 || !slot->genericArgs[1])
-                return G::Unknown;
-            if (!collectionLiteralElementsConvert(cl, elemTy,
-                                                  /*isKey=*/true))
-                return G::NotApplicable;
-            if (!collectionLiteralElementsConvert(cl, slot->genericArgs[1],
-                                                  /*isKey=*/false))
-                return G::NotApplicable;
-            return G::Exact;
+        if (slot->declaration) {
+            grade = gradeCollectionLiteralElements(
+                cl.elements, userLiteralElementType(ctx_, slot));
+        } else if (cl.isDict) {
+            if (slot->genericArgs.size() < 2) return G::Unknown;
+            grade = std::min(
+                gradeCollectionLiteralElements(cl.keys, slot->genericArgs[0]),
+                gradeCollectionLiteralElements(cl.elements,
+                                               slot->genericArgs[1]));
+        } else if (!isEmpty && !slot->genericArgs.empty()) {
+            grade = gradeCollectionLiteralElements(cl.elements,
+                                                   slot->genericArgs[0]);
         }
-        if (!collectionLiteralElementsConvert(cl, elemTy, /*isKey=*/false))
-            return G::NotApplicable;
     }
-    return G::Exact;
+    // "At a nullable parameter `C?` the literal is applicable where it is at
+    // `C`, and converting."
+    if (grade == G::Exact && slot->nullable) return G::Convert;
+    return grade;
 }
 
-// fix #10611 (§15.4 / §5.1, v0.361): do the literal's elements convert to the
-// target's element type? The SAME §5.1 authority `classifyArg` grades a
-// normal argument with (`implicitlyConvertible`), read WITHOUT the
-// diagnostics `checkCollectionLiteralElementAssignability` reports (that
-// funnel's reporting sites are unchanged). `false` means "no"; a triple of
-// `true` means "yes"; an element this rule cannot judge leaves the answer
-// `true` (the conservative reading: the cell is judged on the TARGET type
-// alone, exactly as §15.4 states it).
-bool ExprTC::collectionLiteralElementsConvert(
-    const ast::CollectionLiteralExpr& cl, const TypeRef* elemTy,
-    bool isKey) {
-    if (!elemTy) return true;
-    // An OPAQUE element type (a bare type parameter) is not judged.
-    if (elemTy->kind == TypeRef::Kind::Named && !elemTy->declaration &&
-        elemTy->headName().empty())
-        return true;
-    const std::vector<std::unique_ptr<ast::Expr>>& els =
-        isKey ? cl.keys : cl.elements;
-    for (const auto& el : els) {
-        if (!el) continue;
-        // A NESTED literal has no type of its own (§15.4) — it is typed
-        // against its own target type, which this rule does not know.
-        if (dynamic_cast<const ast::CollectionLiteralExpr*>(el.get()))
-            return true;
-        const TypeRef* et = ctx_.exprType(*el);
-        if (!et) return true;
-        // The SAME judgment `classifyArg` applies to a normal argument: an
-        // identical type pair is an EXACT match (`implicitlyConvertible`
-        // alone answers "not a conversion" for it — it is called after the
-        // identity case has been ruled out).
-        if (typeRefEqual(et, elemTy)) continue;
-        if (!implicitlyConvertible(et, elemTy)) return false;
-    }
-    return true;
+// The lowest grade of a literal's elements (or keys) at the element type.
+ExprTC::CellGrade ExprTC::gradeCollectionLiteralElements(
+    const std::vector<std::unique_ptr<ast::Expr>>& elements,
+    const TypeRef* elemTy) {
+    CellGrade grade = CellGrade::Exact;
+    for (const auto& el : elements)
+        if (el)
+            grade = std::min(
+                grade, gradeArgumentCell(el.get(), ctx_.exprType(*el), elemTy,
+                                         /*isRefOut=*/false,
+                                         /*isGenericCandidate=*/false));
+    return grade;
 }
 
 // fix #8626 (§14.5 phase 1 + phase 2 + phase 3, v0.357): the phase-3
@@ -10868,6 +11002,13 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             }
         }
     }
+    // The argument expressions in column order (`argIdxRows[0]`), so
+    // `argExprs[i]` is the argument behind `argTypes[i]` for a named or
+    // defaulted binding too. Null at a discard position.
+    std::vector<const ast::Expr*> argExprs;
+    argExprs.reserve(argIdxRows[0].size());
+    for (int ai : argIdxRows[0])
+        argExprs.push_back(ce.args[static_cast<std::size_t>(ai)].value.get());
     OverloadResult r = resolveOverload(
         paramTypes, argTypes, fillsDefault, candNames, ce.span.begin,
         std::string("`") + std::string(initial->name) + "`", extNote,
@@ -10880,15 +11021,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
         // sees null and bypasses the re-type for the discard column
         // (consistency with the existing `narrowIntConstantToTarget`
         // pre-pass above, which already skips !carg->value).
-        // Column order (`argIdxRows[0]`), so `argExprs[i]` is the argument
-        // behind `argTypes[i]` for a named or defaulted binding too.
-        [&]() {
-            std::vector<const ast::Expr*> es;
-            es.reserve(argIdxRows[0].size());
-            for (int ai : argIdxRows[0])
-                es.push_back(ce.args[static_cast<std::size_t>(ai)].value.get());
-            return es;
-        }(),
+        argExprs,
         isGenericCand,
         // A generic candidate whose ranked row still names one of its own
         // type parameters: phase-1 inference bound nothing for it (§14.5).
@@ -10905,31 +11038,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             return failed;
         }(),
         /*gradeLambdaArgs=*/false,
-        // fix #10629 (§15.4 *Collection literals* / §22.6 *Implicit conversions
-        // and tie-breaking*, v0.362): the METHOD overload path grades the
-        // COLLECTION-LITERAL column per candidate, exactly as the CONSTRUCTOR
-        // path does (fix #10611). §15.4: "A collection literal has no standalone
-        // type. It is well-typed only in a context that provides the target
-        // type" — and at a METHOD call the CANDIDATE SET is that context: each
-        // candidate's formal type is a candidate target type for the literal.
-        // §22.6's applicability step ("Applicability over the (substituted)
-        // signatures") therefore rules OUT the candidate whose formal is not a
-        // §15.4 target, and the candidate whose formal IS one is the call's
-        // method.
-        //
-        // WITHOUT this the whole grid was `Undecidable` (the literal has no
-        // recorded type to grade from), the method path's `Undecidable` arm ran,
-        // and its arity fallback adopted the EXACT-ARY candidate — the one whose
-        // parameter cannot admit the literal at all — so the call was then
-        // rejected by §15.4's own "cannot target" diagnostic.
-        //
-        // The two narrowings of #10611 are kept verbatim (both leave the call
-        // EXACTLY as it was before the column was graded): a candidate whose
-        // cell this rule cannot judge (an opaque type parameter, a nested
-        // literal with no known target type) leaves the whole call
-        // `Undecidable`; and when NO candidate's parameter can be the literal's
-        // target the column decides NOTHING and the call stays `Undecidable`.
-        /*gradeCollectionArgs=*/true, refOutCol,
+        refOutCol,
         // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
         // the lambda column decides NOTHING when the pre-resolution visit
         // typed this call's lambda-literal argument against ONE member of the
@@ -11042,6 +11151,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                 switch (genericHeadReach(at, pt, &freeNames)) {
                     case GenericHeadReach::Converts: return 1;
                     case GenericHeadReach::OtherArgs: return 0;
+                    case GenericHeadReach::NotReached:
                     case GenericHeadReach::Unknown: break;
                 }
                 return hasNamedAncestor(const_cast<TypeRef*>(at),
@@ -11464,6 +11574,7 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     switch (genericHeadReach(effAt, pt, &freeNames[c])) {
                         case GenericHeadReach::Converts: return kReaches;
                         case GenericHeadReach::OtherArgs: return kFails;
+                        case GenericHeadReach::NotReached:
                         case GenericHeadReach::Unknown: break;
                     }
                     // fix #10520 (§5.1 "Reference conversions" / §12.9 /
@@ -11761,58 +11872,23 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
             // parameter (the §22.6 tie-breaks that separate those are not
             // re-derived here).
             {
-                enum : int { kUnknown = -1, kNA = 0, kConv = 1, kExact = 2 };
-                const auto certainCell = [&](std::size_t c,
-                                             std::size_t i) -> int {
-                    const TypeRef* at = argTypeRows[c][i];
-                    const TypeRef* pt = paramTypes[c][i];
-                    if (!at || !pt || !argTypes[i]) return kUnknown;
+                const auto certainCell = [&](std::size_t c, std::size_t i) {
+                    // §22.6 *Lambda-literal arguments*: the lambda was typed at
+                    // one member of the overload set, so its type decides
+                    // nothing at the others.
+                    if (dynamic_cast<const ast::LambdaExpr*>(argExprs[i]))
+                        return CellGrade::Unknown;
                     // fix #6722: a §5.1 narrowing made this row → converts.
-                    if (at != argTypes[i]) return kConv;
-                    if (targetTypedCol[i])
-                        return isNonIntegerTargetForTargetTypedConstant(pt)
-                                   ? kNA
-                                   : kUnknown;
-                    // fix #6593 (a): the argument's §22.6 static type.
-                    at = rowStaticType(c, i);
-                    if (sameTypeBySpelling(at, pt)) {
-                        if (at->nullable == pt->nullable) return kExact;
-                        return pt->nullable ? kConv : kNA;
-                    }
-                    // §7: no implicit nullable → non-nullable conversion.
-                    if (at->nullable && !pt->nullable) return kNA;
-                    if (differentInvariantInstantiations(at, pt)) return kNA;
-                    switch (genericHeadReach(at, pt, nullptr)) {
-                        case GenericHeadReach::Converts: return kConv;
-                        case GenericHeadReach::OtherArgs: return kNA;
-                        case GenericHeadReach::Unknown: break;
-                    }
-                    if (at->kind == TypeRef::Kind::Primitive &&
-                        pt->kind == TypeRef::Kind::Primitive) {
-                        switch (classifyArg(at, pt)) {
-                            case ArgMatch::Exact: return kExact;
-                            case ArgMatch::Convert: return kConv;
-                            case ArgMatch::NotApplicable: return kNA;
-                        }
-                    }
-                    // §5.1 reference conversions: every class reference
-                    // converts to the root `Object`, and to a non-generic
-                    // ancestor the §12 walk finds.
-                    if (at->kind == TypeRef::Kind::Named &&
-                        pt->kind == TypeRef::Kind::Primitive &&
-                        pt->primitive == PrimitiveType::Object)
-                        return kConv;
-                    if (at->kind == TypeRef::Kind::Named &&
-                        pt->kind == TypeRef::Kind::Named &&
-                        pt->genericArgs.empty() &&
-                        hasNamedAncestor(const_cast<TypeRef*>(at),
-                                         namedRefSimpleName(pt)))
-                        return kConv;
-                    return kUnknown;
+                    if (argTypes[i] && argTypeRows[c][i] &&
+                        argTypeRows[c][i] != argTypes[i])
+                        return CellGrade::Convert;
+                    return gradeArgumentCell(argExprs[i], argTypes[i],
+                                             paramTypes[c][i], refOutCol[i],
+                                             /*isGenericCandidate=*/false);
                 };
                 bool certain = !hasNamed && cands.size() >= 2;
                 std::vector<std::size_t> appl;
-                std::vector<std::vector<int>> cell(cands.size());
+                std::vector<std::vector<CellGrade>> cell(cands.size());
                 for (std::size_t c = 0; c < cands.size() && certain; ++c) {
                     if (!cands[c]->genericParams.empty() || fillsDefault[c] ||
                         spelledWithTypeParam[c] ||
@@ -11823,14 +11899,27 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                     }
                     bool na = false, unknown = false;
                     for (std::size_t i = 0; i < argTypes.size(); ++i) {
-                        const int g = certainCell(c, i);
+                        const CellGrade g = certainCell(c, i);
                         cell[c].push_back(g);
-                        if (g == kNA) na = true;
-                        if (g == kUnknown) unknown = true;
+                        if (g == CellGrade::NotApplicable) na = true;
+                        if (g == CellGrade::Unknown) unknown = true;
                     }
                     if (na) continue;
                     if (unknown) certain = false;
                     else appl.push_back(c);
+                }
+                // §22.6 stage 3: the one applicable candidate is the call's.
+                if (certain && appl.size() == 1) return pickCand(appl.front());
+                // "If no candidate is applicable at all ... the call is a
+                // compile error with no candidates cited".
+                if (certain && appl.empty()) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, ce.span.begin,
+                        "no overload of `" + std::string(initial->name) +
+                            "` is applicable to these arguments; every "
+                            "candidate would require a conversion that §5.1 "
+                            "does not admit as implicit (§22.6)" + extNote);
+                    return initial;
                 }
                 if (certain && appl.size() >= 2) {
                     // §22.6: "unambiguously better than another when it is
@@ -11857,7 +11946,9 @@ MethodSymbol* ExprTC::resolveMethodOverload(MethodSymbol* initial,
                         Severity::Error, ce.span.begin,
                         overloadAmbiguityMessage(
                             std::string("`") + std::string(initial->name) + "`",
-                            candNames, appl, fillsDefault, extNote));
+                            candNames, appl, fillsDefault, extNote,
+                            collectionLiteralSeparates(argExprs, paramTypes,
+                                                       appl)));
                     return pickCand(appl.front());
                 }
             }
@@ -37029,8 +37120,7 @@ void ExprTC::checkChainCallApplicability(
                           loc, desc, /*extraNote=*/std::string(), argExprs,
                           /*isGeneric=*/std::vector<bool>(),
                           /*inferenceFailed=*/std::vector<bool>(),
-                          /*gradeLambdaArgs=*/false,
-                          /*gradeCollectionArgs=*/false, refOutCol);
+                          /*gradeLambdaArgs=*/false, refOutCol);
 }
 
 // fix #4484 (§22.5 "Optional parameters and named arguments" / §22.8 step 0 /
@@ -44893,8 +44983,7 @@ bool ExprTC::resolvePrimaryBodyCtorOverload(const ast::NewExpr& ne,
         /*extraNote=*/std::string(), argExprs,
         /*isGeneric=*/std::vector<bool>(),
         /*inferenceFailed=*/std::vector<bool>(),
-        /*gradeLambdaArgs=*/false,
-        /*gradeCollectionArgs=*/false, refOutCol);
+        /*gradeLambdaArgs=*/false, refOutCol);
     for (std::size_t i = 0; i < nSupplied; ++i)
         ctx_.setExprType(const_cast<ast::Expr*>(argExprs[i]),
                          const_cast<TypeRef*>(argTypes[i]));
@@ -46117,16 +46206,10 @@ void ExprTC::checkNewExprArgs(const ast::NewExpr& ne, TypeSymbol* t) {
                         // v0.359): a lambda-literal argument is a ranked
                         // column, not an `Undecidable` one.
                         /*gradeLambdaArgs=*/true,
-                        // fix #10611 (§15.4 *Collection literals* / §22.6,
-                        // v0.361): a COLLECTION-LITERAL argument is a ranked
-                        // column too — §15.4 gives it the candidate's formal
-                        // type as its target type, so the candidate whose
-                        // parameter admits the literal is the one the call
-                        // binds to. Without this column the whole grid was
-                        // `Undecidable` (the literal has no standalone type),
-                        // no candidate was selected, and codegen's `ctorForArgs`
-                        // proxy adopted the exact-arity candidate instead.
-                        /*gradeCollectionArgs=*/true, refOutCol);
+                        // a `ref`/`out` column keeps the declared type (§22.6,
+                        // §22.3), and an inline `out` has no column: both are
+                        // read off the columns built above.
+                        refOutCol);
         // fix #4780 (§22.6 stage 7, v0.307): resolveOverload returns
         // Ambiguous when it finds multiple applicable candidates with
         // identical conversions. The caller must not fall through silently.
@@ -46943,18 +47026,7 @@ void ExprTC::checkImportedNewExprArgs(
             newDesc, std::string(), argExprs,
             /*isGeneric=*/std::vector<bool>(),
             /*inferenceFailed=*/std::vector<bool>(),
-            // fix #10611 (§15.4 *Collection literals* / §22.6, v0.361): a
-            // COLLECTION-LITERAL argument is a ranked column on the IMPORTED
-            // path too — §15.4 gives it the candidate's formal type as its
-            // target type, and the imported candidate set is the context that
-            // provides it (§2.8.3 rule 4: the program types the same way
-            // whichever artifact declared the type). Without this column the
-            // grid was `Undecidable` (the literal has no standalone type), no
-            // candidate was selected, and codegen's `ctorForArgs` proxy
-            // adopted the exact-arity candidate — the one whose parameter
-            // cannot admit the literal at all.
-            /*gradeLambdaArgs=*/false,
-            /*gradeCollectionArgs=*/true, refOutCol);
+            /*gradeLambdaArgs=*/false, refOutCol);
         if (impRes.outcome == OverloadOutcome::Resolved &&
             impRes.winnerIndex < cands.size()) {
             ctx_.setResolvedNewCtor(&ne.args, cands[impRes.winnerIndex]);

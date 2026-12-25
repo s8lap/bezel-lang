@@ -3052,8 +3052,12 @@ private:
     // instantiation (`Array<int>` → `IEnumerable<int>`), which the by-name
     // `hasNamedAncestor` walk does not follow. `Unknown` otherwise (no
     // instantiation found, or a closure that is not completely modeled).
+    // `NotReached`: a `from` whose table (built-in) or declared closure (§5.1
+    // "by declaration or inheritance") is complete and does not name the head
+    // (`Array<int>` against `Set<int>`, `class Dog: Animal` against
+    // `Task<int>`).
     // Used by §22.6's built-in-reference ranking (ExprTypecheck_Calls.cpp).
-    enum class GenericHeadReach { Unknown, Converts, OtherArgs };
+    enum class GenericHeadReach { Unknown, Converts, OtherArgs, NotReached };
     GenericHeadReach genericHeadReach(
         const TypeRef* from, const TypeRef* to,
         const std::unordered_set<std::string_view>* freeNames);
@@ -6650,14 +6654,6 @@ private:
     // vector (every call site outside method-call resolution — constructors
     // are never generic, §14.5's "Scope" paragraph) disables the branch
     // entirely and changes nothing for those callers.
-    // `gradeCollectionArgs` (fix #10611, §15.4 / §22.6, v0.361; fix #10629,
-    // §15.4 / §22.6, v0.362) grades a COLLECTION-LITERAL argument column per
-    // candidate: the literal has no standalone type (§15.4), so without the
-    // column the whole grid is `Undecidable` and no candidate is selected. The
-    // CONSTRUCTOR overload paths pass it (fix #10611) and the METHOD overload
-    // path passes it too (fix #10629) — at a method call the CANDIDATE SET is
-    // the context that provides the literal's target type (§15.4), exactly as
-    // at a `new` site.
     OverloadResult resolveOverload(
         const std::vector<std::vector<const TypeRef*>>& paramTypes,
         const std::vector<const TypeRef*>& argTypes,
@@ -6670,7 +6666,6 @@ private:
         const std::vector<bool>& isGeneric = std::vector<bool>(),
         const std::vector<bool>& inferenceFailed = std::vector<bool>(),
         bool gradeLambdaArgs = false,
-        bool gradeCollectionArgs = false,
         const std::vector<bool>& refOutCol = std::vector<bool>(),
         // fix #10604 fix-forward (§22.6 *Lambda-literal arguments*, v0.363):
         // `neutralLambdaCols` makes a LAMBDA-LITERAL argument column decide
@@ -6721,43 +6716,43 @@ private:
     // whole call `Undecidable`, exactly as before the column was graded.
     LambdaCellGrade gradeLambdaLiteralCell(const ast::LambdaExpr& lam,
                                            const TypeRef* slot);
-    // fix #10611 (§15.4 *Collection literals* / §22.6 *Implicit conversions
-    // and tie-breaking*, v0.361): the grade of a COLLECTION-LITERAL argument
-    // `cl` at a candidate's formal `slot`, for `resolveOverload`'s grid when
-    // the caller passes `gradeCollectionArgs` (the constructor overload
-    // path). §15.4: "A collection literal has no standalone type. It is
-    // well-typed only in a context that provides the target type" — so the
-    // literal is well-typed at a position whose target type admits it, and
-    // NOT well-typed at a position whose target type does not; §22.6 step 3
-    // ("Applicability over the (substituted) signatures") then rules the
-    // latter candidate out.
-    //   `Exact`         — the slot is a §15.4 target the literal can be
-    //                     materialized against (the literal's type IS the
-    //                     slot's type — §15.4's context typing).
-    //   `NotApplicable` — the slot is a CONCRETE type that cannot be the
-    //                     literal's target (a primitive, a `string`, a user
-    //                     type with no `FromCollectionLiteral` opt-in, a
-    //                     §15.4 target whose ELEMENT type the literal's
-    //                     elements do not convert to, an inline array whose
-    //                     EXTENT the literal's element count differs from —
-    //                     §15.4's inline-array bullet, "the literal must
-    //                     have exactly N elements", fix #10629).
-    //   `Unknown`       — the rule's inputs do not decide the cell (an
-    //                     opaque type parameter, an error sentinel, a
-    //                     nested literal whose own target type is not
-    //                     known): one on a candidate that is otherwise
-    //                     applicable leaves the whole call `Undecidable`,
-    //                     exactly as before the column was graded.
-    enum class CollectionCellGrade { Unknown, NotApplicable, Exact };
-    CollectionCellGrade gradeCollectionLiteralCell(
-        const ast::CollectionLiteralExpr& cl, const TypeRef* slot);
-    // fix #10611 (§15.4 / §5.1, v0.361): do the literal's elements convert to
-    // the target's element type? Read WITHOUT the diagnostics
-    // `checkCollectionLiteralElementAssignability` reports (that funnel's
-    // reporting sites are unchanged); `false` means "no", `true` means "yes
-    // or not decidable here".
-    bool collectionLiteralElementsConvert(const ast::CollectionLiteralExpr& cl,
-                                           const TypeRef* elemTy, bool isKey);
+    // The grade of an argument at one candidate's parameter (§22.6 *Implicit
+    // conversions and tie-breaking*). The values are ordered, so that the grade
+    // of a collection literal is the lowest grade of its elements. Two types
+    // always have a grade: §5.1's list is closed, so a pair no rule of it
+    // relates is `NotApplicable`. `Unknown` is left for what has no type to
+    // ask about (an expression whose type is missing or already in error, a
+    // lambda `gradeLambdaLiteralCell` leaves open) and for a generic
+    // candidate's own conversions: it is neither an admission nor a refusal.
+    enum class CellGrade { NotApplicable, Unknown, Convert, Exact };
+    // The one grader of an expression, for an argument and for an element of a
+    // collection literal. `arg` may be null: `argTy` is then graded alone.
+    CellGrade gradeArgumentCell(const ast::Expr* arg, const TypeRef* argTy,
+                                const TypeRef* paramTy, bool isRefOut,
+                                bool isGenericCandidate);
+    static bool classifyArgDecides(const TypeRef* t);
+    const TypeRef* underLibraryName(const TypeRef* t);
+    CellGrade gradeTypeCell(const TypeRef* from, const TypeRef* to,
+                            bool isGenericCandidate);
+    // The grade the declared-supertype relation gives a pair of named types;
+    // `Unknown` where it does not decide the pair (§5.1, §12.9, §14.2).
+    CellGrade gradeDeclaredSupertype(const TypeRef* from, const TypeRef* to,
+                                     bool isGenericCandidate);
+    // The grade of an argument of function type. §22.6 *Method-reference
+    // arguments*: a reference is formed per candidate and bridges any §5.1
+    // conversion at a slot (§27.6); an overloaded one that was not `formed` at
+    // `to` is inapplicable there. Another function value converts by the
+    // variance of §27.1.1 alone.
+    CellGrade gradeFunctionCell(const ast::Expr* arg, const TypeRef* from,
+                                const TypeRef* to, bool formed,
+                                bool isGenericCandidate);
+    // fix #10611, #10652 (§22.6 *Collection-literal arguments*, v0.368): the
+    // grade of a collection literal, decided by its elements.
+    CellGrade gradeCollectionLiteralCell(const ast::CollectionLiteralExpr& cl,
+                                         const TypeRef* slot);
+    CellGrade gradeCollectionLiteralElements(
+        const std::vector<std::unique_ptr<ast::Expr>>& elements,
+        const TypeRef* elemTy);
 
     // §22.6 method-overload resolution. Given the initially-resolved
     // MethodSymbol for a call and the call site, returns the MethodSymbol
