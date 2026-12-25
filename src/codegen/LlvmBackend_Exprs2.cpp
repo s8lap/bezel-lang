@@ -24449,29 +24449,52 @@ llvm::Value* Emitter::wrapNullableValue(const sema::TypeRef* rt, llvm::Value* va
     return builder_.CreateInsertValue(res, val, {1u});
 }
 
-// §23.2/§23.3 (#1168) / §7.1 (#541): coerce an expression-bodied property
-// getter result `v` to the property's declared nullable-VALUE type `declTy`
-// (`int?`, `bool?`, …) — exactly as a method return / lambda body does. When
-// `declTy` is `T?` and `v` is the bare inner `T` the getter body yielded, a
-// `null` pointer literal becomes the all-zero null struct and a bare `T`
-// (after any numeric widening, §5.1) is wrapped to `{i8 1, T}`. Returns `v`
-// unchanged when it is already the `{i8,T}` optional or `declTy` is not a
-// nullable value type. Without this the getter read returns a bare `T`;
-// unwrapping it (`??`, `!`) does CreateExtractValue on a non-struct and
-// asserts in LLVM (#1168).
-llvm::Value* Emitter::wrapNullableGetterResult(const sema::TypeRef* declTy,
-                                               llvm::Value* v) {
-    if (!v || !declTy || !isNullableValueTy(declTy)) return v;
-    auto* expectedSt = nullableValueStructTy(declTy);
-    if (v->getType() == expectedSt) return v;  // already wrapped
-    if (v->getType()->isPointerTy() &&
-        llvm::isa<llvm::ConstantPointerNull>(v))
-        return nullableValueNull(declTy);
-    llvm::Type* payloadTy = expectedSt->getElementType(1);
-    if (v->getType() != payloadTy)
-        v = coerceNumericToType(v, payloadTy);
-    if (v->getType() == payloadTy)
-        v = wrapNullableValue(declTy, v);
+// §23.2 / §5.1 (v0.377): the value an expression-bodied property (or indexer)
+// getter yields is the property's DECLARED type — §23.2, verbatim: "An
+// expression-bodied property's (or indexer's) body is checked against the
+// declared type" — so the body's value converts to it by §5.1's table, and by
+// the nullable lifting §5.1 states for `S?` → `T?`.
+//
+// This is the SAME conversion a method's `=>` body and a `return` statement
+// owe: the ReturnStmt arm of `lowerStmt` (LlvmBackend_Stmts.cpp) and the
+// arrow-body arm of `emitFunctionBody` (LlvmBackend_Setup.cpp) each apply
+// `coerceReturnToNullableValue` and then `coerceExprValueToSlot`. This helper
+// REUSES those two — there is no second conversion table here.
+//
+// The nullable half (`coerceReturnToNullableValue`): §7.2's tagged `{i8, T}`
+// optional; the `S?` → `T?` lift (a present value converts by the underlying
+// conversion, `null` stays `null`); and the bare `T` → `T?` present-value
+// wrapping, with the payload widened first.
+//
+// The non-nullable half (`coerceExprValueToSlot`): §5.1's widening to the
+// declared type (`int` → `long`, `int` → `double`, `byte` → `int`, …) and
+// §5.1's "Constant narrowing" gate.
+//
+// `srcExpr` is the getter's BODY expression: it carries the SOURCE's
+// signedness (an unsigned source zero-extends, a signed one sign-extends —
+// the same rule the method-return path applies) and the constant-narrowing
+// gate's "sema already types it at this width" test.
+//
+// fix #11341 (narrow; §23.2 / §5.1, v0.377): the property getter did NOT
+// convert its body to the declared type at all. A `long` property over an
+// `int` field read as a ZERO-EXTENDED 32-bit value (4294967287 for -9 — the
+// silent wrong value of issue #11341), and an `int` body at a `double`
+// declared type reached the conversion call with the wrong type (an
+// IR-verification abort). The method's `=>` body and `return` both converted;
+// the getter did not.
+llvm::Value* Emitter::coerceGetterResultToDeclaredType(
+        const sema::TypeRef* declTy, llvm::Value* v,
+        const ast::Expr* srcExpr) {
+    if (!v || !declTy) return v;
+    const bool srcUns = srcExpr ? isUnsignedTargetExpr(*srcExpr) : false;
+    // §7.2 / §5.1's nullable conversions (the `S?` → `T?` lift and the bare
+    // `T` → `T?` wrap), with the payload widened by the underlying
+    // conversion.
+    v = coerceReturnToNullableValue(v, declTy, srcUns,
+                                    /*sourceIsNullableRef=*/false, srcExpr);
+    // §5.1's widening to the declared type (and the constant-narrowing gate).
+    llvm::Type* want = lowerTypeRef(declTy);
+    if (want) v = coerceExprValueToSlot(v, want, srcExpr, srcUns);
     return v;
 }
 

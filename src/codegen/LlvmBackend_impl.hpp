@@ -7802,11 +7802,13 @@ private:
     llvm::Value* wrapTextWriterArgForNullableFormal(const sema::TypeRef* formalTy,
                                                     llvm::Value* v);
     llvm::Value* wrapNullableValue(const sema::TypeRef* rt, llvm::Value* val);
-    // Convert the value of an expression-bodied getter to the property's
-    // declared nullable value type (§23.2, §7.1); unchanged if it needs no
-    // wrapping.
-    llvm::Value* wrapNullableGetterResult(const sema::TypeRef* declTy,
-                                          llvm::Value* v);
+    // Convert the value an expression-bodied property (or indexer) getter
+    // yields to the property's DECLARED type (§23.2 / §5.1); unchanged when
+    // no conversion is owed. `srcExpr` is the getter's BODY expression: it
+    // carries the source's signedness and §5.1's constant-narrowing gate.
+    llvm::Value* coerceGetterResultToDeclaredType(const sema::TypeRef* declTy,
+                                                  llvm::Value* v,
+                                                  const ast::Expr* srcExpr);
     // fix #569 / #460: if `v`'s type differs from `want` but both are
     // layout-identical aggregates (the specialized-vs-unspecialized record-struct
     // mismatch a monomorphized generic body induces), reinterpret `v` to `want`

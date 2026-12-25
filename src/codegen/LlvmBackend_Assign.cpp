@@ -5015,8 +5015,8 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     result = boxForTarget(result, ctx_.exprType(ix), getterExpr);
     // fix #2850 (§7.2 "Nullable value types" / §23.4 "Indexers", v0.240): the
     // INDEXER spelling of #1168's expression-getter nullable-VALUE coercion —
-    // the twin of `wrapNullableGetterResult(ctx_.exprType(*ma), v)` on the
-    // named-property inline path (LlvmBackend_Exprs.cpp). §7.2: "A value type
+    // the twin of `coerceGetterResultToDeclaredType(ctx_.exprType(*ma), v, …)`
+    // on the named-property inline path (LlvmBackend_Exprs.cpp). §7.2: "A value type
     // wrapped in `?` is an optional: it either holds a value or `null`", and
     // §23.5's restriction list names only move-only value types, so
     // `property [i: int]: int?` is an admitted declaration whose getter body
@@ -5029,7 +5029,14 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     // diagnostic. Done AFTER boxForTarget (the two are disjoint: an `Object`
     // target is a reference type, so isNullableValueTy is false there) and
     // while the receiver's generic substitution is still installed.
-    result = wrapNullableGetterResult(ctx_.exprType(ix), result);
+    //
+    // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same helper now also
+    // converts the body to the indexer's DECLARED type (§23.2: the body "is
+    // checked against the declared type"), so an `int` body at a `long`
+    // declared type is WIDENED instead of read as a zero-extended 32-bit
+    // value — the indexer spelling of the property read's silent wrong value.
+    result = coerceGetterResultToDeclaredType(ctx_.exprType(ix), result,
+                                              getterExpr);
     // fix #3356 / §29.2 / §23.4 (v0.278): the INDEXER spelling of the
     // EXPRESSION-BODIED PROPERTY GETTER's IEnumerable-family wrap. The
     // indexer inline body (`property [i: int]: IEnumerable<T> => coll;`)
@@ -5056,7 +5063,7 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     // what the indexer body needs); composing it AFTER `boxForTarget`
     // (a value-typed source is boxed before the IEnumerable wrap, so
     // a `property [i: int]: IEnumerable<Object>` shape still wraps
-    // correctly) and AFTER `wrapNullableGetterResult` (the two are
+    // correctly) and AFTER `coerceGetterResultToDeclaredType` (the two are
     // disjoint: a nullable value type never reaches a pure
     // IEnumerable target) keeps the order the property inline path
     // established. Done BEFORE `releaseIndexArgStringProducers`
@@ -10055,13 +10062,26 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 // The value at the property's type: a widened number (§5.1), or
                 // the nullable value type that `T?` is in this instantiation
                 // (§7.2, §14.1).
+                //
+                // fix #11341 (narrow; §23.2 / §5.1, v0.377): the accessor
+                // function's body value converts to the property's DECLARED
+                // type by the SAME helper the inline read path uses (§23.2:
+                // the body "is checked against the declared type"). The
+                // previous `coerceNumericToType` / `coerceToNullableSlot` pair
+                // expressed the WIDENING and the bare-payload wrap, but NOT
+                // §5.1's `S?` → `T?` lift: an `int?` body at a `long?`
+                // declared type reached the `ret` as `{i8, i32}` where
+                // `{i8, i64}` was declared (an IR-verification abort).
                 const sema::TypeRef* bodyTy = ctx_.exprType(*getterExpr);
                 const bool bodyUnsigned =
                     bodyTy && bodyTy->kind == sema::TypeRef::Kind::Primitive &&
                     isUnsignedPrim(bodyTy->primitive);
-                v = coerceNumericToType(
-                    coerceToNullableSlot(valTy, v, bodyUnsigned), valTy,
-                    bodyUnsigned);
+                v = retTyRef
+                        ? coerceGetterResultToDeclaredType(retTyRef, v,
+                                                           getterExpr)
+                        : coerceNumericToType(
+                              coerceToNullableSlot(valTy, v, bodyUnsigned),
+                              valTy, bodyUnsigned);
                 // #510 / §7 / §12.1 / §13 (Bug3): when the property return
                 // type is a nullable value type ({ i8, T } struct) but
                 // lowerExpr returned the raw inner value (e.g. i1 for `true`,
@@ -11368,8 +11388,15 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
     // PHI assert but MALFORMED IR (`ret ptr null` from a `{i8, i32}` function),
     // caught only by the module verifier. `coerceNumericToType` below cannot
     // close it: it is a no-op on a pointer→struct or scalar→struct pair.
+    //
+    // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same helper converts the
+    // body to the indexer's DECLARED type (§23.2: the body "is checked against
+    // the declared type"), so the `S?` → `T?` lift (§5.1) and the widening to
+    // the declared width apply on this face too — the `coerceNumericToType`
+    // below is widening-only and cannot express the lift.
     if (pd->type)
-        result = wrapNullableGetterResult(ctx_.resolvedType(*pd->type), result);
+        result = coerceGetterResultToDeclaredType(
+            ctx_.resolvedType(*pd->type), result, getterExpr);
     if (!result) result = llvm::Constant::getNullValue(retTy);
     result = coerceNumericToType(result, retTy, false);
     if (!terminatorOrNull(builder_.GetInsertBlock()))

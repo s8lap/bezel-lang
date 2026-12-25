@@ -8835,7 +8835,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         // the property's DECLARED type (not the §7.5-lifted
                         // nullable result) — a `T?`-declared body yielding bare
                         // `T` wraps here, an Object-typed value-type body boxes.
-                        ncRaw = wrapNullableGetterResult(ncDeclTy, ncRaw);
+                        //
+                        // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same
+                        // helper also converts the body to the DECLARED type
+                        // (§23.2) — the null-conditional spelling of issue
+                        // #11341's silent wrong value.
+                        ncRaw = coerceGetterResultToDeclaredType(ncDeclTy, ncRaw,
+                                                                 ncGetter);
                         ncRaw = boxForTarget(ncRaw, ncDeclTy, ncGetter);
                         currentThis_ = ncSavedThis;
                         genericSubst_ = std::move(ncSavedSubst);
@@ -13350,8 +13356,15 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 }
                 // §23.2/§23.3 (#1168): wrap a bare-inner `T` body result to the
                 // declared `T?` optional, same as the instance paths below.
-                llvm::Value* sv = wrapNullableGetterResult(
-                    ctx_.exprType(*ma), staticRaw);
+                //
+                // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same helper
+                // also converts the body to the property's DECLARED type
+                // (§23.2: the body "is checked against the declared type"), so
+                // a static `long` property over an `int` field reads as a
+                // SIGN-EXTENDED 64-bit value — the static spelling of the
+                // property read's silent wrong value (issue #11341).
+                llvm::Value* sv = coerceGetterResultToDeclaredType(
+                    ctx_.exprType(*ma), staticRaw, getter);
                 // fix #2761 (§8.6 "Boxing", v0.240): and box it when the
                 // property's declared type is Object/an interface — the static
                 // spelling of the instance-path box below; see there.
@@ -13641,7 +13654,15 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // declared `{i8 hasValue; T}` optional, just as a method/lambda
             // return does (#541). Wrap while the receiver's generic context is
             // still active so a generic `T?` payload lowers correctly.
-            v = wrapNullableGetterResult(ctx_.exprType(*ma), v);
+            //
+            // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same helper also
+            // converts the body to the property's DECLARED type (§23.2: the
+            // body "is checked against the declared type"), so a `long`
+            // property over an `int` field reads as a SIGN-EXTENDED 64-bit
+            // value (issue #11341's silent wrong value: 4294967287 for -9)
+            // and an `int` body at a `double` declared type reaches the
+            // conversion call with the right type (no IR-verification abort).
+            v = coerceGetterResultToDeclaredType(ctx_.exprType(*ma), v, getter);
             // fix #2761 (§8.6 "Boxing" / §23.2, v0.240): an EXPRESSION-bodied
             // property whose declared type is `Object` (or an interface) but
             // whose body yields a VALUE type must box here — this inline is the
@@ -14626,7 +14647,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // §23.2/§23.3 (#1168): wrap a bare-inner `T` body result to the
             // property's declared `T?` optional (see the qualified `obj.P`
             // read above for the rationale).
-            llvm::Value* bv = wrapNullableGetterResult(ctx_.exprType(e), raw);
+            //
+            // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same helper also
+            // converts the body to the property's DECLARED type (§23.2: the
+            // body "is checked against the declared type") — the bare-`this`
+            // spelling of issue #11341's silent wrong value.
+            llvm::Value* bv = coerceGetterResultToDeclaredType(
+                ctx_.exprType(e), raw, getter);
             // fix #2761 (§8.6 "Boxing", v0.240): the BARE (`implicit this`)
             // spelling of the same read — `var o := O;` inside the declaring
             // class was silently unboxed too. See the qualified path above.
@@ -16127,6 +16154,13 @@ llvm::Value* Emitter::lowerVirtualPropertyGet(const ast::Expr& e) {
                     // that is `Object`/an interface and the record's body
                     // yields a value type, the read owes a box exactly as the
                     // direct path does.
+                    //
+                    // fix #11341 (narrow; §23.2 / §5.1, v0.377): the same
+                    // conversion the other inline getter faces apply — the
+                    // body's value is checked against the DECLARED type
+                    // (§23.2) and converts to it by §5.1.
+                    v = coerceGetterResultToDeclaredType(ctx_.exprType(e), v,
+                                                          getter);
                     v = boxForTarget(v, ctx_.exprType(e), getter);
                     currentThis_ = saved;
                     return v;
