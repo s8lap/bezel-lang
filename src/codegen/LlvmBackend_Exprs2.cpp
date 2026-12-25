@@ -2016,18 +2016,10 @@ CapturedCell Emitter::captureParam(const sema::Symbol* sym) {
     }
     if (ce.typeParamStringCell && newSlot)  // fix #9060
         typeParamStringCellHolders_.insert(newSlot);
+    // In a state machine the holder has its own frame field from the start of
+    // the body, and the slot keeps the field of the value
+    // (publishCaptureCellFields).
     rebindDisposalSlot(slot, newSlot);
-    // §30 / #1377: same smAllocaToField_ update as for local captures above
-    // — a captured param of an async method that is a suspend-local needs its
-    // cell holder tracked for correct spill/restore across await points.
-    if (newSlot != slot) {
-        auto smit = smAllocaToField_.find(slot);
-        if (smit != smAllocaToField_.end()) {
-            unsigned fieldIdx = smit->second;
-            smAllocaToField_.erase(smit);
-            smAllocaToField_[newSlot] = fieldIdx;
-        }
-    }
     ce.slot = slot;
     ce.holder = newSlot;
     ce.guarded = wasGuardedParam;

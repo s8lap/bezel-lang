@@ -662,6 +662,8 @@ struct OutVarSlotCollector {
     // assignment statement found INSIDE a nested lambda body (at any depth);
     // the #694 field-store count needs these, as `scan` does not descend.
     std::vector<const ast::AssignmentStmt*>* nestedAssigns = nullptr;
+    // When set, the target of every assignment and increment (#11479).
+    std::vector<const ast::Expr*>* storeTargets = nullptr;
 
     // fix #5275: is `e` the bare identifier naming the tracked formal?
     bool isWriteTarget(const ast::Expr* e) const {
@@ -907,6 +909,7 @@ struct OutVarSlotCollector {
             expr(ts->value.get()); return; }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
             if (nestedAssigns && lambdaDepth > 0) nestedAssigns->push_back(as);
+            if (storeTargets) storeTargets->push_back(as->target.get());
             // fix #5275 (§22.3 / §28.9, v0.313): a store to the tracked `ref`
             // formal. A BARE-IDENTIFIER target is the shape that reaches
             // lowerStringRefParamStore, whose release-old discharges whatever
@@ -919,6 +922,7 @@ struct OutVarSlotCollector {
                 targetAssigned = true;
             expr(as->target.get()); expr(as->value.get()); return; }
         if (auto* inc = dynamic_cast<const ast::IncrementStmt*>(s)) {
+            if (storeTargets) storeTargets->push_back(inc->target.get());
             // fix #9778: `f++` / `f--` stores to the formal as surely as
             // `f := ...` does.
             if (mayWriteProfile && isWriteTarget(inc->target.get()))
@@ -1076,6 +1080,40 @@ void Emitter::collectOverwritingArgIdents(
 }
 
 
+// See the declaration in LlvmBackend_impl.hpp (#11479, §22.3, §30.2).
+std::unordered_set<const sema::Symbol*> Emitter::paramsKeptInFrame(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        const ast::Expr* exprBody) {
+    std::vector<const ast::IdentifierExpr*> outArgs;
+    std::vector<RefArgSite> refArgs;
+    std::vector<const ast::Expr*> targets;
+    OutVarSlotCollector c;
+    c.byRefArgs = &outArgs;
+    c.refArgSites = &refArgs;
+    c.storeTargets = &targets;
+    for (const auto& s : body) c.stmt(s.get());
+    c.expr(exprBody);
+    for (const auto* id : outArgs) targets.push_back(id);
+    for (const RefArgSite& site : refArgs) targets.push_back(site.id);
+    std::unordered_set<const sema::Symbol*> kept = frameCapturedParams_;
+    for (const ast::Expr* target : targets) {
+        // A store to a part of a value is a store to the variable.
+        while (target) {
+            if (auto* part = dynamic_cast<const ast::MemberAccessExpr*>(target))
+                target = part->target.get();
+            else if (auto* at = dynamic_cast<const ast::IndexExpr*>(target))
+                target = at->target.get();
+            else
+                break;
+        }
+        if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(target))
+            if (const sema::Symbol* sym = ctx_.exprSymbol(*id))
+                kept.insert(sym);
+    }
+    return kept;
+}
+
+
 // fix #5275 (§22.3 / §28.9, v0.313): profile the tracked `ref`/`out` formal
 // `sym` over the CALLEE's own `body`, answering the three questions
 // refFormalWriteVerdict turns into a verdict: is it assigned (a store that
@@ -1230,6 +1268,13 @@ Emitter::StateMachineFrame Emitter::buildStateMachineFrame(
     frame.parkedStateField = (unsigned)fields.size();
     fields.push_back(i32());
 
+    const auto kept = paramsKeptInFrame(body);
+    for (const auto& [sym, ty] : frame.captures) {
+        if (!sym || !kept.count(sym)) continue;
+        frame.paramValueFields[sym] = (unsigned)fields.size();
+        fields.push_back(ty);
+    }
+
     frame.structTy = llvm::StructType::create(llvm_, fields, structName);
     frame.vtableField = 0;
     frame.stateField = 1;
@@ -1298,7 +1343,8 @@ void Emitter::emitFrameCaptureStores(const StateMachineFrame& frame,
 
 
 void Emitter::emitFrameCaptureRestores(const StateMachineFrame& frame,
-                                       llvm::Value* self) {
+                                       llvm::Value* self,
+                                       bool forTeardown) {
     // §29.8 / §30.1 (#973a): record, FOR THE FUNCTION BEING EMITTED, the frame
     // the restores below read and the capture-field index of every `owned`
     // PARAMETER in it, so a discharge lowered into this body can null the FRAME
@@ -1333,6 +1379,14 @@ void Emitter::emitFrameCaptureRestores(const StateMachineFrame& frame,
                 if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym))
                     if (ps->modifier == "owned" && ty->isPointerTy())
                         fc->ownedParamField[sym] = idx - 1;
+            auto kept = frame.paramValueFields.find(sym);
+            if (!forTeardown || kept == frame.paramValueFields.end()) continue;
+            auto cell = frame.paramCellFields.find(sym);
+            paramSlots_[sym] = restoreFrameVariable(
+                frame, self, kept->second,
+                cell == frame.paramCellFields.end()
+                    ? std::nullopt
+                    : std::optional<unsigned>(cell->second));
         }
     }
 }
@@ -1467,15 +1521,21 @@ void Emitter::clearSmFrame() {
 // currentFn_ (fix #3466, #3484; §27.5, §29.3, §30.1). A captured parameter gets
 // its holder here, as mapSuspendLocalSlot makes a local's at its declaration.
 void Emitter::publishCaptureCellFields(
+    const std::unordered_map<const sema::Symbol*, unsigned>& paramValues,
     const std::unordered_map<const sema::Symbol*, unsigned>& params,
     const std::unordered_map<const ast::Node*, unsigned>& localPreBox) {
     smLocalPreBoxField_ = localPreBox;
     smCellFrameFn_ = currentFn_;
-    std::map<unsigned, llvm::AllocaInst*> slotOfField;  // in field order
-    for (const auto& [param, field] : params)
-        if (auto slot = paramSlots_.find(param); slot != paramSlots_.end())
-            slotOfField[field] = slot->second;
-    for (const auto& [field, slot] : slotOfField)
+    auto inFieldOrder = [&](const auto& fieldOf) {
+        std::map<unsigned, llvm::AllocaInst*> slotOfField;
+        for (const auto& [param, field] : fieldOf)
+            if (auto slot = paramSlots_.find(param); slot != paramSlots_.end())
+                slotOfField[field] = slot->second;
+        return slotOfField;
+    };
+    for (const auto& [field, slot] : inFieldOrder(paramValues))
+        smAllocaToField_[slot] = field;
+    for (const auto& [field, slot] : inFieldOrder(params))
         makeSuspendedCellHolder(slot, field);
 }
 
@@ -1753,34 +1813,34 @@ void Emitter::restoreFrameLocalIntoSlot(const StateMachineFrame& frame,
                                         const ast::Node* node,
                                         unsigned fieldIdx, llvm::Value* self) {
     llvm::Type* lty = frame.bodyLocals[fieldIdx - frame.localStart].second;
-    llvm::Value* fptr =
-        builder_.CreateStructGEP(frame.structTy, self, fieldIdx);
-    llvm::Value* val = builder_.CreateLoad(lty, fptr);
-    llvm::AllocaInst* slot = entryAlloca(lty);
-    // The local's own value, where a replayed `finally` may assign it.
-    llvm::AllocaInst* own = slot;
-    unsigned ownField = fieldIdx;
     auto pbIt = frame.localPreBoxFields.find(node);
-    if (lty == ptrTy() && pbIt != frame.localPreBoxFields.end()) {
-        llvm::Type* origTy = frame.structTy->getElementType(pbIt->second);
-        llvm::Value* pbGEP = builder_.CreateStructGEP(
-            frame.structTy, self, pbIt->second, "cl.preboxf");
-        llvm::AllocaInst* pbSlot = entryAlloca(origTy);
-        builder_.CreateStore(builder_.CreateLoad(origTy, pbGEP, "cl.prebox"),
-                             pbSlot);
-        llvm::Value* isNull = builder_.CreateICmpEQ(
-            val, llvm::ConstantPointerNull::get(ptrTy()), "cl.isnull");
-        builder_.CreateStore(
-            builder_.CreateSelect(isNull, pbSlot, val, "cl.storage"), slot);
-        cellVars_[slot] = origTy;
-        own = pbSlot;
-        ownField = pbIt->second;
-    } else {
-        // A non-captured local's field IS the local's value; unchanged.
-        builder_.CreateStore(val, slot);
-    }
-    frameRefs_.addTeardownCopy(ownField, own);
-    locals_[node] = slot;
+    const bool captured =
+        lty == ptrTy() && pbIt != frame.localPreBoxFields.end();
+    locals_[node] =
+        captured ? restoreFrameVariable(frame, self, pbIt->second, fieldIdx)
+                 : restoreFrameVariable(frame, self, fieldIdx, std::nullopt);
+}
+
+llvm::AllocaInst* Emitter::restoreFrameVariable(
+    const StateMachineFrame& frame, llvm::Value* self, unsigned valueField,
+    std::optional<unsigned> cellField) {
+    llvm::Type* ty = frame.structTy->getElementType(valueField);
+    llvm::Value* value = builder_.CreateLoad(
+        ty, builder_.CreateStructGEP(frame.structTy, self, valueField));
+    // The variable's own value, where a replayed `finally` may assign it.
+    llvm::AllocaInst* own = entryAlloca(ty);
+    builder_.CreateStore(value, own);
+    frameRefs_.addTeardownCopy(valueField, own);
+    if (!cellField) return own;
+    llvm::Value* cell = builder_.CreateLoad(
+        ptrTy(), builder_.CreateStructGEP(frame.structTy, self, *cellField));
+    llvm::AllocaInst* storage = entryAlloca(ptrTy());
+    builder_.CreateStore(
+        builder_.CreateSelect(builder_.CreateIsNull(cell, "cl.isnull"), own,
+                              cell, "cl.storage"),
+        storage);
+    cellVars_[storage] = ty;
+    return storage;
 }
 
 
@@ -2894,32 +2954,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // for the same reason. Measured on the pre-fix compiler: a `v := v + 5`
         // between two `yield return`s did not reach the closure — 9 where 14 is
         // §27.5's answer.
-        publishCaptureCellFields(frame.paramCellFields, frame.localPreBoxFields);
-
-        // fix #2817 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
-        // parameter retain with the parameter release the pin above just turned
-        // on. The `:=` / §4.6 `+=` drop-on-overwrite release admits ANY slot
-        // localSlot() resolves — including a `string` PARAMETER, whose single
-        // reference belongs to the CALLER (§28.1: on a `string`, "`owned` is a
-        // compile error: such values carry no disposal obligation to transfer
-        // (§28.9)"). Enabling that release without the paired bind-time retain
-        // frees the caller's borrow under it — the #2696 use-after-free — so the
-        // two predicates must move together.
-        //
-        // Emitted in the MoveNext ENTRY block, which dominates every state block
-        // and re-runs on EVERY advance, right after emitFrameCaptureRestores has
-        // re-restored the parameter slot from its capture field. A given advance
-        // can release the incoming value at most once (after the first assignment
-        // the slot holds a value this frame owns), and the assignment does not
-        // survive the suspend (capture fields are spilled once at construction
-        // and never re-spilled), so retains >= releases on every path: a surplus
-        // retain leaks one reference per advance, it can never over-release.
-        retainAssignedStringParams(*ci.stmts, ms->params);
-        // fix #4174 follow-up: the closure twin — see
-        // retainAssignedClosureParams' own comment. Paired with the
-        // collectClosureReleaseEligible(*ci.stmts) / closureReleaseEligibleFn_
-        // = moveNextFn pin above.
-        retainAssignedClosureParams(*ci.stmts, ms->params);
+        publishCaptureCellFields(frame.paramValueFields, frame.paramCellFields,
+                                 frame.localPreBoxFields);
 
         // State field GEP — read by the resume dispatch, written at each yield.
         llvm::Value* stateGEP =
@@ -2981,6 +3017,25 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // The body is emitted linearly; YieldStmt handlers interrupt it to
         // emit the yield transition and jump to the next state block.
         builder_.SetInsertPoint(stateBBs[0]);
+        // fix #2817 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
+        // parameter retain with the parameter release the pin above just turned
+        // on. The `:=` / §4.6 `+=` drop-on-overwrite release admits ANY slot
+        // localSlot() resolves — including a `string` PARAMETER, whose single
+        // reference belongs to the CALLER (§28.1: on a `string`, "`owned` is a
+        // compile error: such values carry no disposal obligation to transfer
+        // (§28.9)"). Enabling that release without the paired bind-time retain
+        // frees the caller's borrow under it — the #2696 use-after-free — so the
+        // two predicates must move together.
+        //
+        // Emitted where the body begins, once for the enumeration, as in
+        // emitAsyncMethod.
+        retainAssignedStringParams(*ci.stmts, ms->params);
+        // fix #4174 follow-up: the closure twin — see
+        // retainAssignedClosureParams' own comment. Paired with the
+        // collectClosureReleaseEligible(*ci.stmts) / closureReleaseEligibleFn_
+        // = moveNextFn pin above.
+        retainAssignedClosureParams(*ci.stmts, ms->params);
+
         disposeStack_.emplace_back();
         bool term = lowerBody(*ci.stmts);
         // If body didn't terminate, fall through to done.
@@ -3237,7 +3292,8 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         }
 
         // Restore captures so finally bodies can access `this` / params.
-        emitFrameCaptureRestores(frame, self);
+        frameRefs_.beginTeardown();
+        emitFrameCaptureRestores(frame, self, /*forTeardown=*/true);
 
         // Restore suspend-locals from the frame so finally bodies that
         // reference iterator-body locals round-trip correctly.
@@ -3246,7 +3302,6 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // the allocas and loads emitted here) varied with the allocation
         // history of the process (object reproducibility). Field indices are
         // unique per local (buildStateMachineFrame), so the order is total.
-        frameRefs_.beginTeardown();
         for (const auto& [node, fieldIdx] : localFieldsInFieldOrder(frame))
             restoreFrameLocalIntoSlot(frame, node, fieldIdx, self);
 

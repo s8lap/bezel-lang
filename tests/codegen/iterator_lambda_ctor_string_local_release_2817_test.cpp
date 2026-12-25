@@ -505,7 +505,9 @@ const char* kSyncIteratorAssignedParam =
     "      var churn2 := $\"more-churn-{v}-{v}-{v}\"; "
     "      if churn2.Length < 0 then return 98; end; "
     "    end; "
-    "    return total + h.Name.Length; "     // 10*6 + 4 = 64
+    // `s` is one variable across the yields (§27.5, §29.3, v0.377; #8916):
+    // 6 + 8 + ... + 24 = 150, and the caller's own string is still 4 long.
+    "    return total + h.Name.Length; "     // 154
     "  end Main; "
     "end C;";
 
@@ -527,7 +529,7 @@ const char* kAsyncIteratorAssignedParam =
     "      var churn2 := $\"more-churn-{v}-{v}-{v}\"; "
     "      if churn2.Length < 0 then return 98; end; "
     "    end; "
-    "    return total + h.Name.Length; "     // 64
+    "    return total + h.Name.Length; "     // 154, as the iterator above
     "  end Main; "
     "end C;";
 
@@ -1048,7 +1050,7 @@ BEZEL_TEST(codegen_iterator_lambda_ctor_string_local_release_2817,
            sync_iterator_assigned_string_param_caller_value_survives_spec_28_1) {
     JitResult r = runAot(kSyncIteratorAssignedParam);
     BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 64);
+    BEZEL_EXPECT_EQ(r.exitCode, 154);
 }
 
 BEZEL_TEST(codegen_iterator_lambda_ctor_string_local_release_2817,
@@ -1062,7 +1064,7 @@ BEZEL_TEST(codegen_iterator_lambda_ctor_string_local_release_2817,
            async_iterator_assigned_string_param_caller_value_survives_spec_28_1) {
     JitResult r = runAot(kAsyncIteratorAssignedParam);
     BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 64);
+    BEZEL_EXPECT_EQ(r.exitCode, 154);
 }
 
 BEZEL_TEST(codegen_iterator_lambda_ctor_string_local_release_2817,

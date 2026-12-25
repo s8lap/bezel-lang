@@ -1924,10 +1924,10 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // and `bz_string_release` are both no-ops on null).
         //
         // Deliberately NOT gated on whether the body assigns to the parameter:
-        // `retainAssignedStringParams` (Setup.cpp) mints a +1 per ACTIVATION
-        // for a parameter the body assigns to, which is a different quantity
-        // (it pairs with the drop-on-overwrite release, so it must scale with
-        // activations). This is the frame-lifetime half §30.1 asks for, and
+        // `retainAssignedStringParams` (Setup.cpp) mints a +1 for a
+        // parameter the body assigns to, which is a different quantity (it
+        // pairs with the drop-on-overwrite release, and the body takes it
+        // once, in its first state). This is the frame-lifetime half §30.1 asks for, and
         // the two are additive — a surplus retain leaks, never over-releases.
         for (sema::Symbol* sym : ms->params) {
             auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
@@ -2400,79 +2400,8 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // suspension lowered after the capture site. Keyed by function because
         // paramSlots_/locals_ are rebuilt per emitted function and a nested
         // emission must not inherit this frame's field indices.
-        publishCaptureCellFields(frame.paramCellFields, frame.localPreBoxFields);
-
-        // fix #2807 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
-        // parameter retain with the parameter release the pin above just turned
-        // on. lowerStringLocalReassign (and the §4.6 `+=` branch's `isLocal`)
-        // admit ANY slot localSlot() resolves — which includes a `string`
-        // PARAMETER, whose single reference belongs to the CALLER (§28.1: on a
-        // `string`, "`owned` is a compile error: such values carry no disposal
-        // obligation to transfer (§28.9)"). Enabling that release without the
-        // paired bind-time retain frees the caller's borrow under it — exactly
-        // the #2696 use-after-free — so the two predicates must move together,
-        // which is the invariant retainAssignedStringParams' step 0 states.
-        //
-        // Emitted in the resume ENTRY block, which dominates every assignment
-        // and re-runs on every activation, while a given activation can release
-        // the incoming value at most once (after the first assignment the slot
-        // holds a value this frame owns). So retains >= releases on every path:
-        // a surplus retain leaks one reference per resume, it can never
-        // over-release. (An async body's param slot is re-restored from the
-        // frame capture on each activation and is NOT spilled back, so an
-        // assignment to a `string` param does not survive a suspend — a
-        // separate, pre-existing async defect this fix neither causes nor
-        // fixes; the retain-per-activation is what keeps it leak-safe.)
-        //
-        // fix-forward #5410 (§28.9 / §4.6 / §30.1, v0.313): pass
-        // armScopeEndRelease so the parameter's FINAL value gets a scope-end
-        // release, exactly as the synchronous method body (Setup.cpp:10760) and
-        // the generic specialization (Calls2.cpp:17140) already do. Without it
-        // the retain above is a bare +1 whose only consumer is the
-        // drop-on-overwrite release, so a body that assigns ONCE and then
-        // settles leaks the assigned value per activation: `s := s + "-x"`
-        // mints a fresh heap string in the resume, stores it in the slot, and
-        // nothing ever releases it. MEASURED on the issue's own repro
-        // (`scripts/agent_check.sh --probe --asan`, 10 awaited calls): 390 bytes
-        // / 20 allocations, allocating frame #1 `bz$async$M.C$Take$Resume` —
-        // 32 B header + 7 B payload per call, the width-1 concat result, not
-        // the borrowed `h.Name` the frame-pin half (#5262-ff) already balances.
-        // The synchronous twin of the same body (`static method Take`) does NOT
-        // leak, which is what isolates this to the async routing.
-        //
-        // `!hasEnsuresClause(ms)` mirrors both existing call sites: the COMPILER
-        // runs an `ensures` epilogue AFTER the body's scope-end disposals (spec
-        // §22.16's normal-return-edge row and Appendix C.15 put it BEFORE — an
-        // observable divergence, held as an open spec-question), so a parameter
-        // it reads must keep its reference.
-        retainAssignedStringParams(*ci.stmts, ms->params,
-                                   /*setterValueAnchor=*/nullptr,
-                                   /*armScopeEndRelease=*/!hasEnsuresClause(ms));
-        // The queueing target differs from the synchronous paths: those bodies
-        // are lowered through lowerScopedBlock, which drains
-        // pendingChainOutDisposals_ into its ROOT scope (Setup.cpp:42564). An
-        // async body is lowered through lowerBody, so nothing drains it and the
-        // Disposal would be dropped when the resume's disposeStack_ frame pops.
-        // The drain added at the body's disposeStack_.emplace_back() below is
-        // the async counterpart; it must pair with the gate opened here.
-        //
-        // fix #4174 follow-up: the closure twin — see
-        // retainAssignedClosureParams' own comment. Paired with this
-        // function's own collectClosureReleaseEligible(*ci.stmts) /
-        // closureReleaseEligibleFn_ = resumeFn pin above.
-        //
-        // fix #8764 (§28.9, v0.359): the scope-end release of the parameter's
-        // final value — the closure twin of the string twin's own
-        // `armScopeEndRelease` above. The drain added at the body's
-        // disposeStack_.emplace_back() below is the async counterpart; it
-        // must pair with the gate opened here. `!hasEnsuresClause(ms)`
-        // mirrors both existing call sites: the COMPILER runs an `ensures`
-        // epilogue AFTER the body's scope-end disposals (spec §22.16's
-        // normal-return-edge row and Appendix C.15 put it BEFORE — an observable
-        // divergence, held as an open spec-question), so a parameter it reads
-        // must keep its reference.
-        retainAssignedClosureParams(*ci.stmts, ms->params,
-                                    /*armScopeEndRelease=*/!hasEnsuresClause(ms));
+        publishCaptureCellFields(frame.paramValueFields, frame.paramCellFields,
+                                 frame.localPreBoxFields);
 
         // State field GEP — read by the resume dispatch, written at each await.
         llvm::Value* stateGEP =
@@ -2575,6 +2504,71 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // ReturnStmt handlers (gated on smKind_ == Await) interrupt it to emit
         // the suspend transitions / task completion.
         builder_.SetInsertPoint(stateBBs[0]);
+        // fix #2807 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
+        // parameter retain with the parameter release the pin above just turned
+        // on. lowerStringLocalReassign (and the §4.6 `+=` branch's `isLocal`)
+        // admit ANY slot localSlot() resolves — which includes a `string`
+        // PARAMETER, whose single reference belongs to the CALLER (§28.1: on a
+        // `string`, "`owned` is a compile error: such values carry no disposal
+        // obligation to transfer (§28.9)"). Enabling that release without the
+        // paired bind-time retain frees the caller's borrow under it — exactly
+        // the #2696 use-after-free — so the two predicates must move together,
+        // which is the invariant retainAssignedStringParams' step 0 states.
+        //
+        // Emitted where the body begins, once for the task: the frame keeps the
+        // parameter's variable across a suspension (paramValueFields), and with
+        // it the reference that the variable owns.
+        //
+        // fix-forward #5410 (§28.9 / §4.6 / §30.1, v0.313): pass
+        // armScopeEndRelease so the parameter's FINAL value gets a scope-end
+        // release, exactly as the synchronous method body (Setup.cpp:10760) and
+        // the generic specialization (Calls2.cpp:17140) already do. Without it
+        // the retain above is a bare +1 whose only consumer is the
+        // drop-on-overwrite release, so a body that assigns ONCE and then
+        // settles leaks the assigned value per activation: `s := s + "-x"`
+        // mints a fresh heap string in the resume, stores it in the slot, and
+        // nothing ever releases it. MEASURED on the issue's own repro
+        // (`scripts/agent_check.sh --probe --asan`, 10 awaited calls): 390 bytes
+        // / 20 allocations, allocating frame #1 `bz$async$M.C$Take$Resume` —
+        // 32 B header + 7 B payload per call, the width-1 concat result, not
+        // the borrowed `h.Name` the frame-pin half (#5262-ff) already balances.
+        // The synchronous twin of the same body (`static method Take`) does NOT
+        // leak, which is what isolates this to the async routing.
+        //
+        // `!hasEnsuresClause(ms)` mirrors both existing call sites: the COMPILER
+        // runs an `ensures` epilogue AFTER the body's scope-end disposals (spec
+        // §22.16's normal-return-edge row and Appendix C.15 put it BEFORE — an
+        // observable divergence, held as an open spec-question), so a parameter
+        // it reads must keep its reference.
+        retainAssignedStringParams(*ci.stmts, ms->params,
+                                   /*setterValueAnchor=*/nullptr,
+                                   /*armScopeEndRelease=*/!hasEnsuresClause(ms));
+        // The queueing target differs from the synchronous paths: those bodies
+        // are lowered through lowerScopedBlock, which drains
+        // pendingChainOutDisposals_ into its ROOT scope (Setup.cpp:42564). An
+        // async body is lowered through lowerBody, so nothing drains it and the
+        // Disposal would be dropped when the resume's disposeStack_ frame pops.
+        // The drain added at the body's disposeStack_.emplace_back() below is
+        // the async counterpart; it must pair with the gate opened here.
+        //
+        // fix #4174 follow-up: the closure twin — see
+        // retainAssignedClosureParams' own comment. Paired with this
+        // function's own collectClosureReleaseEligible(*ci.stmts) /
+        // closureReleaseEligibleFn_ = resumeFn pin above.
+        //
+        // fix #8764 (§28.9, v0.359): the scope-end release of the parameter's
+        // final value — the closure twin of the string twin's own
+        // `armScopeEndRelease` above. The drain added at the body's
+        // disposeStack_.emplace_back() below is the async counterpart; it
+        // must pair with the gate opened here. `!hasEnsuresClause(ms)`
+        // mirrors both existing call sites: the COMPILER runs an `ensures`
+        // epilogue AFTER the body's scope-end disposals (spec §22.16's
+        // normal-return-edge row and Appendix C.15 put it BEFORE — an observable
+        // divergence, held as an open spec-question), so a parameter it reads
+        // must keep its reference.
+        retainAssignedClosureParams(*ci.stmts, ms->params,
+                                    /*armScopeEndRelease=*/!hasEnsuresClause(ms));
+
         disposeStack_.emplace_back();
         // fix-forward #5410 (§28.9 / §4.6 / §30.1, v0.313): drain the
         // scope-end string-param disposals retainAssignedStringParams queued
@@ -2890,6 +2884,14 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         if (pit == frameLocalPreBoxTy_.end()) continue;
         localPreBoxFields[node] = (unsigned)fields.size();
         fields.push_back(pit->second);
+    }
+    // See StateMachineFrame::paramValueFields.
+    std::unordered_map<const sema::Symbol*, unsigned> paramValueFields;
+    const auto kept = paramsKeptInFrame(lam.stmts, lam.exprBody.get());
+    for (const auto& fc : caps) {
+        if (!fc.paramSym || fc.cellValTy || !kept.count(fc.paramSym)) continue;
+        paramValueFields[fc.paramSym] = (unsigned)fields.size();
+        fields.push_back(fc.fieldTy);
     }
 
     unsigned smId = synthSeq_.asyncLambdaSm++;
@@ -3258,7 +3260,8 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         // All three are cleared by clearSmFrame and saved/restored around BOTH
         // nested-lambda emissions in lowerLambda — the two halves of the one
         // contract issue 3505 names (per §13 of the lane rules).
-        publishCaptureCellFields(paramCellFields, localPreBoxFields);
+        publishCaptureCellFields(paramValueFields, paramCellFields,
+                                 localPreBoxFields);
         // fix #2817 / #2807 / #429 / §4.6 / §28.9 / §28.3 / §30.6 (v0.240): the
         // `var` STRING-local refcount analysis must describe the async LAMBDA's
         // RESUME fn too — the same re-establishment performed just above for the
@@ -3284,18 +3287,8 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
             stringReleaseEligibleFn_ = resumeFn;
             // fix #2696 / §28.1 / §28.9: CO-GATE the parameter retain with the
             // parameter release the pin just enabled (see lowerLambda's mirror
-            // and emitAsyncMethod's). Emitted in the resume ENTRY block, which
-            // dominates every assignment and re-runs on every activation, while a
-            // given activation can release the incoming value at most once (after
-            // the first assignment the slot holds a value this frame owns) — so
-            // retains >= releases on every path: a surplus retain leaks one
-            // reference per resume, it can never over-release.
-            if (paramSyms) retainAssignedStringParams(lam.stmts, *paramSyms);
-            // fix #4174 follow-up: the closure twin — see
-            // retainAssignedClosureParams' own comment. Paired with this
-            // branch's own collectClosureReleaseEligible(lam.stmts) /
-            // closureReleaseEligibleFn_ = resumeFn pin (below, this venue).
-            if (paramSyms) retainAssignedClosureParams(lam.stmts, *paramSyms);
+            // and emitAsyncMethod's). The retains themselves are emitted where the
+            // body begins, below.
         } else {
             // fix #4044 (§22.4 / §28.9 / §30.1 / §30.6, v0.295): the
             // EXPRESSION-bodied async lambda arm — `Lam.exprBody` is a single
@@ -3405,6 +3398,10 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
 
         // Emit the body from state 0.
         builder_.SetInsertPoint(stateBBs[0]);
+        if (!lam.exprBody && paramSyms) {
+            retainAssignedStringParams(lam.stmts, *paramSyms);
+            retainAssignedClosureParams(lam.stmts, *paramSyms);
+        }
         disposeStack_.emplace_back();
         if (lam.exprBody) {
             // §30.6: an expression-bodied async lambda's value completes the
@@ -4752,23 +4749,8 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         // of the same publish — see the async-method site above. This body
         // suspends on BOTH an `await` and a `yield return`, and both spill/restore
         // loops iterate smAllocaToField_, so one registration covers both.
-        publishCaptureCellFields(frame.paramCellFields, frame.localPreBoxFields);
-
-        // fix #2817 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
-        // parameter retain with the parameter release the pin above just turned
-        // on — a `string` PARAMETER's single reference belongs to the CALLER
-        // (§28.1: on a `string`, "`owned` is a compile error: such values carry
-        // no disposal obligation to transfer (§28.9)"), so an unpaired release is
-        // the #2696 use-after-free. Emitted in the resume ENTRY block, which
-        // dominates every state block and re-runs on every activation, while a
-        // given activation can release the incoming value at most once — so
-        // retains >= releases on every path.
-        retainAssignedStringParams(*ci.stmts, ms->params);
-        // fix #4174 follow-up: the closure twin — see
-        // retainAssignedClosureParams' own comment. Paired with this
-        // function's own collectClosureReleaseEligible(*ci.stmts) /
-        // closureReleaseEligibleFn_ = resumeFn pin above.
-        retainAssignedClosureParams(*ci.stmts, ms->params);
+        publishCaptureCellFields(frame.paramValueFields, frame.paramCellFields,
+                                 frame.localPreBoxFields);
 
         // §30.7 (v0.228, #1525): "every MoveNextAsync() performs an implicit
         // token.ThrowIfCancellationRequested() — on entry, and at each resume
@@ -5022,6 +5004,20 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         }
 
         builder_.SetInsertPoint(stateBBs[0]);
+        // fix #2817 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
+        // parameter retain with the parameter release the pin above just turned
+        // on — a `string` PARAMETER's single reference belongs to the CALLER
+        // (§28.1: on a `string`, "`owned` is a compile error: such values carry
+        // no disposal obligation to transfer (§28.9)"), so an unpaired release is
+        // the #2696 use-after-free. Emitted where the body begins, once for the
+        // enumeration, as in emitAsyncMethod.
+        retainAssignedStringParams(*ci.stmts, ms->params);
+        // fix #4174 follow-up: the closure twin — see
+        // retainAssignedClosureParams' own comment. Paired with this
+        // function's own collectClosureReleaseEligible(*ci.stmts) /
+        // closureReleaseEligibleFn_ = resumeFn pin above.
+        retainAssignedClosureParams(*ci.stmts, ms->params);
+
         disposeStack_.emplace_back();
         bool term = lowerBody(*ci.stmts);
         if (!term && !terminatorOrNull(builder_.GetInsertBlock())) {
@@ -5147,7 +5143,8 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         }
 
         // Restore captures so finally bodies can access `this` / params.
-        emitFrameCaptureRestores(frame, self);
+        frameRefs_.beginTeardown();
+        emitFrameCaptureRestores(frame, self, /*forTeardown=*/true);
 
         // Restore suspend-locals from the frame so finally bodies that
         // reference iterator-body locals round-trip correctly.
@@ -5160,7 +5157,6 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         // the allocas and loads emitted here) varied with the allocation
         // history of the process (object reproducibility). Field indices are
         // unique per local (buildStateMachineFrame), so the order is total.
-        frameRefs_.beginTeardown();
         for (const auto& [node, fieldIdx] : localFieldsInFieldOrder(frame))
             restoreFrameLocalIntoSlot(frame, node, fieldIdx, self);
 

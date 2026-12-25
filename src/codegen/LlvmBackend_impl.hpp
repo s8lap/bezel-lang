@@ -15709,7 +15709,21 @@ private:
         // Appended LAST, after `localPreBoxFields`, for #3466's index-stability
         // reason — no index any caller already computed can move.
         unsigned parkedStateField = 0;
+        // §22.3, §30.2 (#11479, #8916): a parameter is a variable of the body,
+        // so one that the body can write, or a lambda captures, keeps its value
+        // here across a suspension, as a local does. The capture field keeps
+        // the ARGUMENT: the frame's holds on it are released from there, and a
+        // second enumeration starts from it (§29.3). Null until the first
+        // suspension: before that, no reference in it is the frame's.
+        std::unordered_map<const sema::Symbol*, unsigned> paramValueFields;
     };
+
+    // A fresh slot that holds a variable of the frame `self` during a teardown:
+    // its value in `valueField`, or the cell in `cellField` where there is one.
+    llvm::AllocaInst* restoreFrameVariable(const StateMachineFrame& frame,
+                                           llvm::Value* self,
+                                           unsigned valueField,
+                                           std::optional<unsigned> cellField);
 
     // fix #3603 / #3539 (§29.7 / §27.5 / §28.9, v0.286): bind `locals_[node]`
     // for ONE suspend-local restored out of a state-machine frame inside a
@@ -15909,12 +15923,13 @@ private:
     // freshly-allocated frame `st`. Requires `bindParameters` to have run so
     // `paramSlots_`/`currentThis_` are populated. Kind-agnostic.
     void emitFrameCaptureStores(const StateMachineFrame& frame, llvm::Value* st);
-
     // On the resume path (e.g. iterator MoveNext entry), restore each capture
     // from the frame `self` back into fresh slots: `this` into `currentThis_`,
     // each param into a new alloca recorded in `paramSlots_`. Kind-agnostic.
+    // With `forTeardown` (a `Dispose`, which reads the frame of a suspended
+    // body), a parameter comes from its `paramValueFields` field.
     void emitFrameCaptureRestores(const StateMachineFrame& frame,
-                                  llvm::Value* self);
+                                  llvm::Value* self, bool forTeardown = false);
 
     // §29.8 / §30.1 (#973a): per state-machine FUNCTION, the frame pointer its
     // captures were restored from and the capture-field index of each `owned`
@@ -16505,8 +16520,10 @@ private:
 
     // The body lowered into currentFn_ keeps its capture cells in these fields: a
     // captured parameter's cell in `params`, and the value of a captured local
-    // until it has a cell in `localPreBox` (§27.5).
+    // until it has a cell in `localPreBox` (§27.5). The value of a parameter
+    // that the frame keeps is in `paramValues`.
     void publishCaptureCellFields(
+        const std::unordered_map<const sema::Symbol*, unsigned>& paramValues,
         const std::unordered_map<const sema::Symbol*, unsigned>& params,
         const std::unordered_map<const ast::Node*, unsigned>& localPreBox);
 
@@ -23779,6 +23796,13 @@ private:
     // over every lambda in `body` (the name is historical: #808 needed only the
     // locals half).
     void computeFrameCapturedLocals(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        const ast::Expr* exprBody = nullptr);
+
+    // The variables whose value a body can replace, by an assignment or a
+    // `ref` / `out` argument, and those that its lambdas capture (computed by
+    // computeFrameCapturedLocals, which the caller has run).
+    std::unordered_set<const sema::Symbol*> paramsKeptInFrame(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         const ast::Expr* exprBody = nullptr);
 
