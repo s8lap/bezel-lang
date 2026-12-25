@@ -710,6 +710,32 @@ static std::string noIndexerRefusalText(std::string_view head) {
            "`a[i]` requires an indexer (§23.4)";
 }
 
+// fix #11404 (spec §23.4 / §3.6 rule 2 / §14.1, v0.377): the §23.4 refusal
+// text for a USER type bound at the instantiation — the CONCRETE spelling's
+// OWN diagnostic, byte for byte.
+//
+// The front end's text (src/sema/ExprTypecheck_Exprs.cpp, the #2800 arm —
+// the `!anyIndexer` branch of the §23.4 indexer typing block):
+//
+//   "type `X` does not declare an indexer — `a[i]` requires an indexer
+//    (§23.4)"
+//
+// — the USER type's own NAME, with NO `<T>`: the concrete spelling of
+// `s[0]` where `s: Stack` names the type the user wrote, and the bound
+// spelling of the very same index must name the very same type.
+//
+// The two texts are spelled here rather than in one shared table because the
+// front end's texts live in the front end and the code generator's in the
+// code generator; these helpers are the ONE place each side's spelling is
+// written, and the equality test the "already reported" check uses compares
+// the strings.
+static std::string noIndexerUserTypeRefusalText(std::string_view name) {
+    return std::string("type `") +
+           std::string(name.empty() ? std::string("?") : std::string(name)) +
+           "` does not declare an indexer — "
+           "`a[i]` requires an indexer (§23.4)";
+}
+
 // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1 / §14.2, v0.376): the §23.4
 // REFUSAL for an index expression whose receiver's static type is a type
 // PARAMETER bound to a collection that declares NO indexer.
@@ -788,23 +814,75 @@ const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
     // The active monomorphization must BIND this type parameter; an unbound
     // one has no bound to resolve.
     if (genericSubstSemaTy_.count(paramName) == 0) return recvTy;
-    // The resolved BOUND: a built-in collection that declares no indexer.
+    // The resolved BOUND: a built-in collection that declares no indexer, or
+    // (fix #11404) a USER type that declares none.
     if (recvTy->kind != sema::TypeRef::Kind::Named) return recvTy;
+    std::string text;
     if (recvTy->declaration && (recvTy->declaration->decl ||
-                                !recvTy->declaration->moduleName.empty()))
-        return recvTy;  // a USER type: the front end owns its surface
-    // stdlib §4.20's `Counter<K>` is a VIEW of the `Dictionary<K, int>`
-    // machinery: the resolver builds the ref exactly as it builds
-    // `Dictionary<K, int>` — `genericArgs` is `[K, int]` and
-    // `aliasResolvedHead` is "Dictionary" — and sets the `counterView` bit,
-    // which is what keeps the two TYPES apart (the front end's own §4.20
-    // refusal reads that bit, not the head name). So the head name of a
-    // Counter reads "Dictionary" — a head that DOES declare an indexer — and
-    // the bit is what names the family here.
-    const std::string_view head = recvTy->counterView
-                                       ? std::string_view("Counter")
-                                       : builtinTypeName(recvTy);
-    if (head.empty() || !common::isNoIndexerCollectionName(head)) return recvTy;
+                                !recvTy->declaration->moduleName.empty())) {
+        // fix #11404 (spec §23.4 / §3.6 rule 2 / §14.1, v0.377): a USER type
+        // bound at the instantiation.
+        //
+        // THE DEFECT. The front end refuses the CONCRETE spelling — `s[0]`
+        // where `s: Stack` is "type `Stack` does not declare an indexer —
+        // `a[i]` requires an indexer (§23.4)" (`src/sema/ExprTypecheck_Exprs
+        // .cpp`'s #2800 arm) — but the BOUND spelling reached the compiler
+        // with the receiver's static type being the type PARAMETER, whose
+        // own spelling says nothing about an indexer, so that refusal never
+        // fired. This arm used to return early for a USER bound ("a USER
+        // type: the front end owns its surface"), which is true of the
+        // CONCRETE spelling and false of the BOUND one: at the bound, the
+        // front end's question was never asked.
+        //
+        // MEASURED on this lane's base (`73022ecbf`, spec v0.377),
+        // `build/bezelc` rebuilt at that tip:
+        //
+        //   public static method F<T>(x: T): int
+        //     var v: int := x[0];
+        //     return v;
+        //   end F;
+        //   // F<Stack>(s) (s: a user class with no indexer)
+        //   //   -> COMPILED, RAN, exit 0, printed 0 — the #2434 degradation
+        //   //      ("lowerLocalDecl's initializer expression failed to lower
+        //   //      to a value for this local's slot (degraded to a
+        //   //      zero-initialized value)");
+        //
+        // — a SILENT wrong answer where the concrete spelling of the very
+        // same index is refused.
+        //
+        // THE QUESTION is §23.4's own: "does this type declare an indexer?"
+        // — asked of the BOUND's DECLARED SURFACE, never of the parameter's
+        // spelling (§3.6 rule 2 and §14.1 decide a derived property at each
+        // instantiation, after substituting the type arguments). The walk is
+        // the type, its BASE class and its listed interfaces (§11.2) — the
+        // ONE implementation, `sema::typeSymbolDeclaresIndexer`
+        // (`src/sema/Symbol.hpp`), which the front end's own §23.4 gate
+        // uses, so the two spellings of one question cannot disagree.
+        //
+        // THE LEGAL TWINS. A bound that DOES declare an indexer — the type's
+        // own, its base's, or an interface's — keeps working, and so does a
+        // bound over a BUILT-IN collection (the arm below). A generic member
+        // that is never instantiated is never refused (the erased template
+        // body carries no binding and is left alone).
+        if (sema::typeSymbolDeclaresIndexer(recvTy->declaration))
+            return recvTy;
+        text = noIndexerUserTypeRefusalText(recvTy->declaration->name);
+    } else {
+        // stdlib §4.20's `Counter<K>` is a VIEW of the `Dictionary<K, int>`
+        // machinery: the resolver builds the ref exactly as it builds
+        // `Dictionary<K, int>` — `genericArgs` is `[K, int]` and
+        // `aliasResolvedHead` is "Dictionary" — and sets the `counterView`
+        // bit, which is what keeps the two TYPES apart (the front end's own
+        // §4.20 refusal reads that bit, not the head name). So the head name
+        // of a Counter reads "Dictionary" — a head that DOES declare an
+        // indexer — and the bit is what names the family here.
+        const std::string_view head = recvTy->counterView
+                                           ? std::string_view("Counter")
+                                           : builtinTypeName(recvTy);
+        if (head.empty() || !common::isNoIndexerCollectionName(head))
+            return recvTy;
+        text = noIndexerRefusalText(head);
+    }
     // THE REFUSAL — the CONCRETE spelling's own diagnostic, so the two
     // spellings of one operation read alike. ONE diagnostic per access: the
     // collection path is reached from the get, the set, the compound-assign
@@ -824,7 +902,6 @@ const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
     // argument" and never the §23.4 refusal). The refusal is the diagnostic
     // that NAMES the defect; an unrelated diagnostic at the same place must
     // not silence it.
-    const std::string text = noIndexerRefusalText(head);
     for (const auto& d : ctx_.diagnostics().diagnostics()) {
         if (d.severity != Severity::Error) continue;
         if (d.location.line != ix.span.begin.line) continue;

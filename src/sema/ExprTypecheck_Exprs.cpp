@@ -582,26 +582,18 @@ static const char* typeTest5146OperandKindLabel(const TypeRef* d) {
 // indexer gate asks of a VALUE receiver ("does this type declare an
 // indexer?"), reduced to the yes/no the type-name receiver gate asks.
 //
+// fix #11404 (§23.4 / §3.6 rule 2 / §14.1, v0.377): the question is now
+// asked in TWO places — here, at the CONCRETE spelling, and at the code
+// generator's monomorphization, at the BOUND spelling — so the answer is
+// ONE implementation, `sema::typeSymbolDeclaresIndexer` (`src/sema/
+// Symbol.hpp`), and this file's copy is GONE.  Two copies of one question
+// are two answers waiting to drift.
+//
 // The walk mirrors the one the §23.4 indexer typing block does over the
 // receiver type and its base chain: a `PropertySymbol` with `isIndexer`
 // set.  A BUILT-IN class symbol (`isUserDeclaredTypeSym` false) carries no
 // member table at all, so the walk finds nothing for it — which is why the
 // caller asks the built-in question separately.
-bool typeDeclaresIndexer(const TypeSymbol* t) {
-    if (!t) return false;
-    std::vector<const TypeSymbol*> frontier{t};
-    for (std::size_t i = 0; i < frontier.size(); ++i) {
-        const TypeSymbol* cur = frontier[i];
-        if (!cur) continue;
-        for (const Symbol* m : cur->members) {
-            const auto* ps = dynamic_cast<const PropertySymbol*>(m);
-            if (ps && ps->isIndexer) return true;
-        }
-        for (const TypeSymbol* b : cur->baseTypes)
-            if (b) frontier.push_back(b);
-    }
-    return false;
-}
 
 // §14.1 (#2006): REMOVED by fix #4229 — replaced by
 // `ExprTC::typeTestTargetMentionsTypeVariable`, a member that threads
@@ -8832,7 +8824,7 @@ void ExprTC::visitExpr(const ast::Expr& e) {
             if (TypeSymbol* recvTypeName =
                     dynamic_cast<TypeSymbol*>(ctx_.exprSymbol(*ix->target))) {
                 if (!isUserDeclaredTypeSym(recvTypeName) ||
-                    typeDeclaresIndexer(recvTypeName)) {
+                    sema::typeSymbolDeclaresIndexer(recvTypeName)) {
                     ctx_.diagnostics().report(
                         Severity::Error, e.span.begin,
                         "the index operator `[]` cannot be applied to a type "

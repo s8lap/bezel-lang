@@ -1174,6 +1174,45 @@ struct PropertySymbol : MemberSymbol {
 
 struct EventSymbol : MemberSymbol {};
 
+// fix #11404 (§23.4 / §3.6 rule 2 / §14.1, v0.377): DOES `t` — or a type it
+// INHERITS an indexer from — DECLARE AN INDEXER AT ALL?
+//
+// THE ONE QUESTION. §23.4's indexer gate asks "does this type declare an
+// indexer?" of a VALUE receiver; the answer is the same question for the
+// CONCRETE spelling (`s[0]` where `s: Stack<int>`) and for the BOUND spelling
+// (`F<Stack<int>>(s)` where `F<T>(x: T)`), because §3.6 rule 2 and §14.1
+// decide a derived property at each instantiation, after substituting the
+// type arguments. So ONE implementation answers it, and both sites call it —
+// the front end's own gate (`src/sema/ExprTypecheck_Exprs.cpp`) and the code
+// generator's monomorphization-time gate (`src/codegen/LlvmBackend_Assign.cpp`).
+//
+// THE WALK. A `PropertySymbol` with `isIndexer` set, over the type and its
+// BASE chain — the base class and the listed interfaces (§11.2: an
+// interface's indexer is inherited by the implementing class). A BUILT-IN
+// class symbol (`isUserDeclaredTypeSym` false) carries no member table at
+// all, so the walk finds nothing for it — which is why the built-in
+// collections are asked by their own name-keyed table
+// (`common::isNoIndexerCollectionName`) instead.
+//
+// fix #11404 (v0.377): the walk's BASE set is the type's `baseTypes` — the
+// base class AND the listed interfaces — so a type that inherits its indexer
+// from either is a type that DECLARES an indexer for §23.4's purposes.
+inline bool typeSymbolDeclaresIndexer(const TypeSymbol* t) {
+    if (!t) return false;
+    std::vector<const TypeSymbol*> frontier{t};
+    for (std::size_t i = 0; i < frontier.size(); ++i) {
+        const TypeSymbol* cur = frontier[i];
+        if (!cur) continue;
+        for (const Symbol* m : cur->members) {
+            const auto* ps = dynamic_cast<const PropertySymbol*>(m);
+            if (ps && ps->isIndexer) return true;
+        }
+        for (const TypeSymbol* b : cur->baseTypes)
+            if (b) frontier.push_back(b);
+    }
+    return false;
+}
+
 struct ConstMemberSymbol : MemberSymbol {
     bool isStatic = false;
     // fix #3230 (§17.14 "Constant expressions" / §15.1 "Inline arrays" /
