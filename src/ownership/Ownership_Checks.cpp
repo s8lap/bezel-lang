@@ -26321,7 +26321,46 @@ bool MethodOwnership::methodReturnsOnlyReceiverSourcedBorrows(
 // and never reach this predicate. // per §28.10, §28.3, §28.6, #2137
 bool MethodOwnership::propertyGetterIsRecognizedBorrow(
         const ast::PropertyDecl& pd) const {
-    if (pd.isIndexer) return false;
+    // fix #11437 (§37.3, §36.4, §36.5, v0.377): an INDEXER read is a getter
+    // read, and a getter read LENDS at every type — §37.3's A4 bullet:
+    // "properties and indexers do not carry `owned` ... so its return is
+    // always a borrow" and "a property or indexer read lends at every type";
+    // §36.4's storage row: "Indexer access `coll[i]` | Borrowed"; §36.5's
+    // *Not calls* rule: "a read of storage of a mint-announcing type lends a
+    // borrow of the storage", so a `Task`-family indexer read lends too.
+    //
+    // The arm this replaces answered "false" — "Indexer reads are handled by
+    // the IndexExpr branch of usingVarInitIsRecognizedBorrow and never reach
+    // this predicate" — which is true of the §28.10 PIN side and false of
+    // the §37.3 DISPOSE side: the pin side has its own indexer arm, the
+    // dispose side has none, so the read reached the disposal call as if it
+    // were an owned value.
+    //
+    // MEASURED (fix #11437, v0.377): `b[0].Dispose()` over a user indexer
+    // compiled clean and disposed the receiver's own `owned` field, which the
+    // receiver's teardown then disposed again (SIGABRT, exit 134).
+    if (pd.isIndexer) return true;
+    // fix #11437 (§36.4, §36.5, §37.3, §22.13, v0.377): a STATIC property
+    // read is a borrow at every type — §36.4's storage row: "Static property
+    // access `T.P` (class-typed result) | Borrowed (source: the declaring
+    // type's static storage)"; §36.5's *Not calls* rule: "a read of storage
+    // of a mint-announcing type lends a borrow of the storage"; §37.3's A4
+    // bullet: "a property or indexer read lends at every type".
+    //
+    // The static-storage source is what the read lends, so the BODY does not
+    // decide it: `public static property Value: Task => Bx._t;` reads the
+    // declaring type's static storage, and a `static owned` field read is
+    // "a borrow of [K2]'s always-live source, which only §22.13's exit pass
+    // disposes" (§37.3) — §22.13's exit pass is its only disposer.
+    //
+    // MEASURED (fix #11437, v0.377): `Bx.Value.Dispose()` over that
+    // declaration compiled clean and disposed the shared static's task from
+    // outside its holder (exit 0, no diagnostic), while the BARE spelling of
+    // the same read (`=> _t;`) and the class-typed twin (`Value: C => Bx._c;`)
+    // were already refused — the `Task`-family body scan was the one path
+    // that let a static-property read through.
+    for (std::string_view mod : pd.modifiers)
+        if (mod == "static") return true;
     if (pd.bodyKind == ast::PropertyBodyKind::Block) {
         for (const ast::PropertyAccessor& acc : pd.accessors) {
             if (acc.isSet) continue;

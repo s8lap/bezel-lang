@@ -9437,9 +9437,27 @@ bool MethodOwnership::propertyReadIsRecognizedBorrow(
     if (sema::readsBuiltinProperty(ctx_, read)) return true;
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(read));
     if (!ps) return false;
-    // An indexer read is an IndexExpr, never a MemberAccessExpr — the
-    // PropertySymbol arm never sees one. // per §28.11
-    if (ps->isIndexer) return false;
+    // fix #11437 (§37.3, §36.4, §36.5, v0.377): an INDEXER read reaches this
+    // predicate too, and it is a BORROW — §37.3's A4 bullet: "properties and
+    // indexers do not carry `owned` ... so its return is always a borrow" and
+    // "a property or indexer read lends at every type"; §36.4's storage row:
+    // "Indexer access `coll[i]` | Borrowed"; §36.5's *Not calls* rule: "a read
+    // of storage of a mint-announcing type lends a borrow of the storage", so
+    // a `Task`-family indexer read lends too.
+    //
+    // The arm this replaces answered "false" on the ground that "an indexer
+    // read is an IndexExpr, never a MemberAccessExpr — the PropertySymbol arm
+    // never sees one". That ground is stale: the indexer's resolved
+    // PropertySymbol IS attached to the IndexExpr (sema #2530), and it
+    // reaches this predicate for the USER-declared indexer only — a builtin
+    // collection's index still yields no PropertySymbol, so the builtin rows
+    // are untouched.
+    //
+    // MEASURED (fix #11437, v0.377): `b[0].Dispose()` over a user indexer
+    // (`public property [i: int]: Task => this._t;`) compiled clean and
+    // disposed the receiver's own `owned` field; the receiver's teardown then
+    // disposed it a second time (the process aborted, exit 134). The
+    // instance-property twin of the same read was already refused.
     if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl))
         return propertyGetterIsRecognizedBorrow(*pd);
     // No resolved body: an IMPORTED property (#11060), an interface-dispatched
@@ -15554,9 +15572,22 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
     // read that is not a borrow (exprIsFieldDisposableHere) returned above. A
     // property/indexer getter is NOT a FieldSymbol — it is read by the getter
     // arm below.
+    //
+    // fix #11437 (§37.3, v0.377): the INDEXER read (`b[0]`) joins the gate.
+    // It is an `ast::IndexExpr`, and the gate listed only the three
+    // member-read spellings, so an indexer getter's result never reached the
+    // getter arm below and reached the disposal call as if it were an owned
+    // value. §37.3's borrow-receiver list names "a getter or other non-`owned`
+    // call result" and its A4 bullet says "a property or indexer read lends
+    // at every type" — an indexer getter is a getter.
+    //
+    // MEASURED (fix #11437, v0.377): `b[0].Dispose()` over a user indexer
+    // compiled clean and disposed the receiver's own `owned` field, which the
+    // receiver's teardown then disposed again (SIGABRT, exit 134).
     if (dynamic_cast<const ast::IdentifierExpr*>(&recv) ||
         dynamic_cast<const ast::MemberAccessExpr*>(&recv) ||
-        dynamic_cast<const ast::NullCondMemberExpr*>(&recv)) {
+        dynamic_cast<const ast::NullCondMemberExpr*>(&recv) ||
+        dynamic_cast<const ast::IndexExpr*>(&recv)) {
         if (dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(recv))) {
             report(
                 Severity::Error, loc,
