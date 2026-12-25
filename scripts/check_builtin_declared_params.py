@@ -760,15 +760,6 @@ NO_NAME_SURFACE = _bind({
         "{sec} declares `Truncate(x: double)` / `Truncate(x: decimal)` and "
         "the table transcribes the §22.5 name `x` on the `double` overload "
         "only",
-    ("TextWriter", "Write"):
-        "{sec}'s #1355 note declares `Write(value: bool)` / `Write(value: "
-        "int)` / … beside `Write(value: string)`, and the table's row "
-        "carries NO name surface for the note-declared overloads",
-    ("TextWriter", "WriteLine"):
-        "{sec}'s #1355 note declares `WriteLine(value: bool)` / "
-        "`WriteLine(value: int)` / … beside `WriteLine(value: string)`, and "
-        "the table's row carries NO name surface for the note-declared "
-        "overloads",
 })
 
 # The positions where the table's §7.3 NULLABILITY mask and the standard

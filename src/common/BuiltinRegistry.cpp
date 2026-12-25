@@ -1858,8 +1858,42 @@ constexpr std::array<BuiltinParamRow, 502> kBuiltinParams = {{
     {"Mutex", "TryAcquire", 1, 1, 0x00, {"timeout", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "TryAcquire(timeout: TimeSpan): owned Lock?"},
     {"CancellationTokenSource", "CancelAfter", 1, 1, 0x00, {"delay", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CancelAfter(delay: TimeSpan)"},
     {"TaskScope", "CancelAfter", 1, 1, 0x00, {"delay", "", "", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0, 0, 0}, "CancelAfter(delay: TimeSpan)"},
-    {"TextWriter", "Write", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTString | kBPTChar | kBPTObject | kBPTBool | kBPTInt | kBPTByte | kBPTSByte | kBPTShort | kBPTUShort | kBPTUInt | kBPTLong | kBPTULong | kBPTFloat | kBPTDouble | kBPTDecimal, 0, 0, 0, 0, 0, 0, 0}, ""},
-    {"TextWriter", "WriteLine", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTString | kBPTObject | kBPTBool | kBPTInt | kBPTByte | kBPTSByte | kBPTShort | kBPTUShort | kBPTUInt | kBPTLong | kBPTULong | kBPTFloat | kBPTDouble | kBPTDecimal, 0, 0, 0, 0, 0, 0, 0}, ""},
+    // fix #11442 (§22.5, stdlib §7.4, v0.377): `TextWriter`'s DECLARED
+    // PARAMETER NAME — `value` — transcribed into the table's `names` column.
+    //
+    // stdlib §7.4 declares, in the standard library's own words:
+    //
+    //   public abstract method Write(value: string);
+    //   public abstract method Write(value: char);
+    //   public method Write(value: Object);
+    //   public method WriteLine();
+    //   public method WriteLine(value: string);
+    //   public method WriteLine(value: Object);
+    //
+    // — and the #1355 note's per-type overloads (`Write(value: bool)` /
+    // `Write(value: int)` / …) name the parameter `value` too. The rows
+    // carried NO name at all, and `TextWriter` was therefore the ONE head the
+    // table declared a member for and named no parameter on — so
+    // `builtinHeadCarriesParamNames` answered false for it,
+    // `isBuiltinNamedArgTableHead` did not claim it, and the §22.5 binder
+    // (`ExprTC::checkBuiltinNamedArgs`) never reached the call: a named
+    // argument was SILENTLY BOUND POSITIONALLY instead of being matched
+    // against the parameter it names.
+    //
+    // MEASURED (fix #11442, v0.377): `Console.Out.WriteLine(nope := "s")`
+    // compiled clean, printed "s" and exited 0 — the unknown name was ignored
+    // and the argument bound to `value` — while the SAME mistake on the
+    // static built-in `Console.WriteLine(nope := "s")` was correctly refused
+    // ("call to built-in `Console.WriteLine` has no parameter named `nope`
+    // (§22.5)"). §22.5: "Each supplied argument binds exactly one parameter
+    // and each parameter is bound by at most one supplied argument" — a name
+    // no parameter bears binds NO parameter.
+    //
+    // The `WriteLine()` form declares no parameter, so it declares no §22.5
+    // name and needs no row: a no-argument form is not a named-argument
+    // surface at all.
+    {"TextWriter", "Write", 1, 1, 0x01, {"value", "", "", "", "", "", "", ""}, {kBPTString | kBPTChar | kBPTObject | kBPTBool | kBPTInt | kBPTByte | kBPTSByte | kBPTShort | kBPTUShort | kBPTUInt | kBPTLong | kBPTULong | kBPTFloat | kBPTDouble | kBPTDecimal, 0, 0, 0, 0, 0, 0, 0}, ""},
+    {"TextWriter", "WriteLine", 1, 1, 0x01, {"value", "", "", "", "", "", "", ""}, {kBPTString | kBPTObject | kBPTBool | kBPTInt | kBPTByte | kBPTSByte | kBPTShort | kBPTUShort | kBPTUInt | kBPTLong | kBPTULong | kBPTFloat | kBPTDouble | kBPTDecimal, 0, 0, 0, 0, 0, 0, 0}, ""},
     // fix #8383 (stdlib §7.4, v0.355): `TextReader`'s `ReadToEnd()` — the
     // built-in reader's read-to-EOF member, declared by stdlib §7.4's own
     // block ("public method ReadToEnd(): string;"). The row carries the
@@ -2046,18 +2080,25 @@ constexpr std::array<std::string_view, 5> kBuiltinCtorSurfaceClosedByRowsHeads =
 //
 // THE TABLE IS THE SOURCE OF TRUTH. The hand-written list this predicate
 // replaces named NINE heads ("string", "String", "Encoding", "StringBuilder",
-// "Math", "Convert", "Path", "File", "Directory") out of the SIXTY-EIGHT heads
-// the table declares a NAMED parameter for (measured on this tree: the table
-// carries 384 rows over 69 distinct heads, 68 of them with at least one
-// declared parameter name — `TextWriter` is the one head with none). So at
-// the other heads a REORDERED name was SILENTLY IGNORED and the arguments
-// bound POSITIONALLY — `Environment.Set(value := "two", name := "X")` set the
-// environment variable `two` to "X" — and an UNKNOWN name was ignored too.
+// "Math", "Convert", "Path", "File", "Directory") out of the heads the table
+// declares a NAMED parameter for (measured on this tree: the table carries
+// 384 rows over 69 distinct heads). So at the other heads a REORDERED name
+// was SILENTLY IGNORED and the arguments bound POSITIONALLY —
+// `Environment.Set(value := "two", name := "X")` set the environment variable
+// `two` to "X" — and an UNKNOWN name was ignored too.
 //
 // The predicate is therefore COMPUTED from the table rather than written out
 // again: a head is a named-argument table head exactly when the table carries
 // a row for it whose declared parameter names are non-empty. A second
 // hand-written list could drift from the table; this one cannot.
+//
+// fix #11442 (stdlib §7.4, v0.377): `TextWriter` was the ONE head the table
+// declared a member for and named no parameter on — its `Write` / `WriteLine`
+// rows carried an empty `names` column although stdlib §7.4 declares the
+// parameter as `value`. The head was therefore NOT claimed, and the §22.5
+// binder never reached a `Console.Out.WriteLine(...)` call: a named argument
+// was silently bound positionally. The names are transcribed now, so every
+// head the table declares a NAMED parameter for is claimed.
 //
 // The VALUE built-ins are the ONE exception, and it is an OWNERSHIP fact, not
 // a gap: `ExprTC::checkBuiltinCallAdmission` — the shared built-in resolver —
@@ -2072,6 +2113,34 @@ constexpr bool builtinHeadCarriesParamNames(std::string_view head) {
             if (!r.names[i].empty()) return true;
     }
     return false;
+}
+
+// fix #11442 (§22.5, stdlib §7.4, v0.377): a head whose EVERY declared member
+// takes NO parameter.
+//
+// §22.5: "Each supplied argument binds exactly one parameter" — so a named
+// argument at such a member binds NO parameter at all, and the call is a
+// compile error. Such a head has no name surface to match a name against, so
+// it is a §22.5 surface all the same.
+//
+// THE TABLE IS THE SOURCE OF TRUTH here too: the predicate is COMPUTED from
+// it, exactly as `builtinHeadCarriesParamNames` is. `TextReader` (stdlib §7.4)
+// is the head this adds — `Read()`, `ReadLine()` and `ReadToEnd()` declare no
+// parameter, so a named argument at any of them binds nothing.
+//
+// A head whose members DO take a parameter but whose names are not yet
+// transcribed (`Task.Delay`, `BitConverter` — stdlib §6.7 / §2.12 declare
+// `milliseconds` / `value`) is NOT claimed here: a named argument there may be
+// the DECLARED name, and refusing it would refuse a VALID program. Those
+// heads' missing names are their own issue material, not this fix.
+constexpr bool builtinHeadDeclaresNoParameter(std::string_view head) {
+    bool declared = false;
+    for (const auto& r : kBuiltinParams) {
+        if (r.head != head) continue;
+        declared = true;
+        if (r.total != 0) return false;
+    }
+    return declared;
 }
 
 // fix #8045 (§22.5, v0.353): the heads `ExprTC::checkBuiltinCallAdmission` —
@@ -3692,8 +3761,12 @@ bool isBuiltinCtorSurfaceClosedByRows(std::string_view head) {
 bool isBuiltinNamedArgTableHead(std::string_view head) {
     const std::string_view h = normaliseBuiltinParamHead(head);
     if (contains(kBuiltinValueParamHeads, h)) return false;
-    return builtinHeadCarriesParamNames(h);
-}  // per §22.5, fix #3398 + fix #8045
+    if (builtinHeadCarriesParamNames(h)) return true;
+    // fix #11442 (§22.5, stdlib §7.4, v0.377): a head whose members take NO
+    // parameter is claimed too — a named argument there names NO parameter,
+    // so §22.5 refuses the call. See `builtinHeadDeclaresNoParameter`.
+    return builtinHeadDeclaresNoParameter(h);
+}  // per §22.5, fix #3398 + fix #8045 + fix #11442
 
 // fix #8045 (§22.5, v0.353): the heads the shared built-in resolver
 // (`ExprTC::checkBuiltinCallAdmission`) owns — the value built-ins. See

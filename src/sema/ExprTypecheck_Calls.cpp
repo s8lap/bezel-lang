@@ -17,6 +17,10 @@
 #include "sema/AgentSurface.hpp"  // fix #10244: the stdlib §2.14 agent surface — the §5.1 check at an agent call site
                                         // value record (fix #8237; shared with
                                         // codegen's comparator choice)
+#include "sema/BuiltinPropertyRead.hpp"  // fix #11442: builtinPropertyRow — the
+                                        // DECLARED type of a built-in static
+                                        // property read the compiler leaves
+                                        // untyped (#7924)
 #include "sema/EnumValues.hpp"  // enumDeclaresValue — §5.4's checked enum cast (#3044)
 #include "sema/ExtHeadArg.hpp"   // fix #10152: sema::extHeadArgBindsTypeParam — §26.4's head argument
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
@@ -39564,7 +39568,44 @@ static std::string_view builtinCallHeadHonouringArgNames(
         if (!common::isBuiltinNamedArgTableHead(id->name)) return {};
         head = id->name;
     } else {
-        return {};
+        // fix #11442 (§22.5, stdlib §2.1 / §7.4, v0.377): the receiver
+        // carries NO TYPE and is not a bare type name — the built-in console's
+        // STATIC property read (`Console.Out` / `Console.Error`), which sema
+        // leaves UNTYPED outside a call-argument position (#7924's invariant:
+        // "the chained `Console.Out.Write` paths are syntactic").
+        //
+        // The registry row is then the only record of the receiver's
+        // DECLARED type (`builtinPropertyRow` — "Sema leaves some static
+        // reads untyped (#7924), and the row is then the only record of
+        // their type"), so the head is read from there: stdlib §2.1 declares
+        // `public static readonly property Out: TextWriter;`, and §7.4's
+        // `TextWriter.WriteLine(value: string)` / `WriteLine(value: Object)`
+        // are the members the call names.
+        //
+        // Without this arm the §22.5 binder never reached the call, so a
+        // named argument was SILENTLY BOUND POSITIONALLY at the instance
+        // spelling while the static sibling (`Console.WriteLine(nope := "s")`)
+        // was refused — and the two are declared with the SAME parameter
+        // names, so there is no reading under which the named argument is
+        // admissible at one and not at the other.
+        //
+        // §22.5 (v0.377): "Each supplied argument binds exactly one parameter
+        // and each parameter is bound by at most one supplied argument" — a
+        // name no parameter bears binds NO parameter.
+        //
+        // MEASURED on the base (r49-batch49p @ 73022ecbf, build/bezelc, AOT):
+        // `Console.Out.WriteLine(nope := "s")` compiled clean, printed "s" and
+        // exited 0.
+        //
+        // The head is claimed only where the table declares a NAME for it
+        // (`isBuiltinNamedArgTableHead`), so a receiver whose declared type
+        // carries no §22.5 name surface at all (`TextReader` — its members
+        // take no parameter) is left as it was.
+        const common::BuiltinPropertyDecl* row = builtinPropertyRow(ctx, *tgt);
+        if (!row) return {};
+        head = row->type;
+        if (head.empty()) return {};
+        if (!common::isBuiltinNamedArgTableHead(head)) return {};
     }
     *honoured = true;
     return head;
@@ -42405,6 +42446,44 @@ void ExprTC::checkBuiltinNamedArgs(const ast::CallExpr& ce, Symbol* calleeSym) {
     std::vector<common::BuiltinFormals> cands =
         common::builtinParamNameCandidates(head, member, ce.args.size());
     if (cands.empty()) {
+        // fix #11442 (§22.5, stdlib §7.4, v0.377): THE MEMBER DECLARES NO
+        // PARAMETER — so a named argument names NO parameter, and §22.5
+        // refuses the call with the SHARED binder's own unknown-name
+        // sentence (the one a user-declared callee draws).
+        //
+        // stdlib §7.4 declares `TextReader.Read(): int`, `ReadLine(): string?`
+        // and `ReadToEnd(): string` — no parameter at all — so a name written
+        // at one of them binds nothing: `Console.In.ReadToEnd(nope := "x")`
+        // bound the argument POSITIONALLY on the base, and the name was
+        // ignored.
+        //
+        // The LIMITATION-1 sentence below stays for a member the table
+        // declares at NO arity at all (a spelling whose parameter names the
+        // compiler does not carry — `Array.IndexOf`, `Math.DivRem`,
+        // `DateTime.CompareTo`): there the compiler cannot judge the name,
+        // and it says so.
+        //
+        // The table's rows answer "does this member take a parameter?": a
+        // member whose EVERY declared form takes none is a member with no
+        // parameter to name.
+        {
+            const std::vector<common::BuiltinParamForm> forms =
+                common::builtinParamForms(head, member,
+                                         common::kBuiltinAnyArity);
+            bool declaresNoParameter = !forms.empty();
+            for (const auto& f : forms)
+                if (f.total != 0) declaresNoParameter = false;
+            if (declaresNoParameter) {
+                for (const auto& a : ce.args) {
+                    if (a.name.empty()) continue;
+                    ctx_.diagnostics().report(
+                        Severity::Error, ce.span.begin,
+                        desc + " has no parameter named `" + std::string(a.name) +
+                            "` (\xC2\xA7""22.5)");
+                    return;
+                }
+            }
+        }
         // Limitation 1 (see the header): no complete parameter-name list, so
         // the name cannot be validated and the binding cannot be trusted.
         // Reject loudly rather than bind positionally behind the caller's

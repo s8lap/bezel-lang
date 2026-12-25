@@ -84,16 +84,20 @@
 //     names BOTH declared overloads, "(path, mode) | (path, mode,
 //     access)", because the three-argument form now genuinely admits two
 //     arguments.
-//   * `TextWriter.Write` / `TextWriter.WriteLine` — UNCHANGED. Their rows
-//     carry NO parameter NAMES (stdlib §7.4's note declares per-type
-//     overloads, not a named parameter), so `collectRows` skips them and
-//     the `required` column is read by NOTHING on the `TextWriter` head.
-//     The column's correction is bookkeeping: §7.4's
-//     `Write(value: string)` / `WriteLine(value: string)` declare a
-//     minimum of ONE argument. The zero-argument `w.WriteLine()` is
-//     stdlib §2.1's `Console.WriteLine()` — a DIFFERENT declaration — and
-//     it keeps working (pinned below); the zero-argument `w.Write()` is
-//     not on any surface and is refused (pinned below).
+//   * `TextWriter.Write` / `TextWriter.WriteLine` — the `required` column is
+//     UNCHANGED (ONE): §7.4's `Write(value: string)` / `WriteLine(value:
+//     string)` declare a minimum of ONE argument. The zero-argument
+//     `w.WriteLine()` is stdlib §2.1's `Console.WriteLine()` — a DIFFERENT
+//     declaration — and it keeps working (pinned below); the zero-argument
+//     `w.Write()` is not on any surface and is refused (pinned below).
+//     fix #11442 (stdlib §7.4, v0.377) CHANGED the rows' `names` column:
+//     the rows used to carry NO parameter name, on the reading that §7.4's
+//     note declares per-type overloads rather than a named parameter — but
+//     §7.4's own declaration block writes the name (`Write(value: string)`
+//     and the #1355 note's per-type overloads name it `value` too), so the
+//     rows now carry `value` and §22.5's binder reaches a `TextWriter`
+//     call. The `required` column is untouched; the two compile-level rows
+//     below pin that the SURFACE is unchanged.
 //
 // FAIL-WITHOUT. Every table-level row, every admission-window row and the
 // `Math.DivRem` refusal row FAIL on the parent tree (fc637cdd) and PASS on
@@ -326,19 +330,47 @@ BEZEL_TEST(builtin_required_column_8023,
 }
 
 BEZEL_TEST(builtin_required_column_8023,
-           the_textwriter_rows_carry_no_parameter_names) {
-    // WHY the `TextWriter` rows' `required` column moves nothing: §7.4's
-    // note declares per-TYPE `Write` / `WriteLine` overloads, not a NAMED
-    // parameter, so the rows carry no names, `collectRows` skips them, and
-    // the name table answers NOTHING for the `TextWriter` head at any
-    // argument count. The `required` column of these two rows is therefore
-    // read by no admission window — its correction is bookkeeping, and the
-    // two compile-level rows below pin that the SURFACE is unchanged.
-    BEZEL_EXPECT_TRUE(
-        bezel::common::builtinParamNameCandidates("TextWriter", "Write", 1).empty());
-    BEZEL_EXPECT_TRUE(bezel::common::builtinParamNameCandidates(
-                          "TextWriter", "WriteLine", 1)
-                          .empty());
+           the_textwriter_rows_carry_the_declared_parameter_name) {
+    // fix #11442 (stdlib §7.4, v0.377) — FLIPPED. The rows used to carry NO
+    // parameter name, on the reading that §7.4's note declares per-TYPE
+    // `Write` / `WriteLine` overloads rather than a NAMED parameter. §7.4's
+    // own declaration block says otherwise — it writes the parameter's name:
+    //
+    //   public abstract method Write(value: string);
+    //   public abstract method Write(value: char);
+    //   public method Write(value: Object);
+    //   public method WriteLine(value: string);
+    //   public method WriteLine(value: Object);
+    //
+    // — and the #1355 note's per-type overloads name it `value` too. So the
+    // rows now carry `value`, the name table answers for the `TextWriter`
+    // head, and §22.5's binder reaches a `TextWriter` call: a name no
+    // parameter bears is refused there.
+    //
+    // The `required` column of these two rows is UNCHANGED (ONE): the
+    // declaration names one parameter with no default, so the declared
+    // minimum is still ONE, and the two compile-level rows below still pin
+    // the SURFACE (the zero-argument `w.WriteLine()` is admitted; the
+    // zero-argument `w.Write()` is still refused by codegen's #2457
+    // backstop).
+    const std::vector<bezel::common::BuiltinFormals> write1 =
+        bezel::common::builtinParamNameCandidates("TextWriter", "Write", 1);
+    BEZEL_EXPECT_EQ(write1.size(), 1u);
+    if (!write1.empty()) {
+        BEZEL_EXPECT_EQ(write1[0].names.size(), 1u);
+        if (!write1[0].names.empty())
+            BEZEL_EXPECT_EQ(write1[0].names[0], std::string("value"));
+    }
+    const std::vector<bezel::common::BuiltinFormals> writeLine1 =
+        bezel::common::builtinParamNameCandidates("TextWriter", "WriteLine", 1);
+    BEZEL_EXPECT_EQ(writeLine1.size(), 1u);
+    if (!writeLine1.empty()) {
+        BEZEL_EXPECT_EQ(writeLine1[0].names.size(), 1u);
+        if (!writeLine1[0].names.empty())
+            BEZEL_EXPECT_EQ(writeLine1[0].names[0], std::string("value"));
+    }
+    // The ZERO-argument count still has no candidate: the row declares ONE
+    // parameter, so there is no zero-argument form to name.
     BEZEL_EXPECT_TRUE(
         bezel::common::builtinParamNameCandidates("TextWriter", "Write", 0).empty());
 }
@@ -510,10 +542,15 @@ BEZEL_TEST(builtin_required_column_8023,
 BEZEL_TEST(builtin_required_column_8023, the_zero_argument_textwriter_write_is_refused) {
     // `TextWriter.Write` has no zero-argument form on any surface: §7.4
     // declares `Write(value: string)` and §2.1 declares `Console.Write`
-    // with a value only. The refusal is codegen's #2457 backstop (the
-    // `TextWriter` rows carry no parameter NAMES, so the front end has no
-    // §22.5 surface to refuse it with), and it is unchanged by the
-    // corrected `required` column.
+    // with a value only. The refusal is codegen's #2457 backstop, and it is
+    // unchanged by the corrected `required` column.
+    //
+    // fix #11442 (stdlib §7.4, v0.377): the rows now DO carry the declared
+    // name (`value`), so the front end has a §22.5 surface for the
+    // `TextWriter` head — but this call supplies NO argument at all, so
+    // there is no name for the binder to refuse, and the backstop still
+    // fires. MEASURED on the base r49-batch49p @ 73022ecbf and on the fix:
+    // the same "produced no value" diagnostic, unchanged.
     const JitResult r =
         bezel::test::runAot(prog("    var w: TextWriter := Console.Out; "
                                   "    w.Write(); "));
