@@ -18882,12 +18882,27 @@ llvm::Value* Emitter::buildRecordValue(
     // (fix #4019 above) — the `this(...)` chain target reached below runs it
     // instead, exactly once.
     builder_.CreateStore(llvm::ConstantAggregateZero::get(st), slot);
-    if (!skipPreambleFieldInit) {
-        // fix #8080 (§9.8 / §22.8, v0.377): the member initializers -- the
-        // ONE list of them, shared with the synthesized `Deserialize`'s
-        // storage-level construction (emitRecordMemberInitializers).
-        emitRecordMemberInitializers(t, st, slot, fields, nullptr);
-    }  // fix #4019: end of `if (!skipPreambleFieldInit)`
+    // §22.8 step 2 / §22.16 (v0.377): the record's own field initializers are
+    // ONE step of the construction, and §22.16's member-entry order puts the
+    // constructor's `requires` clauses BEFORE them — "`requires` clauses
+    // evaluate before any of the member's own execution — before a
+    // constructor's `base(...)`/`this(...)` chain, before field initializers,
+    // before the first body statement". So the step is a callable STEP: the
+    // explicit-constructor arm calls it AFTER its `requires` prologue (and
+    // after the chain, §22.8's step 1), and every other arm calls it here.
+    auto emitRecordFieldInits = [&]() {
+        if (!skipPreambleFieldInit) {
+            // fix #8080 (§9.8 / §22.8, v0.377): the member initializers -- the
+            // ONE list of them, shared with the synthesized `Deserialize`'s
+            // storage-level construction (emitRecordMemberInitializers).
+            emitRecordMemberInitializers(t, st, slot, fields, nullptr);
+        }  // fix #4019: end of `if (!skipPreambleFieldInit)`
+    };
+    // The explicit-constructor arm runs the field initializers ITSELF, after
+    // its `requires` prologue (§22.16's member-entry order above); every other
+    // arm — the positional fast path and the no-constructor form (§9.2's
+    // parameterless form) — runs them here.
+    if (!explicitCs) emitRecordFieldInits();
 
     // §9.1 positional record: a bare positional argument list whose count
     // matches the POSITIONAL storage members (fix #2464: never total storage
@@ -19461,6 +19476,56 @@ llvm::Value* Emitter::buildRecordValue(
                 bindInlinedParam(cs->params[pi], av);
             }
         }
+        // §22.16 (v0.377): the constructor's `requires` clauses evaluate at
+        // the member's ENTRY — "after argument binding and before any
+        // execution of the member" — which for a constructor means before the
+        // `base(...)`/`this(...)` chain, before the field initializers and
+        // before the first body statement. A record's constructor body is
+        // INLINED at the `new` site (a record is a by-value struct with no
+        // cross-module call to hook a check onto), so the clause evaluation
+        // happens here, through the SAME function the compiled constructor
+        // path uses (`emitRequiresPrologue` — `emitConstructorBody` calls it
+        // at the compiled ctor's entry).
+        //
+        // The parameters are bound just above, so the clause reads them as it
+        // does in the compiled path; a constructor's `requires` may not
+        // observe `this` (§22.16), so the clause reads parameters and statics
+        // only. `requires` is ALWAYS-ON — "in every build mode" (§22.16's
+        // Failure semantics) — it is outside the checked-contracts mode.
+        //
+        // The order is §22.16's member-entry order: the arguments are bound
+        // (above), the `requires` clauses evaluate (here), the
+        // `base(...)`/`this(...)` chain runs (below), the field initializers
+        // run (§22.8's step 2, below the chain), and the body runs last. A
+        // `this(...)`-chaining constructor's OWN clauses evaluate here; the
+        // chained-to constructor's own clauses evaluate when the chain invokes
+        // it (§22.16) — the chain call below reaches the target's own
+        // prologue (the target is a compiled constructor, whose prologue is
+        // the compiled one).
+        //
+        // Nothing is constructed at this point (no chain, no field
+        // initializers, no body), so a violated clause has nothing to
+        // reclaim: the record's storage is a stack slot, not a heap block,
+        // and the caller's own scope-end disposals fire on the unwind edge.
+        if (!cd->contractClauses.empty()) {
+            // fix #3611 (§22.16, v0.286): a constructor has no MethodSymbol, so
+            // the prologue's clause rebind has no override parameters — the
+            // compiled path clears `currentMethod_` for the same reason
+            // (`emitConstructorBody`: "ctors have no MethodSymbol — use
+            // ms==nullptr"). Without it, a CALLER's parameter whose NAME
+            // matches the constructor's own would be read by the clause
+            // instead of the constructor's parameter — and the ctor's
+            // parameters are the only ones bound in `paramSlots_` here (the
+            // caller's are cleared below), so the clause would read a
+            // parameter that is not there.
+            sema::MethodSymbol* savedCurrentMethod = currentMethod_;
+            currentMethod_ = nullptr;
+            std::vector<const ast::ContractClause*> localPtrs;
+            localPtrs.reserve(cd->contractClauses.size());
+            for (const auto& c : cd->contractClauses) localPtrs.push_back(&c);
+            emitRequiresPrologue(localPtrs, t->name, "constructor");
+            currentMethod_ = savedCurrentMethod;
+        }
         // fix #2712 / §28.1 / §28.9 / §9 (v0.240): the INLINED RECORD-CONSTRUCTOR
         // member of the #2696 family (recorded on #2707) — the identical shape to
         // `inlineCtorBody`: this body is lowered into the ENCLOSING function with
@@ -19554,6 +19619,15 @@ llvm::Value* Emitter::buildRecordValue(
                 bodyStartIdx = 1;
             }
         }
+        // §22.8 step 2 / §22.16 (v0.377): the record's own field
+        // initializers run HERE — after the `requires` prologue above and
+        // after the chain (§22.8's step 1), before the body (§22.8's step 3)
+        // — which is §22.16's member-entry order: "`requires` clauses …
+        // → *constructors:* `base(...)`/`this(...)` chain → field initializers
+        // (§22.8) → body". A `this(...)`-chaining constructor skips them (the
+        // chained-to constructor ran them as ITS step 2 — the once-only rule
+        // of §22.8), which `skipPreambleFieldInit` records.
+        emitRecordFieldInits();
         // fix #8765 (§27.5 / §28.9, v0.359): the record constructor's
         // PARAMETERS are declared in the CONSTRUCTOR BODY's own scope — the
         // scope `lowerScopedBlock` opens below — and are invisible outside

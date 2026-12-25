@@ -241,6 +241,17 @@ BEZEL_TEST(sema_record_deserialize_fallback_primary_5149,
 // Negative payload is constructed by serializing a value whose Y is -1,
 // deserializing it through the requires-bearing ctor, catching
 // ContractViolationException, and asserting the caught branch was reached.
+//
+// fix #11447 (§22.16, v0.377): the payload is built by a SATISFYING
+// construction (`new Bounded(1, 0)`) and a store into the record's settable
+// auto-property (`bad.Y := -1`), not by a violating construction. A record's
+// constructor body is INLINED at the `new` site, and §22.16 now evaluates the
+// constructor's `requires` clauses there too — so `new Bounded(1, -1)` would
+// now raise the ContractViolationException at the CONSTRUCTION, before the
+// payload is ever serialized, and the row would no longer reach the
+// deserialization it is about. The store keeps the row's subject unchanged:
+// the synthesized Deserialize still calls the matching requires-bearing ctor
+// with a payload that violates its clause.
 // ===========================================================================
 BEZEL_TEST(sema_record_deserialize_fallback_primary_5149,
            requires_bearing_matching_ctor_fires_contract_on_violating_payload) {
@@ -257,7 +268,8 @@ BEZEL_TEST(sema_record_deserialize_fallback_primary_5149,
         "end Bounded; "
         "public class C public static method Main(): int "
         "  using var s := new JsonSerializer(); "
-        "  var bad := new Bounded(1, -1); "
+        "  var bad := new Bounded(1, 0); "
+        "  bad.Y := -1; "
         "  bad.Serialize(s); "
         "  using var bytes := s.ToBytes(); "
         "  using var d := new JsonDeserializer(bytes.AsReadOnlySpan()); "
