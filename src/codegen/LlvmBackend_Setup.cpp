@@ -11982,6 +11982,19 @@ llvm::Value* Emitter::wrapChainEnumerableArg(
                              keptByObject ? &kept : &scope);
 }
 
+// The entries of `from` that free a capture cell (§27.5) go to `to`.
+template <class Disposals>
+static void moveCaptureCells(Disposals& from, Disposals& to) {
+    auto cells = std::stable_partition(
+        from.begin(), from.end(), [](const auto& d) {
+            return !d.boxedCellFree && !d.boxedCellFreeDeferred &&
+                   !d.cellRelease;
+        });
+    to.insert(to.end(), std::make_move_iterator(cells),
+              std::make_move_iterator(from.end()));
+    from.erase(cells, from.end());
+}
+
 void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                    sema::ConstructorSymbol* cs) {
     // The chain call is no full expression of the body.
@@ -12101,11 +12114,41 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             // placeholder layout. Same helper, same reasoning; #2452 needed
             // both sites for the imported side for exactly this reason.
             emitBaseSteps(cs->parent, targetCls, currentThis_, cs->parent);
-        } else if (!isThis && n == 0) {
-            // `base()` into a class that declares constructors, none of them
-            // parameterless: its primary constructor, every parameter at its
-            // default (§22.10). Steps 1 and 2 are owed as for any base.
-            emitBaseSteps(cs->parent, targetCls, currentThis_, cs->parent);
+        } else if (!isThis && targetCls->hasPositionalFields) {
+            // §22.8 steps 0-2: a `base(...)` that selects the primary
+            // constructor of a base which declares others beside it. The three
+            // steps run here, in the calling constructor, and not at the `new`
+            // site (`prePopulateBasePositionalFields` leaves them): the `new`
+            // may be in another module, which does not see this call.
+            const std::optional<TypeSubstitution::Bindings> baseInst =
+                baseInstantiation(cs->parent, targetCls);
+            const bool exportersSteps = ctx_.isImported(targetCls) &&
+                                        targetCls->genericParams.empty();
+            {
+                RootCleanupScope argumentScope(*this);
+                // Step 0 at the base's instantiation; the arguments are this
+                // constructor's code and keep its bindings.
+                const TypeSubstitution::Bindings outer = subst_.active();
+                TypeSubstitution::Scope baseScope(subst_, baseInst);
+                storePrimaryCtorPositionalArgs(
+                    targetCls, currentThis_, classStruct(targetCls), call->args,
+                    ctx_.positionalBinding(*call), outer.llvmTypes,
+                    outer.semaTypes, currentThis_);
+                // The body still names the captured parameters (§27.5).
+                if (argumentScope.open && !diverged_)
+                    moveCaptureCells(disposeStack_.back(),
+                                     pendingChainOutDisposals_);
+                argumentScope.close(ManagedValue{});
+                // The constructor of an instantiation, and the entry point of
+                // an imported base, do this for the bases above themselves.
+                if (!baseInst && !exportersSteps)
+                    prePopulateBasePositionalFields(targetCls, currentThis_, {},
+                                                    nullptr);
+            }
+            if (exportersSteps)
+                builder_.CreateCall(primaryInitFn(targetCls), {currentThis_});
+            else
+                emitBaseSteps(cs->parent, targetCls, currentThis_, cs->parent);
         } else if (isThis && currentThis_) {
             // #1087: `this(args)` chaining to the PRIMARY constructor of THIS
             // class. A primary-ctor class (`class C(x: int)`) has no explicit
@@ -13074,17 +13117,8 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             // body after the chain still names the parameters: the cells go
             // to the body's root scope.
             if (chainOutsideScopes) {
-                std::vector<Disposal>& scope = disposeStack_.back();
-                auto cells = std::stable_partition(
-                    scope.begin(), scope.end(), [](const Disposal& d) {
-                        return !d.boxedCellFree && !d.boxedCellFreeDeferred &&
-                               !d.cellRelease;
-                    });
-                pendingChainOutDisposals_.insert(
-                    pendingChainOutDisposals_.end(),
-                    std::make_move_iterator(cells),
-                    std::make_move_iterator(scope.end()));
-                scope.erase(cells, scope.end());
+                moveCaptureCells(disposeStack_.back(),
+                                 pendingChainOutDisposals_);
             }
             // §28.3.11 K8.1 (v0.361): the chain call is the boundary of the
             // temps its arguments parked (no statement encloses it).
@@ -14341,14 +14375,15 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                     }
                 }
             } else if (b->hasPositionalFields && hasAnyConstructor(b) &&
-                       sema::recordPositionalFieldSymbols(b).size() == n) {
+                       sema::recordPositionalFieldSymbols(b).size() >= n) {
                 // fix #3731 (§22.8 step 1 / §22.10, v0.286): `ctorForArgs`
                 // found no explicit constructor for these `n` args, `b`
                 // declares BOTH a primary constructor (`hasPositionalFields`)
                 // AND at least one explicit constructor (`hasAnyConstructor`
                 // — otherwise the plain no-explicit-ctor base below already
-                // handles it byte-identically), and `n` matches the
-                // primary's own arity exactly — the base clause routes to
+                // handles it byte-identically), and the primary has a parameter
+                // for each of the `n` arguments (one that is left out has a
+                // default, §22.5) — the base clause routes to
                 // `b`'s PRIMARY constructor, mirroring `new`'s
                 // `directPrimaryNew` resolution (#3625/#3713) one level up
                 // the construction chain. §22.10: "This replaces an explicit

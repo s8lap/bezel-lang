@@ -9696,7 +9696,24 @@ void Emitter::storePrimaryCtorPositionalArgs(
                        // calloc-zero, the pre-#3196 posture.
           }
       }
-      for (std::size_t pi = 0; pi < posFields.size(); ++pi) {
+      // §22.5: the supplied arguments are evaluated in call-site textual
+      // order, named ones included; then the omitted slots take their
+      // defaults.
+      std::vector<std::size_t> evaluationOrder(posFields.size());
+      for (std::size_t pi = 0; pi < posFields.size(); ++pi)
+          evaluationOrder[pi] = pi;
+      if (bindingPtr) {
+          auto argOf = [&](std::size_t pi) {
+              return pi < bindingPtr->size() && (*bindingPtr)[pi] >= 0
+                         ? static_cast<std::size_t>((*bindingPtr)[pi])
+                         : args.size();
+          };
+          std::stable_sort(evaluationOrder.begin(), evaluationOrder.end(),
+                           [&](std::size_t a, std::size_t b) {
+                               return argOf(a) < argOf(b);
+                           });
+      }
+      for (std::size_t pi : evaluationOrder) {
               {  // scope for the per-field bindings below
                   auto* fs = const_cast<sema::FieldSymbol*>(
                       static_cast<const sema::FieldSymbol*>(posFields[pi]));
@@ -10131,13 +10148,17 @@ void Emitter::storePrimaryCtorPositionalArgs(
                       v, recordMemberTypeResolved(fs), argExpr);
                   // fix #11458 (§22.10, §29.11, v0.377): the parameter's view.
                   if (argExpr) {
+                      // In a chain call the object outlives the scope of the
+                      // arguments: its view gets no disposal there.
                       std::vector<llvm::AllocaInst*> ownedWraps;
+                      std::vector<Disposal> kept;
                       v = wrapEnumerableArg(
                           v,
                           types_->substitute(recordMemberTypeResolved(fs),
                                              subst_.semaTypes()),
                           fs->posParam ? fs->posParam->modifier : "", argExpr,
-                          ownedWraps);
+                          ownedWraps, /*minted=*/nullptr,
+                          obj == thisForArgs ? &kept : nullptr);
                       dischargeOwnedArgWraps(ownedWraps);
                   }
                   v = coerceNumericToType(
@@ -10650,6 +10671,13 @@ void Emitter::prePopulateBasePositionalFields(
             // is declared for every class codegen emits. Recorded rather than
             // guarded, because adding `.fn`'s callability test would re-admit
             // the mispairing for exactly the shapes it is meant to exclude.
+            // §22.8 step 0: where the call selects the primary constructor of a
+            // base that declares others beside it, `emitChainCall` stores the
+            // slots of the base and of the bases above it.
+            if (chainCall && !isThis && hasAnyConstructor(baseTs) &&
+                !ctorForArgs(baseTs, chainCall->args, nullptr,
+                             /*chainCall=*/true))
+                return;
             const bool baseCallChainsThis =
                 chainCall && !isThis && !chainCall->args.empty() &&
                 ctorChainsViaThis(ctorForArgs(baseTs, chainCall->args,
