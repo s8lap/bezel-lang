@@ -430,6 +430,35 @@ enum class NewConstraintNullability {
 };
 NewConstraintNullability newConstraintNullability(const TypeRef* arg);
 
+// fix #11430 (§14.2 / §17.11, v0.377): the VALUE/REFERENCE half of the
+// `where T: new()` question — WHICH of §14.2's two arms a substitution is
+// judged by — in ONE place, next to the NULLABILITY half above, so the two
+// halves of one row cannot drift.
+//
+// §14.2's row: "Class types with a `public` parameterless constructor,
+// `abstract` and `closed` classes excluded (§12.5); defaultable value types
+// (§17.11), every nullable value type among them. A nullable reference type
+// is excluded." And: "A value-type substitution satisfies the constraint
+// exactly when it is defaultable (§17.11), and `new T()` for it is equivalent
+// to `default(T)`."
+//
+// A USER type answers by its declaration's own kind (a record / enum / choice
+// is a value type; a class / interface is a reference type — §3.1's type
+// kinds). A STANDARD LIBRARY type answers through the house's own
+// discriminator `sema::isBuiltinValueTypeRef` (sema/SemaContext.hpp): the
+// standard library's value RECORDS are modelled with a synthetic CLASS symbol
+// whose kind reads `Class`, so a kind-based reading cannot see them.
+//
+// `Undecided` is the conservative answer for a type this function cannot
+// classify — a declaration-less built-in CLASS (`Array`, `StringBuilder`, …)
+// — so its verdict is unchanged in both directions.
+enum class NewConstraintValueKind {
+    Value,       // a VALUE type — judged by §17.11's defaultability
+    Reference,   // a REFERENCE type — judged by §12.5's constructor rules
+    Undecided,   // not classifiable here — defer
+};
+NewConstraintValueKind newConstraintValueKind(const TypeRef* arg);
+
 // fix #11366 round 2 (§14.2, v0.377): the `where T: new()` question, in ONE
 // place.
 //

@@ -20701,6 +20701,79 @@ NewConstraintNullability newConstraintNullability(const TypeRef* arg) {
     }
 }
 
+// fix #11430 (§14.2 / §17.11, v0.377): the VALUE/REFERENCE half of the
+// `where T: new()` question — which of §14.2's TWO arms a substitution is
+// judged by — in ONE place, next to the NULLABILITY half above, so the two
+// halves of one row cannot drift.
+//
+// §14.2's row: "Class types with a `public` parameterless constructor,
+// `abstract` and `closed` classes excluded (§12.5); defaultable value types
+// (§17.11), every nullable value type among them. A nullable reference type
+// is excluded." And: "A value-type substitution satisfies the constraint
+// exactly when it is defaultable (§17.11), and `new T()` for it is equivalent
+// to `default(T)`."
+//
+// A USER type answers by its declaration's own kind (§14.2's rules 1-4 and 7,
+// §3.1's type kinds): a record / enum / choice is a value type, a class /
+// interface is a reference type.
+//
+// A STANDARD LIBRARY type answers through the house's own discriminator
+// `sema::isBuiltinValueTypeRef` (sema/SemaContext.hpp) — the standard
+// library's value RECORDS (stdlib §2.5 / §2.6 / §6.1 / §9.8 / §10.0 / §4.14
+// / §4.15 / §10.5), which the compiler models with a synthetic CLASS symbol
+// (a deliberate simplification — `SemaContext::builtinClassSym`) whose kind
+// reads `Class`, so a kind-based reading cannot see them. That is the SAME
+// discriminator the NULLABLE half above reads (the #11366 round-3 fix), so
+// the two halves of one row cannot drift.
+//
+// `Undecided` is the conservative answer for a type this function cannot
+// classify — a declaration-less built-in CLASS (`Array`, `StringBuilder`, …)
+// — so its verdict is unchanged in both directions.
+NewConstraintValueKind newConstraintValueKind(const TypeRef* arg) {
+    if (!arg) return NewConstraintValueKind::Undecided;
+    switch (arg->kind) {
+    case TypeRef::Kind::Primitive:
+        // `string` is a runtime-managed REFERENCE type (§37.8: "None of them
+        // is a class"); `Object` is a CLASS (§8.1) the compiler models as a
+        // PRIMITIVE lookup key. Every other primitive is a VALUE type with a
+        // well-defined zero (§17.11).
+        if (arg->primitive == PrimitiveType::String ||
+            arg->primitive == PrimitiveType::Object)
+            return NewConstraintValueKind::Reference;
+        return NewConstraintValueKind::Value;
+    case TypeRef::Kind::Unit:
+    case TypeRef::Kind::InlineArray:
+        // The unit type and an inline array are VALUE types (§14.2's value
+        // table row, §15.1).
+        return NewConstraintValueKind::Value;
+    case TypeRef::Kind::Function:
+        // A function value is a runtime-managed REFERENCE type (§37.8:
+        // "Function-typed values … None of them is a class").
+        return NewConstraintValueKind::Reference;
+    case TypeRef::Kind::Named: {
+        if (arg->declaration && isUserDeclaredTypeSym(arg->declaration)) {
+            // A USER declaration wins the bare name (§2.2): its own kind
+            // decides, and this predicate does not decide it.
+            switch (arg->declaration->kind) {
+            case ast::TypeDeclKind::Record:
+            case ast::TypeDeclKind::Enum:
+            case ast::TypeDeclKind::Choice:
+                return NewConstraintValueKind::Value;
+            default:
+                return NewConstraintValueKind::Reference;
+            }
+        }
+        // A compiler-minted or declaration-less builtin: the house's own
+        // value-type discriminator answers (the value builtins keep
+        // `declaration = nullptr` at an annotation, §23.4/#10719).
+        if (isBuiltinValueTypeRef(arg)) return NewConstraintValueKind::Value;
+        return NewConstraintValueKind::Undecided;
+    }
+    default:
+        return NewConstraintValueKind::Undecided;
+    }
+}
+
 bool typeSatisfiesNewConstraint(const TypeRef* arg, SemaContext& ctx,
                                 bool& decided) {
     decided = false;
@@ -20757,15 +20830,58 @@ bool typeSatisfiesNewConstraint(const TypeRef* arg, SemaContext& ctx,
             return false;  // decided stays false — defer
         }
     }
+    // fix #11430 (§14.2 / §17.11, v0.377): the VALUE arm of the `new()` row,
+    // in ONE place, decided by the DEFAULTABILITY authority — the same one
+    // `default(T)` itself reads (`sema::typeHasNoDefault`) — so the two
+    // cannot disagree.
+    //
+    // §14.2, verbatim: "A value-type substitution satisfies the constraint
+    // exactly when it is defaultable (§17.11), and `new T()` for it is
+    // equivalent to `default(T)`."
+    //
+    // WHICH TYPES ARE VALUE TYPES is read through the house's own
+    // discriminator (`sema::newConstraintValueKind` below — the standard
+    // library's value RECORDS through `sema::isBuiltinValueTypeRef`, a user
+    // type through its declaration's own kind), the SAME discriminator the
+    // NULLABLE half of this very row reads (`sema::newConstraintNullability`,
+    // the #11366 round-3 fix), so the two halves of one row cannot drift.
+    //
+    // WHAT THIS CLOSES.
+    //   * `Range<int>` (stdlib §9.8 — "a compiler-intrinsic record") was
+    //     ADMITTED at a `where T: new()` type argument: the CLASS arm below
+    //     read it as a class with an implicit parameterless constructor, and
+    //     the generic body's `new T()` then built the `Range`'s own layout
+    //     and returned it through a pointer — a type the function's `owned T`
+    //     return does not expect — so the COMPILER aborted with "IR
+    //     verification failed" (issue #11430). §17.11 names `Range<T>`
+    //     among the types `default(T)` is a compile error for ("whose
+    //     all-zero value would have the zero step §16.4 excludes"), so the
+    //     value arm refuses it.
+    //   * the INLINE ARRAY had no arm at all (§15.1 — a value type), so
+    //     `G<[3]R2>()` — an inline array whose element type is not
+    //     defaultable (§17.11's "an inline array whose element type is not
+    //     defaultable") — was ADMITTED, and the generic body's `new T()`
+    //     there degraded to a zero value.
+    //
+    // The arms BELOW this one answer for the REFERENCE types only (a class's
+    // constructor scan, an interface, a function value, `string`, `Object`).
+    {
+        const NewConstraintValueKind vk = newConstraintValueKind(arg);
+        if (vk == NewConstraintValueKind::Value) {
+            decided = true;
+            return !typeHasNoDefault(arg, ctx, /*incoming=*/nullptr);
+        }
+    }
     // Value types: `default(T)` stands in for `new T()`. We can only be sure
     // the default is well-defined for primitives, enums, and the unit type;
     // a record's default depends on its field types (a non-nullable
     // reference field makes the default ill-formed, §17.11). To stay
     // conservative we decide only the cases we can verify and defer the rest.
     if (arg->kind == TypeRef::Kind::Primitive) {
-        // The value primitives all have a well-defined zero (§17.11), so
-        // they satisfy the constraint — the nullable value types among them
-        // included ("`int?` … is always defaultable", §14.2).
+        // The value primitives are caught by the VALUE arm above (they are
+        // value types with a well-defined zero — §17.11 — so the defaultability
+        // authority admits them, exactly as §14.2's "the nullable value types
+        // among them" does). What reaches here is a REFERENCE primitive.
         //
         // fix #11366 (§14.2 / §37.8, v0.377): `string` is a RUNTIME-MANAGED
         // REFERENCE type (§37.8), not a class type and not a value type, so
@@ -20792,146 +20908,29 @@ bool typeSatisfiesNewConstraint(const TypeRef* arg, SemaContext& ctx,
         }
         if (arg->primitive == PrimitiveType::Object) {
             decided = false;  // reference; fall through to class handling
-        } else {
-            decided = true;
-            return true;
         }
     }
     if (arg->kind == TypeRef::Kind::Named && arg->declaration) {
         TypeSymbol* d = arg->declaration;
-        if (d->kind == ast::TypeDeclKind::Enum) {
-            // fix #3044 (§17.11 / §14.2, v0.242): `new T()` at a value
-            // substitution IS `default(T)`, and §17.11 rejects `default(E)`
-            // for "an enum type with no declared constant of underlying value
-            // 0" — explicitly naming `new T()` at such a substitution. The
-            // rejection lands at the INSTANTIATION SITE (the §3.6 rule 2
-            // pattern), which is where checkOneConstraint reports. An enum
-            // whose declared-value set cannot be decided leaves `decided`
-            // false (defer, no diagnostic).
-            std::optional<bool> hasZero = enumHasZeroConstant(*d);
-            if (!hasZero) return false;  // decided stays false — defer
-            decided = true;
-            return *hasZero;
-        }
-        // §35.10 (v0.200, #2044): "Choices never satisfy the value-type arm:
-        // `default(C)` is undefined for every choice type." So a choice
-        // substitution fails `where T: new()`.
-        if (d->kind == ast::TypeDeclKind::Choice) {
-            decided = true;
-            return false;
-        }
-        if (d->kind == ast::TypeDeclKind::Record) {
-            // fix #4699 (§9.9, v0.307, proposal 0107): a constructor-only
-            // record has no well-defined default value (§17.11's
-            // "Not defaultable" list names it directly) — the §14.2
-            // value-substitution-is-default rule is therefore unsatisfiable
-            // for such a substitution, regardless of how defaultable every
-            // individual field happens to be. Short-circuit BEFORE the
-            // field walk below: a constructor-only record's storage can all
-            // be defaultable value types (the cycle-23 s9_9_0003 case is
-            // exactly that — `record Port { readonly property Value: int; … }`)
-            // and the per-field walk would otherwise say "satisfied" and
-            // silently admit the substitution. See the parallel
-            // short-circuit at `typeHasNoDefault` (this file) for the
-            // `default(R)` site — the two share the same authority.
-            if (recordIsConstructorOnly(d)) {
-                decided = true;
-                return false;
-            }
-            // A record (positional, body-only, or combined-form — §9.3)
-            // satisfies new() iff default(R) is well-defined — every
-            // DECLARED field has a well-defined default (§14.2 / §17.11).
-            // Verify every storage component's resolved type is not a
-            // non-nullable reference type.
-            //
-            // fix #3141 (family F3 of umbrella #3152, §2.8.3 rule 4): the field
-            // walk is symbol-side. Through `d->decl` it deferred on EVERY
-            // imported record, so `new Holder<ImportedRefRec>()` compiled while
-            // the byte-identical local record was rejected with the §14.2
-            // diagnostic (measured both ways).
-            //
-            // fix #3988 (§17.11/§9.3, v0.294): this used to walk ONLY
-            // `recordPositionalFieldSymbols` and deferred full body-field
-            // coverage to "the default-operator slice" — i.e. to
-            // `ExprTC::defaultIllFormed`, which (before that fix, in the
-            // same commit) did not in fact cover body storage either, so
-            // the deferral chain was broken at both ends: a body-only or
-            // combined-form record's non-nullable reference-typed body
-            // field/auto-property satisfied `where T: new()` unverified.
-            // `recordStorageMembers` (sema/Symbol.hpp) is the ONE
-            // symbol-side full-storage enumeration — positional fields,
-            // body fields, and auto-properties together — so this now
-            // reads it instead of leaving body storage unverified.
-            //
-            // fix #4002 (§17.11/§14.2/§9.7, v0.294): #3988 widened this
-            // arm's field ENUMERATION to `recordStorageMembers`, but never
-            // substituted the record's OWN generic parameter against the
-            // concrete instantiation — the sibling gap of #3986 in
-            // `ExprTC::defaultIllFormed` (ExprTypecheck_Exprs.cpp). For
-            // `record Box<T>(V: T)`, `rsm.type` for `V` is the bare,
-            // declaration-less `T`; `categorize(ft)` on an unresolved
-            // bare parameter does not classify as `TypeCategory::Reference`,
-            // so `nonDefaultable` never got set regardless of what `T` was
-            // actually bound to. Seed a `common::RecordSubstEnv` from the
-            // record's own generic parameters against `arg`'s
-            // `genericArgs` (the SAME primitives `ExprTC::defaultIllFormed`
-            // uses for the identically-shaped substitution; the
-            // symbol-side `seedRecordSubstEnv` overload is correct for an
-            // imported record too — `TypeSymbol::genericParams` is
-            // populated by ModuleLoader, unlike `decl`) and apply
-            // `common::resolveRecordFieldSubst` per member before the
-            // `nullable`/`categorize` checks.
-            //
-            // fix #4166 (§14.2/§17.11, v0.295): #4002 substituted a BARE
-            // field (`V: T`), but a field that is ITSELF a Record after
-            // substitution (`In: Inner<T>` in a delegating
-            // `record Outer<T>(In: Inner<T>)`) was still only run through
-            // `categorize()`, which answers "Record ⇒ Value" for ANY
-            // record — true of the record AS A TYPE, but silent on whether
-            // ITS OWN fields are defaultable once ITS generic parameters
-            // are bound.
-            //
-            // fix #4166 review follow-up (v0.298): the first version of
-            // this arm called a LOCAL Resolver method
-            // (`recordFieldTypeHasNoDefault`) that ported only the
-            // Record-kind recursion from `ExprTC::defaultIllFormed`,
-            // leaving its own leaf test at the narrower `categorize() ==
-            // Reference` — which diverges from `defaultIllFormed`'s full
-            // per-kind switch on Enum/Choice/InlineArray and
-            // `isValueBuiltin`-aware Class/Interface (issues #4219,
-            // #4223), and initially had no cycle guard for a
-            // self-referential record (review-caught SIGSEGV). This now
-            // calls the SHARED authority, `sema::typeHasNoDefault`
-            // (TypeResolution.hpp), which `ExprTC::defaultIllFormed`
-            // itself now also forwards to — one implementation, the same
-            // cycle guard, for both the `default` operator's own
-            // well-formedness check and this `where T: new()` constraint
-            // check.
-            decided = true;
-            bool unresolved = false;
-            bool nonDefaultable = false;
-            common::RecordSubstEnv env;
-            common::seedRecordSubstEnv(*d, *arg, /*incoming=*/nullptr, env);
-            const common::RecordSubstEnv* fieldEnv =
-                env.map.empty() ? nullptr : &env;
-            recordStorageMembers(
-                d, ctx,
-                [&](const RecordStorageMember& rsm) {
-                    const TypeRef* ft = rsm.type;
-                    if (!ft) { unresolved = true; return false; }  // can't verify
-                    common::RecordSubstEnv::Entry sub =
-                        common::resolveRecordFieldSubst(ft, fieldEnv);
-                    if (!sub.ty) { unresolved = true; return false; }
-                    if (typeHasNoDefault(sub.ty, ctx, sub.env)) {
-                        nonDefaultable = true;
-                        return false;  // no default at this member
-                    }
-                    return true;
-                },
-                /*env=*/nullptr);
-            if (unresolved) { decided = false; return false; }
-            return !nonDefaultable;
-        }
+        // fix #11430 (§14.2 / §17.11, v0.377): the ENUM, CHOICE and RECORD
+        // arms that stood here are gone — the VALUE arm above decides every
+        // value type through the DEFAULTABILITY authority
+        // (`sema::typeHasNoDefault`), and these three kinds ARE value types
+        // (`sema::newConstraintValueKind`):
+        //   * an ENUM: §17.11's "an enum type with no declared constant of
+        //     underlying value 0" — the authority reads the declared value
+        //     set through the same `enumHasZeroConstant` this arm read
+        //     (fix #3044);
+        //   * a CHOICE: §35.10 — "no choice is defaultable" (fix #2044);
+        //   * a RECORD: §9.9's constructor-only rule and §17.11's
+        //     "a record any of whose declared fields is not defaultable" —
+        //     the authority's own walk (`recordStorageMembers` over the
+        //     record's storage, with the record's generic parameters
+        //     substituted — fix #3141 / #3988 / #4002 / #4166), with the
+        //     same cycle guard (fix #4166's review follow-up).
+        // The verdicts are unchanged: each of those arms already asked the
+        // same authority for the same facts, so the two copies of the rule
+        // are now ONE.
         if (d->kind == ast::TypeDeclKind::Class) {
             // A class satisfies new() iff it has an accessible parameterless
             // constructor, or declares no constructor at all (the implicit
@@ -21635,6 +21634,48 @@ bool typeHasNoDefaultWalk(const TypeRef* t, const common::RecordSubstEnv* incomi
             // Interface arm so the builtin isn't admitted through
             // `!isValueBuiltin` (Range IS a value builtin).
             if (t->declaration == ctx.builtinClassSym("Range")) return true;
+            // fix #11430 (§17.11 / §32.12 / stdlib §10.5, v0.377): `Ptr<T>`
+            // is a VALUE record — "a compiler-intrinsic value record" (§32.12,
+            // "with representation identical to `IntPtr`" — stdlib §10.0's own
+            // type — and stdlib §10.5 declares it as "public record Ptr<T>") —
+            // and it DECLARES NO FIELD, so §17.11's
+            // record arm makes it DEFAULTABLE: its zero value is the null
+            // pointer (`Ptr<T>.Zero`, stdlib §10.5), exactly as `default(
+            // IntPtr)` is the zero address (the `IntPtr`/`UIntPtr` default
+            // acceptance is pinned by tests/lit/
+            // builtin_closed_ctor_surface_accept_2994.bzl).
+            //
+            // WHY IT NEEDED ITS OWN LINE. The compiler models `Ptr<T>` with a
+            // synthetic CLASS symbol (`SemaContext::builtinClassSym("Ptr")` —
+            // TypeResolution_Names.cpp pins the declaration at every `Ptr<T>`
+            // site so the identity-based builtin predicates see it), and that
+            // symbol carries `isValueBuiltin = false` — the flag `builtinClassSym`
+            // sets only for the seven SCALAR value builtins (DateTime,
+            // TimeSpan, Guid, CancellationToken, Range, DateOnly, TimeOnly).
+            // So the Class/Interface arm below read `Ptr<T>` as a REFERENCE
+            // type and refused `default(Ptr<int>)` — MEASURED on the parent of
+            // this commit: "`default(T)` is a compile error for a non-nullable
+            // reference type (a class, interface, `string`, or function type)".
+            // That is the SAME class of defect #11430 names for `Range<T>`:
+            // the two halves of the value-type rule disagreed about what a
+            // standard-library value record is (the house's own discriminator
+            // `sema::isBuiltinValueTypeRef` — SemaContext.hpp — already
+            // answers "yes, `Ptr<T>` is a value type", by
+            // `isStdlibValueRecordBuiltinName`; this arm read the NARROWER
+            // `isValueBuiltin` flag instead).
+            //
+            // WHY IT IS NOT THE WHOLE `isStdlibValueRecordBuiltinName` SET:
+            // the other three names in it (`DictionaryEntry<K, V>` stdlib
+            // §4.8, `ExceptionInfo` spec §31.4, `JsonOptions` stdlib §2.15)
+            // DECLARE FIELDS, so their defaultability is decided by those
+            // fields — and they reach this walk as DECLARATION-LESS builtins,
+            // where the null-declaration arm above already decides them (the
+            // `DictionaryEntry` instantiation-dependent branch; the
+            // `ExceptionInfo` / `ReadOnlyStringSpan` / span-family branch).
+            // `Ptr<T>` is the one whose declared field set is EMPTY, so this
+            // arm — which is the only one that can see a declaration-carrying
+            // builtin — is where its answer belongs.
+            if (t->declaration == ctx.builtinClassSym("Ptr")) return false;
             if (k == ast::TypeDeclKind::Class ||
                 k == ast::TypeDeclKind::Interface)
                 return !t->declaration->isValueBuiltin;
