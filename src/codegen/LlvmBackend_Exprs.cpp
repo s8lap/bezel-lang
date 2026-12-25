@@ -18066,6 +18066,119 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     };
     llvm::Value* l = lowerOperand(*bin.left);
     llvm::Value* r = lowerOperand(*bin.right);
+    // fix #11417 (§4.7 / §8.4, v0.377): the `=` / `<>` operator over the UNIT
+    // type.
+    //
+    // THE DEFECT (issue #11417, MEASURED on r49-batch49p at 73022ecbf).  The
+    // unit type has NO value representation: a unit-typed expression lowers to
+    // `nullptr` — the backend's ONE representation of "this expression
+    // produced no lowered value" (the `()` LITERAL has always returned null,
+    // and every unit rescue downstream keys on `!v`: `boxForTarget`'s #2915
+    // arm, its #3095 `()?` sibling, `unitValueForTarget`, `rescueUnitAssignRhs`,
+    // `lowerLocalDecl`'s #2434 zero-init fallback).  So the comparison over
+    // the unit type had no operand to compare: `lowerBinary` bailed at its
+    // `if (!l || !r) return nullptr;` and the enclosing statement was degraded
+    // to a zero-initialised value (codegen's #2434 / #3079 notes) — so
+    // `() = ()` answered FALSE (wrong) and `() <> ()` answered FALSE as well
+    // (right by accident: the degraded value is false).
+    //
+    // THE RULE.  §4.7 (v0.377), verbatim: "Any two `()` values are equal:
+    // `() = ()` is `true` and `() <> ()` is `false`".  The type has exactly
+    // ONE value, so two non-nullable unit operands are ALWAYS that one value:
+    // the answer is a CONSTANT and no operand value is needed.
+    //
+    // The NULLABLE unit `()?` (§4.7: "an optional with two values, `null` and
+    // `()`") carries §8.4's null-safe wrapper instead — "`a = b` invokes
+    // `a.Equals(b)`, with a null-safe wrapper: `null = null` is `true`;
+    // `null = nonNull` and `nonNull = null` are `false`" — so `x = null` is
+    // true iff `x` is null and `x = ()` is true iff `x` is NOT null.  The
+    // nullable unit lowers to the tagged `{i8 hasValue; i8}` carrier (§7.2 /
+    // §4.7), so its null-ness is the carrier's TAG.
+    //
+    // THE OPERANDS ARE ALREADY LOWERED (the two `lowerOperand` calls above),
+    // so each is evaluated exactly once and left to right, and a side effect
+    // in either is kept (§22.5's operand order).
+    if (op == "=" || op == "<>") {
+        // The operand KINDS this arm decides: the unit type, the NULLABLE unit
+        // type, the null literal, and everything else.
+        enum class UnitSide { Other, Unit, NullableUnit, Null };
+        auto unitSideOf = [&](const ast::Expr* e) -> UnitSide {
+            if (!e) return UnitSide::Other;
+            if (dynamic_cast<const ast::NullLiteralExpr*>(e))
+                return UnitSide::Null;
+            const sema::TypeRef* t = ctx_.exprType(*e);
+            if (!t) return UnitSide::Other;
+            // The NULLABILITY is read from the operand's OWN spelling and the
+            // KIND from the RESOLVED type, and the two are read SEPARATELY:
+            // a type PARAMETER instantiated at the unit type (§14.1) carries
+            // its nullability on the parameter's own spelling (`T?` at
+            // `T = ()` is `()?`), while `resolveTypeParamRef` answers the
+            // SUBSTITUTION (`()` -- whose own nullability is the
+            // substitution's, not the parameter's).  Reading the
+            // substitution's nullability alone classified the monomorphized
+            // `u: T?` as a NON-nullable unit, and the arm then answered
+            // `u <> null` with a CONSTANT -- `true` for a PRESENT `u`,
+            // where §8.4's null-safe wrapper answers `false` (MEASURED: the
+            // #3487 / #3501 / #3502 rows turned RED).
+            //
+            // The nullability is the operand's own OR the substitution's:
+            // `T?` at `T = ()` is `()?` (the spelling's `?`), and `T` at
+            // `T = ()?` is `()?` (the substitution's `?`).
+            const bool spelledNullable = t->nullable;
+            const sema::TypeRef* rt = resolveTypeParamRef(t);
+            if (!rt || rt->kind != sema::TypeRef::Kind::Unit)
+                return UnitSide::Other;
+            const bool nullable = spelledNullable || rt->nullable;
+            return nullable ? UnitSide::NullableUnit : UnitSide::Unit;
+        };
+        const UnitSide ls = unitSideOf(bin.left.get());
+        const UnitSide rs = unitSideOf(bin.right.get());
+        if (ls != UnitSide::Other && rs != UnitSide::Other) {
+            // The NULLABLE unit carrier's TAG (§7.2): `{i8 hasValue; i8}`.
+            auto hasValueOf = [&](llvm::Value* v) -> llvm::Value* {
+                if (!v || !v->getType()->isStructTy()) return nullptr;
+                llvm::StructType* st =
+                    llvm::cast<llvm::StructType>(v->getType());
+                if (st->getNumElements() != 2) return nullptr;
+                if (st->getElementType(0) != nullablePrimHasValTy())
+                    return nullptr;
+                return nullablePrimHasValue(v);
+            };
+            llvm::Value* ans = nullptr;
+            if (ls == UnitSide::Unit && rs == UnitSide::Unit) {
+                // Two non-nullable unit values: always equal (§4.7).
+                ans = (op == "=") ? builder_.getTrue() : builder_.getFalse();
+            } else if (ls == UnitSide::Unit && rs == UnitSide::NullableUnit) {
+                // `() = x` (x: ()?) — true iff `x` is NOT null (§8.4).
+                llvm::Value* hv = hasValueOf(r);
+                if (hv) ans = (op == "=") ? hv : builder_.CreateNot(hv);
+            } else if (ls == UnitSide::NullableUnit && rs == UnitSide::Unit) {
+                // `x = ()` (x: ()?) — true iff `x` is NOT null (§8.4).
+                llvm::Value* hv = hasValueOf(l);
+                if (hv) ans = (op == "=") ? hv : builder_.CreateNot(hv);
+            } else if (ls == UnitSide::NullableUnit &&
+                       rs == UnitSide::NullableUnit) {
+                // `x = y` (both `()?`) — the two agree iff both are null or
+                // both are present (§8.4's wrapper, applied to each side).
+                llvm::Value* hl = hasValueOf(l);
+                llvm::Value* hr = hasValueOf(r);
+                if (hl && hr) {
+                    llvm::Value* same = builder_.CreateICmpEQ(hl, hr);
+                    ans = (op == "=") ? same : builder_.CreateNot(same);
+                }
+            } else if ((ls == UnitSide::Unit && rs == UnitSide::Null) ||
+                       (ls == UnitSide::Null && rs == UnitSide::Unit)) {
+                // `() = null` / `null = ()` — §8.4's wrapper: a non-null
+                // operand against `null` is false.
+                ans = (op == "=") ? builder_.getFalse() : builder_.getTrue();
+            }
+            // The (NullableUnit, Null) and (Null, NullableUnit) pairs are NOT
+            // decided here: the null-literal arms below already answer them
+            // (the carrier's tag against null) and they are right, so this arm
+            // leaves them alone.
+            if (ans) return ans;
+        }
+    }
     if (!l || !r) return nullptr;
     // fix #11361 round 2 (§37.8 / §15.1.2, v0.377): the TEMPORARY
     // array's discharge.
