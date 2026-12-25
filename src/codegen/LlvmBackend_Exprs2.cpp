@@ -23756,6 +23756,154 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
             }
             return builder_.getInt1(false);
         }
+        // fix #11473 (§19.3, v0.377): the head's record must BE the SCRUTINEE's
+        // record — "The type name followed by parenthesized bindings matches
+        // THE TYPE and binds positional fields by position" (§19.3, v0.377).
+        //
+        // WITHOUT this check the matcher decided the arm's applicability by
+        // ARITY alone (the number of bindings against the head's positional
+        // count) and then read the scrutinee's FIRST component whatever the
+        // head named — MEASURED (issue #11473): `case p of Three(a) => …` over
+        // a `Two` scrutinee RAN the `Three` arm and bound `Two`'s first
+        // component (`A`, the value 1) into `Three`'s `C` — a silent wrong
+        // binding, no diagnostic, exit code 0. The head names a DIFFERENT
+        // record, so the arm does not apply and the dispatch falls through to
+        // the next arm.
+        //
+        // The comparison is by IDENTITY, and it is the SAME comparison the
+        // built-in record's own path makes (sema::builtinRecordPositionalFields
+        // compares the head's built-in record NAME with the scrutinee's): a
+        // USER record by its TypeSymbol — the very declaration the head
+        // resolved to — and a BUILT-IN record by its NAME (a built-in record
+        // has no TypeSymbol; sema/WithFamily.hpp).
+        //
+        // The two INSTANTIATIONS of one generic record are the SAME record
+        // (§14.1: an instantiation is the constructed type obtained by
+        // substituting the type arguments — the head `Pair(a, b)` names the
+        // record `Pair`, and the scrutinee's `Pair<int,int>` is that record at
+        // an instantiation), so a generic record's head still matches at
+        // either instantiation; the head's own instantiation is not compared
+        // (§27.8: an alias "sees through to the aliased type").
+        //
+        // A REFERENCE scrutinee (an `Object` / an interface / a class
+        // instance — the pointer path above) is NOT affected: there the arm's
+        // applicability is the runtime is-a test, and the head's record is
+        // what it tests for.
+        if (recTy && scrutTy &&
+            scrutTy->kind == sema::TypeRef::Kind::Named) {
+            // The scrutinee's OWN declaration — null for a BUILT-IN record
+            // (a declaration-less Named TypeRef; sema/WithFamily.hpp), which
+            // is a mismatch against a USER-record head.
+            const sema::TypeSymbol* scrutRec = scrutTy->declaration;
+            if (scrutRec != recTy) {
+                // Statically dead: the arm does not apply, so the dispatch
+                // falls through to the next arm. The arm's BODY and GUARD
+                // must still LOWER — or `case.end` is left without a
+                // terminator and the module fails to compile — so every
+                // binding gets a slot of the type the binding has.
+                //
+                // The slot's TYPE is what the arm body's identifier reads
+                // and the guard's type test are lowered AGAINST, so it must
+                // be the type sema gave the binding: the HEAD's own field
+                // type (the head is what the pattern names, §19.3).
+                //
+                // MEASURED: with the head's field type alone, a GENERIC head
+                // over a built-in scrutinee gave the binding the ERASED type
+                // parameter's representation (i32), and the guard `b is
+                // string` had no lowering for it: the type test returned
+                // null, the `case` lowering ABORTED, and the module failed
+                // with "Basic Block in function 'main' does not have
+                // terminator!" — a program that compiled before this fix
+                // stopped compiling. So when the head's field type is an
+                // ERASED type parameter (a generic head whose instantiation
+                // the scrutinee does not determine), the SCRUTINEE's
+                // component at the head's layout slot is the type used
+                // instead — the type the live path extracted, and the one
+                // the body lowered against before this fix.
+                //
+                // The slot's VALUE is irrelevant (the arm never matches), so
+                // an undef placeholder is stored.
+                //
+                // An ERASED type parameter: a Named type with no
+                // declaration, no type arguments, and a head that is not a
+                // BUILT-IN name — §14.1's uninstantiated type parameter.
+                auto isErasedTypeParam = [](const sema::TypeRef* t) -> bool {
+                    if (!t || t->kind != sema::TypeRef::Kind::Named)
+                        return false;
+                    if (t->declaration) return false;         // a declaration
+                    if (!t->genericArgs.empty()) return false;  // constructed
+                    std::string_view h = t->headName();
+                    if (h.empty()) return false;
+                    return !sema::isBuiltinTypeName(h);
+                };
+                llvm::StructType* scrutSt =
+                    llvm::dyn_cast<llvm::StructType>(scrut->getType());
+                for (std::size_t i = 0; i < dp->subPatterns.size(); ++i) {
+                    const auto& sp = dp->subPatterns[i];
+                    if (i >= fields.size()) break;
+                    // fix #3899 / §14.1: resolved (not bare) field type, same
+                    // generic-substitution reasoning as the live branch below.
+                    const sema::TypeRef* fty = fields[i].ty;
+                    // The scrutinee's component at the head's layout slot —
+                    // the value the live path extracts. The head's layout
+                    // slot may be OUT of the scrutinee's range (a head with
+                    // more fields than the scrutinee has components):
+                    // MEASURED on the base, the live path's
+                    // `CreateExtractValue` with such an index SEGFAULTED the
+                    // compiler. The extraction is skipped there.
+                    llvm::Type* compTy = nullptr;
+                    if (scrutSt && fields[i].slot < scrutSt->getNumElements())
+                        compTy = scrutSt->getElementType(fields[i].slot);
+                    llvm::Type* slotTy = nullptr;
+                    if (fty && !isErasedTypeParam(fty)) {
+                        slotTy = lowerTypeRef(const_cast<sema::TypeRef*>(fty));
+                    } else if (compTy) {
+                        slotTy = compTy;
+                    } else {
+                        slotTy = i32();  // fallback when neither is known
+                    }
+                    if (!sp.nakedBinding.empty()) {
+                        llvm::AllocaInst* slot = entryAlloca(slotTy);
+                        builder_.CreateStore(
+                            llvm::UndefValue::get(slotTy), slot);
+                        // fix #9706 (§19.3 / §27.5, v0.360): the binding's
+                        // capture-cell lifetime is owned by the arm scope —
+                        // the same registration the live branch makes.
+                        if (!disposeStack_.empty())
+                            recordDeclScopeDepth(sp.nakedAnchor.get());
+                        locals_[sp.nakedAnchor.get()] = slot;
+                        mapSuspendLocalSlot(sp.nakedAnchor.get(), slot);
+                    } else if (auto* vbp =
+                                   dynamic_cast<const ast::BindingPattern*>(
+                                       sp.pattern.get())) {
+                        // A TYPED binding's bound value is the UNWRAPPED /
+                        // UNBOXED payload (§19.5), not the slot's own type —
+                        // so the same helper computes the bound type here,
+                        // against the same value the live path would have
+                        // extracted. Its test is dead (the arm never
+                        // matches) but harmless: it reads the scrutinee's
+                        // real component.
+                        llvm::Type* boundTy = slotTy;
+                        if (vbp->type && compTy) {
+                            llvm::Value* fieldVal = builder_.CreateExtractValue(
+                                scrut, {fields[i].slot});
+                            SlotBind sb = typedSlotBind(vbp, fieldVal, fty);
+                            boundTy = sb.bound->getType();
+                        }
+                        llvm::AllocaInst* slot = entryAlloca(boundTy);
+                        builder_.CreateStore(
+                            llvm::UndefValue::get(boundTy), slot);
+                        if (!disposeStack_.empty())
+                            recordDeclScopeDepth(vbp);
+                        locals_[vbp] = slot;
+                        mapSuspendLocalSlot(vbp, slot);
+                    }
+                    // Non-binding sub-patterns are skipped — the arm is
+                    // statically dead, so the sub-pattern check never runs.
+                }
+                return builder_.getInt1(false);
+            }
+        }
         // Extract each field value from the struct and register the slot.
         // Build up a cumulative match condition for constant sub-patterns.
         llvm::Value* matched = builder_.getInt1(true);
