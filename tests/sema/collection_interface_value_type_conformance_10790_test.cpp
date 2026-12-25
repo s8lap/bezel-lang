@@ -53,14 +53,23 @@
 // the inline arrays (a new arm: an inline array is neither a class nor a
 // record, so §14.2 rules 1-2 decide it).
 //
-// THE ROWS. Every row below is RED on the base: the base ADMITS the program
-// (no diagnostic at all), so the refusal assertions fail. The ADMITTING
+// THE ROWS. Every REFUSAL row below is RED on the base: the base ADMITS the
+// program (no diagnostic at all), so the refusal assertions fail. The ADMITTING
 // TWINS — the shapes that must keep compiling (`Array<T>` at
 // `IEnumerable<T>`, `Range<T>` at `IEnumerable<T>`, `string` at
 // `IEnumerable<char>`, a span view at a `for` loop, an inline array at a `for`
 // loop) — are carried in the producer's probe directory under
-// `corpus-candidates/`, where a spec-decided verdict belongs; no gtest row
-// here is GREEN on the base.
+// `corpus-candidates/`, where a spec-decided verdict belongs.
+//
+// THE FIX-FORWARD ROWS (review F1, at the end of the file) are the ADMITTING
+// half of the same engine: the temporal types' and `Guid`'s `IFormattable`
+// conformance (stdlib §2.18) must be found in BOTH spellings — the WRITTEN
+// one and the INFERRED (compiler-minted) one. Their verdicts are stated row
+// by row: the type-argument row is RED on the base (the base REFUSES the
+// program — the pre-existing half of the same name-reading gap), and the
+// conversion-site row is GREEN on the base (the base ADMITS it) but RED on
+// the #10790 commit (which REFUSED it) — it pins the FIX-FORWARD, and its
+// admitting twin is carried in `corpus-candidates/` as well.
 //
 // All rows are on the `runAot` oracle (the in-process JIT harness is
 // deprecated).
@@ -135,6 +144,21 @@ const char* kSpanValue =
 const char* kReadOnlySpanValue =
     "    var b := new OwningBuffer<int>(3);\n"
     "    var s: ReadOnlySpan<int> := b.AsReadOnlySpan();\n";
+
+// The ADMITTING half: the program compiles, runs, and exits 0.
+//
+// stdlib §2.18 (v0.377), verbatim: "The primitive and temporal types are
+// intrinsically formattable (they behave as conforming implementations
+// without declaring the interface)" — so a temporal type and `Guid` conform
+// to `IFormattable` by the standard library's own statement, and §5.1's
+// interface row ("a type to an interface it implements or conforms to")
+// admits the conversion.
+void expectAdmitted(const std::string& src) {
+    JitResult r = runAot(src);
+    BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.ran ? r.exitCode : -999, 0);
+}
 
 }  // namespace
 
@@ -277,4 +301,81 @@ BEZEL_TEST(collection_interface_value_type_conformance_10790,
         "    return 0;\n"
         "  end Main;\n"
         "end Program;\n"));
+}
+
+// =====================================================================
+// THE FIX-FORWARD (review F1): the temporal types' and `Guid`'s
+// `IFormattable` conformance (stdlib §2.18) must be found in BOTH
+// spellings.
+//
+// THE DEFECT THE FIX-FORWARD REPAIRS. The shared §14.2 engine's
+// stdlib-value-builtin arm read the SOURCE's name with `namedLeafName`,
+// which reads the alias head (§27.8), the AST node's last name part and the
+// imported name — but NOT the DECLARATION's name. An INFERRED (compiler-
+// minted) built-in carries the symbol a built-in member read forms
+// (`DateTime.Parse` → `builtinClassSym("DateTime")`), which carries the
+// builtin's own NAME and NO AST node: the arm saw NO name at all, and the
+// temporal conformance was NOT found there.
+//
+// THE SPELLING MUST NOT DECIDE. §2.18's sentence is about the TYPE, not
+// about how the type was spelled: "The primitive and temporal types are
+// intrinsically formattable (they behave as conforming implementations
+// without declaring the interface)".
+// =====================================================================
+
+// THE CONVERSION SITE — the review's own repro, with the type INFERRED.
+// RED on the #10790 commit (which refused the program); GREEN on the base
+// (which admitted it) — so this row pins the FIX-FORWARD, and its admitting
+// twin is carried in `corpus-candidates/` as well.
+BEZEL_TEST(collection_interface_value_type_conformance_10790,
+           an_inferred_temporal_type_at_a_formattable_interface_is_admitted) {
+    expectAdmitted(
+        "module Conf;\n"
+        "import System;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var d := DateTime.Parse(\"2020-01-01\");\n"
+        "    var f: IFormattable := d;\n"
+        "    Console.WriteLine(0);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+}
+
+// The `Guid` twin — stdlib §2.6's value record, the other half of §2.18's
+// "the primitive and temporal types".
+BEZEL_TEST(collection_interface_value_type_conformance_10790,
+           an_inferred_guid_type_at_a_formattable_interface_is_admitted) {
+    expectAdmitted(
+        "module Conf;\n"
+        "import System;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var g := Guid.NewGuid();\n"
+        "    var f: IFormattable := g;\n"
+        "    Console.WriteLine(0);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n");
+}
+
+// THE TYPE-ARGUMENT SITE — the §14.2 bound (`where T: IFormattable`) with the
+// type argument INFERRED from the argument's own type. RED on the BASE: the
+// base refused the program ("type argument `DateTime` does not satisfy the
+// constraint `where T: IFormattable`") — the pre-existing half of the same
+// name-reading gap, which the fix-forward closes with the conversion site.
+BEZEL_TEST(collection_interface_value_type_conformance_10790,
+           an_inferred_temporal_type_argument_satisfies_a_formattable_bound) {
+    expectAdmitted(
+        "module Conf;\n"
+        "import System;\n"
+        "public class P\n"
+        "  public static method F<T>(x: T): int where T: IFormattable\n"
+        "    Console.WriteLine(\"accepted\");\n"
+        "    return 0;\n"
+        "  end F;\n"
+        "  public static method Main(): int\n"
+        "    return F(DateTime.Parse(\"2020-01-01\"));\n"
+        "  end Main;\n"
+        "end P;\n");
 }

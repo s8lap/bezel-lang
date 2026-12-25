@@ -16449,11 +16449,29 @@ void ExprTC::checkAssignable(
     // THE ANSWER. The SAME SHARED predicate, asked about the SAME question
     // ("does this source conform to this interface?"), so the §5.1 refusal
     // and the §14.2 answer are the house's own — one conformance engine, one
-    // answer, one wording. The predicate's stdlib-value-builtin arm already
-    // read the standard library's own declarations for this population
-    // (#10590 / #10532), and its inline-array arm is new here (the two §14.2
-    // sites cannot see an inline array — it is not expressible as a type
-    // argument — so their verdicts are unchanged).
+    // answer, one wording. The predicate's stdlib-value-builtin arm reads the
+    // standard library's own declarations for this population (#10590 /
+    // #10532), and its inline-array arm is new here (the two §14.2 sites
+    // cannot see an inline array — it is not expressible as a type argument —
+    // so their verdicts are unchanged).
+    //
+    // WHAT THE ARM FINDS, AND IN WHICH SPELLING (fix-forward #10790, spec
+    // §5.1 / §14.2 rules 1-2, stdlib §2.18, v0.377). The arm finds the two
+    // conformances the standard library's own declarations name — `Range<T>`'s
+    // `IEnumerable<T>` (stdlib §9.8) and the temporal types' and `Guid`'s
+    // `IFormattable` (stdlib §2.18) — and it finds them in BOTH spellings a
+    // built-in reaches a program in: the WRITTEN one (`var d: DateTime :=
+    // ...`) and the INFERRED (compiler-minted) one (`var d := DateTime.Parse
+    // (...)`), whose type carries the compiler-minted symbol and NO AST node.
+    // Before this fix-forward the arm read only the SYNTACTIC spelling, so
+    // the inferred shape carried NO name and the temporal conformance was
+    // NOT found there — a program whose meaning would have depended on
+    // whether the type was spelled out.
+    //
+    // The arm's own source population is the STDLIB VALUE BUILTINS and the
+    // INLINE ARRAYS; every OTHER source (a user class, a user record, a
+    // built-in generic) is answered by the arm's own other branches, and the
+    // two heads this arm does not reach are unchanged.
     {
         const bool toIsDeclLessBuiltinIface =
             to->kind == TypeRef::Kind::Named && !to->declaration &&

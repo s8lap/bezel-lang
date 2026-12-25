@@ -17141,7 +17141,19 @@ StdlibValueBuiltinIfaceConformance stdlibValueBuiltinConformsToBuiltinIface(
     // inferred shape carries, so the walk's identity comparisons and #8578's
     // name comparison read the same type the stdlib declares.
     TypeRef repaired = *arg;
-    repaired.declaration = ctx->builtinClassSym(namedLeafName(arg));
+    if (!repaired.declaration) {
+        // fix-forward #10790 (spec §14.2 *Interface conformance* rule 2,
+        // stdlib §2.18, v0.377): the REPAIR gives the walk a declaration to
+        // read, so it must not replace one that is ALREADY there — the
+        // compiler-minted symbol an INFERRED built-in carries IS the type the
+        // stdlib declares, and replacing it with a symbol minted from the
+        // SOURCE's spelling would read a different type (a name the syntactic
+        // spelling does not carry at all, for the compiler-minted shape).
+        // A name the ref does not carry is no answer: DEFER, never a guess.
+        const std::string_view n = namedLeafName(arg);
+        if (n.empty()) return StdlibValueBuiltinIfaceConformance::Defer;
+        repaired.declaration = ctx->builtinClassSym(n);
+    }
     return argSatisfiesTypeBound(&repaired, bound, ctx)
                ? StdlibValueBuiltinIfaceConformance::Conforms
                : StdlibValueBuiltinIfaceConformance::Rejects;
@@ -19503,7 +19515,29 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
         // records. So NONE of them conforms to the disposal family.
         if (common::isBuiltinDisposalFamilyHead(head))
             return DeclLessBuiltinIfaceConformance::Rejects;
-        const std::string_view n = namedLeafName(arg);
+        // The SOURCE'S NAME — the ONE the standard library's own declarations
+        // are read through (stdlib §2.5 / §2.6 / §9.8), in EVERY spelling the
+        // built-in reaches a program in.
+        //
+        // fix-forward #10790 (spec §5.1 "Reference conversions", §14.2
+        // *Interface conformance* rules 1-2, stdlib §2.18, v0.377): a type
+        // that CARRIES a declaration is named by it (`namedTypeName`,
+        // sema/Formattability.hpp — the reader §2.18's own formattability
+        // question reads), and that is the shape an INFERRED (compiler-minted)
+        // built-in reaches a program in: the symbol a built-in member read
+        // forms (`DateTime.Parse` → `builtinClassSym("DateTime")`) carries the
+        // builtin's own name and NO AST node, so a reader that reads only the
+        // SYNTACTIC spelling (`namedLeafName`) sees NO name at all — and the
+        // arm below then refused a type the standard library declares
+        // ("The primitive and temporal types are intrinsically formattable",
+       // stdlib §2.18). A type that does NOT carry a declaration is named by
+        // its alias-transparent spelling (`namedLeafName` — the alias head,
+        // §27.8, then the syntactic name), which is what the arm read before.
+        //
+        // The two readers are the house's own, and the choice between them is
+        // the TYPE's own shape — not a third spelling of the question.
+        const std::string_view n =
+            arg->declaration ? namedTypeName(arg) : namedLeafName(arg);
         // stdlib §9.8: `public record Range<T>: IEnumerable<T>` — the ONLY
         // stdlib value builtin that lists a built-in interface.
         if (head == "IEnumerable") {
