@@ -125,9 +125,29 @@ inline bool isBareTypeParameterRef(const TypeRef* t) {
 // "anywhere within a parameter's declared type" (§36.6): the walk descends
 // into a type argument (`Array<() -> T>`) and into a nested function type's
 // slots. It does NOT descend into a function type's PARAMETER slots for the
-// purpose of finding a RETURN slot — a type parameter may not occur inside
-// a function type that is itself inside a function type (§36.6's depth
-// rule), so such a shape is already refused at the declaration.
+// purpose of finding a RETURN slot — the SPEC puts a type parameter inside a
+// function type that is itself inside a function type out of bounds (§36.6's
+// depth rule, "A type parameter occurs in a function type at depth one only":
+// `reg: (() -> T) -> ()` and its siblings "are compile errors naming this
+// rule").
+//
+// BUT THIS COMPILER DOES NOT ENFORCE THAT BOUND (fix #11099 follow-up,
+// v0.377): the depth rule is UNIMPLEMENTED, a pre-existing gap — the shape
+// `reg: (() -> T) -> ()` is ACCEPTED by the compiler, on this tree and on the
+// base alike (MEASURED). So the sentence this comment used to carry — "such a
+// shape is already refused at the declaration" — was FALSE of this compiler,
+// and would have led a maintainer to believe the depth bound was enforced.
+// The truth is narrower: such a shape is NOT refused at the declaration, so
+// the walk's refusal to descend into a function type's parameter slots leaves
+// that shape UNEXAMINED here.
+//
+// THE BEHAVIOUR IS NEVERTHELESS CORRECT: §36.6's own carve-out puts "a bare
+// parameter in a function type's parameter slots" outside the rule ("Every
+// non-mint substitution is untouched; a bare parameter in a function type's
+// parameter slots, or as a plain parameter type (`Pick<T>(a: T, b: T): T` at
+// `T = Task<int>` — a sound argument-sourced lend), is outside this rule"),
+// so a shape the depth rule would have refused is one this rule does not
+// reach anyway.
 //
 // The RETURN slot is read with the nullability stripped (§36.4's keying
 // rule: "with nullability stripped"), so `() -> T?` is the same slot as

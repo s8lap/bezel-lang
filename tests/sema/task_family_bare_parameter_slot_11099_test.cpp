@@ -53,6 +53,19 @@
 // producer's probe directory under `corpus-candidates/` (the conformance
 // corpus is where a spec-decided verdict belongs).
 //
+// THE FIX-FORWARD ROWS (review F2 / F3, at the end of the file) cover the
+// two sites the #11099 fix did NOT reach:
+//
+//   * F2 — the METHOD-REFERENCE FORMATION (§3.6 rule 2: "a call at explicit
+//     or inferred type arguments or a method-reference formation at its type
+//     arguments (§27.6) among them"). The six call sites the fix added are
+//     all `typeCall` sites, and a formation is not a call.
+//
+//   * F3 — the IMPORTED generic TYPE's instantiation. §3.6 rule 2 puts a
+//     generic TYPE's own parameter's use "at every site that names it", and
+//     the QUALIFIED spelling (`Lib.S<Task<int>>`) names it exactly as the
+//     bare spelling (`S<Task<int>>`) does.
+//
 // All rows are on the `runAot` oracle (the in-process JIT harness is
 // deprecated).
 
@@ -61,9 +74,12 @@
 #include "test_harness.hpp"
 
 #include <string>
+#include <vector>
 
 using bezel::test::JitResult;
+using bezel::test::ModuleSource;
 using bezel::test::runAot;
+using bezel::test::runAotModules;
 
 namespace {
 
@@ -210,6 +226,66 @@ std::string methodNestedProgram() {
         "end Program;\n";
 }
 
+// THE FORMATION (F2) — §3.6 rule 2's second site: "a method-reference
+// formation at its type arguments (§27.6)". The formation names the same
+// instantiation the call would, so §36.6's exclusion applies to it.
+//
+// §27.6's own row agrees: the formation "is read as the call with that list
+// would be: the body's requirements at `T`, the constraints, the dispatched
+// exclusion, §36.6's `Task`-family and exported-mint exclusions".
+std::string methodFormationProgram() {
+    return
+        "module Conf;\n"
+        "public class Q\n"
+        "  public static method Make<T>(f: () -> T): T => f();\n"
+        "end Q;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    var g: (() -> Task<int>) -> Task<int> := Q.Make<Task<int>>;\n"
+        "    Console.WriteLine(0);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n";
+}
+
+// THE IMPORTED GENERIC TYPE (F3) — the generic TYPE half at a QUALIFIED
+// spelling. The member is never called (§3.6 rule 2: the requirement is
+// "checked at every site that names it whether or not the program reaches
+// that member").
+const char* kImportedGenericLibrary =
+    "module Lib;\n"
+    "public class S<T>\n"
+    "  public method Run(f: () -> T): T => f();\n"
+    "end S;\n";
+
+const char* kImportedGenericEntry =
+    "module App;\n"
+    "import Lib;\n"
+    "public class Program\n"
+    "  public static method Main(): int\n"
+    "    using var s := new Lib.S<Task<int>>();\n"
+    "    Console.WriteLine(0);\n"
+    "    return 0;\n"
+    "  end Main;\n"
+    "end Program;\n";
+
+// The LOCAL type named by its OWN module's qualified name — the same
+// spelling shape, on a type the importing module declares itself.
+std::string localSelfQualifiedProgram() {
+    return
+        "module Conf;\n"
+        "public class S<T>\n"
+        "  public method Run(f: () -> T): T => f();\n"
+        "end S;\n"
+        "public class Program\n"
+        "  public static method Main(): int\n"
+        "    using var s := new Conf.S<Task<int>>();\n"
+        "    Console.WriteLine(0);\n"
+        "    return 0;\n"
+        "  end Main;\n"
+        "end Program;\n";
+}
+
 }  // namespace
 
 // THE ISSUE'S REPRO. §36.6: a member parameter whose declared type carries a
@@ -259,4 +335,55 @@ BEZEL_TEST(task_family_bare_parameter_slot_11099,
 BEZEL_TEST(task_family_bare_parameter_slot_11099,
            a_nested_bare_parameter_function_slot_is_refused) {
     expectTaskFamilySlotRefused(runAot(methodNestedProgram()));
+}
+
+// =====================================================================
+// THE FIX-FORWARD (review F2): the METHOD-REFERENCE FORMATION.
+//
+// §3.6 rule 2 names the formation as one of the two sites the generic
+// METHOD's own parameter's use is checked at: "a use of a generic method's
+// own parameter ... is checked at each instantiation of the method, a call at
+// explicit or inferred type arguments or a method-reference formation at its
+// type arguments (§27.6) among them".
+//
+// BEFORE the fix-forward, the formation was ADMITTED with no diagnostic at
+// any severity — the six sites the #11099 fix added are all `typeCall`
+// sites, and a formation is not a call.
+// =====================================================================
+BEZEL_TEST(task_family_bare_parameter_slot_11099,
+           a_generic_method_reference_formation_at_a_task_family_type_argument_is_refused) {
+    expectTaskFamilySlotRefused(runAot(methodFormationProgram()));
+}
+
+// =====================================================================
+// THE FIX-FORWARD (review F3): the IMPORTED generic TYPE's instantiation,
+// named by the QUALIFIED spelling.
+//
+// §3.6 rule 2: a generic TYPE's own parameter's use is "a requirement of
+// the constructed type, checked at every site that names it whether or not
+// the program reaches that member" — and §2.2 / §2.7 rule 2 make the
+// qualified spelling (`Lib.S<Task<int>>`) the SAME reference as the bare
+// one (`S<Task<int>>`).
+//
+// BEFORE the fix-forward, the qualified spelling was ADMITTED with no
+// diagnostic at any severity, while the bare spelling of the very same
+// instantiation was refused: the qualified spelling never RECORDED the
+// instantiation, so every per-instantiation requirement that walks the
+// resolver's instantiation list was missed there.
+// =====================================================================
+BEZEL_TEST(task_family_bare_parameter_slot_11099,
+           an_imported_generic_type_instantiation_named_by_its_qualified_spelling_is_refused) {
+    std::vector<ModuleSource> mods;
+    mods.push_back({"Lib", kImportedGenericLibrary});
+    mods.push_back({"App", kImportedGenericEntry});
+    expectTaskFamilySlotRefused(runAotModules(mods, "App"));
+}
+
+// The LOCAL twin of the same spelling shape — a type the module declares
+// itself, named by its own module's qualified name. The same recording
+// covers it, so the two spellings cannot disagree about the SAME
+// instantiation.
+BEZEL_TEST(task_family_bare_parameter_slot_11099,
+           a_local_generic_type_instantiation_named_by_its_qualified_spelling_is_refused) {
+    expectTaskFamilySlotRefused(runAot(localSelfQualifiedProgram()));
 }

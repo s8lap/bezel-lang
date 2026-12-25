@@ -50340,6 +50340,81 @@ TypeRef* ExprTC::applyMethodRefTypeArgs(const ast::MemberAccessExpr& ma,
                 "#5814): call the method, or write a lambda that calls it");
         return nullptr;
     }
+    // fix #11099 follow-up (§36.6 *`Task`-family substitutions are excluded
+    // from bare-parameter function slots* / §3.6 rule 2 / §27.6, v0.377): the
+    // FORMATION is one of the two sites the rule names.
+    //
+    // §3.6 rule 2, verbatim: "a use of a generic method's own parameter ... is
+    // checked at each instantiation of the method, a call at explicit or
+    // inferred type arguments or a method-reference formation at its type
+    // arguments (§27.6) among them". §27.6's own row agrees: the formation
+    // "is read as the call with that list would be: the body's requirements
+    // at `T`, the constraints, the dispatched exclusion, §36.6's `Task`-family
+    // and exported-mint exclusions".
+    //
+    // So the question the CALL site asks (the generic-METHOD half of
+    // §36.6, the lambda `typeCall` builds) is asked HERE too, with the
+    // formation's OWN list as the substitution: `Q.Make<Task<int>>` names the
+    // instantiation `Make<Task<int>>`, and the method's parameter `f: () ->
+    // T` then carries a `Task`-family return slot.
+    //
+    // BEFORE THIS, the formation was ADMITTED: the six call sites the #11099
+    // fix added are all `typeCall` sites, and a formation is not a call — so
+    // the rule did not fire there at all.
+    //
+    // THE PREDICATE IS THE SHARED ONE (`sema::taskFamilyBareParameterSlot`,
+    // sema/TaskFamilySlot.hpp), the same predicate the call site and the
+    // generic-TYPE instantiation site ask, so the three sites cannot disagree.
+    {
+        // The formation's substitution: the METHOD's own type-parameter names
+        // -> the type arguments the formation names (§27.6: a reference to a
+        // generic method names exactly its declared type parameters).
+        std::unordered_map<std::string_view, TypeRef*> subst;
+        for (std::size_t i = 0; i < ms.genericParams.size() &&
+             i < ma.typeArgs.size(); ++i) {
+            auto* gps = dynamic_cast<GenericParamSymbol*>(ms.genericParams[i]);
+            if (!gps || gps->name.empty()) continue;
+            TypeRef* ar = ctx_.resolvedType(*ma.typeArgs[i]);
+            if (!ar) continue;
+            subst[gps->name] = ar;
+        }
+        if (!subst.empty()) {
+            // Both sources, in the house's order (the call-site lambda's):
+            // a LOCAL method's parameter type is its `ast::Type` node
+            // (resolved here); an IMPORTED one carries no AST and its
+            // already-resolved TypeRef rides the loader's side table.
+            const std::size_t pCount = formalParamCount(ms);
+            for (std::size_t pi = 0; pi < pCount; ++pi) {
+                const ast::Type* pNode = formalParamDeclType(ms, pi);
+                const TypeRef* declTy =
+                    pNode ? ctx_.resolvedType(*pNode)
+                          : formalParamResolvedType(ms, pi);
+                if (!declTy) continue;
+                TaskFamilySlotVerdict v =
+                    taskFamilyBareParameterSlot(declTy, subst);
+                if (!v.rejected) continue;
+                // The instantiation's own name — §36.6 asks the diagnostic to
+                // name it (the call site names it the same way).
+                std::string instName(ms.name);
+                instName += "<";
+                bool first = true;
+                for (const auto& [pname, parg] : subst) {
+                    if (!parg) continue;
+                    if (!first) instName += ", ";
+                    first = false;
+                    instName += std::string(pname);
+                    instName += "=";
+                    instName += spellTypeRefWithArgs(parg);
+                }
+                instName += ">";
+                ctx_.diagnostics().report(
+                    Severity::Error, ma.span.begin,
+                    taskFamilyBareParameterSlotMessage(
+                        instName, std::string(ms.name),
+                        std::string(formalParamName(ms, pi)), v));
+            }
+        }
+    }
     // per §28.14 (v0.338): a formation whose slot, bound to a callee parameter
     // other than `out` declared at a bare type parameter, is substituted with
     // a function type is a set-erasing position

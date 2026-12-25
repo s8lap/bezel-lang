@@ -7346,6 +7346,57 @@ void Resolver::resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref) {
                     if (!ga) continue;
                     ref.genericArgs.push_back(resolveType(*ga, scope));
                 }
+                // fix #11099 follow-up (§3.6 rule 2 / §14.1 *Instantiation and
+                // its site* / §36.6, v0.377): the QUALIFIED spelling is an
+                // instantiation site too, so the instantiation is RECORDED
+                // here — the same recording the BARE spelling makes at the end
+                // of this function, through the SAME recorder.
+                //
+                // §3.6 rule 2, verbatim: "A use of a generic type's parameter,
+                // in any member body, accessor, constructor, initializer or
+                // destructor the program declares for the type, is therefore a
+                // requirement of the constructed type, checked at every site
+                // that names it whether or not the program reaches that
+                // member". §2.2's rule ("a qualified name denotes the same
+                // entity as the bare name", §2.7 rule 2) makes `Lib.S<int>`
+                // and `S<int>` the SAME reference to the SAME constructed
+                // type — so the requirement is checked at both spellings, or
+                // at neither.
+                //
+                // BEFORE THIS, the qualified arm RETURNED here, so the
+                // instantiation was never recorded — and EVERY per-
+                // instantiation requirement that walks `instantiations_` was
+                // missed at a qualified spelling: §36.6's `Task`-family
+                // bare-parameter exclusion (the rule #11099 implements), the
+                // §36.7 owned-field check, the §14.4 owning-element check.
+                //
+                // MEASURED (fix #11099 follow-up): with `class S<T> { method
+                // Run(f: () -> T): T }` in the imported module `Lib`, the
+                // importer's `new Lib.S<Task<int>>()` was ADMITTED with no
+                // diagnostic at any severity, while the very same
+                // instantiation spelled BARE (`new S<Task<int>>()`, under
+                // `import Lib;`) and the very same class declared in the
+                // importing module were both REFUSED with §36.6's diagnostic.
+                // The member data was never the problem: the loader DOES
+                // carry the imported parameter's type (the parameter's
+                // `resolvedDeclType`, ModuleLoader.cpp's `convertParams`), and
+                // the imported type's own type parameters (its
+                // `genericParams`); the instantiation was simply not in the
+                // list the requirement passes walk.
+                //
+                // The recording is the SAME one the bare spelling makes, so
+                // the requirement passes see the same instantiation from both
+                // spellings and cannot disagree about it.
+                if (!t.genericArgs.empty() &&
+                    t.genericArgs.size() == tsymMod->genericParams.size()) {
+                    std::vector<const ast::Type*> argAsts;
+                    argAsts.reserve(t.genericArgs.size());
+                    for (const auto& ga : t.genericArgs)
+                        if (ga) argAsts.push_back(ga.get());
+                    recordGenericInstantiation(tsymMod, ref.genericArgs,
+                                               argAsts, /*siteType=*/&t,
+                                               /*siteKey=*/&t, t.span.begin);
+                }
                 return;
             }
         }
