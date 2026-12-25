@@ -17,7 +17,8 @@
 //       surface, and §28.2 forbids a class from declaring one), so no type
 //       name supplies it.
 //
-// THE CONTROLS (the admitting twins — they must stay admitted):
+// THE CONTROLS (the admitting twins — they must stay admitted; the LAST one is
+// not an admitting twin any more — it is now a refusal, see below):
 //   · a legal case READ (`E.Green;`, and the read of the constant named
 //     `Dispose` itself: `E.Dispose;`) — §26.5 rule 2 resolves a type name's
 //     chain against the type's enum constants;
@@ -25,7 +26,11 @@
 //     (`K.Real();`, `KA.Real();`);
 //   · `Dispose()` on a VALUE of a class — the generated instance member;
 //   · a STATIC interface member named `Dispose` — §11.8's static interface
-//     members DO resolve through a type name.
+//     members DO resolve through a type name (the member is FOUND); the CALL
+//     on the interface's own name is nevertheless a compile error (§11.8,
+//     v0.376: "calling a static member on the interface name
+//     (`INumber<int>.Zero()`) is a compile error — the interface declares no
+//     bodies to run"), so this control now pins THAT refusal (fix #11372).
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
@@ -364,9 +369,15 @@ BEZEL_TEST(enum_case_dispose_and_type_name_static_7934,
 }
 
 // CONTROL: a STATIC interface member named `Dispose` DOES resolve through the
-// interface's type name (§11.8) — only the instance member does not.
+// interface's type name (§11.8) — only the instance member does not. The
+// CALL is nevertheless a compile error: §11.8 (v0.376) — "calling a static
+// member on the interface name (`INumber<int>.Zero()`) is a compile error —
+// the interface declares no bodies to run" (fix #11372).
+//
+// The control keeps its point: the member is FOUND (the diagnostic is NOT
+// the "no member" one that `KA.Dispose()` gets), and the refusal is §11.8's.
 BEZEL_TEST(enum_case_dispose_and_type_name_static_7934,
-           static_interface_member_named_dispose_stays_admitted_spec_11_8) {
+           static_interface_member_named_dispose_is_refused_at_the_call_spec_11_8) {
     const std::string p = prog({
         "module M;",
         "public interface I",
@@ -378,7 +389,13 @@ BEZEL_TEST(enum_case_dispose_and_type_name_static_7934,
         kMainEnd,
         "end Program;",
     });
-    expectCompiles(p);
+    JitResult r = runAot(p);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "cannot call the static member `Dispose` on the interface `I`"));
+    // The member RESOLVES: the refusal is not the "no member" diagnostic.
+    BEZEL_EXPECT_FALSE(
+        diagnosticMessageContains(r, "no member `Dispose` on type `I`"));
 }
 
 // CONTROL: an unknown member through a type name keeps its own diagnostic

@@ -63761,6 +63761,84 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                     break;
                 }
             }
+            // fix #11372 (§11.8, v0.376): a STATIC INTERFACE member reached
+            // through the INTERFACE'S OWN NAME is a compile error — "calling
+            // a static member on the interface name (`INumber<int>.Zero()`) is
+            // a compile error — the interface declares no bodies to run".
+            //
+            // The interface's static member is a CONTRACT the conforming type
+            // must satisfy (§11.8): it names a member of the CONFORMING type,
+            // and the interface itself declares no body behind that name. So
+            // the call has nothing to run: MEASURED on the base r30-c1
+            // (`e06360f11`), `IP.Make()` over an interface with
+            // `static method Make(): owned Widget;` COMPILED — with only the
+            // codegen track's own "internal: lowerLocalDecl's initializer
+            // expression failed to lower to a value for this local's slot
+            // (degraded to a zero-initialized value)" note — and the program
+            // then died with SIGSEGV on the first field read (the local held a
+            // null pointer); the `int`-returning twin printed NOTHING and
+            // exited 0. The #11.8 rule exists to stop exactly that.
+            //
+            // The check is on the RECEIVER and on the member the access
+            // resolves to: the receiver is a type name (or a constructed
+            // generic head, `Box<int>.Foo()`) whose type is an INTERFACE, and
+            // the member it resolves to is STATIC. The interface's static
+            // member is a CONTRACT the conforming type must satisfy (§11.8):
+            // it names a member of the CONFORMING type, and the interface
+            // itself declares no body behind that name.
+            //
+            //   * `T.Member(...)` through a type parameter constrained by the
+            //     interface is NOT this shape — §11.8's "Dispatch through the
+            //     type parameter" makes it the conforming type's member, and
+            //     that arm never reaches here (a type parameter is not a type
+            //     NAME: `receiverIsTypeName` is false for it, and the
+            //     constructed-head flag needs written type arguments).
+            //   * A CONFORMING type's own static member (`Maker.Make()`, where
+            //     `Maker` declares the member with a body) is a CLASS's member
+            //     — the receiver's type is a class, so it stays admitted.
+            //   * A CLASS's inherited static (`Derived.Make()`) is a class's
+            //     member too, and a class that does not declare the static
+            //     member at all is the conformance rule's business (§11.8 /
+            //     §12.1), not this one's: the receiver's type is a class
+            //     either way, so the rule below does not reach it.
+            //
+            // The access is refused at the MEMBER ACCESS, so both spellings
+            // are covered by the one report: the CALL (`IP.Make()`) and the
+            // READ (§27.6's method reference, `var f := IP.Make;`), which are
+            // the same node.
+            //
+            // §11.8 (v0.376) also says a static interface member is
+            // ABSTRACT-ONLY ("no default bodies"), so the interface has no
+            // body to run in any case; and a static property or constant is
+            // deferred ("spell a constant as a nullary method: `Zero()`"), so
+            // the only static members an interface can declare are methods
+            // and operators. An OPERATOR is not reachable through a `.` name
+            // at all (`IP.+` does not parse), so the shape that reaches this
+            // check is a static METHOD.
+            {
+                MethodSymbol* resolved =
+                    anyStaticOverload ? staticOverload : ms;
+                // The RECEIVER's type is an interface: §11.8's rule is about
+                // "calling a static member on the INTERFACE NAME".
+                const bool receiverIsInterface =
+                    targetType &&
+                    targetType->kind == ast::TypeDeclKind::Interface;
+                if (receiverIsInterface && resolved &&
+                    methodIsStatic(resolved)) {
+                    const std::string iface = std::string(targetType->name);
+                    ctx_.diagnostics().report(
+                        Severity::Error, ma.span.begin,
+                        "cannot call the static member `" +
+                            std::string(ma.member) + "` on the interface `" +
+                            iface + "` (\xC2\xA7""11.8): an interface declares "
+                            "no bodies to run, so a static interface member is "
+                            "not reachable through the interface's name — "
+                            "call it on a type that conforms to `" + iface +
+                            "`, or through a type parameter constrained by the "
+                            "interface (`where T: " + iface + "`)");
+                    return;
+                }
+            }
             if (anyStaticOverload) {
                 // §26.5 rule 2 (v0.361) / §27.6: the type name reaches the
                 // type's STATIC members, so the member this access RESOLVES TO
