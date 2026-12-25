@@ -6891,7 +6891,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             llvm::Value* v = lowerExpr(*a.value);
             if (!v) return nullptr;
             if (ai < fnRt->funcParams.size() && fnRt->funcParams[ai].type)
-                v = wrapFunctionValueEnumerableArg(
+                v = wrapEnumerableArg(
                     v, resolveTypeParamRef(fnRt->funcParams[ai].type),
                     fnRt->funcParams[ai].modifier, a.value.get(),
                     ncOwnedWraps);
@@ -6951,7 +6951,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             prepareCallArgProducerRelease(/*ms=*/nullptr, fnRt, args, argExprs,
                                           /*wasRecordCallResultInitOutermost=*/
                                               false);
-        if (!diverged_) dischargeFunctionValueOwnedWraps(ncOwnedWraps);
+        if (!diverged_) dischargeOwnedArgWraps(ncOwnedWraps);
         std::vector<llvm::Type*> argTys;
         for (auto* v : args) argTys.push_back(v->getType());
         auto* fnTy = llvm::FunctionType::get(rTy, argTys, false);
@@ -16553,6 +16553,8 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
     // compound-assign paths reach the same setter through here too. Both
     // helpers are no-ops when `v` already IS the slot type, so the callers
     // that wrap first are unaffected.
+    bool valueWrapped = false;
+    v = wrapSetterValue(v, target, ps, valueExpr, /*mayKeep=*/true, &valueWrapped);
     v = coerceInitializerToSlot(v, valTy, isUnsignedTargetExpr(target));
     v = coerceToNullableSlot(valTy, v);
     // fix #2500 (§8.6/§23.3/§28.9, v0.236): virtual/interface-dispatch twin of
@@ -16794,7 +16796,7 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
     // fix #5209 (§23.3 + §28.3, v0.313): mirror #5119 — a fresh owned class
     // temporary served to a plain (non-`set(owned)`) virtual/interface setter
     // is an unbound owned temporary, disposed at the end of the full expression.
-    if (valueExpr && !propSetterMayTakeOwned(ps) &&
+    if (valueExpr && !valueWrapped && !propSetterMayTakeOwned(ps) &&
         isFreshOwnedClassProducer(valueExpr))
         emitDisposeAndReclaim(v);
     return true;
@@ -16863,10 +16865,12 @@ llvm::Value* Emitter::lowerNullSafeRecordEquality(const ast::BinaryExpr& bin,
 }
 
 
-void Emitter::fitUserOperatorArgs(
+unsigned Emitter::fitUserOperatorArgs(
         const sema::MethodSymbol* opm, std::vector<llvm::Value*>& args,
-        const std::vector<const sema::TypeRef*>& argTys, bool unwrap) {
-    if (!opm) return;
+        const std::vector<const sema::TypeRef*>& argTys, bool unwrap,
+        const std::vector<const ast::Expr*>& argExprs) {
+    unsigned wrapped = 0;
+    if (!opm) return wrapped;
     for (std::size_t i = 0; i < args.size() && i < argTys.size() &&
                             i < opm->params.size();
          ++i) {
@@ -16878,6 +16882,19 @@ void Emitter::fitUserOperatorArgs(
         const sema::TypeRef* t = argTys[i];
         llvm::Value* v = args[i];
         if (!pt || !t || !v) continue;
+        // fix #11458 (§25.1, §29.11, v0.377): an operand is an argument.
+        if (i < argExprs.size() && argExprs[i]) {
+            bool minted = false;
+            std::vector<llvm::AllocaInst*> owned;
+            args[i] = v = wrapEnumerableArg(
+                v, types_->substitute(pt, genericSubstSemaTy_), ps->modifier,
+                argExprs[i], owned, &minted);
+            dischargeOwnedArgWraps(owned);
+            if (minted) {
+                wrapped |= 1u << i;
+                continue;
+            }
+        }
         if (!pt->nullable) {
             // §7.11 / §7.4: the narrowed-non-null operand's carrier, unwrapped
             // exactly as #6758 does for the binary form.
@@ -16904,6 +16921,7 @@ void Emitter::fitUserOperatorArgs(
         args[i] = coerceReturnToNullableValue(
             v, pt, typeRefIsUnsigned(resolveTypeParamRef(t)));
     }
+    return wrapped;
 }
 
 // §6.2 (v0.344) mixed int/floating operator + §5.1 (v0.344) implicit
@@ -17225,10 +17243,10 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // (`p + new Pt(4, 4)` against `operator +(a: Pt?, b: Pt?)`) is
             // wrapped to the `{i8, T}` carrier the formal takes. The unwrap
             // half already ran in the #6758 block above.
-            fitUserOperatorArgs(
+            const unsigned wrappedOperands = fitUserOperatorArgs(
                 opm, args,
                 {ctx_.exprType(*bin.left), ctx_.exprType(*bin.right)},
-                /*unwrap=*/false);
+                /*unwrap=*/false, {bin.left.get(), bin.right.get()});
             llvm::Value* res =
                 emitMethodCall(opm, args, /*baseQualified=*/false);
             genericSubst_ = std::move(savedOpSubst);
@@ -17308,9 +17326,12 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 return m == "owned" || m == "out owned";
             };
             if (res) {
-                if (!paramConsumes(0) && isOwnedTempOperand(bin.left.get()))
+                // A wrapped operand is released with its wrapper.
+                if (!(wrappedOperands & 1) && !paramConsumes(0) &&
+                    isOwnedTempOperand(bin.left.get()))
                     emitDisposeAndReclaim(ol);
-                if (!paramConsumes(1) && isOwnedTempOperand(bin.right.get()))
+                if (!(wrappedOperands & 2) && !paramConsumes(1) &&
+                    isOwnedTempOperand(bin.right.get()))
                     emitDisposeAndReclaim(orr);
             }
             return res;

@@ -481,7 +481,8 @@ llvm::Value* Emitter::emitCompoundOpTyped(const std::string& op, llvm::Value* l,
                                           const sema::TypeRef* rightTy, bool fp,
                                           bool uns, bool charTarget,
                                           bool rUns,
-                                          const sema::Symbol* recorded) {
+                                          const sema::Symbol* recorded,
+                                          const ast::Expr* rightExpr) {
     // fix #3924 (§6.6/§7.11/§17.6, v0.288): every accessor-mediated compound
     // assignment (block-form property, virtual/interface property, imported
     // indexer) funnels through this ONE function, but each caller lowers `r`
@@ -508,7 +509,8 @@ llvm::Value* Emitter::emitCompoundOpTyped(const std::string& op, llvm::Value* l,
         std::vector<llvm::Value*> args{l, r};
         // fix #6831 (§6.6, §7.11, §7.4, v0.340): a §7.4-narrowed nullable
         // record operand reaches a non-nullable formal as its payload.
-        fitUserOperatorArgs(om, args, {leftTy, rightTy}, /*unwrap=*/true);
+        fitUserOperatorArgs(om, args, {leftTy, rightTy}, /*unwrap=*/true,
+                            {nullptr, rightExpr});
         return emitMethodCall(om, args, /*baseQualified=*/false);
     }
     r = unwrapNarrowedNullableOperand(r, rightTy);

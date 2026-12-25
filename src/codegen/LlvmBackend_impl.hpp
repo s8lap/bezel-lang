@@ -7612,7 +7612,9 @@ private:
                                      // fix #6656: sema's recorded winner for
                                      // the compound statement, when the caller
                                      // has one (see findCompoundOperatorOverload).
-                                     const sema::Symbol* recorded = nullptr);
+                                     const sema::Symbol* recorded = nullptr,
+                                     // The right operand (#11458).
+                                     const ast::Expr* rightExpr = nullptr);
 
     // The payload type of a nullable value's {i8 hasValue; T} struct when it
     // is an integer, floating-point or decimal scalar; otherwise null (§7.2,
@@ -8788,6 +8790,12 @@ private:
     // fix #5209: true when a property's setter is `set(owned)` (local decl or
     // imported wire bit); a null symbol is conservatively "yes".
     bool propSetterMayTakeOwned(const sema::PropertySymbol* ps) const;
+    // fix #11458 (§29.11): `wrapEnumerableArg` for a setter's `value`.
+    // `mayKeep`: the accessor may store the view.
+    llvm::Value* wrapSetterValue(llvm::Value* v, const ast::Expr& target,
+                                 const sema::Symbol* prop,
+                                 const ast::Expr* valueExpr, bool mayKeep,
+                                 bool* minted = nullptr);
 
     // §22.9: run a block-form property setter for `obj.P := value`. Binds
     // `value` (anchored on the PropertyDecl in sema) to a slot, sets `this`
@@ -12025,30 +12033,53 @@ private:
                                             // true; every other site keeps the drain.
                                             bool lazyArgDeferred = false);
 
-    // fix #9860 (§29.11, §27.7, §28.3, v0.360): the FUNCTION-VALUE invoke
-    // paths' twin of the argument wrap `buildOrderedArgs` (local callee) and
-    // the imported-callee arm of `lowerCallDispatch` perform at a pure
-    // `IEnumerable<T>`-family formal. A function value's body is an ordinary
-    // method or lambda body, so it reads such a parameter as the §29.11
-    // vtable-backed enumerable exactly as a direct callee does — the call
-    // through the function value must hand it the same wrapper, not the raw
-    // user-class instance / collection / lazy node. `formalTy` is the function
-    // type's formal, already resolved through the generic substitution, and
-    // `formalMod` its modifier. A minted wrapper is a caller temporary
-    // disposed at scope end (a borrowed formal), or, at an `owned` formal,
-    // transferred to the callee: its entry is then unwind-only and its slot is
-    // appended to `ownedWrapSlots`, which the caller discharges (the entries
-    // erased) once every argument is evaluated, as `argTempSlots` is. Returns
-    // the value to pass.
-    llvm::Value* wrapFunctionValueEnumerableArg(
+    // §29.11, §28.3 (#5308, #9860, #11458): the conversion of an argument to a
+    // pure `IEnumerable<T>`-family formal, asked by every path that hands an
+    // argument to a callee. The callee reads the parameter through a vtable; an
+    // array, a collection, a lazy query or a user class is handed over in a
+    // wrapper that has one. `formalTy` is the formal at the call's
+    // instantiation, `formalMod` its modifier. The wrapper is a temporary of
+    // the caller, disposed at the end of `scope` (default: the innermost). An
+    // `owned` formal takes it: its entry is then unwind-only and its slot is
+    // appended to `ownedWrapSlots`, which the caller discharges once every
+    // argument is evaluated. `minted` tells whether the value returned is a
+    // wrapper, which then also owns a fresh source: the caller registers no
+    // second disposal for that source. Null stays null (§5.1).
+    llvm::Value* wrapEnumerableArg(
         llvm::Value* v, const sema::TypeRef* formalTy,
         std::string_view formalMod, const ast::Expr* argExpr,
-        std::vector<llvm::AllocaInst*>& ownedWrapSlots);
-    // fix #9860: erase the unwind-only entries `wrapFunctionValueEnumerableArg`
-    // registered at `owned` formals, now that the call is about to run (§28.3
-    // *Unbound owned temporaries*: a temporary that transferred into an
-    // `owned` parameter is not disposed by the caller).
-    void dischargeFunctionValueOwnedWraps(
+        std::vector<llvm::AllocaInst*>& ownedWrapSlots,
+        bool* minted = nullptr, std::vector<Disposal>* scope = nullptr);
+    // `wrapEnumerableArg` for argument `pi` of a constructor chain call:
+    // `base(...)`, `this(...)` and the arguments of an inheritance clause
+    // (§12.8, §22.10). `subst` binds the target's type parameters. The object
+    // under construction outlives the chain call, so a wrapper that the target
+    // may store gets no disposal here: it leaks, where disposing it would leave
+    // the object with a dangling reference.
+    llvm::Value* wrapChainEnumerableArg(
+        llvm::Value* v, const sema::ConstructorSymbol& target, std::size_t pi,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>& subst,
+        const ast::Expr* argExpr,
+        std::vector<llvm::AllocaInst*>& ownedWrapSlots, bool& minted,
+        std::vector<Disposal>& scope);
+    // §14.1 (#4813, #10153, #11436): what the callee's type parameters stand for
+    // at `call`, the method's own and its declaring type's, resolved in the
+    // caller's scope. For the argument conversions that need the formal's type
+    // before the callee's substitution is installed; empty when the call has
+    // no such argument, and a parameter that cannot be resolved is left out.
+    std::unordered_map<std::string_view, const sema::TypeRef*>
+    calleeFormalBindings(const ast::CallExpr& call, sema::MethodSymbol* ms);
+    // The part of it that the receiver decides: what the type parameters of
+    // `owner` stand for when a member of it is reached through `recv` (null:
+    // no receiver is written). `readAt`: the bound at which a member of a
+    // type-parameter receiver is read (§14.2), if any.
+    std::unordered_map<std::string_view, const sema::TypeRef*>
+    receiverFormalBindings(const ast::Expr* recv, const sema::TypeSymbol* owner,
+                           const sema::TypeRef* readAt = nullptr);
+    // Erase the unwind-only entries `wrapEnumerableArg` registered at `owned`
+    // formals, now that the call is about to run (§28.3 *Unbound owned
+    // temporaries*).
+    void dischargeOwnedArgWraps(
         const std::vector<llvm::AllocaInst*>& ownedWrapSlots);
 
     // fix #2779 / §29.2 / §29.11 / §23.3 / §28.3 K3 / §28.9 (v0.240): an
@@ -24153,10 +24184,12 @@ private:
     // (when `unwrap`); a bare operand reaching a nullable-value formal
     // (`T` → `T?`, §5.1) is wrapped. Run after the operator's generic
     // substitution is installed, so a generic formal lowers specialized.
-    void fitUserOperatorArgs(const sema::MethodSymbol* opm,
-                             std::vector<llvm::Value*>& args,
-                             const std::vector<const sema::TypeRef*>& argTys,
-                             bool unwrap);
+    // `argExprs`: the operand expressions, for `wrapEnumerableArg`; bit `i` of
+    // the result is set when operand `i` was wrapped.
+    unsigned fitUserOperatorArgs(
+        const sema::MethodSymbol* opm, std::vector<llvm::Value*>& args,
+        const std::vector<const sema::TypeRef*>& argTys, bool unwrap,
+        const std::vector<const ast::Expr*>& argExprs = {});
     // §8.4 (#848): null-safe `=`/`<>` for a record overloading `operator =`/`<>`
     // when an operand is nullable (`T?`) or the `null` literal.
     llvm::Value* lowerNullSafeRecordEquality(const ast::BinaryExpr& bin,

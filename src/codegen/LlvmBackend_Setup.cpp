@@ -11585,6 +11585,27 @@ void Emitter::emitBuiltinExceptionBaseArgs(
         }
 }
 
+// fix #11458 (§12.8, §22.10, §29.11, v0.377): see the declaration.
+llvm::Value* Emitter::wrapChainEnumerableArg(
+        llvm::Value* v, const sema::ConstructorSymbol& target, std::size_t pi,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>& subst,
+        const ast::Expr* argExpr,
+        std::vector<llvm::AllocaInst*>& ownedWrapSlots, bool& minted,
+        std::vector<Disposal>& scope) {
+    auto* ps = dynamic_cast<sema::ParameterSymbol*>(target.params[pi]);
+    if (!ps) return v;
+    const ast::ConstructorDecl* cd = localCtorDeclOf(target);
+    const bool keptByObject =
+        ps->modifier != "owned" && !(cd && isCalleeParamNonEscaping(cd, pi)) &&
+        !isFreshOwnedClassArgProducer(argExpr,
+                                      /*transferredOwnedSlotNulled=*/false,
+                                      /*argWrapperMinted=*/false);
+    std::vector<Disposal> kept;  // no disposal
+    return wrapEnumerableArg(v, types_->substitute(paramTypeOf(ps), subst),
+                             ps->modifier, argExpr, ownedWrapSlots, &minted,
+                             keptByObject ? &kept : &scope);
+}
+
 void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                    sema::ConstructorSymbol* cs) {
     // The chain call is no full expression of the body.
@@ -11835,6 +11856,8 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
     // immediately after the loop so the #617 block below still sees exactly the
     // `genericSubst_`/`genericSubstSemaTy_` it did before.
     auto savedSemaForChainArgs = genericSubstSemaTy_;
+    // fix #11436 (§14.1): the target's type parameters at this chain call.
+    std::unordered_map<std::string_view, const sema::TypeRef*> chainFormalSema;
     if (!isThis && targetCls != cs->parent && !targetCls->genericParams.empty()) {
         sema::TypeRef synthDerived;
         synthDerived.kind = sema::TypeRef::Kind::Named;
@@ -11842,8 +11865,10 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
         std::unordered_map<std::string_view, llvm::Type*> chainSubst;
         std::unordered_map<std::string_view, const sema::TypeRef*> chainSema;
         if (computeAncestorGenericSubst(&synthDerived, targetCls, chainSubst,
-                                        chainSema))
+                                        chainSema)) {
             carryCalleeUnitSubst(chainSema);
+            chainFormalSema = chainSema;
+        }
     }
     // fix #3791 (§22.5 / §22.8 step 1 / §12.8, v0.286): §22.5 NAMED-argument
     // BINDING at the chain-call site. §22.5: "naming an argument changes which
@@ -12298,9 +12323,18 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
         // is registered — and, exactly as `buildOrderedArgs` does, that
         // transient is ERASED just before the call, so the callee's own
         // disposal is the single one (dispose-exactly-once).
+        // fix #11458 (§29.11, v0.377): as at a direct construction.
+        bool argWrapperMinted = false;
+        if (a.value && !isByRefMod(a.modifier))
+            v = wrapChainEnumerableArg(
+                v, *target, static_cast<std::size_t>(pi), chainFormalSema,
+                a.value.get(), chainOwnedArgSlots, argWrapperMinted,
+                chainOutsideScopes ? pendingChainOutDisposals_
+                                   : disposeStack_.back());
+        if (argWrapperMinted) chainOwnedArgSlotsOnPending = chainOutsideScopes;
         if (isFreshOwnedClassArgProducer(a.value.get(),
                                          /*transferredOwnedSlotNulled=*/false,
-                                         /*argWrapperMinted=*/false)) {
+                                         argWrapperMinted)) {
             // The chain target's formal modifier, at the BOUND position (§22.5).
             std::string_view boundMod;
             if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(
@@ -13809,6 +13843,23 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                     // not be a trailing run.
                     std::vector<llvm::Value*> byFormal(
                         sema::formalParamCount(*bce.cs), nullptr);
+                    // fix #11458, #11436 (§12.8, §29.11, §14.1, v0.377): as
+                    // at a `base(...)` call. Without an enclosing scope the
+                    // wrappers are released after the call.
+                    std::vector<Disposal> clauseWraps;
+                    std::vector<llvm::AllocaInst*> ownedClauseWraps;
+                    std::unordered_map<std::string_view, llvm::Type*> unusedTys;
+                    std::unordered_map<std::string_view, const sema::TypeRef*>
+                        clauseSubst;
+                    if (!b->genericParams.empty()) {
+                        sema::TypeRef derived;
+                        derived.kind = sema::TypeRef::Kind::Named;
+                        derived.declaration =
+                            const_cast<sema::TypeSymbol*>(cls);
+                        if (!computeAncestorGenericSubst(&derived, b, unusedTys,
+                                                         clauseSubst))
+                            clauseSubst.clear();
+                    }
                     for (std::size_t i = 0; i < clsBaseArgs->size(); ++i) {
                         const auto& a = (*clsBaseArgs)[i];
                         if (!a.value) { ok = false; break; }
@@ -13841,7 +13892,13 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                         v = coerceNumericToType(
                             v, bce.fn->getFunctionType()->getParamType(fi + 1),
                             /*srcUnsigned=*/false);
-                        if (fi < byFormal.size()) byFormal[fi] = v;
+                        bool minted = false;
+                        if (fi < byFormal.size())
+                            byFormal[fi] = wrapChainEnumerableArg(
+                                v, *bce.cs, fi, clauseSubst, a.value.get(),
+                                ownedClauseWraps, minted,
+                                disposeStack_.empty() ? clauseWraps
+                                                      : disposeStack_.back());
                     }
                     // fix #3777 (§22.5 / §22.8 step 1 / §22.10, v0.286): the
                     // §22.10 inheritance-clause face of the chain-call fill.
@@ -13983,8 +14040,11 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                                 b, obj, bcArgVals, bce.cs,
                                 /*ctorArgsByRefAbi=*/false);
                         }
+                        dischargeOwnedArgWraps(ownedClauseWraps);
                         builder_.CreateCall(bce.fn, args);
                         unwindTarget_ = savedBCUnwind;
+                        if (!diverged_ && !clauseWraps.empty())
+                            emitDisposals(clauseWraps, /*isUnwind=*/false);
                         if (!diverged_) {
                             for (llvm::Value* cl : baseClauseClosureArgs)
                                 if (!protoUniformFn()) refs_->emitClosureRelease(cl);

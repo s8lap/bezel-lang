@@ -4344,7 +4344,15 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
             expectedFunctionType_ = exp;
         llvm::Value* v = lowerExpr(*ix.indices[k].value);
         expectedFunctionType_ = savedExpected;
-        return v;
+        // fix #11458 (§23.4, §29.11, v0.377): an index is an argument.
+        std::vector<llvm::AllocaInst*> noOwned;
+        return wrapEnumerableArg(
+            v,
+            types_->substitute(
+                indexerParamType(ctx_, ps, k),
+                receiverFormalBindings(ix.target.get(), ps->parent)),
+            "",
+            ix.indices[k].value.get(), noOwned);
     };
     // fix #3231 (§12.3 / §23.4 / §2.8.2, v0.252): `base[i]` on an IMPORTED
     // VIRTUAL base indexer now ROUTES through the OWNER's direct entry —
@@ -5343,8 +5351,12 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     if (!ps) return false;
     // The value is converted to the indexer's type by its own signedness
     // (§5.1). The arms below only fit the result to the setter's parameter.
-    if (valueExpr)
+    if (valueExpr) {
         val = convertToDeclaredType(val, ctx_.exprType(ix), valueExpr);
+        val = wrapSetterValue(val, ix, ps, valueExpr,
+                              /*mayKeep=*/propSetSlot_.count(ps) != 0 ||
+                                  recvDecl->kind == ast::TypeDeclKind::Interface);
+    }
     // fix #9264 (§5.1 / §23.4 / §27.3, v0.359): the SETTER twin of
     // lowerIndexerGet's `lowerIndexArg` — the METHOD path's own adapter
     // (`buildOrderedArgs`) applied to the INDEX path. See
@@ -5356,7 +5368,15 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
             expectedFunctionType_ = exp;
         llvm::Value* v = lowerExpr(*ix.indices[k].value);
         expectedFunctionType_ = savedExpected;
-        return v;
+        // fix #11458 (§23.4, §29.11, v0.377): an index is an argument.
+        std::vector<llvm::AllocaInst*> noOwned;
+        return wrapEnumerableArg(
+            v,
+            types_->substitute(
+                indexerParamType(ctx_, ps, k),
+                receiverFormalBindings(ix.target.get(), ps->parent)),
+            "",
+            ix.indices[k].value.get(), noOwned);
     };
     // fix #3231 (§12.3 / §23.4 / §2.8.2, v0.252): the `base[i] := v`
     // half of the widening. §12.3 bypasses virtual dispatch and writes
@@ -6237,7 +6257,15 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             expectedFunctionType_ = exp;
         llvm::Value* v = lowerExpr(*ix->indices[k].value);
         expectedFunctionType_ = savedExpected;
-        return v;
+        // fix #11458 (§23.4, §29.11, v0.377): an index is an argument.
+        std::vector<llvm::AllocaInst*> noOwned;
+        return wrapEnumerableArg(
+            v,
+            types_->substitute(
+                indexerParamType(ctx_, ps, k),
+                receiverFormalBindings(ix->target.get(), ps->parent)),
+            "",
+            ix->indices[k].value.get(), noOwned);
     };
     // fix #3231 (§12.3 / §23.4 / §2.8.2, v0.252): the COMPOUND half of
     // the indexer widening. `base[i] OP= v` (§12.3 bypasses virtual
@@ -6296,7 +6324,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             binOp, cur, rhs, opLeftTy, opRightTy,
             cur->getType()->isFloatingPointTy(),
             isUnsignedTargetExpr(targetExpr),
-            isCharTargetExpr(targetExpr), rhsUnsigned, recorded);
+            isCharTargetExpr(targetExpr), rhsUnsigned, recorded, valueExpr);
         if (!newVal) return false;
         dropGetterStringRef(cur, newVal);  // fix #10459
         auto* setFnTy = setFn->getFunctionType();
@@ -6459,7 +6487,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             cur->getType()->isFloatingPointTy(),
             isUnsignedTargetExpr(targetExpr),
             isCharTargetExpr(targetExpr),      // §6.6/§5.2 #1961
-            rhsUnsigned, recorded);                      // §6.2 #2140 rUns
+            rhsUnsigned, recorded, valueExpr);           // §6.2 #2140 rUns
         if (!newVal) return false;
         dropGetterStringRef(cur, newVal);  // fix #10459
 
@@ -6590,7 +6618,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             cur->getType()->isFloatingPointTy(),
             isUnsignedTargetExpr(targetExpr),
             isCharTargetExpr(targetExpr),      // §6.6/§5.2 #1961
-            rhsUnsigned, recorded);                      // §6.2 #2140 rUns
+            rhsUnsigned, recorded, valueExpr);           // §6.2 #2140 rUns
     };
 
     // Shared by both branches: discharge the +1 references the desugaring
@@ -7341,7 +7369,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         cur->getType()->isFloatingPointTy(),
         isUnsignedTargetExpr(targetExpr),
         isCharTargetExpr(targetExpr),      // §6.6/§5.2 #1961
-        rhsUnsigned, recorded);                      // §6.2 #2140 rUns
+        rhsUnsigned, recorded, valueExpr);           // §6.2 #2140 rUns
     if (!newVal) return false;
     dropGetterStringRef(cur, newVal);  // fix #10459
 
@@ -7614,7 +7642,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
                 // payload (the #6758 unwrap of the binary form).
                 fitUserOperatorArgs(opMethod, args,
                                     {valTy, ctx_.exprType(*as.value)},
-                                    /*unwrap=*/true);
+                                    /*unwrap=*/true, {nullptr, as.value.get()});
                 llvm::Value* res =
                     emitMethodCall(opMethod, args, /*baseQualified=*/false);
                 if (!res) return false;
@@ -7801,7 +7829,7 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             // fix #6831 (§6.6, §7.11, §7.4, v0.340): see the dict branch.
             fitUserOperatorArgs(opMethod, args,
                                 {elemTyRef, ctx_.exprType(*as.value)},
-                                /*unwrap=*/true);
+                                /*unwrap=*/true, {nullptr, as.value.get()});
             newVal = emitMethodCall(opMethod, args, /*baseQualified=*/false);
             if (!newVal) return false;
         }
@@ -11797,6 +11825,30 @@ const ast::PropertyAccessor* Emitter::computedSetterOf(const ast::Expr& target) 
 }
 
 
+// fix #11458 (§23.3, §23.4, §29.11, v0.377): `value` is the setter's argument.
+// A setter that may keep the view (an auto-property, or a dispatched accessor,
+// whose body is not known here) gets one with no disposal: the 32-byte wrapper
+// leaks, as it does at a field assignment, where disposing it would leave the
+// property dangling. A fresh source belongs to its wrapper, so that one is
+// disposed (§37.6, the unbound owned temporary).
+llvm::Value* Emitter::wrapSetterValue(llvm::Value* v, const ast::Expr& target,
+                                      const sema::Symbol* prop,
+                                      const ast::Expr* valueExpr, bool mayKeep,
+                                      bool* minted) {
+    auto* ps = dynamic_cast<const sema::PropertySymbol*>(prop);
+    if (!ps || !valueExpr) return v;
+    const bool owned = propSetterMayTakeOwned(ps);
+    std::vector<Disposal> kept;
+    std::vector<llvm::AllocaInst*> ownedWraps;
+    v = wrapEnumerableArg(
+        v, types_->substitute(ctx_.exprType(target), genericSubstSemaTy_),
+        owned ? "owned" : "", valueExpr, ownedWraps, minted,
+        mayKeep && !owned && !isFreshOwnedClassProducer(valueExpr) ? &kept
+                                                                   : nullptr);
+    dischargeOwnedArgWraps(ownedWraps);
+    return v;
+}
+
 bool Emitter::propSetterMayTakeOwned(const sema::PropertySymbol* ps) const {
     // fix #5209 (§23.3, v0.313): the symbol-side bit is set for a local
     // property from its accessor list and for an imported one from the
@@ -12005,8 +12057,12 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     if (!setter || !v) return false;
     // §5.1: the setter's body is inlined, and reads `value` at the type declared
     // for the property.
-    if (valueExpr)
+    bool valueWrapped = false;
+    if (valueExpr) {
         v = convertToDeclaredType(v, ctx_.exprType(target), valueExpr);
+        v = wrapSetterValue(v, target, ctx_.exprSymbol(target), valueExpr,
+                            /*mayKeep=*/false, &valueWrapped);
+    }
     auto* ps = dynamic_cast<sema::PropertySymbol*>(ctx_.exprSymbol(target));
     auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl);
     // fix #2568 (§23.3/§28.9/§4.6, v0.236): the LOCAL non-virtual computed-
@@ -12077,7 +12133,7 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     // §28.3 borrowed-field store rule's recorded trust residual (K4.3/K4.1),
     // the same posture as the borrowing-collection store (#1881).
     auto emitUnboundOwnedTempDispose = [&] {
-        if (setter->setterParamMod != "owned" && valueExpr &&
+        if (setter->setterParamMod != "owned" && valueExpr && !valueWrapped &&
             isFreshOwnedClassProducer(valueExpr))
             emitDisposeAndReclaim(v);
     };
@@ -12574,6 +12630,10 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
     // The signedness is the value's own, not the property's (§5.1). A write-back
     // passes no expression and arrives in the slot type.
     if (valueExpr) v = convertToDeclaredType(v, ctx_.exprType(target), valueExpr);
+    bool valueWrapped = false;
+    v = wrapSetterValue(v, target, ps, valueExpr,
+                        sema::isAutoPropertyStorageSymbol(ps, ctx_),
+                        &valueWrapped);
     v = coerceInitializerToSlot(v, valTy, isUnsignedTargetExpr(target));
     v = coerceToNullableSlot(valTy, v);
     // fix #2500 (§8.6/§23.3/§28.9, v0.236): for an Object/interface property
@@ -12656,7 +12716,7 @@ bool Emitter::lowerImportedPropertySetValue(const ast::Expr& target,
     // fix #5209 (§23.3 + §28.3, v0.313): mirror #5119 — a fresh owned class
     // temporary served to a plain (non-`set(owned)`) imported setter is an
     // unbound owned temporary, disposed at the end of the full expression.
-    if (valueExpr && !propSetterMayTakeOwned(ps) &&
+    if (valueExpr && !valueWrapped && !propSetterMayTakeOwned(ps) &&
         isFreshOwnedClassProducer(valueExpr))
         emitDisposeAndReclaim(v);
     return true;
@@ -12716,6 +12776,8 @@ bool Emitter::lowerImportedPropertySet(const ast::Expr& target,
         llvm::Value* recv = currentThis_;
         if (!recv) return false;
         v = convertToDeclaredType(v, ctx_.exprType(target), &value);
+        v = wrapSetterValue(v, target, ps, &value,
+                            sema::isAutoPropertyStorageSymbol(ps, ctx_));
         v = boxForTarget(v, ctx_.exprType(target), &value);
         builder_.CreateCall(fn->getFunctionType(), fn, {recv, v});
         emitPendingCheck();
@@ -12891,7 +12953,8 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
         llvm::Value* newVal = emitCompoundOpTyped(
             binOp, cur, rhs, opLeftTy, opRightTy,
             cur->getType()->isFloatingPointTy(),
-            isUnsignedTargetExpr(*ma), isCharTargetExpr(*ma), rhsUnsigned, recorded);
+            isUnsignedTargetExpr(*ma), isCharTargetExpr(*ma), rhsUnsigned, recorded,
+            valueExpr);
         if (!newVal) return false;
         // Write the OWNER's slot with the new value.
         auto* setFnTy = setFn->getFunctionType();
@@ -13092,7 +13155,8 @@ bool Emitter::lowerImportedPropertyCompoundCore(const ast::Expr& targetExpr,
         cur->getType()->isFloatingPointTy(),
         isUnsignedTargetExpr(targetExpr),
         isCharTargetExpr(targetExpr),                     // §6.6/§5.2 #1961
-        valueExpr && isUnsignedTargetExpr(*valueExpr), recorded);   // §6.2 #2140
+        valueExpr && isUnsignedTargetExpr(*valueExpr), recorded,    // §6.2 #2140
+        valueExpr);
     if (!res) return false;
 
     // --- then the store. ---
@@ -13153,7 +13217,8 @@ bool Emitter::lowerPropertyCompound(const ast::AssignmentStmt& as) {
         cur->getType()->isFloatingPointTy(),
         isUnsignedTargetExpr(*as.target),
         isCharTargetExpr(*as.target),      // §6.6/§5.2 #1961
-        isUnsignedTargetExpr(*as.value), ctx_.stmtOperatorSymbol(as));  // §6.2 #2140 rUns
+        isUnsignedTargetExpr(*as.value), ctx_.stmtOperatorSymbol(as),  // §6.2 #2140 rUns
+        as.value.get());
     // fix #2576 (§23.3/§28.9/§4.6, v0.236): the COMPOUND-PROPERTY twin of
     // lowerIndexerCompound's #2567 fix (this file, line ~2531-2542), mirrored
     // EXACTLY. `lowerPropertyCompound` desugars `s.Name OP= rhs` to
@@ -14206,8 +14271,35 @@ llvm::Value* Emitter::wrapAsIEnumerableForTarget(
     // could detect, cross-module imported could not — #2633's asymmetry).
     if (actualTy && actualTy->kind == sema::TypeRef::Kind::Named &&
         actualTy->declaration) {
+        // `a!` and `a as C` are `a` (§17.8, §17.4), and the arms of a
+        // conditional or `??` have one ownership (§28.3, v0.377): ask the
+        // operand, or an arm that is not the literal null (narrow #9905).
+        const ast::Expr* ownerExpr = srcExpr;
+        for (;;) {
+            const ast::Expr* a = nullptr;
+            const ast::Expr* b = nullptr;
+            if (auto* p = dynamic_cast<const ast::PostfixBangExpr*>(ownerExpr))
+                a = p->operand.get();
+            else if (auto* t =
+                         dynamic_cast<const ast::TypeTestExpr*>(ownerExpr);
+                     t && t->op == "as")
+                a = t->operand.get();
+            else if (auto* c =
+                         dynamic_cast<const ast::ConditionalExpr*>(ownerExpr)) {
+                a = c->thenValue.get();
+                b = c->elseValue.get();
+            } else if (auto* q =
+                           dynamic_cast<const ast::BinaryExpr*>(ownerExpr);
+                       q && q->op == "??") {
+                a = q->left.get();
+                b = q->right.get();
+            }
+            if (b && dynamic_cast<const ast::NullLiteralExpr*>(a)) a = b;
+            if (!a) break;
+            ownerExpr = a;
+        }
         bool srcIsNamedOwner = false;
-        if (sema::Symbol* sym = ctx_.exprSymbol(*srcExpr)) {
+        if (sema::Symbol* sym = ctx_.exprSymbol(*ownerExpr)) {
             if (dynamic_cast<sema::LocalSymbol*>(sym) != nullptr ||
                 dynamic_cast<sema::ParameterSymbol*>(sym) != nullptr ||
                 dynamic_cast<sema::FieldSymbol*>(sym) != nullptr) {
@@ -22093,193 +22185,16 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
                     pendingArgBoxReleases_.back().pinSlots.push_back(pin);
             }
             lastBoxMint_ = savedBoxMint;
-            // §29.2 (#437/#1067/#1068/#552): when an Array<T> / (Owned)LinkedList
-            // / user class is passed to a formal `IEnumerable<T>` parameter, wrap
-            // it in the vtable-backed enumerator so the callee's vtable dispatch
-            // does not misread a raw bz_array_t* / class instance (SIGSEGV). The
-            // wrapper SHARES the source (borrowed), so an owning collection still
-            // disposes its elements once at its own binder's scope end. Only the
-            // pure `IEnumerable<T>` is wrapped — richer interfaces keep the
-            // array-backed protocol. Shared with the local-decl init and the
-            // method-RETURN coercion (#1310).
-            //
-            // #1923 / stdlib §5 / §29.11 / §28.3: a lazy LINQ pipeline
-            // (Select/Where/… → a bz_lazy_t* sentinel, isLazyEnumerableType)
-            // passed as a pure `IEnumerable<T>` ARGUMENT — the sibling of #1911
-            // (local) and the #1916 RETURN half. The lazy vtable has only 4 slots
-            // (td/Dispose/MoveNext/Current, Current-by-pointer); the callee's
-            // for-in over the `IEnumerable<T>` param drives the §29.11 vtable and
-            // reads slot 4 (GetEnumerator) out of bounds → a garbage
-            // function-pointer call → SIGSEGV. So drain the pipeline once into a
-            // fresh owned Array<T> and wrap it in the OWNING vtable-backed
-            // enumerator (wrapAsIEnumerableForTarget with ownLazyPipeline=true).
-            //
-            // DISPOSAL CONTRACT (why this differs from the RETURN half, #1916): a
-            // callee `IEnumerable<T>` parameter is BORROWED — the callee's for-in
-            // takes the no-dispose sourceIsNamedLocal path and never disposes it,
-            // and borrow-checking (§28.3) forbids the callee from retaining it
-            // past the call. So the owning enumerator is a CALLER temporary the
-            // CALLER must dispose exactly once, after the call, on BOTH the
-            // normal-return and the exception-unwind edges — else the drained
-            // array leaks. Register it as a scope-end iterEnumDispose (the same
-            // slot-1 Dispose the local-decl #1911 source uses via
-            // registerIterableSourceDisposal): its slot-1 Dispose frees the
-            // drained array AND the enumerator frame, null-guarded, once. It is
-            // NOT unwindOnly and NOT in argTempSlots, so the pre-call discharge
-            // leaves it intact and it fires at scope end on the normal edge; a
-            // LATER argument (or the callee) that throws unwinds through this
-            // scope and fires it on the exception edge. Either way: exactly once,
-            // no double-free (the callee never disposes a borrowed arg), no leak.
-            // Mirrors the #1019 borrow-parameter `new T(...)` arg-temporary
-            // disposal already registered below.
-            bool lazyArgWrapped =
-                formalTy &&
-                formalTy->kind == sema::TypeRef::Kind::Named &&
-                !formalTy->declaration && formalTy->astNode &&
-                formalTy->astNode->name &&
-                !formalTy->astNode->name->parts.empty() &&
-                formalTy->headName() == "IEnumerable" &&
-                isLazyEnumerableType(ctx_.exprType(*a.value));
-            // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360): an ordered
-            // query passed at an `IOrderedEnumerable<T>` formal crossed the
-            // boundary as the RAW lazy node, and the callee — which holds such a
-            // value as a vtable-backed enumerable — dispatched through a vtable
-            // slot the lazy node does not have (SIGSEGV at pc 0x2). It takes the
-            // same owning drain a named `IOrderedEnumerable<T>` local takes
-            // (`drainLazyPipelineToOwnedIEnumerable`, which keeps the query's
-            // order for a callee `ThenBy`), as a caller temporary disposed at
-            // scope end like every other `wrapMade` wrapper.
-            const bool orderedLazyArg =
-                !lazyArgWrapped && isNamedOrderedEnumerableType(formalTy) &&
-                isLazyEnumerableType(ctx_.exprType(*a.value));
-            //
-            // fix #1069 / stdlib §4.10: the SAME contract now also covers a
-            // DICT-backed `Set<T>` argument — its wrap snapshots the key table
-            // into a fresh array behind an OWNING enumerator, a caller temporary
-            // with the identical disposal obligation. `wrapMade` is the wrap's
-            // own report of "this call allocated a fresh wrapper the caller must
-            // dispose"; it is true for the lazy-pipeline case (owning), the
-            // dict-backed-set snapshot case (owning), and the Array/Stack/Queue/
-            // LinkedList wrap cases (borrowing — slot-1 Dispose is `free(self)`,
-            // the wrapper frame only, NEVER the shared backing). A CLASS-element
-            // set takes the BORROWING array wrap and reports true here so the
-            // wrapper frame is freed exactly once. fix #2298 / §28.9: before
-            // this, only the OWNING cases registered the iterEnumDispose, so
-            // every borrowing wrap leaked its 32-byte frame — silently unbounded
-            // in loops. Now both shapes share the same scope-end disposal, and
-            // the non-owning slot-1 Dispose (free(self) only, NEVER the shared
-            // backing) preserves the source's own ownership.
-            bool wrapMade = false;
-            v = wrapAsIEnumerableForTarget(v, formalTy, a.value.get(),
-                                           /*ownLazyPipeline=*/lazyArgWrapped ||
-                                               orderedLazyArg,
-                                           &wrapMade,
-                                           /*srcOwnedByCallee=*/false,
-                                           // fix #5612 / §29.11 item 3 (v0.333):
-                                           // an argument is an ordinary BORROW, so
-                                           // the lazy frame stays deferred behind a
-                                           // single-consumption wrapper rather than
-                                           // being drained at the call site.
-                                           /*lazyArgDeferred=*/lazyArgWrapped);
-            argWrapperMinted = wrapMade;
-            if (wrapMade && v && v->getType()->isPointerTy() &&
-                !disposeStack_.empty()) {
-                // fix #9880 (§7.5, §28.3.11, v0.360): a null-initialised entry
-                // slot (#2733), so the disposal entry this registers is a no-op
-                // on a path that never reached the store below, such as the
-                // skipped suffix of a null-receiver `?.` call.
-                llvm::AllocaInst* eslot = allocCleanupSlot();
-                builder_.CreateStore(v, eslot);
-                // fix #5292 / §28.3 *Unbound owned temporaries* rule 1, §30.1
-                // (v0.313): the wrapper is disposed at the end of the full
-                // expression, which in a state-machine body can be AFTER a
-                // suspension (a LATER argument that awaits: `b.Sum(arr, await
-                // P())`), on the resumed `...$Resume` invocation where an entry
-                // alloca is uninitialised stack. Promote the slot into the
-                // frame, as #5286 did for the #1019 arm below / #2754 for the
-                // FFI temp.
-                Disposal d{eslot, nullptr};
-                d.iterEnumDispose = true;  // slot-1 Dispose: free wrapper frame
-                                            // (owning cases also free drained
-                                            // array; borrowing cases free only
-                                            // the frame — never the shared
-                                            // backing, exactly-once).
-                // fix #3695 ARGUMENT-face, NARROWED by fix-forward v3 (this
-                // commit) after d63b0fe's `disposeStack_.front()` was measured
-                // to leak 3 allocs × N iterations under a while/for-loop body
-                // (the borrowed `Dictionary<int, int?>` argument in
-                // `dict_snapshot_value_disposer_3568.borrowed_…_is_not_double_
-                // freed_28_3` — present=200 × 3 allocs/iter = 600 allocs
-                // leaked, 36 616 B; ASan: 199 wraps × 32 B + 199 array-data
-                // × 96 B + 199 array-header × 56 B). The forward fix is to
-                // re-register on the CURRENT inner scope (`back()`) — the
-                // scope #3519 narrow (commit 7b1cabc, lifted to r18-c7
-                // alongside this) lifts non-`accSlot` per-part entries to
-                // the parent before `pop_back` on the string-interpolation
-                // part scope (`LlvmBackend_Exprs.cpp` ~L379–L401), so the
-                // string-interp case this commit originally fixed is now
-                // handled by #3519. `back()` is therefore the right scope
-                // for every call site: the function-body scope when the
-                // call is at the top of the function (fires at function
-                // end, exactly once, same as #2298/#2299/#3354 do); the
-                // while/for-loop body scope when the call is inside a loop
-                // (fires at end of every iteration — the per-iteration
-                // cleanup that 200 iterations of a borrowed Dictionary
-                // argument require, and that `front()` was bypassing).
-                // The same fix restored `sortedset_ienumerable_getenumerator_
-                // 3695` row D (`Dictionary<int, int>` passed as
-                // `IEnumerable<DictionaryEntry<int, int>>` argument inside
-                // a `Console.WriteLine($"…{Sum(d)}…")`) to a green PASS,
-                // because #3519's lift moves the wrap entry to the
-                // enclosing statement's scope, which fires emitDisposals
-                // on the normal exit path. (#29.2 / stdlib §4.18 / §4.1 /
-                // §28.3, v0.298.)
-                //
-                // fix #9850 (§28.3 *Unbound owned temporaries*, §28.8.1,
-                // §28.1, v0.360): at an `owned` formal the wrapper is NOT a
-                // caller temporary — the call transfers it, and with it what
-                // it owns, to the callee, which disposes it (the `IEnumerable`
-                // arm of registerUnwindOwnedParam) or hands it on (an owned
-                // field, a return, another `owned` argument). §28.3.11: "A
-                // temporary that had already transferred — into an `owned`
-                // parameter ... — is not disposed by this pass (its new
-                // owner's rules govern)". The caller's entry is therefore the
-                // #993 shape: unwind-ONLY (a LATER argument that throws before
-                // the call runs reclaims it, "a temporary whose transfer point
-                // was never reached"), and discharged with the other
-                // `argTempSlots` before the call. Keeping the scope-end entry
-                // freed the wrapper the callee had stored (heap-use-after-
-                // free) and, once the callee disposes it, would free it twice.
-                if (params[idx].modifier == "owned") {
-                    d.unwindOnly = true;
-                    argTempSlots.push_back(eslot);
-                    // `move q` of an owned local: the wrapper was minted
-                    // OWNING the user-class source (`ownsSrc`, a `move` is no
-                    // named owner), so from here on the wrapper's entry is the
-                    // source's reclaim on the unwind edge too. Vacate `q`'s
-                    // slot now rather than at the call (the post-loop nulling
-                    // below), or a later argument's throw disposes the source
-                    // through `q`'s own unwind entry AND through the wrapper.
-                    // Only the user-class wrap owns its source; a borrowing
-                    // collection wrap leaves the source with `q`.
-                    const sema::TypeRef* srcTy = ctx_.exprType(*a.value);
-                    if (transferredOwnedSlotNulled && srcTy &&
-                        srcTy->kind == sema::TypeRef::Kind::Named &&
-                        srcTy->declaration &&
-                        srcTy->declaration->kind == ast::TypeDeclKind::Class &&
-                        !transferredOwnedArgSlots.empty()) {
-                        auto& [tslot, tsrc] = transferredOwnedArgSlots.back();
-                        llvm::Type* ety = nullptr;
-                        if (llvm::Value* addr =
-                                tslot ? boxedStorage(tslot, ety) : nullptr;
-                            addr && ety && ety->isPointerTy())
-                            builder_.CreateStore(
-                                llvm::ConstantPointerNull::get(ptrTy()), addr);
-                        nullStateMachineOwnedParamCapture(tsrc);
-                    }
-                }
-                disposeStack_.back().push_back(d);
-            }
+            // §29.11 (#437, #1069, #1923): the collection, lazy query or user
+            // class at a pure `IEnumerable<T>`-family formal.
+            // fix #11436 (§14.1): a formal written with the callee's type
+            // parameter (`x: T`) is one after substitution.
+            const sema::TypeRef* viewTy = formalTy;
+            if (calleeFormalSubstParams_ == &params)
+                viewTy = types_->substitute(formalTy, calleeFormalSemaSubst_);
+            v = wrapEnumerableArg(v, viewTy, params[idx].modifier,
+                                  a.value.get(), argTempSlots,
+                                  &argWrapperMinted);
             // §9 / §9.1 (#1759): passing `this` of a record method by value —
             // `this` lowered to the receiver POINTER (CG29 / §9.2), but a
             // by-value record parameter expects the record STRUCT. Load the
@@ -22620,6 +22535,10 @@ struct ParamEscapeWalker {
                        std::unordered_set<const sema::Symbol*>&)>
         lambdaCaptures;
     bool escaped = false;
+    // fix #11458 (§29.11): an `IEnumerable<T>` parameter. A call on it can
+    // return a lazy query or an enumerator that still reads it, so a receiver
+    // position is an escape.
+    bool enumerableParam = false;
     // fix #6149 (§14.1, v0.357): the callee's OWN type parameters, bound to
     // the types ONE call site supplies (read by `isValueKindExpr`). Null for
     // the cached, instantiation-independent walk, which reads a type
@@ -22816,6 +22735,18 @@ struct ParamEscapeWalker {
         if (a.isDiscard || !a.modifier.empty() || !a.name.empty() ||
             !isTarget(a.value.get()))
             return false;
+        // The walk of a formal `v: U` (§14.1) reads `var w: U := v;` as a
+        // copy of a value; for a view it is an alias (#11458).
+        if (enumerableParam) {
+            auto* ms = dynamic_cast<sema::MethodSymbol*>(
+                c.callee ? ctx.exprSymbol(*c.callee) : nullptr);
+            auto* ps = ms && i < ms->params.size()
+                           ? dynamic_cast<sema::ParameterSymbol*>(ms->params[i])
+                           : nullptr;
+            const sema::TypeRef* ft =
+                ps && ps->declType ? ctx.resolvedType(*ps->declType) : nullptr;
+            if (!ft || ft->isResolvedTypeParam()) return false;
+        }
         return argNonEscaping(c, i);
     }
 
@@ -22912,7 +22843,7 @@ struct ParamEscapeWalker {
                         escaped = true;
                         return;
                     }
-                    expr(mem->target.get(), /*safeRead=*/true);
+                    expr(mem->target.get(), /*safeRead=*/!enumerableParam);
                     for (auto& a : c->args) expr(a.value.get(), false);
                     return;
                 }
@@ -22948,7 +22879,7 @@ struct ParamEscapeWalker {
                         escaped = true;
                         return;
                     }
-                    expr(mem->target.get(), /*safeRead=*/true);
+                    expr(mem->target.get(), /*safeRead=*/!enumerableParam);
                     for (auto& a : c->args) expr(a.value.get(), false);
                     return;
                 }
@@ -22980,7 +22911,7 @@ struct ParamEscapeWalker {
                         escaped = true;
                         return;
                     }
-                    expr(mem->target.get(), /*safeRead=*/true);
+                    expr(mem->target.get(), /*safeRead=*/!enumerableParam);
                     for (auto& a : c->args) expr(a.value.get(), false);
                     return;
                 }
@@ -23164,8 +23095,10 @@ struct ParamEscapeWalker {
             // keys on `paramDeclType`); the new local's initializer is
             // checked for the narrowing + the initializer's identifier's
             // declared type is fetched from sema directly.
+            // An `IEnumerable<T>` parameter is no box: `var y: IEnumerable<T>
+            // := x;` is an alias of the view (#11458).
             bool narrowedRead = false;
-            if (ld->type && ld->initializer) {
+            if (!enumerableParam && ld->type && ld->initializer) {
                 const sema::TypeRef* declTy = ctx.resolvedType(*ld->type);
                 const sema::TypeRef* initTy =
                     ctx.exprType(*ld->initializer);
@@ -23396,8 +23329,16 @@ bool Emitter::isCalleeParamNonEscaping(
             // the same question about the same body, and the class's own
             // binding does not change it.
             const bool typeParamFormal = pt->isResolvedTypeParam();
-            if (!typeParamFormal && !isObjectOrInterfaceTarget(pt)) continue;
+            // fix #11458 (§29.11): an `IEnumerable<T>` formal, whose argument
+            // is a wrapper of the caller's (`wrapChainEnumerableArg`).
+            const bool enumerableFormal =
+                pt->kind == sema::TypeRef::Kind::Named && !pt->declaration &&
+                common::isSyncIterFormatEnumerableHead(pt->headName());
+            if (!typeParamFormal && !enumerableFormal &&
+                !isObjectOrInterfaceTarget(pt))
+                continue;
             ParamEscapeWalker w{ctx_, params[i].type.get(), captures};
+            w.enumerableParam = enumerableFormal;
             w.typeParamSubst = instantiated ? typeParamSubst : nullptr;
             w.argNonEscaping = argNonEscaping;
             w.unboxes = unboxes;

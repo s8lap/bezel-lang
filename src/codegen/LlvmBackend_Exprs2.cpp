@@ -762,7 +762,8 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
             // non-nullable formal only once §7.4 has narrowed it, so its
             // `{i8, T}` carrier is unwrapped here; a `T?` formal takes the
             // carrier (§5.1).
-            fitUserOperatorArgs(opm, args, {opTy}, /*unwrap=*/true);
+            fitUserOperatorArgs(opm, args, {opTy}, /*unwrap=*/true,
+                                {un.operand.get()});
             llvm::Value* result =
                 emitMethodCall(opm, args, /*baseQualified=*/false);
             genericSubst_       = std::move(savedOpSubst);
@@ -9872,6 +9873,17 @@ void Emitter::storePrimaryCtorPositionalArgs(
                   // (§5.1).
                   v = convertToDeclaredType(
                       v, recordMemberTypeResolved(fs), argExpr);
+                  // fix #11458 (§22.10, §29.11, v0.377): the parameter's view.
+                  if (argExpr) {
+                      std::vector<llvm::AllocaInst*> ownedWraps;
+                      v = wrapEnumerableArg(
+                          v,
+                          types_->substitute(recordMemberTypeResolved(fs),
+                                             genericSubstSemaTy_),
+                          fs->posParam ? fs->posParam->modifier : "", argExpr,
+                          ownedWraps);
+                      dischargeOwnedArgWraps(ownedWraps);
+                  }
                   v = coerceNumericToType(
                       v, fieldTy,
                       argExpr ? isUnsignedTargetExpr(*argExpr) : false);
@@ -10581,6 +10593,22 @@ void Emitter::prePopulateBasePositionalFields(
         const ast::Expr* srcExpr =
             static_cast<std::size_t>(ai) < baseArgExprs.size()
                 ? baseArgExprs[static_cast<std::size_t>(ai)] : nullptr;
+        // fix #11458 (§22.10, §29.11, v0.377): the parameter's view, as in
+        // `storePrimaryCtorPositionalArgs`. The object keeps it, so it gets no
+        // disposal unless its source is fresh (`wrapChainEnumerableArg`).
+        if (srcExpr) {
+            std::vector<Disposal> kept;
+            std::vector<llvm::AllocaInst*> ownedWraps;
+            v = wrapEnumerableArg(
+                v,
+                types_->substitute(recordMemberTypeResolved(fs),
+                                   genericSubstSemaTy_),
+                fs->posParam ? fs->posParam->modifier : "", srcExpr, ownedWraps,
+                /*minted=*/nullptr,
+                isFreshOwnedClassProducer(srcExpr) ? nullptr : &kept);
+            dischargeOwnedArgWraps(ownedWraps);
+            baseArgVals[static_cast<std::size_t>(ai)] = v;
+        }
         if (v->getType()->isPointerTy() &&
             (isStringStorageMember(fs) ||
              isTypeParamStringStorageMember(fs)) &&
@@ -15433,6 +15461,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
             std::vector<llvm::Value*> args;
             args.push_back(obj);
             bool ok = true;
+            std::vector<llvm::AllocaInst*> ownedWraps;  // `wrapEnumerableArg`
             auto* fnTy = ctorFn->getFunctionType();
             // #1968 / §28.3: reclaim the uninitialized `obj` if an argument throws
             // during evaluation (bz$init installed only the vtable for an imported
@@ -15717,6 +15746,15 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     v = lowerExpr(*ne.args[ai].value);
                 }
                 if (!v) { ok = false; break; }
+                // fix #11458 (§29.11, v0.377): as at a local constructor.
+                bool argWrapperMinted = false;
+                if (!isByRefMod(ne.args[ai].modifier))
+                    v = wrapEnumerableArg(
+                        v,
+                        types_->substitute(sema::formalParamResolvedType(*cs, ai),
+                                           ctorClassSemaSubst),
+                        formalMod, ne.args[ai].value.get(), ownedWraps,
+                        &argWrapperMinted);
                 // fix #2809 / §28.3 *Unbound owned temporaries* + §32.6
                 // (v0.240): the third argument-building site that needed the
                 // FFI-buffer temporary's reclaim — `new ImportedT(
@@ -15740,8 +15778,9 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     }
                     // fix #5268 / §28.3 (v0.313): a fresh owned class temporary
                     // bound to a BORROW formal (`new A.Holder(new A.Item())`).
-                    registerImportedBorrowedFreshClassTempArg(
-                        *ne.args[ai].value, v);
+                    if (!argWrapperMinted)
+                        registerImportedBorrowedFreshClassTempArg(
+                            *ne.args[ai].value, v);
                 }
                 // §5.1: widen an int argument to a wider numeric parameter, as
                 // the in-module ctor-call path does, so the ABI matches.
@@ -15861,6 +15900,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                          importedFormalMod(ai) == "owned"))
                         nullTransferredOwnedLocalSlot(a.value.get());
                 }
+                if (!diverged_) dischargeOwnedArgWraps(ownedWraps);
                 builder_.CreateCall(ctorFn, args);
                 emittedImportedCtorCall = true;  // fix #2658
                 // fix #5342 (a) (§4.6 / §28.9 "Fresh-class disposal" /
@@ -16018,6 +16058,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                 // `!v` bail: mark `ok = false`, skip the call, let the
                 // #2658 loudness residual below report.
                 bool ok = true;
+                std::vector<llvm::AllocaInst*> ownedWraps;  // `wrapEnumerableArg`
                 // #1968 / §28.3: reclaim the uninitialized `obj` if an
                 // argument throws during evaluation (the imported ctor
                 // has not yet been entered; every field is zero until
@@ -16065,7 +16106,14 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     }
                     // fix #5268 / §28.3 (v0.313): a fresh owned class temporary
                     // bound to a BORROW formal (named-argument arm).
-                    if (a.modifier != "owned" && formalMod != "owned")
+                    // fix #11458: as in the positional loop above.
+                    bool argWrapperMinted = false;
+                    v = wrapEnumerableArg(
+                        v, types_->substitute(formalTy, ctorClassSemaSubst),
+                        formalMod, a.value.get(), ownedWraps,
+                        &argWrapperMinted);
+                    if (!argWrapperMinted && a.modifier != "owned" &&
+                        formalMod != "owned")
                         registerImportedBorrowedFreshClassTempArg(*a.value, v);
                     // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4,
                     // v0.362): the named-argument twin of the positional
@@ -16095,6 +16143,7 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     args.push_back(obj);
                     for (std::size_t j = 0; j < ordered.size(); ++j)
                         args.push_back(ordered[j]);
+                    if (!diverged_) dischargeOwnedArgWraps(ownedWraps);
                     builder_.CreateCall(ctorFn, args);
                     emittedImportedCtorCall = true;  // fix #2658
                 }
@@ -19102,6 +19151,12 @@ llvm::Value* Emitter::buildRecordValue(
                 // The conversion to the slot is `convertToDeclaredType`'s
                 // (§5.1).
                 v = convertToDeclaredType(v, fty, fieldArg[i]->value.get());
+                // fix #11458 (§9.1, §29.11, v0.377): as at a primary
+                // constructor's parameter.
+                std::vector<llvm::AllocaInst*> ownedWraps;
+                v = wrapEnumerableArg(
+                    v, types_->substitute(fty, genericSubstSemaTy_), "",
+                    fieldArg[i]->value.get(), ownedWraps);
                 auto idxIt = fieldIndex_.find(posFields[i]);
                 if (idxIt == fieldIndex_.end()) return nullptr;
                 // §5/§6/§9.1: widen/narrow a numeric positional argument to the
@@ -19190,6 +19245,15 @@ llvm::Value* Emitter::buildRecordValue(
                     llvm::Value* v = vMv.value();
                     if (!v) return nullptr;
                     protoRecordAdopt(vMv, args[ai].value.get());  // #9543
+                    // fix #11458 (§29.11, v0.377): as at a local constructor.
+                    std::vector<llvm::AllocaInst*> ownedWraps;
+                    v = wrapEnumerableArg(
+                        v,
+                        types_->substitute(sema::formalParamResolvedType(*cs, ai),
+                                           genericSubstSemaTy_),
+                        sema::formalParamModifier(*cs, ai),
+                        args[ai].value.get(), ownedWraps);
+                    dischargeOwnedArgWraps(ownedWraps);
                     v = coerceNumericToType(
                         v, fnTy->getParamType(ai + 1),
                         isUnsignedTargetExpr(*args[ai].value));

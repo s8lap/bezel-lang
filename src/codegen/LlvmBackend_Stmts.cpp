@@ -1349,7 +1349,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             isUnsignedTargetExpr(*as->target),
                             isCharTargetExpr(*as->target),      // §6.6/§5.2 #1961
                             isUnsignedTargetExpr(*as->value),
-                            ctx_.stmtOperatorSymbol(*as));  // §6.2 #2140 rUns
+                            ctx_.stmtOperatorSymbol(*as),  // §6.2 #2140 rUns
+                            as->value.get());
                         // fix #2586 (§23.3/§28.9/§4.6, v0.236): the VIRTUAL/
                         // INTERFACE compound-assign twin of #2576's non-virtual
                         // fix (lowerPropertyCompound). For a string target,
@@ -4039,7 +4040,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     fitUserOperatorArgs(
                         opMethod, args,
                         {tgtTy6831, ctx_.exprType(*as->value)},
-                        /*unwrap=*/true);
+                        /*unwrap=*/true, {nullptr, as->value.get()});
                     llvm::Value* res = emitMethodCall(
                         opMethod, args, /*baseQualified=*/false);
                     if (res && tgtTy6831 && isNullableValueTy(tgtTy6831) &&

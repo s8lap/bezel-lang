@@ -12040,27 +12040,130 @@ bool Emitter::functionTypeReturnsOwned(const sema::TypeRef* fnTy) {
            common::isOwningTypeHead(head);
 }
 
-// fix #9860 (§29.11, §27.7, §28.3 *Unbound owned temporaries*, v0.360). The
-// declaration carries the contract; this is the body. It is the argument wrap
-// of `buildOrderedArgs` (LlvmBackend_Assign.cpp) and of the imported-callee
-// arm below (#5308 / #9850), restated for a call through a FUNCTION VALUE —
-// a path that builds its own argument list and so never reached either.
-//
-// MEASURED before this (issue #9860, `bezelc --sanitize=address`): a user
-// `IEnumerable<int>` class passed to `f := lambda(v: IEnumerable<int>) => …`
-// was a stack-buffer-underflow in `lam$0`; an `Array<int>` / a `LinkedList`
-// / a `Where` pipeline at the same formal crashed the same way, and so did a
-// method group (`var f: (IEnumerable<int>) -> int := RB`), whose target body
-// reads the parameter through the §29.11 vtable just as a direct call's does.
-llvm::Value* Emitter::wrapFunctionValueEnumerableArg(
+// The declaration carries the contract (fix #10153, #11436; §14.1).
+std::unordered_map<std::string_view, const sema::TypeRef*>
+Emitter::receiverFormalBindings(const ast::Expr* recv,
+                                const sema::TypeSymbol* owner,
+                                const sema::TypeRef* readAt) {
+    std::unordered_map<std::string_view, const sema::TypeRef*> out;
+    const std::vector<std::string_view> names =
+        owner ? sema::genericParamNames(owner) : std::vector<std::string_view>{};
+    if (names.empty()) return out;
+    const sema::TypeRef* recvTy = recv ? ctx_.exprType(*recv) : nullptr;
+    if (recvTy && !recvTy->declaration)  // a type parameter (§14.2)
+        recvTy = readAt ? readAt : resolveTypeParamRef(recvTy);
+    sema::TypeRef self;  // `this`, `base`, no receiver, or a type's name
+    if (!recvTy) {
+        auto* named =
+            recv ? dynamic_cast<sema::TypeSymbol*>(ctx_.exprSymbol(*recv))
+                 : nullptr;
+        const ThisReceiverOwner here = thisReceiverOwner();
+        self.kind = sema::TypeRef::Kind::Named;
+        self.declaration = const_cast<sema::TypeSymbol*>(
+            named ? named : here.methodClass ? here.methodClass : here.type);
+        recvTy = &self;
+    }
+    if (recvTy->kind != sema::TypeRef::Kind::Named || !recvTy->declaration)
+        return out;
+    if (recvTy->declaration != owner) {
+        // A derived receiver: the bindings of its base clauses.
+        std::unordered_map<std::string_view, llvm::Type*> unused;
+        if (computeAncestorGenericSubst(recvTy, owner, unused, out)) return out;
+        out.clear();
+        recvTy = types_->boundAtDeclaringInterface(recvTy, owner);
+    }
+    if (!recvTy || recvTy->genericArgs.size() != names.size()) return out;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        // An argument that is still a parameter (a template body) names no
+        // type: the formal keeps its declared spelling.
+        const sema::TypeRef* arg = recvTy->genericArgs[i];
+        if (arg && !isUnboundTemplateArg(arg))
+            out[names[i]] = types_->substitute(arg, genericSubstSemaTy_);
+    }
+    return out;
+}
+
+std::unordered_map<std::string_view, const sema::TypeRef*>
+Emitter::calleeFormalBindings(const ast::CallExpr& call,
+                              sema::MethodSymbol* ms) {
+    std::unordered_map<std::string_view, const sema::TypeRef*> out;
+    // Two kinds of argument are built at the formal's type: a collection
+    // literal (§15.4), and one that is handed over as an `IEnumerable<T>`
+    // (§29.11). Every other call needs no bindings here.
+    bool needed = false;
+    for (const auto& a : call.args) {
+        if (!a.value) continue;
+        if (dynamic_cast<const ast::CollectionLiteralExpr*>(a.value.get()))
+            needed = true;
+    }
+    for (std::size_t i = 0; !needed && i < ms->params.size(); ++i) {
+        const sema::TypeRef* ft = paramTypeOf(ms->params[i]);
+        needed = ft && ft->kind == sema::TypeRef::Kind::Named &&
+                 !ft->declaration &&
+                 (isBareTypeParamRef(ft) ||
+                  common::isSyncIterFormatEnumerableHead(ft->headName()));
+    }
+    const std::vector<std::string_view> ownerNames =
+        ms->parent ? sema::genericParamNames(ms->parent)
+                   : std::vector<std::string_view>{};
+    if (!needed || call.args.empty() ||
+        (ownerNames.empty() && ms->genericParams.empty()))
+        return out;
+    // The method's own parameters, as `applyMethodGenericSubst` binds them for
+    // the callee's body. A name that the declaring type also binds is skipped:
+    // the maps are keyed by name (#4862). The caller's binding of the same name
+    // is dropped first: an imported callee has no body to bind, and must not
+    // answer with the caller's type.
+    if (!ms->genericParams.empty()) {
+        auto scratchSubst = genericSubst_;
+        auto scratchSema = genericSubstSemaTy_;
+        const auto skip = calleeOwnerTypeParamNames(ctx_, ms);
+        for (const sema::Symbol* gp : ms->genericParams)
+            if (!skip.count(gp->name)) {
+                genericSubst_.erase(gp->name);
+                genericSubstSemaTy_.erase(gp->name);
+            }
+        applyMethodGenericSubst(call, ms, &scratchSubst, &scratchSema);
+        for (const sema::Symbol* gp : ms->genericParams) {
+            auto it = genericSubstSemaTy_.find(gp->name);
+            if (!skip.count(gp->name) && it != genericSubstSemaTy_.end() &&
+                it->second)
+                out[gp->name] = it->second;
+        }
+        genericSubst_ = std::move(scratchSubst);
+        genericSubstSemaTy_ = std::move(scratchSema);
+    }
+    // The declaring type's parameters, from the receiver.
+    const ast::Expr* recv = nullptr;
+    if (auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get()))
+        recv = ma->target.get();
+    else if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(
+                 call.callee.get()))
+        recv = nc->target.get();
+    const auto bound =
+        receiverFormalBindings(recv, ms->parent, sema::ifaceBound(&call));
+    for (std::string_view n : ownerNames) {
+        bool shadowed = false;
+        for (const sema::Symbol* gp : ms->genericParams)
+            shadowed = shadowed || gp->name == n;
+        auto it = bound.find(n);
+        if (!shadowed && it != bound.end() && it->second) out[n] = it->second;
+    }
+    return out;
+}
+
+// The declaration carries the contract. Every call path that hands an argument
+// to a pure `IEnumerable<T>`-family formal asks this function (fix #9860, #11458).
+llvm::Value* Emitter::wrapEnumerableArg(
         llvm::Value* v, const sema::TypeRef* formalTy,
         std::string_view formalMod, const ast::Expr* argExpr,
-        std::vector<llvm::AllocaInst*>& ownedWrapSlots) {
+        std::vector<llvm::AllocaInst*>& ownedWrapSlots, bool* minted,
+        std::vector<Disposal>* scope) {
     // A `ref`/`out` formal takes the caller's LOCATION (§22.3), not a value.
     if (!v || !formalTy || !argExpr || isByRefMod(formalMod)) return v;
     const sema::TypeRef* srcTy = ctx_.exprType(*argExpr);
-    // Same pointer / by-value `Range<T>` gate as the imported-callee arm
-    // (#6998 review 2): every other by-value source passes through untouched.
+    // A by-value source other than a `Range<T>` (#6998) passes through.
     if (!v->getType()->isPointerTy() &&
         !isRangeToIEnumerableCoercion(srcTy, formalTy))
         return v;
@@ -12068,10 +12171,29 @@ llvm::Value* Emitter::wrapFunctionValueEnumerableArg(
         formalTy->kind == sema::TypeRef::Kind::Named &&
         !formalTy->declaration &&
         formalTy->headName() == "IEnumerable" && isLazyEnumerableType(srcTy);
-    // fix #9781's ordered-query drain, as both direct-call arms take it.
+    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360): an ordered query
+    // is handed over as the owning drain, which keeps its order for `ThenBy`.
     const bool orderedLazyArg = !lazyArgWrapped &&
                                 isNamedOrderedEnumerableType(formalTy) &&
                                 isLazyEnumerableType(srcTy);
+    // §5.1: null at a nullable formal stays null; a wrapper over it would not
+    // compare equal to null in the callee.
+    if (formalTy->nullable && llvm::isa<llvm::ConstantPointerNull>(v)) return v;
+    llvm::BasicBlock* nullBB = nullptr;
+    llvm::BasicBlock* endBB = nullptr;
+    llvm::Value* const src = v;
+    if (formalTy->nullable && srcTy && srcTy->nullable &&
+        v->getType()->isPointerTy() && !llvm::isa<llvm::Constant>(v) &&
+        formalTy->kind == sema::TypeRef::Kind::Named &&
+        !formalTy->declaration &&
+        common::isSyncIterFormatEnumerableHead(formalTy->headName())) {
+        nullBB = builder_.GetInsertBlock();
+        auto* wrapBB =
+            llvm::BasicBlock::Create(llvm_, "enum.arg.wrap", currentFn_);
+        endBB = llvm::BasicBlock::Create(llvm_, "enum.arg.end", currentFn_);
+        builder_.CreateCondBr(builder_.CreateIsNull(v), endBB, wrapBB);
+        builder_.SetInsertPoint(wrapBB);
+    }
     bool wrapMade = false;
     v = wrapAsIEnumerableForTarget(
         v, formalTy, argExpr,
@@ -12080,15 +12202,26 @@ llvm::Value* Emitter::wrapFunctionValueEnumerableArg(
         // §29.11 item 3 (#5612): an argument is an ordinary borrow, so the
         // lazy frame stays deferred behind a single-consumption wrapper.
         /*lazyArgDeferred=*/lazyArgWrapped);
-    if (!wrapMade || !v || !v->getType()->isPointerTy() ||
-        disposeStack_.empty())
-        return v;
-    // The slot is NULL-initialised in the entry block (#2733): the `?.`
-    // spelling evaluates its arguments on the non-null edge only, so the
-    // scope-end disposal must read null on the edge that skipped the call.
+    if (endBB) {
+        llvm::BasicBlock* wrapEnd = builder_.GetInsertBlock();
+        builder_.CreateBr(endBB);
+        builder_.SetInsertPoint(endBB);
+        if (v && v != src) {
+            auto* phi = builder_.CreatePHI(ptrTy(), 2);
+            phi->addIncoming(src, nullBB);
+            phi->addIncoming(v, wrapEnd);
+            v = phi;
+        }
+    }
+    if (minted) *minted = wrapMade;
+    if (!scope && !disposeStack_.empty()) scope = &disposeStack_.back();
+    if (!wrapMade || !v || !v->getType()->isPointerTy() || !scope) return v;
+    // The slot is NULL-initialised in the entry block (#2733): `?.` evaluates
+    // its arguments on the non-null edge only, so the scope-end disposal must
+    // read null on the edge that skipped the call. A later argument may suspend
+    // (#5292); the slot then lives in the frame.
     llvm::AllocaInst* eslot = allocCleanupSlot();
     builder_.CreateStore(v, eslot);
-    // #5292: a later argument may suspend; the slot then lives in the frame.
     Disposal d{eslot, nullptr};
     d.iterEnumDispose = true;  // slot-1 Dispose: the wrapper (and what it owns)
     // #9850: an `owned` formal takes the wrapper — the caller's entry only
@@ -12096,12 +12229,18 @@ llvm::Value* Emitter::wrapFunctionValueEnumerableArg(
     if (formalMod == "owned") {
         d.unwindOnly = true;
         ownedWrapSlots.push_back(eslot);
+        // The wrapper of a `move q` user class owns the object from here on;
+        // `q`'s own unwind entry must not free it a second time.
+        if (srcTy && srcTy->kind == sema::TypeRef::Kind::Named &&
+            srcTy->declaration &&
+            srcTy->declaration->kind == ast::TypeDeclKind::Class)
+            nullTransferredOwnedLocalSlot(argExpr);
     }
-    disposeStack_.back().push_back(d);
+    scope->push_back(d);
     return v;
 }
 
-void Emitter::dischargeFunctionValueOwnedWraps(
+void Emitter::dischargeOwnedArgWraps(
         const std::vector<llvm::AllocaInst*>& ownedWrapSlots) {
     if (ownedWrapSlots.empty() || disposeStack_.empty()) return;
     auto& scope = disposeStack_.back();
@@ -14073,7 +14212,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         std::vector<llvm::Value*> closureStringPins;
         // fix #9860 (§29.11, §28.3, v0.360): the slots of the §29.11 wrappers
         // minted at `owned` IEnumerable-family formals, discharged before the
-        // call (see `wrapFunctionValueEnumerableArg`).
+        // call (see `wrapEnumerableArg`).
         std::vector<llvm::AllocaInst*> closureOwnedWraps;
         for (std::size_t pi = 0; pi < call.args.size(); ++pi) {
             const auto& a = call.args[pi];
@@ -14293,7 +14432,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // wrapper, exactly as a direct call's formal does — the
                 // function value's body (a lambda, or the method a method
                 // group binds) reads it through the wrapper's vtable.
-                v = wrapFunctionValueEnumerableArg(
+                v = wrapEnumerableArg(
                     v, boxFormal, rt->funcParams[pi].modifier, a.value.get(),
                     closureOwnedWraps);
             }
@@ -14394,7 +14533,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // fix #9860 (§28.3 *Unbound owned temporaries*, v0.360): every
         // argument is evaluated, so a wrapper handed to an `owned` formal is
         // the callee's from here on — drop the caller's unwind-only entry.
-        if (!diverged_) dischargeFunctionValueOwnedWraps(closureOwnedWraps);
+        if (!diverged_) dischargeOwnedArgWraps(closureOwnedWraps);
         // Build function type: (ptr env, user_params...) -> ret.
         // Use the actual argument LLVM types where the declared type resolves
         // to i32 (unresolved generic param T) — e.g. (T)->T with T=string
@@ -20062,143 +20201,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // block (the literal-formal bindings here and the lambda pre-pass
         // below); fix #4813 adds no new MemberSymbol::decl classification.
         const auto* prePassMd = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-        if (auto* md = prePassMd) {
-            bool hasLiteralArg = false;
-            for (const auto& a : call.args)
-                if (a.value && dynamic_cast<const ast::CollectionLiteralExpr*>(
-                                   a.value.get())) {
-                    hasLiteralArg = true;
-                    break;
-                }
-            // fix #10153 (§15.4 / §14.1, v0.361): the pre-pass ran only for a
-            // METHOD with its OWN type parameters (`!md->genericParams.empty()`),
-            // so a method of a GENERIC CLASS whose formal names the CLASS's own
-            // type parameter (`class Box<T> … method Set(v: T)`) got NO
-            // substitution at all: the RECEIVER's instantiation
-            // (`Box<Array<int>>` → `T = Array<int>`, §14.1) was never
-            // substituted into the formal's declared type, and
-            // `buildOrderedArgs` materialized the literal against the bare `T`
-            // — a collection with the WRONG element count, and NO diagnostic
-            // (§15.4: the literal HAS a target type here — "the parameter type
-            // of a method call" — and at this call the parameter's type is
-            // `Array<int>`).
-            //
-            // The pre-pass therefore also installs the RECEIVER's own (the
-            // owner class's) type-argument bindings. The two name sets stay
-            // DISJOINT (CLAUDE.md §6 — one map, one name): the method's own
-            // names skip the owner's (`calleeOwnerTypeParamNames`, the
-            // #4813/#4862 shadowing rule), and the owner's names skip the
-            // method's own — so a method that SHADOWS its class's type
-            // parameter keeps the pre-#4813 behaviour for that name (the shape
-            // #4862 tracks).
-            const std::vector<std::string_view> ownerParamNames =
-                ms->parent ? sema::genericParamNames(ms->parent)
-                           : std::vector<std::string_view>{};
-            if (hasLiteralArg &&
-                (!md->genericParams.empty() || !ownerParamNames.empty())) {
-                auto scratchSubst = genericSubst_;
-                auto scratchSema = genericSubstSemaTy_;
-                applyMethodGenericSubst(call, ms);
-                const auto ownerNames = calleeOwnerTypeParamNames(ctx_, ms);
-                for (const auto& gp : md->genericParams) {
-                    if (ownerNames.count(gp.name)) continue;
-                    auto it = genericSubstSemaTy_.find(gp.name);
-                    if (it != genericSubstSemaTy_.end() && it->second)
-                        calleeFormalSemaSubst_[gp.name] = it->second;
-                }
-                // fix #10153: the RECEIVER's own type-argument bindings.
-                //
-                // The receiver's STATIC type is the authority (§14.1: "An
-                // instantiation of a generic declaration is the constructed
-                // type or constructed member obtained by substituting type
-                // arguments for its type parameters"): at `b.Set([3, 4, 5])`
-                // with `b: Box<Array<int>>`, the receiver's type carries
-                // `T = Array<int>`, so the formal `v: T` HAS the type
-                // `Array<int>` at this call.
-                //
-                // A binding is installed ONLY when it is CONCRETE: an
-                // argument that is still an unbound type parameter (the call
-                // inside the class's own generic body) has no §15.4 target at
-                // this site — the literal must be materialized at the
-                // SPECIALIZATION's type, which this call site does not know —
-                // so that shape keeps its pre-existing behaviour rather than
-                // guessing (the same discipline #10135's class-constructor
-                // fix records).
-                const ast::Expr* recvTarget = nullptr;
-                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
-                        call.callee.get()))
-                    recvTarget = ma->target.get();
-                else if (auto* nc = dynamic_cast<const ast::NullCondMemberExpr*>(
-                                       call.callee.get()))
-                    recvTarget = nc->target.get();
-                if (recvTarget && !ownerParamNames.empty() &&
-                    ms->parent) {
-                    const sema::TypeRef* recvTy = ctx_.exprType(*recvTarget);
-                    if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
-                        recvTy->declaration) {
-                        if (recvTy->declaration == ms->parent) {
-                            // The receiver's own class: its type arguments
-                            // ARE the owner's bindings.
-                            if (recvTy->genericArgs.size() ==
-                                ownerParamNames.size()) {
-                                for (std::size_t gi = 0;
-                                     gi < ownerParamNames.size(); ++gi) {
-                                    const sema::TypeRef* arg =
-                                        recvTy->genericArgs[gi];
-                                    if (!arg || isUnboundTemplateArg(arg))
-                                        continue;
-                                    // the method's own name shadows the
-                                    // owner's: one map, one name (above).
-                                    bool shadowed = false;
-                                    for (const auto& gp : md->genericParams)
-                                        if (gp.name == ownerParamNames[gi]) {
-                                            shadowed = true;
-                                            break;
-                                        }
-                                    if (shadowed) continue;
-                                    calleeFormalSemaSubst_[ownerParamNames[gi]] =
-                                        resolveTypeParamRef(arg);
-                                }
-                            }
-                        } else {
-                            // A DERIVED receiver: the owner's bindings come
-                            // from the base chain (`computeAncestorGenericSubst`
-                            // — the same authority the inherited-member paths
-                            // use). It REFUSES a binding it cannot prove
-                            // concrete, so nothing unbound is installed.
-                            std::unordered_map<std::string_view, llvm::Type*>
-                                ancSubst;
-                            std::unordered_map<std::string_view,
-                                               const sema::TypeRef*>
-                                ancSema;
-                            if (computeAncestorGenericSubst(
-                                    recvTy, ms->parent, ancSubst, ancSema)) {
-                                for (std::size_t gi = 0;
-                                     gi < ownerParamNames.size(); ++gi) {
-                                    auto it =
-                                        ancSema.find(ownerParamNames[gi]);
-                                    if (it == ancSema.end() || !it->second)
-                                        continue;
-                                    bool shadowed = false;
-                                    for (const auto& gp : md->genericParams)
-                                        if (gp.name == ownerParamNames[gi]) {
-                                            shadowed = true;
-                                            break;
-                                        }
-                                    if (shadowed) continue;
-                                    calleeFormalSemaSubst_[ownerParamNames[gi]] =
-                                        it->second;
-                                }
-                            }
-                        }
-                    }
-                }
-                genericSubst_ = std::move(scratchSubst);
-                genericSubstSemaTy_ = std::move(scratchSema);
-                if (!calleeFormalSemaSubst_.empty())
-                    calleeFormalSubstParams_ = &md->params;
-            }
-        }
+        // fix #4813, #10153, #11436 (§14.1): the formals at this call's
+        // instantiation, for `buildOrderedArgs` and the imported arm below.
+        calleeFormalSemaSubst_ = calleeFormalBindings(call, ms);
+        if (prePassMd && !calleeFormalSemaSubst_.empty())
+            calleeFormalSubstParams_ = &prePassMd->params;
         bool didPrePass = false;
         std::unordered_map<std::string_view, llvm::Type*> preSavedSubst;
         std::unordered_map<std::string_view, const sema::TypeRef*> preSavedSema;
@@ -21196,75 +21203,25 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         }
                     }
                 }
-                // fix #5308 / §29.2, stdlib §4 (v0.313): the IMPORTED-callee
-                // twin of buildOrderedArgs' pure-`IEnumerable<T>` argument
-                // wrap. This arm never wrapped, so an `Array<T>` / List /
-                // LinkedList / lazy pipeline handed to an imported
-                // `IEnumerable<T>` formal arrived as a raw collection pointer
-                // and the callee's for-in dispatched through its (absent)
-                // vtable — a jump to a null pc. Same wrap, same lazy-pipeline
-                // ownership, same scope-end disposal of the wrapper frame
-                // (`wrapMade`) as the local-callee arm (#2298/#1069/#1923).
-                // fix #6998 review 2 (§16.3, §5.1, v0.340): a by-value
-                // `Range<T>` struct at an imported `IEnumerable<T>` formal is
-                // wrapped here too (wrapAsIEnumerableForTarget's Range arm
-                // builds the owning enumerator and reports `wrapMade`); the
-                // pointer gate alone passed the raw `%bz.range` to the callee
-                // (IR verification failure).
-                // fix #9852: set when this argument's §29.11 wrapper was minted
-                // OVER the argument value (gates the #5268 registration below).
+                // fix #5308 (§29.11, v0.377): the collection at a pure
+                // `IEnumerable<T>` formal, as at a local callee. When it was
+                // wrapped, the wrapper is the temporary (gates below).
                 bool argWrapperMinted = false;
-                if (!byRef && formalTy &&
-                    (v->getType()->isPointerTy() ||
-                     isRangeToIEnumerableCoercion(ctx_.exprType(*a.value),
-                                                  formalTy))) {
-                    bool lazyArgWrapped =
-                        formalTy->kind == sema::TypeRef::Kind::Named &&
-                        !formalTy->declaration &&
-                        formalTy->headName() == "IEnumerable" &&
-                        isLazyEnumerableType(ctx_.exprType(*a.value));
-                    // fix #9781 (stdlib §5 `IOrderedEnumerable<T>`, v0.360):
-                    // the imported-callee twin — an ordered query at an
-                    // `IOrderedEnumerable<T>` formal takes the owning drain
-                    // (see the local-callee arm), never the raw lazy node.
-                    const bool orderedLazyArg =
-                        !lazyArgWrapped &&
-                        isNamedOrderedEnumerableType(formalTy) &&
-                        isLazyEnumerableType(ctx_.exprType(*a.value));
-                    bool wrapMade = false;
-                    v = wrapAsIEnumerableForTarget(
-                        v, formalTy, a.value.get(),
-                        /*ownLazyPipeline=*/lazyArgWrapped || orderedLazyArg,
-                        &wrapMade,
-                        /*srcOwnedByCallee=*/false,
-                        // fix #5612 / §29.11 item 3 (v0.333): the imported-callee
-                        // twin of the local arm's deferral. An argument is an
-                        // ordinary borrow, so the lazy frame stays deferred behind
-                        // a single-consumption wrapper instead of being drained
-                        // here — the callee's second enumeration then raises
-                        // InvalidOperationException, which is the enforcement point
-                        // §29.11 designates for a statically untracked parameter.
-                        /*lazyArgDeferred=*/lazyArgWrapped);
-                    argWrapperMinted = wrapMade;
-                    if (wrapMade && v && v->getType()->isPointerTy() &&
-                        !disposeStack_.empty()) {
-                        llvm::AllocaInst* eslot = entryAlloca(v->getType());
-                        builder_.CreateStore(v, eslot);
-                        if (smStateStruct_)
-                            keepSlotInFrame(eslot);
-                        Disposal d{eslot, nullptr};
-                        d.iterEnumDispose = true;
-                        // fix #9850 (§28.3 *Unbound owned temporaries*,
-                        // §28.8.1, v0.360): the imported-callee twin of the
-                        // local arm — an `owned` formal takes the wrapper, so
-                        // the caller's entry is unwind-only and discharged
-                        // with `argTempSlots` before the call.
-                        if (formalMod == "owned") {
-                            d.unwindOnly = true;
-                            argTempSlots.push_back(eslot);
-                        }
-                        disposeStack_.back().push_back(d);
-                    }
+                if (!byRef) {
+                    const sema::TypeRef* boundTy =
+                        types_->substitute(formalTy, calleeFormalSemaSubst_);
+                    v = wrapEnumerableArg(v, boundTy, formalMod, a.value.get(),
+                                          argTempSlots, &argWrapperMinted);
+                    // fix #11436 (§8.6, §14.1): a value at a formal `x: T`
+                    // whose `T` the receiver binds to `Object` or an
+                    // interface. A formal written so is boxed after the loop
+                    // (`boxValueArgsForImportedCallee`).
+                    if (boundTy != formalTy && !argWrapperMinted)
+                        v = v->getType()->isPointerTy()
+                                ? fnValViewForImportedFormal(v, boundTy,
+                                                             a.value.get())
+                                : boxValueArgForImportedFormal(v, boundTy,
+                                                               a.value.get());
                 }
                 // fix #2809 / §28.3 *Unbound owned temporaries* + §32.6
                 // (v0.240): the IMPORTED-callee twin of the registration
@@ -36962,6 +36919,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // CALL that minted the box, and the call's own post-call point
     // discharges exactly that record.
     std::size_t argBoxCallIdx = kNoArgBoxCall;
+    // fix #11436 (§14.1): the formals at this call's instantiation.
+    auto ncFormalBindings = calleeFormalBindings(call, ms);
     if (auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
         // fix #2952: install the callee so buildOrderedArgs's argument-position
         // §8.6 box escape analysis can walk `md`'s body. Cleared on every exit
@@ -37002,10 +36961,16 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                             std::move(savedNcArgSemaTy)};
         if (!md->genericParams.empty())
             applyMethodGenericSubst(call, ms);
+        const std::vector<ast::Param>* savedFormals = calleeFormalSubstParams_;
+        std::swap(calleeFormalSemaSubst_, ncFormalBindings);
+        calleeFormalSubstParams_ =
+            calleeFormalSemaSubst_.empty() ? nullptr : &md->params;
         const bool ncArgsBuilt =
             buildOrderedArgs(md->params, call.args, args, &argExprs,
                              /*nullTransferredOwned=*/true,
                              &accessorRefArgs);
+        calleeFormalSubstParams_ = savedFormals;
+        std::swap(calleeFormalSemaSubst_, ncFormalBindings);
         // fix #8950: the captured-cell gate's symbol is read only while the
         // arguments are lowered, and RESTORED (not cleared) so a nested call
         // in an earlier argument cannot leave it null for this call's later
@@ -37200,69 +37165,12 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                     }
                 }
             }
-            // fix #9856 (§29.11, §7.5, §28.3 *Unbound owned temporaries*, §28.2,
-            // v0.360): the `?.` twin of the `.` form's #5308 / #9852 wrap of an
-            // argument at an `IEnumerable<T>` formal. This loop never wrapped,
-            // so a user `IEnumerable<T>` class / `Array<T>` / collection / lazy
-            // pipeline reached the imported callee as a RAW pointer and its
-            // terminal dispatched through an absent vtable (SEGV). Same wrap,
-            // same lazy-pipeline ownership, same scope-end `iterEnumDispose` of
-            // the wrapper frame as the `.` arm (one disposal of the wrapper,
-            // which reclaims an `ownsSrc` source and its enumerator exactly
-            // once on the normal and unwind edges).
-            //
-            // §7.5 places this loop inside the non-null `callBB`, so the
-            // scope-end entry is ALSO read on the null-receiver path, where
-            // the store below never ran (#2733 / #6336): the slot is
-            // null-initialised in the function ENTRY block, which dominates
-            // both arms, and `iterEnumDispose` is null-guarded.
+            // fix #9856 (§29.11, §7.5, v0.377): the wrap of the `.` form.
             bool argWrapperMinted = false;
-            if (!byRef && formalTy &&
-                (v->getType()->isPointerTy() ||
-                 isRangeToIEnumerableCoercion(ctx_.exprType(*a.value),
-                                              formalTy))) {
-                const bool lazyArgWrapped =
-                    formalTy->kind == sema::TypeRef::Kind::Named &&
-                    !formalTy->declaration &&
-                    formalTy->headName() == "IEnumerable" &&
-                    isLazyEnumerableType(ctx_.exprType(*a.value));
-                // fix #9781: an ordered query at an `IOrderedEnumerable<T>`
-                // formal takes the owning drain (the `.` arm's twin).
-                const bool orderedLazyArg =
-                    !lazyArgWrapped && isNamedOrderedEnumerableType(formalTy) &&
-                    isLazyEnumerableType(ctx_.exprType(*a.value));
-                bool wrapMade = false;
-                v = wrapAsIEnumerableForTarget(
-                    v, formalTy, a.value.get(),
-                    /*ownLazyPipeline=*/lazyArgWrapped || orderedLazyArg,
-                    &wrapMade,
-                    /*srcOwnedByCallee=*/false,
-                    /*lazyArgDeferred=*/lazyArgWrapped);
-                argWrapperMinted = wrapMade;
-                if (wrapMade && v && v->getType()->isPointerTy() &&
-                    !disposeStack_.empty()) {
-                    llvm::AllocaInst* eslot;
-                    {
-                        llvm::BasicBlock& entry = currentFn_->getEntryBlock();
-                        llvm::IRBuilder<> tmp(&entry, entry.begin());
-                        eslot = tmp.CreateAlloca(v->getType());
-                        // `calloc` in `allocBB` zeroes the frame-spill struct
-                        // (#2754): the same split `allocCleanupSlot`
-                        // documents.
-                        if (!smStateStruct_)
-                            tmp.CreateStore(
-                                llvm::ConstantPointerNull::get(
-                                    llvm::cast<llvm::PointerType>(
-                                        v->getType())),
-                                eslot);
-                    }
-                    builder_.CreateStore(v, eslot);
-                    if (smStateStruct_) keepSlotInFrame(eslot);
-                    Disposal d{eslot, nullptr};
-                    d.iterEnumDispose = true;
-                    disposeStack_.back().push_back(d);
-                }
-            }
+            if (!byRef)
+                v = wrapEnumerableArg(
+                    v, types_->substitute(formalTy, ncFormalBindings),
+                    formalMod, a.value.get(), argTempSlots, &argWrapperMinted);
             ordered[pi] = v;
             orderedExprs[pi] = a.value.get();
             // fix #6336 / §28.3 *Unbound owned temporaries* + *A callee that
@@ -37318,8 +37226,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             // variant, so the two cannot both fire for one argument. Both gates
             // fail closed: a shape this misreads leaks, which is the safe
             // direction next to a double free.
-            if (!byRef && formalMod == "owned" && !disposeStack_.empty() &&
-                v && v->getType()->isPointerTy() &&
+            if (!byRef && !argWrapperMinted && formalMod == "owned" &&
+                !disposeStack_.empty() && v && v->getType()->isPointerTy() &&
                 !llvm::isa<llvm::ConstantPointerNull>(v)) {
                 const ast::Expr* av = a.value.get();
                 bool isOwnedTempArg = false;
