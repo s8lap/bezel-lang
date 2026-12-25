@@ -129,6 +129,20 @@ void expectClean(const JitResult& r, int exitCode, const std::string& out) {
 
 // The issue's program, as a string. `D` is spelled with the loop count as a
 // parameter so ROW 1 and ROW 2 share one program shape.
+//
+// fix #9646 (§7.5, v0.377) — the TARGET TYPE is NULLABLE, and the reason is
+// §7.5's own sentence: "The result type is always nullable." The `?.`
+// spelling's reference is null for a null receiver (§7.5's Evaluation), so
+// its type is the nullable function type; the conformance corpus case
+// `s7_5_0007` decides the same shape for a PROPERTY read ("the result of a
+// null-conditional Count is nullable and does not convert to int" — "a
+// non-nullable int binding of `b?.Count` is a compile error"). Before
+// #9646 the `?.` node carried NO type at all and the #9614 synthesis minted
+// a NON-nullable one, so this program bound the reference to a non-nullable
+// slot — a slot the value cannot be in. The program keeps its shape (the
+// reference is formed, the call runs, the output is 42) and takes the
+// nullable slot §7.5 gives it; the null-forgiving `!` (§7.8) is the
+// narrowing that reaches the call.
 std::string issueProgram(const char* body) {
     return std::string(
         "module M;\n"
@@ -143,8 +157,8 @@ std::string issueProgram(const char* body) {
         "end Impl;\n"
         "public class Prog\n"
         "  static method D<T>(e: T): int where T: IA\n"
-        "    var f: (int) -> int := e?.Get;\n"
-        "    return f(41);\n"
+        "    var f: ((int) -> int)? := e?.Get;\n"
+        "    return f!(41);\n"
         "  end D;\n"
         "  public static method Main()\n") + body +
            "  end Main;\n"

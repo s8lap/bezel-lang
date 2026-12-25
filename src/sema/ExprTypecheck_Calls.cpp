@@ -67078,6 +67078,32 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
             }
         }
     }
+    // fix #9646 (§7.5 rule 2 / §27.6, v0.377): the `?.` SPELLING of a
+    // METHOD REFERENCE carries the TYPE the `.` spelling carries — the
+    // callee's own signature read as a function type (§27.6) — lifted to
+    // nullable, which is §7.5's own lift ("The result type is always
+    // nullable").
+    //
+    // §7.5 rule 2 (v0.359): "`x?.M` resolves `M` as `x.M` does." The `.`
+    // spelling types the reference in `resolveMemberAccess` (the §27.6 /
+    // issue #436 block — "a bare `obj.Method` in value position ... is a
+    // method reference — a function value of type `(paramTypes) ->
+    // returnType`"), and this node is a DISTINCT AST node, so it was left
+    // UNTYPED and every reader that asks the node for its type read
+    // NOTHING. `nullCondMethodRefType` (ExprTypecheck.cpp) builds the type
+    // with `buildMethodRefType` — the SAME helper the `.` spelling and the
+    // #9614 formation-site synthesis use — so the two spellings of ONE
+    // member cannot disagree about the reference's shape.
+    //
+    // THE CALL SPELLING (`hn?.M()`) is left exactly as it is: the node is
+    // the callee there, and `typeCall` types the call from the member's
+    // SYMBOL (the `.` spelling's block says the same of `obj.Method(args)`).
+    if (!memberTy && &nm != calleeOfCallCtx_) {
+        if (TypeRef* nullCondMRefTy = nullCondMethodRefType(nm, member)) {
+            ctx_.setExprType(&nm, nullCondMRefTy);
+            return;
+        }
+    }
     if (!memberTy) return;
     if (memberTy->nullable) {
         ctx_.setExprType(&nm, memberTy);  // already nullable

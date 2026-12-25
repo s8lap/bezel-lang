@@ -8117,6 +8117,19 @@ TypeRef* ExprTC::narrowIntConstantToTarget(const ast::Expr* fromExpr,
             // reference is formed at THIS slot.
             if (sel == MethodRefOverloadResult::Unique && chosen) {
                 TypeRef* formed = const_cast<TypeRef*>(chosen);
+                // fix #9646 (§7.5 / §27.6, v0.377): the `?.` spelling's
+                // reference is NULLABLE — §7.5: "The result type is always
+                // nullable" — so the re-type publishes the NULLABLE form of
+                // the formed type: the node's own type keeps the nullability
+                // the `?.` spelling gave it, and the §22.6 ranking still
+                // sees a fresh TypeRef (the one the formed type is read
+                // through), so the cell it grades stays a CONVERTING one —
+                // exactly as the `.` spelling's cell is.
+                if (dynamic_cast<const ast::NullCondMemberExpr*>(fromExpr)) {
+                    TypeRef* lifted = ctx_.makeTypeRef(*formed);
+                    lifted->nullable = true;
+                    formed = lifted;
+                }
                 ctx_.setExprType(const_cast<ast::Expr*>(fromExpr), formed);
                 return formed;
             }
@@ -9476,6 +9489,70 @@ static bool nullCondMethodRefIsFormable(const ast::Expr* refExpr,
     return ms->genericParams.empty() && ncm->typeArgs.empty();
 }
 
+// fix #9646 (§7.5 / §27.6, v0.377): the `?.` SPELLING of a METHOD REFERENCE
+// — `x?.M` in VALUE position — and the TYPE it carries.
+//
+// THE DEFECT. The `.` spelling types the reference in `resolveMemberAccess`
+// (the §27.6 / issue #436 block: "a bare `obj.Method` in value position ...
+// is a method reference — a function value of type `(paramTypes) ->
+// returnType`"), and the `?.` spelling is a DISTINCT AST node
+// (`ast::NullCondMemberExpr`), so it was left UNTYPED: every reader that
+// asks the node for its type read NOTHING. §7.5 rule 2 (v0.359): "`x?.M`
+// resolves `M` as `x.M` does" — so the type is the `.` spelling's type with
+// the ONE difference §7.5 states: "The result type is always nullable."
+//
+// WHAT THE UNTYPED NODE COST (all measured on the base):
+//
+//   * §27.6's no-target rule (`reportUncalledOverloadedMethodRef`) asks the
+//     node's SYMBOL, so it CAN fire for this spelling — but its shape gate
+//     admitted only an identifier or a member access, so it never did:
+//     `var q := hn?.M;` over an overloaded `M` compiled and bound the
+//     FIRST-DECLARED overload, silently, while the `.` spelling of the same
+//     reference was refused;
+//   * the §5.1 conversion checks that read the node's TYPE had nothing to
+//     read: `var f := hn?.M ?? G;` drew no diagnostic at all, while the `.`
+//     spelling of the same reference drew a §5.1 error;
+//   * §22.6's per-candidate formation of a method-reference ARGUMENT
+//     (`narrowIntConstantToTarget`) RE-TYPES the argument, and it only
+//     re-types an expression whose OWN recorded type is the one being
+//     replaced — so at an OVERLOADED callee the `?.` argument was never
+//     formed, the §22.6 grid could not grade its column (an untyped column is
+//     undecidable), and the call was bound by the CANDIDATES' DECLARATION
+//     ORDER: `Sink(hn?.M)` compiled and called the first-declared candidate,
+//     while the `.` spelling was refused as an ambiguous call (§22.6).
+//
+// THE GATES — each keeps the refusal the `.` spelling's own path reports:
+//   * a method that declares type parameters of its own: the `?.` spelling
+//     names no type-argument list (§14.5's list rule / #5814), so it is not
+//     formed here either;
+//   * a STATIC member: §22.12 requires a static member to be accessed
+//     through the type name, not an instance (#9651);
+//   * an EXTENSION member: codegen's `?.` reference arm declines it
+//     (`nullCondMethodRefReceiverOk`, LlvmBackend_NullCondMRef.hpp), and the
+//     `.` spelling's extension reference is a bound reference of another
+//     shape (§27.6);
+//   * a BUILT-IN type's method: its body is the adapter lambda
+//     `formBuiltinMethodRef` forms (#10910), not a member of a receiver type.
+TypeRef* ExprTC::nullCondMethodRefType(const ast::NullCondMemberExpr& nm,
+                                        Symbol* member) {
+    auto* ms = dynamic_cast<MethodSymbol*>(member);
+    if (!ms) return nullptr;
+    if (!nullCondMethodRefIsFormable(&nm, ms)) return nullptr;
+    for (auto md : ms->modifiers)
+        if (md == "static") return nullptr;
+    if (ms->extensionDecl || !ms->parent) return nullptr;
+    if (ms->builtinAdapter) return nullptr;
+    // §27.6 / §14.1: the callee's own signature read as a function type at
+    // the RECEIVER's instantiation — `buildMethodRefType`'s formed type, the
+    // one the `.` spelling and the #9614 formation-site synthesis use.
+    TypeRef* formed = buildMethodRefType(ms, nm.target.get());
+    if (!formed) return nullptr;
+    // §7.5: "The result type is always nullable."
+    TypeRef* lifted = ctx_.makeTypeRef(*formed);
+    lifted->nullable = true;
+    return lifted;
+}
+
 // §27.6 (v0.355) *References to generic methods* / §14.5's list rule: the
 // number of type arguments the reference names on the member name.
 //
@@ -9669,11 +9746,25 @@ static void collectFreeVarBinding(
 // The receiver type a receiver-qualified method reference resolves on
 // (§26.5): the type of the qualifier. Null when the qualifier names no
 // value (the type-qualified spelling, §27.6) or carries no type.
+//
+// fix #9646 (§27.6 / §7.5 rule 2, v0.377): the `?.` SPELLING names the same
+// receiver as the `.` spelling — §7.5 rule 2: "`x?.M` resolves `M` as `x.M`
+// does" — so the receiver is read from the `?.` node's target too. Before,
+// the `?.` spelling answered "no receiver" here, and the §26.5 rule-4
+// extension tie and the §27.6 selection's own tie report could not read it.
 static const TypeRef* methodRefReceiverType(const SemaContext& ctx,
                                              const ast::Expr* refExpr) {
-    const auto* rma = dynamic_cast<const ast::MemberAccessExpr*>(refExpr);
-    if (!rma || !rma->target) return nullptr;
-    return ctx.exprType(*rma->target);
+    if (const auto* rma =
+            dynamic_cast<const ast::MemberAccessExpr*>(refExpr)) {
+        if (!rma->target) return nullptr;
+        return ctx.exprType(*rma->target);
+    }
+    if (const auto* ncm =
+            dynamic_cast<const ast::NullCondMemberExpr*>(refExpr)) {
+        if (!ncm->target) return nullptr;
+        return ctx.exprType(*ncm->target);
+    }
+    return nullptr;
 }
 
 // fix #10426 (§27.6 / §14.1, v0.361): the receiver EXPRESSION of a
@@ -10535,7 +10626,18 @@ bool ExprTC::reportUncalledOverloadedMethodRef(const ast::Expr* initExpr,
     // — the record was called with the right operand type and never needed
     // any target-typed disambiguation at all.
     if (!dynamic_cast<const ast::IdentifierExpr*>(initExpr) &&
-        !dynamic_cast<const ast::MemberAccessExpr*>(initExpr))
+        !dynamic_cast<const ast::MemberAccessExpr*>(initExpr) &&
+        // fix #9646 (§27.6 / §7.5 rule 2, v0.377): the `?.` SPELLING of a
+        // method reference is a THIRD shape of the same reference — a
+        // DISTINCT AST node (`ast::NullCondMemberExpr`), which §7.5 rule 2
+        // resolves "as `x.M` does". The gate above excluded it, so the
+        // no-target rule NEVER reached it: `var q := hn?.M;` over an
+        // overloaded `M` compiled and bound the FIRST-DECLARED overload,
+        // silently — §27.6: "When no target type is available ... the
+        // reference is ambiguous and the compiler reports an error pointing
+        // to the candidate overloads." The `.` spelling of the same
+        // reference was refused.
+        !dynamic_cast<const ast::NullCondMemberExpr*>(initExpr))
         return false;
     auto* ms = dynamic_cast<MethodSymbol*>(ctx_.exprSymbol(*initExpr));
     if (!ms) return false;

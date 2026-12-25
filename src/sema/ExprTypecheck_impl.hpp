@@ -6905,6 +6905,28 @@ private:
     TypeRef* buildMethodRefType(const MethodSymbol* ms,
                                 const ast::Expr* recvTarget = nullptr);
 
+    // fix #9646 (§7.5 / §27.6, v0.377): the `?.` SPELLING of a METHOD
+    // REFERENCE — `x?.M` in VALUE position — and the type it carries.
+    //
+    // The `.` spelling types the reference in `resolveMemberAccess` (the
+    // §27.6 / issue #436 block), and the `?.` spelling is a DISTINCT AST
+    // node (`ast::NullCondMemberExpr`), so it was left UNTYPED and every
+    // reader that asks the node for its type read NOTHING. §7.5 rule 2
+    // (v0.359): "`x?.M` resolves `M` as `x.M` does" — so the type is the
+    // `.` spelling's type with the ONE difference §7.5 states: "The result
+    // type is always nullable."
+    //
+    // The formed type is `buildMethodRefType`'s — the callee's own signature
+    // read as a function type at the RECEIVER's instantiation (§27.6 /
+    // §14.1) — the SAME helper the `.` spelling and the #9614
+    // formation-site synthesis use, so the two spellings of ONE member
+    // cannot disagree about the reference's shape.
+    //
+    // Null when the member is not one this spelling forms — each gate keeps
+    // the refusal the `.` spelling's own path reports (see the definition).
+    TypeRef* nullCondMethodRefType(const ast::NullCondMemberExpr& nm,
+                                    Symbol* member);
+
     // §27.6 (v0.355): the candidate set a method reference's overload
     // selection ranks over. For an ordinary method it is the same-name
     // overloads of the receiver's class hierarchy (`collectHierarchyOverloads`);
