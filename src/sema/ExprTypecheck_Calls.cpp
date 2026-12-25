@@ -66194,8 +66194,38 @@ void ExprTC::resolveNullCondMember(const ast::NullCondMemberExpr& nm) {
     // before), then lift. Only the builtin time value records are admitted: the
     // member set is whatever the `.` form types, so the two spellings cannot
     // drift apart.
+    //
+    // fix #11427 (§7.5, stdlib §2.5, v0.377): the receiver need NOT be
+    // NULLABLE.  §7.5, verbatim: "`x?.M` returns null if `x` is null;
+    // otherwise it performs the access. The result type is always nullable".
+    // A receiver that is NOT nullable is never null, so the access OCCURS and
+    // the result is the member's DECLARED type, lifted to nullable — the
+    // same answer the nullable receiver gives when it is present.
+    //
+    // THE DEFECT (issue #11427, MEASURED on r49-batch49p at 73022ecbf).  The
+    // gate above was `recvTyForDiag->nullable`, so a `?.` over a NON-nullable
+    // `DateTime` / `TimeSpan` / `DateOnly` / `TimeOnly` found NO arm: the
+    // `?.` node stayed UNTYPED, and an UNTYPED expression is a SILENT ACCEPT
+    // (the permissive-acceptance backstop dropped the whole enclosing
+    // statement — codegen's #3079 note: "the argument of this
+    // `Console.WriteLine` failed to lower to a value, so the whole statement
+    // emits nothing — not even the line terminator"), so
+    // `Console.WriteLine(d?.Year ?? -1)` printed NOTHING where §7.5 requires
+    // the year, and `var y: int? := d?.Year;` degraded to a zero-initialised
+    // slot (codegen's #2434 note) and read the DEFAULT `-1`.
+    //
+    // The TIME-VALUE records have no entry in §9.5's built-in-record
+    // COMPONENT table (the #11369 commit's own handback says so: "The
+    // TIME-VALUE records (`DateTime`, `TimeSpan`, `DateOnly`, `TimeOnly`)
+    // have no entry in the component table, so their components are still
+    // untyped over a non-nullable receiver (`d?.Year` still reads the
+    // DEFAULT)"), so the #11369 arm — which types the `?.` read of a built-in
+    // record's DECLARED COMPONENT over a NON-nullable receiver — could not
+    // reach them.  This arm is the authority for the time-value family, and
+    // it reads the member's type from the `.` TWIN — the `.` spelling's OWN
+    // answer — so the two spellings of ONE member cannot disagree about it.
     if (!member && &nm != calleeOfCallCtx_ && recvTyForDiag &&
-        recvTyForDiag->nullable && !ctx_.exprType(nm) &&
+        !ctx_.exprType(nm) &&
         isBuiltinTimeValueRecord(recvTyForDiag)) {
         const std::size_t mark = ctx_.diagnostics().diagnostics().size();
         const std::size_t errsBefore = ctx_.diagnostics().errorCount();

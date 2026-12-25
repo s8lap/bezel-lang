@@ -7400,6 +7400,57 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 return tvPhi;
             }
         }
+        // fix #11427 (§7.5, stdlib §2.5, v0.377): the `?.` MEMBER READ over a
+        // TIME-VALUE record whose receiver is NOT nullable — `d?.Year` /
+        // `t?.TotalDays` / `o?.Hour` / `u?.Minute` over a `DateTime` /
+        // `TimeSpan` / `DateOnly` / `TimeOnly`.
+        //
+        // THE DEFECT (issue #11427, MEASURED on r49-batch49p at 73022ecbf).
+        // The `?.` node over such a receiver carried NO TYPE (sema's
+        // `resolveNullCondMember` gated every time-value arm on a NULLABLE
+        // receiver), so the whole access lowered to NOTHING: the enclosing
+        // statement emitted nothing at all (codegen's #3079 note) and a local
+        // degraded to a zero-initialised slot (codegen's #2434 note), so
+        // `Console.WriteLine(d?.Year ?? -1)` printed NOTHING and
+        // `var y: int? := d?.Year;` read the DEFAULT `-1` where §7.5
+        // requires the year.
+        //
+        // THE RULE. §7.5 (v0.377), verbatim: "`x?.M` returns null if `x` is
+        // null; otherwise it performs the access. The result type is always
+        // nullable". A receiver that is NOT nullable is never null, so the
+        // access OCCURS — the same answer the nullable receiver gives when it
+        // is present.
+        //
+        // THE LOWERING. The member is read through the `.` spelling's OWN
+        // lowering, over a synthetic `.` node whose target is a pinned
+        // placeholder carrying the receiver's VALUE, typed as the receiver's
+        // NON-nullable type (the value the access meets on the path where it
+        // runs) — the #6681 / #6024 pattern the `?.` arms use, and the ONE
+        // shared `?.`-over-a-built-in-record function
+        // (`lowerNullCondBuiltinMember`) the `Range` / `JsonOptions` /
+        // `ExceptionInfo` reads use too. The result is the §7.5 nullable of
+        // the member's DECLARED type: a VALUE-typed member wraps into the
+        // tagged `{i8 hasValue; T}` carrier (§7.2).
+        //
+        // The member's DECLARED type is the `?.` node's OWN type with the
+        // §7.5 lift undone (the lift is the ONLY difference between the two
+        // spellings, §7.5: "The result type is always nullable") — so the
+        // two spellings of ONE member cannot disagree about it. No time-value
+        // property is itself nullable (stdlib §2.5 declares them `int` /
+        // `long` / `double` / `DateOnly` / `TimeOnly` / the two enums), so
+        // undoing the lift IS the declared type.
+        if (const sema::TypeRef* tvnRcvTy = ctx_.exprType(*nm->target)) {
+            const std::string_view tvnHead = builtinTypeName(tvnRcvTy);
+            const sema::TypeRef* tvnResTy = ctx_.exprType(e);
+            if (!tvnRcvTy->nullable && tvnResTy && tvnResTy->nullable &&
+                (tvnHead == "DateTime" || tvnHead == "TimeSpan" ||
+                 tvnHead == "DateOnly" || tvnHead == "TimeOnly") &&
+                isNullableValueTy(tvnResTy)) {
+                sema::TypeRef* tvnTwinTy = ctx_.makeTypeRef(*tvnResTy);
+                tvnTwinTy->nullable = false;
+                return lowerNullCondBuiltinMember(e, tvnTwinTy);
+            }
+        }
         // fix #8232 (§7.5 / §7.2, stdlib §4.8 / §5, v0.355): `e?.Key` /
         // `e?.Value` on a `DictionaryEntry<K, V>?` receiver -- the type §5's
         // `ElementAtOrNull(index: int): T?` yields on a dictionary, and the
