@@ -21,7 +21,7 @@
 // sema/BuiltinInterfaceAncestors.hpp (the built-in collection-to-interface
 // relation), which the same reasoning produced.
 //
-// WHAT THE TABLES HOLD. `kBuiltinInterfaceExtensionEdges` is the standard
+// WHAT THE TABLES HOLD. `builtinInterfaceExtensionEdges()` is the standard
 // library's own declaration of what each built-in interface EXTENDS (stdlib
 // §4.1 / §4.2 / §4.12 / §4.13 / §5), and `kBuiltinIfaceMembers` is the
 // standard library's own declaration of the MEMBERS each built-in interface
@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/BuiltinDeclaredBases.hpp"  // the standard library's declared bases
 #include "common/BuiltinRegistry.hpp"  // builtinDisposalFamilyParent — the §2.10 disposal edges
 #include "sema/TypeRef.hpp"
 
@@ -97,23 +98,43 @@ struct BuiltinInterfaceEdge {
     std::size_t parentArity;  // the parent's type-argument count
     std::size_t argIndex;     // which of the head's arguments fills it
 };
-constexpr std::array<BuiltinInterfaceEdge, 10> kBuiltinInterfaceExtensionEdges = {{
-    // §4.1 — the borrowing collection family.
-    {"IReadOnlyCollection", "IEnumerable", 1, 0},
-    {"IReadOnlyList", "IReadOnlyCollection", 1, 0},
-    {"ICollection", "IReadOnlyCollection", 1, 0},
-    {"IList", "IReadOnlyList", 1, 0},
-    {"IList", "ICollection", 1, 0},
-    // §4.2 — the owning collection family. The `IDisposable` edge of
-    // `IOwningCollection` is the disposal table's, not a second copy here.
-    {"IOwningCollection", "IReadOnlyCollection", 1, 0},
-    {"IOwningList", "IReadOnlyList", 1, 0},
-    {"IOwningList", "IOwningCollection", 1, 0},
-    // §5 — the LINQ grouping and ordering interfaces. `IGrouping<TKey, T>`
-    // extends `IEnumerable<T>` — the SECOND argument rides the edge.
-    {"IGrouping", "IEnumerable", 1, 1},
-    {"IOrderedEnumerable", "IEnumerable", 1, 0},
-}};
+// The edges are not written here: they are read from the one table of the
+// standard library's declarations (common/BuiltinDeclaredBases.hpp, which
+// scripts/check_builtin_declared_bases.py keeps true to the document). An
+// edge is a base of an interface row of the form `Parent<$i>`; a base
+// without type arguments is `IDisposable` or `IAsyncDisposable`, the disposal
+// table's edge, as above.
+inline const std::vector<BuiltinInterfaceEdge>& builtinInterfaceExtensionEdges() {
+    static const std::vector<BuiltinInterfaceEdge> edges = [] {
+        std::vector<BuiltinInterfaceEdge> out;
+        for (const auto& row : common::kBuiltinDeclaredTypes) {
+            if (row.kind != common::BuiltinTypeKind::Interface) continue;
+            std::string_view rest = row.bases;
+            while (!rest.empty()) {
+                // One base: up to the next comma outside `<...>`.
+                std::size_t end = 0, depth = 0;
+                for (; end < rest.size(); ++end) {
+                    if (rest[end] == '<') ++depth;
+                    else if (rest[end] == '>') --depth;
+                    else if (rest[end] == ',' && depth == 0) break;
+                }
+                const std::string_view base = rest.substr(0, end);
+                rest.remove_prefix(end < rest.size() ? end + 1 : end);
+                const std::size_t open = base.find("<$");
+                if (open == std::string_view::npos || base.back() != '>') continue;
+                std::size_t index = 0;
+                bool digits = open + 2 < base.size() - 1;
+                for (std::size_t i = open + 2; i + 1 < base.size(); ++i) {
+                    if (base[i] < '0' || base[i] > '9') { digits = false; break; }
+                    index = index * 10 + static_cast<std::size_t>(base[i] - '0');
+                }
+                if (digits) out.push_back({row.head, base.substr(0, open), 1, index});
+            }
+        }
+        return out;
+    }();
+    return edges;
+}
 
 // fix #10533 (spec §14.2 *Interface conformance* rule 2, stdlib §2.10 / §2.14
 // / §2.15 / §2.18 / §4.1 / §4.2 / §4.12 / §4.13 / §5 / §6.5, v0.361): the
@@ -303,7 +324,7 @@ inline void collectBuiltinIfaceMembers(
     if (iface.empty()) return;
     // The walk's own node carries the head's ARGUMENTS: the head's own for the
     // root, and — over an extension edge — the argument the edge passes up
-    // (`kBuiltinInterfaceExtensionEdges`'s own `argIndex`: every collection
+    // (`builtinInterfaceExtensionEdges()`'s own `argIndex`: every collection
     // edge passes its FIRST argument up, and `IGrouping<TKey, T>`'s edge
     // passes its SECOND — stdlib §5).
     struct Node {
@@ -318,7 +339,7 @@ inline void collectBuiltinIfaceMembers(
         for (const auto& m : kBuiltinIfaceMembers)
             if (m.iface == node.head)
                 out.push_back(CollectedBuiltinIfaceMember{&m, node.args});
-        for (const auto& e : kBuiltinInterfaceExtensionEdges) {
+        for (const auto& e : builtinInterfaceExtensionEdges()) {
             if (e.head != node.head) continue;
             if (!seen.insert(e.parent).second) continue;
             std::vector<TypeRef*> parentArgs(e.parentArity, nullptr);

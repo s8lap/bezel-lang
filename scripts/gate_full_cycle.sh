@@ -1238,6 +1238,33 @@ if ! python3 scripts/check_emitter_member_count.py --strict \
 fi
 say "emitter-member-count phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_emittermembers.log"))"
 
+# ── BUILT-IN DECLARED-BASES PHASE (R49, #6073) ──────────────────────────────
+# src/common/BuiltinDeclaredBases.hpp is what the declared-supertype relation
+# reads for a standard-library class or interface, and a type with a row is
+# COMPLETE there: the relation may conclude "no conversion" from it.  A row
+# that misses a base the document declares refuses a valid conversion, so the
+# table is compared with docs/Bezel_Standard_Library.md.
+#
+# BUILD-FREE SOURCE ratchet: it reads the document and the sources as text.
+say "builtin-declared-bases phase: self-test + table against the stdlib document"
+if ! python3 scripts/check_builtin_declared_bases.py --self-test \
+      > "$LOGDIR/${TAG}_declaredbases.log" 2>&1; then
+  say "CYCLE FAILURE: check_builtin_declared_bases SELF-TEST failed. See"
+  say "  $LOGDIR/${TAG}_declaredbases.log"
+  sed -n '1,20p' "$LOGDIR/${TAG}_declaredbases.log" 2>/dev/null | sed 's/^/  | /' \
+    | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+if ! python3 scripts/check_builtin_declared_bases.py --strict \
+      >> "$LOGDIR/${TAG}_declaredbases.log" 2>&1; then
+  say "CYCLE FAILURE: the built-in declared-base table and the standard library"
+  say "  document disagree. See $LOGDIR/${TAG}_declaredbases.log"
+  sed -n '/check_builtin_declared_bases:/,$p' "$LOGDIR/${TAG}_declaredbases.log" \
+    2>/dev/null | head -40 | sed 's/^/  | /' | tee -a "$CYCLE_LOG" >/dev/null
+  exit 1
+fi
+say "builtin-declared-bases phase: GREEN ($(tail -1 "$LOGDIR/${TAG}_declaredbases.log"))"
+
 # ── AOT-SUPPORT INCLUDE PHASE (R49) ─────────────────────────────────────────
 # Nearly every test includes tests/support/aot_support.hpp, so an internal
 # compiler header reached from it makes an edit there recompile the suite.

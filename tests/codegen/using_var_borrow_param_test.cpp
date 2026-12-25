@@ -41,11 +41,19 @@ using bezel::test::runAotChecked;
 //    freed by thread T0 here: #1 bz$Probe.Program$Take"
 // After the fix: the callee disposes nothing, the caller's `src.Dispose()`
 // prints the single `DTOR`, and the program runs clean.
+//
+// `Res` lists `IAsyncDisposable` here, in the next row and in the `owned` row
+// below: a class conforms to
+// an interface that extends `IDisposable` "only by listing it" (§14.2
+// *Interface conformance* rule 1, v0.370), and the assignment check now
+// refuses a `Res` that does not (#6073).
 BEZEL_TEST(using_var_borrow_param, interface_param_borrow_is_not_disposed_spec_28_10_7387) {
     bezel::test::JitResult r = runAotChecked(R"(
 module M;
-public class Res
+public class Res: IAsyncDisposable
   public constructor() end constructor;
+  public async method DisposeAsync(): Task
+  end DisposeAsync;
   destructor Console.WriteLine("DTOR"); end destructor;
 end Res;
 public class Program
@@ -72,8 +80,10 @@ end Program;
 BEZEL_TEST(using_var_borrow_param, declared_interface_param_borrow_is_not_disposed_spec_28_10_7387) {
     bezel::test::JitResult r = runAotChecked(R"(
 module M;
-public class Res
+public class Res: IAsyncDisposable
   public constructor() end constructor;
+  public async method DisposeAsync(): Task
+  end DisposeAsync;
   destructor Console.WriteLine("DTOR"); end destructor;
 end Res;
 public class Program
@@ -165,8 +175,10 @@ end Program;
 BEZEL_TEST(using_var_borrow_param, owned_param_alias_disposes_exactly_once_spec_28_10_7387) {
     bezel::test::JitResult r = runAotChecked(R"(
 module M;
-public class Res
+public class Res: IAsyncDisposable
   public constructor() end constructor;
+  public async method DisposeAsync(): Task
+  end DisposeAsync;
   destructor Console.WriteLine("DTOR"); end destructor;
 end Res;
 public class Program

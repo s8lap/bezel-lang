@@ -3767,6 +3767,15 @@ private:
             nullptr,
         bool allowMethodRefOverloadSelection = true,
         bool allowDictionaryEntrySource = false);
+    // The rows of §5.1 that `checkAssignable` applies first. A pair that no
+    // row refuses is then put to the declared-supertype relation
+    // (sema/DeclaredSupertypes.hpp) by `checkAssignable` itself.
+    void checkAssignableRows(
+        TypeRef* from, TypeRef* to, SourceLocation loc,
+        const std::string& what, const ast::Expr* fromExpr,
+        const std::unordered_set<std::string_view>* freeTypeParamNames,
+        bool allowMethodRefOverloadSelection,
+        bool allowDictionaryEntrySource);
 
     // fix #11335 (§5.1 / §12.9 / §27.1.1, v0.376): does the SOURCE's return
     // slot type REACH the TARGET's return slot type — the relation §27.1.1's

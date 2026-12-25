@@ -32,6 +32,7 @@
 #include "sema/BuiltinMethodSymbols.hpp"
 #include "sema/ConstFold.hpp"
 #include "sema/OpenTypeBound.hpp"  // typeBoundImplies (§14.2 / §26.4)
+#include "sema/DeclaredSupertypes.hpp"  // the one reader of declared bases (§5.1, §14.2)
 #include "sema/SubstArgs.hpp"  // fix #4212: shared generic-substitution walker (§14.1 / §27.8, v0.298)
 #include "sema/TypeInstantiationSites.hpp"  // fix #10892: the generic TYPE's instantiation sites, published by the Resolver (§14.1 / §3.6 rule 2)
 #include "sema/TypeSpelling.hpp"    // spellTypeRefWithArgs: the one speller of a resolved type
@@ -11641,7 +11642,43 @@ static std::string spanViewConversionRefusedMessage(const TypeRef* from,
     return msg;
 }
 
+// per §5.1 *Reference conversions*, §14.2 *Interface conformance* (v0.370): a
+// named type converts to another named type only along its declarations: "class
+// to base class, transitively", "a type to an interface it implements or
+// conforms to", "interface to extended interface" — and a type conforms to an
+// interface "exactly when" a declaration lists it, `IDisposable` being "the
+// only interface a class conforms to unlisted". The rows below accept what
+// none of them names (#6073), so a pair they let through is put to the
+// declared-supertype relation, and refused when every declaration of the
+// source was read and none reaches the target's head. A source the relation
+// does not know in full keeps the rows' answer, and so does a downcast: the
+// rows refuse it themselves and admit it where a type test has narrowed the
+// value (§7.4, §12.7), which the two types alone do not show.
 void ExprTC::checkAssignable(
+    TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
+    const ast::Expr* fromExpr,
+    const std::unordered_set<std::string_view>* freeTypeParamNames,
+    bool allowMethodRefOverloadSelection, bool allowDictionaryEntrySource) {
+    const std::size_t errorsBefore = ctx_.diagnostics().errorCount();
+    checkAssignableRows(from, to, loc, what, fromExpr, freeTypeParamNames,
+                        allowMethodRefOverloadSelection,
+                        allowDictionaryEntrySource);
+    if (ctx_.diagnostics().errorCount() != errorsBefore) return;
+    DeclaredSupertypes declared(ctx_);
+    if (declared.reach(from, to).verdict != SupertypeReach::NotReached ||
+        declared.isDowncast(from, to))
+        return;
+    ctx_.diagnostics().report(
+        Severity::Error, loc,
+        std::string("the ") + what + " has a type that is not implicitly "
+        "convertible to the target type (§5.1): `" +
+        std::string(namedTypeSimpleName(from)) + "` neither is `" +
+        std::string(namedTypeSimpleName(to)) + "` nor derives from, "
+        "implements or extends it, and a named type converts to another only "
+        "along its declarations");
+}
+
+void ExprTC::checkAssignableRows(
     TypeRef* from, TypeRef* to, SourceLocation loc, const std::string& what,
     const ast::Expr* fromExpr,
     const std::unordered_set<std::string_view>* freeTypeParamNames,
@@ -15259,45 +15296,14 @@ void ExprTC::checkAssignable(
                 !toIsTypeVar && !isStdlibValueBuiltinType(to) &&
                 isCompilerKnownClassName(to->headName());
             if (fromIsUserClass && toIsBuiltinClass) {
-                // The built-in class must be on the user class's ANCESTOR
-                // chain (§5.1's "class to base class, transitively").
-                // `namedAncestorChain` walks the declared bases — including the
-                // built-in ones, which carry no TypeSymbol and so live in the
-                // AST base list (#3139) — and the built-in exception
-                // hierarchy; its FIRST entry is the type ITSELF, and that
-                // entry must be skipped: a user class may be NAMED after a
-                // built-in class (`class StringBuilder` in a user's own
-                // module is a DISTINCT type, §2.2), and its own name must
-                // not make the conversion legal.
-                //
-                // fix #11193 (§5.1 / §27.8 / §2.2, v0.376): the ancestor is
-                // compared by its RESOLVED head, not by the SPELLING the
-                // source wrote. A base class named through a type alias —
-                // `type SAlias := Stream; class MyStream : SAlias` — IS the
-                // aliased built-in: §27.8 "a type alias is a pure synonym — it
-                // does not create a new type", and §2.2 "identity, equality,
-                // and method dispatch all see through the alias". The chain
-                // entry's name is the spelling (`SAlias`), so the spelling
-                // comparison never matched the built-in and the conversion
-                // was REFUSED although §5.1's "class to base class,
-                // transitively" admits it — a valid program refused, and the
-                // compiler's own runtime type test (`s is Stream`) and its own
-                // member lookup (`s.Read(..)`, `s.CanRead`) said the class IS
-                // a `Stream` on that same compiler.
-                //
-                // The head is read through `namedTypeSimpleName` — the ONE
-                // alias-transparent simple-name read (sema/
-                // BuiltinInterfaceAncestors.hpp) — and not through a second
-                // reader written here.
-                bool reaches = false;
-                const std::vector<std::pair<std::string_view, TypeRef*>>
-                    chain = namedAncestorChain(from);
-                for (std::size_t i = 1; i < chain.size(); ++i) {
-                    if (namedTypeSimpleName(chain[i].second) == to->headName()) {
-                        reaches = true;
-                        break;
-                    }
-                }
+                // "class to base class, transitively" is the declared-supertype
+                // relation's question (sema/DeclaredSupertypes.hpp). It reads
+                // the bases the class declares, through an alias (§27.8: "a
+                // pure synonym"), and never the class's own name: a user's
+                // `class StringBuilder` is a distinct type (§2.2).
+                const bool reaches =
+                    DeclaredSupertypes(ctx_).reach(from, to).verdict ==
+                    SupertypeReach::Reached;
                 if (!reaches) {
                     const std::string f(from->declaration->name),
                                       t(to->headName());
@@ -22242,7 +22248,10 @@ static bool isValueTypeArg(const TypeRef* t) {
         // are not §12.9 generic-interface type arguments in practice (their
         // identity is structural), and the conservative `false` here would
         // just leave them to the reference-type branch — same as today.
-        return isValueBuiltinByName(namedTypeSimpleName(t));
+        // `DictionaryEntry<K, V>` is a record too (stdlib §4.8): the entries
+        // of a dictionary are no `IEnumerable<Object>` (§12.9, v0.370).
+        return isValueBuiltinByName(namedTypeSimpleName(t)) ||
+               isDefinitelyValueTypedElement(t);
     }
     return false;
 }

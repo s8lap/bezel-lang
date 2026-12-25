@@ -499,6 +499,7 @@ add_library(bezel_core STATIC
     src/sema/ExprTypecheck.cpp
     src/sema/ExprTypecheck_Constants.cpp
     src/sema/SubstArgs.cpp
+    src/sema/DeclaredSupertypes.cpp
     src/sema/ExprTypecheck_Exprs.cpp
     src/sema/ExprTypecheck_Calls.cpp
     src/sema/DefiniteAssignment.cpp

@@ -11437,7 +11437,7 @@ static bool collectBuiltinBaseMemberNames(
 // with every member name written out again — is GONE. The member list now
 // comes from `kBuiltinIfaceMembers` (sema/BuiltinIfaceMembers.hpp), the
 // standard library's own declarations, closed over the standard library's own
-// EXTENSION edges (`kBuiltinInterfaceExtensionEdges`) — the same table and the
+// EXTENSION edges (`builtinInterfaceExtensionEdges()`) — the same table and the
 // same closure the §14.2 BOUND walk reads (fix #10533's
 // `collectBuiltinIfaceMembers`). Two mirrors of one standard library cannot
 // agree, and the mirror the §12.5 site read was the incomplete one: it
@@ -17400,7 +17400,7 @@ static bool builtinInterfaceExtends(std::string_view head, std::string_view ance
     for (std::size_t i = 0; i < frontier.size(); ++i) {
         const std::string_view cur = frontier[i];
         if (cur == ancestor) return true;
-        for (const auto& e : kBuiltinInterfaceExtensionEdges)
+        for (const auto& e : builtinInterfaceExtensionEdges())
             if (e.head == cur && seen.insert(e.parent).second)
                 frontier.push_back(e.parent);
         const std::string_view dp = common::builtinDisposalFamilyParent(cur);
@@ -17420,7 +17420,7 @@ static bool builtinInterfaceExtends(std::string_view head, std::string_view ance
 // candidate that lists `IList<int>` conforms to `IEnumerable<int>` — the
 // element type rides the extension edge — and NOT to `IEnumerable<char>`.
 //
-// The edge carries the POSITION it passes up (`kBuiltinInterfaceExtensionEdges`:
+// The edge carries the POSITION it passes up (`builtinInterfaceExtensionEdges()`:
 // every collection edge passes its FIRST argument up, and `IGrouping<TKey, T>`
 // extends `IEnumerable<T>` — so THAT edge passes its SECOND up), so the walk
 // composes a slot map from the descendant's arguments to the ancestor's.
@@ -17446,7 +17446,7 @@ static bool builtinIfaceAncestorArgs(std::string_view descendant,
     const std::size_t kMaxWalk = 64;  // defensive: the table is ten edges
     for (std::size_t i = 0; i < frontier.size() && i < kMaxWalk; ++i) {
         const Node node = frontier[i];  // a copy: `frontier` may reallocate
-        for (const auto& e : kBuiltinInterfaceExtensionEdges) {
+        for (const auto& e : builtinInterfaceExtensionEdges()) {
             if (e.head != node.head) continue;
             if (e.argIndex >= node.slots.size()) continue;  // malformed
             if (!seen.insert(e.parent).second) continue;
@@ -19760,7 +19760,7 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     // through a user interface that extends it (§14.2 rules 1-4 and 7: "lists
     // I (or any interface extending I) in its inheritance clause"). The
     // "or any interface extending I" half is the BUILT-IN extension edges of
-    // the standard library (`kBuiltinInterfaceExtensionEdges` above, plus the
+    // the standard library (`builtinInterfaceExtensionEdges()` above, plus the
     // disposal family's own chain): a candidate that lists `IList<int>`
     // conforms to `IEnumerable<int>` (stdlib §4.1 and §4.12) and one that
     // lists `IAsyncDisposable` conforms to `IDisposable` (stdlib §2.10).
