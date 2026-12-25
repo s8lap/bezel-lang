@@ -109,6 +109,29 @@ BEZEL_TEST(interp_bare_tparam_nullable_4953, issue_generic_class_field_hole_18_5
         "41\n(41)\nnull\n(True)\n");
 }
 
+// per §7.1 / §14.1 / §18.5: `T?` at T = string is a `string?`, and a null
+// one renders as "null". Without the fix: a null pointer read, on 3450bd592
+// too.
+BEZEL_TEST(interp_bare_tparam_nullable_4953, nullable_type_parameter_at_string_18_5) {
+    expectPrints4934(
+        "module Conf; "
+        "public class Box<T> "
+        "  public v: T? := null; "
+        "  public constructor() end constructor; "
+        "  public method Show(): string => $\"<{v}|{v,6}>\"; "
+        "end Box; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    using var b := new Box<string>(); "
+        "    Console.WriteLine(b.Show()); "
+        "    b.v := \"ab\" + 1.ToString(); "
+        "    Console.WriteLine(b.Show()); "
+        "    return 0; "
+        "  end Main; "
+        "end Program;",
+        "<null|  null>\n<ab1|   ab1>\n");
+}
+
 // per §18.5 / §14.1 (v0.307), fix #4934 / #4953 — 50 renders in a loop,
 // alternating null and present; the concatenated length pins every hole
 // (each present render is the decimal of i, each null render is "null").

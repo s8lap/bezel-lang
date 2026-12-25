@@ -10032,18 +10032,16 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs,
     // parameterless ctor.
     bool isThis = false;
     std::size_t startIdx = 0;
-    if (!body.empty()) {
-        if (const ast::CallExpr* chain =
-                chainCallOf(*body[0], isThis)) {
-            emitChainCall(chain, isThis, cs);
-            startIdx = 1;
-        } else {
-            emitImplicitBase(type, currentThis_);
-        }
+    const ast::CallExpr* chain =
+        body.empty() ? nullptr : chainCallOf(*body[0], isThis);
+    if (chain) {
+        emitChainCall(chain, isThis, cs);
+        startIdx = 1;
     } else {
-        // The arguments of an inheritance clause (§22.10) are lowered in this
-        // frame, before its first scope: what they leave to dispose (§37.6)
-        // is released after the base call, as for `base(...)`.
+        // The arguments of an inheritance clause (§22.10), or the defaults
+        // of the base's constructor (§22.5), are lowered in this frame,
+        // before its first scope: what they leave to dispose (§37.6) is
+        // released after the base call, as for `base(...)`.
         RootCleanupScope clauseRoot(*this);
         emitImplicitBase(type, currentThis_);
     }
@@ -10056,7 +10054,17 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs,
     // reclaimed by the `new` site (emitNewPendingCheck). It is intentionally
     // emitted BEFORE installing the body's cleanup propagate (below), so the
     // base-call throw does not run the derived cleanup.
+    //
+    // The capture cells that the chain left for the body's root scope are
+    // freed on this edge too: no scope is open here.
+    std::vector<Disposal> chainCells;
+    for (const Disposal& d : pendingChainOutDisposals_)
+        if (d.boxedCellFree || d.boxedCellFreeDeferred || d.cellRelease)
+            chainCells.push_back(d);
+    const bool cellScope = disposeStack_.empty() && !chainCells.empty();
+    if (cellScope) disposeStack_.push_back(std::move(chainCells));
     emitPendingCheck();
+    if (cellScope) disposeStack_.pop_back();
 
     // §22.9 step-3 (FINDING [4]): install a constructor-cleanup block as the
     // propagate target for the BODY. An exception in the ctor body (step 3) must
@@ -12923,6 +12931,22 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                 refs_->emitBoxRelease(b);
             for (llvm::Value* cl : chainClosureArgs)
                 if (!protoUniformFn()) refs_->emitClosureRelease(cl);
+            // A capture cell lives as long as its variable (§27.5), and the
+            // body after the chain still names the parameters: the cells go
+            // to the body's root scope.
+            if (chainOutsideScopes) {
+                std::vector<Disposal>& scope = disposeStack_.back();
+                auto cells = std::stable_partition(
+                    scope.begin(), scope.end(), [](const Disposal& d) {
+                        return !d.boxedCellFree && !d.boxedCellFreeDeferred &&
+                               !d.cellRelease;
+                    });
+                pendingChainOutDisposals_.insert(
+                    pendingChainOutDisposals_.end(),
+                    std::make_move_iterator(cells),
+                    std::make_move_iterator(scope.end()));
+                scope.erase(cells, scope.end());
+            }
             // §28.3.11 K8.1 (v0.361): the chain call is the boundary of the
             // temps its arguments parked (no statement encloses it).
             chainRoot.close(ManagedValue{});
@@ -12956,10 +12980,8 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             // empty stack and SIGSEGV. The chain-call ctor body is the
             // captured cell's enclosing scope — there's no further body in
             // the typical chain-only ctor, so a transient disposal-scope
-            // pushed here, drained by `emitDisposals` immediately, is the
-            // right lifetime: the cell is freed at the chain-call return
-            // point, mirroring `lowerCall` / `lowerNew`'s §28.14 discipline
-            // (which run inside a scope already on the stack). The
+            // is pushed here for the helper to write to, and its frees go to
+            // the body's root scope. The
             // helper's #966/#1017/#969/#3403 soundness checks still gate
             // every entry — owner-disposal deferral still pushes onto
             // `disposeStack_[ownerScopeIdx]` if a higher-scope disposal
@@ -12973,8 +12995,8 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             } else if (!chainClosureArgs.empty()) {
                 // Empty stack arm: chain-call ctor with no enclosing
                 // scope. Push a transient scope, let the helper register
-                // the cell-free on it, then drain it here at the
-                // chain-call's normal-return edge. The helper's
+                // the cell-free on it, then hand it to the body's
+                // root scope. The helper's
                 // `disposeStack_.back().push_back(dc)`
                 // writes to THIS scope (now at index 0), not to a
                 // stale empty stack.
@@ -13006,7 +13028,10 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
                         ce.pushScopeDepth = transientDepth;
                 }
                 consumeLastLambdaCapturedCells();
-                emitDisposals(disposeStack_.back(), /*isUnwind=*/false);
+                // Not freed here: the body still names the parameters.
+                pendingChainOutDisposals_.insert(
+                    pendingChainOutDisposals_.end(),
+                    disposeStack_.back().begin(), disposeStack_.back().end());
                 disposeStack_.pop_back();
             }
         }

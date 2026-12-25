@@ -18019,6 +18019,13 @@ bool Emitter::RootCleanupScope::close(const ManagedValue& keep) {
                         scope.end());
         kept = scope.size() != before;
     }
+    // The temporaries of the full expression end before the scope's variables
+    // (§37.6). A parked closure's environment gives back what its capture cells
+    // hold, and a call inside the expression frees those cells in this scope:
+    // the closures go last, because a scope is released from its end.
+    std::stable_partition(scope.begin(), scope.end(), [&](const Disposal& d) {
+        return !d.closureRelease || !e.cleanupBySlot_.count(d.slot);
+    });
     llvm::BasicBlock* bb = e.builder_.GetInsertBlock();
     if (!scope.empty() && bb && e.currentFn_ && bb->getParent() == e.currentFn_ &&
         !terminatorOrNull(bb))

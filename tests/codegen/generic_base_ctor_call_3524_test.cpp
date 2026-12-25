@@ -1116,3 +1116,80 @@ public class G<T>(s: string): B<string>(s, lambda(): int => s.Length) end G;
 )"),
                  "200\n");
 }
+
+// §27.5: a cell that an argument of `base(...)` or `this(...)` makes for a
+// parameter lives as long as the parameter, which the body still names, and
+// §37.6: the argument's closure is released before it. Without that: a
+// heap-use-after-free, in a class that is not generic on 828a0a352 too.
+BEZEL_TEST(codegen_generic_base_ctor_call_3524,
+           parameter_captured_in_a_chain_argument_outlives_the_chain) {
+    expectOutput(loopedProgram(R"(module M;
+public class H
+  public static method Ap(f: () -> int): int => f();
+end H;
+public class B<T>
+  public n: int;
+  public constructor(x: T, k: int) n := k; end constructor;
+end B;
+public class G<T>: B<T>
+  public constructor(x: T, s: string)
+    base(x, H.Ap(lambda(): int => s.Length));
+    n := n + s.Length;
+  end constructor;
+  public constructor(x: T, s: string, d: int)
+    this(x, s, H.Ap(lambda(): int => s.Length) + d, true);
+    n := n + s.Length;
+  end constructor;
+  public constructor(x: T, s: string, d: int, e: bool)
+    base(x, s.Length + d + H.Ap(lambda(): int => s.Length));
+  end constructor;
+end G;
+public class P
+  public n: int;
+  public constructor(k: int) n := k; end constructor;
+end P;
+public class Q: P
+  public constructor(s: string)
+    base(H.Ap(lambda(): int => s.Length));
+    n := n + s.Length;
+  end constructor;
+end Q;
+public class E<T>
+  public n: int;
+  public constructor(f: () -> int) n := f(); end constructor;
+end E;
+public class F<T>: E<T>
+  public constructor(s: string)
+    base(lambda(): int => s.Length);
+    n := n + s.Length;
+  end constructor;
+end F;
+)",
+                               R"(    using var e := new F<long>("ab"); n := n + e.n;
+    using var a := new G<long>(1L, "abc");
+    using var b := new G<string>("x", "abc", 1);
+    using var c := new Q("abcd");
+    n := n + a.n * 10000 + b.n * 100 + c.n;
+)"),
+                 "12262400\n");
+}
+
+// §12.8, §22.5: a base call that is not written fills the defaults of the
+// base's constructor before the body has a scope. Without a scope of its own:
+// the default's closure leaks for each object.
+BEZEL_TEST(codegen_generic_base_ctor_call_3524,
+           default_argument_of_an_implicit_base_call_is_released) {
+    expectOutput(loopedProgram(R"(module M;
+public class B<T>
+  public n: int;
+  public constructor(f: () -> int := lambda(): int => 7) n := f(); end constructor;
+end B;
+public class G<T>: B<T>
+  public constructor(x: T) n := n + 1; end constructor;
+end G;
+)",
+                               R"(    using var a := new G<long>(1L);
+    n := n + a.n;
+)"),
+                 "1600\n");
+}

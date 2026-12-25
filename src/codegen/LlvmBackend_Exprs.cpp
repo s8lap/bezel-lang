@@ -2579,6 +2579,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         auto resolveBareTParamNullableHoleTy =
             [&](const sema::TypeRef* ty, llvm::Value* v,
                 sema::TypeRef& buf) -> const sema::TypeRef* {
+            // `T?` at T = string is a `string?`: a plain pointer that is
+            // null for null (§7.1), which the hole renders as "null" (§18.5).
+            if (ty && v && ty->nullable && v->getType()->isPointerTy() &&
+                isTypeParamBoundToString(ty) &&
+                nullableTypeParamConcrete(ty, buf))
+                return &buf;
             if (!ty || !v || !v->getType()->isStructTy() ||
                 isNullableValueTy(ty) ||
                 ty->kind != sema::TypeRef::Kind::Named || ty->declaration ||
