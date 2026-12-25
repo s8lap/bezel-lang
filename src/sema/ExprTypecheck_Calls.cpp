@@ -41858,6 +41858,50 @@ void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
     // `BitConverter.Int32BitsToFloat(...)`). A user type of the same name
     // carries a declaration and is checked by the ordinary user-method
     // machinery, so it is excluded here.
+    //
+    // fix #7200 (round 2, §2.3 / §2.7 rule 1 / §5.1, v0.377): the exclusion
+    // the comment above claimed was NOT implemented — the gate read the head's
+    // SPELLING and asked the built-in table about it, so a USER class named
+    // `Task` or `BitConverter` had its OWN member checked against the
+    // BUILT-IN's declared parameter types.
+    //
+    // MEASURED (this lane's tip, spec v0.377), a user
+    // `class Task { public static method Delay(ms: long): int … }`:
+    //
+    //   var v: long := 200L;  Task.Delay(v);
+    //     base  -> COMPILED, exit 0, printed 7 (the USER's own method);
+    //     tip   -> REFUSED: "`Task.Delay` expects an `int` argument
+    //              (stdlib §6.7); got `long` — `long` is never implicitly
+    //              convertible to int (§5.1) (#7200)";
+    //
+    // — a VALID program refused, and refused by a §5.1 question asked of the
+    // wrong declaration. §2.3: of the always-available names, only §3.4's
+    // reserved row cannot be shadowed, so the `Task` family (like every other
+    // always-available name) MAY be shadowed by a local declaration; §2.7
+    // rule 1 puts the current module's declarations ahead of the
+    // always-available names. The user's `Delay(ms: long)` receives a `long`
+    // by the identity conversion, and the built-in `Task.Delay(int)` is not
+    // in the program at all.
+    //
+    // THE DISCRIMINATOR is the head's RESOLVED SYMBOL, never its spelling: the
+    // gate owns the BUILT-IN class and nothing else. A head that resolves to
+    // no type at all (a local, a parameter, a field, a property — §2.7 rule 1
+    // makes the chain member access on the VALUE; an ALIAS; a type PARAMETER,
+    // which declares no members of its own) is not the built-in's static call.
+    // A head that resolves to a TYPE with a DECLARATION — in this module
+    // (`decl != nullptr`) or IMPORTED from another module (a populated
+    // `moduleName`, #5272's shape) — is a USER type, whose own members are
+    // checked by the ordinary user-method machinery. This is the same
+    // discriminator the codebase already uses twice for this question:
+    // `checkBuiltinMathConvertCallArgs` above (`!ts || ts->decl != nullptr`)
+    // and #7114's `collectionIndexerReceiverTypeChecked`
+    // (`recvTy->declaration && (decl || !moduleName.empty())`).
+    auto* ts = dynamic_cast<TypeSymbol*>(ctx_.exprSymbol(*tgt));
+    if (!ts) return;                       // not a type: a value / an alias /
+                                           // a type parameter / nothing
+    if (ts->decl != nullptr) return;       // a USER type of this module
+    if (!ts->moduleName.empty()) return;   // a USER type imported from
+                                           // another module
     auto* tid = dynamic_cast<const ast::IdentifierExpr*>(tgt);
     if (!tid) return;
     const std::string_view head = tid->name;

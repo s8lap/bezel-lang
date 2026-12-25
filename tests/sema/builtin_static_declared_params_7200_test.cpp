@@ -183,8 +183,16 @@ BEZEL_TEST(sema_builtin_static_declared_params_7200,
 // the two shapes the gate could plausibly over-refuse are pinned as
 // ACCEPTED-and-RUNNING. §5.1's constant narrowing is VALUE-based, so an
 // in-range `long` CONSTANT is well-typed where an `int` is declared; and
-// stdlib §6.7's SECOND `Delay` overload takes a `TimeSpan`, which is not an
-// integer at all.
+// §2.3 / §2.7 rule 1 make every always-available name except §3.4's
+// reserved row shadowable, so a USER class named `Task` owns its own
+// `Delay` and the built-in's declared parameter types are not its own.
+//
+// The THIRD shape this suite used to pin here — stdlib §6.7's SECOND
+// `Delay` overload taking a `TimeSpan`, which is not an integer at all —
+// stays in the conformance corpus
+// (`corpus-candidates/cc_7200_task_delay_timespan_overload.bzl`); the two
+// gtest slots are spent on the two controls a change to this gate would
+// break first.
 // ===========================================================================
 BEZEL_TEST(sema_builtin_static_declared_params_7200,
            t3_task_delay_in_range_long_constant_is_admitted_spec_5_1) {
@@ -194,11 +202,47 @@ BEZEL_TEST(sema_builtin_static_declared_params_7200,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
 }
 
+// fix #7200 (round 2, §2.3 / §2.7 rule 1 / §5.1, v0.377): a USER class named
+// `Task`. §2.3: of the always-available names, only §3.4's reserved row
+// cannot be shadowed, so the `Task` family — like every other
+// always-available name — MAY be shadowed by a local declaration; §2.7 rule
+// 1: the current module's declarations come first. The user's OWN
+// `Delay(ms: long)` receives the `long` by the identity conversion, and the
+// built-in `Task.Delay(int)` is not in the program at all.
+//
+// Pre-fix: REFUSED — "`Task.Delay` expects an `int` argument (stdlib §6.7);
+// got `long` — `long` is never implicitly convertible to int (§5.1)
+// (#7200)" — the §5.1 question asked of the WRONG declaration. On the base
+// (before #7200's gate existed) the program COMPILED, RAN and printed the
+// user's own `7`, so this row is a CONTROL and not a refusal row.
+//
+// The suite's two named controls are the two shapes a fix of this gate could
+// plausibly over-refuse: an in-range `long` CONSTANT where an `int` is
+// declared (§5.1's constant narrowing is VALUE-based), and a USER type that
+// takes the always-available spelling (§2.3 / §2.7 rule 1). The shape this
+// row replaces — stdlib §6.7's SECOND `Delay` overload taking a `TimeSpan` —
+// stays in the conformance corpus
+// (`corpus-candidates/cc_7200_task_delay_timespan_overload.bzl`).
 BEZEL_TEST(sema_builtin_static_declared_params_7200,
-           t3_task_delay_timespan_overload_is_admitted_stdlib_6_7) {
-    auto r = runAotChecked(prog7200(
-        " var d := TimeSpan.FromMilliseconds(5); "
-        "var t := Task.Delay(d); return 0; "));
+           t3_user_class_named_task_is_not_refused_spec_2_3) {
+    const std::string src =
+        "module M; "
+        "public class Task "
+        "  public static method Delay(ms: long): int return 7; end Delay; "
+        "end Task; "
+        "class C "
+        "  public static method Main(): int "
+        "    var v: long := 200L; "
+        "    Console.WriteLine(Task.Delay(v)); "
+        "    return 0; "
+        "  end Main; "
+        "end C;";
+    auto r = runAotChecked(src);
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
+    // The USER's own method ran: it printed 7.
+    BEZEL_EXPECT_TRUE(r.stdoutText.find("7") != std::string::npos);
+    // NOT the built-in gate's refusal — the gate must not claim the head.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "stdlib \xC2\xA7""6.7"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "#7200"));
 }
