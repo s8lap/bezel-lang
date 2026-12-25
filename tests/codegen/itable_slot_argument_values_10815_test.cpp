@@ -37,6 +37,17 @@
 // ORACLE: `runAot` for the value rows, `runAotChecked` (generated-code
 // ASan + LSan) for the 200-iteration row; exact stdout and exit code.
 //
+// fix #10934 (§11.2, v0.377): the classes that implement the interface and
+// have NO base class do NOT mark the implementing member `override` any more.
+// §11.2 (v0.377): "On a class, a member that implements an interface member
+// is marked `override` only where it also overrides a virtual member of a
+// base class. An interface is not a base class, so the marker on a member
+// that only implements is an `override` that matches no virtual member, a
+// compile error (§12.1)." The first row's classes DO have a base class
+// (`VB<int>`, whose `M` is `virtual`), so they keep the marker; the four rows
+// below it do not, so their members lost it. What each row pins (the widened
+// argument's value) is unchanged.
+//
 // per §11.2, §12, §12.1, §14.1, §28.9 (issue #10815)
 
 #include <string>
@@ -127,7 +138,7 @@ public interface I
 end I;
 public class E<U>: I
   public constructor() end constructor;
-  public override method M(x: int?): string
+  public method M(x: int?): string
     if x = null then return "enull"; end if;
     return "e" + x!.ToString();
   end M;
@@ -160,7 +171,7 @@ public interface I
 end I;
 public class E<U>: I
   public constructor() end constructor;
-  public override method M(x: R?): string => "e" + x!.V.ToString();
+  public method M(x: R?): string => "e" + x!.V.ToString();
 end E;
 public class Program
   public static method Main(): int
@@ -186,7 +197,7 @@ public interface I<T>
 end I;
 public class E<U>: I<int>
   public constructor() end constructor;
-  public override method M(x: int?, y: int?): string
+  public method M(x: int?, y: int?): string
     if x = null or y = null then return "enull"; end if;
     return "e" + x!.ToString() + "/" + y!.ToString();
   end M;
@@ -216,7 +227,7 @@ public interface I<T>
 end I;
 public class E<U>: I<int>
   public constructor() end constructor;
-  public override method M(x: int?): string
+  public method M(x: int?): string
     if x = null then return "enull"; end if;
     return "e" + x!.ToString();
   end M;
@@ -247,7 +258,7 @@ public interface I<T>
 end I;
 public class E<U>: I<int>
   public constructor() end constructor;
-  public override method M(x: int?): string
+  public method M(x: int?): string
     if x = null then return "null"; end if;
     return x!.ToString();
   end M;

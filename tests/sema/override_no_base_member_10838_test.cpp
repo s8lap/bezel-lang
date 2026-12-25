@@ -16,10 +16,19 @@
 // (they are green on the base, so a gtest row would pin nothing):
 //   * a generic base's member (`class BoxI: Box<int>` overriding
 //     `Box<T>'s `private virtual Take`);
-//   * an interface-implementing class (`class Square: IShape` whose
-//     `override method Area` implements `IShape`'s member);
 //   * `Object`'s own members (`override ToString`, `override Equals`,
 // `override GetHashCode` in a class with no user base).
+//
+// NOT an admitted shape any more: an interface-implementing class
+// (`class Square: IShape` whose `override method Area` implements `IShape`'s
+// member). §11.2 (v0.377) says: "On a class, a member that implements an
+// interface member is marked `override` only where it also overrides a virtual
+// member of a base class. An interface is not a base class, so the marker on a
+// member that only implements is an `override` that matches no virtual member,
+// a compile error (§12.1)." So that shape is REFUSED now (fix #10934); the
+// implementing member is declared `public`, without the marker, and it
+// discharges the interface's obligation (§11.2). The refusal is pinned by
+// `tests/sema/override_needs_base_virtual_10934_test.cpp`.
 #include <string>
 
 #include "support/aot_result_asserts.hpp"

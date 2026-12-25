@@ -3,6 +3,16 @@
 // are non-virtual by default" / override type identity), v0.313; rows
 // re-expressed at v0.338 (see THE SHAPE below).
 //
+// THE MARKER (fix #10934, §11.2 / §12.1, v0.377): `BoxM<T>` lists the
+// interface `IRecM<T>` and has NO base class, so the `override` on `Rec`
+// matched no virtual member of a base class — "On a class, a member that
+// implements an interface member is marked `override` only where it also
+// overrides a virtual member of a base class. An interface is not a base
+// class" (§11.2). The marker is GONE from the rows below; the member is
+// declared `public property Rec: T`, which implements the interface's
+// `readonly property Rec: T` (§11.2: "A read-write member satisfies a
+// read-only interface member of the same name and type").
+//
 // THE DEFECT. A recursive expression-bodied property
 // `override property Rec: T => (if _next = null then _v else _next!.Rec)`
 // on a generic class `BoxM<T>` implementing an interface that declares `Rec`
@@ -45,6 +55,7 @@
 #include <string>
 
 #include "support/aot_support.hpp"
+#include "support/codegen_support.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
@@ -78,7 +89,7 @@ class BoxM<T> : IRecM<T>
   private _v: T;
   private _next: BoxM<T>?;
   public constructor(v: T, next: BoxM<T>?) _v := v; _next := next; end constructor;
-  public override property Rec: T => (if _next = null then _v else _next!.Rec);
+  public property Rec: T => (if _next = null then _v else _next!.Rec);
 end BoxM;
 )BZL";
 
@@ -248,7 +259,7 @@ class BoxM<T> : IRecM
   private _v: T;
   private _next: BoxM<T>?;
   public constructor(v: T, next: BoxM<T>?) _v := v; _next := next; end constructor;
-  public override property Rec: T => (if _next = null then _v else _next!.Rec);
+  public property Rec: T => (if _next = null then _v else _next!.Rec);
 end BoxM;
 class C
   public static method Main(): int

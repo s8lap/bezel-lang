@@ -9992,29 +9992,6 @@ static void checkBuiltinBaseOverrideSignature(
     SemaContext& ctx, MemberSymbol* derived,
     const std::vector<BuiltinBaseMemberCandidate>& candidates);
 
-// fix #10838 (§11.2, v0.363): the member NAMES an ancestor INTERFACE
-// declares. §11.2's matching rule is satisfied by a `public` member of the
-// implementing class, and the `override` spelling of that member is
-// admitted (the compiler accepts it and the member satisfies the
-// interface), so a name an interface declares is NOT a name the base types
-// lack: §12.1's "an `override` matches exactly one virtual member" is not
-// violated by it. Interface members "do not declare visibility (they are
-// always public)" (§11.2), so even an IMPORTED interface's member list is
-// the whole of what it declares and this walk is complete across a module
-// boundary.
-static void collectInterfaceMemberNames(
-    TypeSymbol* iface,
-    std::unordered_set<std::string_view>& out,
-    std::unordered_set<TypeSymbol*>& visited) {
-    if (!iface || iface->kind != ast::TypeDeclKind::Interface) return;
-    if (!visited.insert(iface).second) return;
-    for (Symbol* m : iface->members) {
-        if (auto* ms = dynamic_cast<MemberSymbol*>(m)) out.insert(ms->name);
-    }
-    for (TypeSymbol* b : iface->baseTypes)
-        collectInterfaceMemberNames(b, out, visited);
-}
-
 // fix #10838 (§8.1 / §12.2, v0.363): the member names `Object` itself
 // declares, and every class inherits: the three virtual members (§8.1 —
 // `Equals(other: Object?)`, `GetHashCode()`, `ToString()`) and `GetType` /
@@ -10130,19 +10107,15 @@ void Resolver::checkHidingAndOverride() {
         // of them (most-derived first) and pick the matching overload below.
         std::unordered_map<std::string_view, std::vector<MemberSymbol*>>
             baseMembers;
-        // fix #10838 (§12.1 / §11.2, v0.363): an `override` must override an
+        // fix #10838 (§12.1 / §12.2, v0.363): an `override` must override an
         // INHERITED member — "An `override` matches exactly one virtual
         // member" (§12.1). A declaration whose base classes declare NO member
         // of that name overrides nothing, and was ACCEPTED: the "no user
         // ancestor declares this name" path below has no `override` check for
         // a general name (the root #10817 fixed one level up, for the
-        // `private` spelling). The two facts below decide whether the base
+        // `private` spelling). The fact below decides whether the base
         // DOES declare a member of that name:
         //
-        //  * `interfaceMemberNames` — the names the ancestor INTERFACES
-        //    declare (§11.2's matching rule: a `public` member of the
-        //    implementing class satisfies an interface member, and the
-        //    `override` spelling of that member is admitted);
         //  * `builtinBaseMemberNames` — the names a BUILT-IN base declares
         //    (fix #10931: a built-in class or interface with no TypeSymbol —
         //    `Stream`, `TextReader`, `IEnumerable<T>`, …). The standard
@@ -10154,8 +10127,19 @@ void Resolver::checkHidingAndOverride() {
         //    carries every member an `override` can target, the hidden virtual
         //    slots included, §2.8.2), and neither is a built-in exception
         //    class (`builtinExceptionSurfaceMemberOf` lists its surface).
-        std::unordered_set<std::string_view> interfaceMemberNames;
-        std::unordered_set<TypeSymbol*> visitedInterfaces;
+        //
+        // fix #10934 (§11.2 / §12.1, v0.377): an ancestor INTERFACE is NOT
+        // one of those facts any more. This site used to carry a set of the
+        // names the ancestor INTERFACES declare, as an escape from the check
+        // below ("an `override` that implements an interface member names a
+        // member a base type does declare") — and §11.2 (v0.377) says the
+        // opposite: "On a class, a member that implements an interface member
+        // is marked `override` only where it also overrides a virtual member
+        // of a base class. An interface is not a base class, so the marker on
+        // a member that only implements is an `override` that matches no
+        // virtual member, a compile error (§12.1)." So the set is GONE, and
+        // the check below fires for a member that only IMPLEMENTS an
+        // interface member.
         // fix #10931 (§12.1, v0.376): the names the BUILT-IN bases declare —
         // the standard library's own member lists, read through
         // `collectBuiltinBaseMemberNames`. The boolean beside it is the
@@ -10225,13 +10209,13 @@ void Resolver::checkHidingAndOverride() {
                 frontier.push_back(b);
             }
         }
-        // fix #10838 (§11.2, v0.363): the names the class's own INTERFACES
-        // declare join `interfaceMemberNames` — an `override` that
-        // implements an interface member names a member a base type DOES
-        // declare.
-        for (TypeSymbol* ib : t->baseTypes)
-            collectInterfaceMemberNames(ib, interfaceMemberNames,
-                                        visitedInterfaces);
+        // fix #10934 (§11.2 / §12.1, v0.377): the names the class's own
+        // INTERFACES declare used to join `interfaceMemberNames`, an escape
+        // from the "matches no virtual member" refusal below. That escape is
+        // GONE (§11.2: "On a class, a member that implements an interface
+        // member is marked `override` only where it also overrides a virtual
+        // member of a base class. An interface is not a base class"), so the
+        // collection is gone with it.
         std::unordered_set<TypeSymbol*> seen;
         std::size_t i = 0;
         while (i < frontier.size()) {
@@ -10241,12 +10225,6 @@ void Resolver::checkHidingAndOverride() {
                                                &builtinBaseMembers))
                 hasUnseenBaseMembers = true;
             if (ctx_.isImported(cur)) hasImportedAncestor = true;
-            // fix #10838 (§11.2, v0.363): an ancestor class's own INTERFACES
-            // declare members too, and the derived class inherits the
-            // conformance.
-            for (TypeSymbol* ib : cur->baseTypes)
-                collectInterfaceMemberNames(ib, interfaceMemberNames,
-                                            visitedInterfaces);
             for (Symbol* m : cur->members) {
                 // Constructors and destructors are not inherited, so
                 // they never participate in hiding/override.
@@ -10555,9 +10533,6 @@ void Resolver::checkHidingAndOverride() {
             // `override` check for a general name (the root #10817 fixed one
             // level up, for the `private` spelling). The name is not absent
             // when
-            //  * an ancestor INTERFACE declares it (§11.2 — an `override`
-            //    that implements an interface member names a member a base
-            //    type does declare);
             //  * `Object` declares it (§8.1 / §12.2 — `Equals`,
             //    `GetHashCode`, `ToString`, `GetType`, `ReferenceEquals`);
             //  * the BUILT-IN exception base declares it (§31.4 — that
@@ -10570,10 +10545,25 @@ void Resolver::checkHidingAndOverride() {
             //
             // fix #10849 (§12.1 / §2.8.2, v0.363): a base-less class is judged
             // here too — see `overrideRuleApplies` above.
+            //
+            // fix #10934 (§11.2 / §12.1, v0.377): an ancestor INTERFACE's
+            // member is NOT an excuse any more. The escape this check used to
+            // read — "an ancestor INTERFACE declares it (§11.2 — an `override`
+            // that implements an interface member names a member a base type
+            // does declare)" — is GONE, because §11.2 (v0.377) says the
+            // opposite: "On a class, a member that implements an interface
+            // member is marked `override` only where it also overrides a
+            // virtual member of a base class. An interface is not a base
+            // class, so the marker on a member that only implements is an
+            // `override` that matches no virtual member, a compile error
+            // (§12.1)." So the marker on a member that only IMPLEMENTS an
+            // interface member is refused here; the member that also overrides
+            // a base-class virtual member keeps the marker (§11.2's "only
+            // where"), and that shape never reaches this branch — its base
+            // member is in `baseMembers`.
             if (hasMod(ms, "override") && it == baseMembers.end() &&
                 overrideRuleApplies &&
                 !nestedBases && !hasUnseenBaseMembers &&
-                !interfaceMemberNames.count(ms->name) &&
                 !builtinBaseMemberNames.count(ms->name) &&
                 !isObjectInheritedMemberName(ms->name) &&
                 (builtinExcBase.empty() ||

@@ -16,6 +16,16 @@
 // value (§7.2's nullable record: the tag distinguishes null from any record
 // value).
 //
+// THE MARKER (fix #10934, §11.2 / §12.1, v0.377): the class `E<U>` that
+// lists ONLY the interface (`E<U>: IHas<R>`, and `E<U>: IHas<R>, IHas<Big>`)
+// has no base class, so the `override` on its witness matched no virtual
+// member of a base class — "On a class, a member that implements an interface
+// member is marked `override` only where it also overrides a virtual member
+// of a base class. An interface is not a base class" (§11.2). Those rows
+// spell the witness `public method M(x: …)`. The rows whose class extends
+// `VB<R>` — whose `virtual method M` the witness DOES override — keep the
+// marker, which is what §11.2's "only where" admits.
+//
 // THE DEFECT. The itable slot's function pointer is called through an opaque
 // `ptr`, and the CALL SITE types the call with the interface's (instantiated)
 // types — it rebuilds the call type from the ACTUAL argument types (fix
@@ -74,6 +84,7 @@
 
 #include "support/aot_result_asserts.hpp"  // checkedToolchainSkipped
 #include "support/aot_support.hpp"          // runAotChecked / runAotCheckedLenient
+#include "support/codegen_support.hpp"      // JitResult
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
@@ -252,7 +263,7 @@ public class E<U>: IHas<R>
   public v: U;
   public tag: string;
   public constructor(vv: U) v := vv; tag := "t"; end constructor;
-  public override method M(x: R?): string
+  public method M(x: R?): string
     if x = null then return "dnull"; end if;
     return tag + x!.N.ToString();
   end M;
@@ -363,11 +374,11 @@ public class E<U>: IHas<R>, IHas<Big>
   public v: U;
   public tag: string;
   public constructor(vv: U) v := vv; tag := "t"; end constructor;
-  public override method M(x: R?): string
+  public method M(x: R?): string
     if x = null then return "dnull"; end if;
     return tag + "R" + x!.N.ToString();
   end M;
-  public override method M(x: Big?): string
+  public method M(x: Big?): string
     if x = null then return "dnull"; end if;
     return tag + "B" + x!.A.ToString();
   end M;
