@@ -18015,9 +18015,24 @@ bool MethodOwnership::propertyReadLendsClassValue(
         const std::string_view head =
             row->type.substr(0, row->type.find_first_of("<?"));
         return common::isBorrowBearingBuiltinClassHead(head) ||
-               common::isBuiltinExceptionName(head);
+               common::isBuiltinExceptionName(head) ||
+               // §37.3 (v0.376): `Console.Out` / `Console.Error` (stdlib §2.1)
+               // are the PROCESS's streams. A property read of one is a borrow
+               // of the process's stream — the caller does not own it — so it
+               // is a borrow at an `owned` sink. The `TextWriter` head is left
+               // out of `isBorrowBearingBuiltinClassHead` because a
+               // `TextWriter` VALUE has no run-time representation (#7792), so
+               // the head cannot answer "is a read of it a borrow"; the
+               // PROPERTY READ is the position that answers it. // per §37.3,
+               // §38.2, stdlib §2.1, v0.376
+               head == "TextWriter";
     }
     if (isBorrowableOwnedSinkType(type)) return true;
+    // §37.3 (v0.376): the same for a TYPED read of a `TextWriter` — a user
+    // getter over one lends it exactly as `Console.Out` does.
+    if (type->kind == sema::TypeRef::Kind::Named &&
+        type->headName() == "TextWriter")
+        return true;
     return type->kind == sema::TypeRef::Kind::Named &&
            common::isTaskFamilyHead(type->headName()) &&
            propertyReadIsRecognizedBorrow(read);
