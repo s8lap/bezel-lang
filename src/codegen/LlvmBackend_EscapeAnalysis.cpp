@@ -24,6 +24,7 @@
 #include "sema/DeserializeFactory.hpp"  // recognizedDeserializeFactory — stdlib §2.14 factory shape (#2349)
 
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
+#include "ownership/StmtWalker.hpp"  // forEachNestedStmt: the statement grammar
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
 
 namespace bezel::codegen {
@@ -31635,7 +31636,8 @@ void Emitter::collectObjectStringReleaseEligible(
 // is counted at BOTH the enclosing and the nested lambda (each env holds it), so
 // any multi-env case yields count >= 2 and is conservatively excluded.
 void Emitter::collectBoxCaptureLocals(
-        const std::vector<std::unique_ptr<ast::Stmt>>& body) {
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        bool analysesStrings) {
             LegacyOwnership legacyBox(*this, RcKind::Box);  // #9543 P0.4
     boxCaptureLocals_.clear();
     singleCaptureLocals_.clear();  // #694
@@ -31660,6 +31662,15 @@ void Emitter::collectBoxCaptureLocals(
     // capture facts below.
     capturedBoxStoresPrecedeCaptures_.clear();
     returnedCaptureVars_.clear();  // fix #4198
+    // §27.5: see cellAheadVars_. The caller has set boxCaptureLocalsFn_.
+    for (auto& top : body) {
+        if (!top) continue;
+        ownership::forEachNestedStmt(*top, [&](const ast::Stmt& s) {
+            for (const auto& [lam, syms] : capturesNamedBeside(ctx_, s))
+                for (const sema::Symbol* sym : syms)
+                    cellAheadVars_[boxCaptureLocalsFn_].insert(sym);
+        });
+    }
 
     // Candidate box-producer locals (same predicate as collectBoxReleaseEligible).
     //
@@ -31941,9 +31952,40 @@ void Emitter::collectBoxCaptureLocals(
         for (const ast::IdentifierExpr* id : ids)
             if (auto* loc =
                     dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
-                if (loc->decl)
+                if (loc->decl) {
                     overwrittenByArg.insert(
                         static_cast<const void*>(loc->decl));
+                    // The callee's store goes to the cell (§22.3, §27.5), so
+                    // it is a write like `x := e` for the owner of the content:
+                    // the cell of a declared local and of an inline `out`
+                    // variable owns its string (lowerLambda,
+                    // cellOwnsContentDecls_). A pattern or case-arm variable, a
+                    // catch variable, a `for` variable and a setter's `value`
+                    // have another owner (the arm's pin, the exception, the
+                    // loop, the caller), and this mark would switch that off
+                    // without giving the cell the string.
+                    // A `string?` local declared without an initializer has no
+                    // such owner: nothing says that its slot owns what it
+                    // holds (#9878 asks the string walk, which starts from an
+                    // initializer). It keeps the handling of the base.
+                    // LOCALDECL-ONLY: a `const` local has an initializer and is no `ref` /
+                    // `out` argument (§21.1, v0.376).
+                    auto* bare = dynamic_cast<const ast::LocalDecl*>(loc->decl);
+                    const sema::TypeRef* bareTy =
+                        bare && !bare->initializer && bare->type
+                            ? ctx_.resolvedType(*bare->type)
+                            : nullptr;
+                    if (!dynamic_cast<const ast::BindingPattern*>(loc->decl) &&
+                        !dynamic_cast<const ast::ForStmt*>(loc->decl) &&
+                        // SEAM-ACCESSOR: `loc` is a local of the body that is being
+                        // lowered, never an imported symbol: its node is there.
+                        !dynamic_cast<const ast::PropertyDecl*>(loc->decl) &&
+                        !loc->isCatchBinding &&
+                        (analysesStrings || !isStringTypeRef(ctx_.exprType(*id))) &&
+                        !(bareTy && bareTy->nullable && isStringTypeRef(bareTy)))
+                        assignedCaptureVars_.insert(
+                            static_cast<const void*>(loc->decl));
+                }
     }
     // fix #10120 (§27.5 / §8.6 / §28.9, v0.361): the envdtor's box release
     // (lowerLambda's `releaseBoxInEnvdtor`) gives back the reference the

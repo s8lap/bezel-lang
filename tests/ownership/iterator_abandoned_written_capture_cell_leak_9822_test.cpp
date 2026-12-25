@@ -13,9 +13,8 @@
 // the frame's reference was never dropped and the cell leaked: one 8 B cell
 // per enumeration, output correct.
 //
-// THE FIX. The yield snapshot records the cell release as a frame-field
-// action (`IterCleanup::Kind::CellRelease`), which Dispose replays by
-// releasing the cell held in the holder's frame field and nulling it. An env
+// THE FIX. The frame records the holder's field (FrameReferences::addCell), and
+// Dispose releases the cell held there and nulls the field. An env
 // that still holds the cell (the escaping lambda, called AFTER the
 // abandonment: every row calls it) keeps it alive; the last holder frees it.
 //

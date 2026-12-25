@@ -1907,6 +1907,8 @@ void bz_cell_release(void* cell);
 // fix #9848: as `bz_cell_release`, and the last drop also releases the cell's
 // non-null `string` content (a written captured `string` local).
 void bz_cell_release_string(void* cell);
+// The cell of an inline array of strings: the last drop releases its elements.
+void bz_cell_release_strings(void* cell, int64_t count);
 void bz_cell_born(void* cell);
 // #4475 (§28.2): closure-as-object use-after-dispose guard. Set/read the
 // per-instance disposed flag (offset 40, see layout above). bz_closure_mark_disposed

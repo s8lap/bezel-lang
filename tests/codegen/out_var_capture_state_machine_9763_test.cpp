@@ -14,20 +14,18 @@
 // THE DEFECT. #9737's one-cell mode makes such a recipient ONE variable
 // across the loop's passes. A state-machine body takes it only when no access
 // emitted before the capture needs `redirectSlotToCellHolder`, which declines
-// such a body (fix-forward #9742, `inlineOutSlotTouchedOnlyByItsDeclaration`).
-// That test admitted the slot's entry-block users and its declaring call
-// only. A `yield return` / `await` between the declaration and the loop (its
-// spill and restore of the slot), and a value record's zero-initialisation
-// (emitted at the declaration, not in `entry`), sent the capture back to the
-// per-pass mode: each pass seeded a fresh cell from the pre-boxing slot, so
+// such a body (fix-forward #9742). That test admitted the slot's entry-block
+// users and its declaring call only. A `yield return` / `await` between the
+// declaration and the loop (its spill and restore of the slot), and a value
+// record's zero-initialisation (emitted at the declaration, not in `entry`),
+// sent the capture back to the per-pass mode: each pass seeded a fresh cell from the pre-boxing slot, so
 // the closure's write of the previous pass was lost (value record) or the
 // seed named the string that write had released (heap-use-after-free).
 //
 // THE FIX. An access emitted before the OUTERMOST loop around the capture
 // was entered never runs again after the capture, so it needs no redirect.
-// `lowerStmt` records the slot's users when that loop starts
-// (`noteOutermostLoopStart`), and the test admits them as well. An access
-// inside the loop before the capture still declines the mode.
+// Since #6279 no access declines the mode: the frame keeps the holder from the
+// declaration on, and the redirection works in such a body.
 //
 // THE ROWS (oracle: `runAotChecked`, 200 instances each). Each is RED on
 // r30-c1 5f2e1cd58 and GREEN with the fix. Expected values are computed

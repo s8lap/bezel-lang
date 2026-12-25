@@ -1,6 +1,7 @@
 #include "codegen/FrameReferences.hpp"
 
 #include "codegen/RefCounting.hpp"
+#include "codegen/RuntimeFunctions.hpp"
 
 namespace bezel::codegen {
 
@@ -43,8 +44,7 @@ void FrameReferences::addLocal(const Local& l) {
     auto startNull = [this](const Place& p) {
         // The spill area is allocated zeroed.
         if (!p.field || !nullAtEntry_.insert(p.slot).second) return;
-        llvm::IRBuilder<> b(p.slot->getParent(), std::next(p.slot->getIterator()));
-        b.CreateStore(llvm::ConstantPointerNull::get(b.getPtrTy()), p.slot);
+        storeNullAtEntry(p.slot);
     };
     startNull(l.place);
     if (l.own) startNull(*l.own);
@@ -113,13 +113,70 @@ void FrameReferences::emitReleaseLocals(llvm::IRBuilder<>& b, RefCounting& refs,
     }
 }
 
-void FrameReferences::emitFreeCells(llvm::IRBuilder<>& b,
-                                    llvm::Function* freeFn,
+void storeNullAtEntry(llvm::AllocaInst* slot) {
+    llvm::IRBuilder<> b(slot->getParent(), std::next(slot->getIterator()));
+    b.CreateStore(llvm::ConstantPointerNull::get(b.getPtrTy()), slot);
+}
+
+void emitFrameCopies(llvm::IRBuilder<>& b, llvm::StructType* frameTy,
+                     llvm::Value* frame,
+                     const llvm::MapVector<llvm::AllocaInst*, unsigned>& fields,
+                     FrameCopy dir) {
+    std::vector<std::pair<llvm::AllocaInst*, unsigned>> slots(fields.begin(),
+                                                              fields.end());
+    std::stable_sort(slots.begin(), slots.end(),
+                     [](const auto& x, const auto& y) {
+                         return x.second < y.second;
+                     });
+    llvm::MDNode* mark = llvm::MDNode::get(b.getContext(), {});
+    for (const auto& [slot, field] : slots) {
+        llvm::Value* place = b.CreateStructGEP(frameTy, frame, field);
+        const bool save = dir == FrameCopy::Save;
+        llvm::Value* from = save ? slot : place;
+        llvm::LoadInst* value = b.CreateLoad(slot->getAllocatedType(), from);
+        llvm::StoreInst* copy = b.CreateStore(value, save ? place : slot);
+        value->setMetadata(kFrameCopyMark, mark);
+        copy->setMetadata(kFrameCopyMark, mark);
+    }
+}
+
+llvm::Function* cellDropFn(RuntimeFunctions& runtime, CellDrop how,
+                           llvm::LLVMContext& ctx) {
+    const char* name = how == CellDrop::Release ? "bz_cell_release"
+                       : how == CellDrop::ReleaseString
+                           ? "bz_cell_release_string"
+                           : "free";
+    return runtime.declare(name, llvm::Type::getVoidTy(ctx),
+                           {llvm::PointerType::get(ctx, 0)});
+}
+
+void emitCellReleaseStrings(llvm::IRBuilder<>& b, RuntimeFunctions& runtime,
+                            llvm::Value* cell, unsigned count) {
+    b.CreateCall(runtime.declare("bz_cell_release_strings", b.getVoidTy(),
+                                 {b.getPtrTy(), b.getInt64Ty()}),
+                 {cell, b.getInt64(count)});
+}
+
+void FrameReferences::emitDropCells(llvm::IRBuilder<>& b,
+                                    RuntimeFunctions& runtime,
+                                    RefCounting& refs,
                                     llvm::Value* frame) const {
-    for (unsigned field : freedCells_) {
+    for (const auto& [field, how] : cells_) {
         llvm::Value* slot =
             b.CreateStructGEP(frameTy_, frame, field, "cell.heldf");
-        b.CreateCall(freeFn, {b.CreateLoad(b.getPtrTy(), slot, "cell.held")});
+        llvm::Value* cell = b.CreateLoad(b.getPtrTy(), slot, "cell.held");
+        if (how == CellDrop::FreeString) {
+            llvm::Function* fn = b.GetInsertBlock()->getParent();
+            auto* live = llvm::BasicBlock::Create(b.getContext(), "cell.str", fn);
+            auto* next = llvm::BasicBlock::Create(b.getContext(), "cell.drop", fn);
+            b.CreateCondBr(b.CreateIsNull(cell), next, live);
+            b.SetInsertPoint(live);
+            refs.emitReleaseValue(b.CreateLoad(b.getPtrTy(), cell),
+                                  RcKind::String, nullptr, {});
+            b.CreateBr(next);
+            b.SetInsertPoint(next);
+        }
+        b.CreateCall(cellDropFn(runtime, how, b.getContext()), {cell});
         b.CreateStore(llvm::ConstantPointerNull::get(b.getPtrTy()), slot);
     }
 }

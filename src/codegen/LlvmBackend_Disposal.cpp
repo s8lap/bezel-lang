@@ -1,3 +1,5 @@
+#include <llvm/ADT/ScopeExit.h>
+
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/ManagedValueDefect.hpp"
 #include "codegen/RefCounting.hpp"
@@ -13434,26 +13436,188 @@ void Emitter::flushK8RecvTemps() {
 }
 
 
-// fix #10451 (§27.5 / §28.9 / §29.7, v0.363): null the FRAME's copy of a
-// capture-cell holder at the moment the scope end frees the cell, and record
-// the field so the iterator's Dispose can reclaim the frame's own reference
-// to a cell whose scope end never ran. See the declaration in
-// LlvmBackend_impl.hpp for the full argument.
-void Emitter::nullFrameCellHolderField(llvm::AllocaInst* holder) {
+// fix #10451 (§27.5 / §28.9 / §29.7, v0.363): see the declaration in
+// LlvmBackend_impl.hpp.
+void Emitter::nullFrameField(llvm::AllocaInst* slot,
+                             std::optional<CellDrop> how) {
     // The frame is reachable only from the frame's OWN function (the
     // iterator's MoveNext), which is what `smCellFrameFn_` names; in a plain
     // body the lookup finds nothing and this is a no-op.
     if (currentFn_ != smCellFrameFn_ || !smStateStruct_ || !smSelf_) return;
-    auto fit = smAllocaToField_.find(holder);
+    auto fit = smAllocaToField_.find(slot);
     if (fit == smAllocaToField_.end()) return;
     unsigned fieldIdx = fit->second;
     llvm::Value* fptr = builder_.CreateStructGEP(
         smStateStruct_, smSelf_, fieldIdx, "cell.framefield");
     builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), fptr);
-    frameRefs_.addFreedCell(fieldIdx);
+    if (how) frameRefs_.addCell(fieldIdx, *how);
+}
+
+void Emitter::registerCellRelease(std::size_t scopeIdx,
+                                  llvm::AllocaInst* holder,
+                                  bool cellOwnsString, bool afterEnsures) {
+    for (const Disposal& d : disposeStack_[scopeIdx])
+        if (d.slot == holder && d.cellRelease) return;
+    Disposal release{holder, nullptr};
+    release.cellRelease = true;
+    release.cellReleaseString = cellOwnsString;
+    release.releaseOnUnwindOnly = afterEnsures;
+    disposeStack_[scopeIdx].push_back(release);
+    if (afterEnsures)
+        ensuresCellReleases_.push_back(
+            {currentFn_, holder,
+             cellOwnsString ? CellDrop::ReleaseString : CellDrop::Release});
+    // Here and not at the scope end, which a `while` that never ends has not.
+    if (currentFn_ != smCellFrameFn_) return;
+    if (auto fit = smAllocaToField_.find(holder); fit != smAllocaToField_.end())
+        frameRefs_.addCell(fit->second, cellOwnsString ? CellDrop::ReleaseString
+                                                       : CellDrop::Release);
+}
+
+// §27.5, §37.8 (v0.376): see Disposal::cellExitsPending. Called at the end of
+// every emitDisposals, which is how every exit of a scope gives back what the
+// scope holds: so no exit form is named here.
+//
+// While the local has no holder, no capture has been lowered, and this exit
+// cannot know what the scope will owe the cell: it remembers where its
+// cleanups end. Once the holder exists, the capture has registered the scope's
+// entries for the cell (a counted release, a free, a content release), and they
+// are emitted at each remembered place. They test the holder, which is null
+// until the cell is made and after it is given back, so an exit that runs
+// before any cell exists, or after the scope's own end released it, does
+// nothing.
+void Emitter::settleEarlyExitsOfCells(const std::vector<Disposal>& scope,
+                                      bool isUnwind) {
+    for (const Disposal& pending : scope) {
+        if (!pending.cellExitsPending) continue;
+        // The capture rebinds the scope's entries from the slot to the holder.
+        llvm::AllocaInst* own = pending.cellExitsPending;
+        if (auto synced = cellVarSyncSlot_.find(own);
+            synced != cellVarSyncSlot_.end() && synced->second)
+            own = synced->second;
+        auto found = localBirths_.find(own);
+        if (found == localBirths_.end()) continue;
+        LocalBirth& born = found->second;
+        if (!born.holder) {
+            llvm::BasicBlock* here = builder_.GetInsertBlock();
+            if (!here || terminatorOrNull(here)) continue;
+            LocalBirth::EarlyExit exit;
+            exit.block = llvm::WeakVH(here);
+            if (!here->empty()) {
+                exit.after = llvm::WeakVH(&here->back());
+                exit.hadAfter = true;
+            }
+            exit.unwind = isUnwind;
+            born.earlyExits.push_back(std::move(exit));
+            continue;
+        }
+        if (born.earlyExits.empty()) continue;
+        std::vector<Disposal> forCell;
+        for (const Disposal& d : scope)
+            if (d.slot == born.holder &&
+                (d.cellRelease || d.boxedCellFree || d.boxedCellFreeDeferred ||
+                 d.capturedCellContentRelease ||
+                 (d.closureRelease && protoFnCellSlots_.count(d.slot))))
+                forCell.push_back(d);
+        if (forCell.empty()) continue;
+        // An early exit can run before the first capture of the first life.
+        nullHolderFromBirth(&born, born.holder, *currentFn_);
+        llvm::IRBuilder<>::InsertPointGuard restore(builder_);
+        for (LocalBirth::EarlyExit& exit : born.earlyExits) {
+            if (exit.done >= forCell.size()) continue;
+            auto* after = llvm::dyn_cast_or_null<llvm::Instruction>(
+                static_cast<llvm::Value*>(exit.after));
+            // The instruction is the place: the split for another variable's
+            // cell at the same exit can have moved it to a later block.
+            auto* block = exit.hadAfter
+                              ? (after ? after->getParent() : nullptr)
+                              : llvm::dyn_cast_or_null<llvm::BasicBlock>(
+                                    static_cast<llvm::Value*>(exit.block));
+            if (!block || block->getParent() != currentFn_) continue;
+            llvm::Instruction* next = exit.hadAfter
+                                          ? after->getNextNode()
+                                          : &*block->getFirstInsertionPt();
+            // Nothing was lowered behind the exit's cleanups: not a place
+            // that the code after this call could still follow.
+            if (!next || next->getParent() != block) continue;
+            llvm::BasicBlock* rest =
+                block->splitBasicBlock(next->getIterator(), "cell.exit.rest");
+            block->getTerminator()->eraseFromParent();
+            builder_.SetInsertPoint(block);
+            emitDisposals(std::vector<Disposal>(forCell.begin() + exit.done,
+                                                forCell.end()),
+                          exit.unwind);
+            if (llvm::BasicBlock* end = builder_.GetInsertBlock();
+                end && !terminatorOrNull(end))
+                builder_.CreateBr(rest);
+            // What the scope registers for the cell later goes in front of
+            // the rest too.
+            exit.block = llvm::WeakVH(rest);
+            exit.after = llvm::WeakVH();
+            exit.hadAfter = false;
+            exit.done = forCell.size();
+        }
+    }
 }
 
 void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
+    auto earlyExits = llvm::make_scope_exit(
+        [&] { settleEarlyExitsOfCells(scope, isUnwind); });
+    // §27.5, §37.8 (v0.376): a captured local whose exits ask about its cell
+    // (Disposal::cellExitsPending). Until its capture is lowered, the scope's
+    // own release of its string or function value runs on its slot, and the
+    // cell's entries are emitted behind it later (settleEarlyExitsOfCells):
+    // so that release leaves null in the slot, and what follows gives nothing
+    // back twice. The release is the slot's and never the cell's, which a
+    // closure can still hold (kOwnSlotMark).
+    auto cellExitsAsk = [&](const llvm::AllocaInst* slot) {
+        return llvm::any_of(scope, [&](const Disposal& pending) {
+            return pending.cellExitsPending == slot;
+        });
+    };
+    // §22.16: an `ensures` clause reads a parameter after this scope end, so the
+    // value goes back from the cell to the parameter's own slot, which is what
+    // the epilogue reads (finalizeEnsuresEpilogue). Not a written
+    // `string`: a closure that has just ended may have released it, and the
+    // clause then reads the argument.
+    auto keepForEnsures = [&](llvm::AllocaInst* holder, llvm::Value* cell) {
+        auto own = cellVarSyncSlot_.find(holder);
+        if (isUnwind || ensuresFn_ != currentFn_ ||
+            own == cellVarSyncSlot_.end() || !own->second)
+            return;
+        auto parameter = llvm::find_if(paramSlots_, [&](const auto& entry) {
+            return entry.second == holder;
+        });
+        if (parameter == paramSlots_.end() ||
+            (cellOwnedContentParams_.count(parameter->first) &&
+             assignedCaptureVars_.count(parameter->first)))
+            return;
+        llvm::Value* from = builder_.CreateSelect(
+            builder_.CreateIsNull(cell), own->second, cell, "ens.param");
+        syncCellToOrigSlot(
+            holder,
+            builder_.CreateLoad(own->second->getAllocatedType(), from));
+    };
+    // §27.5, §37.8 (v0.377): where the frame frees a cell it is the cell's last
+    // holder, so the references that the cell of an inline array of strings
+    // took (CellSeedKind::StringSlots) go back first.
+    auto releaseCellElements = [&](llvm::AllocaInst* holder, llvm::Value* cell) {
+        const unsigned n = cellStringSlots(holder);
+        if (n == 0) return;
+        auto* arr = llvm::ArrayType::get(ptrTy(), n);
+        llvm::AllocaInst* none = entryAlloca(arr);
+        builder_.CreateStore(llvm::Constant::getNullValue(arr), none);
+        llvm::Value* held = builder_.CreateLoad(
+            arr, builder_.CreateSelect(builder_.CreateIsNull(cell), none, cell),
+            "cell.elements");
+        for (unsigned i = 0; i < n; ++i)
+            refs_->emitReleaseValue(builder_.CreateExtractValue(held, {i}),
+                                    RcKind::String, nullptr, fullExprLoc_);
+    };
+    auto ofOwnSlot = [&](llvm::Instruction* access, const llvm::AllocaInst* slot) {
+        if (cellExitsAsk(slot))
+            access->setMetadata(kOwnSlotMark, llvm::MDNode::get(llvm_, {}));
+    };
     // fix #2892 / §28.10 (v0.241): the UNWIND-EXCLUSIVE entries (`unwindOnly`,
     // `releaseOnUnwindOnly`) fire when the scope's owned locals never reached
     // their static discharge point, which — now that a `try`'s finally is
@@ -13538,6 +13702,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // capture cell through the same funnel. The body of the lambda it replaces
     // moved there verbatim.
     for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
+        if (it->cellExitsPending) continue;  // settleEarlyExitsOfCells
         // #9543: a captured function-typed variable's cell is released
         // ONLY through bz_cell_release_closure (the frame's closureRelease
         // entry below); every other cell-reclaim route stands down for it.
@@ -13589,7 +13754,31 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // bz_string_release frees the data+header exactly once (no UAF, no
         // double-free). bz_string_release is null-safe and a no-op on a
         // sentinel/literal — but an eligible local always holds a heap +1 value.
-        if (it->stringRelease) {
+        // fix #9696's fall-back, for the counted cell (§27.5, §37.8, v0.376).
+        // The cell owns the string and took the local's one reference over
+        // when it was made. On a path where no capture ran in this life of the
+        // variable the holder is null, and that reference is still in the
+        // variable's own slot: this arm gives it back there, with the one
+        // release it has. Not for a parameter, whose cell takes a reference of
+        // its own, and not where the older content release of this scope has
+        // the same fall-back (#9696). The cell itself is released in the
+        // second pass.
+        llvm::AllocaInst* slotOfCountedCell = nullptr;
+        if (it->cellRelease && it->cellReleaseString)
+            if (auto own = cellVarSyncSlot_.find(it->slot);
+                own != cellVarSyncSlot_.end() && own->second &&
+                own->second->getAllocatedType()->isPointerTy() &&
+                [&] {
+                    auto born = localBirths_.find(own->second);
+                    return born != localBirths_.end() &&
+                           !born->second.parameter;
+                }() &&
+                llvm::none_of(scope, [&](const Disposal& other) {
+                    return other.capturedCellContentRelease &&
+                           other.capturedCellFallbackSlot == own->second;
+                }))
+                slotOfCountedCell = own->second;
+        if (it->stringRelease || slotOfCountedCell) {
             // fix #9773 (§28.9, §27.5, v0.360): a lambda that only WRITES the
             // local (`t := "lit";`) does not make it escape, so it keeps its
             // scope-end release, and the capture site then rebinds the entry
@@ -13603,17 +13792,35 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // entry on a cell holder has nothing of its own to release. Exits
             // lowered before the capture site still see the pre-boxing slot,
             // which is not a holder, and release the value there.
-            if (cellVars_.count(it->slot)) continue;
-            llvm::Value* s = builder_.CreateLoad(ptrTy(), it->slot, "str.rel");
+            if (!slotOfCountedCell && cellVars_.count(it->slot)) continue;
+            llvm::LoadInst* inSlot = builder_.CreateLoad(
+                ptrTy(), slotOfCountedCell ? slotOfCountedCell : it->slot,
+                "str.rel");
+            ofOwnSlot(inSlot, it->slot);
+            llvm::Value* s = inSlot;
+            auto* nullp = llvm::ConstantPointerNull::get(ptrTy());
+            if (slotOfCountedCell)
+                s = builder_.CreateSelect(
+                    builder_.CreateICmpEQ(
+                        loadCaptureCellHolder(it->slot, "cell.none.ptr"),
+                        nullp, "cell.none"),
+                    s, nullp);
             refs_->emitStringRelease(s);
+            if (slotOfCountedCell) {
+                // The slot holds no reference now, on either path.
+                builder_.CreateStore(nullp, slotOfCountedCell);
+                nullFrameField(slotOfCountedCell);
+                continue;
+            }
             // fix #2641 / §22.4 / §22.3: an inline `out var` recipient's slot is
             // read back after this release — the next loop iteration's callee
             // store through the hidden `out` reference loads it to release what
             // it displaces (#2321). Null it so that load cannot see the pointer
             // just freed. Off for every other stringRelease registration.
-            if (it->nullSlotAfterRelease)
-                builder_.CreateStore(
-                    llvm::ConstantPointerNull::get(ptrTy()), it->slot);
+            if (it->nullSlotAfterRelease || cellExitsAsk(it->slot))
+                ofOwnSlot(builder_.CreateStore(
+                              llvm::ConstantPointerNull::get(ptrTy()), it->slot),
+                          it->slot);
             continue;
         }
         // #422 / §27.5 / §28.9: a provably-non-escaping `var` closure
@@ -13645,13 +13852,18 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                     // Either way the slot no longer holds a reference: a
                     // callee `out` store on the next pass must not see one.
                     builder_.CreateStore(nullp, own);
+                    nullFrameField(own);
                 }
                 emitCellReleaseClosure(cell);
                 builder_.CreateStore(
                     llvm::ConstantPointerNull::get(ptrTy()), it->slot);
+                // The resume of a suspension before the capture site knows
+                // neither field, so it did not take them back (emitTakeBack).
+                nullFrameField(it->slot);
                 continue;
             }
-            llvm::Value* c = builder_.CreateLoad(ptrTy(), it->slot, "cl.rel");
+            llvm::LoadInst* c = builder_.CreateLoad(ptrTy(), it->slot, "cl.rel");
+            ofOwnSlot(c, it->slot);
             refs_->emitClosureRelease(c);
             // fix #9551 (§22.4 / §28.9, v0.360): an inline `out var`
             // recipient's slot is read back after this release — the next
@@ -13659,9 +13871,11 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // displaces — so null it (the string twin above, #2641). In a
             // state-machine body the next suspension copies every slot into
             // the frame, where a teardown reads it (§29.7).
-            if (it->nullSlotAfterRelease || smStateStruct_)
-                builder_.CreateStore(
-                    llvm::ConstantPointerNull::get(ptrTy()), it->slot);
+            if (it->nullSlotAfterRelease || smStateStruct_ ||
+                cellExitsAsk(it->slot))
+                ofOwnSlot(builder_.CreateStore(
+                              llvm::ConstantPointerNull::get(ptrTy()), it->slot),
+                          it->slot);
             continue;
         }
         // fix-forward #9061 (§28.9 / §8.1, v0.359): see
@@ -14102,10 +14316,23 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             continue;
         }
         if (it->inlineArrayStringFields) {
+            if (it->releaseOnUnwindOnly && !isUnwind) continue;  // EnsuresCellRelease
             // fix #10221: a `[N]string?` local's own release (every other
             // registration is gated on inlineArrayElementCarriesString,
             // which never admits a nullable element).
-            emitInlineArrayStringReleases(it->slot, it->inlineArrayElemType,
+            llvm::Value* own = it->slot;
+            // §27.5, §37.8 (v0.377): this is the slot's release, never the
+            // cell's: a capture that is lowered later, in a loop, must not
+            // send it to the cell (redirectSlotToCellHolder).
+            if (holdsStringSlots(it->inlineArrayElemType)) {
+                auto* address = llvm::GetElementPtrInst::CreateInBounds(
+                    it->slot->getAllocatedType(), it->slot,
+                    {builder_.getInt64(0)}, "ia.own");
+                builder_.Insert(address);
+                address->setMetadata(kOwnSlotMark, llvm::MDNode::get(llvm_, {}));
+                own = address;
+            }
+            emitInlineArrayStringReleases(own, it->inlineArrayElemType,
                                           /*admitNullableString=*/true);
             continue;
         }
@@ -14282,6 +14509,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             }
             llvm::Value* cell =
                 loadCaptureCellHolder(it->slot, "cell.ptr");
+            keepForEnsures(it->slot, cell);
+            releaseCellElements(it->slot, cell);
             builder_.CreateCall(freeFn(), {cell});
             // A guarded capture may be re-entered (for example, a case arm in
             // a loop). Null the holder after reclaim so the next entry allocates
@@ -14318,7 +14547,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
             // exactly the cells THIS arm freed, so the iterator's Dispose can
             // never reclaim a cell some other protocol owns — and a cell this
             // arm never saw is never reclaimed there.
-            nullFrameCellHolderField(it->slot);
+            nullFrameField(it->slot, CellDrop::Free);
             continue;
         }
         // #1017: a DEFERRED boxed-cell free is handled in the SECOND pass below
@@ -16660,6 +16889,8 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
                 }
             }
         }
+        keepForEnsures(d.slot, cell);
+        releaseCellElements(d.slot, cell);
         builder_.CreateCall(freeFn(), {cell});
         // Null the guarded holder so a later re-entry allocates a fresh cell.
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), d.slot);
@@ -16669,7 +16900,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // Dispose reads it to reclaim the frame's own reference to a cell whose
         // scope end never ran. The field is recorded for that reclaim, exactly
         // as the `boxedCellFree` arm records its own.
-        nullFrameCellHolderField(d.slot);
+        nullFrameField(d.slot, CellDrop::Free);
     }
 
     // fix #4509 (§27.5 / §28.9, v0.306) SECOND PASS, second half: drop the
@@ -16714,17 +16945,20 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
     // run, so the holder is genuinely dead at this point.
     for (const auto& d : scope) {
         if (!d.cellRelease) continue;
+        if (d.releaseOnUnwindOnly && !isUnwind) continue;  // EnsuresCellRelease
         if (protoUniformFn() && protoFnCellSlots_.count(d.slot)) continue;
         llvm::Value* cell =
             loadCaptureCellHolder(d.slot, "cell.rc.ptr");
         // fix #9848: the cell owns a written `string` content - the last drop
         // gives it back.
-        builder_.CreateCall(
-            runtime_.declare(d.cellReleaseString ? "bz_cell_release_string"
-                                                 : "bz_cell_release",
-                             llvm::Type::getVoidTy(llvm_), {ptrTy()}),
-            {cell});
+        const CellDrop how =
+            d.cellReleaseString ? CellDrop::ReleaseString : CellDrop::Release;
+        if (const unsigned n = cellStringSlots(d.slot))
+            emitCellReleaseStrings(builder_, runtime_, cell, n);
+        else
+            builder_.CreateCall(cellDropFn(runtime_, how, llvm_), {cell});
         builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), d.slot);
+        nullFrameField(d.slot, how);
     }
 
     // fix #1882 (§28.4, v0.306): "The exception propagates from the **disposal
@@ -17889,6 +18123,13 @@ void Emitter::protoAdoptFnCell(const void* key, llvm::AllocaInst* holder,
                                llvm::Value* cell, std::size_t ownerIdx) {
     if (!holder || !cell) return;
     if (!protoFnCellSlots_.insert(holder).second) return;
+    // An iterator can be abandoned at a suspension before the capture site that
+    // runs after it, in a loop that has no suspension after the site (§29.7).
+    auto tellFrame = llvm::make_scope_exit([&] {
+        if (currentFn_ != smCellFrameFn_ || smKind_ == SuspendKind::Await) return;
+        for (const FrameReferences::Local& l : openFrameFunctions())
+            frameRefs_.addLocal(l);
+    });
     // An owned slot's scope-end release now releases the cell; one no scope
     // releases (fnRecipientsWithoutOwner_) hands its +1 to the cell, and the
     // frame's cell reference is released below like a seeded one's.

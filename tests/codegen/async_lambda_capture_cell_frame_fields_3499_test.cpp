@@ -27,7 +27,7 @@
 //
 // THE FIX reserves both field kinds in `emitAsyncLambda`'s inline layout, with
 // exactly the shapes #3466 and the #3484 follow-up established, and publishes
-// them for the RESUME function (`smParamCellField_` / `smLocalPreBoxField_` /
+// them for the RESUME function (`paramCellFields` / `smLocalPreBoxField_` /
 // `smCellFrameFn_`) so `lowerLambda` can wire the holder — and the pre-boxing
 // alloca — into `smAllocaToField_`. The existing per-suspend spill/restore then
 // carries them, unchanged. Four choices are load-bearing:

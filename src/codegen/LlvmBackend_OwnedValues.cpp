@@ -3551,6 +3551,23 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
 }
 
 
+// A `string` local declared without an initializer starts with null and owns
+// whatever is stored into it later, by an assignment (lowerStringLocalReassign,
+// #429) or by a callee's copy-out (§22.3). The string walk has no facts about
+// it (they start from an initializer), and the rules below need none.
+static bool isStringLocalWithoutInitializer(const sema::SemaContext& ctx,
+                                            const void* declNode) {
+    // LOCALDECL-ONLY: a `const` local has an initializer and is no `ref` /
+    // `out` argument (§21.1, v0.376).
+    auto* bare = dynamic_cast<const ast::LocalDecl*>(
+        static_cast<const ast::Node*>(declNode));
+    if (!bare || bare->initializer || !bare->type) return false;
+    const sema::TypeRef* lt = ctx.resolvedType(*bare->type);
+    return lt && !lt->nullable && lt->kind == sema::TypeRef::Kind::Primitive &&
+           lt->primitive == sema::PrimitiveType::String;
+}
+
+
 // fix #9727 (§28.9, §27.5, §28.3, v0.360): see the declaration in
 // LlvmBackend_impl.hpp. The shape: a `string` local that a non-escaping lambda
 // captures (`cellFreeEligible_`: every env is dead by the owner's scope end)
@@ -3572,6 +3589,8 @@ bool Emitter::isBaseExceptionToStringCall(const ast::Expr* e) const {
 //
 // fix #9792 (§27.5, §28.9, v0.360): a local the escape walk kept releasable
 // (a same-scope lambda that only writes it) too; see the body.
+//
+// A local without an initializer too: see isStringLocalWithoutInitializer.
 bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
     if (!declNode || currentFn_ != stringReleaseEligibleFn_ ||
         currentFn_ != cellFreeEligibleFn_ ||
@@ -3580,6 +3599,7 @@ bool Emitter::capturedStringReturnedOwned(const void* declNode) const {
     if (!returnedCaptureVars_.count(declNode) ||
         !cellFreeEligible_.count(declNode))
         return false;
+    if (isStringLocalWithoutInitializer(ctx_, declNode)) return true;
     if (!stringLocalCandidates_.count(declNode) &&
         !stringBorrowAll_.count(declNode))
         return false;
@@ -3661,33 +3681,57 @@ bool Emitter::capturedStringReturnedEscaping(const void* declNode) const {
 // of the local mints the caller's reference. An exit lowered before the
 // capture site releases the pre-boxing slot (armStringLocalRefcount; the
 // entry stops releasing once the capture rebinds it to the holder, #9773).
-bool Emitter::capturedStringReturnedCellOwned(const void* declNode) const {
+//
+// A written local needs no `return` for this: whoever writes it, the frame, a
+// lambda or a `ref` / `out` callee (§22.3), an env's destructor would release
+// a value the env never took. `string?` is the same reference with a null state.
+bool Emitter::capturedStringCellOwned(const void* declNode) const {
     if (!declNode || currentFn_ != stringReleaseEligibleFn_ ||
         currentFn_ != cellFreeEligibleFn_ ||
         currentFn_ != boxCaptureLocalsFn_)
         return false;
-    if (!returnedCaptureVars_.count(declNode) ||
-        cellFreeEligible_.count(declNode))
-        return false;
-    if (!assignedCaptureVars_.count(declNode) && !smStateStruct_)
+    if (cellFreeEligible_.count(declNode)) return false;
+    if (!assignedCaptureVars_.count(declNode) &&
+        !(smStateStruct_ && returnedCaptureVars_.count(declNode)))
         return false;
     if (!singleCaptureLocals_.count(declNode) &&
         !multiCaptureLocals_.count(declNode))
         return false;
+    auto isString = [](const sema::TypeRef* lt) {
+        return lt && lt->kind == sema::TypeRef::Kind::Primitive &&
+               lt->primitive == sema::PrimitiveType::String;
+    };
+    // §22.4 (v0.376): "`out var name` declares a new variable inline". Its
+    // declaration is the identifier of that argument, and its slot holds the
+    // reference that the callee stored, as a declared local's holds its
+    // initializer's. So the same rule owns it; it has no initializer and no
+    // scope-end release of its own to ask about (the callee of the next run of
+    // the declaring call is what releases the slot, and the slot gives its
+    // reference up where the cell takes it over: lowerLambda).
+    const auto* node = static_cast<const ast::Node*>(declNode);
+    if (auto* introduced = dynamic_cast<const ast::IdentifierExpr*>(node)) {
+        auto at = locals_.find(node);
+        if (at == locals_.end()) return false;
+        llvm::AllocaInst* own = at->second;
+        if (auto held = cellVarSyncSlot_.find(own);
+            held != cellVarSyncSlot_.end() && held->second)
+            own = held->second;
+        return inlineOutVarSlots_.count(own) &&
+               isString(ctx_.exprType(*introduced));
+    }
+    if (isStringLocalWithoutInitializer(ctx_, declNode)) return true;
     // A local the escape walk kept releasable (a lambda that only WRITES it
     // is not an escape, #1997) is admitted too: its scope-end `stringRelease`
     // is the pre-capture release below, and its returns mint (#9712).
     if (!stringLocalCandidates_.count(declNode) &&
         !stringBorrowAll_.count(declNode))
         return false;
-    LocalDeclInitView view =
-        localDeclInitView(static_cast<const ast::Node*>(declNode));
+    LocalDeclInitView view = localDeclInitView(node);
     if (!view.init || view.isUsing) return false;
     const sema::TypeRef* lt = nullptr;
     if (view.type) lt = ctx_.resolvedType(*view.type);
     if (!lt) lt = ctx_.exprType(*view.init);
-    return lt && !lt->nullable && lt->kind == sema::TypeRef::Kind::Primitive &&
-           lt->primitive == sema::PrimitiveType::String;
+    return isString(lt);
 }
 
 
@@ -3718,7 +3762,7 @@ bool Emitter::returnedStringLocalOwnsPlusOne(const ast::Expr* e) const {
     if (capturedStringReturnedEscaping(declNode)) return false;
     // fix #9772: the written / state-machine twin - the capture cell keeps
     // its reference to the content, so every return mints the caller's.
-    if (capturedStringReturnedCellOwned(declNode)) return false;
+    if (capturedStringCellOwned(declNode)) return false;
     // A borrow local was retained at bind (owns a +1) — but only an ESCAPING
     // one hands that +1 over: a non-escaping borrow local is in
     // stringBorrowRetainEligible_ and is released at scope end, so a consumer
@@ -4526,11 +4570,15 @@ void Emitter::armStringLocalRefcount(const void* declNode,
     }
     // fix #9772 (§27.5, §28.9, v0.360): its written / state-machine twin. The
     // frame's reference is the slot's until the capture moves it into the
-    // cell, which then owns it (capturedStringReturnedCellOwned): an exit
+    // cell, which then owns it (capturedStringCellOwned): an exit
     // lowered before the capture site releases the slot, and once the
     // capture rebinds this entry onto the cell holder it releases nothing
     // (#9773) - the frame's counted cell release gives the content back.
-    if (capturedStringReturnedCellOwned(declNode)) {
+    //
+    // Only for a local that is returned by name; the exits of any other are
+    // settled from the cell's own entry (settleEarlyExitsOfCells).
+    if (capturedStringCellOwned(declNode) &&
+        returnedCaptureVars_.count(declNode)) {
         Disposal d{slot, nullptr};
         d.stringRelease = true;
         disposeStack_.back().push_back(d);
@@ -10073,7 +10121,7 @@ void Emitter::mintObjectReturnStringRef(llvm::Value* v, const ast::Expr* value,
             // reference is dropped at scope end. The three RETURNED-BY-NAME
             // arms (fix #9727 `capturedStringReturnedOwned`, #9754
             // `capturedStringReturnedEscaping`, #9772
-            // `capturedStringReturnedCellOwned`) arm a scope-end release for
+            // `capturedStringCellOwned`) arm a scope-end release for
             // such a local ANYWAY — the #9754 entry slot, the #9727 deferred
             // content release, the #9772 slot release — and every one of them
             // makes `returnedStringLocalOwnsPlusOne` answer FALSE (the
@@ -10096,7 +10144,7 @@ void Emitter::mintObjectReturnStringRef(llvm::Value* v, const ast::Expr* value,
                 !stringReleaseEligible_.count(declNode) &&
                 !capturedStringReturnedOwned(declNode) &&
                 !capturedStringReturnedEscaping(declNode) &&
-                !capturedStringReturnedCellOwned(declNode)) {
+                !capturedStringCellOwned(declNode)) {
                 LocalDeclInitView view = localDeclInitView(loc->decl);
                 if (view.init && !view.isUsing &&
                     isPlusOneStringProducer(view.init))

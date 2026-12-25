@@ -2399,9 +2399,7 @@ void Emitter::emitAsyncMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // suspension lowered after the capture site. Keyed by function because
         // paramSlots_/locals_ are rebuilt per emitted function and a nested
         // emission must not inherit this frame's field indices.
-        smParamCellField_ = frame.paramCellFields;
-        smLocalPreBoxField_ = frame.localPreBoxFields;
-        smCellFrameFn_ = resumeFn;
+        publishCaptureCellFields(frame.paramCellFields, frame.localPreBoxFields);
 
         // fix #2807 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
         // parameter retain with the parameter release the pin above just turned
@@ -3259,9 +3257,7 @@ void Emitter::emitAsyncLambda(const ast::LambdaExpr& lam, llvm::Function* fn,
         // All three are cleared by clearSmFrame and saved/restored around BOTH
         // nested-lambda emissions in lowerLambda — the two halves of the one
         // contract issue 3505 names (per §13 of the lane rules).
-        smParamCellField_ = paramCellFields;
-        smLocalPreBoxField_ = localPreBoxFields;
-        smCellFrameFn_ = resumeFn;
+        publishCaptureCellFields(paramCellFields, localPreBoxFields);
         // fix #2817 / #2807 / #429 / §4.6 / §28.9 / §28.3 / §30.6 (v0.240): the
         // `var` STRING-local refcount analysis must describe the async LAMBDA's
         // RESUME fn too — the same re-establishment performed just above for the
@@ -4755,9 +4751,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
         // of the same publish — see the async-method site above. This body
         // suspends on BOTH an `await` and a `yield return`, and both spill/restore
         // loops iterate smAllocaToField_, so one registration covers both.
-        smParamCellField_ = frame.paramCellFields;
-        smLocalPreBoxField_ = frame.localPreBoxFields;
-        smCellFrameFn_ = resumeFn;
+        publishCaptureCellFields(frame.paramCellFields, frame.localPreBoxFields);
 
         // fix #2817 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
         // parameter retain with the parameter release the pin above just turned
@@ -5206,7 +5200,7 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
             }
             // The capture cells of an ABANDONED enumeration (#10451, §27.5),
             // after every disposal the frame owes.
-            frameRefs_.emitFreeCells(builder_, freeFn2, self);
+            frameRefs_.emitDropCells(builder_, runtime_, *refs_, self);
             // Free the spill area first (null-safe: free(null) is a no-op).
             llvm::Value* spillField2 =
                 builder_.CreateStructGEP(stateStructTy, self, SPILL_PTR_FIELD);
@@ -5580,29 +5574,6 @@ void Emitter::emitAsyncIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn
                             llvm::Value* held =
                                 builder_.CreateLoad(ptrTy(), fptr, "fref.held");
                             refs_->emitStringRelease(held);
-                            builder_.CreateStore(
-                                llvm::ConstantPointerNull::get(ptrTy()), fptr);
-                        } else if (ac.kind == IterCleanup::Kind::CellRelease) {
-                            // fix #9822 (§27.5 / §28.9 / §29.7, v0.360): the
-                            // frame's counted reference on a capture cell,
-                            // read from the holder's frame field. The last
-                            // holder out frees the cell (an escaping env that
-                            // still holds it keeps it alive); a null field
-                            // (capture site never ran) is a no-op, and nulling
-                            // keeps a re-entry idempotent.
-                            llvm::Value* fptr = builder_.CreateStructGEP(
-                                stateStructTy, self, ac.frameField);
-                            llvm::Value* cell =
-                                builder_.CreateLoad(ptrTy(), fptr, "cell.held");
-                            // fix #9848: a cell that owns its written `string`
-                            // content gives it back with the last drop.
-                            builder_.CreateCall(
-                                runtime_.declare(ac.disposal.cellReleaseString
-                                                     ? "bz_cell_release_string"
-                                                     : "bz_cell_release",
-                                                 llvm::Type::getVoidTy(llvm_),
-                                                 {ptrTy()}),
-                                {cell});
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else {  // IterCleanup::Kind::Finally
@@ -6062,13 +6033,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     // clobber the live alloca with the frame's stale (zero) value. (This is the
     // analogue of the yield handler's pre-yield spill, but here it must precede
     // the already-done fast path too.)
-    for (auto& [allocaSlot, fieldIdx] : smSpillsInFrameOrder()) {  // fix #3504
-        llvm::Value* fptr =
-            builder_.CreateStructGEP(smStateStruct_, smSelf_, fieldIdx);
-        llvm::Value* curVal =
-            builder_.CreateLoad(allocaSlot->getAllocatedType(), allocaSlot);
-        builder_.CreateStore(curVal, fptr);
-    }
+    emitFrameCopies(builder_, smStateStruct_, smSelf_, smAllocaToField_,
+                    FrameCopy::Save);
 
     // Allocate the next state block — both the already-done fast path and the
     // resumed continuation converge here to read the result (§30.2).
@@ -6117,13 +6083,8 @@ llvm::Value* Emitter::emitAwaitSuspend(llvm::Value* task, llvm::Type* resultTy,
     builder_.SetInsertPoint(resumeBB);
     // Restore all suspend-locals from the frame (they were spilled above; on the
     // fast path they are simply re-loaded with the same values).
-    for (auto& [allocaSlot, fieldIdx] : smSpillsInFrameOrder()) {  // fix #3504
-        llvm::Value* fptr =
-            builder_.CreateStructGEP(smStateStruct_, smSelf_, fieldIdx);
-        llvm::Value* savedVal =
-            builder_.CreateLoad(allocaSlot->getAllocatedType(), fptr);
-        builder_.CreateStore(savedVal, allocaSlot);
-    }
+    emitFrameCopies(builder_, smStateStruct_, smSelf_, smAllocaToField_,
+                    FrameCopy::Restore);
     // §29.7: only an async iterator's frame is torn down before its body ends.
     if (smKind_ == SuspendKind::AsyncYield)
         frameRefs_.emitTakeBack(builder_, smSelf_, openFrameFunctions());
@@ -6824,6 +6785,7 @@ void Emitter::retirePromotedSlot(llvm::AllocaInst* a) {
     cellHolderReadyBlocks_.erase(a);
     refcountedCellSlots_.erase(a);
     loopBodyDeclaredSlots_.erase(a);
+    localBirths_.erase(a);
     cdFreeEligibleSlots_.erase(a);
     smAllocaToField_.erase(a);
     smRestoredParamSlots_.erase(a);

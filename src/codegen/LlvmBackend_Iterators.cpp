@@ -1463,20 +1463,20 @@ void Emitter::clearSmFrame() {
 }
 
 
-// fix #3504 (§29.3 / §30.2, v0.283): see the declaration in
-// LlvmBackend_impl.hpp. Ordering the spill set on the frame field index is what
-// makes the emitted spill/restore group independent of where the allocas
-// happened to land in memory.
-std::vector<std::pair<llvm::AllocaInst*, unsigned>>
-Emitter::smSpillsInFrameOrder() const {
-    std::vector<std::pair<llvm::AllocaInst*, unsigned>> out(
-        smAllocaToField_.begin(), smAllocaToField_.end());
-    std::stable_sort(out.begin(), out.end(),
-                     [](const std::pair<llvm::AllocaInst*, unsigned>& a,
-                        const std::pair<llvm::AllocaInst*, unsigned>& b) {
-                         return a.second < b.second;
-                     });
-    return out;
+// The capture-cell fields of the frame, for the body that is lowered into
+// currentFn_ (fix #3466, #3484; §27.5, §29.3, §30.1). A captured parameter gets
+// its holder here, as mapSuspendLocalSlot makes a local's at its declaration.
+void Emitter::publishCaptureCellFields(
+    const std::unordered_map<const sema::Symbol*, unsigned>& params,
+    const std::unordered_map<const ast::Node*, unsigned>& localPreBox) {
+    smLocalPreBoxField_ = localPreBox;
+    smCellFrameFn_ = currentFn_;
+    std::map<unsigned, llvm::AllocaInst*> slotOfField;  // in field order
+    for (const auto& [param, field] : params)
+        if (auto slot = paramSlots_.find(param); slot != paramSlots_.end())
+            slotOfField[field] = slot->second;
+    for (const auto& [field, slot] : slotOfField)
+        makeSuspendedCellHolder(slot, field);
 }
 
 
@@ -2894,9 +2894,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
         // for the same reason. Measured on the pre-fix compiler: a `v := v + 5`
         // between two `yield return`s did not reach the closure — 9 where 14 is
         // §27.5's answer.
-        smParamCellField_ = frame.paramCellFields;
-        smLocalPreBoxField_ = frame.localPreBoxFields;
-        smCellFrameFn_ = moveNextFn;
+        publishCaptureCellFields(frame.paramCellFields, frame.localPreBoxFields);
 
         // fix #2817 / fix #2696 / §28.1 / §28.9 / §4.6 (v0.240): CO-GATE the
         // parameter retain with the parameter release the pin above just turned
@@ -3507,7 +3505,7 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                 refs_->emitStringRelease(
                     builder_.CreateLoad(ptrTy(), fptr, "its.str"));
             }
-            frameRefs_.emitFreeCells(builder_, freeFn, self);  // #10451, §27.5
+            frameRefs_.emitDropCells(builder_, runtime_, *refs_, self);  // #10451, §27.5
             emitFreeSpillArea(self);   // #747: free any spilled for-loop frame
             reclaimFrame(self);         // #7962 §28.2: quarantine in checked mode
             builder_.CreateRetVoid();
@@ -3818,29 +3816,6 @@ void Emitter::emitIteratorMethod(sema::MethodSymbol* ms, llvm::Function* fn,
                             llvm::Value* held =
                                 builder_.CreateLoad(ptrTy(), fptr, "fref.held");
                             refs_->emitStringRelease(held);
-                            builder_.CreateStore(
-                                llvm::ConstantPointerNull::get(ptrTy()), fptr);
-                        } else if (ac.kind == IterCleanup::Kind::CellRelease) {
-                            // fix #9822 (§27.5 / §28.9 / §29.7, v0.360): the
-                            // frame's counted reference on a capture cell,
-                            // read from the holder's frame field. The last
-                            // holder out frees the cell (an escaping env that
-                            // still holds it keeps it alive); a null field
-                            // (capture site never ran) is a no-op, and nulling
-                            // keeps a re-entry idempotent.
-                            llvm::Value* fptr = builder_.CreateStructGEP(
-                                stateStructTy, self, ac.frameField);
-                            llvm::Value* cell =
-                                builder_.CreateLoad(ptrTy(), fptr, "cell.held");
-                            // fix #9848: a cell that owns its written `string`
-                            // content gives it back with the last drop.
-                            builder_.CreateCall(
-                                runtime_.declare(ac.disposal.cellReleaseString
-                                                     ? "bz_cell_release_string"
-                                                     : "bz_cell_release",
-                                                 llvm::Type::getVoidTy(llvm_),
-                                                 {ptrTy()}),
-                                {cell});
                             builder_.CreateStore(
                                 llvm::ConstantPointerNull::get(ptrTy()), fptr);
                         } else {  // IterCleanup::Kind::Finally

@@ -3,6 +3,7 @@
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/InterfaceVariance.hpp"
 #include "codegen/ExprQueries.hpp"  // fix #7114 round 2: indexExprInReceiverChain
+#include <llvm/Support/SaveAndRestore.h>
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -8003,6 +8004,13 @@ llvm::Value* Emitter::boxedStorage(llvm::AllocaInst* slot, llvm::Type*& elemTy) 
                 p.syncSurvivesSuspend =
                     smAllocaToField_.count(syncIt->second) != 0 ||
                     smRestoredParamSlots_.count(syncIt->second) != 0 ||
+                    // A parameter or a local of a constructor or an accessor
+                    // that is inlined here: such a body cannot suspend
+                    // (§30.1), and it names no variable of its caller.
+                    inlinedParamBindStore(syncIt->second, nullptr) ||
+                    capturedParamDeclScopeFn_ == currentFn_ ||
+                    (inlinedAccessorEnd_ &&
+                     inlinedAccessorEnd_->getParent() == currentFn_) ||
                     // `fix #3506` (§27.5 / §30.9 / §31.2): a catch-arm binding
                     // whose arm awaits is registered in `asyncHandlerSpillSlots_`
                     // by `lowerTry`; `promoteDemotedSlotsToFrame` then RAUWs
@@ -8348,6 +8356,39 @@ void Emitter::markCellHolderBorn(llvm::AllocaInst* holder) {
 }
 
 
+void nullHolderFromBirth(LocalBirth* born, llvm::AllocaInst* holder,
+                         llvm::Function& fn) {
+    if (born && born->holderNulled) return;
+    auto* null = llvm::ConstantPointerNull::get(
+        llvm::PointerType::getUnqual(fn.getContext()));
+    auto* block = born ? llvm::dyn_cast_or_null<llvm::BasicBlock>(
+                             static_cast<llvm::Value*>(born->block))
+                       : nullptr;
+    if (born && !born->parameter && born->loops > 0 && block &&
+        block->getParent() == &fn) {
+        auto* after = llvm::dyn_cast_or_null<llvm::Instruction>(
+            static_cast<llvm::Value*>(born->after));
+        llvm::IRBuilder<> b(fn.getContext());
+        if (after && after->getParent() == block && !after->isTerminator())
+            b.SetInsertPoint(block, std::next(after->getIterator()));
+        else
+            b.SetInsertPoint(block, block->getFirstInsertionPt());
+        b.CreateStore(null, holder);
+        born->holderNulled = true;
+        return;
+    }
+    // Born once in an activation (or not through mapSuspendLocalSlot): null
+    // from the entry on.
+    llvm::BasicBlock& entry = fn.getEntryBlock();
+    if (holder->getParent() == &entry &&
+        llvm::none_of(entry, [&](llvm::Instruction& i) {
+            auto* st = llvm::dyn_cast<llvm::StoreInst>(&i);
+            return st && st->getPointerOperand() == holder;
+        }))
+        storeNullAtEntry(holder);
+}
+
+
 // §27.5: promote a local/param slot to a shared heap cell so that the
 // enclosing function and any capturing closure access the same storage.
 // Idempotent: a slot already boxed is reused (multiple lambdas capturing the
@@ -8367,6 +8408,12 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                                    bool declaredOutsideLoop,
                                    bool localOutsideEveryLoop,
                                    FnCell fnCell) {
+    // §27.5: this function asks the holder "is the cell made?". The answer is
+    // right only if the holder is null from the variable's birth on.
+    auto bornOf = [&](llvm::AllocaInst* own) -> LocalBirth* {
+        auto found = localBirths_.find(own);
+        return found == localBirths_.end() ? nullptr : &found->second;
+    };
     auto it = cellVars_.find(slot);
     if (it != cellVars_.end()) {
         //
@@ -8407,6 +8454,9 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         auto* allocBB = llvm::BasicBlock::Create(llvm_, "cell.alloc", fn);
         auto* doneBB  = llvm::BasicBlock::Create(llvm_, "cell.done",  fn);
 
+        if (auto own = cellVarSyncSlot_.find(newSlot);
+            own != cellVarSyncSlot_.end() && own->second)
+            nullHolderFromBirth(bornOf(own->second), newSlot, *currentFn_);
         llvm::Value* existingCell = builder_.CreateLoad(
             ptrTy(), newSlot, "cell.existing");
         // fix #4210 (§27.5 / §28.9, v0.298): check if the cached cell was freed
@@ -8462,6 +8512,17 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     }
     llvm::Type* valTy = slot->getAllocatedType();
 
+    // A variable that a state machine's frame carries has its holder already.
+    llvm::AllocaInst* frameHolder = nullptr;
+    for (const auto& [holder, own] : cellVarSyncSlot_)
+        if (own == slot && smAllocaToField_.count(holder)) frameHolder = holder;
+    // Null from the function's entry on, for "no cell yet".
+    auto holderNullAtEntry = [&] {
+        if (frameHolder) return frameHolder;
+        llvm::AllocaInst* holder = entryAlloca(ptrTy());
+        storeNullAtEntry(holder);
+        return holder;
+    };
     // Determine whether to use a fresh cell each iteration or a single reused
     // cell (null-guard).  A fresh cell is required when:
     //   (a) the slot is a for-var loop variable (forLoopVar=true), OR
@@ -8491,20 +8552,29 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     // mark and takes #9659's one-cell choice below.
     std::size_t inlinedBindDepth = 0;
     const bool inlinedParamInBodyLoop =
-        !smStateStruct_ && inlinedParamBindStore(slot, &inlinedBindDepth) &&
+        inlinedParamBindStore(slot, &inlinedBindDepth) &&
         loopStack_.size() > inlinedBindDepth;
     // fix #9737 (§22.4 / §27.5, v0.360): an inline-`out` recipient declared
     // outside every loop (the caller's `localOutsideEveryLoop`) is one
     // variable across the loop this capture sits in; its fresh mark
     // (`noteInlineOutVarSlot`) does not apply here, as it does not for the
-    // declared `var` twin. A state-machine body too (fix #9742): there the
-    // holder and the pre-boxing slot are frame-backed like the twin's, while
-    // no pre-capture access needs the redirect it declines (fix-forward #9742).
+    // declared `var` twin.
     const bool inlineOutOneVariable =
-        localOutsideEveryLoop && inlineOutVarSlots_.count(slot) &&
-        (!smStateStruct_ || inlineOutSlotTouchedOnlyByItsDeclaration(slot));
+        localOutsideEveryLoop && inlineOutVarSlots_.count(slot);
+    // §27.5 (v0.376): a variable born outside the loop that this capture is in
+    // is ONE variable for the passes of that loop, wherever it was born: its
+    // cell is made once in its life (the test below, with the holder null from
+    // the birth on). A fresh cell at every pass of this loop would be a second
+    // cell for the same variable, seeded from a slot that no longer has its
+    // value. Fresh is right when the birth is in this very loop: the capture
+    // then runs at most once in the variable's life.
+    const auto born = localBirths_.find(slot);
+    const bool bornOutsideThisLoop =
+        born != localBirths_.end() && !born->second.parameter &&
+        born->second.loops < loopStack_.size();
     if (!freshEachIteration && !inlinedParamInBodyLoop &&
-        !inlineOutOneVariable && loopBodyDeclaredSlots_.count(slot))
+        !inlineOutOneVariable && !bornOutsideThisLoop &&
+        loopBodyDeclaredSlots_.count(slot))
         freshEachIteration = true;
     if (!freshEachIteration) {
         llvm::BasicBlock* cur = builder_.GetInsertBlock();
@@ -8525,7 +8595,8 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         bool accumulates = false;
         for (llvm::Use& u : slot->uses()) {
             if (auto* si = llvm::dyn_cast<llvm::StoreInst>(u.getUser())) {
-                if (si->getPointerOperand() != slot || si->getParent() != cur)
+                if (si->getPointerOperand() != slot || si->getParent() != cur ||
+                    si->hasMetadata(kFrameCopyMark))
                     continue;
                 if (storeValueReadsSlot(si, slot))
                     accumulates = true;
@@ -8533,13 +8604,10 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                     reInitialises = true;
             }
         }
-        // An async / iterator STATE MACHINE keeps the pre-#9004 choice: the
-        // by-CELL mode is only sound together with the redirection of the
-        // pre-capture accesses, which `redirectSlotToCellHolder` declines for a
-        // state machine (`smStateStruct_`, fix #3484's DECLINE 3), so an
-        // accumulating local there stays by-VALUE (measured: by-CELL without the
-        // redirect made the loop write one storage and the closure read another,
-        // 2000 for 7000 in an async method, 1600 for 4800 in an iterator).
+        // An async or iterator body chooses the same way (#6279): the frame keeps
+        // the holder and the slot from the declaration on (mapSuspendLocalSlot),
+        // and the redirection of the pre-capture accesses, without which the
+        // by-CELL mode is wrong, works there too.
         //
         // fix #9648 (§27.5, v0.360): a PARAMETER of the function being emitted
         // is ONE variable for the whole activation — it is bound once, by the
@@ -8565,7 +8633,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // `llvm::Argument` of THIS function stored in its entry block — so a
         // parameter an INLINED body binds inside the caller's loop (an
         // inlined constructor's, an indexer's) is not mistaken for one. A
-        // state machine keeps the choice above (no redirection there).
+        // state machine's prologue binds from the frame (smRestoredParamSlots_).
         //
         // fix #9652 (§27.5, v0.360): the LOCAL twin. A `var` declared OUTSIDE
         // every loop of this body is bound once per activation too, so the
@@ -8588,10 +8656,11 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // capture whose innermost loop is the CALLER's (the binding is
         // re-executed by each of its passes) keeps the choice below.
         bool oneVariableInLoop =
-            localOutsideEveryLoop && !loopStack_.empty() && !smStateStruct_;
-        if (inlinedParamInBodyLoop) oneVariableInLoop = true;
-        if (!oneVariableInLoop && !loopStack_.empty() && !smStateStruct_ &&
-            currentFn_) {
+            !loopStack_.empty() &&
+            (localOutsideEveryLoop || smRestoredParamSlots_.count(slot));
+        if (inlinedParamInBodyLoop || bornOutsideThisLoop)
+            oneVariableInLoop = true;
+        if (!oneVariableInLoop && !loopStack_.empty() && currentFn_) {
             llvm::BasicBlock* entryBB = &currentFn_->getEntryBlock();
             for (llvm::Use& u : slot->uses()) {
                 auto* si = llvm::dyn_cast<llvm::StoreInst>(u.getUser());
@@ -8606,9 +8675,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
                 }
             }
         }
-        if (!oneVariableInLoop &&
-            ((reInitialises && !accumulates) ||
-             ((reInitialises || accumulates) && smStateStruct_)))
+        if (!oneVariableInLoop && reInitialises && !accumulates)
             freshEachIteration = true;
     }
 
@@ -8633,10 +8700,7 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         // the holder either null or a live, not-yet-freed cell.
         llvm::AllocaInst* prevHolder = nullptr;
         if (declaredOutsideLoop && !forLoopVar) {
-            prevHolder = entryAlloca(ptrTy());
-            llvm::BasicBlock& entry = currentFn_->getEntryBlock();
-            llvm::IRBuilder<> eb(&entry, std::next(prevHolder->getIterator()));
-            eb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), prevHolder);
+            prevHolder = holderNullAtEntry();
             llvm::Value* old =
                 builder_.CreateLoad(ptrTy(), prevHolder, "cell.prev");
             if (fnCell == FnCell::Inherits) {
@@ -8668,16 +8732,20 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
         builder_.CreateStore(cur2, cell);
         emitCellSeedRetain(slot, cur2);  // fix #9025: see cellSeedRetainSlots_
         // Deliberately a BARE `entryAlloca`: this path's holder is NOT
-        // null-initialised here (except for `prevHolder`, above). On a path that never reaches this capture site
+        // null-initialised here (except for `prevHolder`, above, and the holder
+        // that a frame carries). On a path that never reaches this capture site
         // its content is undef, which `fix #4612` repairs — but only for the
         // holders whose reads that fix actually guards, from
         // `fixupCapturedCellHolderReads`, so an unconditional capture keeps the
         // IR it had. An entry-block `store null` is not inert: see the measured
         // LeakSanitizer row quoted at that site.
-        newSlot = prevHolder ? prevHolder : entryAlloca(ptrTy());
+        newSlot = prevHolder    ? prevHolder
+                  : frameHolder ? frameHolder
+                                : entryAlloca(ptrTy());
         builder_.CreateStore(cell, newSlot);
         noteCellHolderAlloc(newSlot, cell);  // fix #9569
         cellVars_[newSlot] = valTy;
+        if (LocalBirth* b = bornOf(slot)) b->holder = newSlot;
         // fix #3484: the fresh path stores unconditionally, so the holder is
         // non-null from here on through this block. The block is recorded so
         // every read this capture site DOMINATES stays bit-identical to what it
@@ -8728,13 +8796,9 @@ llvm::Value* Emitter::boxLocalSlot(llvm::AllocaInst* slot,
     // GUARDED: the cell outlives any inner scope (loop body) where it is used.
     // The caller must NOT free this cell at inner-scope exit.
     if (wasGuardedBoxing) *wasGuardedBoxing = true;
-    newSlot = entryAlloca(ptrTy());
-    {
-        llvm::BasicBlock& entry = currentFn_->getEntryBlock();
-        auto insertPt = std::next(newSlot->getIterator());
-        llvm::IRBuilder<> eb(&entry, insertPt);
-        eb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), newSlot);
-    }
+    newSlot = holderNullAtEntry();
+    nullHolderFromBirth(bornOf(slot), newSlot, *currentFn_);
+    if (LocalBirth* b = bornOf(slot)) b->holder = newSlot;
 
     // Runtime guard.
     llvm::Function* fn = currentFn_;
@@ -8826,10 +8890,19 @@ llvm::Value* Emitter::cellHolderAddress(llvm::AllocaInst* holder,
 // loop the pre-capture accesses run before the cell exists, so the pre-boxing
 // alloca IS the variable's storage there and the two agree.
 //
-// An ASYNC state machine is declined: its frame round-trip rules (fix
-// #3484's DECLINE 3) decide whether a pre-boxing alloca is still valid after
-// a resume, and this redirection does not establish that.  The synchronous
-// shape this issue reports is fixed; the async one is left as it was.
+// Every use of the slot goes, not a list of shapes: an address that stayed on the
+// slot when it was handed to a `ref` / `out` parameter made the callee write, and
+// release, a second storage (#9699, #9725). The one exception:
+//
+// In an async or iterator body the copies between the slot and the frame stay
+// on the slot (kFrameCopyMark): the slot and the holder each have a field, and a
+// restore sent to the cell would undo what a closure wrote while the body was
+// suspended.
+//
+// An exit of the scope that was lowered before the capture gives back the
+// reference that the slot holds (kOwnSlotMark). That stays on the slot too: once
+// the cell exists it has the reference, and a closure can still hold the cell.
+// So the exit gives back what the slot holds where there is no cell.
 //
 // The caller admits only the GUARDED (by-CELL) capture: in the FRESH
 // (by-VALUE) mode the cell is a per-pass SNAPSHOT seeded from the pre-boxing
@@ -8845,7 +8918,21 @@ llvm::Value* Emitter::cellHolderAddress(llvm::AllocaInst* holder,
 void Emitter::redirectSlotToCellHolder(llvm::AllocaInst* slot,
                                        llvm::AllocaInst* holder,
                                        const std::vector<llvm::User*>& users) {
-    if (loopStack_.empty() || smStateStruct_) return;
+    // fix #9659 / #9702 (§27.5 / §28.9, v0.360): a parameter of an INLINED body
+    // (a constructor's, an accessor's) bound inside a CALLER loop is a fresh
+    // variable for every activation, but a guarded holder is an entry-block
+    // alloca of the caller, null-initialised once per CALLER activation. Null
+    // the holder at the parameter's recorded binding store, so every activation
+    // allocates its own cell at its first capture; that store stays on the
+    // pre-boxing alloca, which is the parameter's storage until that capture.
+    // See captureParam for the measured failure.
+    std::size_t bindLoopDepth = 0;
+    llvm::StoreInst* bind = inlinedParamBindStore(slot, &bindLoopDepth);
+    if (bindLoopDepth == 0 || slot == holder) bind = nullptr;
+    if (bind)
+        llvm::IRBuilder<>(bind).CreateStore(
+            llvm::ConstantPointerNull::get(ptrTy()), holder);
+    if (loopStack_.empty()) return;
     // An already-boxed slot IS the cell holder (boxLocalSlot's already-boxed
     // path sets the holder to the slot it is handed): the "pre-capture accesses"
     // of that call are reads and writes of the CELL POINTER, not of the
@@ -8853,99 +8940,99 @@ void Emitter::redirectSlotToCellHolder(llvm::AllocaInst* slot,
     // accesses.
     if (slot == holder) return;
     llvm::IRBuilder<>::InsertPointGuard guard(builder_);
+    // The stores of the variable's own binding run before the birth nulls the
+    // holder: the slot is the variable then, whatever cell an earlier life of
+    // the variable left in the holder.
+    const auto born = localBirths_.find(slot);
+    auto bindsVariable = [&](llvm::Instruction* inst) {
+        return born != localBirths_.end() &&
+               llvm::any_of(born->second.binds, [&](const llvm::WeakVH& b) {
+                   return static_cast<llvm::Value*>(b) == inst;
+               });
+    };
     for (llvm::User* u : users) {
         auto* inst = llvm::dyn_cast<llvm::Instruction>(u);
-        if (!inst || inst->getFunction() != currentFn_) continue;
-        if (auto* li = llvm::dyn_cast<llvm::LoadInst>(u)) {
-            if (li->getPointerOperand() != slot) continue;
-            builder_.SetInsertPoint(li);
-            llvm::Value* addr = cellHolderAddress(holder, slot);
-            // fix #9099 (§27.5 / §28.3, v0.359): REPOINT the load in place
-            // instead of erasing it and RAUW-ing a replacement in.
-            //
-            // The erased form invalidated the load's `llvm::Value*` for
-            // every holder that was NOT an LLVM operand edge — a C++
-            // `std::vector<llvm::Value*>` of call arguments, for one. The
-            // index-expression receiver is exactly such a holder:
-            // `lowerIndexerGet` pushes the receiver into `callArgs` BEFORE it
-            // lowers the index arguments, and lowering a LAMBDA index argument
-            // captures the receiver, which boxes it and runs this redirect. The
-            // erased load's address was then handed back to LLVM's slab
-            // allocator, and the NEXT load instruction created (the scope-exit
-            // disposal path's) took that address — so the call was built on a
-            // value living in a block that does not dominate the call, and the
-            // module failed the verifier with "Instruction does not dominate
-            // all uses!" (MEASURED on r30-c1 @ ff0cc3c53: `bezelc` on
-            // `fl[lambda() => fl.Get()]` inside a loop aborts with exactly that
-            // message, naming the disposal path's load and the indexer's call).
-            //
-            // The two forms are the same instruction — a load of the same type
-            // from the same address, in the same place — so this changes no
-            // behaviour; it only stops the load's IDENTITY from being
-            // destroyed. The STORE and GEP arms below already mutate their
-            // instruction in place; this arm now does the same.
-            li->setOperand(0, addr);
-        } else if (auto* si = llvm::dyn_cast<llvm::StoreInst>(u)) {
-            if (si->getPointerOperand() != slot) continue;
-            builder_.SetInsertPoint(si);
-            llvm::Value* addr = cellHolderAddress(holder, slot);
-            si->setOperand(1, addr);
-        } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u)) {
-            if (gep->getPointerOperand() != slot) continue;
-            builder_.SetInsertPoint(gep);
-            llvm::Value* addr = cellHolderAddress(holder, slot);
-            gep->setOperand(0, addr);
-        } else if (auto* cb = llvm::dyn_cast<llvm::CallBase>(u);
-                   cb && inlineOutVarSlots_.count(slot) &&
-                   !(cb->getCalledFunction() &&
-                     cb->getCalledFunction()->isIntrinsic())) {
-            // fix #9737 (§22.3 / §27.5, v0.360): an inline-`out` recipient's
-            // ADDRESS handed to a call before the capture site — a re-passed
-            // `out g` / `ref g` — is a write of the variable's value through
-            // the hidden reference (§22.3 copy-out). On the next pass the
-            // cell is the variable's one storage, so the callee must write
-            // (and release the prior value of) the cell, not the pre-boxing
-            // alloca the closure no longer reads.
-            for (unsigned ai = 0, ae = cb->arg_size(); ai < ae; ++ai) {
-                if (cb->getArgOperand(ai) != slot) continue;
-                builder_.SetInsertPoint(cb);
-                cb->setArgOperand(ai, cellHolderAddress(holder, slot));
-            }
+        if (!inst || inst == bind || inst->getFunction() != currentFn_) continue;
+        if (bindsVariable(inst)) continue;
+        if (inst->hasMetadata(kFrameCopyMark)) continue;
+        if (inst->hasMetadata(kOwnSlotMark)) {
+            // A seeded cell took a reference of its own, not the slot's.
+            auto seed = cellSeedRetainSlots_.find(slot);
+            const bool slotKeepsItsOwn =
+                seed != cellSeedRetainSlots_.end() &&
+                seed->second != CellSeedKind::TakenOver;
+            if (!llvm::isa<llvm::LoadInst>(inst) || slotKeepsItsOwn) continue;
+            nullHolderFromBirth(
+                born == localBirths_.end() ? nullptr : &born->second, holder,
+                *currentFn_);
+            builder_.SetInsertPoint(inst->getNextNode());
+            auto* nullp = llvm::ConstantPointerNull::get(ptrTy());
+            llvm::Value* held = builder_.CreateSelect(
+                builder_.CreateICmpEQ(
+                    loadCaptureCellHolder(holder, "cell.none.ptr"), nullp,
+                    "cell.none"),
+                inst, nullp);
+            inst->replaceUsesWithIf(held, [&](const llvm::Use& use) {
+                return use.getUser() != held;
+            });
+            continue;
         }
-        // Any other use of the alloca (a call argument of any other local, an
-        // atomic update) is left addressing the pre-boxing alloca: it is not a
-        // read or a write of the variable's value that the funnel can carry.
+        // These describe the alloca itself, not the variable's value.
+        if (inst->isLifetimeStartOrEnd() || inst->isDebugOrPseudoInst())
+            continue;
+        // Every other use is a use of the variable, whatever the instruction:
+        // a load, a store, a field address, or the address handed to a callee
+        // (`ref` / `out`, §22.3; a record's `this`).
+        //
+        // fix #9099 (§27.5 / §28.3, v0.359): the instruction is changed in
+        // place, never erased and rebuilt. A receiver that is already in a C++
+        // vector of call arguments when a lambda index argument captures it
+        // would otherwise name a freed instruction.
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
+            // The address is needed at the end of the incoming block.
+            std::unordered_map<llvm::BasicBlock*, llvm::Value*> atEnd;
+            for (unsigned i = 0, e = phi->getNumIncomingValues(); i < e; ++i) {
+                if (phi->getIncomingValue(i) != slot) continue;
+                llvm::Value*& addr = atEnd[phi->getIncomingBlock(i)];
+                if (!addr) {
+                    builder_.SetInsertPoint(
+                        phi->getIncomingBlock(i)->getTerminator());
+                    addr = cellHolderAddress(holder, slot);
+                }
+                phi->setIncomingValue(i, addr);
+            }
+            continue;
+        }
+        // A user that names the slot twice is in `users` twice.
+        if (llvm::none_of(inst->operands(),
+                          [&](const llvm::Use& op) { return op == slot; }))
+            continue;
+        builder_.SetInsertPoint(inst);
+        inst->replaceUsesOfWith(slot, cellHolderAddress(holder, slot));
     }
 }
 
 
-// §27.5: rebind a boxed `using var`'s pending disposal to its new slot.
-bool Emitter::rebindDisposalSlot(llvm::AllocaInst* oldSlot,
+// §27.5: the pending disposals of a captured variable go to its cell with it.
+//
+// §37.8 (v0.377): not the release of an inline array of strings. The slot and
+// the cell hold one reference each per element (CellSeedKind::StringSlots), and
+// the slot gives its own back wherever the variable's scope ends, whether a
+// cell was made or not. The cell's end does not release the elements yet (a
+// leak). The cell of an array of records or choices takes no references, so it
+// has the slot's and that release goes (a leak as well).
+void Emitter::rebindDisposalSlot(llvm::AllocaInst* oldSlot,
                                  llvm::AllocaInst* newSlot) {
-    if (oldSlot == newSlot) return false;
-    // #9543 (§37.8, §27.5, v0.375): a captured inline array lives in its
-    // cell, which holds the slots' references from here on; the cell's end
-    // does not release them yet (a leak), so the local's own release goes.
-    // The answer says whether the old holder owned such references: when it
-    // did not, the cell takes its own (`ownStringSlotsOf`).
-    const bool arrayHolder =
-        newSlot && llvm::isa<llvm::ArrayType>(newSlot->getAllocatedType());
-    bool ownedSlots = false;
+    if (oldSlot == newSlot) return;
     for (auto& scope : disposeStack_) {
-        for (const Disposal& d : scope)
-            ownedSlots = ownedSlots ||
-                         (d.slot == oldSlot && d.inlineArrayStringFields);
-        if (!arrayHolder)
-            scope.erase(std::remove_if(scope.begin(), scope.end(),
-                                       [&](const Disposal& d) {
-                                           return d.slot == oldSlot &&
-                                                  d.inlineArrayStringFields;
-                                       }),
-                        scope.end());
-        for (auto& d : scope)
-            if (d.slot == oldSlot) d.slot = newSlot;
+        std::erase_if(scope, [&](const Disposal& d) {
+            return d.slot == oldSlot && d.inlineArrayStringFields &&
+                   !holdsStringSlots(d.inlineArrayElemType);
+        });
+        for (Disposal& d : scope)
+            if (d.slot == oldSlot && !d.inlineArrayStringFields)
+                d.slot = newSlot;
     }
-    return ownedSlots;
 }
 
 
@@ -8959,6 +9046,10 @@ namespace {
 struct CaptureWalker {
     const sema::SemaContext& ctx;
     std::unordered_set<const sema::Symbol*>& out;
+    // When set, the walk stays in the expressions of this ONE statement: it
+    // enters neither the statements nested in it nor a lambda.
+    const ast::Stmt* own = nullptr;
+    bool insideExpr = false;
 
     void expr(const ast::Expr* e) {
         if (!e) return;
@@ -9013,11 +9104,14 @@ struct CaptureWalker {
             for (auto& part : is->parts) expr(part.expr.get());
             return; }
         if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            if (own) return;
             // Descend into nested lambdas: their references reach the
             // grandparent scope too.
             if (lam->exprBody) expr(lam->exprBody.get());
             for (auto& s : lam->stmts) stmt(s.get());
             return; }
+        // The statements inside an expression are part of it.
+        llvm::SaveAndRestore inside(insideExpr, true);
         if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
             expr(ce->scrutinee.get());
             for (auto& arm : ce->arms) {
@@ -9051,7 +9145,7 @@ struct CaptureWalker {
     }
 
     void stmt(const ast::Stmt* s) {
-        if (!s) return;
+        if (!s || (own && s != own && !insideExpr)) return;
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
             expr(ld->initializer.get()); return; }
         if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
@@ -9121,6 +9215,9 @@ struct LambdaCollector {
     // every nested LambdaExpr is collected (one entry per closure env). When
     // false (the #754 default), only the outermost lambdas are recorded.
     bool descend = false;
+    // As CaptureWalker::own.
+    const ast::Stmt* own = nullptr;
+    bool insideExpr = false;
 
     void expr(const ast::Expr* e) {
         if (!e) return;
@@ -9178,6 +9275,8 @@ struct LambdaCollector {
         if (auto* is = dynamic_cast<const ast::InterpolatedStringExpr*>(e)) {
             for (auto& part : is->parts) expr(part.expr.get());
             return; }
+        // The statements inside an expression are part of it.
+        llvm::SaveAndRestore inside(insideExpr, true);
         if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
             expr(ce->scrutinee.get());
             for (auto& arm : ce->arms) {
@@ -9190,7 +9289,7 @@ struct LambdaCollector {
     }
 
     void stmt(const ast::Stmt* s) {
-        if (!s) return;
+        if (!s || (own && s != own && !insideExpr)) return;
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
             expr(ld->initializer.get()); return; }
         if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(s)) {
@@ -9260,9 +9359,123 @@ void Emitter::collectCapturedSyms(
 }
 
 
+std::vector<std::pair<const ast::LambdaExpr*,
+                      std::unordered_set<const sema::Symbol*>>>
+capturesNamedBeside(const sema::SemaContext& ctx, const ast::Stmt& s) {
+    std::vector<std::pair<const ast::LambdaExpr*,
+                          std::unordered_set<const sema::Symbol*>>> out;
+    std::vector<const ast::LambdaExpr*> lambdas;
+    LambdaCollector{lambdas, /*descend=*/false, &s}.stmt(&s);
+    if (lambdas.empty()) return out;
+    std::unordered_set<const sema::Symbol*> used;
+    CaptureWalker{ctx, used, &s}.stmt(&s);
+    for (const ast::LambdaExpr* lam : lambdas) {
+        std::unordered_set<const sema::Symbol*> captured;
+        CaptureWalker w{ctx, captured};
+        if (lam->exprBody) w.expr(lam->exprBody.get());
+        for (auto& inner : lam->stmts) w.stmt(inner.get());
+        std::erase_if(captured, [&](auto* sym) { return !used.count(sym); });
+        if (!captured.empty()) out.emplace_back(lam, std::move(captured));
+    }
+    return out;
+}
+
+
+// §27.5, §22.3 (v0.376): a captured variable is ONE storage: its slot until
+// its cell is made, the cell from then on, and the holder says which (null: the
+// slot). A statement that uses the variable AND holds the lambda that captures
+// it can take the variable's address before the lambda is lowered and use it
+// after (`F(ref x, lambda(): int => x)`, `x.A := G(lambda(): int => x.A)`), so
+// the cell must exist before the statement, on every path that reaches it.
+//
+// If no capture of the variable has been lowered yet, the first capture's work
+// is done here, and the lambda then takes the cell over with everything that
+// belongs to a first capture. If one has, it need not have RUN on this path:
+// the holder is asked at run time, never cellVars_.
+//
+// A variable that only the lambda names keeps the cell that its capture makes:
+// nothing else in the statement can hold its address.
+void Emitter::makeCellsAhead(const ast::Stmt& s) {
+    if (!builder_.GetInsertBlock() ||
+        terminatorOrNull(builder_.GetInsertBlock()))
+        return;
+    // §27.5, §37.8 (v0.376): a parameter whose cell is made ahead has no birth
+    // site of its own (mapSuspendLocalSlot). The first statement that is
+    // lowered after its binding stands for it: from here on every exit of the
+    // scope that owns the parameter's cell asks about the cell
+    // (Disposal::cellExitsPending).
+    if (auto ahead = cellAheadVars_.find(currentFn_);
+        ahead != cellAheadVars_.end() && !disposeStack_.empty())
+        for (const auto& [sym, slot] : paramSlots_) {
+            if (!ahead->second.count(sym) || cellVars_.count(slot) ||
+                localBirths_.count(slot))
+                continue;
+            LocalBirth born;
+            born.parameter = true;
+            localBirths_[slot] = std::move(born);
+            const std::size_t depth = capturedParamDeclScopeDepthHere();
+            Disposal pending{nullptr, nullptr};
+            pending.cellExitsPending = slot;
+            disposeStack_[depth >= 1 && depth <= disposeStack_.size()
+                              ? depth - 1
+                              : 0]
+                .push_back(pending);
+        }
+    auto keep = [&](const CapturedCell& cell) {
+        cellsMadeAhead_[cell.holder] = cell;
+    };
+    // The test that a second capture runs (boxLocalSlot): holder null, then
+    // make the cell from the slot. A holder with no slot behind it has its cell
+    // already: a variable of an enclosing body that came in through the
+    // environment, a `for` variable.
+    std::unordered_set<llvm::AllocaInst*> ensured;
+    auto ensure = [&](llvm::AllocaInst* holder) {
+        if (cellsMadeAhead_.count(holder) || !ensured.insert(holder).second)
+            return;
+        auto own = cellVarSyncSlot_.find(holder);
+        if (own == cellVarSyncSlot_.end() || !own->second) return;
+        llvm::AllocaInst* same = holder;
+        (void)boxLocalSlot(holder, same);
+    };
+    for (const auto& [lam, captured] : capturesNamedBeside(ctx_, s)) {
+        // Neither call adds a key to the map it is called from.
+        for (const auto& [sym, slot] : paramSlots_) {
+            if (!captured.count(sym)) continue;
+            if (cellVars_.count(slot))
+                ensure(slot);
+            else
+                keep(captureParam(sym));
+        }
+        for (const auto& [decl, slot] : locals_)
+            for (const sema::Symbol* sym : captured) {
+                auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+                if (!local || local->decl != decl) continue;
+                // A setter's `value` (its declaration is the property) is the
+                // caller's reference. A `ref` callee releases it, with or
+                // without a lambda beside it, and a cell made ahead would
+                // release what the callee stored as well. It gets the cell that
+                // its capture makes.
+                if (auto* setter = dynamic_cast<const ast::PropertyDecl*>(decl)) {
+                    const sema::TypeRef* ty =
+                        setter->type ? ctx_.resolvedType(*setter->type)
+                                     : nullptr;
+                    if (ty && (isStringTypeRef(ty) ||
+                               ty->kind == sema::TypeRef::Kind::Function))
+                        break;
+                }
+                if (cellVars_.count(slot))
+                    ensure(slot);
+                else
+                    keep(captureLocal(decl, local, *lam));
+                break;
+            }
+    }
+}
+
+
 // §27.5 / #672: collect EVERY LambdaExpr in the body (full descent into nested
 // lambda bodies). Each distinct node is one closure env.
-void Emitter::collectAllLambdas(
+void collectAllLambdas(
         const std::vector<std::unique_ptr<ast::Stmt>>& body,
         std::vector<const ast::LambdaExpr*>& out, const ast::Expr* exprBody) {
     LambdaCollector lc{out, /*descend=*/true};
@@ -15034,8 +15247,14 @@ void Emitter::emitCellSeedRetain(const llvm::AllocaInst* origSlot,
     if (it == cellSeedRetainSlots_.end()) return;
     if (it->second == CellSeedKind::Closure)
         refs_->emitClosureRetain(seed);
-    else
+    else if (it->second == CellSeedKind::String)
         refs_->emitStringRetain(seed);
+    else if (it->second == CellSeedKind::StringSlots)
+        retainStringSlots(seed);
+    else  // TakenOver: the slot's reference is the cell's now
+        builder_.CreateStore(
+            llvm::ConstantPointerNull::get(ptrTy()),
+            const_cast<llvm::AllocaInst*>(origSlot));
 }
 
 void Emitter::popErasedRefScope() {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llvm/ADT/MapVector.h"
 #include "llvm/IR/IRBuilder.h"
 
 #include <algorithm>
@@ -20,6 +21,37 @@ class Value;
 namespace bezel::codegen {
 
 class RefCounting;
+class RuntimeFunctions;
+
+// How the frame gives back a capture cell (§27.5): the only holder frees it; a
+// counted one drops its reference, and the last drop releases a `string` that
+// the cell owns. FreeString: the only holder also owns the `string` in the cell.
+enum class CellDrop { Free, Release, ReleaseString, FreeString };
+llvm::Function* cellDropFn(RuntimeFunctions& runtime, CellDrop how,
+                           llvm::LLVMContext& ctx);
+// Drops one holder's reference to the cell of an inline array of strings; the
+// last holder gives the cell's references to its `count` elements back.
+void emitCellReleaseStrings(llvm::IRBuilder<>& b, RuntimeFunctions& runtime,
+                            llvm::Value* cell, unsigned count);
+
+// `slot`, an entry-block alloca of pointer type, is null from the entry on.
+void storeNullAtEntry(llvm::AllocaInst* slot);
+
+// The copies between the slots of a body and the frame, at a suspension (Save) and
+// at its resume (Restore). Both follow the field order: `fields` is filled in the
+// order of lowering, and the emitted code must depend on the frame's layout alone
+// (fix #3504, §29.3, §30.2).
+//
+// Both instructions of a copy carry kFrameCopyMark. They move the variable's own
+// slot, so Emitter::redirectSlotToCellHolder leaves them alone: a restore sent to
+// the cell would write the saved value over what a closure wrote while the body was
+// suspended (§27.5).
+enum class FrameCopy { Save, Restore };
+inline constexpr const char* kFrameCopyMark = "bezel.frame.copy";
+void emitFrameCopies(llvm::IRBuilder<>& b, llvm::StructType* frameTy,
+                     llvm::Value* frame,
+                     const llvm::MapVector<llvm::AllocaInst*, unsigned>& fields,
+                     FrameCopy dir);
 
 // What ONE state-machine frame, of an async method (§30.1) or of an iterator
 // (§29.3), owns through its fields and its teardown must give back: function
@@ -101,15 +133,21 @@ public:
                            llvm::Function* releaseCellFn, llvm::Value* frame,
                            const SpillArea& spill) const;
 
-    // CAPTURE CELLS that the scope end of the captured variable FREES (#10451).
-    // That scope end nulls the field, so a field still set at the teardown is
-    // the cell of a scope that never ended: the enumeration was abandoned
-    // (§29.7). A COUNTED cell is released instead, and is not registered here.
-    void addFreedCell(unsigned field) { freedCells_.insert(field); }
-    // Free each cell and null its field. Runs after every disposal the frame
-    // owes, because those read the captured value through the cell.
-    void emitFreeCells(llvm::IRBuilder<>& b, llvm::Function* freeFn,
-                       llvm::Value* frame) const;
+    // CAPTURE CELLS of values other than functions (#10451, #9822). The scope end
+    // of the captured variable gives the cell back and nulls the field, so a
+    // field still set at the teardown is the cell of a scope that never ended:
+    // the enumeration was abandoned (§29.7), at whichever suspension.
+    void addCell(unsigned field, CellDrop how) {
+        auto [cell, added] = cells_.try_emplace(field, how);
+        const bool counted =
+            how == CellDrop::Release || how == CellDrop::ReleaseString;
+        if (!added && (counted || cell->second == CellDrop::Free))
+            cell->second = how;
+    }
+    // Give each cell back and null its field. Runs after every disposal the
+    // frame owes, because those read the captured value through the cell.
+    void emitDropCells(llvm::IRBuilder<>& b, RuntimeFunctions& runtime,
+                       RefCounting& refs, llvm::Value* frame) const;
 
 private:
     llvm::StructType* frameTy_ = nullptr;
@@ -117,7 +155,7 @@ private:
     std::vector<Local> locals_;
     std::set<llvm::AllocaInst*> nullAtEntry_;
     std::map<unsigned, llvm::AllocaInst*> copies_;
-    std::set<unsigned> freedCells_;
+    std::map<unsigned, CellDrop> cells_;
 };
 
 }  // namespace bezel::codegen

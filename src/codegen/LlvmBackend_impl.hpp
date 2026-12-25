@@ -1436,6 +1436,96 @@ inline SlotAccessor slotAccessor(bool isSet) {
     return isSet ? SlotAccessor::Setter : SlotAccessor::Getter;
 }
 
+// §27.5 / #672: collect EVERY LambdaExpr in a statement list, descending
+// into nested lambda bodies (unlike LambdaCollector, which stops at the
+// outermost). Each distinct lambda node corresponds to one closure env, so
+// the caller can count how many envs capture a given local. `exprBody` is
+// the body of an expression-bodied callable.
+void collectAllLambdas(
+    const std::vector<std::unique_ptr<ast::Stmt>>& body,
+    std::vector<const ast::LambdaExpr*>& out,
+    const ast::Expr* exprBody = nullptr);
+
+// §27.5, §22.3: the lambdas in the expressions of `s` (not in the statements
+// nested in `s`), each with the variables that it captures and that `s` also
+// names outside a lambda. Such a statement can take the variable's address
+// before the lambda is lowered and use it after.
+std::vector<std::pair<const ast::LambdaExpr*,
+                      std::unordered_set<const sema::Symbol*>>>
+capturesNamedBeside(const sema::SemaContext& ctx, const ast::Stmt& s);
+
+// §27.5: where a local was born, i.e. where its declaration, its inline `out`
+// declaration or its pattern binding was lowered (Emitter::mapSuspendLocalSlot).
+// The holder of its capture cell is null from there on, every time the birth
+// runs, until a capture that runs makes the cell.
+struct LocalBirth {
+    llvm::WeakVH block;  // the block the birth was lowered into
+    llvm::WeakVH after;  // its last instruction then; none: the block was empty
+    std::size_t loops = 0;  // loops of the body around the birth
+    // What named the slot when it was born: the stores of the binding itself.
+    // They write the slot, whatever a holder says.
+    std::vector<llvm::WeakVH> binds;
+    bool holderNulled = false;  // the null store is there
+    // A parameter: born at the entry (or at the binding of an inlined body),
+    // and recorded only for its early exits. The rules about the place and
+    // the loops of a birth are not asked of it.
+    bool parameter = false;
+    llvm::AllocaInst* holder = nullptr;  // once a capture has been lowered
+    // An exit of the variable's scope that was lowered before the holder
+    // existed: where that exit's cleanups of the scope end, and how many of the
+    // scope's entries for the cell have been emitted there since.
+    struct EarlyExit {
+        llvm::WeakVH block;
+        llvm::WeakVH after;
+        bool hadAfter = false;
+        bool unwind = false;
+        std::size_t done = 0;
+    };
+    std::vector<EarlyExit> earlyExits;
+};
+
+// What the ensures epilogue of `fn` gives back, because a clause reads the
+// parameter after the body's disposals (§22.16): a capture cell or, where
+// `stringSlots` is set, the elements of the parameter's own array of strings.
+struct EnsuresCellRelease {
+    llvm::Function* fn;
+    llvm::AllocaInst* holder;
+    CellDrop how;
+    const sema::TypeRef* stringSlots = nullptr;
+};
+
+// Carried by an access of an exit that was lowered before the capture
+// (LocalBirth::EarlyExit): it gives back what the variable's own slot holds, so
+// Emitter::redirectSlotToCellHolder does not send it to the cell.
+inline constexpr const char* kOwnSlotMark = "bezel.own.slot";
+
+// The holder of a capture cell is null from the birth of its variable on: at
+// the recorded birth when that can run more than once in an activation, else
+// from the entry of `fn`. `born` may be null (a variable with no recorded
+// birth). Emitted for a holder that some code asks, not for every holder: the
+// store is not inert under LeakSanitizer (#4612).
+void nullHolderFromBirth(LocalBirth* born, llvm::AllocaInst* holder,
+                         llvm::Function& fn);
+
+// §27.5: the shared cell of one captured variable, as one capture finds it.
+struct CapturedCell {
+    llvm::AllocaInst* slot = nullptr;    // the variable's storage until then
+    llvm::AllocaInst* holder = nullptr;  // holds the cell's address from then on
+    llvm::Value* envValue = nullptr;     // the cell's address
+    llvm::Type* valTy = nullptr;
+    bool alreadyBoxed = false;  // an earlier capture made the cell
+    bool guarded = false;       // boxLocalSlot's `wasGuardedBoxing`
+    // A parameter:
+    const sema::TypeRef* semaTy = nullptr;
+    bool closureContent = false;
+    bool typeParamStringCell = false;
+    // A local:
+    bool freshPerPass = false;  // every pass of the loop has its own variable
+    bool fnTyped = false;
+    bool inlineOwnedArray = false;  // `[N owned]T` / `[N owned]T?`
+    bool outVarRefMoved = false;  // the capture moved the slot's reference
+};
+
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
 class Emitter {
@@ -1666,6 +1756,27 @@ private:
     // through the cell (see `boxedStorage`). The set is part of the saved/
     // restored emitter state across nested-function emission.
     std::unordered_map<llvm::AllocaInst*, llvm::Type*> cellVars_;
+    // §27.5: the cells that `makeCellsAhead` made and no capture has taken over
+    // yet, by holder.
+    std::unordered_map<llvm::AllocaInst*, CapturedCell> cellsMadeAhead_;
+    // §27.5: the variables whose cell `makeCellsAhead` makes (capturesNamedBeside),
+    // each with the function that its body is lowered into. A fact of the text,
+    // found when the body is scanned (collectBoxCaptureLocals), so it is the same
+    // whichever capture of the variable is lowered first. Never cleared: the
+    // function keeps the facts of a body apart from those of the lambda bodies
+    // inside it, and from another lowering of the same body.
+    std::map<const llvm::Function*, std::set<const sema::Symbol*>>
+        cellAheadVars_;
+    // §27.5: the births of the locals of the bodies being lowered, by slot. A
+    // catch variable and a `for` variable have none: see mapSuspendLocalSlot.
+    std::unordered_map<llvm::AllocaInst*, LocalBirth> localBirths_;
+    CapturedCell captureParam(const sema::Symbol* sym);
+    CapturedCell captureLocal(const ast::Node* decl,
+                              const sema::LocalSymbol* declSym,
+                              const ast::LambdaExpr& lam);
+    // Make the cell of every variable that `s` uses and a lambda in `s`
+    // captures (the expressions of `s`, not the statements nested in it).
+    void makeCellsAhead(const ast::Stmt& s);
 
     // #823 / §27.5: slots of locals DECLARED INSIDE a loop body. Such a local is
     // re-initialised every iteration, so a closure capturing it must get a FRESH
@@ -2072,17 +2183,26 @@ private:
     // perform the frame's counted release with the same funnel.
     llvm::Value* loadCaptureCellHolder(llvm::AllocaInst* holder,
                                        const char* name);
-    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): null the FRAME's copy of a
-    // capture-cell holder — the field the per-suspend spill writes — at the
-    // moment the scope end frees the cell, and record the field, so the
-    // iterator's Dispose can tell "this cell is LIVE" from "this cell was
-    // already reclaimed" and reclaim the frame's own reference to a cell
-    // whose scope end never ran (the ABANDONED enumeration).
+    // fix #10451 (§27.5 / §28.9 / §29.7, v0.363): null the FRAME's copy of
+    // `slot`, the field the per-suspend spill writes, at the moment the scope end
+    // gives back what the slot holds. So the teardown of an iterator can tell what
+    // is LIVE from what was already given back, and gives back the rest: the scope
+    // end of an ABANDONED enumeration never ran. For a capture-cell holder, `how`
+    // records the field for that; a function's cell is recorded elsewhere
+    // (openFrameFunctions).
     //
     // A NO-OP outside a state-machine body: the frame is reachable only from
-    // the frame's own function (`smCellFrameFn_`), and the holder is
-    // frame-backed only when the per-suspend spill carries it.
-    void nullFrameCellHolderField(llvm::AllocaInst* holder);
+    // the frame's own function (`smCellFrameFn_`), and a slot is frame-backed
+    // only when the per-suspend spill carries it.
+    void nullFrameField(llvm::AllocaInst* slot,
+                        std::optional<CellDrop> how = std::nullopt);
+    // fix #4509, #9822 (§27.5, §37.8, §29.7, v0.375): the scope `scopeIdx` owns a counted
+    // reference to the cell in `holder`, and so does the frame of an iterator
+    // that is abandoned. Once per holder, however many lambdas capture it.
+    // `afterEnsures`: a normal exit gives it back in the ensures epilogue
+    // (EnsuresCellRelease), and the scope only on an unwind.
+    void registerCellRelease(std::size_t scopeIdx, llvm::AllocaInst* holder,
+                             bool cellOwnsString, bool afterEnsures = false);
 
     // fix #8743 (§28.9 / §30.5, v0.359): an `await` whose result is `Object`
     // reads the task's result with bz_task_await_sync, which DISOWNS a
@@ -2321,11 +2441,6 @@ private:
     // function being emitted.
     llvm::StoreInst* inlinedParamBindStore(const llvm::AllocaInst* slot,
                                            std::size_t* loopDepth) const;
-    // fix #9659 / #9702: null a guarded `holder` at an inlined parameter's
-    // binding when that binding sits inside a caller loop (lowerLambda).
-    void resetInlinedParamHolderAtBind(
-        llvm::AllocaInst* slot, llvm::AllocaInst* holder,
-        std::vector<llvm::User*>& preCaptureUsers);
     // fix #4523 (§27.5 / §28.9, v0.306): the FUNCTION each `declScopeDepth_`
     // entry is a depth INTO. `declScopeDepth_` is module-wide and never cleared,
     // while `disposeStack_` is cleared per body (lowerLambda, every async resume
@@ -2400,7 +2515,10 @@ private:
     // reference to the current value, and `bz_cell_release_string` (the
     // frame's drop and every envdtor's) releases it when the LAST holder lets
     // go. Insert-only and keyed like `refcountedCellDecls_`, so a nested
-    // lambda that captures the cell onward reads the same verdict.
+    // lambda that captures the cell onward reads the same verdict. Also a
+    // `string` parameter whose cell is made ahead of a lambda (captureParam), and
+    // a local whose uncounted cell the frame's teardown releases with its
+    // `string` (CellDrop::FreeString).
     std::unordered_set<const void*> cellOwnsContentDecls_;
     std::unordered_set<const void*> cellRefcountDeclined_;
     // fix #8463 (§27.5 / §28.9 / §28.14, v0.359): the CELL HOLDERS whose
@@ -2465,8 +2583,7 @@ private:
     // Keyed by the frame that OWNS the epilogue, so a nested body (a lambda
     // lowered inside the method) can never claim another frame's release, and
     // so the epilogue emits exactly the releases its own frame registered.
-    std::vector<std::pair<llvm::Function*, llvm::AllocaInst*>>
-        ensuresCellReleases_;
+    std::vector<EnsuresCellRelease> ensuresCellReleases_;
     void noteCellHolderAlloc(llvm::AllocaInst* holder, llvm::Value* cell);
     void markCellHolderBorn(llvm::AllocaInst* holder);
     void emitCellBornAfter(llvm::Instruction* cellAlloc);
@@ -3596,6 +3713,20 @@ private:
         // does. Reads nothing through the cell, so it is in the
         // `consumeLastLambdaCapturedCells` / LlvmBackend_Stmts.cpp exclusion
         // lists beside them.
+        // §27.5, §37.8 (v0.376): registered at the BIRTH of a captured local,
+        // in the scope that declares it (for a parameter whose cell
+        // `makeCellsAhead` makes: at the first statement after its binding).
+        // The field is the variable's own slot; `slot` is null, so that no
+        // search of the scope for the variable's entries finds this one
+        // (as for dictEntryForSnapshot). It gives nothing back by itself.
+        // The cell can exist at an exit that is lowered before the capture
+        // (the capture is in a loop that the variable was born outside of, or
+        // the cell is made ahead of a statement), and the capture is what
+        // registers the scope's entries for the cell. So every exit of the
+        // scope that is lowered before the first capture remembers where its
+        // cleanups end, and those entries are emitted there too once they
+        // exist (Emitter::settleEarlyExitsOfCells).
+        llvm::AllocaInst* cellExitsPending = nullptr;
         bool cellRelease = false;
         // fix #9848 (§27.5 / §28.9, v0.360): the `cellRelease` above for a cell
         // whose WRITTEN `string` content the cell owns (`cellOwnsContentDecls_`):
@@ -4433,17 +4564,11 @@ private:
     struct IterCleanup {
         // fix #9745: FrameRef releases (string or closure, per `disposal`)
         // the reference held in frame field `frameField` and nulls the field.
-        // fix #9822: CellRelease drops the frame's counted reference on the
-        // capture cell whose holder lives in frame field `frameField`
-        // (Disposal::cellRelease), null-safe, and nulls the field.
-        // fix #9848: with `disposal.cellReleaseString` the drop is
-        // `bz_cell_release_string` (the cell owns its written `string`).
         // fix #9864 fix-forward: K8SpillSlot disposes (null-guarded) the
         // construct-extended `case` scrutinee temporary held in the spill-area
         // field that `spillSlot` was promoted to (smSpillSlotField_), and
         // nulls it.
-        enum class Kind { Disposal, EnumFrame, Finally, FrameRef, CellRelease,
-                          K8SpillSlot };
+        enum class Kind { Disposal, EnumFrame, Finally, FrameRef, K8SpillSlot };
         Kind kind;
         // Kind::Disposal — the decl node (to rebind the restored alloca slot in
         // Dispose) and the Disposal action recorded at snapshot time.
@@ -15616,7 +15741,7 @@ private:
     // `emitAsyncIteratorMethod`'s disposeFn (LlvmBackend_Async.cpp). Those two
     // are the ONLY places that rebuild a body local into a FRESH alloca
     // instead of restoring into the body's own slot (`emitAwaitSuspend` and
-    // the yield handler both store back through `smSpillsInFrameOrder()`, so
+    // the yield handler both store back through `emitFrameCopies()`, so
     // the slot's `cellVars_` membership survives them untouched), and they
     // were byte-identical copies of each other. Keeping them one function is
     // what stops the async half from drifting back to the broken shape the
@@ -15721,29 +15846,15 @@ private:
     // `for` variable calls this.
     // A local that a lambda captures has two fields: its own, for the capture
     // cell's holder, and the pre-boxing field, of the local's type (§27.5). Its
-    // slot holds the value, so the slot takes the pre-boxing field; the capture
-    // site calls this again for the holder.
+    // slot holds the value, so the slot takes the pre-boxing field. The holder is
+    // made here too, null, and not at the capture site: every suspension after
+    // the declaration then saves both, also one that comes before the capture
+    // site in the text and runs after it in a later pass of a loop (#6279).
     void mapSuspendLocalSlot(const ast::Node* declNode, llvm::AllocaInst* slot);
-    // In a state-machine body: is the inline `out` slot used only by the call
-    // that declares it, so that a capture may make its cell the only storage
-    // (§22.4, §27.5)?
-    bool inlineOutSlotTouchedOnlyByItsDeclaration(llvm::AllocaInst* slot) const;
-    // fix #9763 (§22.4 / §27.5, v0.360): called by `lowerStmt` before it
-    // lowers a `while` or `for` statement while no loop is open in this body,
-    // i.e. before anything of the outermost loop (its condition, its
-    // iterable) is emitted. Records, for every inline-`out` recipient slot in
-    // this body's entry block, the users the slot has at that moment, under
-    // a per-body epoch, so `inlineOutSlotTouchedOnlyByItsDeclaration` can
-    // tell an access emitted before the loop from one emitted inside it.
-    void noteOutermostLoopStart();
-    struct InlineOutPreLoopUsers {
-        const llvm::Function* fn = nullptr;
-        unsigned epoch = 0;
-        std::vector<llvm::WeakVH> users;
-    };
-    std::unordered_map<const llvm::AllocaInst*, InlineOutPreLoopUsers>
-        inlineOutPreLoopUsers_;
-    std::unordered_map<const llvm::Function*, unsigned> outerLoopEpoch_;
+    // The holder, null so far, that the frame keeps in `field` for the variable in
+    // `slot`.
+    llvm::AllocaInst* makeSuspendedCellHolder(llvm::AllocaInst* slot,
+                                              unsigned field);
 
     // fix #3468 / §29.2 / §29.7 (v0.286): the ONE classification of a builtin-
     // enumerable `for-in` SOURCE — the two questions `lowerIEnumerableBuiltinFor`
@@ -16412,23 +16523,12 @@ private:
     // a member of the enum — the gate is then closed by nulling smStateGEP_).
     void clearSmFrame();
 
-    // fix #3504 (§29.3 "Iterator methods" / §30.2 "`await`", v0.283): the
-    // suspend-local spill set, in FRAME FIELD order.
-    //
-    // Every site that emits a spill/restore group iterates smAllocaToField_, so
-    // that iteration order IS the emitted instruction order. Field index is the
-    // one key that is both unique to a slot and assigned deterministically (by
-    // buildStateMachineFrame, walking the body), so ordering on it makes
-    // `bezelc`'s output reproducible under any change to the compiler's own
-    // allocation order — and makes a spill group read in frame layout order,
-    // which is also how a reviewer wants to read it. The sort is STABLE over a
-    // MapVector, so even a field index that somehow served two slots would keep
-    // a deterministic order rather than depending on the sort's tie handling.
-    //
-    // Order within one group is semantically free: every member is stored before
-    // the suspend branch and loaded after the resume, so no two of them race.
-    // This is a determinism fix, not a correctness one.
-    std::vector<std::pair<llvm::AllocaInst*, unsigned>> smSpillsInFrameOrder() const;
+    // The body lowered into currentFn_ keeps its capture cells in these fields: a
+    // captured parameter's cell in `params`, and the value of a captured local
+    // until it has a cell in `localPreBox` (§27.5).
+    void publishCaptureCellFields(
+        const std::unordered_map<const sema::Symbol*, unsigned>& params,
+        const std::unordered_map<const ast::Node*, unsigned>& localPreBox);
 
     // The same determinism rule for the Dispose bodies' restore of a frame's
     // suspend-locals (restoreFrameLocalIntoSlot's two call sites): `localFields`
@@ -16465,7 +16565,7 @@ private:
     // At `buildSpecializedMethodFn` the gap was DIFFERENT and WIDER: eight were
     // missing, and smForInSrcFields_ was NOT among them -- that venue already
     // saved it. The four extra are the #3484-follow-up cell-frame members
-    // (smParamCellField_, smLocalPreBoxField_, smRestoredParamSlots_,
+    // (smLocalPreBoxField_, smRestoredParamSlots_,
     // smCellFrameFn_). Generating both halves from one list therefore WIDENS
     // that venue by those four; the direction is the one #3484-follow-up-2
     // already chose at `lowerLambda`, and it was probed (generic call +
@@ -16505,7 +16605,6 @@ private:
     // as a single macro argument.
     using SmFrameBlockVec       = std::vector<llvm::BasicBlock*>;
     using SmFrameNodeFieldMap   = std::unordered_map<const ast::Node*, unsigned>;
-    using SmFrameSymFieldMap    = std::unordered_map<const sema::Symbol*, unsigned>;
     // fix #3504 (§29.3 / §30.2, v0.283): a MapVector, NOT an unordered_map.
     // The per-suspension spill/restore group is emitted by ITERATING this map,
     // so its iteration order reaches the emitted IR — and iterating a
@@ -16558,7 +16657,6 @@ private:
     X(SmFrameNodeFieldMap,    smLocalFields_,            {})                   \
     X(SmFrameNodeFieldMap,    smForInSrcFields_,         {}) /* §29.7 (#944) */ \
     X(SmFrameAllocaFieldMap,  smAllocaToField_,          {})                   \
-    X(SmFrameSymFieldMap,     smParamCellField_,         {}) /* fix #3466 */   \
     X(SmFrameNodeFieldMap,    smLocalPreBoxField_,       {}) /* #3484 f/u */   \
     X(SmFrameAllocaSet,       smRestoredParamSlots_,     {}) /* #3484 f/u */   \
     X(llvm::Function*,        smCellFrameFn_,            nullptr)              \
@@ -16784,7 +16882,8 @@ private:
     struct AccessorClosureScope {
         AccessorClosureScope(Emitter& e,
                              const std::vector<std::unique_ptr<ast::Stmt>>& body,
-                             llvm::Function* separateFn);
+                             llvm::Function* separateFn,
+                             bool analysesStrings);
         ~AccessorClosureScope();
         AccessorClosureScope(const AccessorClosureScope&) = delete;
         AccessorClosureScope& operator=(const AccessorClosureScope&) = delete;
@@ -16795,8 +16894,14 @@ private:
         // are populated by `collectCapturedCellClosureLocals`, which
         // `CaptureReclaimSetScope` does NOT hold — saved by hand, exactly as
         // the #6766 block-getter site does.
-        std::unordered_set<const void*> savedCapturedCell_;
-        std::unordered_set<const void*> savedCapturedCellReassigned_;
+        // Then what a lowering decides about the cells of its locals
+        // (`refcountedCellDecls_`, `cellRefcountDeclined_`,
+        // `cellOwnsContentDecls_`). It is keyed by the declaration, and a block
+        // setter's body is lowered more than once: inlined at an assignment, and
+        // as the setter's own function, where no string analysis runs (§23.3). A
+        // cell that owns its string (§37.8) in one is not that cell in the other,
+        // so no lowering leaves its verdicts to the next.
+        std::array<std::unordered_set<const void*>, 5> saved_;
         bool analysed_ = false;
     };
 
@@ -17149,24 +17254,12 @@ private:
     // Maps alloca slot → frame field index (spill at suspend, restore at state entry).
     SmFrameAllocaFieldMap smAllocaToField_;  // fix #3504
 
-    // fix #3466 (§27.5 / §30.1, v0.283): the frame's paramCellFields, published
-    // for the FUNCTION the state-machine body lowers into (`smParamCellFieldFn_`
-    // — the resume fn for async, MoveNext for an iterator). lowerLambda consults
-    // it when it boxes a captured PARAMETER and wires the fresh cell-HOLDER
-    // alloca into smAllocaToField_, so the existing per-suspend spill/restore
-    // carries the holder across the suspension. Without it the holder is a plain
-    // entry-block alloca that the resume prologue re-nulls on every activation:
-    // after a real suspension the body reads back null — a SIGSEGV where the
-    // parameter is read after the `await`, and a leak at the scope-end cell free
-    // (`free(null)`) where it is not.
-    std::unordered_map<const sema::Symbol*, unsigned> smParamCellField_;
-    // fix #3484 follow-up: the LOCAL twin — see StateMachineFrame::
-    // localPreBoxFields. Keyed by the local's decl node (a LocalDecl /
-    // LocalConstDecl / anchoring ForStmt), exactly as frame.localFields is.
+    // fix #3484 follow-up: see StateMachineFrame::localPreBoxFields. Keyed by the
+    // local's decl node (a LocalDecl / LocalConstDecl / anchoring ForStmt), exactly
+    // as frame.localFields is.
     std::unordered_map<const ast::Node*, unsigned> smLocalPreBoxField_;
-    // The function BOTH maps above are published for. Named for the frame rather
-    // than for either map: they are two halves of one publication and must never
-    // be gated on different keys.
+    // The function that map is published for, and that the holders of the captured
+    // parameters belong to (publishCaptureCellFields).
     llvm::Function* smCellFrameFn_ = nullptr;
     // What this frame owns through its fields (#9543 step F2, §28.9, v0.366; the
     // capture cells: #10451, §27.5). buildStateMachineFrame starts it, so a
@@ -17263,7 +17356,7 @@ private:
         // to the macro below is declared, saved at ctor, cleared to its
         // neutral value while the nested body emits, and restored at dtor,
         // in lockstep. Every BEZEL_SM_FRAME_MEMBERS member is folded:
-        // `smParamCellField_`, `smLocalPreBoxField_`, `smRestoredParamSlots_`,
+        // `smLocalPreBoxField_`, `smRestoredParamSlots_`,
         // `smCellFrameFn_`, `asyncResultTy_`, `asyncResultSemaType_`,
         // `asyncPatternAResultDisposer_`, `asyncOwnedParamFrame_` and
         // `asyncResumeFn_` were deliberately omitted by the pre-#3551
@@ -19444,11 +19537,12 @@ private:
     // capturedStringReturnedOwned.
     bool capturedStringReturnedEscaping(const void* declNode) const;
     // fix #9772 (§27.5, §28.9, v0.360): the shapes the above declines - the
-    // local is WRITTEN, or the frame is a state machine. The capture CELL
+    // local is WRITTEN (then also when it is not returned, and a `string?`),
+    // or the frame is a state machine. The capture CELL
     // owns the content's one reference (#9848's `cellOwnsContentDecls_`,
     // counted, released with the last holder), and each `return` of the
     // local mints the caller's reference. Defined beside the above.
-    bool capturedStringReturnedCellOwned(const void* declNode) const;
+    bool capturedStringCellOwned(const void* declNode) const;
 
     // #429 / §4.6 / §28.9: store `newVal` (a string) into the CLASS string
     // field/auto-property at `fieldAddr` with retain-new / release-old, giving
@@ -21037,7 +21131,12 @@ private:
     // the first write released the caller's reference and the caller's own
     // scope-end release then aborted with `refcount over-release (closure)`.
     // The mapped value says which retain the seed takes.
-    enum class CellSeedKind { String, Closure };
+    // TakenOver: no retain; the cell takes the slot's own reference over, and
+    // the slot is nulled where the cell is made (an inline `out` variable
+    // whose cell owns its string, lowerLambda).
+    // StringSlots: one reference per element of an inline array of strings
+    // (seedStringSlotsOf).
+    enum class CellSeedKind { String, Closure, TakenOver, StringSlots };
     std::unordered_map<const llvm::AllocaInst*, CellSeedKind>
         cellSeedRetainSlots_;
     // fix #9069 (§27.5 / §28.9, v0.359): the PARAMETER SYMBOLS whose capture
@@ -21193,8 +21292,12 @@ private:
     // no eligibility, so its captured boxes just leak (never double-freed).
     llvm::Function* boxCaptureLocalsFn_ = nullptr;
     // Compute boxCaptureLocals_ for a block body (see the .cpp).
+    // `analysesStrings`: collectStringReleaseEligible runs for the same body.
+    // Without it no cell of the body owns its string (capturedStringCellOwned),
+    // so an `out` or `ref` write must not take the string from its owner.
     void collectBoxCaptureLocals(
-        const std::vector<std::unique_ptr<ast::Stmt>>& body);
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        bool analysesStrings = true);
 
     // #429 / §27.5: the set of LOCAL DECL NODES (ast::Node*) and PARAMETER
     // SYMBOLS (sema::Symbol*) whose boxed capture cell can be safely freed at
@@ -22217,11 +22320,18 @@ private:
     void registerInlineArrayRelease(llvm::AllocaInst* slot,
                                     const sema::TypeRef* arrTy);
     // A by-value parameter: its references where it is bound (`bind`), their
-    // release once the body's root scope is open (`!bind`). Also the
-    // references the cell of a captured parameter or local takes when its
-    // old holder owned none (`bind`).
+    // release once the body's root scope is open (`!bind`).
     void ownStringSlotsOf(const sema::Symbol* sym, llvm::AllocaInst* slot,
                           bool bind);
+    // Before the cell of the captured variable `sym` is made from `slot`: the
+    // cell takes a reference of its own to each element (CellSeedKind).
+    void seedStringSlotsOf(const sema::Symbol* sym, llvm::AllocaInst* slot);
+    // How many elements the cells of `holder` own a reference to (0: none).
+    unsigned cellStringSlots(const llvm::AllocaInst* holder) const;
+    // The type of the array of strings whose release at `slot` is pending in
+    // an open scope, or null.
+    const sema::TypeRef* releasedStringSlotsType(
+        const llvm::AllocaInst* slot) const;
     // The disposer's release of the instance fields of class `ts` that are
     // such arrays (own members; a base class releases its own).
     void releaseStringSlotFields(const sema::TypeSymbol* ts);
@@ -22905,6 +23015,9 @@ private:
     // scope an exception leaves, so `isUnwind` answers both questions again on
     // every edge and the parameter has been removed.)
     void emitDisposals(const std::vector<Disposal>& scope, bool isUnwind = false);
+    // The end of emitDisposals: see Disposal::cellExitsPending.
+    void settleEarlyExitsOfCells(const std::vector<Disposal>& scope,
+                                 bool isUnwind);
 
     // CG13: dispose every open scope (innermost → outermost) — the
     // cleanup a `return` runs before leaving the method.
@@ -23596,26 +23709,14 @@ private:
     // the original slot directly and they have no cellVarSyncSlot_ entry).
     void syncCellToOrigSlot(llvm::AllocaInst* newSlot, llvm::Value* val);
 
-    // §27.5: when a `using var` local is boxed for capture its storage slot
-    // changes; update any pending disposal entry so scope-end disposal loads
-    // the object through the new (cell-holder) slot.
-    bool rebindDisposalSlot(llvm::AllocaInst* oldSlot, llvm::AllocaInst* newSlot);
+    // §27.5: a captured variable's pending disposals follow it into its cell.
+    void rebindDisposalSlot(llvm::AllocaInst* oldSlot, llvm::AllocaInst* newSlot);
 
     // §27.5: collect the local/parameter symbols a lambda body references
     // from the enclosing scope (its capture set). Nested lambdas contribute
     // their captures too. Identifier resolution uses sema's exprSymbol map.
     void collectCapturedSyms(const ast::LambdaExpr& lam,
                              std::unordered_set<const sema::Symbol*>& out);
-
-    // §27.5 / #672: collect EVERY LambdaExpr in a statement list, descending
-    // into nested lambda bodies (unlike LambdaCollector, which stops at the
-    // outermost). Each distinct lambda node corresponds to one closure env, so
-    // the caller can count how many envs capture a given local. `exprBody` is
-    // the body of an expression-bodied callable.
-    void collectAllLambdas(
-        const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        std::vector<const ast::LambdaExpr*>& out,
-        const ast::Expr* exprBody = nullptr);
 
     // §27.5 / §30 (#808 exposure; pre-existing spill-width bug): the LOCAL DECL
     // NODES (LocalDecl* / ForStmt*) captured by ANY lambda in the CURRENT

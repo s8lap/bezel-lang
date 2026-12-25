@@ -273,24 +273,17 @@ void Emitter::registerInlineArrayRelease(llvm::AllocaInst* slot,
 // parameter like into any local.
 //
 // The one use of a parameter that keeps its value without reading it through
-// `lowerExpr` is a CAPTURE (§27.5): the cell copies the slots. So the cell
-// takes the references there (`bind` again, from the boxing of a captured
-// parameter) unless the parameter already owns them, in which case its
-// release goes and the cell has them (`rebindDisposalSlot`). That makes
-// every body sound whatever bound its parameters: a body expanded in place
-// (a generic arrow method, an inlined accessor) binds them elsewhere.
+// `lowerExpr` is a CAPTURE (§27.5): the cell copies the slots, so it takes
+// references of its own (`seedStringSlotsOf`). That makes every body sound
+// whatever bound its parameters: a body expanded in place (a generic arrow
+// method, an inlined accessor) binds them elsewhere.
 void Emitter::ownStringSlotsOf(const sema::Symbol* sym, llvm::AllocaInst* slot,
                                bool bind) {
     if (!sym || !slot || emittingDisposerBody_) return;
-    const sema::TypeRef* pt = nullptr;
-    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
-        if (!ps->modifier.empty()) return;
-        pt = ps->resolvedDeclType;
-        if (!pt && ps->declType) pt = ctx_.resolvedType(*ps->declType);
-    } else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
-        if (!bind) return;  // a local registers its release where it is declared
-        pt = ls->declType;
-    }
+    auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym);
+    if (!ps || !ps->modifier.empty()) return;
+    const sema::TypeRef* pt = ps->resolvedDeclType;
+    if (!pt && ps->declType) pt = ctx_.resolvedType(*ps->declType);
     auto* at = llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType());
     if (!at || at->getElementType() != ptrTy() || !holdsStringSlots(pt))
         return;
@@ -306,6 +299,59 @@ void Emitter::ownStringSlotsOf(const sema::Symbol* sym, llvm::AllocaInst* slot,
     if (smStateStruct_ || cur == paramSlots_.end() || cur->second != slot)
         return;
     registerInlineArrayRelease(slot, pt);
+    // §22.16 (v0.377): a compiled `ensures` clause reads the parameter after
+    // this scope's end, so the epilogue releases the elements, and the scope
+    // only on an unwind (EnsuresCellRelease).
+    if (hasEnsuresClause(currentMethod_) && ensuresFn_ == currentFn_ &&
+        !disposeStack_.empty()) {
+        disposeStack_.back().back().releaseOnUnwindOnly = true;
+        ensuresCellReleases_.push_back({currentFn_, slot, CellDrop::Free, pt});
+    }
+}
+
+// §27.5, §37.8 (v0.377): the cell of a captured variable copies the elements of
+// `slot`, so each of the two holds a reference of its own per element, whoever
+// bound the slot. The cell takes its references where it is made
+// (emitCellSeedRetain), so once per cell, on whichever path makes it: the
+// capture, a second capture, or the statement before the capture
+// (makeCellsAhead). The slot's own release stays where it was registered
+// (rebindDisposalSlot), so an exit on a path that made no cell gives them back.
+void Emitter::seedStringSlotsOf(const sema::Symbol* sym,
+                                llvm::AllocaInst* slot) {
+    if (!slot || !llvm::isa<llvm::ArrayType>(slot->getAllocatedType())) return;
+    const sema::TypeRef* ty = releasedStringSlotsType(slot);
+    if (!ty) {
+        if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+            ty = ps->resolvedDeclType;
+            if (!ty && ps->declType) ty = ctx_.resolvedType(*ps->declType);
+        } else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym)) {
+            ty = ls->declType;
+        }
+    }
+    if (holdsStringSlots(ty))
+        cellSeedRetainSlots_[slot] = CellSeedKind::StringSlots;
+}
+
+unsigned Emitter::cellStringSlots(const llvm::AllocaInst* holder) const {
+    auto own = cellVarSyncSlot_.find(const_cast<llvm::AllocaInst*>(holder));
+    if (own == cellVarSyncSlot_.end() || !own->second) return 0;
+    auto seed = cellSeedRetainSlots_.find(own->second);
+    if (seed == cellSeedRetainSlots_.end() ||
+        seed->second != CellSeedKind::StringSlots)
+        return 0;
+    return static_cast<unsigned>(
+        llvm::cast<llvm::ArrayType>(own->second->getAllocatedType())
+            ->getNumElements());
+}
+
+const sema::TypeRef* Emitter::releasedStringSlotsType(
+        const llvm::AllocaInst* slot) const {
+    for (const auto& scope : disposeStack_)
+        for (const Disposal& d : scope)
+            if (d.slot == slot && d.inlineArrayStringFields &&
+                holdsStringSlots(d.inlineArrayElemType))
+                return d.inlineArrayElemType;
+    return nullptr;
 }
 
 // The release of every slot of the array at `addr`, each nulled after it so a

@@ -475,6 +475,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     FullExprScope fullExpr(*this, s);  // #9543: K8.1 temps
     noteFnAtObjectStmt(s);   // #5978: see `fnAtObject_`
+    makeCellsAhead(s);
     // fix #9851 (§28.3.11 *The full expression boundary*, §21.1, v0.360): a
     // declaration's or an assignment's full expression ends AFTER its store,
     // so the unbound temporaries its value expression queued for the K8
@@ -482,12 +483,6 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
     // (see `k8HeldFullExpr_`), not when the value expression returns. The
     // hold is `Emitter::K8BoundaryHold` (fix #9864 shares it with the
     // `return` / `yield return` / `for` / `case` faces).
-    // fix #9763 (§22.4 / §27.5, v0.360): the outermost loop of this body is
-    // about to be lowered; record what its inline-`out` recipients' slots
-    // were touched by before it (see `noteOutermostLoopStart`).
-    if (loopStack_.empty() && (dynamic_cast<const ast::WhileStmt*>(&s) ||
-                               dynamic_cast<const ast::ForStmt*>(&s)))
-        noteOutermostLoopStart();
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         // fix #3377 / §28.3: a `using var` is a SCOPE-BOUND consumer — §28.3
         // makes it non-movable ("cannot move out of `using var`; `using var`
@@ -5458,7 +5453,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          capturedStringReturnedOwned(
                              static_cast<const void*>(mloc->decl)) ||
                          // fix #9772: the cell keeps its reference too.
-                         capturedStringReturnedCellOwned(
+                         capturedStringCellOwned(
                              static_cast<const void*>(mloc->decl)))) {
                         refs_->emitStringRetain(v);
                         asyncStringSlotMinted = true;
@@ -5509,7 +5504,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         (stringReleaseEligible_.count(rdecl) ||
                          stringBorrowRetainEligible_.count(rdecl) ||
                          capturedStringReturnedOwned(rdecl) ||
-                         capturedStringReturnedCellOwned(rdecl));
+                         capturedStringCellOwned(rdecl));
                     bool mintResult = false;
                     if (rslot && !mintedAbove)
                         for (const auto& scope : disposeStack_)
@@ -6821,7 +6816,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                              static_cast<const void*>(loc->decl)) ||
                          // fix #9772: an exit lowered before the capture
                          // site still releases the pre-boxing slot.
-                         capturedStringReturnedCellOwned(
+                         capturedStringCellOwned(
                              static_cast<const void*>(loc->decl)));
                 }
             }
@@ -8301,14 +8296,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 // one (`yield return Next(ref x)`); and an `await` in it takes
                 // the function values back from the frame (#9543). A `yield
                 // break` saves nothing: its scopes end here (§29.3).
-                for (auto& [allocaSlot, fieldIdx] :
-                     smSpillsInFrameOrder()) {  // fix #3504
-                    llvm::Value* fptr = builder_.CreateStructGEP(
-                        smStateStruct_, smSelf_, fieldIdx);
-                    llvm::Value* curVal = builder_.CreateLoad(
-                        allocaSlot->getAllocatedType(), allocaSlot);
-                    builder_.CreateStore(curVal, fptr);
-                }
+                emitFrameCopies(builder_, smStateStruct_, smSelf_, smAllocaToField_,
+                                FrameCopy::Save);
                 if (v) {
                     // #1102B / §7.1: for an `IEnumerable<T?>` iterator the element
                     // slot is the tagged nullable-value struct `{i8,T}`; a bare
@@ -8839,39 +8828,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                             }
                             continue;
                         }
-                        // fix #9822 (§27.5 / §28.9 / §29.7, v0.360): the
-                        // frame's counted reference on a capture cell
-                        // (`cellRelease`, #4509) is read from the holder's
-                        // FRAME FIELD like #9745's. A second drop of one
-                        // reference cannot happen: the scope-end release of THIS scope
-                        // has not run while the body is suspended inside it,
-                        // a body that left MoveNext by an exception parks
-                        // state -1 (#3531) so Dispose replays nothing, and
-                        // the release nulls the field, which keeps a re-entry
-                        // idempotent. A frame field still null (the capture
-                        // site never ran on this path) releases nothing; the
-                        // holder is NOT read through its alloca in Dispose,
-                        // where a null field is rebound to the pre-boxing
-                        // storage's address, which is not a cell. Without
-                        // this, an enumeration abandoned by `break` leaked
-                        // the cell of every captured, written local. fix
-                        // #9848: a `cellReleaseString` holder (a subset of
-                        // `cellRelease`) rides the same action, and Dispose
-                        // drops it with `bz_cell_release_string`.
-                        if (d.cellRelease) {
-                            auto* alloca =
-                                llvm::dyn_cast_or_null<llvm::AllocaInst>(d.slot);
-                            auto fit = alloca ? smAllocaToField_.find(alloca)
-                                              : smAllocaToField_.end();
-                            if (fit != smAllocaToField_.end()) {
-                                IterCleanup act;
-                                act.kind = IterCleanup::Kind::CellRelease;
-                                act.disposal = d;
-                                act.frameField = fit->second;
-                                actions.push_back(act);
-                            }
-                            continue;
-                        }
+                        // A counted capture cell (#9822) is the frame's to give
+                        // back, whichever suspension the teardown finds: this
+                        // one can precede the capture site in the text and
+                        // follow it at run time (registerCellRelease).
+                        if (d.cellRelease) continue;
                         // fix #9864 fix-forward (§29.7 / K8.3 / §28.3.11,
                         // v0.360): a `case` scrutinee's plain class
                         // temporary, extended to the whole construct. It is
@@ -8899,6 +8860,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                         // array and the content of a captured local reach their
                         // value through the capture cell (§27.5), and the
                         // `Object` view of a function value has no frame field.
+                        // A captured `string` the frame gives back with its cell
+                        // (CellDrop::FreeString).
                         if (d.inlineOwnedArrayCell ||
                             d.capturedCellContentRelease || d.objectFnvalRelease)
                             continue;
@@ -9016,13 +8979,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
             if (nextState < smStateBBs_.size()) {
                 builder_.SetInsertPoint(smStateBBs_[nextState]);
                 // Restore all iterator locals from the state struct.
-                for (auto& [allocaSlot, fieldIdx] : smSpillsInFrameOrder()) {  // fix #3504
-                    llvm::Value* fptr = builder_.CreateStructGEP(
-                        smStateStruct_, smSelf_, fieldIdx);
-                    llvm::Value* savedVal = builder_.CreateLoad(
-                        allocaSlot->getAllocatedType(), fptr);
-                    builder_.CreateStore(savedVal, allocaSlot);
-                }
+                emitFrameCopies(builder_, smStateStruct_, smSelf_, smAllocaToField_,
+                                FrameCopy::Restore);
                 frameRefs_.emitTakeBack(builder_, smSelf_, openFunctions);
             }
             return false;  // not terminated (we continue in next state BB)
@@ -17764,21 +17722,6 @@ const ast::Type* Emitter::returnReprTypeNode() const {
         currentFn_ == accessorReturnTypeFn_)
         return accessorReturnTypeNode_;
     return nullptr;
-}
-
-void Emitter::noteOutermostLoopStart() {
-    if (!currentFn_ || !loopStack_.empty()) return;
-    const unsigned epoch = ++outerLoopEpoch_[currentFn_];
-    if (inlineOutVarSlots_.empty()) return;
-    for (llvm::Instruction& inst : currentFn_->getEntryBlock()) {
-        auto* ai = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-        if (!ai || !inlineOutVarSlots_.count(ai)) continue;
-        InlineOutPreLoopUsers& snap = inlineOutPreLoopUsers_[ai];
-        snap.fn = currentFn_;
-        snap.epoch = epoch;
-        snap.users.clear();
-        for (llvm::User* u : ai->users()) snap.users.emplace_back(u);
-    }
 }
 
 }  // namespace bezel::codegen

@@ -1728,7 +1728,10 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
             (void)saved;  // will be overwritten by init
         }
     }
-    if (!slot) slot = entryAlloca(slotTy);
+    if (!slot) {
+        slot = entryAlloca(slotTy);
+        mapSuspendLocalSlot(declNode, slot);  // §27.5: the local is born here
+    }
     locals_[declNode] = slot;
     // #4602 (§28.2, v0.338): this local's checked-mode scope-end release may
     // free its block (see collectCdFreeEligible). A state-machine local lives

@@ -5611,6 +5611,41 @@ void Emitter::finalizeEnsuresEpilogue() {
     ensuresInvariantClass_ = nullptr;
 
     builder_.SetInsertPoint(exitBB);
+    // The body's disposals have run (#9609 below). A captured parameter whose
+    // cell they freed has its value in its own slot again (keepForEnsures in
+    // emitDisposals), one whose cell still lives has it there: the clauses read
+    // the slot.
+    for (auto& [parameter, slot] : paramSlots_) {
+        auto own = cellVarSyncSlot_.find(slot);
+        if (own == cellVarSyncSlot_.end() || !own->second) continue;
+        llvm::Value* value =
+            builder_.CreateLoad(own->second->getAllocatedType(),
+                                cellHolderAddress(slot, own->second));
+        for (const EnsuresCellRelease& entry : ensuresCellReleases_)
+            if (entry.fn == fn && entry.stringSlots &&
+                entry.holder == own->second) {
+                // The slot gives its elements back below: it holds its own.
+                retainStringSlots(value);
+                releaseStringSlotsAt(own->second, entry.stringSlots);
+            }
+        builder_.CreateStore(value, own->second);
+        slot = own->second;
+    }
+    // A clause that fails ends the frame too.
+    auto releaseCells = [&] {
+        for (const EnsuresCellRelease& entry : ensuresCellReleases_) {
+            if (entry.fn != fn) continue;
+            if (entry.stringSlots) {
+                releaseStringSlotsAt(entry.holder, entry.stringSlots);
+                continue;
+            }
+            llvm::Value* cell =
+                loadCaptureCellHolder(entry.holder, "cell.rc.ptr");
+            builder_.CreateCall(cellDropFn(runtime_, entry.how, llvm_), {cell});
+            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                 entry.holder);
+        }
+    };
     for (const auto& c : *clauses) {
         if (c.kind != ast::ContractClause::Kind::Ensures) continue;
         if (!c.expr) continue;
@@ -5629,6 +5664,7 @@ void Emitter::finalizeEnsuresEpilogue() {
         std::string msg = std::string("ensures postcondition of ") +
                           typeName + "." + memberName + " failed";
         llvm::Value* msgStr = lowerStringLiteral("\"" + msg + "\"", false);
+        releaseCells();
         emitThrowContractViolation(msgStr);
         builder_.SetInsertPoint(contBB);
     }
@@ -5667,23 +5703,14 @@ void Emitter::finalizeEnsuresEpilogue() {
     // The release NULLs the holder afterwards, exactly as `emitDisposals`'s
     // `cellRelease` arm does, so a re-entered scope cannot release twice
     // (`bz_cell_release(null)` is a no-op anyway).
-    for (const auto& entry : ensuresCellReleases_) {
-        if (entry.first != fn) continue;
-        llvm::Value* cell = loadCaptureCellHolder(entry.second, "cell.rc.ptr");
-        builder_.CreateCall(
-            runtime_.declare("bz_cell_release", llvm::Type::getVoidTy(llvm_),
-                             {ptrTy()}),
-            {cell});
-        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
-                             entry.second);
-    }
+    releaseCells();
     // Only THIS frame's entries are consumed; a nested frame's entries (a
     // generic body lowered on demand inside this one) keep their own epilogue.
     ensuresCellReleases_.erase(
         std::remove_if(ensuresCellReleases_.begin(),
                        ensuresCellReleases_.end(),
-                       [fn](const std::pair<llvm::Function*, llvm::AllocaInst*>& e) {
-                           return e.first == fn;
+                       [fn](const EnsuresCellRelease& e) {
+                           return e.fn == fn;
                        }),
         ensuresCellReleases_.end());
     // §22.16 (v0.250, #3038): the clauses have all run; clear
@@ -8221,7 +8248,7 @@ void Emitter::emitStaticConstructorBody(sema::ConstructorSymbol* cs,
     if (cd) {
         collectCapturedCellClosureLocals(cd->body);
         collectClosureReleaseEligible(cd->body);
-        collectBoxCaptureLocals(cd->body);
+        collectBoxCaptureLocals(cd->body, /*analysesStrings=*/false);
         collectDefinitelyEscapingLambdas(cd->body);
         // Must run AFTER collectClosureReleaseEligible (uses its result).
         collectCellFreeEligible(cd->body);
@@ -13216,7 +13243,7 @@ void Emitter::inlineCtorBody(sema::ConstructorSymbol* cs, llvm::Value* obj) {
         boxCaptureLocalsFn_ = currentFn_;
         collectCapturedCellClosureLocals(cd->body);
         collectClosureReleaseEligible(cd->body);
-        collectBoxCaptureLocals(cd->body);
+        collectBoxCaptureLocals(cd->body, analyzeInlinedCtorBody);
         collectDefinitelyEscapingLambdas(cd->body);
         // Must run AFTER collectClosureReleaseEligible (uses its result).
         collectCellFreeEligible(cd->body);
@@ -14882,8 +14909,81 @@ void Emitter::emitImplicitReturn(llvm::Function* fn) {
 // for async, the yield handler for iterators — both iterate smAllocaToField_)
 // saves and reloads it across the suspend. A no-op outside a state machine, or
 // when the local is not in smLocalFields_ (i.e. not suspend-live).
+//
+// §27.5: every place that makes the slot of a declared local, of an inline
+// `out` variable or of a pattern variable calls this, in any body, so it is
+// also where the local's birth is recorded (LocalBirth). Not born here: a
+// parameter (its birth is the entry of the function, or the recorded binding of
+// an inlined body); a catch variable, whose slot lowerTry makes without coming
+// here (its capture keeps the refresh of fix #3503); a `for` variable, which
+// has no birth store of its own: the loop writes its slot for each pass, and a
+// capture copies it into a cell of that pass.
 void Emitter::mapSuspendLocalSlot(const ast::Node* declNode,
                                   llvm::AllocaInst* slot) {
+    if (slot && declNode && builder_.GetInsertBlock() &&
+        !cellVars_.count(slot) &&
+        !dynamic_cast<const ast::ForStmt*>(declNode)) {
+        LocalBirth born;
+        llvm::BasicBlock* at = builder_.GetInsertBlock();
+        born.block = llvm::WeakVH(at);
+        if (!at->empty()) born.after = llvm::WeakVH(&at->back());
+        // The condition of a `while` runs once for each pass, and is lowered
+        // before its loop is on loopStack_: a variable it declares is born in
+        // that loop.
+        born.loops = loopStack_.size() +
+                     (whileCondFn_ && whileCondFn_ == currentFn_ ? 1 : 0);
+        for (llvm::User* u : slot->users()) born.binds.emplace_back(u);
+        localBirths_[slot] = std::move(born);
+        // §27.5, §37.8 (v0.376): the cell of a captured local can exist at an
+        // exit that is lowered before the capture (the capture sits in a loop
+        // that the local was born outside of, or `makeCellsAhead` makes the
+        // cell before a statement), and the capture is what registers the
+        // cell's release. So the scope that declares the local gets the
+        // question now (see Disposal::cellExitsPending). An inline `out`
+        // variable comes here under its identifier, and is in locals_ under
+        // its declaration.
+        if (!disposeStack_.empty()) {
+            auto ofThisSlot = [&](const void* candidate) {
+                if (candidate == static_cast<const void*>(declNode))
+                    return true;
+                auto known =
+                    locals_.find(static_cast<const ast::Node*>(candidate));
+                return known != locals_.end() && known->second == slot;
+            };
+            const void* decl = nullptr;
+            // The facts of the body: its captured locals, and the variables
+            // that a statement names beside its own capture (which are also
+            // known where the capture sets are not, cellAheadVars_).
+            if (currentFn_ == boxCaptureLocalsFn_)
+                for (const auto* captured :
+                     {&singleCaptureLocals_, &multiCaptureLocals_})
+                    for (const void* candidate : *captured)
+                        if (!decl && ofThisSlot(candidate)) decl = candidate;
+            if (auto ahead = cellAheadVars_.find(currentFn_);
+                !decl && ahead != cellAheadVars_.end())
+                for (const sema::Symbol* sym : ahead->second) {
+                    auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+                    if (!decl && local && local->decl &&
+                        ofThisSlot(local->decl))
+                        decl = local->decl;
+                }
+            if (decl) {
+                // The scope that declares it: an `if` condition's recipient
+                // belongs to the enclosing block (noteInlineOutVarSlot).
+                std::size_t scope = disposeStack_.size() - 1;
+                auto depth = declScopeDepth_.find(decl);
+                auto depthFn = declScopeDepthFn_.find(decl);
+                if (depth != declScopeDepth_.end() &&
+                    depthFn != declScopeDepthFn_.end() &&
+                    depthFn->second == currentFn_ && depth->second >= 1 &&
+                    depth->second <= disposeStack_.size())
+                    scope = depth->second - 1;
+                Disposal pending{nullptr, nullptr};
+                pending.cellExitsPending = slot;
+                disposeStack_[scope].push_back(pending);
+            }
+        }
+    }
     if (!smStateStruct_ || !smSelf_ || !slot) return;
     auto fit = smLocalFields_.find(declNode);
     if (fit == smLocalFields_.end()) return;
@@ -14915,6 +15015,25 @@ void Emitter::mapSuspendLocalSlot(const ast::Node* declNode,
         return;
     }
     smAllocaToField_[slot] = field;
+    // A `for` variable is boxed at the start of each pass (lowerForBody), before
+    // any suspension of the body.
+    if (field != fit->second && !dynamic_cast<const ast::ForStmt*>(declNode)) {
+        // The frame keeps the holder across the passes of a loop, so the birth
+        // nulls it here, each time it runs.
+        llvm::AllocaInst* holder = makeSuspendedCellHolder(slot, fit->second);
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), holder);
+        if (auto born = localBirths_.find(slot); born != localBirths_.end())
+            born->second.holderNulled = true;
+    }
+}
+
+llvm::AllocaInst* Emitter::makeSuspendedCellHolder(llvm::AllocaInst* slot,
+                                                   unsigned field) {
+    llvm::AllocaInst* holder = entryAlloca(ptrTy());
+    storeNullAtEntry(holder);
+    cellVarSyncSlot_[holder] = slot;
+    smAllocaToField_[holder] = field;
+    return holder;
 }
 
 // fix #2935 (stdlib closed surfaces; language spec §3/#605, v0.240) — see the

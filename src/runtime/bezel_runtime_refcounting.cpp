@@ -1841,6 +1841,25 @@ extern "C" void bz_cell_release_string(void* cell) {
     free(cell);
 }
 
+// §27.5, §37.8 (v0.377): the same for the cell of an inline array of strings,
+// which owns a reference to each of its `count` elements (null: none).
+extern "C" void bz_cell_release_strings(void* cell, int64_t count) {
+    if (!cell) return;
+    {
+        std::lock_guard<std::mutex> lk(g_cell_rc_mtx);
+        auto it = g_cell_rc.find(cell);
+        if (it != g_cell_rc.end()) {
+            if (it->second == BZ_CELL_TOMBSTONE)
+                bz_refcount_overrelease_fail("capture cell");
+            if (--it->second > 0) return;
+            bz_cell_tombstone_record(cell);
+        }
+    }
+    for (int64_t i = 0; i < count; ++i)
+        bz_string_release(static_cast<void**>(cell)[i]);
+    free(cell);
+}
+
 // #9543 (§28.9, v0.361): a function-typed
 // capture cell OWNS its content's +1 (uniform +1 slots, #9543); the last
 // holder to let go of the cell also lets go of the content.

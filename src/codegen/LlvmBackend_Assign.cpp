@@ -6052,8 +6052,9 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
             // the body.
             // narrow #9019: the string-local twin, for the same inlined body.
             InlinedSetterStringScope setterStringScope(*this, *setterStmts);
-            AccessorClosureScope setterClosureScope(*this, *setterStmts,
-                                                     nullptr);
+            AccessorClosureScope setterClosureScope(*this, *setterStmts, nullptr,
+                                                    /*analysesStrings=*/currentFn_ ==
+                                                        stringReleaseEligibleFn_);
             // fix #8864 (§23.4 / §27.5, v0.359): the indexer parameters and
             // `value` are now boxed FRESH per invocation (their slots are in
             // `loopBodyDeclaredSlots_`, above), so a capture cell is allocated
@@ -7263,7 +7264,8 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
                 ret->value.reset(const_cast<ast::Expr*>(getterExpr));
                 synthBody.push_back(std::move(ret));
             }
-            AccessorClosureScope getterClosureScope(*this, synthBody, nullptr);
+            AccessorClosureScope getterClosureScope(*this, synthBody, nullptr,
+                                                    /*analysesStrings=*/false);
             // The borrowed AST nodes (the binding atom's clauses and the
             // `return`'s expression) are AST-OWNED: release them so the
             // synthesized body's destructor does not free them.
@@ -7408,7 +7410,8 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // invocation. The scope `lowerScopedBlock` opens for the body is
         // where the releases now land, so they fire at the end of EACH
         // invocation.
-        AccessorClosureScope setterClosureScope(*this, *setterStmts, nullptr);
+        AccessorClosureScope setterClosureScope(*this, *setterStmts, nullptr,
+                                                /*analysesStrings=*/false);
         CapturedParamScopeDepth idxParamScopeDepth(this,
                                                    disposeStack_.size() + 1);
         lowerScopedBlock(*setterStmts);
@@ -9173,11 +9176,12 @@ Emitter::NestedBodyScope::~NestedBodyScope() {
 // consumes `collectClosureReleaseEligible`'s result, so it must run last.
 Emitter::AccessorClosureScope::AccessorClosureScope(
         Emitter& e, const std::vector<std::unique_ptr<ast::Stmt>>& body,
-        llvm::Function* separateFn)
+        llvm::Function* separateFn, bool analysesStrings)
     : e_(e), reclaim_(e) {
-    savedCapturedCell_ = e.closureLocalCapturedCell_;
-    savedCapturedCellReassigned_ = e.closureLocalCapturedCellReassigned_;
     if (body.empty()) return;
+    saved_ = {e.closureLocalCapturedCell_, e.closureLocalCapturedCellReassigned_,
+              e.refcountedCellDecls_, e.cellRefcountDeclined_,
+              e.cellOwnsContentDecls_};
     analysed_ = true;
     e.closureReleaseEligible_.clear();
     // The fn TOKEN: a separate accessor function pins it to ITSELF (the
@@ -9199,7 +9203,7 @@ Emitter::AccessorClosureScope::AccessorClosureScope(
     if (separateFn) e.cellFreeEligibleFn_ = separateFn;
     e.collectCapturedCellClosureLocals(body);
     e.collectClosureReleaseEligible(body);
-    e.collectBoxCaptureLocals(body);
+    e.collectBoxCaptureLocals(body, analysesStrings);
     e.collectDefinitelyEscapingLambdas(body);
     // Must run AFTER collectClosureReleaseEligible (uses its result).
     e.collectCellFreeEligible(body);
@@ -9207,9 +9211,11 @@ Emitter::AccessorClosureScope::AccessorClosureScope(
 
 Emitter::AccessorClosureScope::~AccessorClosureScope() {
     if (analysed_) {
-        e_.closureLocalCapturedCell_ = std::move(savedCapturedCell_);
-        e_.closureLocalCapturedCellReassigned_ =
-            std::move(savedCapturedCellReassigned_);
+        e_.closureLocalCapturedCell_ = std::move(saved_[0]);
+        e_.closureLocalCapturedCellReassigned_ = std::move(saved_[1]);
+        e_.refcountedCellDecls_ = std::move(saved_[2]);
+        e_.cellRefcountDeclined_ = std::move(saved_[3]);
+        e_.cellOwnsContentDecls_ = std::move(saved_[4]);
     }
     // `reclaim_` restores every set / token it holds, including the two fn
     // tokens, in its own destructor.
@@ -10493,7 +10499,7 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 // body) and restores them when the block ends.
                 BorrowingReclaimSetScope borrowingReclaimScope(*this);
                 AccessorClosureScope accessorClosureScope(*this, blockGet->stmts,
-                                                          fn);
+                                                          fn, true);
                 // fix #9728 (§28.9, §23.3, v0.360): the `var` STRING-local
                 // refcount analysis for THIS getter body, pinned to its own
                 // function — the accessor twin of emitFunctionBody's and
@@ -10747,7 +10753,8 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
             // the block setter, the twin of the standalone property-setter
             // path's block in `lowerPropertySetValue`. The body is its own
             // function, so the fn tokens are pinned to it.
-            AccessorClosureScope accessorClosureScope(*this, setAcc->stmts, fn);
+            AccessorClosureScope accessorClosureScope(*this, setAcc->stmts, fn,
+                                                      /*analysesStrings=*/false);
             if (setAcc->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
                 setAcc->exprBody)
                 lowerExpr(*setAcc->exprBody);
@@ -10948,7 +10955,7 @@ llvm::Function* Emitter::ensureIndexerBlockGetter(
         // tokens (this accessor is emitted in the middle of another body) and
         // restores them when the block ends.
         BorrowingReclaimSetScope borrowingReclaimScope(*this);
-        AccessorClosureScope accessorClosureScope(*this, acc->stmts, fn);
+        AccessorClosureScope accessorClosureScope(*this, acc->stmts, fn, true);
         // fix #9728 (§28.9, §23.3, v0.360): the string-local analysis for this
         // INDEXER getter body, the twin of the property getter's pin; the
         // indexer parameters get the co-gated assigned-param retain.
@@ -11688,7 +11695,8 @@ llvm::Function* Emitter::ensureIndexerSetterFn(const sema::TypeSymbol* cls,
         // the twin of the inline indexer-setter path's block in
         // `lowerIndexerSet`. The body is its own function, so the fn tokens are
         // pinned to it.
-        AccessorClosureScope accessorClosureScope(*this, *setterStmts, fn);
+        AccessorClosureScope accessorClosureScope(*this, *setterStmts, fn,
+                                                  /*analysesStrings=*/false);
         lowerScopedBlock(*setterStmts);
     }
     if (!terminatorOrNull(builder_.GetInsertBlock()))
@@ -12131,8 +12139,9 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
             // instance path's block below. Same mechanism, same reason.
             // narrow #9019: and the string-local twin, for the same body.
             InlinedSetterStringScope setterStringScope(*this, setter->stmts);
-            AccessorClosureScope setterClosureScope(*this, setter->stmts,
-                                                     nullptr);
+            AccessorClosureScope setterClosureScope(*this, setter->stmts, nullptr,
+                                                    /*analysesStrings=*/currentFn_ ==
+                                                        stringReleaseEligibleFn_);
             if (setter->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
                 setter->exprBody)
                 lowerExpr(*setter->exprBody);
@@ -12363,7 +12372,9 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
         // narrow #9019 (§23.3 / §28.9, v0.359): the string-local twin — see
         // InlinedSetterStringScope's declaration comment.
         InlinedSetterStringScope setterStringScope(*this, setter->stmts);
-        AccessorClosureScope setterClosureScope(*this, setter->stmts, nullptr);
+        AccessorClosureScope setterClosureScope(*this, setter->stmts, nullptr,
+                                                /*analysesStrings=*/currentFn_ ==
+                                                    stringReleaseEligibleFn_);
         if (setter->bodyKind == ast::PropertyAccessorBodyKind::Expression &&
             setter->exprBody)
             lowerExpr(*setter->exprBody);

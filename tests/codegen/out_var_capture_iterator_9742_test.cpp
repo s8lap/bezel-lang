@@ -186,8 +186,8 @@ end Program;
 // a `ref g`) kept writing the pre-boxing slot on the next pass and released
 // the value the cell still named: heap-use-after-free in the closure on
 // 178de0e68 (ASan-clean on its parent). The one-cell mode is now admitted
-// there only while the slot's sole non-entry user is its declaring call
-// (`inlineOutSlotTouchedOnlyByItsDeclaration`); otherwise the per-pass mode.
+// there only while the slot's sole non-entry user was its declaring call. Since
+// #6279 the redirection works in such a body and the mode is always admitted.
 // Expected values: each pass's closure reads the value the pass's re-pass
 // left (§22.3 copy-out, §27.5), and the read after the loop the last one.
 const char* kAsyncHeader = R"BZL(

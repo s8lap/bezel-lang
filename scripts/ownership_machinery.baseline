@@ -31,13 +31,13 @@
 #                           migration guard; may rise ONLY with a
 #                           fall in wrapper_sites)
 
-predicates = 70
+predicates = 69
 walkers = 11
-raw_sites = 33
-wrapper_sites = 494
-disposal_rc_registrations = 83
+raw_sites = 32
+wrapper_sites = 492
+disposal_rc_registrations = 81
 eligible_sets = 26
-legacy_guards = 88
+legacy_guards = 87
 
 [predicate_names]
 collectBoxReleaseEligible = 4
@@ -83,9 +83,8 @@ isFreshDictEntryValueReleaseTerminalLocal = 3
 isFreshGroupByToArrayExpr = 4
 isFreshGroupByToArrayLocal = 3
 isFreshGroupingTerminalLocal = 3
-isFreshInlineArrayLiteralFactoryCall = 5
 isFreshOwnedArrayMaterializerMember = 2
-isFreshOwnedClassArgProducer = 4
+isFreshOwnedClassArgProducer = 6
 isFreshOwnedClassProducer = 35
 isFreshOwnerlessArrayMaterializerExpr = 10
 isFreshOwnerlessDictMaterializerExpr = 5
@@ -103,7 +102,7 @@ isOrderedBorrowCallResult = 3
 isPlusOneBoxProducer = 7
 isPlusOneClosureProducer = 35
 isPlusOneClosureProducerPeelingBang = 2
-isPlusOneStringProducer = 191
+isPlusOneStringProducer = 190
 isPlusOneStringProducerUnder = 5
 isProducer = 12
 isProvablyFreshImportedRecordFactoryMethod_ = 3
@@ -150,7 +149,7 @@ stringReleaseEligible_ = 28
 takeCurrentDictFreeEligible_ = 13
 valueLikeChoiceCallResultReleaseEligible_ = 5
 valueLikeChoiceClosureReleaseEligible_ = 4
-valueLikeChoiceStrReleaseEligible_ = 23
+valueLikeChoiceStrReleaseEligible_ = 24
 
 [raw_site_files]
 src/codegen/LlvmBackend_Assign.cpp = 2
@@ -161,7 +160,7 @@ src/codegen/LlvmBackend_Calls3.cpp = 3
 src/codegen/LlvmBackend_DispatchTables.cpp = 1
 src/codegen/LlvmBackend_Disposal.cpp = 4
 src/codegen/LlvmBackend_ElementPolicy.cpp = 1
-src/codegen/LlvmBackend_Exprs.cpp = 2
+src/codegen/LlvmBackend_Exprs.cpp = 1
 src/codegen/LlvmBackend_Exprs2.cpp = 1
 src/codegen/LlvmBackend_Iterators.cpp = 1
 src/codegen/LlvmBackend_Layout.cpp = 1
@@ -177,11 +176,11 @@ src/codegen/LlvmBackend_Calls3.cpp = 16
 src/codegen/LlvmBackend_DispatchTables.cpp = 1
 src/codegen/LlvmBackend_Disposal.cpp = 42
 src/codegen/LlvmBackend_EscapeAnalysis.cpp = 5
-src/codegen/LlvmBackend_Exprs.cpp = 42
+src/codegen/LlvmBackend_Exprs.cpp = 41
 src/codegen/LlvmBackend_Exprs2.cpp = 49
 src/codegen/LlvmBackend_Iterators.cpp = 5
 src/codegen/LlvmBackend_Layout.cpp = 9
-src/codegen/LlvmBackend_LocalDisposal.cpp = 8
+src/codegen/LlvmBackend_LocalDisposal.cpp = 7
 src/codegen/LlvmBackend_OwnedValues.cpp = 32
 src/codegen/LlvmBackend_Setup.cpp = 12
 src/codegen/LlvmBackend_Stmts.cpp = 45

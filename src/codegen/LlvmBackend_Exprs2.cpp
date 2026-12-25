@@ -1497,28 +1497,662 @@ llvm::GlobalVariable* Emitter::getFreedSlotGlobal() {
 }
 
 
-// fix #9659 / #9702 (§27.5 / §28.9, v0.360): a parameter of an INLINED body
-// (a constructor's, an accessor's) bound inside a CALLER loop is a fresh
-// variable for every activation, but a guarded holder is an entry-block alloca
-// of the caller, null-initialised once per CALLER activation. Null `holder`
-// at the parameter's recorded binding store, so every activation allocates
-// its own cell at its first capture, and drop that store from
-// `preCaptureUsers`: it stays on the pre-boxing alloca, which is the
-// parameter's storage until that capture. See the parameter-capture arm of
-// lowerLambda for the measured failure.
-void Emitter::resetInlinedParamHolderAtBind(
-    llvm::AllocaInst* slot, llvm::AllocaInst* holder,
-    std::vector<llvm::User*>& preCaptureUsers) {
-    if (!holder || holder == slot) return;
-    std::size_t bindLoopDepth = 0;
-    llvm::StoreInst* bind = inlinedParamBindStore(slot, &bindLoopDepth);
-    if (!bind || bindLoopDepth == 0) return;
-    llvm::IRBuilder<> rb(bind);
-    rb.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), holder);
-    preCaptureUsers.erase(std::remove(preCaptureUsers.begin(),
-                                      preCaptureUsers.end(),
-                                      static_cast<llvm::User*>(bind)),
-                          preCaptureUsers.end());
+// §27.5 (v0.375): the shared cell of a captured PARAMETER. The first capture
+// makes it; a later one finds it. `makeCellsAhead` calls this before the
+// statement of the first capture, and that capture then takes the result over.
+CapturedCell Emitter::captureParam(const sema::Symbol* sym) {
+    llvm::AllocaInst* slot = paramSlots_[sym];
+    if (auto found = cellsMadeAhead_.find(slot);
+        found != cellsMadeAhead_.end()) {
+        CapturedCell made = found->second;
+        cellsMadeAhead_.erase(found);
+        made.envValue = boxLocalSlot(slot, made.holder);
+        return made;
+    }
+    CapturedCell ce;
+    const bool alreadyBoxed = ce.alreadyBoxed = cellVars_.count(slot) != 0;
+    ce.valTy = alreadyBoxed ? cellVars_[slot]
+                            : slot->getAllocatedType();
+    llvm::AllocaInst* newSlot = nullptr;
+    bool wasGuardedParam = false;
+    // fix #9004 (§27.5, v0.359): the slot's users as they stand BEFORE the
+    // capture's own instructions are emitted — the redirection below acts on
+    // exactly these, and the capture's own instructions (the allocation
+    // branch's seed load, the guard's holder load) are not pre-capture
+    // accesses of the parameter's value.
+    std::vector<llvm::User*> preCaptureUsers;
+    for (llvm::User* u : slot->users()) preCaptureUsers.push_back(u);
+    // #429/#672: resolve sema type for retain/release classification.
+    // Resolved BEFORE boxing so the cell-seed decision below can be handed
+    // to boxLocalSlot's allocation branch.
+    // The DECLARED type, before any generic substitution (fix #9039
+    // arms the closure seed retain on it — see below).
+    const sema::TypeRef* declSemaTy = nullptr;
+    if (auto* par = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
+        if (par->resolvedDeclType)
+            ce.semaTy = par->resolvedDeclType;
+        else if (par->declType)
+            ce.semaTy = ctx_.resolvedType(*par->declType);
+        declSemaTy = ce.semaTy;
+        // fix #8946 / §14.1 / §28.9: inside a generic instantiation a
+        // parameter declared `T` classifies at its CONCRETE substitution.
+        if (ce.semaTy && !genericSubstSemaTy_.empty())
+            ce.semaTy = types_->substitute(ce.semaTy, genericSubstSemaTy_);
+    }
+    // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): a captured PARAMETER is
+    // always TYPED (its declared type is the parameter's), so the closure
+    // content is the type's answer — the same answer every other capture
+    // gives. (The untypeable case is a captured LOCAL bound from an
+    // UNTYPED initializer; see the local arm below.)
+    ce.closureContent = ce.semaTy &&
+                        ce.semaTy->kind == sema::TypeRef::Kind::Function;
+    // fix #9025 / #9026 / §27.5 / §28.1 / §28.9 (v0.359): a captured
+    // `string` PARAMETER whose cell is WRITTEN, and whose per-capture
+    // retain (#2689) is suppressed below (the #2706 mutated-shared cell,
+    // or the #4198 returned-by-name capture), gives its CELL one reference
+    // of its own, taken when the cell is ALLOCATED (boxLocalSlot's
+    // allocation branch, so once per cell however many capture sites or
+    // loop passes reach it).
+    //
+    // THE OWNERSHIP QUESTION. A capture cell's content is claimed by the
+    // write's drop-on-overwrite release (lowerStringLocalReassign, the
+    // §4.6 `+=` branch), which releases the value each write DISPLACES.
+    // That release is sound only if the cell owns a reference to every
+    // value it ever holds. Every value a write stores is a +1 the cell
+    // owns (a producer's, or the write's own retain-new). The ONE value it
+    // does not otherwise own is the SEED: §28.1 makes `owned` a compile
+    // error on a `string`, so a `string` parameter is an unmodified
+    // BORROW whose single reference belongs to the CALLER, and with the
+    // per-capture retain suppressed nobody minted the cell a reference to
+    // it. Three defects followed from that one missing reference:
+    //
+    //   - #9005: the first write released the CALLER's reference (a
+    //     double free at the caller's scope end). #9005's narrow fix then
+    //     skipped the release for EVERY write through such a cell.
+    //   - #9026: that skip leaks every displaced value — including the
+    //     cell's own +1s after the first write — so the leak grew with
+    //     the number of writes (8000 allocations for 200 calls of a loop
+    //     of 20 writes).
+    //   - #9025: an ESCAPING closure reads the cell after the call
+    //     returns. With no reference of its own, the cell's seed is a
+    //     pure borrow of an argument the caller has already freed (a
+    //     fresh temporary such as `Ident($"fr-{j}")`): a
+    //     heap-use-after-free.
+    //
+    // Minting the seed's reference answers all three: the cell owns
+    // exactly one reference to whatever it holds, so every write's
+    // release is sound (no skip, no per-write leak), and an escaping
+    // closure reads a value the cell keeps alive. The envdtor release
+    // stays suppressed (#2706 — the cell is shared, and no one env is its
+    // last holder), so the cell's FINAL value is leaked: one string per
+    // call, the bounded #2706 / #2718 trade, exactly as for a captured
+    // LOCAL, whose cell inherits the local's producer +1 the same way.
+    //
+    // NOT taken when this frame already owns a +1 of its own
+    // (isOwnedStringParamSlot — #2696's bind-time retain for a parameter
+    // THIS body assigns to): the cell inherits that one, as before. NOT
+    // taken when the cell is never written: then nothing releases a
+    // displaced value and the borrow is balanced as is (the reference
+    // would only leak).
+    //
+    // fix #9039 (§27.5 / §28.1 / §28.9, v0.359): the same missing
+    // reference for a captured non-nullable FUNCTION-typed parameter.
+    // §28.1 makes `owned` a compile error on a function type as well, so
+    // the parameter is a borrow of the CALLER's closure, #2706 suppresses
+    // the per-capture closure retain for a written, shared cell, and the
+    // cell's write path (lowerClosureLocalReassign /
+    // lowerCapturedClosureLocalReassign) releases the closure each write
+    // displaces. The first write therefore dropped the caller's reference,
+    // and the caller's own release of its argument aborted with
+    // `refcount over-release (closure)`. The cell mints a closure
+    // reference to its seed instead, under the same conditions, with
+    // isOwnedClosureParamSlot (retainAssignedClosureParams' bind-time +1,
+    // #4174) in place of the string's #2696 test. Armed on the DECLARED
+    // type: a bare `T` at a function type is written by a plain store
+    // (both closure write paths ask the unsubstituted expression type),
+    // so nothing would release a minted seed there.
+    const bool writtenSuppressedCell =
+        !alreadyBoxed && currentFn_ == boxCaptureLocalsFn_ &&
+        assignedCaptureVars_.count(static_cast<const void*>(sym)) &&
+        (mutatedSharedCaptureCell(static_cast<const void*>(sym),
+                                  ce.semaTy,
+                                  /*freshCellPerIteration=*/false) ||
+         capturedLocalReturnedByName(static_cast<const void*>(sym),
+                                     ce.semaTy));
+    // fix #9069 (§27.5 / §28.9, v0.359): the NULLABLE `string?` form is
+    // admitted here too. The cell's reference to its SEED is what makes the
+    // write's drop-on-overwrite release sound (the seed is the CALLER's
+    // borrow — §28.1 makes `owned` a compile error on a `string` — so
+    // without the minted reference the first write released the caller's
+    // value), and a `string?` is the same runtime-managed reference with a
+    // null state (§28.9).
+    //
+    // §27.5, §22.3, §37.8 (v0.375): a cell made AHEAD of a lambda exists on
+    // the paths that skip the lambda too, and a `ref` callee can replace the
+    // content before any env holds the cell. So the cell owns its content from
+    // the start, the frame holds the cell, and the last holder gives both back,
+    // as for a written local (cellOwnsContentDecls_). A parameter returned by
+    // name is left out: the return hands the slot's reference over (#4198).
+    //
+    // Asked of the body (cellAheadVars_), not of this call: the capture that is
+    // lowered first may be another one, and the cell is the same cell.
+    const bool ownsContent =
+        !alreadyBoxed && cellAheadVars_[currentFn_].count(sym) &&
+        isStringTypeRef(declSemaTy) && !disposeStack_.empty() &&
+        currentFn_ == boxCaptureLocalsFn_ &&
+        !capturedLocalReturnedByName(static_cast<const void*>(sym), ce.semaTy);
+    if ((ownsContent ||
+         (writtenSuppressedCell && isStringTypeRef(ce.semaTy))) &&
+        !isOwnedStringParamSlot(sym))
+        cellSeedRetainSlots_[slot] = CellSeedKind::String;
+    else if (protoUniformFn()) {
+        // §27.5 / §28.9 (v0.361): a function parameter is a borrow, so
+        // its cell takes its own reference where it is allocated, and the
+        // scope the parameter is declared in gives it back
+        // (protoAdoptFnCell; the owner scope is recorded below under the
+        // same condition).
+        if (!alreadyBoxed && protoFnType(ce.semaTy) &&
+            !protoOwnedFnDecls_.count(static_cast<const void*>(sym)) &&
+            !disposeStack_.empty() &&
+            !(hasEnsuresClause(currentMethod_) && ensuresFn_ == currentFn_))
+            cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
+    } else if (writtenSuppressedCell && declSemaTy &&
+               declSemaTy->kind == sema::TypeRef::Kind::Function &&
+               !declSemaTy->nullable && !isOwnedClosureParamSlot(sym))
+        cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
+    // fix #9060 (§14.1 / §27.5 / §28.9, v0.359): a parameter declared by a
+    // bare type parameter at `string` is classified at `string` by #2689's
+    // per-capture retain, the envdtor release and the #9025 seed retain
+    // above (all on the SUBSTITUTED type), but its writes were plain
+    // stores: lowerStringLocalReassign asks the UNSUBSTITUTED expression
+    // type. So a write neither retained the value it stored nor released
+    // the one it displaced: a single env's envdtor released a borrowed
+    // value it never retained (`refcount over-release (string)`), an
+    // escaping reader read the caller's freed argument, and the seed's
+    // reference leaked (#9060).
+    //
+    // The cell owns a reference to its seed whenever a write can reach
+    // it: the per-capture retain when the content release is NOT
+    // suppressed, the seed retain above when it is. Mark the cell holder
+    // so the write path retains-new / releases-old for it — but only
+    // when every write runs inside a lambda body: the FRAME's own writes
+    // stay plain stores (the #4980 `T`-local retain policy), and one of
+    // them would store a value the cell does not own for a later lambda
+    // write to release. A function whose scan did not run arms nothing.
+    if (declSemaTy && !declSemaTy->nullable &&
+        isTypeParamBoundToString(declSemaTy) &&
+        isStringTypeRefNonNull(ce.semaTy)) {
+        if (alreadyBoxed) {
+            ce.typeParamStringCell = typeParamStringCellHolders_.count(slot);
+        } else if (currentFn_ == stringReleaseEligibleFn_) {
+            auto fit = frameAssignedTypeParamStringParams_.find(currentFn_);
+            const bool suppressed =
+                mutatedSharedCaptureCell(static_cast<const void*>(sym),
+                                         ce.semaTy,
+                                         /*freshCellPerIteration=*/false) ||
+                capturedLocalReturnedByName(static_cast<const void*>(sym),
+                                            ce.semaTy);
+            ce.typeParamStringCell =
+                fit != frameAssignedTypeParamStringParams_.end() &&
+                !fit->second.count(sym) &&
+                (!suppressed || cellSeedRetainSlots_.count(slot));
+        }
+    }
+    // fix #9069 (§27.5 / §28.9, v0.359): the capture CELL of a `string` /
+    // `string?` PARAMETER owns a reference to its CONTENT — the per-capture
+    // retain this loop takes (or, when that retain is suppressed, the
+    // cell's own seed reference above). Recorded per SYMBOL so that a
+    // write into the cell can ask: the drop-on-overwrite release of such a
+    // write drops the cell's own reference, and the frame's own +1
+    // (isOwnedStringParamSlot) is not visible from a write inside a
+    // lambda body (that set is keyed by the FUNCTION that retained it).
+    if (!alreadyBoxed && isStringTypeRef(ce.semaTy))
+        cellOwnedContentParams_.insert(sym);
+    if (!alreadyBoxed) seedStringSlotsOf(sym, slot);
+    ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/false,
+                               &wasGuardedParam);  // the shared cell pointer
+    // fix #9659 (§27.5 / §28.9, v0.360): a parameter of an INLINED
+    // constructor body bound inside a CALLER loop is a fresh variable for
+    // every construction — each pass of that loop re-executes the binding
+    // — but the guarded holder above is an entry-block alloca of the
+    // caller, null-initialised once per CALLER activation. Unless a
+    // reclamation route nulled it at the constructor body's end, the next
+    // construction found the previous construction's cell, its binding
+    // (redirected onto the cell below) overwrote the value a closure kept
+    // from the previous construction still read, and that closure read a
+    // released string (MEASURED: heap-use-after-free in `lam$2`). Null the
+    // holder at the binding itself, so every construction allocates its
+    // own cell at its first capture, seeded from the binding; the binding
+    // store stays on the pre-boxing alloca, which is the parameter's
+    // storage until that capture. A cell no route reclaims then leaks
+    // instead of being shared — the safe direction.
+    //
+    // fix #9004 (§27.5, v0.359): a capture site INSIDE A LOOP makes the
+    // accesses the enclosing body already emitted against the
+    // parameter's pre-boxing alloca run again on the next iteration,
+    // AFTER the cell exists — so they must address the cell (the
+    // parameter's ONE storage, §27.5) and not the pre-boxing alloca.
+    // `redirectSlotToCellHolder` redirects them to the cell holder's
+    // address, the same funnel the accesses emitted after the capture
+    // site use. It declines the shapes that do not apply (no enclosing
+    // loop, an already-boxed slot, the by-VALUE capture mode — where the
+    // cell is a per-pass snapshot seeded from the pre-boxing alloca and
+    // the alloca is that pass's storage).
+    //
+    // Both steps are redirectSlotToCellHolder.
+    if (!alreadyBoxed && wasGuardedParam)
+        redirectSlotToCellHolder(slot, newSlot, preCaptureUsers);
+    paramSlots_[sym] = newSlot;  // rebind to the ptr cell-holder
+    if (ownsContent) {
+        cellOwnsContentDecls_.insert(sym);
+        refcountedCellDecls_.insert(sym);
+        refcountedCellSlots_.insert(newSlot);
+        markCellHolderBorn(newSlot);
+        // §22.16: an `ensures` clause reads the parameter after the body's
+        // disposals (#9609). A clause names no parameter of an inlined body.
+        const std::size_t scope = capturedParamDeclScopeDepthHere() - 1;
+        registerCellRelease(scope, newSlot, /*cellOwnsString=*/true,
+                            /*afterEnsures=*/scope == 0 &&
+                                hasEnsuresClause(currentMethod_) &&
+                                ensuresFn_ == currentFn_);
+    }
+    if (ce.typeParamStringCell && newSlot)  // fix #9060
+        typeParamStringCellHolders_.insert(newSlot);
+    rebindDisposalSlot(slot, newSlot);
+    // §30 / #1377: same smAllocaToField_ update as for local captures above
+    // — a captured param of an async method that is a suspend-local needs its
+    // cell holder tracked for correct spill/restore across await points.
+    if (newSlot != slot) {
+        auto smit = smAllocaToField_.find(slot);
+        if (smit != smAllocaToField_.end()) {
+            unsigned fieldIdx = smit->second;
+            smAllocaToField_.erase(smit);
+            smAllocaToField_[newSlot] = fieldIdx;
+        }
+    }
+    ce.slot = slot;
+    ce.holder = newSlot;
+    ce.guarded = wasGuardedParam;
+    return ce;
+}
+
+// The same for a captured LOCAL, for the capture by `lam`.
+CapturedCell Emitter::captureLocal(const ast::Node* decl,
+                                   const sema::LocalSymbol* declSym,
+                                   const ast::LambdaExpr& lam) {
+    llvm::AllocaInst* slot = locals_[decl];
+    if (auto ahead = cellsMadeAhead_.find(slot);
+        ahead != cellsMadeAhead_.end()) {
+        CapturedCell made = ahead->second;
+        cellsMadeAhead_.erase(ahead);
+        made.envValue = boxLocalSlot(slot, made.holder);
+        return made;
+    }
+    CapturedCell ce;
+    const bool alreadyBoxed = ce.alreadyBoxed = cellVars_.count(slot) != 0;
+    // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): publish the "a store
+    // into this captured local releases the box it displaces" fact under
+    // the CAPTURE SYMBOL. The declaration-keyed set belongs to the
+    // ENCLOSING function's analysis; the capturing lambda's BODY is a
+    // separate function (with its own analysis, and its own re-scan of
+    // the capture-reclaim family), so a store from inside the body reads
+    // the symbol-keyed copy instead.
+    if (capturedBoxReassignLocals_.count(static_cast<const void*>(decl)))
+        capturedBoxReassignSyms_.insert(declSym);
+    ce.valTy = alreadyBoxed ? cellVars_[slot]
+                            : slot->getAllocatedType();
+    llvm::AllocaInst* newSlot = nullptr;
+    // BUG-L2 / §27.5: for-var loop variables (decl is a ForStmt) use fresh
+    // boxing each iteration — the incBB updates the original slot so each
+    // new cell correctly captures the current iteration's value (§16.5 fresh
+    // binding). For all other captured locals, use guarded boxing that
+    // allocates the cell exactly once (on first capture) and reuses it on
+    // subsequent iterations, so the accumulated value is never overwritten by
+    // a re-initialisation from the (potentially stale) original slot.
+    bool isForVar = dynamic_cast<const ast::ForStmt*>(decl) != nullptr;
+    bool isPatternBinding =
+        dynamic_cast<const ast::BindingPattern*>(decl) != nullptr;
+    // #806 / #782: a captured move-only OWNING inline-array
+    // ([N owned]T? / [N owned]T) is initialised field-by-field (a per-slot
+    // GEP store), so boxLocalSlot's whole-slot-store freshness heuristic does
+    // not fire and it would use GUARDED boxing — one cell allocated on the
+    // first pass and reused on every loop iteration. That is why an in-loop
+    // capture leaks today: the #782 element-dispose-through-cell + cell-free
+    // at the lambda scope is only sound for a FRESH per-iteration cell (a
+    // reused guarded cell would be disposed+freed on iteration 1 then
+    // dereferenced on iteration 2 → UAF), so the in-loop case is excluded
+    // (loopStack non-empty, see guardedOk below) and the elements never get
+    // disposed. Force FRESH boxing for an inline owned array captured inside a
+    // loop so each iteration owns its own cell — the element-dispose then
+    // fires per iteration with no cross-iteration corruption. The non-loop
+    // case keeps the proven guarded path (loopStack empty ⇒ allocated once),
+    // and non-array captured aggregates keep the guarded default entirely.
+    bool isInlineOwnedArray = false;
+    // LOCALDECL-ONLY: the initializer of a `const` local is never an owned
+    // production (§21.1, v0.376), so it holds no owning array.
+    if (auto* ld = dynamic_cast<const ast::LocalDecl*>(decl)) {
+        const sema::TypeRef* rt =
+            ld->type ? ctx_.resolvedType(*ld->type)
+                     : (ld->initializer ? ctx_.exprType(*ld->initializer)
+                                        : nullptr);
+        if (rt && rt->kind == sema::TypeRef::Kind::InlineArray &&
+            rt->arrayOwned)
+            isInlineOwnedArray = true;
+    }
+    bool forceFresh = isForVar ||
+                      (isInlineOwnedArray && !loopStack_.empty());
+    bool wasGuardedLocal = false;
+    // fix #8949 (§27.5 / §28.9, v0.359): a local declared OUTSIDE the
+    // innermost enclosing loop, captured by a NON-ESCAPING lambda inside
+    // it, is one variable across the iterations: tell boxLocalSlot so it
+    // does not mistake the loop's own reassignment of it for a per-pass
+    // re-initialisation (see the comment there). Limited to exactly the
+    // captures the deferred owner-scope free covers
+    // (`cellFreeEligible_`, not escaping), so every other capture keeps
+    // its boxing.
+    bool declaredOutsideLoop = false;
+    if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
+        !loopStack_.empty() && currentFn_ == cellFreeEligibleFn_ &&
+        !definitelyEscapingLambdas_.count(static_cast<const void*>(&lam)) &&
+        cellFreeEligible_.count(static_cast<const void*>(decl))) {
+        auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+        auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+        declaredOutsideLoop =
+            ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+            dd != declScopeDepth_.end() &&
+            dd->second <= loopStack_.back().scopeDepth;
+    }
+    // fix #9652 (§27.5, v0.360): a `var` this body declared OUTSIDE EVERY
+    // loop it is inside is ONE variable for the activation — the local twin
+    // of #9648's parameter — whatever the lambda's escape class. Read off
+    // the declaration's recorded scope depth against the OUTERMOST loop's
+    // (both of THIS body: `declScopeDepthFn_`), so a local an inlined body
+    // declares inside the caller's loop, and every local declared inside a
+    // loop body, keeps its per-pass binding.
+    bool localOutsideEveryLoop = false;
+    if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
+        // LOCALDECL-ONLY: a `const` local is never written (§21.1, v0.376),
+        // so the cells of all passes hold the same value.
+        !loopStack_.empty() && dynamic_cast<const ast::LocalDecl*>(decl) &&
+        !(declSym && declSym->isCatchBinding)) {
+        auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+        auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+        localOutsideEveryLoop =
+            ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+            dd != declScopeDepth_.end() &&
+            dd->second <= loopStack_.front().scopeDepth;
+    }
+    // fix #9737 (§22.4 / §27.5 / §28.9, v0.360): an inline `out var`
+    // recipient declared OUTSIDE every loop of this body is the same ONE
+    // variable as a `var` there (§22.4: "`out var name` declares a new
+    // variable inline"), so a capture inside a loop takes the declared
+    // twin's one-cell choice. `noteInlineOutVarSlot`'s fresh mark is right
+    // for one execution of the declaration; here the capture site runs once
+    // per PASS of a loop the declaration is outside of, and the fresh mode
+    // seeded each pass's new cell from the pre-boxing slot, which a write
+    // through the previous pass's cell (a closure's assignment, a re-passed
+    // `out g` / `ref g`) had left naming a released value. A
+    // state-machine body takes it too (fix #9742): both the holder and the
+    // pre-boxing slot are frame-backed there (mapSuspendLocalSlot), as for
+    // the declared twin.
+    if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
+        !localOutsideEveryLoop && !loopStack_.empty() &&
+        inlineOutVarSlots_.count(slot)) {
+        auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+        auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+        localOutsideEveryLoop =
+            ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+            dd != declScopeDepth_.end() &&
+            dd->second <= loopStack_.front().scopeDepth;
+    }
+    // fix #9004 (§27.5, v0.359): the slot's users as they stand BEFORE the
+    // capture's own instructions are emitted — the redirection below acts on
+    // exactly these, and the capture's own instructions (the allocation
+    // branch's seed load, the guard's holder load) are not pre-capture
+    // accesses of the local's value.
+    std::vector<llvm::User*> preCaptureUsers;
+    for (llvm::User* u : slot->users()) preCaptureUsers.push_back(u);
+    // A function-typed local: by its declared type, or (an untyped
+    // `var q := hn?.M`, §27.6 / §7.5) by the value it was declared with.
+    bool declIsFn =
+        protoOwnedFnDecls_.count(static_cast<const void*>(decl)) != 0;
+    if (protoUniformFn() && !declIsFn)
+        declIsFn = protoFnType(declSym->declType);
+    bool outVarDeclaredOutsideCaptureLoop = false;
+    if (!loopStack_.empty()) {
+        auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
+        auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
+        outVarDeclaredOutsideCaptureLoop =
+            ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
+            dd != declScopeDepth_.end() &&
+            dd->second <= loopStack_.back().scopeDepth;
+    }
+    FnCell fnCell = FnCell::No;
+    if (protoUniformFn() && !alreadyBoxed && declIsFn)
+        fnCell = fnCellKind(
+            static_cast<const void*>(decl),
+            fnCellOwnerScopeIdx(static_cast<const void*>(decl)));
+    // §22.4 / §27.5 / §28.9 (v0.361): an inline `out var` recipient
+    // captured inside a loop its introducing call is outside of (#9717).
+    // The call stores through the slot again on its next execution,
+    // dropping what the slot names, so the slot keeps its own reference
+    // and every pass's cell takes one of its own.
+    if (fnCell == FnCell::Inherits && outVarDeclaredOutsideCaptureLoop &&
+        !localOutsideEveryLoop && inlineOutVarSlots_.count(slot))
+        fnCell = FnCell::Seeded;
+    if (fnCell == FnCell::Seeded)
+        cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
+    if (!alreadyBoxed) seedStringSlotsOf(declSym, slot);
+    ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/forceFresh,
+                               &wasGuardedLocal, declaredOutsideLoop,
+                               localOutsideEveryLoop, fnCell);
+    // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the first capture of an
+    // inline-`out` recipient of a `string` / function type MOVES the
+    // slot's reference into the fresh cell it just seeded: the env
+    // destructor gives the cell's content back, and the next execution of
+    // the introducing call releases whatever the pre-boxing slot still
+    // names (the callee's release-of-prior), so a slot left naming the
+    // value is a second owner — the string spelling released it twice.
+    // `inlineOutVarSlots_` carries the reasoning.
+    //
+    // fix #9717 (§27.5 / §28.9, v0.360): only when no loop lies between
+    // the recipient's declaration and this capture. Inside such a loop
+    // the fresh mode seeds a NEW cell from the pre-boxing slot on every
+    // pass of that loop, for the ONE variable the declaration bound, so a
+    // move on the first pass left the second pass's seed null (SEGV in
+    // the closure). There the slot keeps its reference, as a declared
+    // local's does in the same position: the env destructor's content
+    // release is deferred to the recipient's own scope (the #3752 route,
+    // which the recorded declaration depth now admits).
+    //
+    // #11050: a `string?` recipient released at its scope end moves too;
+    // its cell owns its content (nullableStringCellOwnedDecls_, in lowerLambda).
+    bool outVarRefMovedIntoCell = false;
+    const bool outVarStringOwned =
+        declSym && isStringTypeRef(declSym->declType) &&
+        (!declSym->declType->nullable ||
+         (currentFn_ == stringReleaseEligibleFn_ &&
+          stringReleaseEligible_.count(static_cast<const void*>(decl))));
+    if (!alreadyBoxed && !wasGuardedLocal &&
+        !outVarDeclaredOutsideCaptureLoop && inlineOutVarSlots_.count(slot) &&
+        declSym && declSym->declType &&
+        (declSym->declType->kind == sema::TypeRef::Kind::Function ||
+         outVarStringOwned) &&
+        slot->getAllocatedType()->isPointerTy()) {
+        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
+        outVarRefMovedIntoCell = true;
+    }
+    // A case-arm binding's source slot is written by pattern matching each
+    // time the arm is entered. Guarded boxing intentionally reuses one
+    // holder, so refresh its cell from the newly-bound slot on every arm
+    // entry; otherwise a case inside a loop would capture the first
+    // iteration's payload forever. The holder remains live until the arm's
+    // owner scope (or the escaping closure) releases it.
+    //
+    // fix #3503 (§31.2 / §27.5 / §28.9, v0.283): a CATCH-ARM binding is the
+    // same shape and was NOT covered — `arm.body` is an ordinary Stmt, so
+    // the `BindingPattern` test above cannot see it. Since fix #3521 the
+    // fact is read off the binding's own symbol (`isCatchBinding`, set by
+    // sema where it anchors the binding) rather than a lowering-time set.
+    // Measured on `ef339fa`, a `try/catch` inside a
+    // `while` whose arm captures the binding: heap-use-after-free in the
+    // closure on iteration 2, because the guarded cell still held iteration
+    // 1's exception object, which the arm's own disposal had already
+    // reclaimed. That is PRE-EXISTING and reproduces on a purely
+    // SYNCHRONOUS method; it becomes load-bearing here because the fix
+    // above makes the holder survive a resume, which would otherwise have
+    // turned the async spelling's SIGSEGV into exactly that use-after-free.
+    //
+    // Only the REFRESH is widened. The free-side admission (`guardedOk`
+    // below, which lets a case-arm binding's guarded cell be reclaimed at
+    // the arm scope even inside a loop) is deliberately NOT widened to catch
+    // arms: that is a release-direction change and needs its own evidence.
+    // The cost of leaving it is one leaked cell per method invocation, which
+    // is the behaviour every guarded in-loop capture already has (#3403).
+    //
+    // fix #9004 (§27.5, v0.359): a capture site INSIDE A LOOP makes the
+    // accesses the enclosing body already emitted against the local's
+    // pre-boxing alloca run again on the next iteration, AFTER the cell
+    // exists — so they must address the cell (the local's ONE storage,
+    // §27.5) and not the pre-boxing alloca. `redirectSlotToCellHolder`
+    // redirects them to the cell holder's address, the same funnel the
+    // accesses emitted after the capture site use.
+    //
+    // The REFRESH above and the REDIRECT are mutually exclusive: a
+    // case-arm / catch-arm binding's slot is re-initialised by the
+    // pattern matching on every arm entry and the refresh copies that
+    // fresh value into the cell — the redirect would instead send the
+    // arm's own re-initialising store into the cell and leave the refresh
+    // copying a stale slot into it (measured: the #3503 row
+    // `sync_reentered_catch_arm_refreshes_cell_spec_27_5_31_2` crashed
+    // under ASan).
+    //
+    // The REDIRECT applies to the GUARDED (by-CELL) capture only: in the
+    // FRESH (by-VALUE) mode the cell is a per-pass snapshot seeded from
+    // the pre-boxing alloca, so that alloca is the pass's storage and the
+    // redirection would make the seed read the cell it is about to
+    // replace.
+    // A binding whose birth is recorded needs no refresh: its holder is null
+    // from each birth on, so each life of the variable has its own cell. That
+    // leaves the catch variable (mapSuspendLocalSlot).
+    bool refreshesGuardedCell =
+        (isPatternBinding || (declSym && declSym->isCatchBinding)) &&
+        wasGuardedLocal && !localBirths_.count(slot);
+    // fix #9702 (§23.3 / §27.5, v0.360): a setter's `value` is an
+    // inlined accessor's parameter filed under `locals_` — the parameter
+    // arm's #9659 reset above, for the same reason: every invocation
+    // inside a caller loop is a fresh variable and allocates its own
+    // cell. A no-op for every slot no inlined binding recorded.
+    if (!refreshesGuardedCell && !alreadyBoxed && wasGuardedLocal) {
+        redirectSlotToCellHolder(slot, newSlot, preCaptureUsers);
+    }
+    if (refreshesGuardedCell) {
+        llvm::Value* current = builder_.CreateLoad(ce.valTy, slot,
+                                                   "pattern.capture.value");
+        builder_.CreateStore(current, ce.envValue);
+    }
+    locals_[decl] = newSlot;  // rebind to the ptr cell-holder
+    rebindDisposalSlot(slot, newSlot);
+    // fix-forward #9717 (§22.4 / §28.9, v0.360): an inline-`out`
+    // recipient of the condition of a `while` whose body this is, whose
+    // reference the capture just moved into the pass's cell (#9691). The
+    // cell's env destructor, or its deferred content release, gives that
+    // pass's value back. The value the condition's FINAL evaluation
+    // stores, or the one a `break` before this site leaves, is never
+    // captured, and no other release is armed for a captured recipient
+    // (`outVarStringReleaseEligible` declines it). Give the slot's last
+    // value back once, at the end of the block around the loop, and null
+    // the slot. Registered after the rebinding above, which would
+    // otherwise move the entry onto the cell holder.
+    auto wcIt = whileCondOutVarEnclosingDepth_.find(slot);
+    if (outVarRefMovedIntoCell &&
+        wcIt != whileCondOutVarEnclosingDepth_.end() &&
+        wcIt->second > 0 &&
+        wcIt->second <= disposeStack_.size()) {
+        const bool isStr = outVarStringOwned;
+        whileCondMovedOutVars_[slot] = {newSlot, isStr};  // fix #9732
+        auto& owner = disposeStack_[wcIt->second - 1];
+        bool already = false;
+        for (const Disposal& d : owner)
+            if (d.slot == slot && d.nullSlotAfterRelease &&
+                (isStr ? d.stringRelease : d.closureRelease)) {
+                already = true;
+                break;
+            }
+        if (!already) {
+            Disposal last{slot, nullptr};
+            if (isStr) last.stringRelease = true;
+            else last.closureRelease = true;
+            last.nullSlotAfterRelease = true;
+            owner.push_back(last);
+        }
+        // §28.9 (v0.361): the pass's cell is the pass's own. The frame's
+        // reference to it (the recipient's release, which the rebinding
+        // above moved onto the holder) is dropped at the end of the
+        // loop body, not at the end of the block around the loop.
+        if (protoUniformFn() && !isStr &&
+            wcIt->second < disposeStack_.size()) {
+            bool moved = false;
+            for (std::size_t si = 0; si < wcIt->second && !moved; ++si) {
+                auto& sc = disposeStack_[si];
+                for (auto di = sc.begin(); di != sc.end(); ++di)
+                    if (di->slot == newSlot && di->closureRelease) {
+                        Disposal passRelease = *di;
+                        sc.erase(di);
+                        disposeStack_[wcIt->second].push_back(passRelease);
+                        moved = true;
+                        break;
+                    }
+            }
+        }
+    }
+    // fix #3503 (§27.5 / §30.9 / §31.2 / §30.1, v0.283): a CATCH-ARM
+    // BINDING has no bodyLocals frame field for the move below to relocate —
+    // collectSuspendLocals never sees it, because lowerTry creates its slot
+    // directly. Its cross-suspension storage is the handler SPILL AREA
+    // instead: lowerTry registers the binding's own alloca in
+    // asyncHandlerSpillSlots_ when the arm contains an `await` (§31.1 — the
+    // borrow's lifetime is the whole arm body, which spans the suspend), and
+    // promoteDemotedSlotsToFrame moves it into the frame's calloc'd spill
+    // area. The cell HOLDER this capture just created was in NEITHER place:
+    // a bare entry-block alloca of the resume fn, whose `store ptr null`
+    // re-runs on every activation while the state dispatch jumps straight
+    // past the capture site — so a read of the binding after the in-arm
+    // `await` loaded null and dereferenced it (SIGSEGV @ 0, on every
+    // compiler back to before #3484; the #3484 fall-back deliberately
+    // declines this shape because the fall-back slot is the promoted binding
+    // alloca, which is erased during promotion).
+    //
+    // Give the holder the SAME home the binding itself has, rather than a
+    // fourth storage class: registration is keyed on the ORIGINAL slot's own
+    // membership, so this fires exactly where the existing authority already
+    // decided "this slot must survive a suspension and has no frame field".
+    // The spill area is calloc'd, so the holder starts null — the guard's
+    // first-pass state — and then PERSISTS, which is the repair.
+    if (newSlot != slot && smStateStruct_ && smSelf_ &&
+        std::find(asyncHandlerSpillSlots_.begin(),
+                  asyncHandlerSpillSlots_.end(),
+                  slot) != asyncHandlerSpillSlots_.end())
+        keepSlotInFrame(newSlot);
+    // §30 / #1377: when the enclosing function is an ASYNC STATE MACHINE and
+    // this captured local is a suspend-local (tracked in smAllocaToField_ for
+    // spill/restore across await yield points), update smAllocaToField_ to
+    // track the CELL HOLDER (newSlot) instead of the original slot.  The cell
+    // holder holds the cell_ptr (a heap pointer); after boxing, the yield
+    // spill must save cell_ptr and the post-await restore must reload it into
+    // newSlot so that body code (which reads box through newSlot) sees the
+    // correct cell.  Without this update, newSlot is uninitialized on the
+    // post-await resume path (the original slot's frame field restores Box*
+    // into the stale slot, but newSlot is never filled → null/garbage cell).
+    if (smAllocaToField_.count(slot)) mapSuspendLocalSlot(decl, newSlot);
+    ce.slot = slot;
+    ce.holder = newSlot;
+    ce.guarded = wasGuardedLocal;
+    ce.freshPerPass = forceFresh;
+    ce.fnTyped = declIsFn;
+    ce.inlineOwnedArray = isInlineOwnedArray;
+    ce.outVarRefMoved = outVarRefMovedIntoCell;
+    return ce;
 }
 
 llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
@@ -2248,6 +2882,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // `bz_cell_release_string`, which releases it when this env is the
         // last holder.
         bool                   cellOwnsContent = false;
+        // The elements of an inline array of strings that the cell owns; its
+        // last holder gives them back (bz_cell_release_strings).
+        unsigned               cellStrings = 0;
         bool                   protoFnCell = false;  // #9543
         // fix #6721 (§9.4, v0.340, *The receiver value is fixed at the call*):
         // non-null when this is the `this` capture of a COPYABLE value-kind
@@ -2496,262 +3133,20 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             capturedParamSyms.push_back(sym);
     }
     for (const sema::Symbol* sym : capturedParamSyms) {
-        llvm::AllocaInst* slot = paramSlots_[sym];
-        bool alreadyBoxed = cellVars_.count(slot) != 0;
+        const CapturedCell cell = captureParam(sym);
+        llvm::AllocaInst* const newSlot = cell.holder;
+        const bool alreadyBoxed = cell.alreadyBoxed;
+        const bool wasGuardedParam = cell.guarded;
         CaptureEntry ce;
-        ce.valTy = alreadyBoxed ? cellVars_[slot]
-                                : slot->getAllocatedType();
-        llvm::AllocaInst* newSlot = nullptr;
-        bool wasGuardedParam = false;
-        // fix #9004 (§27.5, v0.359): the slot's users as they stand BEFORE the
-        // capture's own instructions are emitted — the redirection below acts on
-        // exactly these, and the capture's own instructions (the allocation
-        // branch's seed load, the guard's holder load) are not pre-capture
-        // accesses of the parameter's value.
-        std::vector<llvm::User*> preCaptureUsers;
-        for (llvm::User* u : slot->users()) preCaptureUsers.push_back(u);
-        // #429/#672: resolve sema type for retain/release classification.
-        // Resolved BEFORE boxing so the cell-seed decision below can be handed
-        // to boxLocalSlot's allocation branch.
-        // The DECLARED type, before any generic substitution (fix #9039
-        // arms the closure seed retain on it — see below).
-        const sema::TypeRef* declSemaTy = nullptr;
-        if (auto* par = dynamic_cast<const sema::ParameterSymbol*>(sym)) {
-            if (par->resolvedDeclType)
-                ce.semaTy = par->resolvedDeclType;
-            else if (par->declType)
-                ce.semaTy = ctx_.resolvedType(*par->declType);
-            declSemaTy = ce.semaTy;
-            // fix #8946 / §14.1 / §28.9: inside a generic instantiation a
-            // parameter declared `T` classifies at its CONCRETE substitution.
-            if (ce.semaTy && !genericSubstSemaTy_.empty())
-                ce.semaTy = types_->substitute(ce.semaTy, genericSubstSemaTy_);
-        }
-        // fix #9613 (§27.6 / §27.5 / §28.9, v0.360): a captured PARAMETER is
-        // always TYPED (its declared type is the parameter's), so the closure
-        // content is the type's answer — the same answer every other capture
-        // gives. (The untypeable case is a captured LOCAL bound from an
-        // UNTYPED initializer; see the local arm below.)
-        ce.closureContent = ce.semaTy &&
-                            ce.semaTy->kind == sema::TypeRef::Kind::Function;
-        // fix #9025 / #9026 / §27.5 / §28.1 / §28.9 (v0.359): a captured
-        // `string` PARAMETER whose cell is WRITTEN, and whose per-capture
-        // retain (#2689) is suppressed below (the #2706 mutated-shared cell,
-        // or the #4198 returned-by-name capture), gives its CELL one reference
-        // of its own, taken when the cell is ALLOCATED (boxLocalSlot's
-        // allocation branch, so once per cell however many capture sites or
-        // loop passes reach it).
-        //
-        // THE OWNERSHIP QUESTION. A capture cell's content is claimed by the
-        // write's drop-on-overwrite release (lowerStringLocalReassign, the
-        // §4.6 `+=` branch), which releases the value each write DISPLACES.
-        // That release is sound only if the cell owns a reference to every
-        // value it ever holds. Every value a write stores is a +1 the cell
-        // owns (a producer's, or the write's own retain-new). The ONE value it
-        // does not otherwise own is the SEED: §28.1 makes `owned` a compile
-        // error on a `string`, so a `string` parameter is an unmodified
-        // BORROW whose single reference belongs to the CALLER, and with the
-        // per-capture retain suppressed nobody minted the cell a reference to
-        // it. Three defects followed from that one missing reference:
-        //
-        //   - #9005: the first write released the CALLER's reference (a
-        //     double free at the caller's scope end). #9005's narrow fix then
-        //     skipped the release for EVERY write through such a cell.
-        //   - #9026: that skip leaks every displaced value — including the
-        //     cell's own +1s after the first write — so the leak grew with
-        //     the number of writes (8000 allocations for 200 calls of a loop
-        //     of 20 writes).
-        //   - #9025: an ESCAPING closure reads the cell after the call
-        //     returns. With no reference of its own, the cell's seed is a
-        //     pure borrow of an argument the caller has already freed (a
-        //     fresh temporary such as `Ident($"fr-{j}")`): a
-        //     heap-use-after-free.
-        //
-        // Minting the seed's reference answers all three: the cell owns
-        // exactly one reference to whatever it holds, so every write's
-        // release is sound (no skip, no per-write leak), and an escaping
-        // closure reads a value the cell keeps alive. The envdtor release
-        // stays suppressed (#2706 — the cell is shared, and no one env is its
-        // last holder), so the cell's FINAL value is leaked: one string per
-        // call, the bounded #2706 / #2718 trade, exactly as for a captured
-        // LOCAL, whose cell inherits the local's producer +1 the same way.
-        //
-        // NOT taken when this frame already owns a +1 of its own
-        // (isOwnedStringParamSlot — #2696's bind-time retain for a parameter
-        // THIS body assigns to): the cell inherits that one, as before. NOT
-        // taken when the cell is never written: then nothing releases a
-        // displaced value and the borrow is balanced as is (the reference
-        // would only leak).
-        //
-        // fix #9039 (§27.5 / §28.1 / §28.9, v0.359): the same missing
-        // reference for a captured non-nullable FUNCTION-typed parameter.
-        // §28.1 makes `owned` a compile error on a function type as well, so
-        // the parameter is a borrow of the CALLER's closure, #2706 suppresses
-        // the per-capture closure retain for a written, shared cell, and the
-        // cell's write path (lowerClosureLocalReassign /
-        // lowerCapturedClosureLocalReassign) releases the closure each write
-        // displaces. The first write therefore dropped the caller's reference,
-        // and the caller's own release of its argument aborted with
-        // `refcount over-release (closure)`. The cell mints a closure
-        // reference to its seed instead, under the same conditions, with
-        // isOwnedClosureParamSlot (retainAssignedClosureParams' bind-time +1,
-        // #4174) in place of the string's #2696 test. Armed on the DECLARED
-        // type: a bare `T` at a function type is written by a plain store
-        // (both closure write paths ask the unsubstituted expression type),
-        // so nothing would release a minted seed there.
-        const bool writtenSuppressedCell =
-            !alreadyBoxed && currentFn_ == boxCaptureLocalsFn_ &&
-            assignedCaptureVars_.count(static_cast<const void*>(sym)) &&
-            (mutatedSharedCaptureCell(static_cast<const void*>(sym),
-                                      ce.semaTy,
-                                      /*freshCellPerIteration=*/false) ||
-             capturedLocalReturnedByName(static_cast<const void*>(sym),
-                                         ce.semaTy));
-        // fix #9069 (§27.5 / §28.9, v0.359): the NULLABLE `string?` form is
-        // admitted here too. The cell's reference to its SEED is what makes the
-        // write's drop-on-overwrite release sound (the seed is the CALLER's
-        // borrow — §28.1 makes `owned` a compile error on a `string` — so
-        // without the minted reference the first write released the caller's
-        // value), and a `string?` is the same runtime-managed reference with a
-        // null state (§28.9).
-        if (writtenSuppressedCell && isStringTypeRef(ce.semaTy) &&
-            !isOwnedStringParamSlot(sym))
-            cellSeedRetainSlots_[slot] = CellSeedKind::String;
-        else if (protoUniformFn()) {
-            // §27.5 / §28.9 (v0.361): a function parameter is a borrow, so
-            // its cell takes its own reference where it is allocated, and the
-            // scope the parameter is declared in gives it back
-            // (protoAdoptFnCell; the owner scope is recorded below under the
-            // same condition).
-            if (!alreadyBoxed && protoFnType(ce.semaTy) &&
-                !protoOwnedFnDecls_.count(static_cast<const void*>(sym)) &&
-                !disposeStack_.empty() && !hasEnsuresClause(currentMethod_))
-                cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
-        } else if (writtenSuppressedCell && declSemaTy &&
-                   declSemaTy->kind == sema::TypeRef::Kind::Function &&
-                   !declSemaTy->nullable && !isOwnedClosureParamSlot(sym))
-            cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
-        // fix #9060 (§14.1 / §27.5 / §28.9, v0.359): a parameter declared by a
-        // bare type parameter at `string` is classified at `string` by #2689's
-        // per-capture retain, the envdtor release and the #9025 seed retain
-        // above (all on the SUBSTITUTED type), but its writes were plain
-        // stores: lowerStringLocalReassign asks the UNSUBSTITUTED expression
-        // type. So a write neither retained the value it stored nor released
-        // the one it displaced: a single env's envdtor released a borrowed
-        // value it never retained (`refcount over-release (string)`), an
-        // escaping reader read the caller's freed argument, and the seed's
-        // reference leaked (#9060).
-        //
-        // The cell owns a reference to its seed whenever a write can reach
-        // it: the per-capture retain when the content release is NOT
-        // suppressed, the seed retain above when it is. Mark the cell holder
-        // so the write path retains-new / releases-old for it — but only
-        // when every write runs inside a lambda body: the FRAME's own writes
-        // stay plain stores (the #4980 `T`-local retain policy), and one of
-        // them would store a value the cell does not own for a later lambda
-        // write to release. A function whose scan did not run arms nothing.
-        if (declSemaTy && !declSemaTy->nullable &&
-            isTypeParamBoundToString(declSemaTy) &&
-            isStringTypeRefNonNull(ce.semaTy)) {
-            if (alreadyBoxed) {
-                ce.typeParamStringCell = typeParamStringCellHolders_.count(slot);
-            } else if (currentFn_ == stringReleaseEligibleFn_) {
-                auto fit = frameAssignedTypeParamStringParams_.find(currentFn_);
-                const bool suppressed =
-                    mutatedSharedCaptureCell(static_cast<const void*>(sym),
-                                             ce.semaTy,
-                                             /*freshCellPerIteration=*/false) ||
-                    capturedLocalReturnedByName(static_cast<const void*>(sym),
-                                                ce.semaTy);
-                ce.typeParamStringCell =
-                    fit != frameAssignedTypeParamStringParams_.end() &&
-                    !fit->second.count(sym) &&
-                    (!suppressed || cellSeedRetainSlots_.count(slot));
-            }
-        }
-        // fix #9069 (§27.5 / §28.9, v0.359): the capture CELL of a `string` /
-        // `string?` PARAMETER owns a reference to its CONTENT — the per-capture
-        // retain this loop takes (or, when that retain is suppressed, the
-        // cell's own seed reference above). Recorded per SYMBOL so that a
-        // write into the cell can ask: the drop-on-overwrite release of such a
-        // write drops the cell's own reference, and the frame's own +1
-        // (isOwnedStringParamSlot) is not visible from a write inside a
-        // lambda body (that set is keyed by the FUNCTION that retained it).
-        if (!alreadyBoxed && isStringTypeRef(ce.semaTy))
-            cellOwnedContentParams_.insert(sym);
-        ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/false,
-                                   &wasGuardedParam);  // the shared cell pointer
-        // fix #9659 (§27.5 / §28.9, v0.360): a parameter of an INLINED
-        // constructor body bound inside a CALLER loop is a fresh variable for
-        // every construction — each pass of that loop re-executes the binding
-        // — but the guarded holder above is an entry-block alloca of the
-        // caller, null-initialised once per CALLER activation. Unless a
-        // reclamation route nulled it at the constructor body's end, the next
-        // construction found the previous construction's cell, its binding
-        // (redirected onto the cell below) overwrote the value a closure kept
-        // from the previous construction still read, and that closure read a
-        // released string (MEASURED: heap-use-after-free in `lam$2`). Null the
-        // holder at the binding itself, so every construction allocates its
-        // own cell at its first capture, seeded from the binding; the binding
-        // store stays on the pre-boxing alloca, which is the parameter's
-        // storage until that capture. A cell no route reclaims then leaks
-        // instead of being shared — the safe direction.
-        if (!alreadyBoxed && wasGuardedParam)
-            resetInlinedParamHolderAtBind(slot, newSlot, preCaptureUsers);
-        // fix #9004 (§27.5, v0.359): a capture site INSIDE A LOOP makes the
-        // accesses the enclosing body already emitted against the
-        // parameter's pre-boxing alloca run again on the next iteration,
-        // AFTER the cell exists — so they must address the cell (the
-        // parameter's ONE storage, §27.5) and not the pre-boxing alloca.
-        // `redirectSlotToCellHolder` redirects them to the cell holder's
-        // address, the same funnel the accesses emitted after the capture
-        // site use. It declines the shapes that do not apply (no enclosing
-        // loop, an async state machine, an already-boxed slot, the by-VALUE
-        // capture mode — where the cell is a per-pass snapshot seeded from the
-        // pre-boxing alloca and the alloca is that pass's storage).
-        if (!alreadyBoxed && wasGuardedParam)
-            redirectSlotToCellHolder(slot, newSlot, preCaptureUsers);
-        paramSlots_[sym] = newSlot;  // rebind to the ptr cell-holder
-        if (ce.typeParamStringCell && newSlot)  // fix #9060
-            typeParamStringCellHolders_.insert(newSlot);
-        // #9543 (§37.8, §27.5, v0.375): the cell of a captured inline array
-        // of strings holds its slots' references: the old holder's, or its
-        // own when that holder owned none (`ownStringSlotsOf`).
-        if (!rebindDisposalSlot(slot, newSlot) && !alreadyBoxed)
-            ownStringSlotsOf(sym, slot, /*bind=*/true);
-        // §30 / #1377: same smAllocaToField_ update as for local captures above
-        // — a captured param of an async method that is a suspend-local needs its
-        // cell holder tracked for correct spill/restore across await points.
-        if (newSlot != slot) {
-            auto smit = smAllocaToField_.find(slot);
-            if (smit != smAllocaToField_.end()) {
-                unsigned fieldIdx = smit->second;
-                smAllocaToField_.erase(smit);
-                smAllocaToField_[newSlot] = fieldIdx;
-            }
-        }
-        // fix #3466 (§27.5 / §30.1, v0.283): the move above only ever fires when
-        // the ORIGINAL slot already had a frame field, which for a PARAMETER it
-        // never does — a parameter's cross-suspension restore is the resume
-        // prologue's unconditional copy from its capture field into the
-        // PRE-BOXING alloca, and that copy knows nothing about the cell holder
-        // this capture just rebound paramSlots_ to. So the holder was a bare
-        // entry-block alloca of the resume fn, re-nulled on every activation:
-        // after a real suspension the body read back null — SIGSEGV on a read of
-        // the parameter after the `await`, and a silent leak at the scope-end
-        // cell free (which then freed null) where there was no such read.
-        // buildStateMachineFrame reserves a dedicated ptr field per captured
-        // parameter; wire the holder to it so the per-suspend spill/restore
-        // (emitAwaitSuspend, the yield handler — both iterate smAllocaToField_)
-        // carries it. Guarded on `!count(newSlot)` so a SECOND lambda capturing
-        // the same parameter (which reaches boxLocalSlot's already-boxed path
-        // with newSlot == slot) cannot re-key an existing mapping.
-        if (currentFn_ == smCellFrameFn_ &&
-            !smAllocaToField_.count(newSlot)) {
-            auto pcit = smParamCellField_.find(sym);
-            if (pcit != smParamCellField_.end())
-                smAllocaToField_[newSlot] = pcit->second;
-        }
+        ce.valTy = cell.valTy;
+        ce.envValue = cell.envValue;
+        ce.cellStrings = cellStringSlots(newSlot);
+        ce.semaTy = cell.semaTy;
+        ce.closureContent = cell.closureContent;
+        ce.typeParamStringCell = cell.typeParamStringCell;
+        // A parameter's value slot has no field: the resume prologue copies it from
+        // its capture field. The holder has one from the prologue on
+        // (publishCaptureCellFields, fix #3466).
         ce.sym = sym;
         ce.decl = nullptr;
         // #429: record freshly-boxed param cells that are eligible for free
@@ -2809,10 +3204,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // allocation(s)" — 16 B per call, the cell, allocated by the
         // null-guarded `calloc` in the method's own frame and freed by nobody.
         //
-        // THE EDGES. A method with an `ensures` clause is DECLINED: the clause
-        // reads the parameter after the body's disposals (§22.16), so the free
-        // cannot be placed in the body's root scope — the same decline the
-        // #7611 refcount route records (`hasEnsuresClause`). The #694/#3426
+        // THE EDGES. An `ensures` clause (§22.16) reads the parameter after the
+        // body's disposals, from the slot that the free gives the value back to
+        // (`keepForEnsures` in emitDisposals). A written `string` is not given
+        // back there, so its cell is DECLINED here where a clause is evaluated
+        // (only under --checked-contracts: `ensuresFn_`). A constructor body has
+        // no `currentMethod_`, which `hasEnsuresClause` reads as "it may have
+        // one". The #694/#3426
         // envdtor cell-free arms keep their own `loopStack_.empty()` proof (a
         // backward edge above the capture site means N envs share one cell, so
         // no single envdtor may free it) — this change touches the SCOPE-END
@@ -2820,7 +3218,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // parameter is declared in.
         const bool paramCellDeferredFree =
             wasGuardedParam && !loopStack_.empty() && !disposeStack_.empty() &&
-            !hasEnsuresClause(currentMethod_);
+            !(hasEnsuresClause(currentMethod_) && ensuresFn_ == currentFn_ &&
+              cellOwnedContentParams_.count(sym) &&
+              assignedCaptureVars_.count(static_cast<const void*>(sym)));
         if (!alreadyBoxed &&
             (!wasGuardedParam || loopStack_.empty() || paramCellDeferredFree) &&
             currentFn_ == cellFreeEligibleFn_ &&
@@ -2911,7 +3311,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // why that is a second, independent hazard (the return's silent
         // transfer and the envdtor's content release both claim the same
         // reference).
+        ce.cellOwnsContent = cellOwnsContentDecls_.count(sym) != 0;
         ce.suppressContentRcInEnvdtor =
+            ce.cellOwnsContent ||
             (protoUniformFn() && protoFnType(ce.semaTy)) ||  // #9543
             mutatedSharedCaptureCell(
                 static_cast<const void*>(sym), ce.semaTy,
@@ -2997,6 +3399,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             isSharedCellEnvdtorFreeOwner(static_cast<const void*>(sym), &lam)) {
             ce.freeCellInEnvdtor = true;
         }
+        if (ce.cellOwnsContent) ce.freeCellInEnvdtor = false;  // counted
         // fix #9533 (§27.5 / §28.9 / §28.11, v0.360): a captured
         // `DictionaryEntry<string,V>` PARAMETER takes a reference of its OWN on
         // the rebuilt Key its capture cell holds — #2689's captured-PARAMETER
@@ -3116,12 +3519,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         // `bz_cell_release(null)` is a no-op.
         //
         // The ABANDONED frame (a dropped task, an iterator disposed while
-        // suspended) does not drain the root scope, so its cell leaks — the
-        // safe direction, and the same shape a synchronous frame has. The
-        // iterator's abandonment snapshot DOES replay the `cellRelease`
-        // entry since fix #9822 (as an `IterCleanup::Kind::CellRelease` on
-        // the holder's frame field), so an iterator abandoned at a yield
-        // drops the frame's reference there; a dropped TASK still leaks.
+        // suspended) does not drain the root scope. An iterator's teardown gives
+        // the frame's reference back from the holder's field (fix #9822,
+        // FrameReferences::emitDropCells); a dropped TASK still leaks its cell.
         {
             const void* pkey = static_cast<const void*>(sym);
             // fix #9659 (§27.5 / §28.9, v0.360): the scope the parameter is
@@ -3137,7 +3537,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // constructor body's own scope end, the `cellRelease` arm nulls
             // the holder there and the next construction allocates its own.
             if (!alreadyBoxed && !disposeStack_.empty() &&
-                !hasEnsuresClause(currentMethod_))
+                !(hasEnsuresClause(currentMethod_) &&
+                  ensuresFn_ == currentFn_))
                 cellOwnerScope_[pkey] = {currentFn_,
                                          capturedParamDeclScopeDepthHere() - 1};
             std::size_t pOwnerIdx = 0;
@@ -3220,15 +3621,14 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // (the compiler's order — see the note above), so the
                     // frame's release belongs there too: it must not run
                     // before the clause's read of the parameter.
-                    ensuresCellReleases_.push_back({currentFn_, newSlot});
+                    registerCellRelease(0, newSlot, /*cellOwnsString=*/false,
+                                        /*afterEnsures=*/true);
                 } else {
                     // No epilogue (the default, unchecked-contracts mode): the
                     // clause is never evaluated, so the release goes in the
                     // body's ROOT scope — the scope the parameter is declared
                     // in, exactly as for a method with no `ensures` clause.
-                    Disposal dcr{newSlot, nullptr};
-                    dcr.cellRelease = true;
-                    disposeStack_[0].push_back(dcr);
+                    registerCellRelease(0, newSlot, /*cellOwnsString=*/false);
                 }
             }
             if (!pArmed && pInDeclaringFrame &&
@@ -3434,17 +3834,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     // holder's cell is followed by `bz_cell_born` — see
                     // `cellHolderAllocs_`.
                     markCellHolderBorn(newSlot);
-                    bool alreadyRegistered = false;
-                    for (const auto& existing : disposeStack_[pOwnerIdx])
-                        if (existing.slot == newSlot && existing.cellRelease) {
-                            alreadyRegistered = true;
-                            break;
-                        }
-                    if (!alreadyRegistered) {
-                        Disposal dcr{newSlot, nullptr};
-                        dcr.cellRelease = true;
-                        disposeStack_[pOwnerIdx].push_back(dcr);
-                    }
+                    registerCellRelease(pOwnerIdx, newSlot,
+                                        /*cellOwnsString=*/false);
                 }
             }
         }
@@ -3549,369 +3940,22 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         }
     }
     for (const auto& [decl, declSym] : capturedLocalDecls) {
-        llvm::AllocaInst* slot = locals_[decl];
-        bool alreadyBoxed = cellVars_.count(slot) != 0;
-        // fix #10160 (§8.6 / §28.9 / §27.5, v0.361): publish the "a store
-        // into this captured local releases the box it displaces" fact under
-        // the CAPTURE SYMBOL. The declaration-keyed set belongs to the
-        // ENCLOSING function's analysis; the capturing lambda's BODY is a
-        // separate function (with its own analysis, and its own re-scan of
-        // the capture-reclaim family), so a store from inside the body reads
-        // the symbol-keyed copy instead.
-        if (capturedBoxReassignLocals_.count(static_cast<const void*>(decl)))
-            capturedBoxReassignSyms_.insert(declSym);
-        CaptureEntry ce;
-        ce.valTy = alreadyBoxed ? cellVars_[slot]
-                                : slot->getAllocatedType();
-        llvm::AllocaInst* newSlot = nullptr;
-        // BUG-L2 / §27.5: for-var loop variables (decl is a ForStmt) use fresh
-        // boxing each iteration — the incBB updates the original slot so each
-        // new cell correctly captures the current iteration's value (§16.5 fresh
-        // binding). For all other captured locals, use guarded boxing that
-        // allocates the cell exactly once (on first capture) and reuses it on
-        // subsequent iterations, so the accumulated value is never overwritten by
-        // a re-initialisation from the (potentially stale) original slot.
-        bool isForVar = dynamic_cast<const ast::ForStmt*>(decl) != nullptr;
-        bool isPatternBinding =
+        const CapturedCell cell = captureLocal(decl, declSym, lam);
+        llvm::AllocaInst* const slot = cell.slot;
+        llvm::AllocaInst* const newSlot = cell.holder;
+        const bool alreadyBoxed = cell.alreadyBoxed;
+        const bool wasGuardedLocal = cell.guarded;
+        const bool forceFresh = cell.freshPerPass;
+        const bool declIsFn = cell.fnTyped;
+        const bool isInlineOwnedArray = cell.inlineOwnedArray;
+        const bool outVarRefMovedIntoCell = cell.outVarRefMoved;
+        const bool isForVar = dynamic_cast<const ast::ForStmt*>(decl) != nullptr;
+        const bool isPatternBinding =
             dynamic_cast<const ast::BindingPattern*>(decl) != nullptr;
-        // #806 / #782: a captured move-only OWNING inline-array
-        // ([N owned]T? / [N owned]T) is initialised field-by-field (a per-slot
-        // GEP store), so boxLocalSlot's whole-slot-store freshness heuristic does
-        // not fire and it would use GUARDED boxing — one cell allocated on the
-        // first pass and reused on every loop iteration. That is why an in-loop
-        // capture leaks today: the #782 element-dispose-through-cell + cell-free
-        // at the lambda scope is only sound for a FRESH per-iteration cell (a
-        // reused guarded cell would be disposed+freed on iteration 1 then
-        // dereferenced on iteration 2 → UAF), so the in-loop case is excluded
-        // (loopStack non-empty, see guardedOk below) and the elements never get
-        // disposed. Force FRESH boxing for an inline owned array captured inside a
-        // loop so each iteration owns its own cell — the element-dispose then
-        // fires per iteration with no cross-iteration corruption. The non-loop
-        // case keeps the proven guarded path (loopStack empty ⇒ allocated once),
-        // and non-array captured aggregates keep the guarded default entirely.
-        bool isInlineOwnedArray = false;
-        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(decl)) {
-            const sema::TypeRef* rt =
-                ld->type ? ctx_.resolvedType(*ld->type)
-                         : (ld->initializer ? ctx_.exprType(*ld->initializer)
-                                            : nullptr);
-            if (rt && rt->kind == sema::TypeRef::Kind::InlineArray &&
-                rt->arrayOwned)
-                isInlineOwnedArray = true;
-        }
-        bool forceFresh = isForVar ||
-                          (isInlineOwnedArray && !loopStack_.empty());
-        bool wasGuardedLocal = false;
-        // fix #8949 (§27.5 / §28.9, v0.359): a local declared OUTSIDE the
-        // innermost enclosing loop, captured by a NON-ESCAPING lambda inside
-        // it, is one variable across the iterations: tell boxLocalSlot so it
-        // does not mistake the loop's own reassignment of it for a per-pass
-        // re-initialisation (see the comment there). Limited to exactly the
-        // captures the deferred owner-scope free covers
-        // (`cellFreeEligible_`, not escaping), so every other capture keeps
-        // its boxing.
-        bool declaredOutsideLoop = false;
-        if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
-            !loopStack_.empty() && currentFn_ == cellFreeEligibleFn_ &&
-            !definitelyEscapingLambdas_.count(static_cast<const void*>(&lam)) &&
-            cellFreeEligible_.count(static_cast<const void*>(decl))) {
-            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
-            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
-            declaredOutsideLoop =
-                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
-                dd != declScopeDepth_.end() &&
-                dd->second <= loopStack_.back().scopeDepth;
-        }
-        // fix #9652 (§27.5, v0.360): a `var` this body declared OUTSIDE EVERY
-        // loop it is inside is ONE variable for the activation — the local twin
-        // of #9648's parameter — whatever the lambda's escape class. Read off
-        // the declaration's recorded scope depth against the OUTERMOST loop's
-        // (both of THIS body: `declScopeDepthFn_`), so a local an inlined body
-        // declares inside the caller's loop, and every local declared inside a
-        // loop body, keeps its per-pass binding.
-        bool localOutsideEveryLoop = false;
-        if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
-            !loopStack_.empty() && dynamic_cast<const ast::LocalDecl*>(decl) &&
-            !(declSym && declSym->isCatchBinding)) {
-            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
-            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
-            localOutsideEveryLoop =
-                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
-                dd != declScopeDepth_.end() &&
-                dd->second <= loopStack_.front().scopeDepth;
-        }
-        // fix #9737 (§22.4 / §27.5 / §28.9, v0.360): an inline `out var`
-        // recipient declared OUTSIDE every loop of this body is the same ONE
-        // variable as a `var` there (§22.4: "`out var name` declares a new
-        // variable inline"), so a capture inside a loop takes the declared
-        // twin's one-cell choice. `noteInlineOutVarSlot`'s fresh mark is right
-        // for one execution of the declaration; here the capture site runs once
-        // per PASS of a loop the declaration is outside of, and the fresh mode
-        // seeded each pass's new cell from the pre-boxing slot, which a write
-        // through the previous pass's cell (a closure's assignment, a re-passed
-        // `out g` / `ref g`) had left naming a released value. A
-        // state-machine body takes it too (fix #9742): both the holder and the
-        // pre-boxing slot are frame-backed there (mapSuspendLocalSlot), as for
-        // the declared twin —
-        // but only while no pre-capture access needs the redirect that body
-        // declines (fix-forward #9742,
-        // inlineOutSlotTouchedOnlyByItsDeclaration).
-        if (!forceFresh && !alreadyBoxed && !isPatternBinding &&
-            !localOutsideEveryLoop && !loopStack_.empty() &&
-            inlineOutVarSlots_.count(slot) &&
-            (!smStateStruct_ ||
-             inlineOutSlotTouchedOnlyByItsDeclaration(slot))) {
-            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
-            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
-            localOutsideEveryLoop =
-                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
-                dd != declScopeDepth_.end() &&
-                dd->second <= loopStack_.front().scopeDepth;
-        }
-        // fix #9004 (§27.5, v0.359): the slot's users as they stand BEFORE the
-        // capture's own instructions are emitted — the redirection below acts on
-        // exactly these, and the capture's own instructions (the allocation
-        // branch's seed load, the guard's holder load) are not pre-capture
-        // accesses of the local's value.
-        std::vector<llvm::User*> preCaptureUsers;
-        for (llvm::User* u : slot->users()) preCaptureUsers.push_back(u);
-        // A function-typed local: by its declared type, or (an untyped
-        // `var q := hn?.M`, §27.6 / §7.5) by the value it was declared with.
-        bool declIsFn =
-            protoOwnedFnDecls_.count(static_cast<const void*>(decl)) != 0;
-        if (protoUniformFn() && !declIsFn)
-            for (const sema::Symbol* s : capturedSyms)
-                if (auto* loc = dynamic_cast<const sema::LocalSymbol*>(s))
-                    if (loc->decl == decl) {
-                        declIsFn = protoFnType(loc->declType);
-                        break;
-                    }
-        bool outVarDeclaredOutsideCaptureLoop = false;
-        if (!loopStack_.empty()) {
-            auto ddf = declScopeDepthFn_.find(static_cast<const void*>(decl));
-            auto dd = declScopeDepth_.find(static_cast<const void*>(decl));
-            outVarDeclaredOutsideCaptureLoop =
-                ddf != declScopeDepthFn_.end() && ddf->second == currentFn_ &&
-                dd != declScopeDepth_.end() &&
-                dd->second <= loopStack_.back().scopeDepth;
-        }
-        FnCell fnCell = FnCell::No;
-        if (protoUniformFn() && !alreadyBoxed && declIsFn)
-            fnCell = fnCellKind(
-                static_cast<const void*>(decl),
-                fnCellOwnerScopeIdx(static_cast<const void*>(decl)));
-        // §22.4 / §27.5 / §28.9 (v0.361): an inline `out var` recipient
-        // captured inside a loop its introducing call is outside of (#9717).
-        // The call stores through the slot again on its next execution,
-        // dropping what the slot names, so the slot keeps its own reference
-        // and every pass's cell takes one of its own.
-        if (fnCell == FnCell::Inherits && outVarDeclaredOutsideCaptureLoop &&
-            !localOutsideEveryLoop && inlineOutVarSlots_.count(slot))
-            fnCell = FnCell::Seeded;
-        if (fnCell == FnCell::Seeded)
-            cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
-        ce.envValue = boxLocalSlot(slot, newSlot, /*forLoopVar=*/forceFresh,
-                                   &wasGuardedLocal, declaredOutsideLoop,
-                                   localOutsideEveryLoop, fnCell);
-        // fix #9691 (§22.3 / §27.5 / §28.9, v0.360): the first capture of an
-        // inline-`out` recipient of a `string` / function type MOVES the
-        // slot's reference into the fresh cell it just seeded: the env
-        // destructor gives the cell's content back, and the next execution of
-        // the introducing call releases whatever the pre-boxing slot still
-        // names (the callee's release-of-prior), so a slot left naming the
-        // value is a second owner — the string spelling released it twice.
-        // `inlineOutVarSlots_` carries the reasoning.
-        //
-        // fix #9717 (§27.5 / §28.9, v0.360): only when no loop lies between
-        // the recipient's declaration and this capture. Inside such a loop
-        // the fresh mode seeds a NEW cell from the pre-boxing slot on every
-        // pass of that loop, for the ONE variable the declaration bound, so a
-        // move on the first pass left the second pass's seed null (SEGV in
-        // the closure). There the slot keeps its reference, as a declared
-        // local's does in the same position: the env destructor's content
-        // release is deferred to the recipient's own scope (the #3752 route,
-        // which the recorded declaration depth now admits).
-        //
-        // #11050: a `string?` recipient released at its scope end moves too;
-        // its cell owns its content (nullableStringCellOwnedDecls_, below).
-        bool outVarRefMovedIntoCell = false;
-        const bool outVarStringOwned =
-            declSym && isStringTypeRef(declSym->declType) &&
-            (!declSym->declType->nullable ||
-             (currentFn_ == stringReleaseEligibleFn_ &&
-              stringReleaseEligible_.count(static_cast<const void*>(decl))));
-        if (!alreadyBoxed && !wasGuardedLocal &&
-            !outVarDeclaredOutsideCaptureLoop && inlineOutVarSlots_.count(slot) &&
-            declSym && declSym->declType &&
-            (declSym->declType->kind == sema::TypeRef::Kind::Function ||
-             outVarStringOwned) &&
-            slot->getAllocatedType()->isPointerTy()) {
-            builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()), slot);
-            outVarRefMovedIntoCell = true;
-        }
-        // A case-arm binding's source slot is written by pattern matching each
-        // time the arm is entered. Guarded boxing intentionally reuses one
-        // holder, so refresh its cell from the newly-bound slot on every arm
-        // entry; otherwise a case inside a loop would capture the first
-        // iteration's payload forever. The holder remains live until the arm's
-        // owner scope (or the escaping closure) releases it.
-        //
-        // fix #3503 (§31.2 / §27.5 / §28.9, v0.283): a CATCH-ARM binding is the
-        // same shape and was NOT covered — `arm.body` is an ordinary Stmt, so
-        // the `BindingPattern` test above cannot see it. Since fix #3521 the
-        // fact is read off the binding's own symbol (`isCatchBinding`, set by
-        // sema where it anchors the binding) rather than a lowering-time set.
-        // Measured on `ef339fa`, a `try/catch` inside a
-        // `while` whose arm captures the binding: heap-use-after-free in the
-        // closure on iteration 2, because the guarded cell still held iteration
-        // 1's exception object, which the arm's own disposal had already
-        // reclaimed. That is PRE-EXISTING and reproduces on a purely
-        // SYNCHRONOUS method; it becomes load-bearing here because the fix
-        // above makes the holder survive a resume, which would otherwise have
-        // turned the async spelling's SIGSEGV into exactly that use-after-free.
-        //
-        // Only the REFRESH is widened. The free-side admission (`guardedOk`
-        // below, which lets a case-arm binding's guarded cell be reclaimed at
-        // the arm scope even inside a loop) is deliberately NOT widened to catch
-        // arms: that is a release-direction change and needs its own evidence.
-        // The cost of leaving it is one leaked cell per method invocation, which
-        // is the behaviour every guarded in-loop capture already has (#3403).
-        //
-        // fix #9004 (§27.5, v0.359): a capture site INSIDE A LOOP makes the
-        // accesses the enclosing body already emitted against the local's
-        // pre-boxing alloca run again on the next iteration, AFTER the cell
-        // exists — so they must address the cell (the local's ONE storage,
-        // §27.5) and not the pre-boxing alloca. `redirectSlotToCellHolder`
-        // redirects them to the cell holder's address, the same funnel the
-        // accesses emitted after the capture site use.
-        //
-        // The REFRESH above and the REDIRECT are mutually exclusive: a
-        // case-arm / catch-arm binding's slot is re-initialised by the
-        // pattern matching on every arm entry and the refresh copies that
-        // fresh value into the cell — the redirect would instead send the
-        // arm's own re-initialising store into the cell and leave the refresh
-        // copying a stale slot into it (measured: the #3503 row
-        // `sync_reentered_catch_arm_refreshes_cell_spec_27_5_31_2` crashed
-        // under ASan).
-        //
-        // The REDIRECT applies to the GUARDED (by-CELL) capture only: in the
-        // FRESH (by-VALUE) mode the cell is a per-pass snapshot seeded from
-        // the pre-boxing alloca, so that alloca is the pass's storage and the
-        // redirection would make the seed read the cell it is about to
-        // replace.
-        bool refreshesGuardedCell =
-            (isPatternBinding || (declSym && declSym->isCatchBinding)) &&
-            wasGuardedLocal;
-        // fix #9702 (§23.3 / §27.5, v0.360): a setter's `value` is an
-        // inlined accessor's parameter filed under `locals_` — the parameter
-        // arm's #9659 reset above, for the same reason: every invocation
-        // inside a caller loop is a fresh variable and allocates its own
-        // cell. A no-op for every slot no inlined binding recorded.
-        if (!refreshesGuardedCell && !alreadyBoxed && wasGuardedLocal) {
-            resetInlinedParamHolderAtBind(slot, newSlot, preCaptureUsers);
-            redirectSlotToCellHolder(slot, newSlot, preCaptureUsers);
-        }
-        if (refreshesGuardedCell) {
-            llvm::Value* current = builder_.CreateLoad(ce.valTy, slot,
-                                                       "pattern.capture.value");
-            builder_.CreateStore(current, ce.envValue);
-        }
-        locals_[decl] = newSlot;  // rebind to the ptr cell-holder
-        // #9543: as for a captured parameter above.
-        if (!rebindDisposalSlot(slot, newSlot) && !alreadyBoxed)
-            ownStringSlotsOf(declSym, slot, /*bind=*/true);
-        // fix-forward #9717 (§22.4 / §28.9, v0.360): an inline-`out`
-        // recipient of the condition of a `while` whose body this is, whose
-        // reference the capture just moved into the pass's cell (#9691). The
-        // cell's env destructor, or its deferred content release, gives that
-        // pass's value back. The value the condition's FINAL evaluation
-        // stores, or the one a `break` before this site leaves, is never
-        // captured, and no other release is armed for a captured recipient
-        // (`outVarStringReleaseEligible` declines it). Give the slot's last
-        // value back once, at the end of the block around the loop, and null
-        // the slot. Registered after the rebinding above, which would
-        // otherwise move the entry onto the cell holder.
-        auto wcIt = whileCondOutVarEnclosingDepth_.find(slot);
-        if (outVarRefMovedIntoCell &&
-            wcIt != whileCondOutVarEnclosingDepth_.end() &&
-            !smStateStruct_ && wcIt->second > 0 &&
-            wcIt->second <= disposeStack_.size()) {
-            const bool isStr = outVarStringOwned;
-            whileCondMovedOutVars_[slot] = {newSlot, isStr};  // fix #9732
-            auto& owner = disposeStack_[wcIt->second - 1];
-            bool already = false;
-            for (const Disposal& d : owner)
-                if (d.slot == slot && d.nullSlotAfterRelease &&
-                    (isStr ? d.stringRelease : d.closureRelease)) {
-                    already = true;
-                    break;
-                }
-            if (!already) {
-                Disposal last{slot, nullptr};
-                if (isStr) last.stringRelease = true;
-                else last.closureRelease = true;
-                last.nullSlotAfterRelease = true;
-                owner.push_back(last);
-            }
-            // §28.9 (v0.361): the pass's cell is the pass's own. The frame's
-            // reference to it (the recipient's release, which the rebinding
-            // above moved onto the holder) is dropped at the end of the
-            // loop body, not at the end of the block around the loop.
-            if (protoUniformFn() && !isStr &&
-                wcIt->second < disposeStack_.size()) {
-                bool moved = false;
-                for (std::size_t si = 0; si < wcIt->second && !moved; ++si) {
-                    auto& sc = disposeStack_[si];
-                    for (auto di = sc.begin(); di != sc.end(); ++di)
-                        if (di->slot == newSlot && di->closureRelease) {
-                            Disposal passRelease = *di;
-                            sc.erase(di);
-                            disposeStack_[wcIt->second].push_back(passRelease);
-                            moved = true;
-                            break;
-                        }
-                }
-            }
-        }
-        // fix #3503 (§27.5 / §30.9 / §31.2 / §30.1, v0.283): a CATCH-ARM
-        // BINDING has no bodyLocals frame field for the move below to relocate —
-        // collectSuspendLocals never sees it, because lowerTry creates its slot
-        // directly. Its cross-suspension storage is the handler SPILL AREA
-        // instead: lowerTry registers the binding's own alloca in
-        // asyncHandlerSpillSlots_ when the arm contains an `await` (§31.1 — the
-        // borrow's lifetime is the whole arm body, which spans the suspend), and
-        // promoteDemotedSlotsToFrame moves it into the frame's calloc'd spill
-        // area. The cell HOLDER this capture just created was in NEITHER place:
-        // a bare entry-block alloca of the resume fn, whose `store ptr null`
-        // re-runs on every activation while the state dispatch jumps straight
-        // past the capture site — so a read of the binding after the in-arm
-        // `await` loaded null and dereferenced it (SIGSEGV @ 0, on every
-        // compiler back to before #3484; the #3484 fall-back deliberately
-        // declines this shape because the fall-back slot is the promoted binding
-        // alloca, which is erased during promotion).
-        //
-        // Give the holder the SAME home the binding itself has, rather than a
-        // fourth storage class: registration is keyed on the ORIGINAL slot's own
-        // membership, so this fires exactly where the existing authority already
-        // decided "this slot must survive a suspension and has no frame field".
-        // The spill area is calloc'd, so the holder starts null — the guard's
-        // first-pass state — and then PERSISTS, which is the repair.
-        if (newSlot != slot && smStateStruct_ && smSelf_ &&
-            std::find(asyncHandlerSpillSlots_.begin(),
-                      asyncHandlerSpillSlots_.end(),
-                      slot) != asyncHandlerSpillSlots_.end())
-            keepSlotInFrame(newSlot);
-        // §30 / #1377: when the enclosing function is an ASYNC STATE MACHINE and
-        // this captured local is a suspend-local (tracked in smAllocaToField_ for
-        // spill/restore across await yield points), update smAllocaToField_ to
-        // track the CELL HOLDER (newSlot) instead of the original slot.  The cell
-        // holder holds the cell_ptr (a heap pointer); after boxing, the yield
-        // spill must save cell_ptr and the post-await restore must reload it into
-        // newSlot so that body code (which reads box through newSlot) sees the
-        // correct cell.  Without this update, newSlot is uninitialized on the
-        // post-await resume path (the original slot's frame field restores Box*
-        // into the stale slot, but newSlot is never filled → null/garbage cell).
-        if (smAllocaToField_.count(slot)) mapSuspendLocalSlot(decl, newSlot);
+        CaptureEntry ce;
+        ce.valTy = cell.valTy;
+        ce.envValue = cell.envValue;
+        ce.cellStrings = cellStringSlots(newSlot);
         ce.sym = nullptr;
         ce.decl = decl;
         // #429: record freshly-boxed, non-for-var local cells that are
@@ -4530,7 +4574,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             !capturedStringReturnedEscaping(static_cast<const void*>(decl)) &&
             // fix #9772: and so does its written / state-machine twin, whose
             // cell owns the content (decided below, at the counted cell).
-            !capturedStringReturnedCellOwned(static_cast<const void*>(decl));
+            !capturedStringCellOwned(static_cast<const void*>(decl));
         const bool storedCapturerTakesRef =
             ce.closureContent && returnedLocalTransfers &&
             !capturedLocalKeptWithoutReference &&
@@ -4540,17 +4584,21 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             static_cast<const void*>(decl), ce.semaTy,
             /*freshCellPerIteration=*/forceFresh);
         // fix #9772 (§27.5, §28.9, v0.360): a cell-owned returned string
-        // (capturedStringReturnedCellOwned) never has an env release the
+        // (capturedStringCellOwned) never has an env release the
         // content: the cell does, with its last holder. Suppressed from the
         // first capture on, so no capture below takes a reference for an
         // env either.
         const bool cellOwnedReturnedString =
-            capturedStringReturnedCellOwned(static_cast<const void*>(decl));
+            capturedStringCellOwned(static_cast<const void*>(decl));
         ce.suppressContentRcInEnvdtor =
             (protoUniformFn() && declIsFn) ||
             ce.suppressedAsMutatedSharedLocal ||
             (returnedLocalTransfers && !storedCapturerTakesRef) ||
-            capturedLocalKeptWithoutReference || cellOwnedReturnedString;
+            capturedLocalKeptWithoutReference || cellOwnedReturnedString ||
+            // §29.7: the frame's teardown gives the content back
+            // (CellDrop::FreeString), a `finally` body it replays included.
+            (cellOwnsContentDecls_.count(static_cast<const void*>(decl)) &&
+             !refcountedCellDecls_.count(static_cast<const void*>(decl)));
         // fix #3752 (§28.2 / §27.5 / §28.9, v0.286): THE FIRST capture's
         // envdtor is the captured local's DEFERRED SCOPE-END RELEASE — and a
         // deferred release is only sound when the env dies at or AFTER the
@@ -4811,7 +4859,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
              // and mutatedSharedCaptureCell keeps each envdtor from releasing
              // the shared content, so the owner scope releases the final
              // value once. Non-escaping envs only (cellFreeEligible_). The
-             // non-null `string` twin keeps the #9380 residue.
+             // non-null `string` twin follows below.
              (contentIsString &&
               nullableStringCellOwnedDecls_.count(
                   static_cast<const void*>(decl)) &&
@@ -4819,6 +4867,39 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
               mutatedSharedCaptureCell(static_cast<const void*>(decl),
                                        ce.semaTy,
                                        /*freshCellPerIteration=*/false)) ||
+             // §27.5, §37.8 (v0.376): the non-null `string` twin, for a local
+             // whose one reference this frame holds an owner-scope release
+             // for since its declaration (#9696's pending entry). Whoever
+             // writes it, the frame, a lambda or a `ref` / `out` callee
+             // (§22.3), the cell holds one reference to its current string,
+             // and with the env destructors' release withheld
+             // (mutatedSharedCaptureCell) nobody gave the last value back:
+             // one string a life of the variable. The frame frees this cell,
+             // so the frame releases what the cell holds.
+             (contentIsString && isStringTypeRefNonNull(ce.semaTy) &&
+              assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
+              mutatedSharedCaptureCell(static_cast<const void*>(decl),
+                                       ce.semaTy,
+                                       /*freshCellPerIteration=*/false) &&
+              // An inline `out` variable holds the reference that its
+              // callee stored (§22.4), whatever the walk says of it; a
+              // local declared without an initializer owns what is stored
+              // into it later (#429), and the walk says nothing of it.
+              (inlineOutVarSlots_.count(slot) ||
+               [&] {
+                   // LOCALDECL-ONLY: a `const` local has an initializer and is no `ref` /
+                   // `out` argument (§21.1, v0.376).
+                   auto* bare = dynamic_cast<const ast::LocalDecl*>(decl);
+                   return bare && !bare->initializer;
+               }() ||
+               (declScopeDepth - 1 < disposeStack_.size() &&
+                llvm::any_of(disposeStack_[declScopeDepth - 1],
+                             [&](const Disposal& pending) {
+                                 return pending.capturedCellPending &&
+                                        pending.capturedCellContentString &&
+                                        pending.capturedCellFallbackSlot ==
+                                            slot;
+                             })))) ||
              (closureLocalCapturedCell_.count(static_cast<const void*>(decl)) &&
               assignedCaptureVars_.count(static_cast<const void*>(decl)) &&
               mutatedSharedCaptureCell(static_cast<const void*>(decl),
@@ -4856,6 +4937,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                     if (inlineOutVarSlots_.count(slot))
                         dcr.nullPreBoxedSlotAfterContentRelease = slot;
                     disposeStack_[ownerScopeIdx].push_back(dcr);
+                }
+                // §29.7: an abandoned enumeration owes the frame's release too.
+                if (auto fit = smAllocaToField_.find(newSlot);
+                    contentIsString && currentFn_ == smCellFrameFn_ &&
+                    fit != smAllocaToField_.end()) {
+                    frameRefs_.addCell(fit->second, CellDrop::FreeString);
+                    cellOwnsContentDecls_.insert(static_cast<const void*>(decl));
                 }
             }
         }
@@ -5461,6 +5549,11 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
         const bool inDeclaringFrame =
             isForVar ? cellOwnerScopeIndex(dkey, ownerIdx)
                      : declScopeDisposeIndex(dkey, ownerIdx);
+        // §37.8 (v0.375): a cell that owns its content is always counted, and a
+        // counted cell is freed by its last holder, never by one env, also when
+        // an inner lambda captures it onward.
+        if (capturedStringCellOwned(dkey) || refcountedCellDecls_.count(dkey))
+            ce.freeCellInEnvdtor = false;
         bool armed = refcountedCellDecls_.count(dkey) != 0;
         if (!armed && inDeclaringFrame && !cellRefcountDeclined_.count(dkey)) {
             // The #4509 classification, unchanged except that
@@ -5575,7 +5668,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 (!ce.suppressContentRcInEnvdtor ||
                  ce.suppressedAsMutatedSharedLocal ||
                  // fix #9772: suppressed because the cell owns it.
-                 capturedStringReturnedCellOwned(dkey)) &&
+                 capturedStringCellOwned(dkey)) &&
                 isStringTypeRefNonNull(ce.semaTy);
             // #9543 lane F (§27.5 / §28.9, stdlib §5 *Callback retention*,
             // v0.361): the CLOSURE twin of `lStringLocalCell`. A plain
@@ -5616,9 +5709,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             armed = !isInlineOwnedArray && lContentsGateOpen &&
                     !ce.freeCellInEnvdtor &&
                     currentFn_ == cellFreeEligibleFn_ &&
-                    declsCapturedByEscaping_.count(dkey) &&
+                    // A cell that owns its string needs its count also where
+                    // the escape walk did not decide about the lambda.
+                    (declsCapturedByEscaping_.count(dkey) ||
+                     capturedStringCellOwned(dkey)) &&
                     !cellFreeEligible_.count(dkey) &&
-                    (isForVar ||
+                    (isForVar || capturedStringCellOwned(dkey) ||
                      (!sharedCellEnvdtorFreeOwner_.count(dkey) &&
                       !(singleCaptureLocals_.count(dkey) &&
                         definitelyEscapingLambdas_.count(
@@ -5715,13 +5811,12 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 !isPatternBinding && !(declSym && declSym->isCatchBinding) &&
                 !ce.releaseBoxInEnvdtor &&
                 !ce.closureContent && isStringTypeRefNonNull(ce.semaTy) &&
-                !inlineOutVarSlots_.count(slot) &&
                 // fix #9772 (§27.5, §28.9, v0.360): a local returned by name
-                // whose returns mint (capturedStringReturnedCellOwned) - the
+                // whose returns mint (capturedStringCellOwned) - the
                 // written one, or any in a state-machine frame - is owned by
                 // its cell too, however many envs share it: each env and the
                 // frame hold the cell, and the content goes with the last.
-                (capturedStringReturnedCellOwned(dkey) ||
+                (capturedStringCellOwned(dkey) ||
                  (!ce.suppressContentRcInEnvdtor &&
                   assignedCaptureVars_.count(dkey) &&
                   !capturedLocalReturnedByName(dkey, ce.semaTy))) &&
@@ -5730,6 +5825,38 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             if (cellOwnsContentDecls_.count(dkey)) {
                 ce.cellOwnsContent = true;
                 ce.suppressContentRcInEnvdtor = true;
+                // §22.4, §37.8 (v0.376): the same rule for an inline `out`
+                // variable. Its own release is the callee's: the next run of
+                // the declaring call releases what it finds in the slot. So
+                // the slot gives its reference up where the cell takes it
+                // over, in the cells made so far and in every later one
+                // (emitCellSeedRetain), and nothing writes the cell's string
+                // back into the slot (syncCellToOrigSlot).
+                if (inlineOutVarSlots_.count(slot) && newSlot != slot &&
+                    cellSeedRetainSlots_
+                        .emplace(slot, CellSeedKind::TakenOver).second) {
+                    auto* nullp = llvm::ConstantPointerNull::get(ptrTy());
+                    if (auto made = cellHolderAllocs_.find(newSlot);
+                        made != cellHolderAllocs_.end())
+                        for (const llvm::WeakVH& vh : made->second) {
+                            auto* cellAt = llvm::dyn_cast_or_null<
+                                llvm::Instruction>(
+                                static_cast<llvm::Value*>(vh));
+                            if (!cellAt) continue;
+                            for (llvm::User* u : cellAt->users()) {
+                                auto* seed =
+                                    llvm::dyn_cast<llvm::StoreInst>(u);
+                                if (!seed ||
+                                    seed->getPointerOperand() != cellAt)
+                                    continue;
+                                llvm::IRBuilder<>(
+                                    seed->getParent(),
+                                    std::next(seed->getIterator()))
+                                    .CreateStore(nullp, slot);
+                                break;
+                            }
+                        }
+                }
             }
             // fix #8463 (§27.5 / §28.9, v0.359): mark the CELL HOLDER, so
             // `emitDisposals` SKIPS the scope-end free for this cell: its
@@ -5762,18 +5889,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // which clears a dead cell's tombstone at a recycled address —
                 // see `cellHolderAllocs_`.
                 markCellHolderBorn(newSlot);
-                bool alreadyRegistered = false;
-                for (const auto& existing : disposeStack_[ownerIdx])
-                    if (existing.slot == newSlot && existing.cellRelease) {
-                        alreadyRegistered = true;
-                        break;
-                    }
-                if (!alreadyRegistered) {
-                    Disposal dcr{newSlot, nullptr};
-                    dcr.cellRelease = true;
-                    dcr.cellReleaseString = ce.cellOwnsContent;
-                    disposeStack_[ownerIdx].push_back(dcr);
-                }
+                registerCellRelease(ownerIdx, newSlot, ce.cellOwnsContent);
             }
         }
         if (protoUniformFn() && declIsFn && newSlot &&
@@ -8011,6 +8127,9 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                 // are preconditions this classification excludes.
                 if (ce.protoFnCell)  // #9543: last holder drops content
                     emitCellReleaseClosure(cell);
+                else if (ce.retainCellInEnv && ce.cellStrings != 0)
+                    emitCellReleaseStrings(builder_, runtime_, cell,
+                                           ce.cellStrings);
                 else if (ce.retainCellInEnv)
                     builder_.CreateCall(
                         runtime_.declare(ce.cellOwnsContent ? "bz_cell_release_string"
@@ -19206,7 +19325,7 @@ llvm::Value* Emitter::buildRecordValue(
             boxCaptureLocalsFn_ = currentFn_;
             collectCapturedCellClosureLocals(cd->body);
             collectClosureReleaseEligible(cd->body);
-            collectBoxCaptureLocals(cd->body);
+            collectBoxCaptureLocals(cd->body, /*analysesStrings=*/false);
             collectDefinitelyEscapingLambdas(cd->body);
             // Must run AFTER collectClosureReleaseEligible (uses its result).
             collectCellFreeEligible(cd->body);
@@ -24687,8 +24806,20 @@ std::size_t Emitter::fnCellOwnerScopeIdx(const void* decl) const {
 
 void Emitter::syncCellToOrigSlot(llvm::AllocaInst* newSlot, llvm::Value* val) {
     auto it = cellVarSyncSlot_.find(newSlot);
-    if (it != cellVarSyncSlot_.end() && it->second)
-        builder_.CreateStore(val, it->second);
+    if (it == cellVarSyncSlot_.end() || !it->second) return;
+    // The cell took the slot's reference over (an inline `out` variable whose
+    // cell owns its string): the slot must not name the cell's string again.
+    if (auto seed = cellSeedRetainSlots_.find(it->second);
+        seed != cellSeedRetainSlots_.end() &&
+        seed->second == CellSeedKind::TakenOver)
+        return;
+    // §37.8 (v0.377): the slot releases its elements itself, so it takes a
+    // reference to each new one and gives the old ones back.
+    if (const sema::TypeRef* arrTy = releasedStringSlotsType(it->second)) {
+        retainStringSlots(val);
+        releaseStringSlotsAt(it->second, arrTy);
+    }
+    builder_.CreateStore(val, it->second);
 }
 
 llvm::Value* Emitter::coerceNumericToType(llvm::Value* v, llvm::Type* targetTy) {
