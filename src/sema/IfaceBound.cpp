@@ -20,14 +20,27 @@ std::unordered_map<const ast::Expr*, const TypeRef*>& ifaceBoundTable() {
     return table;
 }
 
+thread_local ReparsedBounds* currentReparse = nullptr;
+
 }  // namespace
 
 void setIfaceBound(const ast::Expr* callSite, const TypeRef* bound) {
     if (!callSite) return;
-    if (bound)
-        ifaceBoundTable()[callSite] = bound;
-    else
+    if (!bound) {
         ifaceBoundTable().erase(callSite);
+        return;
+    }
+    ifaceBoundTable()[callSite] = bound;
+    if (currentReparse) currentReparse->made_.push_back(callSite);
+}
+
+ReparsedBounds::ReparsedBounds() : outer_(currentReparse) {
+    currentReparse = this;
+}
+
+ReparsedBounds::~ReparsedBounds() {
+    for (const ast::Expr* e : made_) ifaceBoundTable().erase(e);
+    currentReparse = outer_;
 }
 
 const TypeRef* ifaceBound(const ast::Expr* callSite) {

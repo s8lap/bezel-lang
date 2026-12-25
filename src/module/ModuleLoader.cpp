@@ -17,6 +17,7 @@
 #include "module/ModuleMetadataBuilder.hpp"  // kMetadataSectionName
 #include "common/BuiltinRegistry.hpp"
 #include "parser/Parser.hpp"
+#include "sema/IfaceBound.hpp"
 #include "sema/ExprTypecheck.hpp"
 #include "sema/ImportedConstant.hpp"
 #include "sema/RefParamStoreSummary.hpp"  // fix-forward #9457: the narrow cross-module channel for the callee-side store discipline
@@ -2723,6 +2724,7 @@ static bool parseAndAttachCtorBody(
     sema::ConstructorSymbol* importedCs,
     const sema::TypeSymbol& importedType,
     sema::SemaContext& mainCtx) {
+    sema::ReparsedBounds bounds;
     // fix #2842 (§14.1/§2.5, v0.240): if any sibling method's signature names a
     // type the synthetic source does not declare, that method's stub is skipped
     // (so resolveTypes succeeds for the class). A ctor body that CALLED the
@@ -3079,6 +3081,7 @@ static bool parseAndAttachCtorBody(
     // it — if it were destroyed on function return they would dangle.
     importedCs->decl = parsedCd;
     mainCtx.ownImportedSource(std::move(source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     // Keep the fresh context + diagnostics alive (#2290 bug 1: the LocalSymbol
     // entries registered above point into freshCtx's arena). importedAuxiliary_
@@ -3134,6 +3137,7 @@ static bool parseAndAttachDtorBody(
     const std::string& dtorBodyText,
     sema::TypeSymbol& importedType,
     sema::SemaContext& mainCtx) {
+    sema::ReparsedBounds bounds;
     // fix #2842 (§14.1/§2.5, v0.240): mirror the ctor-body predicate (see the
     // identical comment at parseAndAttachCtorBody) — the dtor path is equally
     // TOLERANT of post-typecheck sema errors, so a dtor body that referenced a
@@ -3349,6 +3353,7 @@ static bool parseAndAttachDtorBody(
     // Keep the backing synthetic source string alive (string_view fields in the
     // re-parsed AST point into it) and the SourceFile itself.
     mainCtx.ownImportedSource(std::move(source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     // fix #2855: and the fresh context + diagnostics, which the four carries
     // above now point into. importedAuxiliary_ destroys in REVERSE insertion
@@ -3513,6 +3518,7 @@ static bool parseAndAttachBaseCtorArgs(
     const MetaTypeDecl& td,
     sema::TypeSymbol& importedType,
     sema::SemaContext& mainCtx) {
+    sema::ReparsedBounds bounds;
     if (td.baseCtorArgsText.empty()) return false;
     if (td.baseTypes.empty()) return false;
 
@@ -3721,6 +3727,7 @@ static bool parseAndAttachBaseCtorArgs(
     // so push the engine FIRST (destroyed last) and the context SECOND
     // (destroyed first) — context-then-engine, never dangling.
     mainCtx.ownImportedSource(std::move(source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     mainCtx.ownImportedAuxiliary(semaDiagPtr);
     mainCtx.ownImportedAuxiliary(freshCtxPtr);
@@ -4156,6 +4163,7 @@ static bool parseAndAttachMethodBody(
     bool nonGenericRecordFactoryPath,
     const std::string& moduleName,
     std::vector<DefaultChainEdge>& chainEdges) {
+    sema::ReparsedBounds bounds;
     // fix #4553 (§2.8.2 / §14.2, v0.306): decide whether the class header's
     // `where` clauses can be reproduced, and collect the exporting module's
     // sibling types they name so they can be registered below.
@@ -4894,6 +4902,7 @@ static bool parseAndAttachMethodBody(
     // reject (emitInlineGenericMethod).
     if (failClosed) mainCtx.markConstraintRouteBody(importedMs);
     mainCtx.ownImportedSource(std::move(source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     // Keep the fresh context + diagnostics alive. importedAuxiliary_ destroys in
     // REVERSE insertion order, and SemaContext holds a DiagnosticEngine&, so push
@@ -5036,6 +5045,7 @@ static bool parseAndAttachPropertyBody(
     sema::SemaContext& mainCtx,
     std::vector<std::pair<const ast::Expr*, sema::PropertySymbol*>>*
         pendingSiblingPropertyReads = nullptr) {
+    sema::ReparsedBounds bounds;
     std::string source = buildSyntheticPropertySource(td, target);
 
     DiagnosticEngine freshDiag;
@@ -5237,6 +5247,7 @@ static bool parseAndAttachPropertyBody(
     // copied TypeRefs.
     importedPs->decl = parsedPd;
     mainCtx.ownImportedSource(std::move(source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     // Keep the fresh context + diagnostics alive.
     mainCtx.ownImportedAuxiliary(semaDiag);
@@ -5325,6 +5336,7 @@ static bool parseAndAttachExtensionPropertyBody(
     const MetaMember& target,
     sema::PropertySymbol* importedPs,
     sema::SemaContext& mainCtx) {
+    sema::ReparsedBounds bounds;
     // (1) Build synthetic source.
     std::string src = "module _3362_reparsed_extension_property_;\n";
     if (owningTd) {
@@ -5515,6 +5527,7 @@ static bool parseAndAttachExtensionPropertyBody(
     //     own the copied TypeRefs.
     importedPs->decl = freshPd;
     mainCtx.ownImportedSource(std::move(src));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     mainCtx.ownImportedAuxiliary(semaDiag);
     mainCtx.ownImportedAuxiliary(freshCtxPtr);
@@ -6148,6 +6161,7 @@ static bool parseAndAttachFieldInit(
     const sema::TypeSymbol& importedType,
     sema::SemaContext& mainCtx,
     bool isStatic) {
+    sema::ReparsedBounds bounds;
     std::string source = buildSyntheticFieldInitSource(td, moduleName);
 
     auto reject = [&](const char* reason) {
@@ -6284,6 +6298,7 @@ static bool parseAndAttachFieldInit(
         mainCtx.setImportedInstanceFieldInitExpr(importedMember, freshInitExpr);
     }
     mainCtx.ownImportedSource(std::move(rec.source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     mainCtx.ownImportedAuxiliary(rec.diag);
     mainCtx.ownImportedAuxiliary(rec.ctx);
@@ -6474,6 +6489,7 @@ static bool parseAndAttachPosParamDefault(
     const MetaMember& target,
     const sema::TypeSymbol& importedType,
     sema::SemaContext& mainCtx) {
+    sema::ReparsedBounds bounds;
     // The imported parameter must be the class's own positional field.
     sema::FieldSymbol* fs = nullptr;
     for (sema::Symbol* m : importedType.members) {
@@ -6541,6 +6557,7 @@ static bool parseAndAttachPosParamDefault(
     importedParam->defaultValue =
         std::unique_ptr<ast::Expr>(parsedFd->initializer.release());
     mainCtx.ownImportedSource(std::move(rec.source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     mainCtx.ownImportedAuxiliary(rec.diag);
     mainCtx.ownImportedAuxiliary(rec.ctx);
@@ -6654,6 +6671,7 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
                                      const std::string& moduleName,
                                      sema::TypeSymbol& importedType,
                                      sema::SemaContext& mainCtx) {
+    sema::ReparsedBounds bounds;
     if (td.ownInvariantText.empty()) return false;
 
     // fix #4599 residual 1: the first CLASS entry of `importedType.baseTypes`
@@ -6851,6 +6869,7 @@ static bool parseAndAttachInvariants(const MetaTypeDecl& td,
 
     importedType.importedInvariantExprs = std::move(exprs);
     mainCtx.ownImportedSource(std::move(source));
+    bounds.keep();
     mainCtx.ownImportedAst(std::move(sf));
     mainCtx.ownImportedAuxiliary(semaDiag);
     mainCtx.ownImportedAuxiliary(freshCtxPtr);

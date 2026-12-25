@@ -37,6 +37,7 @@
 #define BEZEL_SEMA_IFACE_BOUND_HPP
 
 #include <unordered_map>
+#include <vector>
 
 namespace bezel {
 
@@ -79,8 +80,29 @@ const TypeRef* builtinMemberOwner(const ast::Expr& callee,
 // would be read as a live binding — a dangling `TypeRef*`, not merely a stale
 // value. The driver's per-compilation reset (`refstore::reset()`,
 // `scopedreq::reset()`) is where this belongs, and the shipping compiler and
-// the AOT oracle each compile one program per process.
+// the AOT oracle each compile one program per process. Within one compilation
+// the copies of an imported body that are not taken are freed too, so the visit
+// of a call clears the entries of the call and of its callee before it types
+// them.
 void clearIfaceBounds();
+
+// The entries that the importer makes while it types one re-parsed body. A copy
+// that is not taken is freed, and a later node, also one that no visit reaches
+// (the `.` twin of a `?.` call), can get its address: the destructor drops
+// the entries unless `keep` was called.
+class ReparsedBounds {
+public:
+    ReparsedBounds();
+    ~ReparsedBounds();
+    ReparsedBounds(const ReparsedBounds&) = delete;
+    ReparsedBounds& operator=(const ReparsedBounds&) = delete;
+    void keep() { made_.clear(); }
+
+private:
+    friend void setIfaceBound(const ast::Expr* callSite, const TypeRef* bound);
+    std::vector<const ast::Expr*> made_;
+    ReparsedBounds* outer_;
+};
 
 }  // namespace sema
 }  // namespace bezel

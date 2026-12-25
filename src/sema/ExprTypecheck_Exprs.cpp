@@ -18188,6 +18188,11 @@ void ExprTC::visitChildren(const ast::Expr& e) {
         // is stashed for.
         const ast::CallExpr* savedCallExpr = currentCallExpr_;
         currentCallExpr_ = ce;
+        // The table of IfaceBound.hpp is keyed by address, and an earlier call
+        // of this compilation may have had this one: the re-parsed copy of an
+        // imported body that was not taken is freed.
+        setIfaceBound(ce, nullptr);
+        setIfaceBound(ce->callee.get(), nullptr);
         // fix #3797 (§27.3 / §27.4, v0.286): for an immediately-invoked
         // lambda (`(lambda(params) => body)(args)`), the call's argument
         // types ARE the target-type context §27.4 names ("when the lambda's

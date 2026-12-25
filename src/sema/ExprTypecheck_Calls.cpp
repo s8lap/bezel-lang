@@ -34717,6 +34717,9 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
                         currentCallExpr_ = savedCallExpr;
                     }
                     typeCall(*synth);
+                    // The twin is freed with this checker, before codegen.
+                    sema::setIfaceBound(synth.get(), nullptr);
+                    sema::setIfaceBound(dottedPtr, nullptr);
                     TypeRef* twinTy = ctx_.exprType(*synth);
                     mutCe.args = std::move(synth->args);
                     const bool clean =
@@ -67617,6 +67620,12 @@ bool ExprTC::resolveNullCondChainCall(const ast::CallExpr& ce) {
         ctx_.setBuiltinCallBinding(&ce, *bnd);
     if (const auto* extBnd = ctx_.exprExtBinding(*dotPtr))
         ctx_.setExprExtBinding(ma, *extBnd);
+    // §14.2: also the bound that the member was read at. The twin's own entries
+    // go: the twin is freed with this checker, before codegen.
+    sema::setIfaceBound(&ce, sema::ifaceBound(synth.get()));
+    sema::setIfaceBound(ma, sema::ifaceBound(dotPtr));
+    sema::setIfaceBound(synth.get(), nullptr);
+    sema::setIfaceBound(dotPtr, nullptr);
     if (Symbol* callSym = ctx_.exprSymbol(*synth))
         ctx_.setExprSymbol(&ce, callSym);
     mutCe.args = std::move(synth->args);

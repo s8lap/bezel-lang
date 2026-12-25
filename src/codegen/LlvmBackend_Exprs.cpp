@@ -14,6 +14,7 @@
 #include "codegen/LlvmBackend_NullCondMRef.hpp"  // fix #10431: the ONE `?.` §27.6 method-reference receiver gate (formation + producer admission)
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
+#include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
 #include "sema/WithFamily.hpp"  // fix #11173: builtinRecordComponents — §9.1/§31.4/stdlib §4.8 the built-in records' DECLARED components
 #include "sema/SubstArgs.hpp"  // fix #9916
@@ -15706,6 +15707,8 @@ llvm::Value* Emitter::lowerNullCondChain(const ast::Expr& e) {
         // arguments in parameter order against swapped slots.
         if (const auto* bnd = ctx_.builtinCallBinding(*call))
             ctx_.setBuiltinCallBinding(synth.get(), *bnd);
+        // §14.2: and the bound that sema read the member at.
+        sema::setIfaceBound(synth.get(), sema::ifaceBound(call));
         auto& mutCall = const_cast<ast::CallExpr&>(*call);
         synth->args = std::move(mutCall.args);
         inner = lowerExpr(*synth);
