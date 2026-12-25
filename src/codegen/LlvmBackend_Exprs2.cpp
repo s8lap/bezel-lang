@@ -18306,139 +18306,35 @@ void Emitter::takeOwningReturnReferences(const ast::Expr* src, llvm::Value* v) {
     emitRecordStringFieldRetains_impl(copy, ctx_.exprType(*src));
 }
 
-llvm::Value* Emitter::buildRecordValue(
+// fix #8080 (§9.8 / §9.2 / §22.8 / §23.1, v0.377): the ONE list of a
+// record's MEMBER INITIALIZERS -- the normal construction's preamble loop,
+// extracted so that the synthesized `Deserialize`'s storage-level
+// construction runs THE SAME code (§9.8 step 2: "A record that declares no
+// explicit constructor is constructed directly from the read components at
+// the storage level -- the same constructor-bypassing construction that
+// `with` (§9.5) and `default(T)` (§17.11) already perform"), and no second
+// list of initializers exists.
+//
+// `skipMembers` names the members whose value the construction supplies from
+// ELSEWHERE -- the members read from the wire, and the `serialized skip`
+// components, which bind their `default(T)` (§9.8 step 2). Those members'
+// initializers do not run: their declared default is not what the
+// construction puts in their slot. A null `skipMembers` runs EVERY member's
+// initializer (the normal construction's own rule: the initializers run in
+// declaration order and the constructor body assigns over them).
+//
+// The `this(...)`-chain gate (`skipPreambleFieldInit`) stays with the CALLER
+// (§22.8's once-only rule: "Field initializers run exactly once per
+// instance construction"), so a chained constructor's target runs them
+// exactly once -- as before this extraction.
+void Emitter::emitRecordMemberInitializers(
         const sema::TypeSymbol* t,
-        const std::vector<ast::CallArgument>& args,
-        const std::unordered_map<std::string_view, llvm::Type*>& argSubst,
-        const std::unordered_map<std::string_view, const sema::TypeRef*>&
-            argSemaTy) {
-    llvm::StructType* st = recordStruct(t);
-    llvm::Value* slot = entryAlloca(st);
-    // §9.1 / §9.2: storage = positional/body FieldSymbols + body
-    // auto-properties (PropertySymbol), in declaration order.
-    std::vector<const sema::Symbol*> fields;
-    collectRecordStorage(t, fields);
-
-    // fix #2464 (§9.1, v0.235): `collectRecordStorage`/`t->members` order a
-    // record's BODY members ahead of its POSITIONAL fields regardless of
-    // source declaration order — SymbolCollection.cpp's collectTypeDecl
-    // always walks td.members (the body) before appending td.positionalFields
-    // — a storage detail §32.13 clause 2 leaves implementation-defined for an
-    // ordinary (non-C-compatible) record: "Field reordering and packing
-    // optimizations are forbidden for classified records; all other records
-    // keep unspecified layout." The §9.1 auto-generated PRIMARY constructor's
-    // parameters are "the positional fields, in declaration order" — never
-    // the body storage — so `args[i]` must map to the i-th POSITIONAL field
-    // specifically, never to `fields[i]` by raw storage index.
-    //
-    // The positional subset is computed inside the fast-path gate below, as
-    // the TRAILING `args.size()` entries of `fields` — NOT via
-    // FieldSymbol::posParam. posParam is a real `ast::Param*`, populated by
-    // SymbolCollection.cpp only for a LOCALLY-declared record; ModuleLoader.cpp
-    // never sets it for an IMPORTED field (there is no wire-level "is this
-    // field positional" tag on MetaMember — only the whole-type
-    // MetaTypeDecl::hasPositionalFields boolean). Filtering on posParam alone
-    // would leave every imported record's positional set EMPTY, breaking
-    // cross-module positional-record construction entirely. Instead this
-    // relies on a structural invariant that holds on BOTH sides: every
-    // positional field is always exported (an auto-generated PUBLIC
-    // read-only property, §9.1) and — because both
-    // ModuleMetadataBuilder.cpp's export loop and ModuleLoader.cpp's
-    // reconstruction loop are single linear passes over `t.members` that only
-    // ever SKIP non-exported entries, never reorder — the positional fields
-    // stay a single CONTIGUOUS block at the tail of `fields`/`t->members`,
-    // in their own declared order, on the importer's reconstruction exactly
-    // as on the exporter's own compilation. The §9.1 auto-generated primary
-    // constructor's arity always equals the record's TRUE positional-field
-    // count (sema rejects a mismatched call before codegen ever runs), so
-    // whenever this gate is reached (an implicit-primary-ctor call, so
-    // `args.size()` IS that arity), the trailing `args.size()`-length slice
-    // of `fields` is exactly the positional fields, in their declared order.
-    // The `args.size() <= fields.size()` bound below is a defensive guard
-    // against iterator underflow on a malformed call sema should already
-    // have rejected before codegen — not a claim that inequality is a
-    // legitimate case.
-    //
-    // fix #4019 (§22.8 "Field initializers run exactly once per instance
-    // construction", v0.294): resolve the constructor this call will use
-    // BEFORE running the preamble's field-init loop below, so the loop can
-    // be skipped for a `this(...)`-chaining constructor. §22.8's sequence
-    // makes step 2 (field initializers) run ONLY at the end of a
-    // `this(...)` chain — "A constructor that chains via `this(...)` skips
-    // steps 0 and 2" — precisely because running it at every link would
-    // "run every field initializer twice under `this(...)` chaining —
-    // repeating allocations and initializer side effects, assigning
-    // `readonly` fields twice". `emitChainCall` (invoked below, in the
-    // explicit-constructor branch, per fix #4013) already routes the chain
-    // TARGET through the shared `emitConstructorBody`/`inlineCtorBody`
-    // machinery, whose existing `!isThis` gate runs `emitOwnFieldInit`
-    // exactly once at the bottom of the chain — the SAME once-only
-    // authority the class side already relies on (CLAUDE.md §6: reuse the
-    // existing authority rather than adding a second rule). Computed once,
-    // here, and reused by the explicit-constructor branch below instead of
-    // a second `ctorForArgs` call.
-    sema::ConstructorSymbol* explicitCs = ctorForArgs(t, args);
-    bool skipPreambleFieldInit = false;
-    // fix #4022 (§22.8 / §12.8 / §22.7, v0.294): an IMPORTED record whose
-    // explicit ctor body could not be re-parsed (parseAndAttachCtorBody's
-    // `methodSignatureIsStubSafe` declined — typically because the body names
-    // a sibling class that the synthetic source never declared, e.g. a
-    // `this(new Sibling(args))` chain over an imported-only sibling) leaves
-    // the reconstructed `importedCs->decl` nullptr. The exported library's
-    // `bz$<T>$ctor/<cs>` function in ctorFns_ still does §22.8 steps 0+1+2
-    // correctly — the EXPORTER had the AST and ran the same once-only
-    // authority (the `!isThis` gate in emitConstructorBody) — so we just CALL
-    // it from the explicit-ctor branch below. The PREAMBLE's field-init loop
-    // then has nothing to do and would otherwise double-run the body-side
-    // initializers that the compiled function also runs at the chain bottom,
-    // so flip `skipPreambleFieldInit` to true.
-    const bool explicitCsIsImportedRecordNoBody =
-        explicitCs && !explicitCs->decl && ctx_.isImported(t);
-    if (explicitCs) {
-        // This read is AST-gated, so it answers "not chaining" for every
-        // IMPORTED record: `ConstructorSymbol::decl` is nullptr across a
-        // module boundary (the #3152/#3911 seam — the SAME nullptr the #3671
-        // comment further down documents for an imported body member). Both
-        // #4013 and #4019 are therefore fixed on the LOCAL axis only; the
-        // imported twin is filed as #4022 and wants a wire-format channel for
-        // the chain bit (the `dtorBodyText` precedent, cf. #3916) rather than
-        // a deeper AST read.
-        // SEAM-DEBT: #4022 nullptr for an imported record, so this answers
-        // "not chaining" across a module boundary.
-        if (auto* explicitCd = dynamic_cast<const ast::ConstructorDecl*>(
-                explicitCs->decl)) {
-            bool peekIsThis = false;
-            if (!explicitCd->body.empty() &&
-                chainCallOf(*explicitCd->body[0], peekIsThis) && peekIsThis) {
-                skipPreambleFieldInit = true;
-            }
-        } else if (explicitCsIsImportedRecordNoBody) {
-            // fix #4022 (companion of the above SEAM-DEBT): an imported
-            // record ctor whose body is gone does its step 0/1/2 in the
-            // compiled `bz$<T>$ctor/<cs>` function — see the comment block
-            // introducing `explicitCsIsImportedRecordNoBody` above.
-            skipPreambleFieldInit = true;
-        }
-    }
-
-    // §9.2 body record (or a combined-form record's non-positional storage):
-    // zero the whole struct, then run every body-declared field/auto-property
-    // initializer. Hoisted ahead of the positional fast path below (fix
-    // #2464, was previously only reached when falling through to the
-    // explicit-constructor path) — a combined-form record's positional fast
-    // path fills only the POSITIONAL slots, so any body storage must already
-    // be zeroed/defaulted first. A positional field's `m->decl` is the owning
-    // TypeDecl (never a FieldDecl/PropertyDecl), so this loop naturally skips
-    // positional fields — they have no separate initializer to run.
-    //
-    // The zero-fill always runs (the struct's §7.9 default watermark must be
-    // established regardless of which constructor arm follows); the
-    // initializer loop itself is skipped when `skipPreambleFieldInit` is set
-    // (fix #4019 above) — the `this(...)` chain target reached below runs it
-    // instead, exactly once.
-    builder_.CreateStore(llvm::ConstantAggregateZero::get(st), slot);
-    if (!skipPreambleFieldInit) {
+        llvm::StructType* st,
+        llvm::Value* slot,
+        const std::vector<const sema::Symbol*>& fields,
+        const std::unordered_set<const sema::Symbol*>* skipMembers) {
     for (const sema::Symbol* m : fields) {
+        if (skipMembers && skipMembers->count(m)) continue;
         const ast::Expr* init = nullptr;
         if (auto* fd = dynamic_cast<const ast::FieldDecl*>(m->decl))
             init = fd->initializer.get();
@@ -18727,6 +18623,144 @@ llvm::Value* Emitter::buildRecordValue(
             }
         }
     }
+}
+
+llvm::Value* Emitter::buildRecordValue(
+        const sema::TypeSymbol* t,
+        const std::vector<ast::CallArgument>& args,
+        const std::unordered_map<std::string_view, llvm::Type*>& argSubst,
+        const std::unordered_map<std::string_view, const sema::TypeRef*>&
+            argSemaTy) {
+    llvm::StructType* st = recordStruct(t);
+    llvm::Value* slot = entryAlloca(st);
+    // §9.1 / §9.2: storage = positional/body FieldSymbols + body
+    // auto-properties (PropertySymbol), in declaration order.
+    std::vector<const sema::Symbol*> fields;
+    collectRecordStorage(t, fields);
+
+    // fix #2464 (§9.1, v0.235): `collectRecordStorage`/`t->members` order a
+    // record's BODY members ahead of its POSITIONAL fields regardless of
+    // source declaration order — SymbolCollection.cpp's collectTypeDecl
+    // always walks td.members (the body) before appending td.positionalFields
+    // — a storage detail §32.13 clause 2 leaves implementation-defined for an
+    // ordinary (non-C-compatible) record: "Field reordering and packing
+    // optimizations are forbidden for classified records; all other records
+    // keep unspecified layout." The §9.1 auto-generated PRIMARY constructor's
+    // parameters are "the positional fields, in declaration order" — never
+    // the body storage — so `args[i]` must map to the i-th POSITIONAL field
+    // specifically, never to `fields[i]` by raw storage index.
+    //
+    // The positional subset is computed inside the fast-path gate below, as
+    // the TRAILING `args.size()` entries of `fields` — NOT via
+    // FieldSymbol::posParam. posParam is a real `ast::Param*`, populated by
+    // SymbolCollection.cpp only for a LOCALLY-declared record; ModuleLoader.cpp
+    // never sets it for an IMPORTED field (there is no wire-level "is this
+    // field positional" tag on MetaMember — only the whole-type
+    // MetaTypeDecl::hasPositionalFields boolean). Filtering on posParam alone
+    // would leave every imported record's positional set EMPTY, breaking
+    // cross-module positional-record construction entirely. Instead this
+    // relies on a structural invariant that holds on BOTH sides: every
+    // positional field is always exported (an auto-generated PUBLIC
+    // read-only property, §9.1) and — because both
+    // ModuleMetadataBuilder.cpp's export loop and ModuleLoader.cpp's
+    // reconstruction loop are single linear passes over `t.members` that only
+    // ever SKIP non-exported entries, never reorder — the positional fields
+    // stay a single CONTIGUOUS block at the tail of `fields`/`t->members`,
+    // in their own declared order, on the importer's reconstruction exactly
+    // as on the exporter's own compilation. The §9.1 auto-generated primary
+    // constructor's arity always equals the record's TRUE positional-field
+    // count (sema rejects a mismatched call before codegen ever runs), so
+    // whenever this gate is reached (an implicit-primary-ctor call, so
+    // `args.size()` IS that arity), the trailing `args.size()`-length slice
+    // of `fields` is exactly the positional fields, in their declared order.
+    // The `args.size() <= fields.size()` bound below is a defensive guard
+    // against iterator underflow on a malformed call sema should already
+    // have rejected before codegen — not a claim that inequality is a
+    // legitimate case.
+    //
+    // fix #4019 (§22.8 "Field initializers run exactly once per instance
+    // construction", v0.294): resolve the constructor this call will use
+    // BEFORE running the preamble's field-init loop below, so the loop can
+    // be skipped for a `this(...)`-chaining constructor. §22.8's sequence
+    // makes step 2 (field initializers) run ONLY at the end of a
+    // `this(...)` chain — "A constructor that chains via `this(...)` skips
+    // steps 0 and 2" — precisely because running it at every link would
+    // "run every field initializer twice under `this(...)` chaining —
+    // repeating allocations and initializer side effects, assigning
+    // `readonly` fields twice". `emitChainCall` (invoked below, in the
+    // explicit-constructor branch, per fix #4013) already routes the chain
+    // TARGET through the shared `emitConstructorBody`/`inlineCtorBody`
+    // machinery, whose existing `!isThis` gate runs `emitOwnFieldInit`
+    // exactly once at the bottom of the chain — the SAME once-only
+    // authority the class side already relies on (CLAUDE.md §6: reuse the
+    // existing authority rather than adding a second rule). Computed once,
+    // here, and reused by the explicit-constructor branch below instead of
+    // a second `ctorForArgs` call.
+    sema::ConstructorSymbol* explicitCs = ctorForArgs(t, args);
+    bool skipPreambleFieldInit = false;
+    // fix #4022 (§22.8 / §12.8 / §22.7, v0.294): an IMPORTED record whose
+    // explicit ctor body could not be re-parsed (parseAndAttachCtorBody's
+    // `methodSignatureIsStubSafe` declined — typically because the body names
+    // a sibling class that the synthetic source never declared, e.g. a
+    // `this(new Sibling(args))` chain over an imported-only sibling) leaves
+    // the reconstructed `importedCs->decl` nullptr. The exported library's
+    // `bz$<T>$ctor/<cs>` function in ctorFns_ still does §22.8 steps 0+1+2
+    // correctly — the EXPORTER had the AST and ran the same once-only
+    // authority (the `!isThis` gate in emitConstructorBody) — so we just CALL
+    // it from the explicit-ctor branch below. The PREAMBLE's field-init loop
+    // then has nothing to do and would otherwise double-run the body-side
+    // initializers that the compiled function also runs at the chain bottom,
+    // so flip `skipPreambleFieldInit` to true.
+    const bool explicitCsIsImportedRecordNoBody =
+        explicitCs && !explicitCs->decl && ctx_.isImported(t);
+    if (explicitCs) {
+        // This read is AST-gated, so it answers "not chaining" for every
+        // IMPORTED record: `ConstructorSymbol::decl` is nullptr across a
+        // module boundary (the #3152/#3911 seam — the SAME nullptr the #3671
+        // comment further down documents for an imported body member). Both
+        // #4013 and #4019 are therefore fixed on the LOCAL axis only; the
+        // imported twin is filed as #4022 and wants a wire-format channel for
+        // the chain bit (the `dtorBodyText` precedent, cf. #3916) rather than
+        // a deeper AST read.
+        // SEAM-DEBT: #4022 nullptr for an imported record, so this answers
+        // "not chaining" across a module boundary.
+        if (auto* explicitCd = dynamic_cast<const ast::ConstructorDecl*>(
+                explicitCs->decl)) {
+            bool peekIsThis = false;
+            if (!explicitCd->body.empty() &&
+                chainCallOf(*explicitCd->body[0], peekIsThis) && peekIsThis) {
+                skipPreambleFieldInit = true;
+            }
+        } else if (explicitCsIsImportedRecordNoBody) {
+            // fix #4022 (companion of the above SEAM-DEBT): an imported
+            // record ctor whose body is gone does its step 0/1/2 in the
+            // compiled `bz$<T>$ctor/<cs>` function — see the comment block
+            // introducing `explicitCsIsImportedRecordNoBody` above.
+            skipPreambleFieldInit = true;
+        }
+    }
+
+    // §9.2 body record (or a combined-form record's non-positional storage):
+    // zero the whole struct, then run every body-declared field/auto-property
+    // initializer. Hoisted ahead of the positional fast path below (fix
+    // #2464, was previously only reached when falling through to the
+    // explicit-constructor path) — a combined-form record's positional fast
+    // path fills only the POSITIONAL slots, so any body storage must already
+    // be zeroed/defaulted first. A positional field's `m->decl` is the owning
+    // TypeDecl (never a FieldDecl/PropertyDecl), so this loop naturally skips
+    // positional fields — they have no separate initializer to run.
+    //
+    // The zero-fill always runs (the struct's §7.9 default watermark must be
+    // established regardless of which constructor arm follows); the
+    // initializer loop itself is skipped when `skipPreambleFieldInit` is set
+    // (fix #4019 above) — the `this(...)` chain target reached below runs it
+    // instead, exactly once.
+    builder_.CreateStore(llvm::ConstantAggregateZero::get(st), slot);
+    if (!skipPreambleFieldInit) {
+        // fix #8080 (§9.8 / §22.8, v0.377): the member initializers -- the
+        // ONE list of them, shared with the synthesized `Deserialize`'s
+        // storage-level construction (emitRecordMemberInitializers).
+        emitRecordMemberInitializers(t, st, slot, fields, nullptr);
     }  // fix #4019: end of `if (!skipPreambleFieldInit)`
 
     // §9.1 positional record: a bare positional argument list whose count

@@ -1078,6 +1078,13 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         const sema::TypeRef* ty;
         bool isSkip = false;
         bool isOptional = false; // `serialized optional`: missing → default(T)
+        // fix #8080 (§9.8 step 2, v0.377): a `serialized skip` component --
+        // "the components bound are the record's components -- the serialized
+        // components together with every `serialized skip` component, which
+        // binds its `default(T)`". It is off the wire (isSkip) and it binds a
+        // value of its own (bindsDefault), so its member initializer does NOT
+        // run in the storage-level construction.
+        bool bindsDefault = false;
         // fix #8080 (§9.8 step 2, v0.377): a RECORD COMPONENT — the
         // members §9.8 step 2 binds ("the record's components -- the
         // serialized components together with every `serialized skip`
@@ -1117,6 +1124,7 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         comp.declName   = std::string(sym->name);
         comp.isSkip     = !isComponent || clause.skip;
         comp.isOptional = isComponent && clause.optional;
+        comp.bindsDefault = clause.skip;
         // fix #8080 (§9.8 step 2, v0.377): the RECORD COMPONENT
         // predicate — the members §9.8 step 2 binds, and the set sema's
         // constructor-selection check (TypeResolution_Checks.cpp) matches a
@@ -1530,15 +1538,30 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         builder_.SetInsertPoint(okBB);
     }
 
-    // fix #2398 / §9.8 / §28.3/§28.9: pop the component-disposal scope
-    // pushed above (guarding already-populated string/nested-record slots
-    // against a later throw during the field loop / the missing-required-
-    // component check just above). Every required component is now
-    // confirmed present and construction is about to begin, consuming each
-    // slot's value into the constructed record — nothing in this scope
-    // should be disposed on this (normal) path, so pop it WITHOUT invoking
-    // its disposals (mirrors #2378's emitClassDeserialize pop).
-    disposeStack_.pop_back();
+    // fix #2398 / §9.8 / §36.1/§37.8: the component-disposal scope pushed
+    // above (guarding already-populated string/nested-record slots against a
+    // later throw during the field loop / the missing-required-component
+    // check just above) is NOT popped here any more: the construction below
+    // CONSUMES each slot's value into the constructed record, and until it
+    // does, a throw inside the construction must still release what the wire
+    // already delivered (§36.1/§37.8: "Exceptions therefore do not produce
+    // leaks").
+    //
+    // fix #8080 (§9.8 step 2 / §36.1/§37.8, v0.377): the storage-level
+    // construction runs the record's MEMBER INITIALIZERS, and an initializer
+    // may throw — so the scope stays open across it, and the values already
+    // read from the wire are released on that edge exactly as on every other
+    // (§9.8's own edge: the missing-component throw, a sibling's read throw).
+    //
+    // The scope is popped WITHOUT invoking its disposals on the normal path
+    // (mirrors #2378's emitClassDeserialize pop) — by then each slot's value
+    // is owned by the constructed record.
+    bool componentScopeClosed = false;
+    auto closeComponentScope = [&]() {
+        if (componentScopeClosed) return;
+        disposeStack_.pop_back();
+        componentScopeClosed = true;
+    };
 
     // fix #5149 (§9.8 step 2, v0.309, #4775 Q2): the record constructor-
     // selection rule has THREE branches, not two:
@@ -1608,32 +1631,23 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
             // constructor body does not itself assign keeps its own
             // declared default, exactly as `new`/`with` construction would
             // leave it.
-            for (const sema::Symbol* sm : storage) {
-                const ast::Expr* init = nullptr;
-                if (auto* fd = dynamic_cast<const ast::FieldDecl*>(sm->decl))
-                    init = fd->initializer.get();
-                else if (auto* pd =
-                             dynamic_cast<const ast::PropertyDecl*>(sm->decl))
-                    init = pd->autoInitializer.get();
-                if (!init) continue;
-                auto fit = fieldIndex_.find(sm);
-                if (fit == fieldIndex_.end()) continue;
-                llvm::Value* v = lowerExpr(*init);
-                if (!v) continue;
-                const sema::TypeRef* fty = recordMemberType(sm);
-                if (isNullableValueTy(fty)) {
-                    auto* expectedSt = nullableValueStructTy(fty);
-                    if (v->getType() != expectedSt) {
-                        if (v->getType()->isPointerTy() &&
-                            llvm::isa<llvm::ConstantPointerNull>(v))
-                            v = nullableValueNull(fty);
-                        else if (v->getType() == expectedSt->getElementType(1))
-                            v = wrapNullableValue(fty, v);
-                    }
-                }
-                builder_.CreateStore(
-                    v, builder_.CreateStructGEP(st, resultSlot, fit->second));
-            }
+            //
+            // fix #8080 (§9.8 step 2 / §22.8, v0.377): the ONE list of them
+            // -- emitRecordMemberInitializers, the normal construction's own
+            // preamble loop, shared with the storage-level construction below
+            // so that the two paths cannot drift apart. Every member's
+            // initializer runs here (a null skip set): the constructor's own
+            // assignments come after, exactly as in a normal construction
+            // (§22.8's sequence: the initializers, then the constructor body).
+            emitRecordMemberInitializers(ts, st, resultSlot, storage, nullptr);
+            // §22.8: an initializer may throw (§36.1's exception-path
+            // discharge). The check is HERE, right after the initializers and
+            // before the constructor's own body runs -- the order a normal
+            // construction has (§22.8's sequence: the initializers, then the
+            // constructor body) -- so the exception is raised where it was
+            // raised, and the component-disposal scope (still open) releases
+            // the values the wire already delivered (§36.1/§37.8).
+            emitPendingCheck();
 
             // Build the argument list IN CONSTRUCTOR PARAMETER ORDER, each
             // pulled from its component's deserialized slot (or default(T)
@@ -1662,6 +1676,12 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
                 args.push_back(fv);
             }
             if (ok && args.size() == ctorIt->second->arg_size()) {
+                // The constructor takes the wire's values into the record's own
+                // storage, so the component-disposal scope closes HERE: a
+                // constructor that throws must not release values the record
+                // now owns (§36.1/§37.8 — the record's own disposal covers
+                // them, as it does for a normal construction).
+                closeComponentScope();
                 builder_.CreateCall(ctorIt->second, args);
                 // §28: a record constructor may throw (e.g. a validating
                 // constructor, §9.2's `Width > 0 and Height > 0` example).
@@ -1697,6 +1717,53 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
         //     records with no explicit constructor (§9.8 v0.182: "A record
         //     that declares no explicit constructor is constructed
         //     directly from the read components at the storage level").
+        //
+        // fix #8080 (§9.8 step 2 / §9.2 / §22.8, v0.377): the storage-level
+        // construction runs the record's MEMBER INITIALIZERS -- the same
+        // code a normal construction runs (emitRecordMemberInitializers, the
+        // ONE list of them) -- for every member the construction does not
+        // supply a value for.
+        //
+        //   * a member READ FROM THE WIRE carries the wire's value: its
+        //     initializer does not run (the wire's value IS the member's
+        //     value, and running the initializer would allocate a value the
+        //     construction then discards);
+        //   * a `serialized skip` component carries its `default(T)` (§9.8
+        //     step 2, quoted: "the components bound are the record's
+        //     components -- the serialized components together with every
+        //     `serialized skip` component, which binds its `default(T)`"),
+        //     so its initializer does not run either;
+        //   * every OTHER member -- an EXPLICIT field, and a COMBINED
+        //     record's body members (§9.3: "The auto-generated primary
+        //     assigns the positional storage only", so a body member is
+        //     bound by no constructor) -- takes its own DECLARED DEFAULT,
+        //     the value its initializer describes (§9.2's parameterless
+        //     form: "The initializers run in declaration order and the
+        //     result is the value they describe").
+        //
+        // The initializers run BEFORE the wire's values are moved into the
+        // record (§22.8's construction order), and the two sets of members
+        // are disjoint, so no value is written twice.
+        std::unordered_set<const sema::Symbol*> suppliedMembers;
+        for (unsigned ci = 0; ci < components.size() && ci < storage.size();
+             ++ci) {
+            if (!components[ci].isSkip) {
+                // read from the wire
+                suppliedMembers.insert(storage[ci]);
+            } else if (components[ci].bindsDefault) {
+                // a `serialized skip` component: its `default(T)`
+                suppliedMembers.insert(storage[ci]);
+            }
+        }
+        emitRecordMemberInitializers(ts, st, resultSlot, storage,
+                                     &suppliedMembers);
+        // §22.8 / §36.1: an initializer may throw. The check is HERE, before
+        // the wire's values are moved into the record -- so the values the
+        // wire already delivered are released by the component-disposal scope
+        // (still open) on that edge, exactly as on every other throw edge of
+        // this construction (§9.8's own edges: the missing-component throw, a
+        // sibling's read throw).
+        emitPendingCheck();
         result = builder_.CreateLoad(st, resultSlot, "deser.rec");
         for (unsigned ci = 0; ci < components.size(); ++ci) {
             if (components[ci].isSkip) continue;
@@ -1705,7 +1772,12 @@ llvm::Value* Emitter::emitRecordDeserialize(const TypeSymbol* ts,
             llvm::Value* fv = builder_.CreateLoad(st->getElementType(ci), slots[ci]);
             result = builder_.CreateInsertValue(result, fv, {ci});
         }
+        // The wire's values are now owned by the constructed record.
+        closeComponentScope();
     }
+    // The scope is closed on every path: the constructor branch closes it
+    // before the call, the storage-level branch after the values are consumed.
+    closeComponentScope();
 
     return result;
 }

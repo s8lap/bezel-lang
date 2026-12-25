@@ -25274,6 +25274,22 @@ private:
     void nullOwningLiteralConsumedSlots(
         const ast::CollectionLiteralExpr* cl);
 
+    // fix #8080 (§9.8 / §9.2 / §22.8 / §23.1, v0.377): the ONE list of a
+    // record's MEMBER INITIALIZERS — the normal construction's preamble loop,
+    // shared with the synthesized `Deserialize`'s storage-level construction
+    // so that the two run THE SAME code and no second list of initializers
+    // exists. `slot` is the record's struct slot; `skipMembers` names the
+    // members whose value the construction supplies from ELSEWHERE (the
+    // members read from the wire, and the `serialized skip` components, which
+    // bind their `default(T)` per §9.8 step 2) — their initializers do not
+    // run. A null `skipMembers` runs every member's initializer.
+    void emitRecordMemberInitializers(
+        const sema::TypeSymbol* t,
+        llvm::StructType* st,
+        llvm::Value* slot,
+        const std::vector<const sema::Symbol*>& fields,
+        const std::unordered_set<const sema::Symbol*>* skipMembers);
+
     // CG29 (§9): build a record value from positional arguments — used by
     // `new Record(a, b, …)` (the spec construction form, §9.5). Positional
     // arguments map to the record's fields in declaration order; the value is
