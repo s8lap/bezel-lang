@@ -1248,9 +1248,13 @@ struct EnumConstantSymbol : MemberSymbol {
     // the symbol is reconstructed from dependency metadata (which carries the
     // value, issue #328 FINDING [1]) and has no AST TypeDecl, so codegen reads
     // this field instead of re-deriving from the (absent) AST. For a LOCAL enum
-    // codegen still derives values from the AST in computeEnumValues(); this
-    // field is the cross-module carrier. Defaults to 0 when not set.
+    // the expression pass stores the evaluated initializer here
+    // (ExprTC::computeEnumValues, fix #11351). A `ulong` value above
+    // `long.MaxValue` is its bit pattern.
     std::int64_t value = 0;
+    // `value` is the declared value (§10.2). False for a LOCAL constant before
+    // the expression pass, and for one whose initializer was refused.
+    bool valueKnown = false;
     // fix #3140 (§9.8, family F4 of umbrella #3152): the constant's
     // `serialized "<name>"` RENAME, or empty when it carries no clause — in
     // which case §9.8's wire name is the declared name. Unlike `value` above

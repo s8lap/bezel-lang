@@ -5378,6 +5378,56 @@ private:
                                                          int depth);
     // The `const` that `e` names, or another symbol or null.
     Symbol* constSymbolOf(const ast::Expr& e);
+    // An operand of a constant integer operation: constIntValueTC, or the code
+    // point of a `char` constant (§5.1 converts it before the operation).
+    std::optional<__int128> constIntOperandTC(const ast::Expr& e, int depth = 0);
+
+    // fix #11351 (§10.2, §10.3, §17.14, v0.377): the values of enum constants.
+    // An explicit value is a constant expression like the initializer of a
+    // class `const`, so the evaluator above gives it its value: the node is
+    // visited first, which types every operand, checks §13.1 and reports a
+    // fault. The value is stored on the EnumConstantSymbol, where every reader
+    // finds it. A constant is evaluated on demand, because a value may name a
+    // `const` whose initializer names a constant of an enum declared further
+    // down; one that depends on itself has no value and is refused.
+    struct EnumEvaluation {
+        std::vector<EnumConstantSymbol*> constants;  // in declaration order
+        std::vector<const ast::Expr*> initializers;  // null: previous plus 1
+        std::vector<bool> started;
+    };
+    std::unordered_map<const TypeSymbol*, EnumEvaluation> enumEvaluations_;
+    // The constant whose explicit value is being visited, else null.
+    const EnumConstantSymbol* enumValueOf_ = nullptr;
+    // >0 during any such evaluation, the initializers it reaches included.
+    int enumEvaluationDepth_ = 0;
+    EnumEvaluation& enumEvaluationOf(const TypeSymbol& type);
+    // The enum `type`, or the enums nested in `type`. A module's types come
+    // before every body, a local type at its declaration.
+    void computeEnumValues(TypeSymbol& type);
+    void evaluateEnumConstant(const TypeSymbol& type, EnumEvaluation& all,
+                              std::size_t index);
+    std::optional<ImportedConstant> enumInitializerValue(const ast::Expr& e);
+    // The value of an enum constant, local or imported; nullopt when it has
+    // none.
+    std::optional<ImportedConstant> enumConstantValueTC(
+        const EnumConstantSymbol& constant);
+    // §10.2, "Sibling constants": the type and the order rule of a reference to
+    // a constant of the enum whose value initializer is being visited. False
+    // when `constant` is not one.
+    bool typeSiblingConstant(const ast::Expr& e,
+                             const EnumConstantSymbol& constant);
+    // The visit of a class `const` (visitMember), made once. An enum value that
+    // names the constant makes it earlier than the declaration's turn.
+    void visitConstMember(const ast::ConstDecl& cd);
+    void visitConstMemberNamedByEnumValue(const ConstMemberSymbol& constant);
+    // §2.7, *Through nesting*: what a bare name in the enum value being visited
+    // denotes on a type enclosing the enum: a nested type (the enum itself
+    // included, §10.2's `E.A`), or a `const` of a non-generic type.
+    Symbol* nameEnclosingEnumValueTC(std::string_view name);
+    std::unordered_set<const ast::ConstDecl*> visitedConstMembers_;
+    // Runs `f` with the lookup state of a declaration in the body of `type`.
+    template <class F>
+    void inTypeBody(TypeSymbol* type, F&& f);
     // The AST initializer of a SAME-MODULE const symbol (a local `const` or a
     // class `ConstDecl`); null for an imported const, which has no AST and is
     // read off its ConstMemberSymbol or its metadata text instead (fix #3230).

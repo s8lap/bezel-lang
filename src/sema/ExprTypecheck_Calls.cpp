@@ -64051,6 +64051,7 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
         // the explicit `: Type` annotation when present; when the const
         // has no annotation, fall back to the value expression's exprType
         // (which sema has already set via visitMember → visitExpr).
+        visitConstMemberNamedByEnumValue(*cs);
         auto* cd = dynamic_cast<const ast::ConstDecl*>(cs->decl);
         if (cd) {
             if (cd->type) {
@@ -64080,7 +64081,10 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
             tr->nullable = false;
             ctx_.setExprType(&ma, tr);
         }
-    } else if (dynamic_cast<EnumConstantSymbol*>(member) && targetType) {
+    } else if (auto* ec = dynamic_cast<EnumConstantSymbol*>(member);
+               ec && typeSiblingConstant(ma, *ec)) {
+        // §10.2: `E.A` in a value initializer of `E` is an integer.
+    } else if (ec && targetType) {
         // §10: an enum-constant access `E.Green` has the enum type, so a
         // local inferred from it (`var e := E.Green`) and a `case`
         // scrutinee both carry the enum type.

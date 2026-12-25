@@ -12,10 +12,11 @@
 //   * §19.6/§10.2's exhaustiveness and duplicate-arm analysis, which counts
 //     coverage by *value* (two same-valued constants denote one value).
 //
-// The values are re-derived here rather than read off EnumConstantSymbol::value
-// because that field is populated only for an IMPORTED enum (it is the
-// cross-module carrier, Symbol.hpp); a LOCAL enum's values live in its AST and
-// follow §10.2's explicit-value + auto-increment-continuation rule.
+// EnumConstantSymbol::value holds the value of an imported constant, and of a
+// local one once the expression pass has evaluated it. A rule that runs before
+// that pass gets the values re-derived from the AST (§10.2: explicit value,
+// else the previous one plus 1), and `complete` tells whether all of them were
+// decided.
 
 #include <optional>
 #include <string_view>
@@ -49,18 +50,28 @@ struct EnumDeclaredValues {
     bool empty() const { return constants.empty(); }
 };
 
-// §10.2: the declared constants of `e` with their underlying values. A LOCAL
-// enum is read from its AST (explicit `:= N` initializers, folded through
-// `foldIntConst` with sibling-constant resolution, bare or as `E.A` (fix #5402),
-// and auto-increment continuation from the previous value); an IMPORTED enum has no AST TypeDecl,
+// §10.2: the declared constants of `e` with their underlying values. Those that
+// the expression pass evaluated (EnumConstantSymbol::valueKnown, fix #11351) are
+// read from the symbols. Before that pass a LOCAL enum is read from its AST
+// (explicit `:= N` initializers, folded through `foldIntConst` with
+// sibling-constant resolution, bare or as `E.A` (fix #5402), and auto-increment
+// continuation from the previous value); an IMPORTED enum has no AST TypeDecl,
 // so its reconstructed EnumConstantSymbol::value carries the answer.
 inline EnumDeclaredValues enumDeclaredValues(const TypeSymbol& e) {
     EnumDeclaredValues out;
     if (auto* td = dynamic_cast<const ast::TypeDecl*>(e.decl)) {
+        std::vector<const EnumConstantSymbol*> symbols;
+        for (const Symbol* m : e.members)
+            if (auto* ec = dynamic_cast<const EnumConstantSymbol*>(m))
+                symbols.push_back(ec);
         long long running = 0;
-        for (const auto& ec : td->enumConstants) {
+        for (std::size_t i = 0; i < td->enumConstants.size(); ++i) {
+            const auto& ec = td->enumConstants[i];
             long long val = running;
-            if (ec.value) {
+            if (i < symbols.size() && symbols[i]->name == ec.name &&
+                symbols[i]->valueKnown) {
+                val = symbols[i]->value;
+            } else if (ec.value) {
                 auto resolve = [&](std::string_view name, int)
                         -> std::optional<long long> {
                     for (const auto& c : out.constants)

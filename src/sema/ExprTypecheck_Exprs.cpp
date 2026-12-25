@@ -7036,11 +7036,14 @@ void ExprTC::visitExpr(const ast::Expr& e) {
             // GATED on `inEnumScrutineeCaseArms_` so it applies ONLY inside such
             // a case's arms — NOT in an enum-constant initializer like
             // `C := A + 100`, where a bare sibling `A` is its integer value for
-            // arithmetic (typing it as the enum there breaks the fold). The
+            // arithmetic (typeSiblingConstant). The
             // qualified `Color.Green` form gets its type via MemberAccess.
             // // per §10.6
-            if (inEnumScrutineeCaseArms_) {
-                if (auto* ec = dynamic_cast<EnumConstantSymbol*>(sym)) {
+            if (auto* ec = dynamic_cast<EnumConstantSymbol*>(sym);
+                ec && typeSiblingConstant(e, *ec)) {
+                // §10.2: typed as its underlying value.
+            } else if (inEnumScrutineeCaseArms_) {
+                if (ec) {
                     if (ec->parent) {
                         auto* et = ctx_.makeTypeRef();
                         et->kind = TypeRef::Kind::Named;
@@ -7485,6 +7488,7 @@ void ExprTC::visitExpr(const ast::Expr& e) {
                 // annotation when present, else the initializer's own exprType
                 // (already set by visitMember → visitExpr) for an inferred
                 // `const K := 7;`.
+                visitConstMemberNamedByEnumValue(*cms);
                 if (auto* cd = dynamic_cast<const ast::ConstDecl*>(cms->decl)) {
                     if (cd->type) {
                         if (auto* rt = ctx_.resolvedType(*cd->type))
@@ -13527,6 +13531,22 @@ bool ExprTC::reportNoImplicitConversionBetweenOperands(
                     return adopt(rightExpr, rt, lt);
                 return adoptionOutOfRange(leftExpr, rt);
             }
+        }
+        // §6.2 between two constants: the literal is tried first, then the
+        // other one (`A + -1` over a `uint` constant A is an `int`). Scoped to
+        // an enum value, which codegen reads as a number and never lowers.
+        if (enumValueOf_ && isTrueIntegerType(lt->primitive) &&
+            isTrueIntegerType(rt->primitive)) {
+            const bool literalLeft = isLiteralDerivedExpr(leftExpr);
+            const ast::Expr* literal = literalLeft ? leftExpr : rightExpr;
+            const ast::Expr* other = literalLeft ? rightExpr : leftExpr;
+            const TypeRef* literalType = literalLeft ? lt : rt;
+            const TypeRef* otherType = literalLeft ? rt : lt;
+            if (isLiteralDerivedExpr(literal) &&
+                adoptionOutOfRange(literal, otherType, /*report=*/false) &&
+                constIntValueTC(*other) &&
+                !adoptionOutOfRange(other, literalType, /*report=*/false))
+                return adopt(other, otherType, literalType);
         }
         if (isLiteralDerivedExpr(leftExpr) &&
             isTrueIntegerType(rt->primitive))

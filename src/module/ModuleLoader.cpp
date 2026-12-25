@@ -1298,7 +1298,10 @@ struct Loader {
                 // arms to the real value instead of 0. The builder
                 // records the value the defining module itself uses
                 // (sema::enumDeclaredValues).
-                if (mm.hasEnumValue) e->value = mm.enumValue;
+                if (mm.hasEnumValue) {
+                    e->value = mm.enumValue;
+                    e->valueKnown = true;
+                }
                 // fix #3140 (§9.8, family F4 of umbrella #3152): the §9.8 wire
                 // NAME. The VALUE above has crossed since #328, but the wire
                 // name had no channel at all, so `emitEnumSerialize` read it

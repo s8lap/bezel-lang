@@ -406,6 +406,11 @@ void ExprTC::run(const ast::SourceFile& src) {
             }
         }
     }
+    // fix #11351 (§10.2): the bodies read the values of enum constants.
+    if (ctx_.module())
+        for (Symbol* child : ctx_.module()->children)
+            if (auto* type = dynamic_cast<TypeSymbol*>(child))
+                if (!type->isLocalType) computeEnumValues(*type);
     for (const auto& decl : src.topDecls) {
         if (!decl) continue;
         visitTopDecl(*decl);
@@ -27627,6 +27632,9 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
                 return ext;
             }
         }
+        // §2.7, *Through nesting*: a bare value read in an enum value.
+        if (memberBeforeModuleType && s == moduleScope_.get())
+            if (Symbol* m = nameEnclosingEnumValueTC(name)) return m;
         auto it = s->names.find(name);
         if (it != s->names.end()) {
             // §22.5 (issue #1160): a default-value expression may read only
@@ -27745,7 +27753,8 @@ Symbol* ExprTC::lookupName(std::string_view name, bool memberBeforeModuleType,
             }
         }
     }
-    return nullptr;
+    // §2.7: a chain head reaches the enclosing types' members last.
+    return nameEnclosingEnumValueTC(name);
 }
 
 // §2.7 (v0.315), *Through nesting*: "A bare reference to an enclosing type's
@@ -29215,7 +29224,7 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
                     return std::nullopt;
                 return fit(-static_cast<__int128>(mag));
             }
-        auto v = constIntValueTC(*u->operand, depth + 1);
+        auto v = constIntOperandTC(*u->operand, depth + 1);
         if (!v) return std::nullopt;
         if (u->op == "+") return fit(*v);
         if (u->op == "-") return fit(-*v);
@@ -29235,9 +29244,9 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
         const bool bitwise = op == "&" || op == "|" || op == "^";
         const bool shift = op == "<<" || op == ">>";
         if (!arith && !bitwise && !shift) return std::nullopt;
-        auto l = constIntValueTC(*b->left, depth + 1);
+        auto l = constIntOperandTC(*b->left, depth + 1);
         if (!l) return std::nullopt;
-        auto r = constIntValueTC(*b->right, depth + 1);
+        auto r = constIntOperandTC(*b->right, depth + 1);
         if (!r) return std::nullopt;
         if (op == "+") return fit(*l + *r);
         if (op == "-") return fit(*l - *r);
@@ -29281,7 +29290,7 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
         if (!cv) return std::nullopt;
         const ast::Expr* arm = *cv ? c->thenValue.get() : c->elseValue.get();
         if (!arm) return std::nullopt;
-        auto v = constIntValueTC(*arm, depth + 1);
+        auto v = constIntOperandTC(*arm, depth + 1);
         if (!v) return std::nullopt;
         return fit(*v);
     }
@@ -29302,6 +29311,13 @@ std::optional<__int128> ExprTC::constIntValueTC(const ast::Expr& e,
     // pattern).
     if (dynamic_cast<const ast::IdentifierExpr*>(&e) ||
         dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        // §10.2: a sibling constant in an enum value is an integer.
+        if (auto* constant =
+                dynamic_cast<const EnumConstantSymbol*>(ctx_.exprSymbol(e))) {
+            const auto value = enumConstantValueTC(*constant);
+            if (!value) return std::nullopt;
+            return fit(value->integer());
+        }
         if (const auto value = referencedConstantTC(e, depth))
             return fit(value->integer());
         auto v = foldIntConstExprTC(e);
@@ -29351,7 +29367,7 @@ void ExprTC::checkConstEvalFault(const ast::Expr& e) {
             constFaulted_.insert(&e);  // reported at the operand
             return;
         }
-        auto v = constIntValueTC(*ue->operand);
+        auto v = constIntOperandTC(*ue->operand);
         if (!v || !outOfRange(-*v)) return;
         // §17.14: an operand a constant short-circuits contributes no fault.
         if (constDeadOperandDepth_ > 0) return;
@@ -29381,16 +29397,28 @@ void ExprTC::checkConstEvalFault(const ast::Expr& e) {
         constFaulted_.insert(&e);  // reported at the operand
         return;
     }
-    auto l = constIntValueTC(*be->left);
+    auto l = constIntOperandTC(*be->left);
     if (!l) return;
-    auto r = constIntValueTC(*be->right);
+    auto r = constIntOperandTC(*be->right);
     if (!r) return;
     __int128 v = 0;
     if (op == "+") v = *l + *r;
     else if (op == "-") v = *l - *r;
     else if (op == "*") v = *l * *r;
     else {
-        if (*r == 0) return;
+        if (*r == 0) {
+            // A `const` is reported at its declaration (checkTypeConsts,
+            // localConstDivByZeroTC).
+            if (!enumValueOf_ || constDeadOperandDepth_ > 0) return;
+            constFaulted_.insert(&e);
+            ctx_.diagnostics().report(
+                Severity::Error, constFaultLoc(e),
+                "enum member `" + std::string(enumValueOf_->name) +
+                    "` initializer contains a division or modulo by zero — an "
+                    "evaluation fault is a compile error at the constant "
+                    "expression, never a deferred runtime fault (§17.14)");
+            return;
+        }
         v = (op == "/") ? *l / *r : *l % *r;
     }
     if (!outOfRange(v)) return;
@@ -29481,6 +29509,12 @@ void ExprTC::checkShiftCountDomain(const TypeRef* leftTy,
     if (width <= 0) return;   // not an integer left operand — §6.5 rejects it
                               // on its own operand-kind rule
     auto cv = foldIntConstExprTC(countExpr);
+    if (!cv && enumValueOf_)
+        // The count may name a sibling constant (§10.2). One beyond `long` is
+        // outside every domain.
+        if (const auto count = constIntOperandTC(countExpr))
+            cv = *count > INT64_MAX ? INT64_MAX
+                                    : static_cast<long long>(*count);
     if (!cv) return;                              // runtime count: codegen's job
     if (*cv >= 0 && *cv < width) return;          // in domain
     // Diagnostic-only spelling; `primitiveSpelling` is file-local to
@@ -32022,25 +32056,6 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
         }
         TypeSymbol* save = currentType_;
         currentType_ = tsym;
-        // §10.2/§10.3 (#740): an enum member value is a "compile-time constant
-        // of the underlying type", so an unsuffixed integer literal that
-        // exceeds `int` must widen to the enum's underlying type (long/ulong/
-        // uint) — exactly as a typed local initializer does (issue #184) —
-        // rather than being rejected for want of an `L`/`U` suffix. The smaller
-        // underlying types (byte/short/…) already fit in `int`, so they need no
-        // hint; their range is checked separately.
-        PrimitiveType savedEnumHint = currentLiteralWideningHint_;
-        if (tsym && tsym->enumUnderlyingType &&
-            tsym->enumUnderlyingType->kind == TypeRef::Kind::Primitive) {
-            using P = PrimitiveType;
-            switch (tsym->enumUnderlyingType->primitive) {
-                case P::Long: case P::ULong: case P::UInt:
-                    currentLiteralWideningHint_ =
-                        tsym->enumUnderlyingType->primitive;
-                    break;
-                default: break;
-            }
-        }
         // fix #5210 residual (§12.7 v0.313, §3.6 rule 2): when the class's
         // extends clause names a class-level generic instantiation, record the
         // site so checkDeferredAsOperandInstantiations can join it against any
@@ -32078,10 +32093,6 @@ void ExprTC::visitTopDecl(const ast::TopDecl& d) {
                     recordAnnotationInstantiationSites(
                         ctx_.resolvedType(*item.typeArg),
                         item.typeArg->span.begin);
-        for (const auto& ec : td->enumConstants) {
-            if (ec.value) visitExpr(*ec.value);
-        }
-        currentLiteralWideningHint_ = savedEnumHint;
         for (const auto& m : td->members) {
             if (m) visitMember(*m);
         }
@@ -36527,78 +36538,7 @@ void ExprTC::visitMember(const ast::Member& m) {
         }
         currentAccessorProp_ = nullptr;
     } else if (auto* cd = dynamic_cast<const ast::ConstDecl*>(&m)) {
-        if (cd->value) {
-            // §22.12 / §A.8 (sweep #7): a const initializer may reference another
-            // const or enum constant via a QUALIFIED name (`K.V`, `Color.Red`).
-            // Resolving that class/enum qualifier needs moduleScope_ reachable as
-            // currentScope_ (a const member has no enclosing method scope) —
-            // without it `K` resolves to null, `K.V` has no exprSymbol, and
-            // isConstInitExpr below falsely rejects it. Mirrors #582/#1088.
-            Scope* saveScope = currentScope_;
-            if (!currentScope_) currentScope_ = moduleScope_.get();
-            // fix #6915 (§17.14, v0.340): checkTypeConsts already range-checked
-            // an explicitly typed const's root value.
-            if (cd->type)
-                if (auto* rt = ctx_.resolvedType(*cd->type);
-                    rt && rt->kind == TypeRef::Kind::Primitive)
-                    constInitRoots_[cd->value.get()] = rt->primitive;
-            visitExpr(*cd->value);
-            currentScope_ = saveScope;
-            // §22.12 (#747 R42): a `const` member's initializer must be a
-            // compile-time-constant expression. Without this check an
-            // initializer that read a (non-const) static field or called a
-            // method was silently accepted and treated like a static-field
-            // initializer (`const K := _runtime * 2;` compiled and ran).
-            if (!isConstInitExpr(*cd->value)) {
-                ctx_.diagnostics().report(
-                    Severity::Error, cd->value->span.begin,
-                    std::string("const `") + std::string(cd->name) +
-                    "` must be initialized with a compile-time-constant "
-                    "expression — a literal, an operation on constants, or a "
-                    "reference to another const or enum constant (§22.12)");
-            }
-            // fix #3856 (§22.12, v0.294): `const` (with or without `static`)
-            // requires "a primitive value type or `string`" — checkTypeConsts
-            // (TypeResolution_Checks.cpp) enforces exactly this for a const
-            // with a WRITTEN type annotation, but skips one with no
-            // annotation ("inferred — deferred", TypeResolution_Checks.cpp
-            // ~:1020): resolveTypes() (which runs checkTypeConsts) executes
-            // BEFORE typecheckExpressions() (this function), so at that
-            // point `cd->value` has no exprType yet to classify against —
-            // there was nothing to defer TO. No later pass picked it up, so
-            // `public const J := Priority.Low;` (an enum, rejected in the
-            // `: Priority` explicit-type spelling one line above it) compiled
-            // silently. `visitExpr` just above is the first point the
-            // initializer's type exists, so complete the SAME rule here for
-            // the inferred form, with the SAME diagnostic checkTypeConsts
-            // emits for the explicit form — one rule, two admission points,
-            // not a second classifier.
-            //
-            // fix #3879 (§22.12, v0.294): the SAME rule is now the shared
-            // `isAdmissibleClassConstType` (ConstFold.hpp) rather than each
-            // site spelling its own copy — this in-line copy independently
-            // omitted rule 2's table's `nullable` clause exactly as
-            // checkTypeConsts's did, so `public const B := (if true then 1
-            // else null);` (an inferred `int?`) compiled silently at this
-            // site too. Routing both through one function is what keeps
-            // "one rule, two admission points" true going forward.
-            if (!cd->type) {
-                // §22.12's own "(!rt) continue" guard on the explicit-type
-                // side (TypeResolution_Checks.cpp): an unresolved type
-                // already has its own diagnostic, so skip rather than pile
-                // on a second, misleading one here.
-                if (TypeRef* vt = ctx_.exprType(*cd->value)) {
-                    const bool ok = isAdmissibleClassConstType(*vt);
-                    if (!ok) {
-                        ctx_.diagnostics().report(
-                            Severity::Error, cd->span.begin,
-                            std::string("const `") + std::string(cd->name) +
-                            "` must have a primitive value type or `string` "
-                            "(§22.12)");
-                    }
-                }
-            }
-        }
+        visitConstMember(*cd);
     } else if (auto* nt = dynamic_cast<const ast::NestedTypeMember*>(&m)) {
         if (nt->decl) {
             TypeSymbol* nested = nullptr;
@@ -36682,6 +36622,82 @@ void ExprTC::visitMember(const ast::Member& m) {
     }
 }
 
+void ExprTC::visitConstMember(const ast::ConstDecl& cd) {
+    if (!visitedConstMembers_.insert(&cd).second) return;
+    if (cd.value) {
+        // §22.12 / §A.8 (sweep #7): a const initializer may reference another
+        // const or enum constant via a QUALIFIED name (`K.V`, `Color.Red`).
+        // Resolving that class/enum qualifier needs moduleScope_ reachable as
+        // currentScope_ (a const member has no enclosing method scope) —
+        // without it `K` resolves to null, `K.V` has no exprSymbol, and
+        // isConstInitExpr below falsely rejects it. Mirrors #582/#1088.
+        Scope* saveScope = currentScope_;
+        if (!currentScope_) currentScope_ = moduleScope_.get();
+        // fix #6915 (§17.14, v0.340): checkTypeConsts already range-checked
+        // an explicitly typed const's root value.
+        if (cd.type)
+            if (auto* rt = ctx_.resolvedType(*cd.type);
+                rt && rt->kind == TypeRef::Kind::Primitive)
+                constInitRoots_[cd.value.get()] = rt->primitive;
+        visitExpr(*cd.value);
+        currentScope_ = saveScope;
+        // §22.12 (#747 R42): a `const` member's initializer must be a
+        // compile-time-constant expression. Without this check an
+        // initializer that read a (non-const) static field or called a
+        // method was silently accepted and treated like a static-field
+        // initializer (`const K := _runtime * 2;` compiled and ran).
+        if (!isConstInitExpr(*cd.value)) {
+            ctx_.diagnostics().report(
+                Severity::Error, cd.value->span.begin,
+                std::string("const `") + std::string(cd.name) +
+                "` must be initialized with a compile-time-constant "
+                "expression — a literal, an operation on constants, or a "
+                "reference to another const or enum constant (§22.12)");
+        }
+        // fix #3856 (§22.12, v0.294): `const` (with or without `static`)
+        // requires "a primitive value type or `string`" — checkTypeConsts
+        // (TypeResolution_Checks.cpp) enforces exactly this for a const
+        // with a WRITTEN type annotation, but skips one with no
+        // annotation ("inferred — deferred", TypeResolution_Checks.cpp
+        // ~:1020): resolveTypes() (which runs checkTypeConsts) executes
+        // BEFORE typecheckExpressions() (this function), so at that
+        // point `cd.value` has no exprType yet to classify against —
+        // there was nothing to defer TO. No later pass picked it up, so
+        // `public const J := Priority.Low;` (an enum, rejected in the
+        // `: Priority` explicit-type spelling one line above it) compiled
+        // silently. `visitExpr` just above is the first point the
+        // initializer's type exists, so complete the SAME rule here for
+        // the inferred form, with the SAME diagnostic checkTypeConsts
+        // emits for the explicit form — one rule, two admission points,
+        // not a second classifier.
+        //
+        // fix #3879 (§22.12, v0.294): the SAME rule is now the shared
+        // `isAdmissibleClassConstType` (ConstFold.hpp) rather than each
+        // site spelling its own copy — this in-line copy independently
+        // omitted rule 2's table's `nullable` clause exactly as
+        // checkTypeConsts's did, so `public const B := (if true then 1
+        // else null);` (an inferred `int?`) compiled silently at this
+        // site too. Routing both through one function is what keeps
+        // "one rule, two admission points" true going forward.
+        if (!cd.type) {
+            // §22.12's own "(!rt) continue" guard on the explicit-type
+            // side (TypeResolution_Checks.cpp): an unresolved type
+            // already has its own diagnostic, so skip rather than pile
+            // on a second, misleading one here.
+            if (TypeRef* vt = ctx_.exprType(*cd.value)) {
+                const bool ok = isAdmissibleClassConstType(*vt);
+                if (!ok) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, cd.span.begin,
+                        std::string("const `") + std::string(cd.name) +
+                        "` must have a primitive value type or `string` "
+                        "(§22.12)");
+                }
+            }
+        }
+    }
+}
+
 bool ExprTC::isConstInitExpr(const ast::Expr& e) {
     // §22.12 / §A.8: literals are constants — except interpolated strings,
     // which are not compile-time constants in general.
@@ -36721,6 +36737,15 @@ bool ExprTC::isConstInitExpr(const ast::Expr& e) {
         Symbol* sym = ctx_.exprSymbol(e);
         if (auto* ls = dynamic_cast<LocalSymbol*>(sym))
             return ls->isConst;
+        // §17.14: "the compiler-provided constants of the primitive wrapper
+        // types (`int.MaxValue`)". A class `const` does not take one yet
+        // (#6962).
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e);
+            ma && !sym && enumValueOf_)
+            if (auto* head = dynamic_cast<const ast::IdentifierExpr*>(
+                    ma->target.get()))
+                return primitiveFromName(head->name) != PrimitiveType::None &&
+                       constantValueTC(e).has_value();
         return dynamic_cast<ConstMemberSymbol*>(sym) != nullptr ||
                dynamic_cast<EnumConstantSymbol*>(sym) != nullptr;
     }
@@ -38168,6 +38193,7 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
             // A type name the root carries is not a local to forbid.
             for (const auto& [n, sym] : d->root->names) d->enclosing.erase(n);
             deferredLocalTypes_.push_back(std::move(d));
+            computeEnumValues(*tsym);
         }
     } else if (auto* lc =
                    dynamic_cast<const ast::LocalConstDecl*>(&s)) {
