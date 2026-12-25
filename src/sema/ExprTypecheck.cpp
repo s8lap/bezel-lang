@@ -13046,6 +13046,78 @@ void ExprTC::checkAssignableRows(
             return;
         }
     }
+    // fix #11432 (§7.7 / §5.1 / §15.1 / §15.1.1, v0.377): an INLINE-ARRAY
+    // TARGET.
+    //
+    // §15.1: "The size N is part of the type. `[3]int` and `[4]int` are
+    // distinct types that do not interconvert." — so the only source an
+    // inline-array target admits is an inline array of the SAME extent, the
+    // SAME element type and the SAME owning-ness (§15.1.1). §5.1's
+    // conversion list has no row that reaches one: an inline array is a
+    // VALUE type (§8.7) that implements no interface, so neither the
+    // primitive nor the reference conversions reach it.
+    //
+    // §7.7 is where such a target is asked about: "for a left operand of
+    // type `T?`, the right operand must be implicitly convertible (§5.1) to
+    // `T` or to `T?`". The `?.` carrier of §7.5 (whose result type is
+    // ALWAYS nullable) is the only NULLABLE inline-array type the compiler
+    // has — §15.1 admits none — so the `??` right operand is where the
+    // question is asked.
+    //
+    // MEASURED before this arm: the question fell through unanswered, so a
+    // `string`, an `int` or an inline array of another extent was ACCEPTED
+    // against such a target, and codegen then joined two arms of different
+    // types (a PHI with mismatched incoming types — malformed IR, which the
+    // compiler's own verifier rejects) or wrote the elements of one type
+    // into the slots of another (a heap corruption: the `int` elements of a
+    // `[2]int` literal read as `string` pointers).
+    if (to->kind == TypeRef::Kind::InlineArray) {
+        // The NULL literal: §7's nullable conversion — `null` is admitted at
+        // a nullable target, and the general rule above has already refused
+        // it at a non-nullable one.
+        if (fromExpr &&
+            dynamic_cast<const ast::NullLiteralExpr*>(fromExpr) &&
+            to->nullable)
+            return;
+        if (from->kind == TypeRef::Kind::InlineArray) {
+            // Identity: the same extent, the same element type and the same
+            // owning-ness. The NULLABILITY is §7's own question, and the
+            // general rule above has already asked it.
+            const bool sameExtent =
+                from->arraySizeValue == to->arraySizeValue;
+            const bool sameOwning = from->arrayOwned == to->arrayOwned;
+            const bool sameElement =
+                (from->arrayElement && to->arrayElement)
+                    ? typeRefEqual(from->arrayElement, to->arrayElement)
+                    : (!from->arrayElement && !to->arrayElement);
+            if (sameExtent && sameOwning && sameElement) return;
+            // An UNFOLDED extent (an inline array whose size is not a
+            // compile-time constant — an imported `const`, #3617) cannot be
+            // compared: stay silent rather than refuse a program whose types
+            // are merely opaque.
+            if (from->arraySizeValue < 0 || to->arraySizeValue < 0) return;
+            ctx_.diagnostics().report(
+                Severity::Error, loc,
+                std::string("the ") + what + " has type `" +
+                spellTypeRefWithArgs(from) +
+                "`, which is not the target's inline-array type `" +
+                spellTypeRefWithArgs(to) +
+                "`: an inline array's extent, element type and owning-ness "
+                "are part of its type — `[3]int` and `[4]int` are distinct "
+                "types that do not interconvert (§15.1, §15.1.1)");
+            return;
+        }
+        ctx_.diagnostics().report(
+            Severity::Error, loc,
+            std::string("the ") + what + " has type `" +
+            spellTypeRefWithArgs(from) +
+            "`, which has no implicit conversion to the inline-array type `" +
+            spellTypeRefWithArgs(to) +
+            "`: an inline array is a VALUE type (§8.7) whose extent and "
+            "element type are part of its type, and no conversion reaches one "
+            "(§5.1, §15.1)");
+        return;
+    }
     auto reportNullable = [&] {
         ctx_.diagnostics().report(
             Severity::Error, loc,

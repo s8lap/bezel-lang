@@ -16634,6 +16634,47 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                                 "right operand of `??`", be.right.get());
             }
         }
+        // fix #11432 (§7.7 / §15.1 / §15.4 / §5.1, v0.377): the LEFT operand
+        // is a NULLABLE INLINE ARRAY — the `?.` carrier of §7.5 ("The result
+        // type is always nullable") over an inline-array member. §15.1 admits
+        // no nullable inline-array type ("Inline arrays themselves do not have
+        // a nullable form"), so the carrier is the only such value the
+        // compiler has.
+        //
+        // §7.7's typing rule: "for a left operand of type `T?`, the right
+        // operand must be implicitly convertible (§5.1) to `T` or to `T?`". A
+        // COLLECTION LITERAL right operand has no type of its own (§15.4: "A
+        // collection literal has no standalone type. It is well-typed only in
+        // a context that provides the target type"), so `ctx_.exprType` is
+        // null for it and the assignability check above cannot see it. The
+        // context here IS the join's payload type (§7.7: "the result type is
+        // `T` when the right operand is non-nullable"), so the literal is
+        // given that type — and the checks that already decide a literal at
+        // an inline-array target (the per-element §5.1 convertibility and
+        // the §15.4 element count) run with their OWN messages, the same
+        // ones `var x: [2]string := [...]` gets.
+        //
+        // MEASURED before this arm: the literal was admitted at ANY payload
+        // type, so `i?.F ?? [1, 2]` (an `int` element list against a
+        // `[2]string` payload) reached codegen, which wrote the `int`s into
+        // the payload's `string` slots — a heap corruption (a SEGV in
+        // `bz_string_retain`).
+        if (lt && lt->nullable && lt->kind == TypeRef::Kind::InlineArray &&
+            be.right) {
+            TypeRef* payload = ctx_.makeTypeRef(*lt);
+            payload->nullable = false;
+            if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                    be.right.get())) {
+                // The DICTIONARY form is not the sequence form an inline array
+                // takes (§15.4), and the OWNING form takes ownership of its
+                // elements (§15.1.1) — the two shapes the equality binding
+                // declines (`bindCollectionLiteralEqualityOperand`).
+                if (!cl->isDict && !payload->arrayOwned) {
+                    ctx_.setExprType(be.right.get(), payload);
+                    checkCollectionLiteralElementAssignability(*cl, payload);
+                }
+            }
+        }
         // fix #8596 (§7.7, v0.357; owner ruling on #8596): a NON-nullable left
         // operand types exactly as `T?` would, and draws a warning (its right
         // operand never runs).

@@ -12,6 +12,7 @@
 #include "sema/Sendability.hpp"  // #5305: isAggregateChannelElement — §30.14 aggregate channel element
 #include "sema/SpanFamily.hpp"  // isIntrinsicSpanRecord — §3.3 / §4.14 / §4.15 intrinsic span records (fix #9394)
 #include "sema/WithFamily.hpp"   // builtinRecordComponents — §9.5 the built-in records' DECLARED components (fix #9445)
+#include "sema/TypeResolution.hpp"  // fix #11432: sema::typeRefEqual — §7.7's right-operand type check
 
 // This translation unit continues the definitions of Emitter's expression-lowering
 // member functions begun in LlvmBackend_Exprs.cpp.  It was split off mechanically
@@ -366,7 +367,136 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
                     structuralNullableCarrier = rhsBareGenericT;
                 }
             }
-            if (isNullableValueTy(effectiveLt) || structuralNullableCarrier) {
+            // fix #11432 (§7.7 / §15.1 / §15.1.2, v0.377): the NULLABLE
+            // INLINE ARRAY left operand.
+            //
+            // §15.1: "Inline arrays themselves do not have a nullable form:
+            // `([3]int)?` is not admitted." §7.5 nevertheless PRODUCES one:
+            // "`x?.M` returns null if `x` is null; otherwise it performs the
+            // access. The result type is always nullable" — so a null-
+            // conditional read of an inline-array member (`i?.F` over a field
+            // of type `[N]T`) has the type `[N]T?`. The compiler lowers that
+            // form as the tagged `{i8 hasValue; [N x E]}` carrier — the same
+            // shape every other nullable value uses (the null-conditional
+            // access builds it with an `insertvalue`).
+            //
+            // `isNullableValueTy` names the primitives, the enums, the
+            // records, the choices and the value builtins — NOT the inline
+            // array — so the coalesce over such a left operand fell through
+            // to the #1045 arm below ("the left operand can never be null
+            // ... the result is always the left operand and the rhs is
+            // dead"). That premise is FALSE for the carrier: the `?.`
+            // access can be null. TWO defects, ONE cause:
+            //
+            //   * the RIGHT OPERAND was never evaluated (§7.7 *Evaluation*:
+            //     "the right operand is evaluated only when the left
+            //     operand's value is `null`"), so the null path produced
+            //     the carrier's ZERO payload — a silently wrong value (an
+            //     all-zero array), and a SEGV when a slot of that zero
+            //     array is read as a `string`;
+            //   * the coalesce's VALUE was the carrier, not the array, so
+            //     §15.1.2's index read over it had no array to GEP into and
+            //     the whole read returned null — the #1386 internal
+            //     diagnostic in an argument position, a DROPPED statement
+            //     (a silently wrong value) in a return position.
+            //
+            // The fix is the ONE every other nullable value already takes:
+            // the nullable-value path below, which joins the two arms at
+            // the PAYLOAD type — §7.7's typing rule, "the result type is
+            // `T` when the right operand is non-nullable" — and evaluates
+            // the right operand only on the null path. The result is then
+            // the bare `[N x E]` array, and §15.1.2's index read over it
+            // reaches the ordinary value-base arm (the #6236 spill).
+            //
+            // The gate is BOTH halves: the left operand's STATIC type is a
+            // nullable inline array, AND its lowered value is the tagged
+            // carrier. The second half keeps the path off a left operand
+            // whose value is a bare array (a local declared `[N]T?` — whose
+            // slot `lowerTypeRef` sizes as the bare array), where
+            // `nullablePrimHasValue` would read a field of an array.
+            //
+            // And a THIRD half: the RIGHT operand must be an inline array
+            // of the SAME type (§7.7's typing rule: "the right operand
+            // must be implicitly convertible (§5.1) to `T` or to `T?`" —
+            // and §15.1 admits exactly ONE convertible type here, the
+            // same inline array: "[3]int and [4]int are distinct types
+            // that do not interconvert"). A COLLECTION LITERAL as the
+            // right operand has no type of its own (§15.4) — it takes
+            // the join's result type as its target, which is this
+            // payload type — so it is admitted too.
+            //
+            // The third half is what keeps the join's two arms at ONE
+            // type. The PHI below joins the payload (`[N x E]`) with
+            // the right operand's own value, so a right operand of
+            // another type would build a PHI with mismatched incoming
+            // types — malformed IR, and the compiler's own verifier
+            // rejects the module. MEASURED on this lane's tip before
+            // the third half: `i?.F ?? "zz"` (an ILL-TYPED program —
+            // §7.7's typing rule refuses the pair, but the sema's
+            // assignability check does not reach an inline-array
+            // target) aborted the compiler with "PHI node operands
+            // are not the same type as the result!". With the third
+            // half, that program takes the SAME arm it took before
+            // this fix — unchanged behaviour, no new crash.
+            //
+            // fix #11432 round 2 (v0.377): the REFUSAL of an ill-typed
+            // right operand is the SEMA's (§7.7's typing rule — "the right
+            // operand must be implicitly convertible (§5.1) to `T` or to
+            // `T?`"), so an ill-typed program is rejected before codegen
+            // runs and the codegen no longer has to decide it. What is
+            // left here is the STAND-DOWN: the shape check that keeps the
+            // join's two arms at ONE type (a PHI with mismatched incoming
+            // types is malformed IR, and the compiler's own verifier
+            // rejects the module). The right operand's own type must be
+            // the payload (or the payload's nullable form — §7.7 admits a
+            // `T?` right operand), or a COLLECTION LITERAL (which has no
+            // type of its own, §15.4), or a `throw` (which has none
+            // either, §17.12).
+            bool nullableInlineArrayCarrier = false;
+            if (auto* st = llvm::dyn_cast<llvm::StructType>(l->getType())) {
+                nullableInlineArrayCarrier =
+                    st->getNumElements() == 2 &&
+                    st->getElementType(0) == nullablePrimHasValTy() &&
+                    effectiveLt && effectiveLt->nullable &&
+                    effectiveLt->kind == sema::TypeRef::Kind::InlineArray;
+                if (nullableInlineArrayCarrier) {
+                    const sema::TypeRef* rt =
+                        bin.right ? ctx_.exprType(*bin.right) : nullptr;
+                    bool rhsIsCollectionLiteral =
+                        bin.right && dynamic_cast<
+                            const ast::CollectionLiteralExpr*>(
+                            bin.right.get());
+                    // A `throw` right operand carries no value type (§17.12),
+                    // so it has none to compare — and it is ADMITTED: §7.7's
+                    // own example is a `throw` fallback ("`LoadConfig() ??
+                    // throw new InvalidOperationException("no config")`"), and
+                    // the nullable-value path already runs a diverging right
+                    // operand correctly (the raise fires on the null path, and
+                    // the right operand does not run at all on the non-null
+                    // one — §7.7 *Evaluation*).
+                    bool rhsIsThrow =
+                        bin.right && dynamic_cast<const ast::ThrowExpr*>(
+                            bin.right.get());
+                    // §7.7's typing rule admits a `T?` right operand ("the
+                    // right operand must be implicitly convertible (§5.1) to
+                    // `T` or to `T?`"), so the NULLABLE form of the payload is
+                    // admitted too: the join's result is then the carrier
+                    // (§7.7: "the result type is `T?` when the right operand is
+                    // nullable"), which the `#1104` arm below already builds.
+                    bool rhsSameInlineArray =
+                        rt && rt->kind == sema::TypeRef::Kind::InlineArray &&
+                        rt->arrayOwned == effectiveLt->arrayOwned &&
+                        rt->arraySizeValue == effectiveLt->arraySizeValue &&
+                        rt->arrayElement && effectiveLt->arrayElement &&
+                        sema::typeRefEqual(rt->arrayElement,
+                                            effectiveLt->arrayElement);
+                    nullableInlineArrayCarrier =
+                        rhsIsCollectionLiteral || rhsIsThrow ||
+                        rhsSameInlineArray;
+                }
+            }
+            if (isNullableValueTy(effectiveLt) || structuralNullableCarrier ||
+                nullableInlineArrayCarrier) {
                 auto* entryBB = builder_.GetInsertBlock();
                 auto* rhsBB = llvm::BasicBlock::Create(llvm_, "coal.rhs", currentFn_);
                 auto* endBB = llvm::BasicBlock::Create(llvm_, "coal.end", currentFn_);
@@ -393,11 +523,130 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
                 // only when the left is null, so an owned chain-call result in
                 // it takes an entry-block `ccres.slot` (see the CG60 arm of
                 // `lowerCallDispatch`; #9270's mechanism).
+                //
+                // fix #11432 (§37.8 / §37.6 K8.1, v0.377): the right operand
+                // of the NULLABLE-INLINE-ARRAY join is LENT to the join. The
+                // join does not store the operand's slots; it takes the
+                // operand's VALUE, and the value's own references are the
+                // join's to give back:
+                //   * a LOCAL read is not retained (the join's own value
+                //     leaving retains the join's slots for its consumer), so
+                //     the local's own reference is not counted twice;
+                //   * a CALL result gives its references back at the end of
+                //     the full expression (§37.6 K8.1) — the same rule the
+                //     conditional expression's arms take (`carriesOwnSlots`:
+                //     "a conditional: its arms each left `lowerExpr` on
+                //     their own").
+                // MEASURED on this lane's tip before the lent marking: a
+                // 200-iteration loop over `i?.F ?? Mk(n)` leaked 6400 bytes
+                // in 200 allocations (the two strings of each `Mk` call) under
+                // ASan's LeakSanitizer, and the LOCAL-arm twin
+                // (`var r := Mk(n); var q := i?.F ?? r;`) leaked both of its
+                // strings as well — the read's reference was never given
+                // back. The two twins — the call result `Mk(n)[1]` and the
+                // conditional expression `(if b then Mk(n) else Mk(n))[1]` —
+                // leaked nothing.
+                LentArrayOperand coalRightLent(
+                    *this, nullableInlineArrayCarrier ? bin.right.get() : nullptr);
                 ++conditionalOperandDepth_;
                 llvm::Value* r = lowerExpr(*bin.right);
                 --conditionalOperandDepth_;
                 bool rhsDiv = diverged_;
+                // fix #11432 (§15.4 / §7.7, v0.377): a COLLECTION LITERAL as
+                // the right operand. §15.4: "A collection literal has no
+                // standalone type. It is well-typed only in a context that
+                // provides the target type" — and `lowerExpr` returns null
+                // for one, because the context here is the join's own
+                // result type (§7.7). The DEGENERATE join above (the
+                // null-literal left) materializes it against that type; the
+                // nullable-value path needs the same materialization, or
+                // the right operand never lowers and the whole `??` drops
+                // — a #1386 in an argument position, a silently wrong value
+                // in a return position.
+                //
+                // The target type is the join's OWN result type (§7.7: the
+                // result type is `T` when the right operand is non-nullable)
+                // — the payload type this path joins at.
+                if (!r && !rhsDiv) {
+                    if (auto* cl = dynamic_cast<
+                            const ast::CollectionLiteralExpr*>(
+                            bin.right.get())) {
+                        // The type is read from the LITERAL's own type first
+                        // (§15.4: "It is well-typed only in a context that
+                        // provides the target type" — the sema bound the
+                        // literal to the join's payload type), exactly as the
+                        // degenerate join above reads it (#10748).
+                        const sema::TypeRef* coalTargetTy =
+                            ctx_.exprType(*bin.right);
+                        if (!coalTargetTy)
+                            coalTargetTy = ctx_.exprType(bin);
+                        if (!coalTargetTy)
+                            coalTargetTy = ctx_.exprType(*bin.left);
+                        // The AGGREGATE's SLOT: `lowerReturnCollectionLiteral`
+                        // builds it in a slot of its own and hands the slot
+                        // to the caller that OWNS the aggregate (the #11361
+                        // round-2 shape) — the caller that gives the
+                        // references the slots hold back.
+                        llvm::AllocaInst* litSlot = nullptr;
+                        if (coalTargetTy)
+                            r = lowerReturnCollectionLiteral(cl, coalTargetTy,
+                                                            &litSlot);
+                        // fix #11432 round 2 (§37.8 / §37.6 K8.1, v0.377): the
+                        // LITERAL's own references are given back. The join does
+                        // not STORE the literal — it takes its VALUE — and
+                        // the value's references are the join's to give back:
+                        // the join's own value leaving retains the slots for
+                        // its consumer, so the literal's own reference must go
+                        // (the same rule the conditional expression's arms
+                        // take — `carriesOwnSlots`: "a conditional: its arms
+                        // each left `lowerExpr` on their own").
+                        //
+                        // MEASURED on this lane's round-1 tip: 200 iterations
+                        // of `i?.F ?? ["a" + i.ToString(), "b"]` leaked 7253
+                        // bytes in 398 allocations under LeakSanitizer — one
+                        // reference per slot, per iteration. `lowerReturn-
+                        // CollectionLiteral` does not give them back (the
+                        // literal is not a value that leaves `lowerExpr`); the
+                        // call-argument and property-set paths call
+                        // `inlineArrayLiteralLeaving` for exactly this, and
+                        // so does this one now.
+                        //
+                        // A STRING element's reference is given back at the
+                        // END OF THE FULL EXPRESSION (`inlineArrayLiteral-
+                        // Leaving` → `releaseStringSlotsAtFullExprEnd`).
+                        // An AGGREGATE element (a record, a choice — §15.1's
+                        // element kinds that hold a `string` of their own) is
+                        // given back by the aggregate's own scope-end release
+                        // (`registerInlineArrayRelease` — the same release a
+                        // DECLARED array's slots get, which walks the
+                        // component plan of #9543): the aggregate's slot is
+                        // the aggregate's own, and nothing else releases it.
+                        //
+                        // MEASURED before this half: 200 iterations of
+                        // `i?.F ?? [new Rec($"r{n}"), new Rec($"rr{n}")]` leaked
+                        // 14780 bytes in 800 allocations under LeakSanitizer —
+                        // one record per slot, per iteration, the records'
+                        // own strings.
+                        if (r && coalTargetTy) {
+                            if (holdsStringSlots(coalTargetTy)) {
+                                r = inlineArrayLiteralLeaving(cl, r,
+                                                               coalTargetTy);
+                            } else if (litSlot) {
+                                registerInlineArrayRelease(litSlot,
+                                                           coalTargetTy);
+                            }
+                        }
+                    }
+                }
                 if (!r) return nullptr;
+                // fix #11432 (§37.6 K8.1 / §37.8, v0.377): the RIGHT
+                // ARM's OWN references are the LENT marking's business (see
+                // the `LentArrayOperand` above): a CALL result gives its
+                // references back at the end of the full expression (§37.6
+                // K8.1) and a LOCAL read keeps its own (its scope end
+                // releases them). The join's own value leaving retains the
+                // join's slots for its consumer — exactly ONE reference per
+                // slot, whichever arm was taken.
                 // #1044 / #1046: coerce the RHS default to the nullable payload
                 // type HERE — in rhsBB, BEFORE the branch to endBB — so the
                 // coerced value dominates the PHI edge. (Doing it at endBB worked
