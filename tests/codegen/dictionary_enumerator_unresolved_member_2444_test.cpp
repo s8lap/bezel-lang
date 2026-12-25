@@ -435,22 +435,26 @@ BEZEL_TEST(dictionary_entry_unresolved_member_2444,
     BEZEL_EXPECT_EQ(run(program), 37);
 }
 
-// #2459: DictionaryEntry<K,V>'s full Object-member trio (ToString/Equals/
-// GetHashCode) is genuinely declared (§8.1/§8.3/§8.5) but NOT implemented —
-// it is a positional RECORD, so its documented default is FIELD-BY-FIELD
-// (needs K's/V's own recursive ToString/Equals/GetHashCode dispatch against
-// a synthetic type with no TypeSymbol to derive the field layout from
-// generically), unlike IEnumerator<T>'s simple reference-identity default.
-// Before #2458/#2459: ToString crashed (same misrouting bug as
-// IEnumerator's), Equals/GetHashCode silently returned false/0. Now all
-// three are honest compile-time rejections instead — this test replaces
-// the prior "legit_universal_object_members_not_regressed" test, which
-// asserted (incorrectly, discovered during #2458's investigation) that
-// these three silently compiled.
+// #2459: DictionaryEntry<K,V>'s `Equals`/`GetHashCode` are genuinely declared
+// (§8.1/§8.3/§8.5) but NOT implemented — they need K's/V's own recursive
+// dispatch against a synthetic type with no TypeSymbol to derive the field
+// layout from generically, unlike IEnumerator<T>'s simple
+// reference-identity default. Before #2458/#2459 they silently returned
+// false/0; now they are honest compile-time rejections.
+//
+// The entry is the record stdlib §4.8 (v0.376) declares: "public record
+// DictionaryEntry<K, V>(Key: K, Value: V);".
+//
+// fix #11371 (round 3) (§8.5 / §9.1, v0.376): the `ToString` member is no
+// longer one of them — the built-in record's §8.5 rendering (its declared
+// components, listed field-by-field) is implemented, through the ONE path
+// the whole built-in record family shares, so the row below now covers
+// `Equals`/`GetHashCode` alone and the `ToString` half has its own row
+// (in tests/codegen/builtin_record_tostring_11371_test.cpp).
 BEZEL_TEST(dictionary_entry_unresolved_member_2444,
-           tostring_equals_gethashcode_declared_not_implemented_2459) {
-    // `callExpr` is the full call text (e.g. "ToString()" / "Equals(e)") so
-    // Equals can be exercised with its real one-argument signature.
+           equals_gethashcode_declared_not_implemented_2459) {
+    // `callExpr` is the full call text (e.g. "Equals(e)") so Equals can be
+    // exercised with its real one-argument signature.
     auto rejects = [](const char* mbr, const char* callExpr) {
         std::string program =
             std::string("module M; ") +
@@ -466,7 +470,6 @@ BEZEL_TEST(dictionary_entry_unresolved_member_2444,
                           "` on `DictionaryEntry<K, V>` is declared").c_str()));
         BEZEL_EXPECT_TRUE(hasError(program, "#2459"));
     };
-    rejects("ToString", "ToString()");
     rejects("Equals", "Equals(e)");
     rejects("GetHashCode", "GetHashCode()");
 }

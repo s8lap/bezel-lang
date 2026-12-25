@@ -3529,6 +3529,48 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             sit->second->declaration)
                             structRt = sit->second;
                     }
+                    // fix #11371 (round 3) (§8.5 / §18.5 / §9.1 / §31.4 /
+                    // stdlib §4.8 / stdlib §2.15, v0.376): a BUILT-IN RECORD
+                    // hole — the §18.5 interpolation of a value the spec /
+                    // stdlib declare as `public record` and this compiler
+                    // models WITHOUT a user `ast::TypeDecl`.
+                    //
+                    // The struct-record arm below is gated on
+                    // `structRt->declaration`, so a built-in record never
+                    // reached it; the value fell past it to the LLVM-shape
+                    // fallback (a struct matches neither the integer nor the
+                    // pointer test), `pv` stayed null and the hole rendered as
+                    // the EMPTY STRING with no diagnostic — a silent wrong
+                    // value, and §8.5's own text for a record unanswered.
+                    //
+                    // Delegated to `emitValueToString` — the ONE §8.5
+                    // renderer — for the reason #2913's inline-array arm
+                    // records: this chain is already a SECOND dispatch
+                    // mirroring `emitValueToString`'s, and a rendering here
+                    // would make it a THIRD place the §8.5 answer lives.
+                    //
+                    // A bare `T` bound to a built-in record resolves through
+                    // the active substitution FIRST — the same resolution the
+                    // record arm just below does, but WITHOUT the
+                    // "the substitution has a declaration" condition: a
+                    // built-in record has no user TypeSymbol to find, and its
+                    // OWN text is what §14.2's per-instantiation rule asks
+                    // for ("all type-pattern rules then apply to the
+                    // substituted type").
+                    if (!pv && ev->getType()->isStructTy()) {
+                        const sema::TypeRef* brt = structRt;
+                        if (brt && brt->kind == sema::TypeRef::Kind::Named &&
+                            !brt->declaration && brt->astNode &&
+                            brt->astNode->name &&
+                            brt->astNode->name->parts.size() == 1 &&
+                            !genericSubstSemaTy_.empty()) {
+                            auto sit = substSemaFind(brt);
+                            if (sit != genericSubstSemaTy_.end() && sit->second)
+                                brt = sit->second;
+                        }
+                        if (sema::isBuiltinRecordWithComponents(brt))
+                            pv = emitValueToString(ev, brt);
+                    }
                     if (!pv && ev->getType()->isStructTy() && structRt &&
                         structRt->kind == sema::TypeRef::Kind::Named &&
                         structRt->declaration) {

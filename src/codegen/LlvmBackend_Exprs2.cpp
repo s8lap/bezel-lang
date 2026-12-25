@@ -22758,8 +22758,27 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     const sema::TypeRef* ct = resolveTypeParamRef(rt);
                     // A `DictionaryEntry<K, V>` pattern is a record's, with no
                     // declaration for the Named arms below to read.
+                    //
+                    // fix #11371 (round 3) (§19.3 / §19.5 / §31.4 / stdlib
+                    // §4.8 / stdlib §2.15, v0.376): a BUILT-IN RECORD pattern
+                    // (`var q: ExceptionInfo`) is a record's too — the records
+                    // the spec / stdlib declare as `public record` and this
+                    // compiler models WITHOUT a user `ast::TypeDecl` — and the
+                    // Named arms below read `rt->declaration`, so the pattern
+                    // matched NONE of them and the arm chain broke: in
+                    // STATEMENT position the whole `case` ran no arm at all
+                    // (the mandatory `_` skipped too — a silent miscompile),
+                    // and in EXPRESSION position `case.end` was left
+                    // unterminated (a malformed-IR ICE).
+                    //
+                    // ONE predicate for the family
+                    // (`sema::isBuiltinRecordWithComponents` — the record
+                    // whose runtime layout IS its declared components), the
+                    // SAME predicate the boxing (§8.6), the equality (§9.1)
+                    // and the text (§8.5) sites share.
                     if (ct && (ct != rt || isDictEntryRecordTy(ct) ||
-                               isNullableDictEntryTy(ct))) {
+                               isNullableDictEntryTy(ct) ||
+                               sema::isBuiltinRecordWithComponents(ct))) {
                         if (llvm::Value* m = emitTypeParamPatternTest(
                                 ct, scrut, scrutTy, testType->span.begin))
                             return m;

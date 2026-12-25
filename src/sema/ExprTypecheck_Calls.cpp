@@ -41,6 +41,7 @@
                                           // predicates shared with the naming site
 #include "sema/SubstArgs.hpp"       // sema::substituteGenericArgs — generic class IComparable check
 #include "sema/TypeSpelling.hpp"    // fix #9052: spellTypeRefWithArgs (§14.2 bound spelling)
+#include "sema/WithFamily.hpp"      // fix #11371 (round 3): isBuiltinRecordWithComponents — §8.5's built-in record family
 #include "sema/GenericParams.hpp"   // sema::hasVariantGenericParam — §12.9 variance read from BOTH
                                    // sources (#3143; an AST-only read answers invariant for an import)
 #include "sema/QualifiedTypeArity.hpp"  // fix #10446 / #10485: §2.2's arity selection among a
@@ -57158,6 +57159,37 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                 }
             }
         }
+        // fix #11371 (round 3) (§8.1 / §8.5 / §9.1 / §31.4 / stdlib §4.8 /
+        // stdlib §2.15, v0.376): `ToString` on a BUILT-IN RECORD receiver —
+        // the records the spec / stdlib declare as `public record` and this
+        // compiler models WITHOUT a user `ast::TypeDecl` (spec §31.4's
+        // `ExceptionInfo`, stdlib §4.8's `DictionaryEntry<K, V>`, stdlib
+        // §2.15's `JsonOptions`).
+        //
+        // §8.1 declares `ToString` on EVERY type (the universal Object
+        // surface) and §8.5 fixes a record's rendering — the record's own
+        // declared components. The member access was UNTYPED here (the
+        // built-in records carry no user TypeSymbol, so the ordinary
+        // member-lookup path never typed it), and the closed-surface block
+        // further down REJECTED it for `DictionaryEntry` (#2459) while
+        // codegen's #2457 backstop rejected it for the rest — a rule the
+        // spec DOES define, unanswered, while the equivalent USER record
+        // answered. Now it is typed `string` (§8.1's `ToString(): string`)
+        // and implemented by codegen's ONE §8.5 path for the family.
+        //
+        // ONE predicate for the family (`sema::isBuiltinRecordWithComponents`
+        // — the record whose runtime layout IS its declared components), the
+        // SAME predicate the boxing (§8.6), the equality (§9.1) and the
+        // text (§8.5) sites share.
+        if (ma.target && ma.member == "ToString") {
+            if (auto* tt = ctx_.exprType(*ma.target)) {
+                if (sema::isBuiltinRecordWithComponents(tt)) {
+                    ctx_.setExprType(
+                        &ma, ctx_.primitiveTypeRef(PrimitiveType::String));
+                    return;
+                }
+            }
+        }
         // #370 / §4.8 / fix #556: `Dictionary<K,V>.Keys` is `ICollection<K>`
         // and `.Values` is `ICollection<V>`.  The Dictionary has no user
         // TypeSymbol, so the ordinary member-lookup path never types these
@@ -60407,24 +60439,31 @@ void ExprTC::resolveMemberAccess(const ast::MemberAccessExpr& ma) {
                         // FIXED compile-time literal "DrainedEntry"
                         // (LlvmBackend_Calls2.cpp), mirroring
                         // classToStringThunk's no-override default for
-                        // every other class. DictionaryEntry's ToString (a
-                        // RECORD's §8.5 default is field-by-field, e.g.
-                        // "DictionaryEntry(Key: ..., Value: ...)") is NOT
-                        // implemented -- see below.
+                        // every other class.
+                        //
+                        // fix #11371 (round 3) (§8.5 / §9.1 / stdlib §4.8,
+                        // v0.376): DictionaryEntry's ToString is implemented
+                        // TOO, and by the ONE §8.5 path for the built-in
+                        // record family (its declared components, listed
+                        // field-by-field: "DictionaryEntry(Key: ..., Value:
+                        // ...)"), which the built-in-record member handler
+                        // above types (`string`, §8.1). So this block does
+                        // not see it any more -- the flag below keeps the
+                        // block's own logic honest if the order ever changes.
                         bool isToStringImplemented =
-                            isDrainedEntry && mbr == "ToString";
+                            (isDrainedEntry || isDictEntry) && mbr == "ToString";
                         bool isRecognizedDispose =
                             isDrainedEntry && mbr == "Dispose";
-                        // #2459: ToString (DictionaryEntry only --
-                        // DrainedEntry's is implemented, above), Equals,
-                        // and GetHashCode are genuinely DECLARED (§8.1/
-                        // §8.3/§8.5) but NOT implemented for either
-                        // sentinel: DictionaryEntry is a record whose
+                        // #2459: Equals and GetHashCode are genuinely
+                        // DECLARED (§8.1/§8.3/§8.5) but NOT implemented for
+                        // either sentinel: DictionaryEntry is a record whose
                         // default is field-by-field (needs K's/V's own
                         // recursive ToString/Equals/GetHashCode dispatch
                         // against a synthetic type with no TypeSymbol to
                         // derive the field layout from generically -- not
-                        // attempted here); DrainedEntry, despite being
+                        // attempted here; the BOXED faces work through the
+                        // box vtable's own slots, #11371, but the UNBOXED
+                        // ones are a separate gap); DrainedEntry, despite being
                         // DECLARED a class, is actually a plain value-
                         // struct at runtime (LlvmBackend_Stmts.cpp ~3643:
                         // "is a DrainedEntry<K,V> struct {K key; V*

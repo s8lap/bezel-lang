@@ -6913,6 +6913,19 @@ private:
     // formatted by its own type's ToString — recursing into nested records).
     llvm::Value* emitRecordToString(llvm::Value* recVal,
                                     const sema::TypeSymbol* rec);
+    // fix #11371 (round 3) (§8.5 / §9.1 / §31.4 / stdlib §4.8 / stdlib
+    // §2.15, v0.376): the §8.5 rendering of a BUILT-IN RECORD — the record's
+    // declared components, listed the §9.1 positional-record way. The ONE
+    // path for the family (`ExceptionInfo` / `DictionaryEntry<K, V>` /
+    // `JsonOptions`), reached from every spelling: the box's `ToString`
+    // thunk (§8.6), the direct `.ToString()` call, and the §18.5
+    // interpolation hole.
+    //
+    // Null when `rt` is not a built-in record whose runtime layout IS its
+    // declared components (`sema::isBuiltinRecordWithComponents`) or the
+    // value is not the record's struct.
+    llvm::Value* emitBuiltinRecordToString(llvm::Value* val,
+                                           const sema::TypeRef* rt);
     // The rendering itself, for a struct value whose fields are `parts` in
     // order: shared by the declared records and the `DictionaryEntry<K, V>`
     // the compiler models without a declaration (stdlib §4.8).

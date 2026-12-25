@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "sema/WithFamily.hpp"  // fix #11371 (round 3): isBuiltinRecordWithComponents — §8.5's built-in record family
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/ExprQueries.hpp"
@@ -6174,7 +6175,23 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
                 (concrete->declaration->kind == ast::TypeDeclKind::Record ||
                  concrete->declaration->kind == ast::TypeDeclKind::Enum ||
                  concrete->declaration->kind == ast::TypeDeclKind::Choice);
-            if (concreteRecordEnumOrChoice) {
+            // fix #11371 (round 3) (§8.5 / §9.1 / §31.4 / stdlib §4.8 /
+            // stdlib §2.15, v0.376): a BUILT-IN RECORD substitution joins them
+            // — the records the spec / stdlib declare as `public record` and
+            // this compiler models WITHOUT a user `ast::TypeDecl`, so the
+            // `concrete->declaration` test above never saw them and the call
+            // fell through to codegen's #5953 backstop ("`ToString` on `T` …
+            // is not yet implemented by this compiler for this receiver") —
+            // a rule §8.5 DOES define, unanswered, while the equivalent user
+            // record (the Record disjunct just above) answered.
+            //
+            // ONE predicate for the family
+            // (`sema::isBuiltinRecordWithComponents`), and the SAME
+            // `lowerValueSemMethodOn` dispatch the concrete receiver takes,
+            // so the generic face and the concrete face cannot disagree.
+            bool concreteBuiltinRecord =
+                sema::isBuiltinRecordWithComponents(concrete);
+            if (concreteRecordEnumOrChoice || concreteBuiltinRecord) {
                 if (llvm::Value* recv = lowerExpr(*ma->target))
                     return lowerValueSemMethodOn(concrete, recv, call, member);
             }
@@ -6226,6 +6243,24 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
         dispatchTy->declaration &&
         (dispatchTy->declaration->kind == ast::TypeDeclKind::Record ||
          dispatchTy->declaration->kind == ast::TypeDeclKind::Enum);
+    // fix #11371 (round 3) (§8.5 / §9.1 / §31.4 / stdlib §4.8 / stdlib §2.15,
+    // v0.376): a BUILT-IN RECORD's direct `.ToString()` — the records the
+    // spec / stdlib declare as `public record` and this compiler models WITHOUT
+    // a user `ast::TypeDecl`, so `namedValueSem` above (which reads
+    // `declaration->kind`) never saw them.
+    //
+    // The member is `ToString` ONLY: §8.5's rule for a record is its
+    // component listing, and that is what this routes to. `Equals` /
+    // `GetHashCode` on a built-in record are NOT routed here — the BOXED
+    // faces work (the box vtable's own slots, #11371) and the UNBOXED ones
+    // are a separate gap (they are refused at sema for `DictionaryEntry`,
+    // stdlib §4.8's own closed surface) — a different defect, not this one.
+    //
+    // ONE predicate for the family (`sema::isBuiltinRecordWithComponents` —
+    // the record whose runtime layout IS its declared components), the SAME
+    // predicate the boxing (§8.6) and the equality (§9.1) sites share.
+    bool builtinRecordValueSem = isToString &&
+        sema::isBuiltinRecordWithComponents(dispatchTy);
     // §35.7 (v0.210, #2083 rework finding 2): a CHOICE receiver's direct
     // `.Equals(other)` / `.GetHashCode()` — sema-legal for value-like choices
     // (the §35.7 use-site rule rejects the rest) — dispatches the synthesized
@@ -6267,7 +6302,7 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
                           bn == "TimeOnly";
     }
     if (!primValueSem && !namedValueSem && !choiceValueSem && !rangeValueSem &&
-        !builtinValueSem)
+        !builtinValueSem && !builtinRecordValueSem)
         return nullptr;
 
     llvm::Value* recv = lowerExpr(*ma->target);
@@ -6717,6 +6752,34 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
             other = builder_.CreateLoad(rst, other, "rng.other");
         if (other->getType() != rst) return nullptr;
         return emitRangeStorageEquals(recv, other);
+    }
+    // fix #11371 (round 3) (§8.5 / §9.1 / §31.4 / stdlib §4.8 / stdlib
+    // §2.15, v0.376): a BUILT-IN RECORD's direct `.ToString()`.
+    //
+    // §8.5 fixes a record's rendering: the declared components, listed
+    // (`"TypeName(Prop: value, …)"`). The built-in records the spec / stdlib
+    // declare as `public record` carry NO user `ast::TypeDecl`, so the
+    // `recvTy->declaration` gate just below never saw them and the call fell
+    // to codegen's #2457 backstop ("`ToString` … is declared via the
+    // universal Object contract but is not yet implemented by this compiler
+    // for this receiver") — an honest refusal of a rule the spec DOES
+    // define, while the equivalent user record answered.
+    //
+    // The answer is `emitBuiltinRecordToString` — the ONE §8.5 path for the
+    // family, the SAME function the box's `ToString` thunk (§8.6) and the
+    // §18.5 interpolation hole call — so the four spellings of one rule
+    // (boxed `o.ToString()`, boxed `$"{o}"`, unboxed `r.ToString()`, unboxed
+    // `$"{r}"`) cannot disagree, and the unboxed answer is the user twin's.
+    //
+    // ONE predicate for the family (`sema::isBuiltinRecordWithComponents`).
+    // `Equals` / `GetHashCode` are NOT routed here — they are a separate
+    // gap (the BOXED faces work through the box vtable's own slots; the
+    // UNBOXED ones are refused at sema for `DictionaryEntry`, stdlib §4.8's
+    // own closed surface).
+    if (isToString && sema::isBuiltinRecordWithComponents(recvTy)) {
+        if (llvm::Value* r = emitBuiltinRecordToString(recv, recvTy))
+            return r;
+        return nullptr;
     }
     if (recvTy->kind != sema::TypeRef::Kind::Named ||
         !recvTy->declaration)

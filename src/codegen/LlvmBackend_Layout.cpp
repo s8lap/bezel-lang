@@ -7104,6 +7104,26 @@ llvm::GlobalVariable* Emitter::importedCalleeBoxVtable(
     if (bare.kind == K::Primitive) return ownVt;
     // The entry's box vtable is one per program (ensureDictEntryBoxVtable).
     if (isDictEntryRecordTy(&bare)) return ownVt;
+    // fix #11371 (round 3) (§8.6 / §2.8.3 rule 4 / §31.4 / stdlib §2.15,
+    // v0.376): the WHOLE built-in record family crosses with the vtable of
+    // THIS module's mint — the same footing the entry has just above.
+    //
+    // A built-in record's box vtable (and its descriptor) are minted under
+    // the type's FULL §2.8.3 rule-4 identity as a `linkonce_odr` global, so
+    // every module's copy of ONE instantiation merges into ONE address
+    // program-wide — exactly the entry's, and exactly the `Range<T>`'s
+    // (#10782's arm just below). So the callee CAN name the type and
+    // recognise the box this module minted.
+    //
+    // Without this the arm below ("a declaration-less Named built-in … stays
+    // REFUSED") fired for the built-in records, and passing one to an
+    // IMPORTED member's `Object` parameter was refused outright — a §8.6
+    // boxing the spec requires, refused because the box's identity was
+    // looked up through the USER-declaration path, which a built-in record
+    // (no user `ast::TypeDecl`) never has.
+    //
+    // ONE predicate for the family (`sema::isBuiltinRecordWithComponents`).
+    if (sema::isBuiltinRecordWithComponents(&bare)) return ownVt;
     // An INLINE ARRAY, a SPAN and the unit value box with a vtable and a
     // descriptor minted on demand PER MODULE and with no exported twin: the
     // callee cannot recognise such a box, so they stay REFUSED.

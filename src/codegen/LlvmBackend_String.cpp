@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "sema/WithFamily.hpp"  // fix #11371 (round 3): isBuiltinRecordWithComponents — §8.5's built-in record family
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/RefCounting.hpp"
 
@@ -3668,6 +3669,24 @@ llvm::Value* Emitter::tryOpaqueSlotBuiltinRender(llvm::Value* val,
     // initializer so the interp falls through to lowerObjectToString →
     // vtable[kToStringSlot] → emitRangeToString.
     if (rangeBoxable(srcRt)) return nullptr;
+    // fix #11371 (round 3) (§8.6 / §8.5 / §31.4 / stdlib §2.15, v0.376): the
+    // BUILT-IN RECORDS are in `kNonHeapReservedBuiltins` too (so
+    // `isVtableLessBuiltinClassName` answers true for `ExceptionInfo` and
+    // `JsonOptions`), but #11371 gave them a real Bezel vtable — they are
+    // VALUE types (§9.1), so §8.6 boxes them into `Object` like a user
+    // record, and the box carries the record's own runtime type identity at
+    // word 0. The premise this helper's narrowing rests on ("the runtime value
+    // is a plain C struct with NO vtable") is therefore FALSE for them, and
+    // the helper's answer is the literal type name ("ExceptionInfo") —
+    // exactly the wrong rendering, the same wrong answer #3127 fixed for
+    // `Range<T>` just above.
+    //
+    // Decline for the whole family, so the hole falls through to
+    // `lowerObjectToString` → vtable[kToStringSlot] → the box's own ToString
+    // thunk → the record's §8.5 rendering (its declared components).
+    //
+    // ONE predicate for the family (`sema::isBuiltinRecordWithComponents`).
+    if (sema::isBuiltinRecordWithComponents(srcRt)) return nullptr;
     // The receiver retains NOTHING (the literal has a sentinel rc), so this
     // is a pure replacement of the broken `lowerObjectToString` call site —
     // no memory obligation added for the renderer.
@@ -3794,12 +3813,12 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
         phi->addIncoming(nullStr, nullEnd);
         return phi;
     }
-    // A `DictionaryEntry<K, V>` is a positional record without a declaration
-    // (stdlib §4.8), so it lists its two components as §9.1's records do.
-    if (isDictEntryRecordTy(fieldTy) && val->getType()->isStructTy())
-        return emitComponentListToString(val, "DictionaryEntry",
-                                         {{"Key", fieldTy->genericArgs[0], 0},
-                                          {"Value", fieldTy->genericArgs[1], 1}});
+    // A built-in record (`ExceptionInfo` §31.4, `DictionaryEntry<K, V>` stdlib
+    // §4.8, `JsonOptions` stdlib §2.15) has no `ast::TypeDecl`; it lists its
+    // declared components as §9.1's records do (§8.5).
+    if (val->getType()->isStructTy() &&
+        sema::isBuiltinRecordWithComponents(fieldTy))
+        return emitBuiltinRecordToString(val, fieldTy);
     // fix #2913 (spec §8.5 inline-array row / §18.5, v0.240): an INLINE ARRAY
     // renders as its type's NAME. §8.5 is explicit, and explicit about why:
     //
@@ -4587,6 +4606,31 @@ llvm::Value* Emitter::emitRecordToString(llvm::Value* recVal,
         parts.push_back({m->name, recordMemberTypeResolved(m), slot});
     }
     return emitComponentListToString(recVal, rec->name, parts);
+}
+
+// §8.5 / §9.1 (fix #11371): the text of a built-in record, through the renderer
+// of the declared records. The members come from the list that the equality and
+// the hash read; the names from `sema::builtinRecordComponents`. Only a record
+// whose runtime layout is its components gets here, so `Range<T>` does not.
+llvm::Value* Emitter::emitBuiltinRecordToString(llvm::Value* val,
+                                                const sema::TypeRef* rt) {
+    if (!val || !val->getType()->isStructTy()) return nullptr;
+    if (!sema::isBuiltinRecordWithComponents(rt)) return nullptr;
+    std::vector<RecordMember> members;
+    std::vector<sema::TypeRef> primTypes;
+    if (!collectBuiltinRecordMembers(rt, members, primTypes)) return nullptr;
+    const std::string_view head = sema::builtinRecordName(rt);
+    const auto comps = sema::builtinRecordComponents(head);
+    std::vector<ToStringComponent> parts;
+    parts.reserve(members.size());
+    for (const RecordMember& m : members) {
+        std::string_view name;
+        for (const sema::BuiltinRecordComponent& c : comps)
+            if (static_cast<unsigned>(c.slot) == m.slot) { name = c.name; break; }
+        if (name.empty()) return nullptr;
+        parts.push_back({name, m.declaredTy, m.slot});
+    }
+    return emitComponentListToString(val, head, parts);
 }
 
 llvm::Value* Emitter::emitComponentListToString(

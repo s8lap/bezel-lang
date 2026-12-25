@@ -15,6 +15,7 @@
 #include "codegen/LlvmBackend_TextReader.hpp"  // fix #9199: the ONE built-in `TextReader.ReadToEnd()` classifier (lowering + consumer-side classification)
 #include "codegen/LlvmBackend_NullCondMRef.hpp"  // fix #10431: the ONE `?.` §27.6 method-reference receiver gate (formation + producer admission)
 #include "sema/GenericParams.hpp"  // fix #3143: the ONE both-sources generic-param walk (§14.1/§12.9/§2.5)
+#include "sema/WithFamily.hpp"  // fix #11371 (round 3): isBuiltinRecordWithComponents — §8.5/§9.1 the built-in record family
 
 #include "common/OwnershipFacts.hpp"  // #1414 stage 4: shared ownership-facts core
 
@@ -743,6 +744,47 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                        concrete->declaration->kind ==
                                            ast::TypeDeclKind::Record) {
                                 return true;
+                            } else if (sema::isBuiltinRecordWithComponents(
+                                           concrete)) {
+                                // fix #11371 (round 3) (§8.5 / §9.1 / §14.1 /
+                                // §14.2 / §31.4 / stdlib §4.8 / stdlib §2.15,
+                                // v0.376): the BUILT-IN RECORD family joins
+                                // the Record disjunct above — the records the
+                                // spec / stdlib declare as `public record` and
+                                // this compiler models WITHOUT a user
+                                // `ast::TypeDecl`, so the
+                                // `concrete->declaration->kind == Record` test
+                                // above never saw them.
+                                //
+                                // THE LOCKSTEP (the same contract the concrete
+                                // arm spells out): the lowering side answers
+                                // the same question with the SAME predicate —
+                                // `sema::isBuiltinRecordWithComponents` — and
+                                // lowers the built-in record's §8.5 rendering
+                                // (`emitBuiltinRecordToString` →
+                                // `emitComponentListToString` →
+                                // `emitStringConcat`), whose FINAL
+                                // concatenation mints a fresh heap `bz.string`
+                                // at rc := 1. So the result IS the producer's
+                                // +1 and the consumer owes it exactly one
+                                // release.
+                                //
+                                // MEASURED (this lane's own ASan leg): without
+                                // this arm, an arrow-bodied generic method
+                                // `static method Show<T>(v: T): string =>
+                                // v.ToString();` called with a built-in record
+                                // leaked the render — the arrow body's string
+                                // mint (`emitFunctionBody`'s `=> expr` face)
+                                // classifies its operand with
+                                // `isPlusOneStringProducer` and RETAINED it
+                                // (the borrow case), so the producer's +1 was
+                                // never dropped: "SUMMARY: AddressSanitizer:
+                                // 178 byte(s) leaked in 4 allocation(s)" for
+                                // the two calls of the probe. The USER twin
+                                // (`record EInfo(TypeName: string, …)`) was
+                                // clean on the same program — the two
+                                // spellings of §8.5's ONE rule must not differ.
+                                return true;
                             } else if (concrete->kind == K::Named &&
                                        concrete->declaration &&
                                        concrete->declaration->kind ==
@@ -1168,6 +1210,43 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                         if (recordIsAutoBearing(tt->declaration))
                             return true;  // emitRecordToString → rc=1 heap string
                     }
+                    // fix #11371 (round 3) (§8.5 / §9.1 / §31.4 / stdlib §4.8 /
+                    // stdlib §2.15, v0.376): the BUILT-IN RECORD family joins
+                    // the Record arm above — the records the spec / stdlib
+                    // declare as `public record` and this compiler models
+                    // WITHOUT a user `ast::TypeDecl`, so the `tt->declaration`
+                    // test the Record arm reads is NULL for every one of them
+                    // and the arm could not see them.
+                    //
+                    // The LOCKSTEP is the whole contract (see the note above):
+                    // the lowering side answers the same question with the
+                    // SAME predicate — `sema::isBuiltinRecordWithComponents`
+                    // — and lowers the built-in record's §8.5 rendering
+                    // (`emitBuiltinRecordToString` → `emitComponentListToString`
+                    // → `emitStringConcat`), whose FINAL concatenation mints a
+                    // fresh heap `bz.string` at rc := 1. So the result IS the
+                    // producer's +1 and the consumer owes it exactly one
+                    // release.
+                    //
+                    // MEASURED (this lane's own ASan leg): without this arm
+                    // `Console.WriteLine(r.ToString())` on an `ExceptionInfo`
+                    // leaked the render — "SUMMARY: AddressSanitizer: 89
+                    // byte(s) leaked in 2 allocation(s)" (the 32-byte header +
+                    // the 57-byte data buffer) — because the console's #1031
+                    // producer discharge (`tryLowerConsoleCall`'s
+                    // `isPlusOneStringProducer` arm) did not recognise the
+                    // argument as a producer, so nothing dropped the +1. The
+                    // USER twin (`record EInfo(TypeName: string, …)`) was clean
+                    // on the same program — the two spellings of §8.5's ONE
+                    // rule must not differ.
+                    //
+                    // The predicate is the ONE family predicate, so a built-in
+                    // record whose layout is NOT its components (stdlib §9.8's
+                    // `Range<T>`, whose §8.5 rendering is `emitRangeToString`
+                    // and is recognised by the Span/Range arm below) is not
+                    // admitted here.
+                    if (sema::isBuiltinRecordWithComponents(tt))
+                        return true;  // emitBuiltinRecordToString → rc=1 heap string
                     // #2479 / §35.7 (mirrors the Record recognizer just above,
                     // same shape as #2065): a CONCRETE choice receiver's
                     // `.ToString()`, when auto-hashable, dispatches

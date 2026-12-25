@@ -3,6 +3,7 @@
 // contract clauses, generic member functions, static fields and their initialisation.
 
 #include "codegen/LlvmBackend_impl.hpp"
+#include "sema/WithFamily.hpp"  // fix #11371 (round 3): isBuiltinRecordWithComponents — §8.5's built-in record family
 #include "codegen/EnumeratorDispatch.hpp"
 #include "codegen/InterfaceVariance.hpp"
 #include "codegen/ErasedBodyUse.hpp"  // fix #11040: what each member's body compiled with no binding uses
@@ -4855,7 +4856,23 @@ llvm::Value* Emitter::emitTypeParamPatternTest(const sema::TypeRef* ct,
 
     // An entry (stdlib §4.8) is a sealed value type: over a box the test is the
     // box's own type, over an unboxed value it is decided statically.
-    if (isDictEntryRecordTy(ct) || isNullableDictEntryTy(ct)) {
+    //
+    // fix #11371 (round 3) (§19.3 / §19.5 / §31.4 / stdlib §2.15, v0.376):
+    // the WHOLE built-in record family answers here, not just the entry: a
+    // built-in record is a sealed value type exactly as the entry is (spec
+    // §31.4's `ExceptionInfo`, stdlib §2.15's `JsonOptions`), so over a box
+    // the test is the box's own runtime type identity (§8.6 / §12.7 — the
+    // box's word 0, the SAME global the type test reads through
+    // `boxDescriptorFor`), and over an unboxed value it is decided
+    // statically.
+    //
+    // ONE predicate for the family (`sema::isBuiltinRecordWithComponents` —
+    // the record whose runtime layout IS its declared components), the SAME
+    // predicate the boxing (§8.6), the equality (§9.1) and the text (§8.5)
+    // sites share: the identity a type test reads and the identity the box
+    // bears are the SAME global, so the test cannot drift from the box.
+    if (isDictEntryRecordTy(ct) || isNullableDictEntryTy(ct) ||
+        sema::isBuiltinRecordWithComponents(ct)) {
         if (scrut->getType()->isPointerTy())
             return scrutObjectLike() ? guardedIsA(boxDescriptorFor(ct))
                                      : builder_.getInt1(false);
