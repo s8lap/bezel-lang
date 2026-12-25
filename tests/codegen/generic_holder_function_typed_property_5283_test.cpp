@@ -8,12 +8,12 @@
 //  1. `makePropertyThunk` (src/codegen/LlvmBackend_Layout.cpp) computes the
 //     thunk's result type `retTy = lowerType(pd->type.get())` — and builds
 //     `thunkFnTy` from it — roughly 130 lines BEFORE it installs the receiver's
-//     §14.1 generic substitution (`genericSubst_ = {T -> lowerTypeRef(arg)}`).
-//     At `retTy` time `genericSubst_` was still the CALLER's (empty in a
-//     non-generic `Main`), so `lowerType` on the property's declared bare `T`
-//     missed `lowerTypeRef`'s substitution lookup and fell through to the
-//     bare-parameter placeholder `i32()`. The BODY, emitted later with the
-//     substitution correctly installed, then loaded the real
+//     §14.1 generic substitution (`subst_.llvmTypes() = {T ->
+//     lowerTypeRef(arg)}`). At `retTy` time `subst_` was still the CALLER's
+//     (empty in a non-generic `Main`), so `lowerType` on the property's
+//     declared bare `T` missed `lowerTypeRef`'s substitution lookup and fell
+//     through to the bare-parameter placeholder `i32()`. The BODY, emitted
+//     later with the substitution correctly installed, then loaded the real
 //     `class.Holder$spec0` field — a `ptr` at `T = () -> int`, since a function
 //     value is a closure-cell pointer (§27.6) — and emitted `ret ptr %3` from a
 //     function declared `i32 (ptr)`. LLVM's verifier rejects that outright:

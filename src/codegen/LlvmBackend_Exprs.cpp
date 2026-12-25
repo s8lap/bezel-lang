@@ -307,7 +307,7 @@ const char* radixTypeName(sema::PrimitiveType p) {
 // LOCAL call within the defining module never runs this placeholder at all —
 // it monomorphizes its own specialized version instead (confirmed: the
 // single-module twin already computes correctly, via the pre-existing
-// `genericSubstSemaTy_` substitution). So once we are lowering a call inside
+// `subst_.semaTypes()` substitution). So once we are lowering a call inside
 // this exact placeholder body, treating a still-bare `T` as `int` is not a
 // guess: it is the one representation every possible caller has already been
 // forced into.
@@ -1534,7 +1534,7 @@ const sema::TypeRef* Emitter::thisReceiverTypeRef(const ast::Expr* e) {
         // outright (review w03), while the specialization was fine. The LOAD
         // keeps answering in the template (its own placeholder layout is the
         // one `this` points at, as before this fix).
-        if (!receiverSubstIsLive(ts)) return nullptr;
+        if (!subst_.bindsParametersOf(ts)) return nullptr;
     }
     auto ref = std::make_unique<sema::TypeRef>();
     ref->kind = sema::TypeRef::Kind::Named;
@@ -1544,8 +1544,8 @@ const sema::TypeRef* Emitter::thisReceiverTypeRef(const ast::Expr* e) {
     // `this` renders as its instantiation.
     const std::vector<std::string_view> gp = sema::genericParamNames(ts);
     for (std::string_view n : gp) {
-        auto it = genericSubstSemaTy_.find(n);
-        if (it == genericSubstSemaTy_.end() || !it->second) break;
+        auto it = subst_.semaTypes().find(n);
+        if (it == subst_.semaTypes().end() || !it->second) break;
         ref->genericArgs.push_back(const_cast<sema::TypeRef*>(it->second));
     }
     return types_->adopt(std::move(ref));
@@ -2582,7 +2582,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             if (!ty || !v || !v->getType()->isStructTy() ||
                 isNullableValueTy(ty) ||
                 ty->kind != sema::TypeRef::Kind::Named || ty->declaration ||
-                genericSubstSemaTy_.empty())
+                subst_.semaTypes().empty())
                 return ty;
             const sema::TypeRef* cand = nullptr;
             if (ty->nullable) {
@@ -2622,7 +2622,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // which this helper does not replicate.
         auto resolveBareTParamConcreteHoleTy =
             [&](const sema::TypeRef* ty, llvm::Value* v) -> const sema::TypeRef* {
-            if (!ty || !v || ty->nullable || genericSubstSemaTy_.empty() ||
+            if (!ty || !v || ty->nullable || subst_.semaTypes().empty() ||
                 !isBareTypeParamRef(ty))
                 return ty;
             const sema::TypeRef* cand = resolveTypeParamRef(ty);
@@ -3501,7 +3501,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // (`val: T`) — resolve it via the active generic
                     // substitution first, the SAME resolution
                     // `emitValueToString`'s bare-T redirect uses
-                    // (LlvmBackend_String.cpp, the `genericSubstSemaTy_` block
+                    // (LlvmBackend_String.cpp, the `subst_.semaTypes()` block
                     // just above its final fallback) and the bare-T redirect
                     // `lowerCall` uses for a direct `.ToString()` call
                     // (LlvmBackend_Calls2.cpp, the `isToString &&
@@ -3523,9 +3523,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         !structRt->declaration && structRt->astNode &&
                         structRt->astNode->name &&
                         structRt->astNode->name->parts.size() == 1 &&
-                        !genericSubstSemaTy_.empty()) {
+                        !subst_.semaTypes().empty()) {
                         auto sit = substSemaFind(structRt);
-                        if (sit != genericSubstSemaTy_.end() && sit->second &&
+                        if (sit != subst_.semaTypes().end() && sit->second &&
                             sit->second->declaration)
                             structRt = sit->second;
                     }
@@ -3563,9 +3563,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                             !brt->declaration && brt->astNode &&
                             brt->astNode->name &&
                             brt->astNode->name->parts.size() == 1 &&
-                            !genericSubstSemaTy_.empty()) {
+                            !subst_.semaTypes().empty()) {
                             auto sit = substSemaFind(brt);
-                            if (sit != genericSubstSemaTy_.end() && sit->second)
+                            if (sit != subst_.semaTypes().end() && sit->second)
                                 brt = sit->second;
                         }
                         if (sema::isBuiltinRecordWithComponents(brt))
@@ -3969,13 +3969,13 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // `GetFirst(): TFirst` body `return _first!` emits a
                 // `ret { i8, i32 } %2` against an `i32` function → IR-verify
                 // failure. Fix: when the operand TypeRef is a nullable bare
-                // type-param, resolve it through genericSubstSemaTy_ to its
+                // type-param, resolve it through subst_.semaTypes() to its
                 // concrete sema type (nullableTypeParamConcrete does this),
                 // and if that concrete nullable IS a nullable value type,
                 // treat it the same as the direct isNullableValueTy case.
                 if (rt->nullable &&
                     rt->kind == sema::TypeRef::Kind::Named &&
-                    !rt->declaration && !genericSubstSemaTy_.empty()) {
+                    !rt->declaration && !subst_.semaTypes().empty()) {
                     sema::TypeRef concNullable;
                     if (nullableTypeParamConcrete(rt, concNullable) &&
                         isNullableValueTy(&concNullable)) {
@@ -4085,18 +4085,18 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     // paths below (CompareTo, etc.) fire — instead of falling
                     // through to an interface dispatch that returned 0.
                     if (tt && tt->kind == sema::TypeRef::Kind::Named &&
-                        !tt->declaration && !genericSubstSemaTy_.empty() &&
+                        !tt->declaration && !subst_.semaTypes().empty() &&
                         tt->astNode && tt->astNode->name &&
                         tt->astNode->name->parts.size() == 1) {
                         auto it = substSemaFind(tt);
-                        if (it != genericSubstSemaTy_.end() && it->second &&
+                        if (it != subst_.semaTypes().end() && it->second &&
                             it->second->kind == sema::TypeRef::Kind::Primitive)
                             tt = const_cast<sema::TypeRef*>(it->second);
                     }
                     // fix #5035 (§14.1, v0.307): the EXPORTER's own placeholder
                     // compile of a public generic method (T's LLVM
                     // representation defaults to i32, #2821) has NO active
-                    // `genericSubstSemaTy_` entry — that map is only populated
+                    // `subst_.semaTypes()` entry — that map is only populated
                     // for a per-call-site monomorphization, and the placeholder
                     // is compiled once, generically, for cross-module linkage.
                     // So the `#730` substitution above never fires there, `tt`
@@ -4674,11 +4674,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 if (argTy &&
                                     argTy->kind == sema::TypeRef::Kind::Named &&
                                     !argTy->declaration &&
-                                    !genericSubstSemaTy_.empty() &&
+                                    !subst_.semaTypes().empty() &&
                                     argTy->astNode && argTy->astNode->name &&
                                     argTy->astNode->name->parts.size() == 1) {
                                     auto ait = substSemaFind(argTy);
-                                    if (ait != genericSubstSemaTy_.end() &&
+                                    if (ait != subst_.semaTypes().end() &&
                                         ait->second &&
                                         ait->second->kind ==
                                             sema::TypeRef::Kind::Primitive)
@@ -7127,7 +7127,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             // are the INSTANTIATED ones, so the receiver's substitution is
             // installed around the whole block (the lambda path's #6721
             // capture does the same).
-            RecordSubstGuard vsubst(this, captureRecvTy);
+            TypeSubstitution::Scope vsubst(
+                subst_, recordBindings(captureRecvTy));
             // The env block's address: the cell's env slot (index 1).
             llvm::Value* envPtr = builder_.CreateLoad(
                 ptrTy(),
@@ -7636,7 +7637,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // recordStruct(ms->parent) re-registers fieldIndex_ for this
                 // instantiation; without it the placeholder layout's
                 // index/type is used. A no-op for a non-generic record.
-                RecordSubstGuard ncSubst(this, tt);
+                TypeSubstitution::Scope ncSubst(subst_, recordBindings(tt));
                 recordStruct(ms->parent);  // register specialized fieldIndex_
                 auto idxIt = fieldIndex_.find(ms);
                 if (idxIt == fieldIndex_.end()) return nullptr;
@@ -8832,8 +8833,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                         // `.` form's qualified-getter path so a generic class's
                         // `T`-typed field read inside the body resolves against
                         // the receiver's concrete type args.
-                        auto ncSavedSubst = genericSubst_;
-                        auto ncSavedSemaTy = genericSubstSemaTy_;
+                        auto ncSavedSubst = subst_.llvmTypes();
+                        auto ncSavedSemaTy = subst_.semaTypes();
                         if (ncPropSym->parent) {
                             // fix #10432 (§26.4 *Type-parameter binding* /
                             // §7.5, v0.361): the receiver of a `?.` access
@@ -8902,8 +8903,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                                 ncSubst = ncLit->second;
                                         }
                                     }
-                                    genericSubst_ = std::move(ncSubst);
-                                    genericSubstSemaTy_ = std::move(ncSema);
+                                    subst_.unscopedWrite().llvmTypes =
+                                        std::move(ncSubst);
+                                    subst_.unscopedWrite().semaTypes =
+                                        std::move(ncSema);
                                 }
                             }
                         }
@@ -8937,8 +8940,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                                                  ncGetter);
                         ncRaw = boxForTarget(ncRaw, ncDeclTy, ncGetter);
                         currentThis_ = ncSavedThis;
-                        genericSubst_ = std::move(ncSavedSubst);
-                        genericSubstSemaTy_ = std::move(ncSavedSemaTy);
+                        subst_.unscopedWrite().llvmTypes =
+                            std::move(ncSavedSubst);
+                        subst_.unscopedWrite().semaTypes =
+                            std::move(ncSavedSemaTy);
                     } else {
                         // §23.3 block-form getter: call the standalone getter
                         // function (ncPd is non-null — blockGetterOf returns
@@ -9055,8 +9060,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 ncPd, ncBlockAcc, /*ps=*/ncPropSym,
                                 /*psKey=*/ncPropSym,
                                 /*mintReaderRef=*/false);
-                        genericSubst_ = std::move(ncSavedSubst.subst);
-                        genericSubstSemaTy_ = std::move(ncSavedSubst.semaTy);
+                        subst_.unscopedWrite().llvmTypes =
+                            std::move(ncSavedSubst.subst);
+                        subst_.unscopedWrite().semaTypes =
+                            std::move(ncSavedSubst.semaTy);
                         ncRaw = builder_.CreateCall(
                             ncGetterFn->getFunctionType(), ncGetterFn, {obj});
                         emitPendingCheck();  // §31.1/§31.2: throw propagation
@@ -9344,8 +9351,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 nm->target.get(), ncVirtSym->parent);
                             ncVDeclTy = ctx_.resolvedType(*ncVpd->type);
                             ncVValTy = lowerType(ncVpd->type.get());
-                            genericSubst_ = std::move(ncVSavedSubst.subst);
-                            genericSubstSemaTy_ =
+                            subst_.unscopedWrite().llvmTypes =
+                                std::move(ncVSavedSubst.subst);
+                            subst_.unscopedWrite().semaTypes =
                                 std::move(ncVSavedSubst.semaTy);
                         } else if (sema::TypeRef* tr =
                                        ctx_.importedMemberType(ncVirtSym)) {
@@ -9413,7 +9421,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     // the ACTIVE substitution too.
                                     if (ncVSubTy && ncVSubTy != ncVDeclTy)
                                         ncVSubTy = types_->substitute(
-                                            ncVSubTy, genericSubstSemaTy_);
+                                            ncVSubTy, subst_.semaTypes());
                                     if (ncVSubTy && ncVSubTy != ncVDeclTy)
                                         if (llvm::Type* ncVBoundTy =
                                                 lowerTypeRef(ncVSubTy))
@@ -9649,11 +9657,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             std::unordered_map<std::string_view, llvm::Type*> ncSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*> ncSema;
             receiverInstantiationSubst(ncRecvTy, ms->parent, ncSubst, ncSema);
-            auto ncSavedSubst = genericSubst_;
-            auto ncSavedSemaTy = genericSubstSemaTy_;
+            auto ncSavedSubst = subst_.llvmTypes();
+            auto ncSavedSemaTy = subst_.semaTypes();
             if (!ncSubst.empty()) {
-                genericSubst_ = ncSubst;
-                genericSubstSemaTy_ = ncSema;
+                subst_.unscopedWrite().llvmTypes = ncSubst;
+                subst_.unscopedWrite().semaTypes = ncSema;
             }
             auto idxIt = fieldIndex_.find(ms);
             // fix #3218 (§7.5 / §2.5, v0.254): a `?.` on a CLASS-TYPED FIELD of
@@ -9673,15 +9681,15 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 idxIt = fieldIndex_.find(ms);
             }
             if (idxIt == fieldIndex_.end()) {
-                genericSubst_ = ncSavedSubst;
-                genericSubstSemaTy_ = ncSavedSemaTy;
+                subst_.unscopedWrite().llvmTypes = ncSavedSubst;
+                subst_.unscopedWrite().semaTypes = ncSavedSemaTy;
                 return nullptr;
             }
             st = classStruct(ms->parent);
             memIdx = idxIt->second;
             memTy = st->getElementType(memIdx);
-            genericSubst_ = ncSavedSubst;
-            genericSubstSemaTy_ = ncSavedSemaTy;
+            subst_.unscopedWrite().llvmTypes = ncSavedSubst;
+            subst_.unscopedWrite().semaTypes = ncSavedSemaTy;
         }
         // The §7.5 result form the member lifts to. A reference-typed member is a
         // (possibly-null) pointer; a value-typed member is the tagged
@@ -13513,10 +13521,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 builder_.CreateStore(obj, tmp);
                 obj = tmp;
             }
-            // CG-generic: set up genericSubst_ for the receiver's type so
+            // CG-generic: set up subst_ for the receiver's type so
             // that fields accessed inside the getter use the right struct.
-            auto savedSubst = genericSubst_;
-            auto savedSemaTy = genericSubstSemaTy_;
+            auto savedSubst = subst_.llvmTypes();
+            auto savedSemaTy = subst_.semaTypes();
             // fix-forward #10459 (§12, §14.1, v0.361): did this read install
             // the receiver's instantiation for the getter body? A `this` /
             // `base` receiver has no expression type, so neither branch
@@ -13578,9 +13586,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 std::unordered_map<std::string_view, llvm::Type*> newSubst;
                                 // §14.1 (#768): build the SEMA-type substitution
                                 // too — the getter body resolves the member type
-                                // (e.g. `_v: T?`) through genericSubstSemaTy_, so
-                                // without it a generic nullable field read with
-                                // the wrong type (wrong value / mismatched ICmp).
+                                // (e.g. `_v: T?`) through subst_.semaTypes(),
+                                // so without it a generic nullable field read
+                                // with the wrong type (wrong value / mismatched
+                                // ICmp).
                                 std::unordered_map<std::string_view,
                                                    const sema::TypeRef*> newSema;
                                 for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
@@ -13604,8 +13613,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                             newSubst = lit->second;
                                     }
                                 }
-                                genericSubst_ = std::move(newSubst);
-                                genericSubstSemaTy_ = std::move(newSema);
+                                subst_.unscopedWrite().llvmTypes =
+                                    std::move(newSubst);
+                                subst_.unscopedWrite().semaTypes =
+                                    std::move(newSema);
                                 recvSubstInstalled10459 = true;
                             }
                         } else if (recvTy &&
@@ -13638,8 +13649,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 ancSema;
                             if (computeAncestorGenericSubst(recvTy, ps->parent,
                                                             ancSubst, ancSema)) {
-                                genericSubst_ = std::move(ancSubst);
-                                genericSubstSemaTy_ = std::move(ancSema);
+                                subst_.unscopedWrite().llvmTypes =
+                                    std::move(ancSubst);
+                                subst_.unscopedWrite().semaTypes =
+                                    std::move(ancSema);
                                 recvSubstInstalled10459 = true;
                             }
                         }
@@ -13796,8 +13809,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             currentEnumMethod_ = savedEnumMethod;
             currentChoiceMethod_ = savedChoiceMethod;
             currentThis_ = saved;
-            genericSubst_ = std::move(savedSubst);
-            genericSubstSemaTy_ = std::move(savedSemaTy);
+            subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
             // fix #2751 / §28.3 "Unbound owned temporaries" (v0.240): the
             // EXPRESSION-BODIED getter spelling of the unbound-owned-receiver
             // reclaim — `(new Src()).N` where `N`'s getter is `=> _v`. See
@@ -13968,10 +13981,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
                 if (computeAncestorGenericSubst(recvTy2, ps2->parent,
                                                 ancSubst, ancSema)) {
-                    savedSubst = std::move(genericSubst_);
-                    savedSema = std::move(genericSubstSemaTy_);
-                    genericSubst_ = std::move(ancSubst);
-                    genericSubstSemaTy_ = std::move(ancSema);
+                    savedSubst = std::move(subst_.unscopedWrite().llvmTypes);
+                    savedSema = std::move(subst_.unscopedWrite().semaTypes);
+                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
                     substInstalled = true;
                 }
             } else if (recvTy2 && ps2 &&
@@ -14050,8 +14063,8 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             llvm::Function* getterFn = ensurePropertyBlockGetter(pd, acc, ps2, ps2,
                                                                 /*mintReaderRef=*/true);
             if (substInstalled) {
-                genericSubst_ = std::move(savedSubst);
-                genericSubstSemaTy_ = std::move(savedSema);
+                subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+                subst_.unscopedWrite().semaTypes = std::move(savedSema);
             }
             llvm::Value* res = builder_.CreateCall(getterFn->getFunctionType(),
                                                    getterFn, {obj});
@@ -14247,10 +14260,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 newSema[gpNames[gi]] =
                                     resolveTypeParamRef(recvTy->genericArgs[gi]);
                             }
-                            auto savedSubst = genericSubst_;
-                            auto savedSemaTy = genericSubstSemaTy_;
-                            genericSubst_ = std::move(newSubst);
-                            genericSubstSemaTy_ = std::move(newSema);
+                            auto savedSubst = subst_.llvmTypes();
+                            auto savedSemaTy = subst_.semaTypes();
+                            subst_.unscopedWrite().llvmTypes =
+                                std::move(newSubst);
+                            subst_.unscopedWrite().semaTypes =
+                                std::move(newSema);
                             auto idxIt = fieldIndex_.find(ps);
                             if (idxIt != fieldIndex_.end()) {
                                 llvm::StructType* st =
@@ -14262,13 +14277,16 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                                             idxIt->second);
                                 llvm::Value* res =
                                     builder_.CreateLoad(fty, fieldAddr);
-                                genericSubst_ = std::move(savedSubst);
-                                genericSubstSemaTy_ =
+                                subst_.unscopedWrite().llvmTypes =
+                                    std::move(savedSubst);
+                                subst_.unscopedWrite().semaTypes =
                                     std::move(savedSemaTy);
                                 return res;
                             }
-                            genericSubst_ = std::move(savedSubst);
-                            genericSubstSemaTy_ = std::move(savedSemaTy);
+                            subst_.unscopedWrite().llvmTypes =
+                                std::move(savedSubst);
+                            subst_.unscopedWrite().semaTypes =
+                                std::move(savedSemaTy);
                         }
                     }
                     // fix #11040 (§2.8.3 rule 4 / §14.1, v0.366): from here on
@@ -14588,7 +14606,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
         // zero family shape — a bare MemberAccessExpr read `obj.f` (no parens,
         // not a CallExpr callee) on a concrete-type receiver. The #2477 fix
         // added the specific diagnostic at lowerCall's `if (!ms)` fall-through
-        // and at lowerNew's genericSubstSemaTy_ substitution; the CG8 field-read
+        // and at lowerNew's subst_.semaTypes() substitution; the CG8 field-read
         // path was not covered. By the time control reaches this point both
         // fieldAddr and staticFieldGlobal have returned null (no instance slot
         // and no backing global), so the only prior signal was the generic
@@ -14667,7 +14685,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                     recvName = std::string(recvTy->headName());
                 }
                 // fix #2433 (§14.2, v0.237): promote to Error when the
-                // substitution is known (genericSubstSemaTy_ non-empty).
+                // substitution is known (subst_.semaTypes() non-empty).
                 // At a substitution site, the substituted concrete type IS
                 // known and the absent member IS a definitive wrong-code
                 // bug — compiling silently with a zero/null value. The
@@ -14675,7 +14693,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 // by name; this backstop handles non-field member reads
                 // (method calls) that bypass fieldAddr.
                 ctx_.diagnostics().report(
-                    !genericSubstSemaTy_.empty()
+                    !subst_.semaTypes().empty()
                         ? Severity::Error
                         : Severity::Warning,
                     ma->span.begin,
@@ -16149,7 +16167,7 @@ llvm::Value* Emitter::lowerVirtualPropertyGet(const ast::Expr& e) {
     // declared `T` against. Otherwise `g.Item` where `g: GBase<string>` lowers
     // the call's expected return type from the base declaration's bare `T`
     // (which `lowerType` resolves to the i32 ERASED PLACEHOLDER, because no
-    // active genericSubst_ binds T here) while the per-instantiation vtable
+    // active subst_ binds T here) while the per-instantiation vtable
     // slot holds a spec body whose actual return type is `string` (`ptr`) —
     // LLVM IR verifier aborts the build with "Function return type does not
     // match operand type of return inst!" (and the read of the returned i32
@@ -16206,7 +16224,7 @@ llvm::Value* Emitter::lowerVirtualPropertyGet(const ast::Expr& e) {
             recvTy->astNode->name &&
             recvTy->astNode->name->parts.size() == 1) {
             auto sit = substSemaFind(recvTy);
-            if (sit != genericSubstSemaTy_.end() && sit->second)
+            if (sit != subst_.semaTypes().end() && sit->second)
                 concrete = sit->second;
         }
         if (concrete && concrete->declaration &&
@@ -16299,7 +16317,7 @@ llvm::Value* Emitter::lowerVirtualPropertyGet(const ast::Expr& e) {
     // dispatches through an itable/vtable that requires a pointer receiver, but
     // `recv` is i32 here. The record-devirtualization block above (lines
     // 1692-1739) already ran and found no concrete record substitution (the
-    // unspecialized body has no active genericSubstSemaTy_), so we fell
+    // unspecialized body has no active subst_.semaTypes()), so we fell
     // through. Returning nullptr propagates to lowerLocalDecl, which then picks
     // i32 as the slot type for an inferred-type local `var n := x.Name`; a
     // subsequent `n.Length` or any string/class member call on `n` then emits
@@ -16490,7 +16508,7 @@ bool Emitter::lowerVirtualPropertySet(const ast::Expr& target, llvm::Value* v,
     // TARGET first — not from `pd->type.get()` unconditionally, as this used
     // to do. `pd->type` is the bare AST declaration on the INTERFACE (or base
     // class) member; for a generic interface property (`property Q: T;` on
-    // `I<T>`) lowering that bare `T` with no active genericSubst_ at this call
+    // `I<T>`) lowering that bare `T` with no active subst_ at this call
     // site resolves to the i32 ERASED PLACEHOLDER, while the per-instantiation
     // itable/vtable slot the call dispatches through expects the SPECIALIZED
     // parameter type (e.g. `ptr` for `T = string`, per §11.2 "parameter types
@@ -16887,7 +16905,7 @@ unsigned Emitter::fitUserOperatorArgs(
             bool minted = false;
             std::vector<llvm::AllocaInst*> owned;
             args[i] = v = wrapEnumerableArg(
-                v, types_->substitute(pt, genericSubstSemaTy_), ps->modifier,
+                v, types_->substitute(pt, subst_.semaTypes()), ps->modifier,
                 argExprs[i], owned, &minted);
             dischargeOwnedArgWraps(owned);
             if (minted) {
@@ -17211,8 +17229,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // this the operator was emitted once with the unspecialized `T`
             // placeholder layout and the call's specialized args mismatched
             // (IR_FAIL "Call parameter type does not match function signature").
-            auto savedOpSubst = genericSubst_;
-            auto savedOpSema = genericSubstSemaTy_;
+            auto savedOpSubst = subst_.llvmTypes();
+            auto savedOpSema = subst_.semaTypes();
             for (const ast::Expr* operand : {bin.left.get(), bin.right.get()}) {
                 const sema::TypeRef* opTy = ctx_.exprType(*operand);
                 if (!opTy || opTy->kind != sema::TypeRef::Kind::Named ||
@@ -17235,8 +17253,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     nsem[gpNames[gi]] =
                         resolveTypeParamRef(opTy->genericArgs[gi]);
                 }
-                genericSubst_ = std::move(ns);
-                genericSubstSemaTy_ = std::move(nsem);
+                subst_.unscopedWrite().llvmTypes = std::move(ns);
+                subst_.unscopedWrite().semaTypes = std::move(nsem);
                 break;
             }
             // §5.1 / §7.11 (#6901): a bare record operand at a `T?` formal
@@ -17249,8 +17267,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 /*unwrap=*/false, {bin.left.get(), bin.right.get()});
             llvm::Value* res =
                 emitMethodCall(opm, args, /*baseQualified=*/false);
-            genericSubst_ = std::move(savedOpSubst);
-            genericSubstSemaTy_ = std::move(savedOpSema);
+            subst_.unscopedWrite().llvmTypes = std::move(savedOpSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedOpSema);
             // §28.3 / §25.1 (#912, #965): an operand of a class-operator call
             // that is itself an OWNED TEMPORARY — a chained owned-returning
             // operator result (`(a + b)` in `a + b + c`), a bare `new C(...)`,
@@ -18910,9 +18928,9 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                    rt->primitive == sema::PrimitiveType::String;
         };
         // Check if an expression has an unresolved generic type (T) that
-        // is concretely substituted to string via genericSubstSemaTy_.
+        // is concretely substituted to string via subst_.semaTypes().
         auto isGenericString = [&](const ast::Expr* e) {
-            if (!e || genericSubstSemaTy_.empty()) return false;
+            if (!e || subst_.semaTypes().empty()) return false;
             auto* rt = ctx_.exprType(*e);
             if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
                 rt->declaration) return false;
@@ -18920,7 +18938,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             if (rt->astNode && rt->astNode->name &&
                 rt->astNode->name->parts.size() == 1) {
                 auto sit = substSemaFind(rt);
-                if (sit != genericSubstSemaTy_.end() && sit->second) {
+                if (sit != subst_.semaTypes().end() && sit->second) {
                     auto* srt = sit->second;
                     return srt->kind == sema::TypeRef::Kind::Primitive &&
                            srt->primitive == sema::PrimitiveType::String;
@@ -19068,7 +19086,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                 if (auto* nv = nullableElemValueType(t, nvBuf)) return nv;
                 return t->nullable && !t->declaration &&
                                t->kind == sema::TypeRef::Kind::Named &&
-                               genericSubstSemaTy_.empty() &&
+                               subst_.semaTypes().empty() &&
                                st->getNumElements() == 2 &&
                                st->getElementType(0) == nullablePrimHasValTy()
                            ? t
@@ -19691,9 +19709,10 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // = Result<int, string>`) install the operand's concrete type args so
             // emitChoiceEquality resolves each payload `T`/`E` → its concrete type
             // — a `string` payload compares by CONTENT, not pointer identity.
-            // RecordSubstGuard now covers choices (broadened for #2047); a no-op
+            // recordBindings now covers choices (broadened for #2047); a no-op
             // for a non-generic choice.
-            RecordSubstGuard choEqSubst(this, choTyRef);
+            TypeSubstitution::Scope choEqSubst(
+                subst_, recordBindings(choTyRef));
             llvm::Value* eq = emitChoiceEquality(l, r, choTy);
             return op == "=" ? eq : builder_.CreateNot(eq);
         }
@@ -19744,7 +19763,7 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         // non-generic record. The operand values already carry the specialized
         // struct shape (construction is specialized since #460), so only the
         // per-field declared-type resolution needs the subst here.
-        RecordSubstGuard eqSubst(this, recTyRef);
+        TypeSubstitution::Scope eqSubst(subst_, recordBindings(recTyRef));
         llvm::Value* eq = emitStructEquality(
             l, r, llvm::cast<llvm::StructType>(l->getType()), recTy);
         // fix #6940 (§28.3 "Unbound owned temporaries", §8.4, v0.340): `=`/`<>`
@@ -19802,7 +19821,8 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
                     vt->kind == sema::TypeRef::Kind::Named && vt->declaration &&
                     isRecordWithStringFieldsTypeRef(vt) &&
                     isFreshRecordConstructionOfExactType(ve, vt->declaration)) {
-                    RecordSubstGuard nullEqSubst(this, vt);
+                    TypeSubstitution::Scope nullEqSubst(
+                        subst_, recordBindings(vt));
                     llvm::AllocaInst* slot = entryAlloca(vv->getType());
                     builder_.CreateStore(vv, slot);
                     emitRecordStringFieldReleases(slot, vt);
@@ -20157,7 +20177,7 @@ const sema::TypeRef* Emitter::concreteReceiverType(const sema::TypeRef* recvTy) 
         recvTy->astNode->name->parts.size() != 1)
         return recvTy;
     auto sit = substSemaFind(recvTy);
-    if (sit == genericSubstSemaTy_.end() || !sit->second) return recvTy;
+    if (sit == subst_.semaTypes().end() || !sit->second) return recvTy;
     return sit->second;
 }
 

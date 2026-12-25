@@ -20,7 +20,7 @@
 // The fix mints per-instantiation Equals/GetHashCode thunks for constructed
 // generic records (mirroring #1939's specializedBoxVtableFor): the specialized
 // box vtable's kEqualsSlot/kGetHashCodeSlot are replaced with thunks compiled
-// under the substituted genericSubst_, so recordStruct/recordMemberTypeResolved
+// under the substituted subst_, so recordStruct/recordMemberTypeResolved
 // resolve the concrete (per-instantiation) field layout. Non-generic records
 // keep the shared declaration-level thunk (template == concrete for them).
 

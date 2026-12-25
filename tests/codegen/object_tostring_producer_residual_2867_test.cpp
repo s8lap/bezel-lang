@@ -29,7 +29,7 @@
 //   * a BUILTIN-EXCEPTION receiver (`isBuiltinExceptionTypeRef`) — left out
 //     because #2846 had not audited what fills such a vtable's slot 3;
 //   * a BARE GENERIC-PARAMETER receiver whose active monomorphization binds `T`
-//     to a class or an interface — the `genericSubstSemaTy_` redirect at
+//     to a class or an interface — the `subst_.semaTypes()` redirect at
 //     LlvmBackend_Calls2.cpp, which #2475's generic arm explicitly excluded
 //     ("that substitution dispatches through `lowerObjectToString`, which may
 //     or may not allocate").
@@ -218,7 +218,7 @@ BEZEL_TEST(codegen_object_tostring_producer_residual_2867,
 // monomorphization binds `T` to a CLASS with a minting `override ToString()`.
 // The receiver's sema type is a bare, declaration-less Named TypeRef, so the
 // numeric/Named blocks of the recognizer never see it; only the
-// `genericSubstSemaTy_` arm can, and its Class/Interface exclusion is what this
+// `subst_.semaTypes()` arm can, and its Class/Interface exclusion is what this
 // fix lifts. PRE-FIX: 711 bytes / 40 allocations over 20 iterations.
 BEZEL_TEST(codegen_object_tostring_producer_residual_2867,
            generic_param_receiver_bound_to_class_released_once_14_1) {
@@ -259,7 +259,7 @@ BEZEL_TEST(codegen_object_tostring_producer_residual_2867,
 // interface and the runtime value is a class implementing it, so slot 3 is the
 // implementor's minting override. This is the second of the two declaration
 // kinds the lifted exclusion names, and it is not implied by the class case:
-// the call site's `genericSubstSemaTy_` branch tests `Class || Interface`
+// the call site's `subst_.semaTypes()` branch tests `Class || Interface`
 // separately.
 BEZEL_TEST(codegen_object_tostring_producer_residual_2867,
            generic_param_receiver_bound_to_interface_released_once_14_1) {

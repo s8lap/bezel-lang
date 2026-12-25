@@ -675,7 +675,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // a bare, unconstrained generic type parameter `T` (Named, no declaration —
     // the numeric-ToString block above never matches it, since `tt->kind` is
     // `Named`, not `Primitive`, regardless of what T is concretely bound to).
-    // At codegen, the active monomorphization (`genericSubstSemaTy_`) resolves
+    // At codegen, the active monomorphization (`subst_.semaTypes()`) resolves
     // T to a concrete type whose ToString call (LlvmBackend_Calls2.cpp: #903's
     // `emitPrimitiveToString` redirect for a value-primitive T, or #2469's
     // `emitRecordToString` redirect for a Record T) mints a fresh rc=1 heap
@@ -715,7 +715,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // time by lowerValueSemMethodOn's own diagnostic (#2479's undecided
     // classification) before this could ever matter.
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
-        if (call->args.empty() && call->callee && !genericSubstSemaTy_.empty()) {
+        if (call->args.empty() && call->callee && !subst_.semaTypes().empty()) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
                 if (ma->member == "ToString" && ma->target) {
@@ -724,7 +724,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                         !tt->declaration && tt->astNode && tt->astNode->name &&
                         tt->astNode->name->parts.size() == 1) {
                         auto sit = substSemaFind(tt);
-                        if (sit != genericSubstSemaTy_.end() && sit->second) {
+                        if (sit != subst_.semaTypes().end() && sit->second) {
                             const sema::TypeRef* concrete = sit->second;
                             using K = sema::TypeRef::Kind;
                             using P = sema::PrimitiveType;
@@ -804,7 +804,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                 // monomorphization binds T to a CLASS or an
                                 // INTERFACE. #2475 excluded these because
                                 // `lowerObjectToString` — the lowering
-                                // LlvmBackend_Calls2.cpp's `genericSubstSemaTy_`
+                                // LlvmBackend_Calls2.cpp's `subst_.semaTypes()`
                                 // branch redirects them to — "may or may not
                                 // allocate". #2846 removed that premise: every
                                 // arm of that function now hands back +1 or an
@@ -828,7 +828,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                                 //
                                 // The `!ms` condition mirrors the call site
                                 // VERBATIM: LlvmBackend_Calls2.cpp reaches the
-                                // `genericSubstSemaTy_` redirect only inside
+                                // `subst_.semaTypes()` redirect only inside
                                 // `if (!ms)`. It is spelled on this branch only
                                 // — the sibling branches above predate #2867
                                 // and widening THEIR gate is not this fix's
@@ -851,7 +851,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     }
     // fix #6933 (§14.1 / §14.2 / §8.5 / §28.9, v0.357): the ERASED TEMPLATE's
     // bare-`T` `ToString()`. The #2475 arm above resolves the bare type
-    // parameter through the ACTIVE MONOMORPHIZATION (`genericSubstSemaTy_`),
+    // parameter through the ACTIVE MONOMORPHIZATION (`subst_.semaTypes()`),
     // and the erased template — the body every generic declaration is ALSO
     // emitted once with, its type parameters erased to the `int` (i32)
     // placeholder — has none. So the template's own `x.ToString()` was
@@ -878,7 +878,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
     // arms above — a concrete primitive, a record, an enum, a class — each of
     // which already has its own recognizer.
     if (auto* call = dynamic_cast<const ast::CallExpr*>(init)) {
-        if (call->args.empty() && call->callee && genericSubstSemaTy_.empty() &&
+        if (call->args.empty() && call->callee && subst_.semaTypes().empty() &&
             emittingGenericTemplateBody_) {
             if (auto* ma =
                     dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get())) {
@@ -2333,7 +2333,7 @@ bool Emitter::isPlusOneStringProducer(const ast::Expr* init) const {
                             recvTy->astNode->name &&
                             recvTy->astNode->name->parts.size() == 1) {
                             auto sit = substSemaFind(recvTy);
-                            if (sit != genericSubstSemaTy_.end() && sit->second)
+                            if (sit != subst_.semaTypes().end() && sit->second)
                                 concrete = sit->second;
                         }
                         if (concrete && concrete->declaration &&
@@ -3112,17 +3112,17 @@ Emitter::ComputedGetterInlineScope::SelfReceiverSubst::SelfReceiverSubst(
         }
     }
     if (!have) return;
-    savedSubst_ = std::move(e_.genericSubst_);
-    savedSemaTy_ = std::move(e_.genericSubstSemaTy_);
-    e_.genericSubst_ = std::move(sub);
-    e_.genericSubstSemaTy_ = std::move(subSema);
+    savedSubst_ = std::move(e_.subst_.unscopedWrite().llvmTypes);
+    savedSemaTy_ = std::move(e_.subst_.unscopedWrite().semaTypes);
+    e_.subst_.unscopedWrite().llvmTypes = std::move(sub);
+    e_.subst_.unscopedWrite().semaTypes = std::move(subSema);
     installed_ = true;
 }
 
 Emitter::ComputedGetterInlineScope::SelfReceiverSubst::~SelfReceiverSubst() {
     if (!installed_) return;
-    e_.genericSubst_ = std::move(savedSubst_);
-    e_.genericSubstSemaTy_ = std::move(savedSemaTy_);
+    e_.subst_.unscopedWrite().llvmTypes = std::move(savedSubst_);
+    e_.subst_.unscopedWrite().semaTypes = std::move(savedSemaTy_);
 }
 
 bool Emitter::isPlusOneStringProducerUnder(
@@ -3131,13 +3131,13 @@ bool Emitter::isPlusOneStringProducerUnder(
         const std::unordered_map<std::string_view, const sema::TypeRef*>&
             semaTy) {
     if (!e) return false;
-    auto savedSubst = std::move(genericSubst_);
-    auto savedSemaTy = std::move(genericSubstSemaTy_);
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = semaTy;
+    auto savedSubst = std::move(subst_.unscopedWrite().llvmTypes);
+    auto savedSemaTy = std::move(subst_.unscopedWrite().semaTypes);
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = semaTy;
     const bool r = isPlusOneStringProducer(e);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     return r;
 }
 
@@ -3151,8 +3151,8 @@ bool Emitter::classifiedUnderReceiverSubst(
     if (target && ctx_.exprType(*target)) {
         saved = self->setupReceiverGenericSubst(target, parent);
     } else {
-        saved.subst = genericSubst_;
-        saved.semaTy = genericSubstSemaTy_;
+        saved.subst = subst_.llvmTypes();
+        saved.semaTy = subst_.semaTypes();
         auto* kw = dynamic_cast<const ast::IdentifierExpr*>(target);
         const bool selfRecv =
             !target || (kw && (kw->name == "this" || kw->name == "base"));
@@ -3226,17 +3226,17 @@ bool Emitter::classifiedUnderReceiverSubst(
             walkFrom(enclosing);
         }
         if (have) {
-            self->genericSubst_ = std::move(sub);
-            self->genericSubstSemaTy_ = std::move(subSema);
+            self->subst_.unscopedWrite().llvmTypes = std::move(sub);
+            self->subst_.unscopedWrite().semaTypes = std::move(subSema);
         }
     }
     // The body about to be classified is `parent`'s: once its parameters are
     // bound, the substitution in force is in its vocabulary.
-    if (receiverSubstIsLive(parent)) classifiedBodyOwner_ = parent;
+    if (subst_.bindsParametersOf(parent)) classifiedBodyOwner_ = parent;
     const bool r = classify();
     classifiedBodyOwner_ = outerOwner;
-    self->genericSubst_ = std::move(saved.subst);
-    self->genericSubstSemaTy_ = std::move(saved.semaTy);
+    self->subst_.unscopedWrite().llvmTypes = std::move(saved.subst);
+    self->subst_.unscopedWrite().semaTypes = std::move(saved.semaTy);
     return r;
 }
 
@@ -4968,7 +4968,7 @@ bool Emitter::lowerValueLikeChoiceFieldStore(const ast::Expr& target,
     const sema::TypeRef* rt = valueLikeChoiceFieldOwnerType(m);
     if (!rt) return false;
     {
-        RecordSubstGuard subst(this, rt);
+        TypeSubstitution::Scope subst(subst_, recordBindings(rt));
         if (newVal->getType() != choiceStruct(rt->declaration)) {
             ctx_.diagnostics().report(
                 Severity::Error, target.span.begin,
@@ -9295,7 +9295,7 @@ bool Emitter::lowerOwnedChoiceFieldStore(const ast::Expr& target,
     if (res->nullable) {
         fieldTy = nullableValueStructTy(res);
     } else {
-        RecordSubstGuard subst(this, res);
+        TypeSubstitution::Scope subst(subst_, recordBindings(res));
         fieldTy = choiceStruct(res->declaration);
     }
     if (!fieldTy) return false;

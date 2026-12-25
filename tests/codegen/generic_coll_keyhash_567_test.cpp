@@ -24,7 +24,7 @@
 //     read, worked; the hash ops crashed).
 //
 // After fix (codegen): genericBackingType resolves a type-parameter genericArg
-// through the active monomorphization binding (genericSubstSemaTy_) to the
+// through the active monomorphization binding (subst_.semaTypes()) to the
 // concrete key/element type, so eligibility and the hash/eq trampolines follow
 // the CONCRETE type; an unresolved type parameter (the dead template body) routes
 // through the i32-keyed generic path so the template still passes IR

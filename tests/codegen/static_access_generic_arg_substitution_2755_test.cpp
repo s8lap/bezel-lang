@@ -15,7 +15,7 @@
 //
 // `Emitter::lowerCall`'s static-access arm built the callee's two substitution
 // maps out of step. The LLVM half went through `lowerTypeRef`, which reads
-// `genericSubst_` — still the OUTER map at that point — so it COMPOSED
+// `subst_.llvmTypes()` — still the OUTER map at that point — so it COMPOSED
 // (`T -> i64`). The sema half stored `recvTy->genericArgs[gi]` RAW, so it kept
 // the still-open `U`: a `Named` TypeRef with `declaration == nullptr`. Every
 // consumer of the sema half then saw an unbound type parameter:
@@ -42,7 +42,7 @@
 //
 // THE FIX composes the sema argument through the still-active outer
 // substitution before storing it — `TypeInstantiator::substitute(recvTy->
-// genericArgs[gi], genericSubstSemaTy_)` — exactly as the INSTANCE arm of the
+// genericArgs[gi], subst_.semaTypes())` — exactly as the INSTANCE arm of the
 // same function already does. `TypeInstantiator::substitute` is the RECURSIVE
 // superset of `resolveTypeParamRef`, which matters for a nested argument
 // (`Inner<Wrap<U>>`) that is not a top-level bare parameter. An empty outer map
@@ -208,7 +208,7 @@ BEZEL_TEST(static_access_generic_subst_2755, nested_type_argument_spec_14_1) {
 // ===========================================================================
 // ACCEPT CONTROLS. These pass with the fix patched out too; they pin that
 // composing through the outer map does not disturb the path where there IS no
-// outer map (`genericSubstSemaTy_` empty → `TypeInstantiator::substitute` is
+// outer map (`subst_.semaTypes()` empty → `TypeInstantiator::substitute` is
 // the identity).
 // ===========================================================================
 

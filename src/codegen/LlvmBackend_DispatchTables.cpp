@@ -380,19 +380,21 @@ llvm::Function* Emitter::ensureNullableWideningThunk(
         // same pattern as boxRecordEqualsThunkFor's #2176 substitution).
         llvm::FunctionType* instTy = nullptr;
         {
-            auto savedLLVM = genericSubst_;
-            auto savedSema = genericSubstSemaTy_;
-            genericSubst_.clear();
-            genericSubstSemaTy_.clear();
+            auto savedLLVM = subst_.llvmTypes();
+            auto savedSema = subst_.semaTypes();
+            subst_.unscopedWrite().llvmTypes.clear();
+            subst_.unscopedWrite().semaTypes.clear();
             bool ok = true;
             for (std::size_t gi = 0; gi < ifaceParams.size(); ++gi) {
                 if (!ifaceArgs[gi]) { ok = false; break; }
-                genericSubst_[ifaceParams[gi]] = lowerTypeRef(ifaceArgs[gi]);
-                genericSubstSemaTy_[ifaceParams[gi]] = ifaceArgs[gi];
+                subst_.unscopedWrite().llvmTypes[ifaceParams[gi]] =
+                    lowerTypeRef(ifaceArgs[gi]);
+                subst_.unscopedWrite().semaTypes[ifaceParams[gi]] =
+                    ifaceArgs[gi];
             }
             if (ok) instTy = methodFnType(ifaceMs);
-            genericSubst_ = std::move(savedLLVM);
-            genericSubstSemaTy_ = std::move(savedSema);
+            subst_.unscopedWrite().llvmTypes = std::move(savedLLVM);
+            subst_.unscopedWrite().semaTypes = std::move(savedSema);
         }
         if (!instTy) continue;
         if (instTy->getNumParams() != implTy->getNumParams()) continue;
@@ -3337,7 +3339,7 @@ llvm::GlobalVariable* Emitter::descriptorForPatternName(
 
 // §28.5 / §14.1 / §2.5 (#662 foundation A): build (or return the cached)
 // per-instantiation vtable for an IMPORTED generic class using the currently
-// active genericSubst_.  Unlike specializedVtableFor (which patches an
+// active subst_.  Unlike specializedVtableFor (which patches an
 // existing shared `vt$<T>`), this builds a FRESH vtable from scratch because
 // the exporter emits NO shared `vt$<T>` for a generic class (§2.5: only
 // public non-generic types export their vtable).
@@ -3374,12 +3376,12 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         if (!computeAncestorGenericSubst(&current, member->parent, subst,
                                          substSema))
             return false;
-        auto savedSubst = std::exchange(genericSubst_, std::move(subst));
+        auto savedSubst = std::exchange(subst_.unscopedWrite().llvmTypes, std::move(subst));
         auto savedSema =
-            std::exchange(genericSubstSemaTy_, std::move(substSema));
+            std::exchange(subst_.unscopedWrite().semaTypes, std::move(substSema));
         const bool answer = ask();
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSema);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSema);
         return answer;
     };
     // fix #11040 (§2.8.2 clause 2, v0.366): the table `vt` has slots that are
@@ -3444,8 +3446,8 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
         std::vector<const sema::TypeRef*> args;
         args.reserve(ts->genericParams.size());
         for (const sema::Symbol* gp : ts->genericParams) {
-            auto it = genericSubstSemaTy_.find(gp->name);
-            args.push_back(it != genericSubstSemaTy_.end() ? it->second
+            auto it = subst_.semaTypes().find(gp->name);
+            args.push_back(it != subst_.semaTypes().end() ? it->second
                                                            : nullptr);
         }
         if (!args.empty()) instDesc = instanceDescriptorFor(ts, args);
@@ -3956,8 +3958,8 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
                 insts;
             std::unordered_map<std::string_view, const sema::TypeRef*> ownSubst;
             for (const sema::Symbol* param : ts->genericParams)
-                if (auto arg = genericSubstSemaTy_.find(param->name);
-                    arg != genericSubstSemaTy_.end() && arg->second)
+                if (auto arg = subst_.semaTypes().find(param->name);
+                    arg != subst_.semaTypes().end() && arg->second)
                     ownSubst[param->name] = arg->second;
             if (!iface->genericParams.empty() &&
                 ownSubst.size() == ts->genericParams.size())
@@ -3974,7 +3976,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
             sema::TypeRef self;
             self.kind = sema::TypeRef::Kind::Named;
             self.declaration = const_cast<sema::TypeSymbol*>(ts);
-            self.genericArgs = typeArgsUnder(ts, genericSubstSemaTy_);
+            self.genericArgs = typeArgsUnder(ts, subst_.semaTypes());
             for (std::size_t i = 0; insts.size() >= 2 && i < insts.size(); ++i) {
                 const auto& [key, ifaceArgs] = insts[i];
                 std::vector<llvm::Constant*> instElems = itabElems;
@@ -4017,7 +4019,7 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
     // itself (BuiltinFaceDispatch.hpp). The exporter's body serves only an
     // instantiation with its layout.
     builtin_face::appendItables(
-        *module_, ctx_, ts, typeArgsUnder(ts, genericSubstSemaTy_), suffix,
+        *module_, ctx_, ts, typeArgsUnder(ts, subst_.semaTypes()), suffix,
         [&](sema::MethodSymbol* m) -> llvm::Constant* {
             llvm::FunctionType* fty = methodFnType(m);
             CallableInfo ci;
@@ -4043,12 +4045,12 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
 
     itmapGV = itmapWithEnumerator(ts, itmapGV);
     itmapGV = variance_->withTypeRecord(
-        itmapGV, ts, argTypesUnder(ts, genericSubstSemaTy_));
+        itmapGV, ts, argTypesUnder(ts, subst_.semaTypes()));
 
     // --- (c) Specialized disposer ---
     // emitSpecializedDisposer builds BOTH the public Dispose (run-once flag
     // guard) AND the DisposeCore (destructor body + owned-field disposal +
-    // base chain) with genericSubst_ active, so owned T fields are classified
+    // base chain) with subst_ active, so owned T fields are classified
     // by their concrete substituted type.
     llvm::Function* specDispose = emitSpecializedDisposer(ts, suffix);
 
@@ -4411,12 +4413,12 @@ llvm::GlobalVariable* Emitter::buildImportedGenericVtable(
 // (class, spec-field-type vector) so each distinct instantiation builds once.
 llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) {
     llvm::GlobalVariable* shared = vtableOf(ts);
-    if (!shared || genericSubst_.empty()) return shared;
+    if (!shared || subst_.llvmTypes().empty()) return shared;
 
     // #1843 (§12.7/§12.9): a constructed generic instantiation needs its OWN
     // runtime descriptor (vtable slot 0) so `x is Box<int>` distinguishes it
     // from `Box<string>`.  Derive the concrete type arguments from the active
-    // substitution (genericSubstSemaTy_, set up by lowerNew), mirroring the
+    // substitution (subst_.semaTypes(), set up by lowerNew), mirroring the
     // static-field per-instantiation Path A (§22.12/#536).  A null/unresolved
     // arg leaves instDesc == the shared descriptor and no descriptor
     // specialization is forced.
@@ -4425,8 +4427,8 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
         std::vector<const sema::TypeRef*> args;
         args.reserve(ts->genericParams.size());
         for (const sema::Symbol* gp : ts->genericParams) {
-            auto it = genericSubstSemaTy_.find(gp->name);
-            args.push_back(it != genericSubstSemaTy_.end() ? it->second
+            auto it = subst_.semaTypes().find(gp->name);
+            args.push_back(it != subst_.semaTypes().end() ? it->second
                                                            : nullptr);
         }
         if (!args.empty()) {
@@ -4440,9 +4442,9 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     bool needsSpecDescriptor = instDesc != nullptr;
 
     // #1240 (§12/§14): detect when the concrete struct layout under the active
-    // genericSubst_ differs from the template layout (built with T→i32 erasing).
+    // subst_ differs from the template layout (built with T→i32 erasing).
     // structs_[ts] is the template struct created without a substitution active;
-    // classStruct(ts) with genericSubst_ active returns the concrete specialised
+    // classStruct(ts) with subst_ active returns the concrete specialised
     // struct. If they are different struct types, at least one field's LLVM type
     // changed — every itable method slot must be re-emitted so its body uses GEP
     // offsets against the correct (concrete) struct type, not the template struct.
@@ -4457,9 +4459,9 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     // references instantiation-dependent symbols (e.g. a static field of
     // GBox<T>: `GBox<T>._m := GBox<T>._m - 1`) must also get a specialized
     // disposer.  The shared type-erased disposer runs WITHOUT an active
-    // genericSubst_, so staticFieldGlobal() resolves the access to the
+    // subst_, so staticFieldGlobal() resolves the access to the
     // TEMPLATE-LEVEL global (bz$GBox$_m) instead of the per-instantiation one
-    // (bz$GBox$int$_m).  Emitting a specialized disposer (with genericSubst_
+    // (bz$GBox$int$_m).  Emitting a specialized disposer (with subst_
     // active) ensures the correct per-instantiation symbol is referenced.
     //
     // fix #2873 (§28.4 / §28.5 / §14.1, v0.240): `|| layoutDiffers` is the third
@@ -4493,7 +4495,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                          || layoutDiffers;
 
     // Condition (b): scan the class's interfaces for any method whose concrete
-    // function type (under the active genericSubst_) differs from the compiled
+    // function type (under the active subst_) differs from the compiled
     // template function's type, OR when the struct layout itself changed (#1240).
     bool needsSpecItable = false;
     {
@@ -4979,7 +4981,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     // per §12/§13/§14 (#1143): for each interface the class implements, take the
     // existing itable (already has correct event/property slots from Pass D) and
     // replace each method slot whose concrete type differs from the template with
-    // a buildSpecializedMethodFn result under the active genericSubst_.
+    // a buildSpecializedMethodFn result under the active subst_.
     llvm::GlobalVariable* specItmapGV = nullptr;
     if (needsSpecItable) {
         // fix-forward of 45a0ae805 (#10815; §11.2 rule 1, v0.363): per
@@ -5034,7 +5036,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 // changed — because the template body has GEP indices computed
                 // against the template struct type (wrong byte offsets for the
                 // concrete instantiation). buildSpecializedMethodFn re-emits
-                // the body under the active genericSubst_, using classStruct(ts)
+                // the body under the active subst_, using classStruct(ts)
                 // which returns the concrete struct type with correct offsets.
                 if (!layoutDiffers && concFnTy == mit->second->getFunctionType())
                     continue;
@@ -5186,8 +5188,8 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
                 std::unordered_map<std::string_view, const sema::TypeRef*>
                     ownSubst;
                 for (const sema::Symbol* gp : ts->genericParams) {
-                    auto git = genericSubstSemaTy_.find(gp->name);
-                    if (git != genericSubstSemaTy_.end() && git->second)
+                    auto git = subst_.semaTypes().find(gp->name);
+                    if (git != subst_.semaTypes().end() && git->second)
                         ownSubst[gp->name] = git->second;
                 }
                 std::vector<std::pair<llvm::GlobalVariable*,
@@ -5329,7 +5331,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
         // §14.1: the built-in interfaces whose member the class answers itself
         // (BuiltinFaceDispatch.hpp), at this instantiation.
         builtin_face::appendItables(
-            *module_, ctx_, ts, typeArgsUnder(ts, genericSubstSemaTy_), suffix,
+            *module_, ctx_, ts, typeArgsUnder(ts, subst_.semaTypes()), suffix,
             [&](sema::MethodSymbol* m) -> llvm::Constant* {
                 llvm::FunctionType* fty = methodFnType(m);
                 CallableInfo ci;
@@ -5530,7 +5532,7 @@ llvm::GlobalVariable* Emitter::specializedVtableFor(const sema::TypeSymbol* ts) 
     if (auto erased = itmaps_.find(ts); specItmapGV || erased != itmaps_.end()) {
         llvm::GlobalVariable* itmap = specItmapGV ? specItmapGV : erased->second;
         llvm::GlobalVariable* own = variance_->withTypeRecord(
-            itmap, ts, argTypesUnder(ts, genericSubstSemaTy_));
+            itmap, ts, argTypesUnder(ts, subst_.semaTypes()));
         if (specItmapGV || own != itmap) elems[1] = own;
     }
     gv->setInitializer(llvm::ConstantArray::get(arrTy, elems));
@@ -5942,12 +5944,12 @@ llvm::GlobalVariable* Emitter::perInstDescriptorForTarget(
     // bare top-level param AND recurses into constructed-type arguments,
     // arena-ing the rewritten TypeRef (Emitter-lifetime), so `Box<Box<T>>`
     // with T=int resolves to the same per-instantiation global the `new` site
-    // minted. Outside a generic body genericSubstSemaTy_ is empty and this is a
+    // minted. Outside a generic body subst_.semaTypes() is empty and this is a
     // no-op, so a concrete literal target (`is Box<int>`) is unaffected.
     std::vector<const sema::TypeRef*> args;
     args.reserve(rt->genericArgs.size());
     for (const sema::TypeRef* a : rt->genericArgs)
-        args.push_back(types_->substitute(a, genericSubstSemaTy_));
+        args.push_back(types_->substitute(a, subst_.semaTypes()));
     if (!type_identity::descArgsConcrete(args)) return nullptr;
     llvm::GlobalVariable* pid = instanceDescriptorFor(ts, args);
     auto dit = descArray_.find(ts);
@@ -6997,7 +6999,8 @@ void Emitter::setupBoxDescriptors() {
                 witnesses_->getEnumeratorOf(ts, /*orAbstract=*/false);
             llvm::Function* getFn = nullptr;
             if (get && !isAsyncMethod(get)) {
-                GenericRecvSubstGuard bindings(this, &boxed, get->parent);
+                TypeSubstitution::Scope bindings(subst_,
+                receiverBindings(&boxed, get->parent));
                 getFn = instanceMemberFn(get);
             }
             if (!ts->genericParams.empty()) {
@@ -7991,13 +7994,13 @@ llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
         // test is made: naming the SHARED descriptor would answer "not an
         // instance" for every argument, which is the wrong answer in the
         // "unequal" direction.
-        if (genericSubstSemaTy_.empty()) return nullptr;
+        if (subst_.semaTypes().empty()) return nullptr;
         sema::TypeRef rt;
         rt.kind = sema::TypeRef::Kind::Named;
         rt.declaration = const_cast<sema::TypeSymbol*>(declCls);
         for (const sema::Symbol* gp : declCls->genericParams) {
-            auto it = genericSubstSemaTy_.find(gp->name);
-            if (it == genericSubstSemaTy_.end()) return nullptr;
+            auto it = subst_.semaTypes().find(gp->name);
+            if (it == subst_.semaTypes().end()) return nullptr;
             rt.genericArgs.push_back(const_cast<sema::TypeRef*>(it->second));
         }
         return perInstDescriptorForTarget(&rt);
@@ -8013,7 +8016,7 @@ llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
     // per-monomorphization descriptor to the receiver's descriptor chain (the
     // chain builder calls `instanceDescriptorFor` with the same arguments, so
     // the global named here IS the one the chain carries). The guard that
-    // stood here (`if (genericSubstSemaTy_.empty()) return nullptr;`) fired
+    // stood here (`if (subst_.semaTypes().empty()) return nullptr;`) fired
     // for EVERY receiver that is not itself a monomorphization — a
     // non-generic class deriving from a generic instantiation above all — and
     // so the slot's §8.3 test was never made for them: a foreign argument
@@ -8021,7 +8024,7 @@ llvm::GlobalVariable* Emitter::classEqualsArgumentDescriptor(
     // genuinely needs the substitution (the declaring class IS the receiver's
     // own class, whose arguments are the ACTIVE ones).
     for (const auto& [bsym, bargs] :
-            types_->concreteGenericBases(recvClass, &genericSubstSemaTy_))
+            types_->concreteGenericBases(recvClass, &subst_.semaTypes()))
         if (bsym == declCls)
             return instanceDescriptorFor(declCls, bargs);
     return nullptr;
@@ -8274,7 +8277,7 @@ llvm::Constant* Emitter::boxDefaultHashCodeThunk() {
 //
 // `fnName` lets the per-instantiation variant (#2176, boxRecordEqualsThunkFor)
 // emit under a distinct name without touching the per-declaration cache. The
-// RECORD branch depends on the ACTIVE genericSubst_ (recordStruct resolves the
+// RECORD branch depends on the ACTIVE subst_ (recordStruct resolves the
 // substituted concrete struct and recordMemberTypeResolved resolves each
 // field's concrete type); for the per-declaration shared thunk no subst is
 // active, so for a generic record it yields the TEMPLATE (erased) layout — the
@@ -8387,7 +8390,7 @@ llvm::Function* Emitter::boxEqualsThunkOver(
 // receiver's payload (two words past the box header, the slot every box thunk
 // reads) and runs the same emitStructEquality the `=` operator and the
 // universal `bz$boxeq$` thunk use, so the three spellings of §8.3 equality can
-// never disagree. Depends on the ACTIVE genericSubst_ exactly like
+// never disagree. Depends on the ACTIVE subst_ exactly like
 // boxRecordEqualsThunkCore: the per-instantiation variant installs the
 // substitution first (specializedBoxVtableFor).
 llvm::Function* Emitter::boxRecordIEquatableEqualsThunk(
@@ -8420,7 +8423,7 @@ llvm::Constant* Emitter::boxRecordEqualsThunk(const sema::TypeSymbol* ts) {
 }
 
 // #2176 (§9.1/§9.6, spec v0.226): per-instantiation Equals thunk for a
-// constructed GENERIC RECORD. Installs genericSubst_ + genericSubstSemaTy_
+// constructed GENERIC RECORD. Installs subst_.llvmTypes() + subst_.semaTypes()
 // from `args` (one entry per ts->genericParams, positional) around the core
 // emit so recordStruct/recordMemberTypeResolved resolve the SUBSTITUTED
 // concrete field layout, then restores the caller's substitution. The sole
@@ -8430,19 +8433,19 @@ llvm::Constant* Emitter::boxRecordEqualsThunkFor(
         const sema::TypeSymbol* ts,
         const std::vector<const sema::TypeRef*>& args,
         const std::string& suffix) {
-    auto savedLLVM = genericSubst_;
-    auto savedSema = genericSubstSemaTy_;
+    auto savedLLVM = subst_.llvmTypes();
+    auto savedSema = subst_.semaTypes();
     for (std::size_t i = 0; i < ts->genericParams.size() && i < args.size();
          ++i) {
         const sema::Symbol* gp = ts->genericParams[i];
         if (!gp || !args[i]) continue;
-        genericSubst_[gp->name] = lowerTypeRef(args[i]);
-        genericSubstSemaTy_[gp->name] = args[i];
+        subst_.unscopedWrite().llvmTypes[gp->name] = lowerTypeRef(args[i]);
+        subst_.unscopedWrite().semaTypes[gp->name] = args[i];
     }
     llvm::Function* thunk = boxRecordEqualsThunkCore(
         ts, "bz$boxeq$" + std::string(ts->name) + "$" + suffix);
-    genericSubst_ = std::move(savedLLVM);
-    genericSubstSemaTy_ = std::move(savedSema);
+    subst_.unscopedWrite().llvmTypes = std::move(savedLLVM);
+    subst_.unscopedWrite().semaTypes = std::move(savedSema);
     return thunk;
 }
 
@@ -8453,7 +8456,7 @@ llvm::Constant* Emitter::boxRecordEqualsThunkFor(
 //
 // `fnName` lets the per-instantiation variant (#2176, boxRecordHashThunkFor)
 // emit under a distinct name. The RECORD branch depends on the ACTIVE
-// genericSubst_ (recordStruct resolves the substituted concrete struct and
+// subst_ (recordStruct resolves the substituted concrete struct and
 // recordMemberTypeResolved resolves each field's concrete type); the
 // per-declaration shared thunk is emitted with no subst active.
 llvm::Function* Emitter::boxRecordHashThunkCore(const sema::TypeSymbol* ts,
@@ -8505,7 +8508,7 @@ llvm::Constant* Emitter::boxRecordHashThunk(const sema::TypeSymbol* ts) {
 }
 
 // #2176 (§9.1/§9.6, spec v0.226): per-instantiation GetHashCode thunk for a
-// constructed GENERIC RECORD. Installs genericSubst_ + genericSubstSemaTy_
+// constructed GENERIC RECORD. Installs subst_.llvmTypes() + subst_.semaTypes()
 // from `args` (one entry per ts->genericParams, positional) around the core
 // emit so recordStruct/recordMemberTypeResolved resolve the SUBSTITUTED
 // concrete field layout, then restores the caller's substitution. See
@@ -8514,19 +8517,19 @@ llvm::Constant* Emitter::boxRecordHashThunkFor(
         const sema::TypeSymbol* ts,
         const std::vector<const sema::TypeRef*>& args,
         const std::string& suffix) {
-    auto savedLLVM = genericSubst_;
-    auto savedSema = genericSubstSemaTy_;
+    auto savedLLVM = subst_.llvmTypes();
+    auto savedSema = subst_.semaTypes();
     for (std::size_t i = 0; i < ts->genericParams.size() && i < args.size();
          ++i) {
         const sema::Symbol* gp = ts->genericParams[i];
         if (!gp || !args[i]) continue;
-        genericSubst_[gp->name] = lowerTypeRef(args[i]);
-        genericSubstSemaTy_[gp->name] = args[i];
+        subst_.unscopedWrite().llvmTypes[gp->name] = lowerTypeRef(args[i]);
+        subst_.unscopedWrite().semaTypes[gp->name] = args[i];
     }
     llvm::Function* thunk = boxRecordHashThunkCore(
         ts, "bz$boxhash$" + std::string(ts->name) + "$" + suffix);
-    genericSubst_ = std::move(savedLLVM);
-    genericSubstSemaTy_ = std::move(savedSema);
+    subst_.unscopedWrite().llvmTypes = std::move(savedLLVM);
+    subst_.unscopedWrite().semaTypes = std::move(savedSema);
     return thunk;
 }
 
@@ -9182,7 +9185,7 @@ llvm::Constant* Emitter::boxToStringThunk(const sema::TypeSymbol* ts) {
 // re-derive it, and keys its cache on `recTy`, NOT on `rec`. A first version
 // of this fix did both, and review caught it returning WRONG DATA (not just
 // wasted work): `recordStruct(rec)` consults ambient generic-substitution
-// state (`genericSubst_`) that is NOT re-scoped when recursing into a nested
+// state (`subst_`) that is NOT re-scoped when recursing into a nested
 // field, so for a generic record with more than one reachable instantiation
 // (`Box<Box<int>>`'s outer vs. inner `Box<int>` field,
 // tests/codegen/boxed_generic_record_equals_2176_test.cpp's
@@ -11193,19 +11196,19 @@ llvm::Constant* Emitter::specializedIEquatableItmap(
             slots.push_back(itabArr->getOperand(j));
         // Install the instantiation's substitution around the emit, exactly as
         // boxRecordEqualsThunkFor does for the vtable Equals slot.
-        auto savedLLVM = genericSubst_;
-        auto savedSema = genericSubstSemaTy_;
+        auto savedLLVM = subst_.llvmTypes();
+        auto savedSema = subst_.semaTypes();
         for (std::size_t g = 0; g < ts->genericParams.size() && g < args.size();
              ++g) {
             const sema::Symbol* gp = ts->genericParams[g];
             if (!gp || !args[g]) continue;
-            genericSubst_[gp->name] = lowerTypeRef(args[g]);
-            genericSubstSemaTy_[gp->name] = args[g];
+            subst_.unscopedWrite().llvmTypes[gp->name] = lowerTypeRef(args[g]);
+            subst_.unscopedWrite().semaTypes[gp->name] = args[g];
         }
         slots[kIt->second] = boxRecordIEquatableEqualsThunk(
             ts, "bz$boxieq$" + std::string(ts->name) + "$" + readable);
-        genericSubst_ = std::move(savedLLVM);
-        genericSubstSemaTy_ = std::move(savedSema);
+        subst_.unscopedWrite().llvmTypes = std::move(savedLLVM);
+        subst_.unscopedWrite().semaTypes = std::move(savedSema);
         auto* itabTy = llvm::ArrayType::get(ptrTy(), slots.size());
         auto* newItab = new llvm::GlobalVariable(
             *module_, itabTy, /*isConstant=*/true,
@@ -11238,7 +11241,7 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     std::vector<const sema::TypeRef*> args;
     args.reserve(rt->genericArgs.size());
     for (const sema::TypeRef* a : rt->genericArgs)
-        args.push_back(types_->substitute(a, genericSubstSemaTy_));
+        args.push_back(types_->substitute(a, subst_.semaTypes()));
     if (!type_identity::descArgsConcrete(args)) return nullptr;
     std::string key = type_identity::descIdentityKey(ts, args);
     auto cached = specBoxVtable_.find(key);
@@ -11299,7 +11302,7 @@ llvm::GlobalVariable* Emitter::specializedBoxVtableFor(const sema::TypeRef* rt) 
     vtElems[0] = chainGV;
     // #2176 (§9.1/§9.6, spec v0.226): swap the shared (template-erased)
     // Equals/GetHashCode thunks for PER-INSTANTIATION ones compiled under the
-    // substituted genericSubst_, so a type-parameter field compares/hashes
+    // substituted subst_, so a type-parameter field compares/hashes
     // through its concrete (instantiated) layout, not the erased i32 template
     // slot. Without this, two same-value boxed `Pair<string,int>("ab",2)`
     // compared the low 32 bits of two distinct "ab" allocations and reported
@@ -11492,7 +11495,7 @@ llvm::GlobalVariable* Emitter::ensureBuiltinRecordBoxVtable(
 }
 
 const sema::TypeRef* Emitter::boxedTypeOf(const sema::TypeRef* rt) {
-    rt = types_->substitute(rt, genericSubstSemaTy_);
+    rt = types_->substitute(rt, subst_.semaTypes());
     if (!rt || !rt->nullable) return rt;
     auto present = std::make_unique<sema::TypeRef>(*rt);
     present->nullable = false;
@@ -11665,8 +11668,8 @@ llvm::Constant* Emitter::fnSigDescriptorFor(const sema::TypeRef* fnTy) {
     std::string key = "?";
     std::string rendered = "System.Object";
     if (fnTy && fnTy->kind == sema::TypeRef::Kind::Function) {
-        if (!genericSubstSemaTy_.empty())
-            fnTy = types_->substitute(fnTy, genericSubstSemaTy_);
+        if (!subst_.semaTypes().empty())
+            fnTy = types_->substitute(fnTy, subst_.semaTypes());
         key = fnSigIdentityKey(fnTy, /*top=*/true);
         sema::TypeRef bare = *fnTy;
         bare.nullable = false;
@@ -11735,7 +11738,7 @@ llvm::Function* Emitter::ensureIfaceCmpThunk(const sema::TypeRef& elemTy,
     self.declaration = const_cast<sema::TypeSymbol*>(elemIface);
     if (!elemIface->genericParams.empty())
         if (const sema::TypeRef* at =
-                types_->substitute(&elemTy, genericSubstSemaTy_);
+                types_->substitute(&elemTy, subst_.semaTypes());
             at && at->declaration == elemIface)
             self.genericArgs = at->genericArgs;
     // Null when the element's type arguments are not concrete (an erased

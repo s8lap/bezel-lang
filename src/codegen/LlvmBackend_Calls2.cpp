@@ -1196,7 +1196,7 @@ llvm::Value* Emitter::tryLowerFrozenArrayCall(const ast::CallExpr& call) {
     // free that happened to balance (the source's owner paid the only +1)
     // into a leak of one string per element.
     // In a generic body the element is `T`; decide string-ness from the
-    // instantiated type (genericSubstSemaTy_), so `T = string` retains and
+    // instantiated type (subst_.semaTypes()), so `T = string` retains and
     // stamps exactly like the non-generic path (the holder's disposal sees
     // the instantiated FrozenArray<string> and releases).
     const sema::TypeRef* frozenEl =
@@ -1386,8 +1386,8 @@ llvm::Value* Emitter::tryLowerPrimitiveStaticCall(const ast::CallExpr& call) {
     // primitives reach a §2.19-bearing constraint.
     if (pt == sema::PrimitiveType::None &&
         dynamic_cast<sema::GenericParamSymbol*>(ctx_.exprSymbol(*id))) {
-        auto sit = genericSubstSemaTy_.find(id->name);
-        if (sit != genericSubstSemaTy_.end() && sit->second &&
+        auto sit = subst_.semaTypes().find(id->name);
+        if (sit != subst_.semaTypes().end() && sit->second &&
             sit->second->kind == sema::TypeRef::Kind::Primitive)
             pt = sit->second->primitive;
     }
@@ -5717,9 +5717,9 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
             recvTy->kind == sema::TypeRef::Kind::Named) {
             if (recvTy->declaration) {
                 recRecv = recvTy->declaration;
-            } else if (!genericSubstSemaTy_.empty()) {
+            } else if (!subst_.semaTypes().empty()) {
                 auto sit = substSemaFind(recvTy);
-                if (sit != genericSubstSemaTy_.end() && sit->second &&
+                if (sit != subst_.semaTypes().end() && sit->second &&
                     sit->second->kind == sema::TypeRef::Kind::Named)
                     recRecv = sit->second->declaration;
             }
@@ -5951,7 +5951,7 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     // type parameter `T` (Named, no declaration). The value-semantics gate below
     // only matches a CONCRETE primitive/record/enum, so an unconstrained-T
     // receiver fell through and the call returned a 0 stub (ToString on the same
-    // T already works via the genericSubst path in the ms==null fallback).
+    // T already works via the subst_ path in the ms==null fallback).
     // Resolve T → its concrete bound type through the active monomorphization and
     // route to the matching handler: primitive/record/enum →
     // lowerValueSemMethodOn; class/interface/string/Object → lowerObject*. (Only
@@ -5959,10 +5959,10 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     // keeps its existing working path.)
     if ((isGetHashCode || isEquals) &&
         recvTy->kind == sema::TypeRef::Kind::Named && !recvTy->declaration &&
-        !genericSubstSemaTy_.empty() && recvTy->astNode &&
+        !subst_.semaTypes().empty() && recvTy->astNode &&
         recvTy->astNode->name && recvTy->astNode->name->parts.size() == 1) {
         auto sit = substSemaFind(recvTy);
-        if (sit != genericSubstSemaTy_.end() && sit->second) {
+        if (sit != subst_.semaTypes().end() && sit->second) {
             const sema::TypeRef* concrete = sit->second;
             using K = sema::TypeRef::Kind;
             using P = sema::PrimitiveType;
@@ -6055,7 +6055,7 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     // lowerBinary). So the i32 placeholder is the `int` it carries there; hash it
     // as one, the call a same-module `T = int` instantiation makes.
     if (isGetHashCode && emittingGenericTemplateBody_ &&
-        genericSubstSemaTy_.empty() &&
+        subst_.semaTypes().empty() &&
         recvTy->kind == sema::TypeRef::Kind::Named && !recvTy->declaration &&
         !recvTy->nullable && templateGenericParamNames_.count(recvTy->headName())) {
         if (llvm::Value* recv = lowerExpr(*ma->target)) {
@@ -6085,7 +6085,7 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     //
     // WITHOUT IT the call had NO lowering at all: `tryLowerValueSemanticsCall`
     // needs an active substitution for its ToString arms (#1091 / #2469), the
-    // template has none (`genericSubstSemaTy_` is empty), and the `if (!ms)`
+    // template has none (`subst_.semaTypes()` is empty), and the `if (!ms)`
     // fallback's own ToString redirect needs a substitution too — so the call
     // fell through to the end-of-chain, reported "internal: codegen cannot
     // dispatch member 'ToString' on receiver of type 'T'" (§8.1's member
@@ -6107,7 +6107,7 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     // has no `int` rendering — it must dispatch through the runtime itable,
     // which is #6870's own family and is deliberately NOT reached here.
     if (isToString && emittingGenericTemplateBody_ &&
-        genericSubstSemaTy_.empty() &&
+        subst_.semaTypes().empty() &&
         recvTy->kind == sema::TypeRef::Kind::Named && !recvTy->declaration &&
         !recvTy->nullable && templateGenericParamNames_.count(recvTy->headName())) {
         if (llvm::Value* recv = lowerExpr(*ma->target)) {
@@ -6117,8 +6117,8 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     }
     // #2469 (§8.5/§14.1/§14.2): ToString on a bare unconstrained generic type
     // parameter `T` substituted with a RECORD or ENUM at this instantiation.
-    // #1091 above deliberately left ToString out of the genericSubstSemaTy_
-    // redirect ("ToString already works via the genericSubst path in the
+    // #1091 above deliberately left ToString out of the subst_.semaTypes()
+    // redirect ("ToString already works via the subst_ path in the
     // ms==null fallback") — but that fallback (LlvmBackend_Calls2.cpp,
     // lowerCall's `if (!ms)` block, the `ma->member == "ToString"` case) only
     // has branches for a PRIMITIVE substitution (emitPrimitiveToString) and a
@@ -6165,10 +6165,10 @@ llvm::Value* Emitter::tryLowerValueSemanticsCall(const ast::CallExpr& call) {
     // Choice separately here any more than Record/Enum are.
     if (isToString &&
         recvTy->kind == sema::TypeRef::Kind::Named && !recvTy->declaration &&
-        !genericSubstSemaTy_.empty() && recvTy->astNode &&
+        !subst_.semaTypes().empty() && recvTy->astNode &&
         recvTy->astNode->name && recvTy->astNode->name->parts.size() == 1) {
         auto sit = substSemaFind(recvTy);
-        if (sit != genericSubstSemaTy_.end() && sit->second) {
+        if (sit != subst_.semaTypes().end() && sit->second) {
             const sema::TypeRef* concrete = sit->second;
             using K = sema::TypeRef::Kind;
             bool concreteRecordEnumOrChoice =
@@ -6802,7 +6802,8 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         // specialized struct is loaded and each payload `T`/`E` resolves to its
         // concrete type (a `string` payload compares/hashes by content). A no-op
         // for a non-generic choice.
-        RecordSubstGuard choiceMethodSubst(this, recvTy);
+        TypeSubstitution::Scope choiceMethodSubst(
+            subst_, recordBindings(recvTy));
         llvm::StructType* st = choiceStruct(ts);
         if (!st) return nullptr;
         if (recv->getType()->isPointerTy())
@@ -6883,7 +6884,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         // and declining via the `!isStructTy()` guard (#3925) / struct-mismatch
         // guard (#3913) when codegen's `lowerExpr` produces a value whose LLVM
         // type does not match `ts`. The dead abstract-template pass is unaffected:
-        // its `genericSubstSemaTy_` is empty, so `resolveTypeParamRef` returns
+        // its `subst_.semaTypes()` is empty, so `resolveTypeParamRef` returns
         // the bare-unresolved ref unchanged and the predicates route as before
         // (the existing `emittingGenericTemplateBody_` gates #3925/#3939 added
         // already silence any diagnostic in that pass).
@@ -7123,9 +7124,10 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
             // — matching the concrete `c.Equals(7)` spelling — instead of
             // routing through `equalsArgIsOwnTypeOrUnresolved`'s "or unresolved"
             // clause and falling into the `!isIntegerTy()` guard below. The
-            // dead abstract-template pass is unchanged (its `genericSubstSemaTy_`
-            // is empty, so `resolveTypeParamRef` returns the bare-unresolved ref
-            // unchanged). Replaces what was previously `ctx_.exprType(argE)`.
+            // dead abstract-template pass is unchanged (its
+            // `subst_.semaTypes()` is empty, so `resolveTypeParamRef` returns
+            // the bare-unresolved ref unchanged). Replaces what was previously
+            // `ctx_.exprType(argE)`.
             const sema::TypeRef* at = resolveTypeParamRef(ctx_.exprType(argE));
             if (equalsArgSettlesFalse(at, ts)) {
                 lowerExpr(argE);          // §22.5: the argument still evaluates
@@ -7231,7 +7233,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
     // string field compares/formats/hashes by CONTENT). A no-op for a non-generic
     // record. The receiver value was lowered above under the outer subst with the
     // specialized shape already (construction is specialized since #460).
-    RecordSubstGuard valSubst(this, recvTy);
+    TypeSubstitution::Scope valSubst(subst_, recordBindings(recvTy));
 
     // Record: obtain the struct value (a `this` pointer or spill loads it).
     llvm::StructType* st = recordStruct(ts);
@@ -7317,7 +7319,7 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         // and declining via the `!isStructTy()` guard (#3922) / struct-
         // mismatch guard (#3918) when `lowerExpr` produces a value whose LLVM
         // type does not match `ts`. The dead abstract-template pass is
-        // unchanged (its `genericSubstSemaTy_` is empty, so
+        // unchanged (its `subst_.semaTypes()` is empty, so
         // `resolveTypeParamRef` returns the bare-unresolved ref unchanged).
         // Replaces what was previously `ctx_.exprType(argE)`.
         // fix #4799 (§14.1 / §9.1 / §8.3, v0.307): the ARGUMENT belongs to
@@ -7330,28 +7332,22 @@ llvm::Value* Emitter::lowerValueSemMethodOn(const sema::TypeRef* recvTy,
         // for two equal pairs. Measured: `record Pair<T>(A: T, B: T)` +
         // `AreEqual(new Pair<int>(1, 2), new Pair<int>(1, 2))` printed
         // `False`, and renaming the record parameter to `U` printed `True`.
-        // `withCallerSubst` swaps the outer substitution back in for every
+        // `withCallerSubst` puts the outer substitution back for every
         // argument-side step: resolving `at`, lowering the argument, and the
         // run-time route (which also boxes `recv` through `recvTy`, itself a
         // caller-side type). A non-generic record installs nothing
-        // (`valSubst.active` is false), so this is a no-op for it. It is
+        // (`valSubst.replaced()` is null), so this is a no-op for it. It is
         // also a no-op in the dead generic-template pass
         // (`emittingGenericTemplateBody_`): that body never runs and has no
         // caller binding to restore, so it keeps its pre-#4799 lowering
         // unchanged.
-        const bool swapToCaller =
-            valSubst.active && !emittingGenericTemplateBody_;
+        const TypeSubstitution::Bindings* const callerBindings =
+            emittingGenericTemplateBody_ ? nullptr : valSubst.replaced();
         auto withCallerSubst = [&](auto&& fn) {
-            if (swapToCaller) {
-                std::swap(genericSubst_, valSubst.savedSubst);
-                std::swap(genericSubstSemaTy_, valSubst.savedSemaTy);
-            }
-            auto r = fn();
-            if (swapToCaller) {
-                std::swap(genericSubst_, valSubst.savedSubst);
-                std::swap(genericSubstSemaTy_, valSubst.savedSemaTy);
-            }
-            return r;
+            TypeSubstitution::Scope callerSubst(
+                subst_, callerBindings ? std::optional(*callerBindings)
+                                       : std::nullopt);
+            return fn();
         };
         const sema::TypeRef* at = withCallerSubst(
             [&] { return resolveTypeParamRef(ctx_.exprType(argE)); });
@@ -8421,7 +8417,7 @@ std::optional<llvm::Value*> Emitter::tryLowerEventCall(const ast::CallExpr& call
         sema::TypeRef face = *recvTy;
         for (sema::TypeRef*& arg : face.genericArgs)
             arg = const_cast<sema::TypeRef*>(
-                types_->substitute(arg, genericSubstSemaTy_));
+                types_->substitute(arg, subst_.semaTypes()));
         llvm::Value* itab =
             builtin_face::lookUp(builder_, *module_, runtime_, obj, face);
         auto* userBB = llvm::BasicBlock::Create(llvm_, "face.user", currentFn_);
@@ -10701,7 +10697,8 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         // AHEAD of its root scope, the specialized arm here must treat its
         // entry as throwing (the caller then keeps its value).
         const bool specializedTarget =
-            !genericSubst_.empty() && sema::genericParamCount(ms->parent) != 0;
+            !subst_.llvmTypes().empty() &&
+            sema::genericParamCount(ms->parent) != 0;
         if (symbol_queries::isStaticMethod(ms) && ms->parent && !specializedTarget &&
             ensureInitFns_.count(ms->parent)) {
             bool initMayRaise = cctorFnOf_.count(ms->parent) != 0;
@@ -12078,7 +12075,7 @@ Emitter::receiverFormalBindings(const ast::Expr* recv,
         // type: the formal keeps its declared spelling.
         const sema::TypeRef* arg = recvTy->genericArgs[i];
         if (arg && !isUnboundTemplateArg(arg))
-            out[names[i]] = types_->substitute(arg, genericSubstSemaTy_);
+            out[names[i]] = types_->substitute(arg, subst_.semaTypes());
     }
     return out;
 }
@@ -12115,23 +12112,23 @@ Emitter::calleeFormalBindings(const ast::CallExpr& call,
     // is dropped first: an imported callee has no body to bind, and must not
     // answer with the caller's type.
     if (!ms->genericParams.empty()) {
-        auto scratchSubst = genericSubst_;
-        auto scratchSema = genericSubstSemaTy_;
         const auto skip = calleeOwnerTypeParamNames(ctx_, ms);
+        TypeSubstitution::Bindings callee = subst_.active();
         for (const sema::Symbol* gp : ms->genericParams)
             if (!skip.count(gp->name)) {
-                genericSubst_.erase(gp->name);
-                genericSubstSemaTy_.erase(gp->name);
+                callee.llvmTypes.erase(gp->name);
+                callee.semaTypes.erase(gp->name);
             }
-        applyMethodGenericSubst(call, ms, &scratchSubst, &scratchSema);
+        const TypeSubstitution::Scope scope(subst_, std::move(callee));
+        const TypeSubstitution::Bindings* caller = scope.replaced();
+        applyMethodGenericSubst(call, ms, &caller->llvmTypes,
+                                &caller->semaTypes);
         for (const sema::Symbol* gp : ms->genericParams) {
-            auto it = genericSubstSemaTy_.find(gp->name);
-            if (!skip.count(gp->name) && it != genericSubstSemaTy_.end() &&
+            auto it = subst_.semaTypes().find(gp->name);
+            if (!skip.count(gp->name) && it != subst_.semaTypes().end() &&
                 it->second)
                 out[gp->name] = it->second;
         }
-        genericSubst_ = std::move(scratchSubst);
-        genericSubstSemaTy_ = std::move(scratchSema);
     }
     // The declaring type's parameters, from the receiver.
     const ast::Expr* recv = nullptr;
@@ -13283,17 +13280,17 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // body's, is lowered as before.
             const sema::TypeRef* writtenTy = ctx_.exprType(call);
             const sema::TypeRef* instTy =
-                types_->substitute(writtenTy, genericSubstSemaTy_);
+                types_->substitute(writtenTy, subst_.semaTypes());
             const std::unordered_set<std::string_view>* templateParams =
-                emittingGenericTemplateBody_ && genericSubstSemaTy_.empty()
+                emittingGenericTemplateBody_ && subst_.semaTypes().empty()
                     ? &templateGenericParamNames_
                     : nullptr;
             const bool ownSubstMisbinds = types_->ownSubstitutionMisbinds(
-                writtenTy, instTy, genericSubstSemaTy_, templateParams);
+                writtenTy, instTy, subst_.semaTypes(), templateParams);
             const sema::TypeRef* ownTy = ownSubstMisbinds ? instTy : writtenTy;
             llvm::StructType* st = nullptr;
             {
-                RecordSubstGuard layoutSubst(this, ownTy);
+                TypeSubstitution::Scope layoutSubst(subst_, recordBindings(ownTy));
                 st = choiceStruct(choiceTy);
             }
             // §37.8 (v0.377), *Held while referenced*: "a runtime-managed
@@ -13510,11 +13507,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 choicePayloadTypeResolved(pf, choiceTy,
                                                           writtenTy);
                             underBodySubst = types_->ownSubstitutionMisbinds(
-                                &asWritten, instTy, genericSubstSemaTy_,
+                                &asWritten, instTy, subst_.semaTypes(),
                                 templateParams);
                         }
-                        std::optional<RecordSubstGuard> ownSubst;
-                        if (!underBodySubst) ownSubst.emplace(this, ownTy);
+                        std::optional<TypeSubstitution::Scope> ownSubst;
+                        if (!underBodySubst)
+                            ownSubst.emplace(subst_, recordBindings(ownTy));
                         // Such an argument was lowered before as well, so
                         // the construction borrows as it did (and as
                         // `G<T>.A(x)` in a body over `T` does).
@@ -14565,10 +14563,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             retTy = sit->second;
                     }
                 }
-                // Also try current genericSubst_.
+                // Also try current subst_.
                 if (retTy == i32()) {
-                    auto sit = genericSubst_.find(paramName);
-                    if (sit != genericSubst_.end() && sit->second != i32())
+                    auto sit = subst_.llvmTypes().find(paramName);
+                    if (sit != subst_.llvmTypes().end() && sit->second != i32())
                         retTy = sit->second;
                 }
             }
@@ -16051,7 +16049,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     //
     // Guard for generic contexts: a Named TypeRef with declaration==nullptr can
     // also be a type parameter (T, U, …) inside a generic body.  Those are
-    // handled by the genericSubstSemaTy_ block in the !ms path below; skip the
+    // handled by the subst_.semaTypes() block in the !ms path below; skip the
     // early interception for them by requiring either (a) a non-null declaration
     // (concrete user class) or (b) a known builtin exception name while NOT
     // inside a generic substitution (no type-param ambiguity).
@@ -16298,7 +16296,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // Only intercept when not in a generic context (to avoid
                 // confusing a type-parameter T with a builtin exception name).
                 bool cg_isBuiltinEx =
-                    genericSubstSemaTy_.empty() &&
+                    subst_.semaTypes().empty() &&
                     isBuiltinExceptionReceiver(cg_recvTy, builtinVtable_);
                 // Route through lowerObjectToString (vtable slot 3,
                 // classToStringThunk) for ALL ToString calls on user-class and
@@ -16379,7 +16377,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // BUILTIN interfaces, which have a null TypeDecl, so sema's constraint-member
     // resolution skipped them and left `calleeSym` null). When monomorphized with
     // T = a concrete RECORD / CLASS that implements the contract member, resolve
-    // the receiver's type-parameter through genericSubstSemaTy_ to its concrete
+    // the receiver's type-parameter through subst_.semaTypes() to its concrete
     // declaration and bind `calleeSym` to that type's own CompareTo / Equals, so
     // the ordinary instance dispatch below devirtualizes to it (a record VALUE
     // receiver is spilled by the same record-receiver shaping the user-interface
@@ -16401,7 +16399,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // discovered while regression-testing #2480's own fix (confirmed: a direct,
     // non-generic `Color.Red.CompareTo(...)` call already dispatched correctly;
     // only the bare-T generic-constrained path was affected).
-    if (!calleeSym && !genericSubstSemaTy_.empty()) {
+    if (!calleeSym && !subst_.semaTypes().empty()) {
         if (auto* cma = dynamic_cast<const ast::MemberAccessExpr*>(
                 call.callee.get())) {
             bool isContractMember =
@@ -16414,7 +16412,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     recvTy->astNode->name &&
                     recvTy->astNode->name->parts.size() == 1) {
                     auto sit = substSemaFind(recvTy);
-                    if (sit != genericSubstSemaTy_.end() && sit->second &&
+                    if (sit != subst_.semaTypes().end() && sit->second &&
                         sit->second->declaration &&
                         (sit->second->declaration->kind ==
                              ast::TypeDeclKind::Record ||
@@ -16452,8 +16450,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                cma->target.get());
                            tid && dynamic_cast<sema::GenericParamSymbol*>(
                                       ctx_.exprSymbol(*tid))) {
-                    auto sit = genericSubstSemaTy_.find(tid->name);
-                    if (sit != genericSubstSemaTy_.end()) concrete = sit->second;
+                    auto sit = subst_.semaTypes().find(tid->name);
+                    if (sit != subst_.semaTypes().end()) concrete = sit->second;
                 }
                 if (concrete && concrete->kind == sema::TypeRef::Kind::Named &&
                     concrete->declaration && cma->member == "Deserialize") {
@@ -16712,19 +16710,19 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // this guard the call falls through and returns nullptr →
                 // emitReturn emits `ret ptr null` for the string return →
                 // SIGSEGV at runtime on first dereference. Fix: resolve the
-                // receiver's type-param name through genericSubstSemaTy_; if
+                // receiver's type-param name through subst_.semaTypes(); if
                 // the concrete bound type is a primitive, lower the receiver
                 // as that primitive and call emitPrimitiveToString directly —
                 // the same path `(42).ToString()` takes in lowerExpr.
-                if (!genericSubstSemaTy_.empty() &&
+                if (!subst_.semaTypes().empty() &&
                     recvTy && recvTy->kind == K::Named &&
                     !recvTy->declaration &&
                     recvTy->astNode && recvTy->astNode->name &&
                     recvTy->astNode->name->parts.size() == 1) {
                     std::string_view paramName =
                         recvTy->headName();
-                    auto sit = genericSubstSemaTy_.find(paramName);
-                    if (sit != genericSubstSemaTy_.end() && sit->second) {
+                    auto sit = subst_.semaTypes().find(paramName);
+                    if (sit != subst_.semaTypes().end() && sit->second) {
                         const sema::TypeRef* concreteTy = sit->second;
                         if (concreteTy->kind == K::Primitive &&
                             concreteTy->primitive != P::Object &&
@@ -16976,7 +16974,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // never reaching here in practice.
                     !isNoOverrideIdentityTypeRef(recvTy);
                 // #608 / §8.5 / §31: built-in exception types (Named with no
-                // declaration) in a GENERIC context (genericSubstSemaTy_ active)
+                // declaration) in a GENERIC context (subst_.semaTypes() active)
                 // can reach here when the type-param substitution lookup above
                 // did not handle them (e.g. a bare `Exception`-typed variable in
                 // a generic body).  Dispatch through lowerObjectToString.
@@ -19002,7 +19000,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // family. Before returning nullptr, identify the two distinct shapes the
         // issue catalogs (spec §3 / #605 permissive "unknown member" on a
         // concrete-type receiver, and a bare type parameter in the dead template
-        // body where the genericSubstSemaTy_ lookup is empty) and emit a
+        // body where the subst_.semaTypes() lookup is empty) and emit a
         // diagnostic that names the member and the receiver type — so the
         // currently-silent-zero case is observable in source. The pre-existing
         // #2434 generic warning (lowerLocalDecl's zero-init fallback) still
@@ -19219,7 +19217,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             isDeclLessNamedBuiltinRecv && recvTy->astNode &&
                             recvTy->astNode->name &&
                             recvTy->astNode->name->parts.size() == 1 &&
-                            substSemaCount(recvTy) != 0;
+                            substSemaFind(recvTy) != subst_.semaTypes().end();
                         if (isObjectContractMember &&
                                 isDeclLessNamedBuiltinRecv) {
                             // #2874's rule: locate the diagnostic on EVERY
@@ -19507,7 +19505,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // four-way-mirror finding).
                         std::string recvName = receiverName();
                         // fix #2433 (§14.2, v0.237): promote to Error when
-                        // the substitution is known (genericSubstSemaTy_
+                        // the substitution is known (subst_.semaTypes()
                         // non-empty). At a substitution site, the substituted
                         // concrete type IS known and the absent member IS a
                         // definitive wrong-code bug — compiling silently with
@@ -19516,7 +19514,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // backstop handles non-field member accesses (method
                         // calls) that bypass fieldAddr.
                         ctx_.diagnostics().report(
-                            !genericSubstSemaTy_.empty()
+                            !subst_.semaTypes().empty()
                                 ? Severity::Error
                                 : Severity::Warning,
                             call.span.begin,
@@ -19537,7 +19535,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // §11.8 (v0.176, #807): `T.Member(...)` — a STATIC interface member called
     // through a constrained type parameter. Sema resolved the callee to the
     // INTERFACE's static member symbol; at this specialization T is concrete
-    // (genericSubstSemaTy_), so redirect `ms` to the CONCRETE type's own
+    // (subst_.semaTypes()), so redirect `ms` to the CONCRETE type's own
     // static member — a direct call, no vtable/itable (statics have no runtime
     // dispatch). A PRIMITIVE substitution was already intercepted by
     // tryLowerPrimitiveStaticCall (the §2.19 compiler-provided conformances);
@@ -19553,8 +19551,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             if (tid && dynamic_cast<sema::GenericParamSymbol*>(
                            ctx_.exprSymbol(*tid))) {
                 const sema::TypeRef* concrete = nullptr;
-                auto sit = genericSubstSemaTy_.find(tid->name);
-                if (sit != genericSubstSemaTy_.end()) concrete = sit->second;
+                auto sit = subst_.semaTypes().find(tid->name);
+                if (sit != subst_.semaTypes().end()) concrete = sit->second;
                 sema::MethodSymbol* impl = nullptr;
                 if (concrete && concrete->kind == sema::TypeRef::Kind::Named &&
                     concrete->declaration) {
@@ -20132,9 +20130,9 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     //
     // Fix: before calling `buildOrderedArgs`, infer the method-level generic
     // substitution from non-lambda arguments (using their sema exprType, not
-    // lowering them) and install it in genericSubst_ so `lowerTypeRef(T)` in
+    // lowering them) and install it in subst_ so `lowerTypeRef(T)` in
     // `lowerLambda` returns the concrete LLVM type. IMPORTANT: restore
-    // genericSubst_ to its ORIGINAL value after buildOrderedArgs completes,
+    // subst_ to its ORIGINAL value after buildOrderedArgs completes,
     // before the main substitution setup at lines 5906-5974 runs. This prevents
     // the pre-inferred substitution from leaking into subsequent compilations
     // (emitFunctionBody for the unspecialized generic would then use T=ptr for
@@ -20222,10 +20220,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (hasLambdaArg) {
                     // Pre-infer method generic params from non-lambda args.
                     std::unordered_map<std::string_view, llvm::Type*> preSubst =
-                        genericSubst_;
+                        subst_.llvmTypes();
                     std::unordered_map<std::string_view,
                                        const sema::TypeRef*> preSema =
-                        genericSubstSemaTy_;
+                        subst_.semaTypes();
                     // fix #4813 (§14.1 / §14.5, v0.307): the callee's type
                     // parameters are its own — drop a same-NAMED caller
                     // binding so the `count` guards below cannot mistake it
@@ -20297,7 +20295,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // rationale).
                                 preSubst[pname] = lt;
                                 preSema[pname] = types_->substitute(
-                                    concreteArg, genericSubstSemaTy_);
+                                    concreteArg, subst_.semaTypes());
                             } else {
                                 // fix #4896: same substitute-then-gate as
                                 // the non-lambda arg loop below — an
@@ -20307,7 +20305,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // …)` inside `Go<T>`'s body).
                                 const sema::TypeRef* concreteArgSub =
                                     types_->substitute(
-                                        concreteArg, genericSubstSemaTy_);
+                                        concreteArg, subst_.semaTypes());
                                 if (!isBareTypeParamRef(concreteArgSub)) {
                                     preSema[pname] = concreteArgSub;
                                 }
@@ -20434,7 +20432,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // be gated on bareness.
                                 preSubst[gp.name] = lt;
                                 preSema[gp.name] = types_->substitute(
-                                    at, genericSubstSemaTy_);
+                                    at, subst_.semaTypes());
                             } else {
                                 // fix #4896 (§14.5 phase 2, §18.5
                                 // interpolated strings, v0.307): `lt ==
@@ -20443,7 +20441,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // placeholder AND a type parameter resolved
                                 // to `char`/an `enum` (both of which lower
                                 // to i32). Substitute `at` against the
-                                // ACTIVE genericSubstSemaTy_ (this call's
+                                // ACTIVE subst_.semaTypes() (this call's
                                 // enclosing generic method's own
                                 // monomorphization, e.g. Go<T>'s T → char)
                                 // to tell the two apart: if the result is
@@ -20456,7 +20454,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 // no entry.
                                 const sema::TypeRef* atSub =
                                     types_->substitute(
-                                        at, genericSubstSemaTy_);
+                                        at, subst_.semaTypes());
                                 if (!isBareTypeParamRef(atSub)) {
                                     preSema[gp.name] = atSub;
                                 }
@@ -20502,12 +20500,12 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 preSubst, preSema))
                             break;
                     }
-                    if (preSubst != genericSubst_ ||
-                        preSema != genericSubstSemaTy_) {
-                        preSavedSubst = genericSubst_;
-                        preSavedSema  = genericSubstSemaTy_;
-                        genericSubst_ = std::move(preSubst);
-                        genericSubstSemaTy_ = std::move(preSema);
+                    if (preSubst != subst_.llvmTypes() ||
+                        preSema != subst_.semaTypes()) {
+                        preSavedSubst = subst_.llvmTypes();
+                        preSavedSema  = subst_.semaTypes();
+                        subst_.unscopedWrite().llvmTypes = std::move(preSubst);
+                        subst_.unscopedWrite().semaTypes = std::move(preSema);
                         didPrePass = true;
                     }
                 }
@@ -20516,7 +20514,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // etc. — must reach the unit-rescue in `buildOrderedArgs`, which
                 // keys on the FORMAL's resolved type via `resolveTypeParamRef`
                 // (see the Assign.cpp companion change). That requires the
-                // active monomorphization (`genericSubstSemaTy_["T"]`) to be
+                // active monomorphization (`subst_.semaTypes()["T"]`) to be
                 // installed BEFORE buildOrderedArgs runs, but the pre-pass
                 // above is gated on `hasLambdaArg` (it ran for lambda-bearing
                 // calls because its purpose was pre-resolving a lambda's return
@@ -20566,10 +20564,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     }
                     if (hasUnitTypeArg) {
                         std::unordered_map<std::string_view, llvm::Type*>
-                            preSubst = genericSubst_;
+                            preSubst = subst_.llvmTypes();
                         std::unordered_map<std::string_view,
                                            const sema::TypeRef*>
-                            preSema = genericSubstSemaTy_;
+                            preSema = subst_.semaTypes();
                         // fix #4813: as in the lambda pre-pass above,
                         // keeping a name the declaring type binds (#4862).
                         {
@@ -20594,16 +20592,18 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             llvm::Type* lt = lowerTypeRef(concreteArg);
                             preSubst[pname] = lt;
                             preSema[pname] = types_->substitute(
-                                concreteArg, genericSubstSemaTy_);
+                                concreteArg, subst_.semaTypes());
                         }
-                        if (preSubst != genericSubst_) {
+                        if (preSubst != subst_.llvmTypes()) {
                             if (!didPrePass) {
-                                preSavedSubst = genericSubst_;
-                                preSavedSema  = genericSubstSemaTy_;
+                                preSavedSubst = subst_.llvmTypes();
+                                preSavedSema  = subst_.semaTypes();
                                 didPrePass = true;
                             }
-                            genericSubst_ = std::move(preSubst);
-                            genericSubstSemaTy_ = std::move(preSema);
+                            subst_.unscopedWrite().llvmTypes =
+                                std::move(preSubst);
+                            subst_.unscopedWrite().semaTypes =
+                                std::move(preSema);
                         }
                     }
                 }
@@ -20617,11 +20617,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // class's `T` is not in `md->genericParams` (that list is the
         // method's own `<...>` clause only), so the whole
         // `if (!md->genericParams.empty())` gate above is skipped.
-        // `genericSubstSemaTy_["T"]` is populated only by the "CG-generic"
+        // `subst_.semaTypes()["T"]` is populated only by the "CG-generic"
         // receiver substitution further below (the `!isStaticMethod(ms) &&
         // ms->parent && !args.empty()` block), which runs AFTER
         // `buildOrderedArgs` — too late for `lowerLambda`'s #4896 hint
-        // injection, which consults `genericSubstSemaTy_` while lowering the
+        // injection, which consults `subst_.semaTypes()` while lowering the
         // lambda argument HERE. The formal parameter `y: T` therefore kept
         // the bare placeholder type, and when `T` resolved to `char`/an enum
         // (both LLVM `i32`, indistinguishable at the LLVM level from
@@ -20667,10 +20667,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     if (recvTy && recvTy->kind == sema::TypeRef::Kind::Named &&
                         recvTy->declaration) {
                         std::unordered_map<std::string_view, llvm::Type*>
-                            recvSubst = genericSubst_;
+                            recvSubst = subst_.llvmTypes();
                         std::unordered_map<std::string_view,
                                            const sema::TypeRef*>
-                            recvSema = genericSubstSemaTy_;
+                            recvSema = subst_.semaTypes();
                         bool changed = false;
                         if (recvTy->declaration == ms->parent &&
                             !recvTy->genericArgs.empty()) {
@@ -20686,7 +20686,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                     const sema::TypeRef* argSema =
                                         types_->substitute(
                                             recvTy->genericArgs[gi],
-                                            genericSubstSemaTy_);
+                                            subst_.semaTypes());
                                     if (!argSema || isBareTypeParamRef(argSema))
                                         continue;
                                     recvSubst[pname] = lowerTypeRef(argSema);
@@ -20730,12 +20730,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         }
                         if (changed) {
                             if (!didPrePass) {
-                                preSavedSubst = genericSubst_;
-                                preSavedSema  = genericSubstSemaTy_;
+                                preSavedSubst = subst_.llvmTypes();
+                                preSavedSema  = subst_.semaTypes();
                                 didPrePass = true;
                             }
-                            genericSubst_ = std::move(recvSubst);
-                            genericSubstSemaTy_ = std::move(recvSema);
+                            subst_.unscopedWrite().llvmTypes =
+                                std::move(recvSubst);
+                            subst_.unscopedWrite().semaTypes =
+                                std::move(recvSema);
                         }
                     }
                 }
@@ -20787,8 +20789,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 dropArgBoxCall(argBoxCallIdx);
                 // Restore before early-return.
                 if (didPrePass) {
-                    genericSubst_ = std::move(preSavedSubst);
-                    genericSubstSemaTy_ = std::move(preSavedSema);
+                    subst_.unscopedWrite().llvmTypes = std::move(preSavedSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(preSavedSema);
                 }
                 // #1467: drop any discard-owned slots this failed call recorded
                 // so the stack stays consistent for subsequent calls.
@@ -20909,8 +20911,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 }
                 if (!a.value || fj < 0) {
                     if (didPrePass) {
-                        genericSubst_ = std::move(preSavedSubst);
-                        genericSubstSemaTy_ = std::move(preSavedSema);
+                        subst_.unscopedWrite().llvmTypes =
+                            std::move(preSavedSubst);
+                        subst_.unscopedWrite().semaTypes =
+                            std::move(preSavedSema);
                     }
                     // fix #2462: release any earlier arg's accessor-bracket
                     // pins before abandoning the call (mirrors the `!v`
@@ -21082,8 +21086,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 }
                 if (!v) {
                     if (didPrePass) {
-                        genericSubst_ = std::move(preSavedSubst);
-                        genericSubstSemaTy_ = std::move(preSavedSema);
+                        subst_.unscopedWrite().llvmTypes =
+                            std::move(preSavedSubst);
+                        subst_.unscopedWrite().semaTypes =
+                            std::move(preSavedSema);
                     }
                     emitAccessorRefArgWriteBacks(accessorRefArgs,
                                                  /*emit=*/false);
@@ -21112,8 +21118,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 // (!ordered[j])` early-out covers it).
                 if (diverged_) {
                     if (didPrePass) {
-                        genericSubst_ = std::move(preSavedSubst);
-                        genericSubstSemaTy_ = std::move(preSavedSema);
+                        subst_.unscopedWrite().llvmTypes =
+                            std::move(preSavedSubst);
+                        subst_.unscopedWrite().semaTypes =
+                            std::move(preSavedSema);
                     }
                     emitAccessorRefArgWriteBacks(accessorRefArgs,
                                                  /*emit=*/false);
@@ -21351,8 +21359,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 if (!ordered[j]) ordered[j] = importedDefaultArgValue(*ms, j);
                 if (!ordered[j]) {
                     if (didPrePass) {
-                        genericSubst_ = std::move(preSavedSubst);
-                        genericSubstSemaTy_ = std::move(preSavedSema);
+                        subst_.unscopedWrite().llvmTypes =
+                            std::move(preSavedSubst);
+                        subst_.unscopedWrite().semaTypes =
+                            std::move(preSavedSema);
                     }
                     emitAccessorRefArgWriteBacks(accessorRefArgs,
                                                  /*emit=*/false);
@@ -21362,20 +21372,20 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 argExprs.push_back(orderedExprs[j]);
             }
         }
-        // Restore genericSubst_ to original state after the lambda compilation
+        // Restore subst_ to original state after the lambda compilation
         // that benefited from the pre-inferred substitution. The definitive
         // substitution is set up below (lines ~5930+).
         if (didPrePass) {
-            genericSubst_ = std::move(preSavedSubst);
-            genericSubstSemaTy_ = std::move(preSavedSema);
+            subst_.unscopedWrite().llvmTypes = std::move(preSavedSubst);
+            subst_.unscopedWrite().semaTypes = std::move(preSavedSema);
         }
     }  // end pre-pass + buildOrderedArgs block
 
     // CG-generic: before calling the method, if the receiver's exprType
     // has generic args and the parent TypeSymbol has genericParams,
     // set up the substitution for the method body specialization.
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
     // fix #6631 (§11.1 / §11.2 / §14.1, v0.359): the receiver's INSTANTIATION
     // arguments, resolved POSITIONALLY in the scope the receiver's type was
     // written in. Filled by the receiver-binding arm below (the one place
@@ -21410,7 +21420,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     recvExpr, thisReceiverOwner().direct,
                     !thisReceiverFrames_.empty() &&
                         thisReceiverFrames_.back().fn == currentFn_,
-                    currentSpecMethodSymbol_, !genericSubstSemaTy_.empty(),
+                    currentSpecMethodSymbol_, !subst_.semaTypes().empty(),
                     ctx_);
             // fix #10253 (§14.2, §14.1, v0.361): a bound call devirtualised
             // to a GENERIC record's own member (`e.Get(x)` at E := R<string>)
@@ -21423,11 +21433,11 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 recvTy->astNode->name &&
                 recvTy->astNode->name->parts.size() == 1) {
                 auto sit = substSemaFind(recvTy);
-                if (sit != genericSubstSemaTy_.end() && sit->second &&
+                if (sit != subst_.semaTypes().end() && sit->second &&
                     sit->second->kind == sema::TypeRef::Kind::Named &&
                     sit->second->declaration == ms->parent)
                     recvTy = sit->second;
-                else if (sit != genericSubstSemaTy_.end())
+                else if (sit != subst_.semaTypes().end())
                     // fix-forward #10112 (review B1, §14.2 / §11.2, v0.361):
                     // the BOUND the sema read this call's member at — the
                     // instantiation the interface's own type parameters bind
@@ -21462,19 +21472,20 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // `class B<U> { … new A<U>() … }` instantiated
                     // `B<(int)->int>`, the receiver `a`'s type is `A<U>`, so
                     // `recvTy->genericArgs[0]` is the still-open `U`. The LLVM
-                    // side already composes (lowerTypeRef reads genericSubst_,
-                    // the OUTER map), but the SEMA side (newSema, which drives
-                    // per-instantiation descriptor resolution —
-                    // perInstDescriptorForTarget / rejectCollapsedTypeTestTarget)
-                    // was storing the RAW arg, leaving the callee env `T→U`
-                    // instead of `T→(int)->int`. That collapsed every `A<U>`
-                    // onto ONE shared (erased) descriptor, so inside `probe`
-                    // `o is Wrap<T>` answered BOTH false-TRUE (a
-                    // `Wrap<(string)->string>` matched at T=(int)->int — the
+                    // side already composes (lowerTypeRef reads
+                    // subst_.llvmTypes(), the OUTER map), but the SEMA side
+                    // (newSema, which drives per-instantiation descriptor
+                    // resolution — perInstDescriptorForTarget /
+                    // rejectCollapsedTypeTestTarget) was storing the RAW arg,
+                    // leaving the callee env `T→U` instead of `T→(int)->int`.
+                    // That collapsed every `A<U>` onto ONE shared (erased)
+                    // descriptor, so inside `probe` `o is Wrap<T>` answered
+                    // BOTH false-TRUE (a `Wrap<(string)->string>` matched at
+                    // T=(int)->int — the
                     // #2001/#2006 type-confusion class) AND false-FALSE (a
                     // reified `Wrap<int>` failed `is Wrap<T=int>`). Compose the
                     // SEMA argument through the active OUTER substitution
-                    // (genericSubstSemaTy_ == savedSemaTy here — the callee env
+                    // (subst_.semaTypes() == savedSemaTy here — the callee env
                     // is not installed until after this loop) so the callee's
                     // descriptor env is the fully-monomorphized `T→(int)->int`.
                     // TypeInstantiator::substitute recurses (nested
@@ -21505,7 +21516,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             types_->substitute(
                                 gi < recvArgs.size() ? recvArgs[gi]
                                                      : recvTy->genericArgs[gi],
-                                genericSubstSemaTy_);
+                                subst_.semaTypes());
                         std::string_view pname = gpNames[gi];
                         newSubst[pname] = lowerTypeRef(argSema);
                         newSema[pname] = argSema;
@@ -21559,8 +21570,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 newSubst = lit->second;  // use stored concrete subst
                         }
                     }
-                    genericSubst_ = std::move(newSubst);
-                    genericSubstSemaTy_ = std::move(newSema);
+                    subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(newSema);
                 }
             } else if (recvTy &&
                        recvTy->kind == sema::TypeRef::Kind::Named &&
@@ -21589,8 +21600,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     ancSema;
                 if (computeAncestorGenericSubst(recvTy, ms->parent, ancSubst,
                                                 ancSema)) {
-                    genericSubst_ = std::move(ancSubst);
-                    genericSubstSemaTy_ = std::move(ancSema);
+                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 } else {
                     // fix #10512 (§14.1 / §11.2 / §12, v0.361): the member is
                     // INHERITED from a generic INTERFACE (`IChild<T>: IGet<T>`)
@@ -21616,7 +21627,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     if (recvParams.size() == recvTy->genericArgs.size())
                         for (const sema::TypeRef* a : recvTy->genericArgs)
                             recvArgs.push_back(types_->substitute(
-                                a, genericSubstSemaTy_));
+                                a, subst_.semaTypes()));
                     if (ancestorIfaceInstArgs(recvTy, recvArgs, ms->parent,
                                               declArgs)) {
                         // the "never install a substitution we cannot prove"
@@ -21638,8 +21649,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             ancSema[gp->name] = it->second;
                         }
                         if (provable && !ancSubst.empty()) {
-                            genericSubst_ = ancSubst;
-                            genericSubstSemaTy_ = ancSema;
+                            subst_.unscopedWrite().llvmTypes = ancSubst;
+                            subst_.unscopedWrite().semaTypes = ancSema;
                             // the DECLARING interface's instantiation, in the
                             // DECLARING interface's own parameter order — the
                             // itable dispatch selects that instantiation's itab
@@ -21715,8 +21726,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                                const sema::TypeRef*> ancSema;
                             if (computeAncestorGenericSubst(&synth, ms->parent,
                                                             ancSubst, ancSema)) {
-                                genericSubst_ = std::move(ancSubst);
-                                genericSubstSemaTy_ = std::move(ancSema);
+                                subst_.unscopedWrite().llvmTypes =
+                                    std::move(ancSubst);
+                                subst_.unscopedWrite().semaTypes =
+                                    std::move(ancSema);
                             }
                         }
                     }
@@ -21809,8 +21822,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     ancSema;
                 if (computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
                                                 ancSema)) {
-                    genericSubst_ = std::move(ancSubst);
-                    genericSubstSemaTy_ = std::move(ancSema);
+                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 }
             }
         }
@@ -21819,8 +21832,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // ms->extensionDecl != null, extension has free type variables).  Sema
     // recorded the free-var binding (e.g. T → int for `Array<int>` receiver
     // on `extension IEnumerable<T>`) in the SemaContext keyed by the callee
-    // MemberAccessExpr.  Read it here to set up genericSubst_/
-    // genericSubstSemaTy_ so that emitInlineGenericMethod specialises the body
+    // MemberAccessExpr.  Read it here to set up subst_.llvmTypes()/
+    // subst_.semaTypes() so that emitInlineGenericMethod specialises the body
     // with the correct concrete types (replacing the i32 placeholder).
     //
     // fix #4293 (§26.4 / §26.5 / §14.1, v0.298): the sema binding covers the
@@ -21828,13 +21841,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // `Box<string>` receiver the binding has `{W → string}`. The body may also
     // REFERENCE THE RECEIVER CLASS'S OWN free variables through `this` —
     // `this._v` where `_v: U` reads `_v`'s storage as type `U`. Without a
-    // binding for `U` in `genericSubst_`, `lowerTypeRef` on `U` falls through
-    // to the i32 placeholder (§14.1 placeholder lowering), so a value-typed
-    // receiver's field load reads 4 bytes of the wrong slot (silent "0" output,
-    // the int shape of the issue) and a reference-typed receiver's load reads
-    // half of a 64-bit pointer into a GEP operand — IR-verifier crash
-    // (`GEP base pointer is not a vector or a vector of pointers`, the string
-    // shape). Compose the receiver CLASS's free var binding from
+    // binding for `U` in `subst_.llvmTypes()`, `lowerTypeRef` on `U` falls
+    // through to the i32 placeholder (§14.1 placeholder lowering), so a
+    // value-typed receiver's field load reads 4 bytes of the wrong slot (silent
+    // "0" output, the int shape of the issue) and a reference-typed receiver's
+    // load reads half of a 64-bit pointer into a GEP operand — IR-verifier
+    // crash (`GEP base pointer is not a vector or a vector of pointers`, the
+    // string shape). Compose the receiver CLASS's free var binding from
     // `recvTy->genericArgs` against `recvTy->declaration->genericParams` so
     // `this.<field-of-class>` lowers through the same monomorphized layout the
     // exclusive-class-method call site installs at L10958. The two name spaces
@@ -21859,13 +21872,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     // a delegating member). The callee's substitution is the
                     // COMPOSITION through the caller's active one — the
                     // LLVM half above already composes (`lowerTypeRef`
-                    // resolves through `genericSubst_`), and the generic
+                    // resolves through `subst_`), and the generic
                     // method-reference thunk composes the sema half the same
                     // way. Left raw, the callee judged "is my `T` result a
                     // `string`?" against `U` while the caller judged the
                     // same call against `string`: one side transferred a +1
                     // the other never minted.
-                    newSema[nm] = types_->substitute(ty, genericSubstSemaTy_);
+                    newSema[nm] = types_->substitute(ty, subst_.semaTypes());
                 }
             }
             // fix #4293 (cont.): bind the receiver CLASS's free variables from
@@ -21907,15 +21920,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 newSubst[pn] = lowerTypeRef(arg);
                                 // fix #10459: composed, as the binding above.
                                 newSema[pn] = types_->substitute(
-                                    arg, genericSubstSemaTy_);
+                                    arg, subst_.semaTypes());
                             }
                         }
                     }
                 }
             }
             if (!newSubst.empty()) {
-                genericSubst_ = std::move(newSubst);
-                genericSubstSemaTy_ = std::move(newSema);
+                subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+                subst_.unscopedWrite().semaTypes = std::move(newSema);
             }
         }
     }
@@ -21968,7 +21981,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         // ms->parent->genericParams is populated by ModuleLoader
                         // from the metadata (§14/#662c). Fall back to the
                         // TypeSymbol's genericParams so imported generics get
-                        // the correct per-instantiation genericSubst_ and
+                        // the correct per-instantiation subst_ and
                         // staticFieldGlobal routes to the per-instantiation
                         // global, not the external template-level declaration.
                         // fix #3143: through the one shared walk.
@@ -21988,7 +22001,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                             // INSTANCE arm of this same function does
                             // (`newSema[pname] = argSema;` above). The two
                             // halves used to disagree: `lowerTypeRef` reads
-                            // `genericSubst_`, which is still the outer map
+                            // `subst_`, which is still the outer map
                             // at this point, so the LLVM half COMPOSED
                             // (`T → i64` for `Inner<U>.Head()` inside a live
                             // `OuterU<long>`), while the sema half stored the
@@ -22019,15 +22032,17 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                 const sema::TypeRef* argSema =
                                     types_->substitute(
                                         recvTy->genericArgs[gi],
-                                        genericSubstSemaTy_);
+                                        subst_.semaTypes());
                                 // Local generic: name comes from ast::TypeDecl;
                                 // imported: name comes from sema::Symbol.
                                 std::string_view pname = gpNames[gi];
                                 newSubst[pname] = lowerTypeRef(argSema);
                                 newSema[pname] = argSema;
                             }
-                            genericSubst_ = std::move(newSubst);
-                            genericSubstSemaTy_ = std::move(newSema);
+                            subst_.unscopedWrite().llvmTypes =
+                                std::move(newSubst);
+                            subst_.unscopedWrite().semaTypes =
+                                std::move(newSema);
                         }
                     }
                 }
@@ -22065,8 +22080,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                         ancSema;
                     if (computeAncestorGenericSubst(dTy, ms->parent, ancSubst,
                                                     ancSema)) {
-                        genericSubst_ = std::move(ancSubst);
-                        genericSubstSemaTy_ = std::move(ancSema);
+                        subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                        subst_.unscopedWrite().semaTypes = std::move(ancSema);
                     }
                 }
             }
@@ -22126,8 +22141,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     ancSema;
                 if (computeAncestorGenericSubst(&synth, ms->parent, ancSubst,
                                                 ancSema)) {
-                    genericSubst_ = std::move(ancSubst);
-                    genericSubstSemaTy_ = std::move(ancSema);
+                    subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 }
             }
         }
@@ -22168,7 +22183,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // inside `buildOrderedArgs`. But that runs ABOVE, and the method-level
     // substitution is only installed by the `applyMethodGenericSubst` call on
     // the line before this one — measured: at `buildOrderedArgs` time
-    // `genericSubstSemaTy_` is EMPTY, so the formal `v: T` is still the bare
+    // `subst_.semaTypes()` is EMPTY, so the formal `v: T` is still the bare
     // type-parameter ref (Named, `declaration == nullptr`) that
     // `isObjectOrInterfaceTarget` cannot classify. It answered "not an
     // Object/interface target" and the box was skipped. (The pre-pass that does
@@ -22198,7 +22213,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // predicate, so a `T` bound to a value type, to a class, or to nothing at
     // all is still a no-op — the class-implementor spelling that already worked
     // (pinned by object_tostring_producer_residual_2867) lowers byte-identically.
-    if (!genericSubstSemaTy_.empty()) {
+    if (!subst_.semaTypes().empty()) {
         if (auto* mdBox = dynamic_cast<const ast::MethodDecl*>(ms->decl)) {
             if (args.size() >= mdBox->params.size()) {
                 // `argExprs` is index-aligned with `args` (the receiver, when
@@ -22457,7 +22472,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // issue #597 (§14.1 / §22.4): the layout of the call result is governed by
     // the call's RESULT type, which is NOT necessarily the substitution active
     // during the call.  For `Pair<int,string>.Swap(): Pair<B,A>` the active
-    // genericSubst_ binds the RECEIVER's params (A→int, B→string), but the
+    // subst_.llvmTypes() binds the RECEIVER's params (A→int, B→string), but the
     // result is `Pair<string,int>` (params swapped); recording the receiver's
     // subst as the result local's subst laid `s` out as the receiver type
     // `Pair<int,string>` and the later `s._b` read used the wrong field type
@@ -22465,7 +22480,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // from the call's sema exprType (the SUBSTITUTED result type) — its
     // genericArgs are the concrete types in declaration order — binding the
     // result class's own params positionally against them.  This runs while
-    // genericSubst_/genericSubstSemaTy_ are still active, so a result type that
+    // subst_ are still active, so a result type that
     // still references an enclosing param (`Box<U>` inside a `Foo<U>` body)
     // lowers its args through that binding correctly.  Only when the result
     // type is not a concrete generic Named do we fall back to the active subst.
@@ -22495,17 +22510,17 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             }
         }
     }
-    if (!recorded && !genericSubst_.empty())
-        lastCallGenericSubst_ = genericSubst_;
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    if (!recorded && !subst_.llvmTypes().empty())
+        lastCallGenericSubst_ = subst_.llvmTypes();
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
 
     // fix #1302 / §22.3: the copy-OUT half of every accessor-mediated `ref`/
     // `out` argument — "on **normal return** the setter is called once with the
     // slot's final value", "in argument textual order", and "on an exception
     // exit no write-back occurs" (hence the `!diverged_` guard, the same edge
     // condition the `out` copy-out rule states: "on an exception exit the
-    // recipient is untouched"). Emitted AFTER genericSubst_ is restored to the
+    // recipient is untouched"). Emitted AFTER subst_ is restored to the
     // CALLER's substitution, because the setter is the caller's location's, not
     // the callee's — the copy-IN getter ran under the same (caller) binding.
     emitAccessorRefArgWriteBacks(accessorRefArgs, /*emit=*/!diverged_);
@@ -23296,12 +23311,12 @@ Emitter::CallClosureArgRelease Emitter::prepareCallClosureArgRelease(
             // keeps rt as the bare `U` Named ref (not Function), so callResultOk
             // stays true — but the actual substituted return is a function type, so
             // the call-bounded arm should NOT fire (the closure is owned by the
-            // callee through the call). Resolve U through genericSubstSemaTy_ to get
-            // the real substituted type.
+            // callee through the call). Resolve U through subst_.semaTypes() to
+            // get the real substituted type.
             if (rt && rt->kind == sema::TypeRef::Kind::Named && !rt->declaration &&
-                !genericSubstSemaTy_.empty()) {
+                !subst_.semaTypes().empty()) {
                 if (auto it = substSemaFind(rt);
-                    it != genericSubstSemaTy_.end() && it->second)
+                    it != subst_.semaTypes().end() && it->second)
                     rt = it->second;
             }
             if (!rt) {
@@ -24322,7 +24337,7 @@ static std::vector<int> bindCallArgsToParams(
 // lowerNullCondCall (`?.`) drives the identical method-generic substitution
 // trigger as lowerCall (`.`) — previously only `.` installed this, so an
 // explicit-type-arg `?.` generic call reached emitMethodCall with an empty
-// genericSubst_ and called the unspecialized i32-placeholder body.
+// subst_ and called the unspecialized i32-placeholder body.
 void Emitter::applyMethodGenericSubst(
         const ast::CallExpr& call, sema::MethodSymbol* ms,
         const std::unordered_map<std::string_view, llvm::Type*>* callerSubst,
@@ -24331,9 +24346,9 @@ void Emitter::applyMethodGenericSubst(
     auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
     if (!md || md->genericParams.empty()) return;
     std::unordered_map<std::string_view, llvm::Type*> newSubst =
-        genericSubst_;
+        subst_.llvmTypes();
     std::unordered_map<std::string_view, const sema::TypeRef*> newSema =
-        genericSubstSemaTy_;
+        subst_.semaTypes();
     // fix #4813 (§14.1 / §14.5, v0.307): a method's type parameters are
     // scoped to that method. `newSubst` starts as a copy of the active maps
     // (it must keep, e.g., the receiver class's bindings the callee body
@@ -24371,18 +24386,18 @@ void Emitter::applyMethodGenericSubst(
     // lookup, which the shadowing broke. Lowering runs with the caller's
     // maps active, so the LLVM and sema sides of each binding agree.
     std::unordered_map<std::string_view, llvm::Type*> cSubst =
-        callerSubst ? *callerSubst : genericSubst_;
+        callerSubst ? *callerSubst : subst_.llvmTypes();
     std::unordered_map<std::string_view, const sema::TypeRef*> cSema =
-        callerSema ? *callerSema : genericSubstSemaTy_;
+        callerSema ? *callerSema : subst_.semaTypes();
     auto inCallerScope = [&](const sema::TypeRef* t) {
         return types_->substitute(t, cSema);
     };
     auto underCallerSubst = [&](auto&& fn) {
-        std::swap(genericSubst_, cSubst);
-        std::swap(genericSubstSemaTy_, cSema);
+        std::swap(subst_.unscopedWrite().llvmTypes, cSubst);
+        std::swap(subst_.unscopedWrite().semaTypes, cSema);
         fn();
-        std::swap(genericSubst_, cSubst);
-        std::swap(genericSubstSemaTy_, cSema);
+        std::swap(subst_.unscopedWrite().llvmTypes, cSubst);
+        std::swap(subst_.unscopedWrite().semaTypes, cSema);
     };
     // fix #1894 #1895 / §14.1: EXPLICIT call-site type arguments
     // (`Make<long, long>(...)`) are AUTHORITATIVE and must be bound FIRST,
@@ -24439,7 +24454,7 @@ void Emitter::applyMethodGenericSubst(
     // top-level bare `p: T`. Reuses the same recursive unification the
     // return-type inference uses (unifyMethodReturnTypeArg); the helper
     // skips any param already bound (the explicit type args just bound above,
-    // genericSubst_ from the receiver, or an earlier parameter).
+    // subst_ from the receiver, or an earlier parameter).
     //
     // fix #9328 (§22.5 / §14.5, v0.361): the unification runs against the
     // §22.5 BINDING — the argument bound to each PARAMETER — and not against
@@ -24666,8 +24681,8 @@ void Emitter::applyMethodGenericSubst(
                                      newSubst, newSema, added);
         });
     }
-    genericSubst_ = std::move(newSubst);
-    genericSubstSemaTy_ = std::move(newSema);
+    subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+    subst_.unscopedWrite().semaTypes = std::move(newSema);
 }
 
 // fix #3143 (§14.1 / §2.5, v0.254): `genericParamNamesOf` used to live here as
@@ -24679,7 +24694,7 @@ void Emitter::restoreBareTParamNullableCarriers(
         const std::vector<BareTParamNarrowUnwrap>& entries,
         std::vector<llvm::Value*>& args) {
     // fix #4899 (§14.1 / §7 / §7.10, v0.307): see the declaration comment.
-    if (genericSubstSemaTy_.empty() || args.size() < params.size()) return;
+    if (subst_.semaTypes().empty() || args.size() < params.size()) return;
     const std::size_t off = args.size() - params.size();
     for (const auto& u : entries) {
         if (u.paramIdx >= params.size() || !params[u.paramIdx].type) continue;
@@ -24706,10 +24721,10 @@ void Emitter::restoreCtorBareTParamCarriers(
         bareTParamNarrowUnwraps_.begin() + static_cast<std::ptrdiff_t>(base),
         bareTParamNarrowUnwraps_.end());
     bareTParamNarrowUnwraps_.resize(base);
-    auto savedSemaTy = std::move(genericSubstSemaTy_);
-    genericSubstSemaTy_ = calleeSemaTy;
+    auto savedSemaTy = std::move(subst_.unscopedWrite().semaTypes);
+    subst_.unscopedWrite().semaTypes = calleeSemaTy;
     restoreBareTParamNullableCarriers(params, mine, args);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
 }
 
 // §14.1 / §2.5 (fix #711): is `arg` a BARE generic-parameter reference (as
@@ -24800,11 +24815,11 @@ bool Emitter::computeAncestorGenericSubst(
                         idSema;
                     bool all = true;
                     for (std::string_view n : sema::genericParamNames(own)) {
-                        auto it = genericSubst_.find(n);
-                        if (it == genericSubst_.end()) { all = false; break; }
+                        auto it = subst_.llvmTypes().find(n);
+                        if (it == subst_.llvmTypes().end()) { all = false; break; }
                         idSubst[n] = it->second;
-                        auto sit = genericSubstSemaTy_.find(n);
-                        if (sit != genericSubstSemaTy_.end())
+                        auto sit = subst_.semaTypes().find(n);
+                        if (sit != subst_.semaTypes().end())
                             idSema[n] = sit->second;
                     }
                     if (all) {
@@ -24858,7 +24873,7 @@ bool Emitter::computeAncestorGenericSubst(
     // so every caller kept the erased T→i32 base layout: the base's own
     // initializers, its ctor body, its disposer and #2889's allocation all used
     // the placeholder offsets. The information those callers lack is exactly what
-    // `genericSubstSemaTy_` already holds — they call this WITH the derived
+    // `subst_.semaTypes()` already holds — they call this WITH the derived
     // class's own instantiation substitution active (lowerNew installs it before
     // `classStruct`, method emission before the body), so `U` is bound there.
     //
@@ -24896,11 +24911,11 @@ bool Emitter::computeAncestorGenericSubst(
         curParams.size() != recvTy->genericArgs.size()) return false;
     for (std::size_t gi = 0; gi < curParams.size(); ++gi) {
         if (seedFromActiveSubst) {
-            auto ait = genericSubstSemaTy_.find(curParams[gi]);
+            auto ait = subst_.semaTypes().find(curParams[gi]);
             // fix #2909: leave unbound rather than bailing — the chain walk
             // only consults params the base clauses reference, so an
             // unreferenced enclosing-class param (Coll<U>.U) is harmless.
-            if (ait != genericSubstSemaTy_.end() && ait->second)
+            if (ait != subst_.semaTypes().end() && ait->second)
                 curArgs[curParams[gi]] = ait->second;
             continue;
         }
@@ -24914,7 +24929,7 @@ bool Emitter::computeAncestorGenericSubst(
         // substitution is identity, preserving the #585/#902/#747/#1101-C
         // direct, concrete-derived, synthesized-receiver, and layout paths.
         curArgs[curParams[gi]] = types_->substitute(
-            recvTy->genericArgs[gi], genericSubstSemaTy_);
+            recvTy->genericArgs[gi], subst_.semaTypes());
     }
 
     // Walk up the class base chain until we reach `ancestor`.
@@ -25113,7 +25128,7 @@ bool Emitter::computeAncestorGenericSubst(
             // lowers to the placeholder, exactly what the template's own
             // layout holds for it). Under an ACTIVE substitution an unpinned
             // parameter is still "cannot prove", as #2909 requires.
-            if (genericSubstSemaTy_.empty()) continue;
+            if (subst_.semaTypes().empty()) continue;
             return false;
         }
         outSubst[gp->name] = lowerTypeRef(it->second);
@@ -25326,8 +25341,8 @@ bool Emitter::deriveDescendantGenericSubst(
     // block). A parameter the active map does not bind is not derivable.
     std::unordered_map<std::string_view, const sema::TypeRef*> known;
     for (std::string_view pn : sema::genericParamNames(ancestor)) {
-        auto it = genericSubstSemaTy_.find(pn);
-        if (it == genericSubstSemaTy_.end() || !it->second) return false;
+        auto it = subst_.semaTypes().find(pn);
+        if (it == subst_.semaTypes().end() || !it->second) return false;
         known[pn] = it->second;
     }
 
@@ -28297,8 +28312,8 @@ bool Emitter::rejectNonIntPlaceholderTypeArg6779(
             explicitList = true;
             for (const auto& ta : *tas) {
                 const sema::TypeRef* t = ta ? ctx_.resolvedType(*ta) : nullptr;
-                if (t && !genericSubstSemaTy_.empty())
-                    t = types_->substitute(t, genericSubstSemaTy_);
+                if (t && !subst_.semaTypes().empty())
+                    t = types_->substitute(t, subst_.semaTypes());
                 explicitTs.push_back(t);
                 explicitLocs.push_back(ta->span.begin.line ? ta->span.begin
                                                            : callLoc);
@@ -29069,8 +29084,8 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     ++it;
                 }
             }
-            genericSubst_.insert(subst.begin(), subst.end());
-            genericSubstSemaTy_.insert(semaTy.begin(), semaTy.end());
+            subst_.unscopedWrite().llvmTypes.insert(subst.begin(), subst.end());
+            subst_.unscopedWrite().semaTypes.insert(semaTy.begin(), semaTy.end());
         }
     }
     // fix #10661 (§8.6 *Boxing of values* / §2.8.3 rule 4, v0.362): the
@@ -29102,8 +29117,8 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // callee's own (`Go<T>` at T := int? calling `Id<long>(3)`) needs no
     // special case here: applyMethodGenericSubst (#4813, §14.1/§14.5) erases
     // the callee's own names and binds them from THIS call site, so
-    // genericSubst_ already resolves the callee's `T` to `long`.
-    if (!genericSubst_.empty() && ms) {
+    // subst_ already resolves the callee's `T` to `long`.
+    if (!subst_.llvmTypes().empty() && ms) {
         const std::size_t liftOff = symbol_queries::isStaticMethod(ms) ? 0u : 1u;
         if (args.size() == liftOff + ms->params.size()) {
             for (std::size_t ai = liftOff; ai < args.size(); ++ai) {
@@ -29179,14 +29194,14 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         placeholder.reserve(storage.size());
         for (const sema::Symbol* sm : storage) here.push_back(storageType(sm));
         {
-            auto savedSubst = genericSubst_;
-            auto savedSemaTy = genericSubstSemaTy_;
-            genericSubst_.clear();
-            genericSubstSemaTy_.clear();
+            auto savedSubst = subst_.llvmTypes();
+            auto savedSemaTy = subst_.semaTypes();
+            subst_.unscopedWrite().llvmTypes.clear();
+            subst_.unscopedWrite().semaTypes.clear();
             for (const sema::Symbol* sm : storage)
                 placeholder.push_back(storageType(sm));
-            genericSubst_ = std::move(savedSubst);
-            genericSubstSemaTy_ = std::move(savedSemaTy);
+            subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
         }
         if (here != placeholder) {
             ctx_.diagnostics().report(
@@ -29378,12 +29393,12 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         // width/representation (a silent miscompile). Dispatch by the receiver's
         // dynamic descriptor to a per-(class, type-arg) monomorphized body
         // instead. Covers both class-virtual and interface-method parents.
-        if (!genericSubst_.empty()) {
+        if (!subst_.llvmTypes().empty()) {
             auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
             bool genericMethodBound = false;
             if (md && !md->genericParams.empty())
                 for (const auto& gp : md->genericParams)
-                    if (genericSubst_.count(gp.name)) { genericMethodBound = true; break; }
+                    if (subst_.llvmTypes().count(gp.name)) { genericMethodBound = true; break; }
             // fix #2896 (§14.1 / §12 / §12.1 / §22.8, v0.240): the SECOND reason
             // the fixed vtable/itable slot cannot be used — the slot's function
             // was compiled against the PARENT's erased template LAYOUT. A
@@ -29478,7 +29493,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                         haveIfaceArgs = true;
                     } else if (ifaceRecvTy) {
                         // Written concretely: read as is. (Not through
-                        // genericSubstSemaTy_: that is the CALLEE's
+                        // subst_.semaTypes(): that is the CALLEE's
                         // environment here, keyed by the interface's names.)
                         const sema::TypeRef* rt = ifaceRecvTy;
                         if (rt && rt->kind == sema::TypeRef::Kind::Named &&
@@ -29516,8 +29531,8 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                             std::vector<const sema::TypeRef*> env;
                             for (std::string_view n :
                                  sema::genericParamNames(iface)) {
-                                auto it = genericSubstSemaTy_.find(n);
-                                if (it == genericSubstSemaTy_.end()) break;
+                                auto it = subst_.semaTypes().find(n);
+                                if (it == subst_.semaTypes().end()) break;
                                 env.push_back(it->second);
                             }
                             if (env.size() ==
@@ -29541,7 +29556,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         // rather than vtable dispatch — the vtable function was compiled
         // with i32-placeholder types and calling it with concrete types
         // (e.g. ptr for string) will mis-type the call or crash.
-        if (!genericSubst_.empty()) {
+        if (!subst_.llvmTypes().empty()) {
             llvm::FunctionType* fnTy = methodFnType(ms);
             if (fnTy) {
                 bool needsInline = false;
@@ -29599,9 +29614,10 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         // take the call off this mechanism. The uniform ABI is the SLOT's ABI
         // (declareVtables installed it at every contributing class's slot), so
         // the call site must use it WHENEVER the call reaches the slot. The
-        // `genericSubst_.empty()` guard this block used to carry skipped the
-        // boxing exactly when the receiver's type is a generic instantiation
-        // (the substitution is then active) — i.e. on the vtable path a
+        // `subst_.llvmTypes().empty()` guard this block used to carry skipped
+        // the boxing exactly when the receiver's type is a generic
+        // instantiation (the substitution is then active) — i.e. on the vtable
+        // path a
         // #5247-unbound generic candidate forces, where the slot holds the
         // uniform (wide) function and the call passed the NARROW value, so the
         // callee read the argument from the wrong bytes (§12.1: the override
@@ -29633,7 +29649,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // An IMPORTED owner keeps the pre-#10788 condition verbatim: the
             // substitution that hides the boxing there is the exporter's ABI
             // business, and changing it would flip the cross-module shapes.
-            bool applyUniform = familyLocal ? true : genericSubst_.empty();
+            bool applyUniform = familyLocal ? true : subst_.llvmTypes().empty();
             if (applyUniform) {
                 const std::vector<bool>& widened =
                     widenedParamPositions(rootMs);
@@ -29878,7 +29894,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             if (const sema::TypeRef* boundRet =
                         erasedTemplateBoundCallReturnType(
                                 currentMethod_, ctx_, ms, ifaceRecvTy,
-                                genericSubst_, genericSubstSemaTy_,
+                                subst_.llvmTypes(), subst_.semaTypes(),
                                 &boundRef,
                                 // fix-forward #10112 (review B1, §14.2 / §11.2,
                                 // v0.361): the §14.2 BOUND the sema read this
@@ -30148,8 +30164,8 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 ifaceBoundTy ? ifaceBoundTy : ifaceRecvTy;
             if (ifaceSelTy && !iface->genericParams.empty()) {
                 const sema::TypeRef* rt = ifaceSelTy;
-                if (!genericSubstSemaTy_.empty())
-                    rt = types_->substitute(rt, genericSubstSemaTy_);
+                if (!subst_.semaTypes().empty())
+                    rt = types_->substitute(rt, subst_.semaTypes());
                 std::vector<const sema::TypeRef*> ra;
                 if (rt && rt->kind == sema::TypeRef::Kind::Named &&
                     rt->declaration == iface && !rt->genericArgs.empty()) {
@@ -30198,8 +30214,8 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                     if (!type_identity::ifaceInstArgsConcrete(ra)) {
                         std::vector<const sema::TypeRef*> env;
                         for (std::string_view n : sema::genericParamNames(iface)) {
-                            auto it = genericSubstSemaTy_.find(n);
-                            if (it == genericSubstSemaTy_.end()) break;
+                            auto it = subst_.semaTypes().find(n);
+                            if (it == subst_.semaTypes().end()) break;
                             env.push_back(it->second);
                         }
                         if (env.size() == sema::genericParamNames(iface).size() &&
@@ -30448,12 +30464,12 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // against the i32 placeholder). When a per-instantiation substitution is
     // active and the loader has attached the re-parsed body (ms->decl is now a
     // live ast::MethodDecl — schema v5 methodBodyText), monomorphize the body
-    // importer-side under the concrete genericSubst_, exactly as the local
+    // importer-side under the concrete subst_, exactly as the local
     // generic-method path does. This is the cross-module complement that lifts
     // the #783 sema gate for the shapes whose body could be reconstructed; a
     // method whose body was not exported (abstract, no span, parse/sema failure)
     // has no ast::MethodDecl, falls through, and stays gated.
-    if (!genericSubst_.empty() && ctx_.isImported(ms) && ms->parent &&
+    if (!subst_.llvmTypes().empty() && ctx_.isImported(ms) && ms->parent &&
         !ms->parent->genericParams.empty() &&
         (dynamic_cast<const ast::MethodDecl*>(ms->decl) ||
          // fix #3226 (§25 / §14.1, v0.254): operators on a generic
@@ -30534,7 +30550,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
         if (llvm::Function* face = uncheckedFaceFor(ms)) callee = face;
     // #9203: the caller gives back the references that the owning face takes. A
     // body inlined below for a type argument would take none.
-    if (callee == it->second && genericSubst_.empty() &&
+    if (callee == it->second && subst_.llvmTypes().empty() &&
         owningReturns_->requested(callExpr))
         callee = owningReturns_->bind(callExpr, ms, callee);
     // CG-generic: if the generic substitution is active and the method
@@ -30545,9 +30561,9 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // §22.12 / #536: this now also covers STATIC methods on generic classes —
     // a static method body may access static fields, which must resolve to the
     // per-instantiation global (e.g. `bz$Counter$int$count`).  Monomorphizing
-    // the body ensures genericSubst_ is active inside it so staticFieldGlobal
+    // the body ensures subst_ is active inside it so staticFieldGlobal
     // can redirect to the instantiation-specific global.
-    if (!genericSubst_.empty()) {
+    if (!subst_.llvmTypes().empty()) {
         // Check if the method's parent class has generic params (i.e., is a
         // generic class that has been instantiated with the current subst).
         // fix #3143 (§14.1 / §2.5, v0.254): "is the parent generic?" through the
@@ -30579,7 +30595,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // function has type-mismatched args (generic T→i32 vs concrete f64),
     // emit a specialized inline wrapper rather than calling the compiled
     // generic function. This handles generic methods like `Get(): T`.
-    if (!genericSubst_.empty()) {
+    if (!subst_.llvmTypes().empty()) {
         bool typesMismatch = false;
         auto* callFnTy = callee->getFunctionType();
         for (std::size_t ai = 0; ai < args.size(); ++ai)
@@ -30607,7 +30623,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // template's function signature matches the concrete call's arg
             // types (e.g. both U=int and the template both use i32), the body
             // logic is wrong. Force specialization so the monomorphized body
-            // is emitted with the active genericSubst_ and can correctly
+            // is emitted with the active subst_ and can correctly
             // dispatch any Object methods on the concrete type.
             // #1253: `md` is null when ms->decl is non-null but NOT an
             // ast::MethodDecl — e.g. a user-defined record/class `operator`
@@ -30619,7 +30635,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
                 // At least one of the method's type params is bound in the
                 // current substitution — force specialization.
                 for (const auto& gp : md->genericParams) {
-                    if (genericSubst_.count(gp.name)) {
+                    if (subst_.llvmTypes().count(gp.name)) {
                         typesMismatch = true; break;
                     }
                 }
@@ -30635,7 +30651,7 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
             // body whenever an extension-block type variable is bound.
             if (!typesMismatch && !ms->parent && ms->extensionDecl) {
                 for (std::string_view nm : calleeOwnerTypeParamNames(ctx_, ms))
-                    if (genericSubst_.count(nm)) {
+                    if (subst_.llvmTypes().count(nm)) {
                         typesMismatch = true; break;
                     }
             }
@@ -30665,10 +30681,10 @@ llvm::Value* Emitter::emitMethodCall(sema::MethodSymbol* ms,
     // fix #5057 (§14.1 / §2.5, v0.307): BEFORE the coercion below — because
     // coercion destroys the nullable-struct shape ({i8, T} → T) and the #1943
     // gate after it can only see the coerced form. For an IMPORTED generic
-    // method (empty genericSubst_, placeholder-only callee), detect a
+    // method (empty subst_, placeholder-only callee), detect a
     // nullable-value-typed argument ({i8, T} struct) reaching an i32-placeholder
     // param BEFORE coercion transforms it, and report a clean error. This is
-    // unreachable for local generic methods (genericSubst_ is populated), and
+    // unreachable for local generic methods (subst_ is populated), and
     // for non-generic imported methods (placeholder i32 matches i32 arg exactly).
     if (ctx_.isImported(ms) && !ms->genericParams.empty()) {
         auto* cft = callee->getFunctionType();
@@ -31108,7 +31124,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // erases to `ptr`, so `Maker<A>.Run` and `Maker<B>.Run` would collide on
     // `[ptr]` and the second would reuse the first's body (wrong when the body
     // disposes a concrete class via `using var a := new T()`). Pair each LLVM
-    // type with a per-type identity KEY from the parallel genericSubstSemaTy_,
+    // type with a per-type identity KEY from the parallel subst_.semaTypes(),
     // iterated in lockstep so the two vectors stay order-aligned.
     //
     // fix #1947: the identity key must be the RECURSIVE structural encoding
@@ -31124,11 +31140,11 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // share a top-level declaration get DISTINCT bodies.
     std::vector<llvm::Type*> substKey;
     std::vector<std::string> idKey;
-    for (auto& [name, ty] : genericSubst_) {
+    for (auto& [name, ty] : subst_.llvmTypes()) {
         substKey.push_back(ty);
-        auto sit = genericSubstSemaTy_.find(name);
+        auto sit = subst_.semaTypes().find(name);
         idKey.push_back(
-            sit != genericSubstSemaTy_.end()
+            sit != subst_.semaTypes().end()
                 ? type_identity::typeRefIdentityKey(sit->second)
                 : std::string());
     }
@@ -31147,7 +31163,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         return cit->second;
     }
 
-    // Return type: apply genericSubst_ to the declared return type.
+    // Return type: apply subst_ to the declared return type.
     llvm::Type* retTy = llvm::Type::getVoidTy(llvm_);
     if (ci.returnType) {
         sema::TypeRef* rt = ctx_.resolvedType(*ci.returnType);
@@ -31155,7 +31171,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
             retTy = lowerTypeRef(rt);
             // §14.1 (#767): when the declared return type is a BARE, NON-NULLABLE
             // type parameter `T` bound to a record, lowerTypeRef yields the
-            // cached UNSPECIALIZED struct from genericSubst_, but the body lowers
+            // cached UNSPECIALIZED struct from subst_, but the body lowers
             // `new T()` to the per-instantiation SPECIALIZED struct (recordStruct
             // under the active substitution) — a return-type mismatch (IR_FAIL).
             // Re-derive the return type exactly as the body does. Restricted to a
@@ -31195,7 +31211,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // instantiations never reach here (they hit the cache above).
     std::string fname = std::string(ms->parent ? ms->parent->name : "")
                         + "$" + std::string(ms->name) + "$spec";
-    for (auto& [name, sty] : genericSubstSemaTy_) {
+    for (auto& [name, sty] : subst_.semaTypes()) {
         if (sty && sty->kind == sema::TypeRef::Kind::Named && sty->declaration)
             fname += "$" + std::string(sty->declaration->name);
     }
@@ -31486,7 +31502,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // crashes at consumption (iterator: a yield body with no state machine).
     // Route to the same emit*Method helpers the non-specialized method emission
     // uses (LlvmBackend_Setup.cpp ~L3717); they create their OWN entry block and
-    // bind params, and read the active genericSubst_ to specialize the frame, so
+    // bind params, and read the active subst_ to specialize the frame, so
     // the specialized state machine matches the specialized signature.
     //
     // fix #10743 / §22.12 rule 1 / §22.13 (v0.361): the PER-INSTANTIATION
@@ -31601,7 +31617,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // llvm::Function, so without this the gate silently rejected owned-param
     // unwind registration for every generic specialization (the walk itself is
     // symbol-identity based — ms->params/locals are the same AST/sema symbols
-    // across every instantiation — so it needs no genericSubst_ awareness).
+    // across every instantiation — so it needs no subst_ awareness).
     unwindIneligibleFn_ = specFn;
     if (ci.bodyKind == ast::MethodBodyKind::Block && ci.stmts)
         collectUnwindIneligible(*ci.stmts);
@@ -31638,7 +31654,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
     // ever retained or released — both allocations leaked, per local, per call
     // (#2807 — measured 1904 bytes / 80 allocations for 20 calls x 2 locals).
     //
-    // The walk itself needs no genericSubst_ awareness: it is keyed on the
+    // The walk itself needs no subst_ awareness: it is keyed on the
     // shared body AST's LocalDecl nodes and classifies a candidate by its SEMA
     // type, so a local whose declared type is the type PARAMETER (`var x: T`)
     // never reads as Kind::Primitive/String and is simply not admitted — the
@@ -32179,8 +32195,8 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         std::unordered_map<std::string_view, const sema::TypeRef*> semaTy;
         if (!receiverInstantiationSubst(recvSubst, ms->parent, subst, semaTy))
             return false;
-        genericSubst_ = std::move(subst);
-        genericSubstSemaTy_ = std::move(semaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(subst);
+        subst_.unscopedWrite().semaTypes = std::move(semaTy);
         return true;
     }
     const sema::TypeSymbol* iface = ms->parent;
@@ -32243,7 +32259,7 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         boundRaw = boundIfaceInstArgs10457(recvDeclared, iface);
     std::vector<const sema::TypeRef*> boundArgs;
     for (const sema::TypeRef* a : boundRaw)
-        boundArgs.push_back(types_->substitute(a, genericSubstSemaTy_));
+        boundArgs.push_back(types_->substitute(a, subst_.semaTypes()));
     const bool haveBound = boundRaw.size() == gpNames.size();
     const bool boundConcrete = haveBound && type_identity::descArgsConcrete(boundArgs);
     const bool haveRecv = got.size() == 1 && got[0].size() == gpNames.size();
@@ -32281,8 +32297,8 @@ bool Emitter::bindBoundReceiverIfaceInst10079(
         newSema[gpNames[gi]] = args[gi];
         instArgs.push_back(args[gi]);
     }
-    genericSubst_ = std::move(newSubst);
-    genericSubstSemaTy_ = std::move(newSema);
+    subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+    subst_.unscopedWrite().semaTypes = std::move(newSema);
     return true;
 }
 
@@ -33285,24 +33301,24 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
         // Build paramTys from the actual args (already concrete).
         std::vector<llvm::Type*> paramTys;
         for (auto* a : args) paramTys.push_back(a->getType());
-        auto savedSubst = genericSubst_;
-        auto savedSema = genericSubstSemaTy_;
+        auto savedSubst = subst_.llvmTypes();
+        auto savedSema = subst_.semaTypes();
         // fix #2896: a candidate whose override is declared on a GENERIC class
         // below the static type must be compiled under THAT class's parameter
         // names — the active substitution is keyed by the static type's, so
         // `class DGen<U> : GBase<T=…>` left `U` unbound and the body fell back
         // to the erased placeholder layout for every `U`-typed slot.
         if (br && br->hasSubst) {
-            genericSubst_ = br->substLlvm;
-            genericSubstSemaTy_ = br->substSema;
+            subst_.unscopedWrite().llvmTypes = br->substLlvm;
+            subst_.unscopedWrite().semaTypes = br->substSema;
             // fix #5247: keep the call's METHOD type-argument bindings (`T` of
             // `VB<T>`), which the remap below reads by the static method's
             // names and which the candidate's class-parameter map lacks.
             for (const auto& gp : staticMd->genericParams) {
                 if (auto it = savedSubst.find(gp.name); it != savedSubst.end())
-                    genericSubst_.emplace(gp.name, it->second);
+                    subst_.unscopedWrite().llvmTypes.emplace(gp.name, it->second);
                 if (auto is = savedSema.find(gp.name); is != savedSema.end())
-                    genericSubstSemaTy_.emplace(gp.name, is->second);
+                    subst_.unscopedWrite().semaTypes.emplace(gp.name, is->second);
             }
         }
         if (implMd && implMd->genericParams.size() ==
@@ -33315,19 +33331,19 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
             // compiled the override against the erased X -> i32 layout (a
             // string/double field read printed garbage).
             std::unordered_map<std::string_view, llvm::Type*> rk =
-                genericSubst_;
+                subst_.llvmTypes();
             std::unordered_map<std::string_view, const sema::TypeRef*> rks =
-                genericSubstSemaTy_;
+                subst_.semaTypes();
             for (std::size_t gi = 0; gi < staticMd->genericParams.size(); ++gi) {
                 std::string_view from = staticMd->genericParams[gi].name;
                 std::string_view to = implMd->genericParams[gi].name;
-                auto it = genericSubst_.find(from);
-                if (it != genericSubst_.end()) rk[to] = it->second;
-                auto is = genericSubstSemaTy_.find(from);
-                if (is != genericSubstSemaTy_.end()) rks[to] = is->second;
+                auto it = subst_.llvmTypes().find(from);
+                if (it != subst_.llvmTypes().end()) rk[to] = it->second;
+                auto is = subst_.semaTypes().find(from);
+                if (is != subst_.semaTypes().end()) rks[to] = is->second;
             }
-            genericSubst_ = std::move(rk);
-            genericSubstSemaTy_ = std::move(rks);
+            subst_.unscopedWrite().llvmTypes = std::move(rk);
+            subst_.unscopedWrite().semaTypes = std::move(rks);
         }
         // fix #5090 (§5.1/§14.1/§12, v0.307): when a formal is a nullable value
         // type `T?` (explicit or resolved from a bare `T` in a class instantiated
@@ -33411,8 +33427,8 @@ llvm::Value* Emitter::emitVirtualGenericDispatch(
         paramTys.clear();
         for (auto* a : args) paramTys.push_back(a->getType());
         llvm::Function* fn = buildSpecializedMethodFn(impl, ci, paramTys);
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSema);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSema);
         return fn;
     };
 
@@ -34125,14 +34141,14 @@ llvm::Value* Emitter::emitInlineGenericMethod(
         // for-in then dispatches through the array's first word as a vtable
         // (SIGSEGV). This inline path is reached for method-level generics
         // (emitMethodCall forces specialization when md->genericParams is bound
-        // in genericSubst_), but expression bodies are inlined HERE — they never
+        // in subst_), but expression bodies are inlined HERE — they never
         // reach buildSpecializedMethodFn (only block bodies do, and #9017's
         // ASYNC expression bodies), so the wrap that #1310 added there was
         // missed. boxForTarget boxes a value-typed result
         // returned through an Object/interface return (no-op for a reference
         // source like Array); wrapAsIEnumerableForTarget wraps an Array<T> /
         // user-class into the vtable-backed enumerator. resolvedType under the
-        // active genericSubst_ substitutes T so the enumerator's element type
+        // active subst_ substitutes T so the enumerator's element type
         // matches the instantiation.
         if (result && ci.returnType && !diverged_) {
             const sema::TypeRef* declRet = ctx_.resolvedType(*ci.returnType);
@@ -35574,9 +35590,9 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             const sema::TypeSymbol* recRecv = recvTy0->declaration;
             // #730 (§14.1/§14.2): a bare `T` parameter receiver bound by the
             // active monomorphization to an auto-bearing record.
-            if (!recRecv && !genericSubstSemaTy_.empty()) {
+            if (!recRecv && !subst_.semaTypes().empty()) {
                 auto sit = substSemaFind(recvTy0);
-                if (sit != genericSubstSemaTy_.end() && sit->second &&
+                if (sit != subst_.semaTypes().end() && sit->second &&
                     sit->second->kind == sema::TypeRef::Kind::Named)
                     recRecv = sit->second->declaration;
             }
@@ -36335,7 +36351,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // even though the specialized call actually returns, e.g., a `ptr` for a
     // reference T.  Re-derive `retTy` by lowering the return type under the
     // call's method-generic substitution (methodFnType uses lowerType, which
-    // honours genericSubst_).  Localized save/restore — the real call below
+    // honours subst_).  Localized save/restore — the real call below
     // re-installs the same substitution around emitMethodCall.
     // fix #10222 (§7.5, §26.5 rule 2, §14.1, v0.361): `a?.m(args)` is
     // `a.m(args)` when `a` is non-null, and the `.` spelling installs the
@@ -36357,11 +36373,11 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             extSubst[bn] = lowerTypeRef(bty);
             // fix #10459: composed through the caller's substitution, as the
             // `.` spelling's extension arm in `lowerCallDispatch` does.
-            extSema[bn] = types_->substitute(bty, genericSubstSemaTy_);
+            extSema[bn] = types_->substitute(bty, subst_.semaTypes());
         }
         if (!extSubst.empty()) {
-            genericSubst_ = std::move(extSubst);
-            genericSubstSemaTy_ = std::move(extSema);
+            subst_.unscopedWrite().llvmTypes = std::move(extSubst);
+            subst_.unscopedWrite().semaTypes = std::move(extSema);
         }
     };
     // fix #10079 (§14.2, §7.5, v0.361): `e?.Get(x)` on a bare type-parameter
@@ -36381,7 +36397,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             ms->parent && ms->parent->kind == ast::TypeDeclKind::Interface &&
             !ms->parent->genericParams.empty()) {
             auto sit = substSemaFind(rt);
-            if (sit != genericSubstSemaTy_.end()) {
+            if (sit != subst_.semaTypes().end()) {
                 ncBoundRecv = sit->second;
                 ncBoundRecvDeclared = rt;
             }
@@ -36494,7 +36510,7 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
             gpNames.size() == ncValueRcvTy->genericArgs.size()) {
             for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
                 const sema::TypeRef* argSema = types_->substitute(
-                    ncValueRcvTy->genericArgs[gi], genericSubstSemaTy_);
+                    ncValueRcvTy->genericArgs[gi], subst_.semaTypes());
                 ncValueSubst[gpNames[gi]] = lowerTypeRef(argSema);
                 ncValueSema[gpNames[gi]] = argSema;
             }
@@ -36502,8 +36518,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     }
     auto installNcValueSubst = [&]() {
         if (ncValueSubst.empty()) return;
-        genericSubst_ = ncValueSubst;
-        genericSubstSemaTy_ = ncValueSema;
+        subst_.unscopedWrite().llvmTypes = ncValueSubst;
+        subst_.unscopedWrite().semaTypes = ncValueSema;
     };
     // fix #10457 (§14.2 / §11.1, v0.361): the BOUND's instantiation, handed to
     // the itable dispatch so it selects that instantiation's itab — the
@@ -36559,8 +36575,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         dynamic_cast<const ast::MethodDecl*>(ms->decl);
     const bool ncMdOwnTypeParams = ncMd0 && !ncMd0->genericParams.empty();
     if (ncMdOwnTypeParams || ncExtBnd || ncBoundRecv || ncValueRcvTy) {
-        auto savedShapeSubst = genericSubst_;
-        auto savedShapeSema = genericSubstSemaTy_;
+        auto savedShapeSubst = subst_.llvmTypes();
+        auto savedShapeSema = subst_.semaTypes();
         installNcExtBinding();
         installNcBoundRecv();
         // fix #10428 (§14.1 / §14.2 / §9.2, v0.361): the VALUE TYPE's
@@ -36594,8 +36610,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
                 : applyMethodGenericSubst(call, ms);
         if (auto* specFnTy = methodFnType(ms))
             retTy = specFnTy->getReturnType();
-        genericSubst_ = std::move(savedShapeSubst);
-        genericSubstSemaTy_ = std::move(savedShapeSema);
+        subst_.unscopedWrite().llvmTypes = std::move(savedShapeSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedShapeSema);
     }
     bool refResult = retTy->isPointerTy();
     bool voidResult = retTy->isVoidTy();
@@ -36946,16 +36962,16 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
         // argument types (SEMANTIC types, never lowered) and installs it for
         // the duration of the argument lowering only; this is the same
         // discipline and the same restore.
-        auto savedNcArgSubst = genericSubst_;
-        auto savedNcArgSemaTy = genericSubstSemaTy_;
+        auto savedNcArgSubst = subst_.llvmTypes();
+        auto savedNcArgSemaTy = subst_.semaTypes();
         struct NcArgSubstRestore {
             Emitter& e;
             std::unordered_map<std::string_view, llvm::Type*> savedSubst;
             std::unordered_map<std::string_view, const sema::TypeRef*>
                 savedSemaTy;
             ~NcArgSubstRestore() {
-                e.genericSubst_ = std::move(savedSubst);
-                e.genericSubstSemaTy_ = std::move(savedSemaTy);
+                e.subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+                e.subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
             }
         } ncArgSubstRestore{*this, std::move(savedNcArgSubst),
                             std::move(savedNcArgSemaTy)};
@@ -37362,17 +37378,17 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     std::vector<const sema::TypeRef*> ncInstArgs;
     for (const sema::TypeRef* ga : ifaceReceiverInstArgs(ncRecvTy, ms))
         ncInstArgs.push_back(
-            types_->substitute(ga, genericSubstSemaTy_));
+            types_->substitute(ga, subst_.semaTypes()));
     // per §14.1/§14.2 + §7.5 (issue #1278): install the method-level generic
     // substitution BEFORE calling emitMethodCall, exactly as lowerCall does
     // for the `.` form — otherwise a generic method reached only via `?.`
     // (with or without an explicit `<T>`) hits emitMethodCall with an empty
-    // genericSubst_ and calls the unspecialized i32-placeholder body,
+    // subst_ and calls the unspecialized i32-placeholder body,
     // producing malformed IR (`Call parameter type does not match function
     // signature`) for a reference-typed T. Save/restore mirrors lowerCall's
     // discipline so this call's substitution never leaks to sibling code.
-    auto savedNcSubst = genericSubst_;
-    auto savedNcSemaTy = genericSubstSemaTy_;
+    auto savedNcSubst = subst_.llvmTypes();
+    auto savedNcSemaTy = subst_.semaTypes();
     installNcExtBinding();
     installNcBoundRecv();  // fix #10079: see the result-shape block above
     // fix #10428 (§14.1 / §14.2 / §12.4, v0.361): the VALUE TYPE's own type
@@ -37573,8 +37589,8 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // edge is the unwind cleanup's job.
     if (!diverged_)
         for (llvm::Value* t : argProducerReleaseTemps) refs_->emitStringRelease(t);
-    genericSubst_ = std::move(savedNcSubst);
-    genericSubstSemaTy_ = std::move(savedNcSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedNcSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedNcSemaTy);
     // fix #1302 / §22.3: the copy-OUT half of every accessor-mediated
     // `ref`/`out` argument — "on normal return the setter is called once
     // with the slot's final value" — emitted here because reaching this

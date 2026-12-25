@@ -35,7 +35,7 @@
 // restores the parameter NAME in `importedName` (the shape #428's Named-case
 // arm already resolves for the NON-nullable `T`) — so the arm was skipped and
 // the field fell through to the Named case, which resolves the name through
-// `genericSubst_` and DROPS the nullability.
+// `subst_` and DROPS the nullability.
 //
 // ORACLE. `runAotModules` — the multi-module `runAot` (#6379): a real
 // `bezelc -c` of the library, a real `--import` of that artifact by the app,

@@ -5,8 +5,8 @@
 // behaviour even though the field's true type (a generic record over
 // `string`) has value semantics.
 //
-// ROOT CAUSE: issue #462's fix installs `Emitter::RecordSubstGuard` (the
-// generic type-parameter substitution, `genericSubst_`/`genericSubstSemaTy_`)
+// ROOT CAUSE: issue #462's fix installs `Emitter::recordBindings` (the
+// generic type-parameter substitution, `subst_`)
 // only at the TOP-LEVEL `=`/`Equals` dispatch (`LlvmBackend_Exprs.cpp`'s
 // `eqSubst`). A non-generic record's field of a generic-record type never
 // goes through that dispatch — it is reached via the NESTED-FIELD recursion
@@ -31,13 +31,13 @@
 // issue's own revert-and-rebuild of #4234's two touched files); it is a gap
 // in #462, not a #4234 regression.
 //
-// THE FIX: install a `RecordSubstGuard` keyed on the field's own (already
+// THE FIX: install a `recordBindings` scope keyed on the field's own (already
 // concrete) `TypeRef` immediately before each nested-field recursion site
 // builds/calls its record-comparison/hash/format helper (the three call
 // sites `#4234` added memoized helpers for:
 // `recordEqualityHelperFn`/`recordHashCodeHelperFn`/`recordToStringHelperFn`,
 // `LlvmBackend_Setup.cpp`). A no-op for a non-generic nested record. Because
-// `RecordSubstGuard`'s own constructor resolves each of ITS generic args
+// `recordBindings` itself resolves each of ITS generic args
 // through whatever OUTER substitution is currently active before
 // overwriting it, this also chains correctly through multiple levels of
 // nesting (a generic record nested inside another generic record's own
@@ -200,7 +200,7 @@ BEZEL_TEST(nested_field_generic_record_4251,
 // ═══════════════════════════════════════════════════════════════════════════
 
 // (a) Two levels of GENERIC nesting: `Box<Box<string>>` reached as a
-// non-generic record's field. Exercises `RecordSubstGuard` chaining through
+// non-generic record's field. Exercises `recordBindings` chaining through
 // TWO nested-field recursions (outer `Box<string>` binds T->string for the
 // INNER Box; #4234's memoized helpers are keyed per-instantiation
 // `llvm::StructType*`, so the outer and inner `Box` calls must each get

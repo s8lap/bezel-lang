@@ -6,16 +6,16 @@
 // The pre-fix bugs had two shapes:
 //   (a) Cross-named-param: Wrapper<U>.Run() accesses Counter<int>.n.
 //       staticFieldGlobal() Path (A) looks up Counter's param "T" in
-//       genericSubst_{U→string}; "T" ∉ that map → miss → falls through to the
-//       shared template-level bz$Counter$n.
+//       subst_.llvmTypes(){U→string}; "T" ∉ that map → miss → falls through to
+//       the shared template-level bz$Counter$n.
 //   (b) Any MemberAccessExpr access inside a generic method body:
 //       Path (B) — which extracts concrete type args from the MemberAccessExpr
-//       target's TypeRef — was guarded by `!genericSubst_.empty() → else {}`
-//       so it was NEVER reached from inside any generic method, even when the
-//       access carried its own concrete args (Counter<int>.n).
+//       target's TypeRef — was guarded by `!subst_.llvmTypes().empty() → else
+//       {}` so it was NEVER reached from inside any generic method, even when
+//       the access carried its own concrete args (Counter<int>.n).
 //
 // Both shapes are instances of the same root cause: Path (B) was in an `else`
-// branch that was skipped whenever genericSubst_ was non-empty.
+// branch that was skipped whenever subst_ was non-empty.
 //
 // The fix (#701): try Path (B) FIRST, unconditionally (extract from the
 // MemberAccessExpr target's TypeRef); only fall back to Path (A) when Path (B)
@@ -27,7 +27,7 @@
 //   §14.1  — generic classes are monomorphized per type argument.
 //
 // Related:
-//   #536 — per-instantiation static state via method calls (genericSubst_ path).
+//   #536 — per-instantiation static state via method calls (subst_ path).
 //   #697 — direct per-instantiation static access from non-generic context.
 //   #684 — per-instantiation static state for imported generics.
 

@@ -26,7 +26,7 @@
 //
 // THE FIX. `isPlusOneStringProducer` gains a new recognizer: a no-arg
 // `ToString()` whose receiver's sema type is a bare, single-part-named,
-// declaration-less Named type resolved (via `genericSubstSemaTy_`, the same
+// declaration-less Named type resolved (via `subst_.semaTypes()`, the same
 // per-instantiation lookup #2469/#1091 use) to a value PRIMITIVE (mirroring
 // the existing numeric-ToString switch) or a RECORD (positional or body-form
 // — `emitRecordToString` is the same function for both). Enum is

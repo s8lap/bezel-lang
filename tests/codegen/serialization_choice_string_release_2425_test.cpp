@@ -53,7 +53,7 @@
 // GENERIC value-like choices are excluded (`choiceHasStringFields` returns
 // false unconditionally for a choice with `genericParams`) — the same
 // narrow, documented scope #2405's own record recursion has (neither
-// threads a RecordSubstGuard through a nested generic level); not
+// threads a recordBindings scope through a nested generic level); not
 // exercised by any test here.
 //
 // Adversarial grid covered (full detail in the lane report):

@@ -13,7 +13,7 @@
 // `blockSetterOf` / `lowerPropertyCompound` paths engage (the same
 // paths the LOCAL generic-class property path uses, pinned by #2884's
 // own T8 control test) and monomorphize per instantiation with
-// `genericSubst_` active.
+// `subst_` active.
 //
 // FAIL-WITHOUT (mechanical, verified on origin/main before the fix):
 //   T1 / T2 / T3 — every shape FAILS: computed read → `undefined
@@ -354,7 +354,7 @@ BEZEL_TEST(xmod_property_monomorphization_2893,
 // spelling. This is what §2.8.2 clause 2 ("an external instantiation
 // behaves identically to a same-module instantiation") demands of
 // the importer-side fix; with the carried body and active
-// `genericSubst_`, the importer's lowering matches the local twin
+// `subst_`, the importer's lowering matches the local twin
 // exactly. Pinned separately here so a regression in the carriage
 // is detected without conflating with the local path's own checks.
 // ===========================================================================

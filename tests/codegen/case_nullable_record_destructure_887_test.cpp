@@ -17,7 +17,7 @@
 // placeholder struct was used), and lowerCaseExpr lowered the arm body without the
 // substitution (so fieldAddr could not resolve T-typed field accesses like `x.v`
 // where x: T — sema typed x as the bare param T, not the concrete Item). The fix
-// installs RecordSubstGuard(scrutTy) in both patternMatches and lowerCaseExpr
+// installs recordBindings(scrutTy) in both patternMatches and lowerCaseExpr
 // so the specialized struct layout and type substitution are active. §19.3 / §14.1.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)

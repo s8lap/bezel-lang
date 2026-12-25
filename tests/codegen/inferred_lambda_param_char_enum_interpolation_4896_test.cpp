@@ -42,7 +42,7 @@
 //
 // THE FIX (LlvmBackend_Calls2.cpp, both pre-pass sites; LlvmBackend_Exprs2.cpp,
 // `lowerLambda`'s hint site) breaks the ambiguity by re-substituting the
-// argument's sema TypeRef through the ACTIVE `genericSubstSemaTy_` map and
+// argument's sema TypeRef through the ACTIVE `subst_.semaTypes()` map and
 // checking whether the result is still a BARE type-parameter reference
 // (still-unresolved) or a concrete type (resolved to char/enum) — per §14.5
 // phase 2, which requires the lambda's parameter type to be taken from the

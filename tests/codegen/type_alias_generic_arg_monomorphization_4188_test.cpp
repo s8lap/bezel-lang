@@ -30,7 +30,7 @@
 // (`unifyMethodReturnTypeArg`, called from `emitMethodCall`,
 // LlvmBackend_Calls2.cpp), which unifies the callee's declared parameter
 // type (`Box<T>`) against the ARGUMENT's sema type. An unbound `T` on the
-// argument side unifies with nothing, so the call's `genericSubst_` stayed
+// argument side unifies with nothing, so the call's `subst_` stayed
 // EMPTY — which made `emitMethodCall` skip every "must specialize" branch
 // and fall through to calling the method's UNSPECIALIZED i32-erased
 // template function directly, with the argument's actual (correctly

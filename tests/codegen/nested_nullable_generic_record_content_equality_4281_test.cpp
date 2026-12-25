@@ -33,16 +33,17 @@
 //     is this ORDERING bug, not a gap in #462/#4251's generic-substitution
 //     machinery.
 //   - issue #4281 (the fix-#4251-era regression, `Box<T>` generic): before
-//     #4251, no `RecordSubstGuard` was installed on this path at all, so the
-//     mis-extracted tag's declared type (`Box`'s bare `T`) stayed unresolved
-//     and fell through to the function's safe `isIntegerTy()` catch-all —
-//     WRONG value (a content-independent hash derived from the presence tag,
-//     not the field's actual content), but well-typed IR. Once #4251 started
-//     installing `RecordSubstGuard` at this SAME (still mis-ordered) arm, `T`
-//     resolved to the concrete `string`, and the identical mis-extracted `i8`
-//     was routed into the string-content-hash arm instead — upgrading the
-//     latent wrong-VALUE bug into an IR-verifier CRASH: #4251 did not create
-//     this defect, it changed which of its two failure modes fired.
+//     #4251, no `recordBindings` scope was installed on this path at all, so
+//     the mis-extracted tag's declared type (`Box`'s bare `T`) stayed
+//     unresolved and fell through to the function's safe `isIntegerTy()`
+//     catch-all — WRONG value (a content-independent hash derived from the
+//     presence tag, not the field's actual content), but well-typed IR. Once
+//     #4251 started installing `recordBindings` at this SAME (still
+//     mis-ordered) arm, `T` resolved to the concrete `string`, and the
+//     identical mis-extracted `i8` was routed into the string-content-hash arm
+//     instead — upgrading the latent wrong-VALUE bug into an IR-verifier CRASH:
+//     #4251 did not create this defect, it changed which of its two failure
+//     modes fired.
 //
 // THE FIX (root, not narrow): reorder `emitValueHashCode` so its
 // nullable-ref and nullable-value blocks run BEFORE the "Nested record" arm —
@@ -52,7 +53,7 @@
 // pass even on the pre-reorder tree). `isNullableValueTy` already includes
 // `isNullableRecordTy` (LlvmBackend_impl.hpp), so this reorder alone fully
 // unwraps a nullable record field's tag/payload BEFORE any Record-kind
-// dispatch is attempted, for every depth of nesting — `RecordSubstGuard`'s
+// dispatch is attempted, for every depth of nesting — `recordBindings`'s
 // own recursive chaining (unchanged from #4251) then does the rest. The
 // (now provably unreachable) `!fieldTy->nullable` guard is kept on the
 // "Nested record" arm anyway, as a documented invariant rather than one a
@@ -292,7 +293,7 @@ BEZEL_TEST(nested_nullable_generic_record_4281,
 
 // (a) Two levels of GENERIC nesting, nullable at the OUTER Box<Box<string>>
 // level: `Box<Box<string>>?` reached as a non-generic record's field.
-// Exercises `RecordSubstGuard` chaining THROUGH the nullable-unwrap
+// Exercises `recordBindings` chaining THROUGH the nullable-unwrap
 // recursion (the guard must still bind T -> Box<string> for the INNER Box
 // once the OUTER wrapper has been correctly unwrapped by this fix's
 // reordered nullable-value arm).
@@ -382,7 +383,7 @@ BEZEL_TEST(nested_nullable_generic_record_4281,
 // ═══════════════════════════════════════════════════════════════════════════
 // Depth axis: THREE levels of RECORD nesting through two non-generic
 // intermediates, nullable still at the innermost `Box<string>?`. Confirms
-// the fix's reorder (and RecordSubstGuard's pre-existing recursive chaining)
+// the fix's reorder (and recordBindings's pre-existing recursive chaining)
 // holds at depth beyond the minimum needed to demonstrate it once.
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -415,7 +416,7 @@ BEZEL_TEST(nested_nullable_generic_record_4281,
 // generics involved. Proves the root fix (the reorder) closes #4282, not
 // just #4281's generic variant: this shape crashed identically on
 // `origin/main` BEFORE #4251 ever touched this file, and #4251's
-// `RecordSubstGuard` insertion is a no-op here (`Mid` is not generic), so
+// `recordBindings` insertion is a no-op here (`Mid` is not generic), so
 // only the reorder — not anything generics-specific — fixes it.
 // ═══════════════════════════════════════════════════════════════════════════
 

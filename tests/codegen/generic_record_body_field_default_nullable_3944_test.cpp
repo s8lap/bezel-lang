@@ -6,8 +6,8 @@
 // DestructuringPattern branch, but at a different call site, with a
 // SILENT WRONG VALUE (not a compile-time crash).
 //
-// Root cause: `lowerNew`'s Record branch installs `genericSubst_` /
-// `genericSubstSemaTy_` for the record's OWN concrete instantiation before
+// Root cause: `lowerNew`'s Record branch installs `subst_.llvmTypes()` /
+// `subst_.semaTypes()` for the record's OWN concrete instantiation before
 // calling buildRecordValue (so a generic record's field layout specializes
 // correctly). The default-init loop's `isNullableVal` test read the BARE
 // (unsubstituted) field type, so a body-field/auto-property declared at a

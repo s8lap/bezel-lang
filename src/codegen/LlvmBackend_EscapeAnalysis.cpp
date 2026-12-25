@@ -21124,7 +21124,7 @@ void Emitter::collectStringReleaseEligible(
     // was a borrow inside a specialized body): 7290 B in 400 allocations
     // over 200 calls of `var g := h.S; g := b.Get(); return 3;`.
     std::unordered_set<const void*> typeParamLocalsAssignedPlusOne;
-    if (!genericSubstSemaTy_.empty()) {
+    if (!subst_.semaTypes().empty()) {
         std::function<void(const ast::Stmt*)> pre = [&](const ast::Stmt* s) {
             if (!s) return;
             if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
@@ -21448,7 +21448,7 @@ void Emitter::collectStringReleaseEligible(
                           stringLocalCandidates_.count(
                               static_cast<const void*>(copySrc->decl))) ||
                          (assignedPlusOne && !lt->nullable)) &&
-                        !genericSubstSemaTy_.empty() &&
+                        !subst_.semaTypes().empty() &&
                         isBareTypeParamRef(lt) &&
                         !lambdaCalleeOwnTParams_.count(lt->headName())) {
                         // A TYPING of the copy, not a mint decision: whether
@@ -21459,7 +21459,7 @@ void Emitter::collectStringReleaseEligible(
                         // is a string copy too — nullability is irrelevant
                         // here (a `string?` borrow local is admitted, #5245).
                         const sema::TypeRef* sub =
-                            types_->substitute(lt, genericSubstSemaTy_);
+                            types_->substitute(lt, subst_.semaTypes());
                         if (sub && sub->kind == sema::TypeRef::Kind::Primitive &&
                             sub->primitive == sema::PrimitiveType::String)
                             lt = sub;
@@ -24571,7 +24571,7 @@ void Emitter::collectRecordCallResultReleaseEligible(
 //     source program. This is NOT a walk over the record TYPE declaration
 //     graph (the kind that needs a visited-set guard against mutual
 //     nullable-field recursion, e.g. recordHasStringFields's own
-//     RecordSubstGuard/path handling) — no back-edge is possible because
+//     recordBindings/path handling) — no back-edge is possible because
 //     there is no graph here, only a tree already fixed by parsing.
 //     Contrast with #4166's sibling recursive walker
 //     (Resolver::argSatisfiesNew / recordFieldTypeHasNoDefaultWalk,
@@ -24678,7 +24678,7 @@ bool Emitter::freshClosureBodyInitsOwned(const ast::Expr* e,
             !freshClosureBodyInitsOwned(nne, nt, depth + 1))
             return false;
     }
-    RecordSubstGuard guard(this, tr);
+    TypeSubstitution::Scope guard(subst_, recordBindings(tr));
     std::vector<const sema::Symbol*> storage;
     collectRecordStorage(ts, storage);
     for (const sema::Symbol* m : storage) {
@@ -24807,7 +24807,7 @@ bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs,
         //
         // fix #10804 (§28.9 / §9.7 / §28.3, v0.363): the binding IS decided
         // here now — the caller installs the instantiation's substitution
-        // around this walk (the same RecordSubstGuard
+        // around this walk (the same recordBindings scope
         // freshClosureBodyInitsOwned installs for the body members), so the
         // arm reads it. At a FUNCTION-TYPE binding the component is §28.3's
         // *set-erasing position* — a capture-free function value is admitted
@@ -24877,7 +24877,7 @@ bool Emitter::recordCtorOwnsFnComponents(const sema::TypeSymbol* recTs,
 // `isFreshRecordConstructionOfExactType` (the #10528 first cut). It is HERE
 // instead because that predicate is a `const` query and this proof is not:
 // the body-member initializer proof (`freshClosureBodyInitsOwned`) installs
-// a `RecordSubstGuard`, a scoped save/restore of the Emitter's substitution
+// a `recordBindings` scope, a scoped save/restore of the Emitter's substitution
 // map. Keeping the declared-constructor admission out of the shared
 // predicate ALSO keeps the OTHER consumers of that predicate (the STRING
 // release's admission, the factory-method proof, the nested-argument
@@ -24924,12 +24924,12 @@ bool Emitter::freshClosureRecordOwnsItsComponents(const ast::Expr* ne,
     // reads the component's BINDING at THIS instantiation (a bare type
     // parameter bound to a function type is §28.3's set-erasing position, and
     // the component is then a §28.9 +1 slot), so the substitution is
-    // installed around the walk — the same RecordSubstGuard
+    // installed around the walk — the same recordBindings scope
     // freshClosureBodyInitsOwned installs for the body members' initializers
     // (a nested guard saves and restores the outer one).
     bool ctorOwns = false;
     {
-        RecordSubstGuard guard(this, tr);
+        TypeSubstitution::Scope guard(subst_, recordBindings(tr));
         ctorOwns = recordCtorOwnsFnComponents(ts, depth) &&
                    freshClosureBodyInitsOwned(ne, tr, depth);
     }
@@ -24978,7 +24978,7 @@ bool Emitter::isFreshRecordConstructionOfExactType(
     // to the CLOSURE release's own ownership proof
     // (`freshClosureRecordOwnsItsComponents`), which is where the proof
     // belongs: this predicate is a `const` query and that proof is not (the
-    // body-member initializer proof installs a `RecordSubstGuard`), and
+    // body-member initializer proof installs a `recordBindings` scope), and
     // keeping the admission here would let the OTHER consumers of this
     // predicate — the STRING release's admission, the factory-method proof,
     // the nested-argument recursion — admit a record whose declared

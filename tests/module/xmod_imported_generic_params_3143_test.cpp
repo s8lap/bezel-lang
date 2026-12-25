@@ -10,7 +10,7 @@
 // Twenty-two sites asked "what are this type's generic parameters?" by casting
 // the TypeSymbol's `decl` down to an `ast::TypeDecl` and reading
 // `genericParams` off it — for the arity guard, for the parameter NAMES (the
-// keys of codegen's `genericSubst_` / `genericSubstSemaTy_` maps), or for the
+// keys of codegen's `subst_` maps), or for the
 // §12.9 variance markers.
 //
 // `ModuleLoader` never assigns `Symbol::decl` for an imported type: there is no

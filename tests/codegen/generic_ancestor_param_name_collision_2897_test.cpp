@@ -2,7 +2,7 @@
 // §22.8 "Field initializers" + §28.5 "Owned fields", v0.240.
 //
 // Codegen represents a type-parameter substitution as ONE FLAT MAP KEYED BY
-// PARAMETER NAME (`genericSubst_` / `genericSubstSemaTy_`). When a derived class
+// PARAMETER NAME (`subst_`). When a derived class
 // and one of its ancestors both declare a parameter with the SAME SPELLING but
 // the derived class binds the ancestor's to a DIFFERENT argument
 // (`class Coll<T> : Base<string>`, where `Base`'s parameter is also `T`), the

@@ -18,7 +18,7 @@
 //      type-param formals whose resolved type is Function.
 //
 // All three are fixed: declaredReturnOk now admits the Function case when the
-// Named decl IS a type param; callResultOk resolves through genericSubstSemaTy_;
+// Named decl IS a type param; callResultOk resolves through subst_.semaTypes();
 // the formal gate admits Named formals whose resolved type is Function.
 //
 // The non-generic-method control (no method-own type param, no leak) and the

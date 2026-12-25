@@ -30,7 +30,7 @@
 // generic-class property with a non-trivial body. With the attached decl,
 // codegen's `computedGetterOf` / `blockGetterOf` paths engage (the same
 // paths the LOCAL generic-class property twin uses, pinned by #2884's own
-// T8 control test) and monomorphize per instantiation with `genericSubst_`
+// T8 control test) and monomorphize per instantiation with `subst_`
 // active — `T → Pt` in the body, the field read is correctly 8 bytes, the
 // property's return type is the substituted concrete type.
 //
@@ -87,7 +87,7 @@
 //         #2893 already covers the export side).
 // #3346 / #3348 — single-module derived-receiver indexer/property
 //         monomorphization; pre-condition for this fix in the local
-//         form (the codegen's `genericSubst_` setup is the same
+//         form (the codegen's `subst_` setup is the same
 //         vehicle).
 
 #include <cstdio>
@@ -264,7 +264,7 @@ const char* kPtDef =
 // `parseAndAttachPropertyBody`, the #2893 carriage), arm 3 admits
 // because the property is read-only (Expression body has no setter by
 // §23.2), the read lowers through the inline-body path with the
-// active `genericSubst_` (`T → Pt3365`), and `g.P` returns the
+// active `subst_` (`T → Pt3365`), and `g.P` returns the
 // substituted record — `p.X + p.Y = 11 + 12 = 23`. The Main returns
 // 23 (the sum), so the program exit code IS 23 (a positive integer
 // is the "ran" sentinel of `compileImportRun3365`).

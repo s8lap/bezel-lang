@@ -10,7 +10,7 @@
 //
 // THE FIX: in classOfLocal, when the NewExpr's resolved type has
 // `declaration == nullptr` AND its type name is a single-part identifier that
-// appears in `genericSubstSemaTy_`, resolve through that map to the concrete
+// appears in `subst_.semaTypes()`, resolve through that map to the concrete
 // class TypeRef and return its `declaration`.  The rest of
 // registerUsingDisposal is unchanged: the concrete class is in disposerFns_
 // so it follows the existing class-instance disposal path.

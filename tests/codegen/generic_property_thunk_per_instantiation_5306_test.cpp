@@ -854,7 +854,7 @@ BEZEL_TEST(generic_property_thunk_per_instantiation_5306,
 // fix-forward #5306 (review R-1; §27.7.1 / §14.1, v0.313). `this.v` inside
 // `RefAt<U>` of `Holder<T>`: `this` carries no exprType, so the §14.1 install
 // block in makePropertyThunk does not run and the memo key was computed from
-// the WHOLE live `genericSubst_` — which inside a specialized generic method
+// the WHOLE live `subst_` — which inside a specialized generic method
 // also binds the METHOD's `U`. One property at one instantiation (`Holder<int>`)
 // therefore got a thunk per `U` and per site, and `hi.RefAt<int>(1) =
 // hi.RefAt<string>("u")`, `= hi.v` were all False: §27.7.1's "guaranteed

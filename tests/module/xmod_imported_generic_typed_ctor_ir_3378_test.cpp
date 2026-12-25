@@ -11,7 +11,7 @@
 //
 // The behavior pinned: IMPORTED generic class TYPED CONSTRUCTOR with a
 // type-parameter field write monomorphizes per instantiation; the ctor body
-// is lowered into the importer under the active `genericSubst_` so a
+// is lowered into the importer under the active `subst_` so a
 // `T = Pt` (record) instantiation stores a `Pt` into the field, not the
 // `i32` erased placeholder the LIB compiled against.
 //
@@ -42,7 +42,7 @@
 //   * The IMPORTER's `lowerNew` falls into the `importedGenericWithBody`
 //     arm (#662 Foundation C: emitInstanceInit installs the per-instantiation
 //     vtable, then inlineCtorBody lowers the ctor body with the active
-//     `genericSubst_` substituting `T → concrete`). The body is the
+//     `subst_` substituting `T → concrete`). The body is the
 //     re-parsed ast::ConstructorDecl attached by parseAndAttachCtorBody
 //     (ModuleLoader.cpp, the ctorBodyText carriage), so the field reads
 //     and writes go through the per-instantiation struct layout

@@ -18,7 +18,7 @@
 // branch, which `boxForTarget`s the lowered value before `CreateRet`); the
 // `(k as T)` lowering is `lowerTypeTest` in src/codegen/LlvmBackend_Layout.cpp,
 // whose `rt` substitution (via `TypeInstantiator::substitute` over
-// `genericSubstSemaTy_`) is what makes the static-decision arm fire at the
+// `subst_.semaTypes()`) is what makes the static-decision arm fire at the
 // monomorphized body site where `T = string`. Pre-#4925 that substitution
 // was absent, the bare-type-parameter target fell through, and `as` returned
 // `null`.

@@ -32,7 +32,7 @@
 //                buildSpecializedMethodFn never registers in methodFns_ (and
 //                for which thisReceiverOwner's last step answers with the
 //                CALLER's class, `currentMethod_`, not `this`'s type);
-//   substActive  `!genericSubstSemaTy_.empty()`.
+//   substActive  `!subst_.semaTypes().empty()`.
 // Null when `e` is not `this`, the body is not an extension body, the head
 // has no type arguments, or the head has an OPEN position and no binding is
 // active (the erased template keeps its placeholder layout, as before). A

@@ -18,9 +18,9 @@
 // (the upper 32 bits of the `_v` pointer), not the actual `_n` value.
 //
 // Fix (specializedVtableFor): detect when the concrete struct type (returned by
-// classStruct(ts) with genericSubst_ active) differs from the template struct
+// classStruct(ts) with subst_ active) differs from the template struct
 // (structs_[ts], built without substitution). When they differ, ALL itable
-// method slots are re-emitted under the active genericSubst_ — not only those
+// method slots are re-emitted under the active subst_ — not only those
 // whose function signatures involve T — so every body uses GEP offsets from the
 // correct concrete struct type. §12/§14.
 //
@@ -145,7 +145,7 @@ BEZEL_TEST(generic_iface_non_t_method_layout_1240,
 
 // ── (e) non-generic class implementing interface — unaffected by this change ──
 // §12: a plain (non-generic) class's itable is unaffected by specializedVtableFor
-// (genericSubst_ is empty, so it returns early). Must still dispatch correctly.
+// (subst_ is empty, so it returns early). Must still dispatch correctly.
 BEZEL_TEST(generic_iface_non_t_method_layout_1240,
            non_generic_class_interface_dispatch_unaffected) {
     BEZEL_EXPECT_EQ(run(

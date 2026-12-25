@@ -3999,7 +3999,7 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
             // arm, LlvmBackend_Layout.cpp, for the full mechanism). `fieldTy`
             // already carries the CONCRETE `genericArgs` for this field
             // (e.g. `Box<string>`); a no-op for a non-generic nested record.
-            RecordSubstGuard fieldSubst(this, fieldTy);
+            TypeSubstitution::Scope fieldSubst(subst_, recordBindings(fieldTy));
             auto* recTy = llvm::cast<llvm::StructType>(val->getType());
             llvm::Function* helper = recordToStringHelperFn(ts, recTy);
             llvm::AllocaInst* spill = entryAlloca(recTy);
@@ -4036,7 +4036,7 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
             // fix #4278: pass fieldTy (the concrete instantiation) so that
             // emitChoiceToString can use substitutedChoicePayloadType to resolve
             // the generic payload type T -> concrete type (e.g. string).
-            RecordSubstGuard fieldSubst(this, fieldTy);
+            TypeSubstitution::Scope fieldSubst(subst_, recordBindings(fieldTy));
             return emitChoiceToString(val, ts, fieldTy);
         }
         if (ts->kind == ast::TypeDeclKind::Class && val->getType()->isPointerTy()) {
@@ -4129,9 +4129,9 @@ llvm::Value* Emitter::emitValueToString(llvm::Value* val,
     if (fieldTy && fieldTy->kind == K::Named && !fieldTy->declaration &&
         fieldTy->astNode && fieldTy->astNode->name &&
         fieldTy->astNode->name->parts.size() == 1 &&
-        !genericSubstSemaTy_.empty()) {
+        !subst_.semaTypes().empty()) {
         auto sit = substSemaFind(fieldTy);
-        if (sit != genericSubstSemaTy_.end() && sit->second &&
+        if (sit != subst_.semaTypes().end() && sit->second &&
             sit->second != fieldTy)
             return emitValueToString(val, sit->second);
     }
@@ -4774,7 +4774,7 @@ llvm::Value* Emitter::emitComponentListToString(
 // a nullable `T?` and is reached from ~163 call sites across ElementPolicy,
 // Async, Calls, Calls2, Calls3, Assign, Exprs, Exprs2, Stmts, Setup, Disposal,
 // Layout and String. Do NOT narrow that helper: it returns a raw
-// `const sema::TypeRef*` INTO `genericSubstSemaTy_`, and constness is
+// `const sema::TypeRef*` INTO `subst_.semaTypes()`, and constness is
 // load-bearing (it is injected as `isFreshOwnedClassProducer`'s shared
 // TypeParamResolver hook). Carrying the `?` out of it means a CALLER-LOCAL
 // buffer, and that buffer must outlive every dereference of the pointer the
@@ -5291,12 +5291,12 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
     //     involved, proving the defect is this ordering bug, not a generic-
     //     substitution gap.
     //   - issue 4281 (the issue-4251-era regression, `Box<T>` generic):
-    //     pre-issue-4251, `RecordSubstGuard` was never installed on this path,
+    //     pre-issue-4251, `recordBindings` was never installed on this path,
     //     so the mis-extracted tag's declared type (`Box`'s bare `T`) stayed
     //     unresolved and fell to the safe `isIntegerTy()` catch-all far below —
     //     wrong VALUE (a content-independent hash derived from the presence
     //     tag), but well-typed IR. Once issue 4251 started installing
-    //     `RecordSubstGuard` at this same (mis-ordered) arm, `T` resolved to
+    //     `recordBindings` at this same (mis-ordered) arm, `T` resolved to
     //     the concrete `string`, and the SAME mis-extracted `i8` was routed
     //     into the string-content-hash arm instead of the integer one —
     //     upgrading the latent wrong-value bug into the IR-verifier crash
@@ -5367,7 +5367,7 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
         // SoloStr(Box("bye")).GetHashCode()`, both hashing to the same
         // value). `fieldTy` already carries the CONCRETE `genericArgs`
         // (`Box<string>`); a no-op for a non-generic nested record.
-        RecordSubstGuard fieldSubst(this, fieldTy);
+        TypeSubstitution::Scope fieldSubst(subst_, recordBindings(fieldTy));
         auto* recTy = llvm::cast<llvm::StructType>(val->getType());
         llvm::Function* helper =
             recordHashCodeHelperFn(fieldTy->declaration, recTy);
@@ -5490,7 +5490,7 @@ llvm::Value* Emitter::emitValueHashCode(llvm::Value* val,
         // fix #4278: pass fieldTy (the concrete instantiation) so that
         // emitChoiceHashCode can use substitutedChoicePayloadType to resolve
         // the generic payload type T -> concrete type (e.g. string).
-        RecordSubstGuard fieldSubst(this, fieldTy);
+        TypeSubstitution::Scope fieldSubst(subst_, recordBindings(fieldTy));
         return emitChoiceHashCode(val, fieldTy->declaration, fieldTy);
     }
     // fix #4586 / §4.3.1 / §8.3 (v0.306): the hash half of the §8.3

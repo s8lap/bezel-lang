@@ -48,7 +48,7 @@
 //
 // THE FIX is one call: install `instanceDescriptorFor(ts, args)` — the SAME
 // global the test sites resolve — deriving `args` from the active
-// `genericSubstSemaTy_`, exactly as the local twin `specializedVtableFor` has
+// `subst_.semaTypes()`, exactly as the local twin `specializedVtableFor` has
 // always done. That supplies BOTH halves at once, which is why the two issues are
 // one defect.
 //

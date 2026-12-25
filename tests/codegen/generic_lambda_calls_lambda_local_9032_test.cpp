@@ -9,11 +9,11 @@
 //   bezelc: codegen error: IR verification failed (malformed IR emitted)
 //
 // THE DEFECT. A generic method is emitted TWICE — the erased template body
-// (`T` lowered to its `int` placeholder, genericSubst_ empty) and one `$spec`
+// (`T` lowered to its `int` placeholder, subst_ empty) and one `$spec`
 // body per instantiation (`T` -> `string`, `ptr`). `emitClosureCall` types the
 // call `f()` from the callee local's `localGenericSubst_` entry (keyed by the
 // local's AST decl node, shared by every emission of the body) and, failing
-// that, from genericSubst_. Two pieces of state leaked from the `$spec`
+// that, from subst_. Two pieces of state leaked from the `$spec`
 // emission into the template emission that follows it:
 //   1. `lastCallGenericSubst_` — the transient "a call publishes, the next
 //      `var` decl consumes" channel. The caller's `t := t + Use<string>(s)` is
@@ -21,7 +21,7 @@
 //      next body emitted, and lowerLocalDecl recorded it as `f`'s
 //      localGenericSubst_ there;
 //   2. `localGenericSubst_[f.decl]` itself, left by the `$spec` emission and
-//      never overwritten by the template emission (empty genericSubst_).
+//      never overwritten by the template emission (empty subst_).
 // So inside the template's `i32`-returning lambda `g`, `f()` was lowered
 // `call ptr`: `ret ptr` in an `i32` function. Which emission ran first decided
 // it: instantiated from `Main` the template body was emitted before the

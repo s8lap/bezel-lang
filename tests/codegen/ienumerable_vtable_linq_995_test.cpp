@@ -619,7 +619,7 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
 // applies the same boxForTarget + wrapAsIEnumerableForTarget return-coercion as
 // buildSpecializedMethodFn. Array<T> implements IEnumerable<T> via IList<T>
 // (stdlib §4.4); the for desugaring (§29.2) drives the wrapper's vtable
-// protocol; T is substituted under the active genericSubst_ (§12.9) so the
+// protocol; T is substituted under the active subst_ (§12.9) so the
 // enumerator's element type/stride matches the instantiation.
 BEZEL_TEST(ienumerable_vtable_linq_995,
            generic_method_array_as_ienumerable_iterated_rejected_9783) {
@@ -659,7 +659,7 @@ BEZEL_TEST(ienumerable_vtable_linq_995,
 }
 
 // §12.9 / §29.2 / #1316: a reference element type (string = ptr, stride 8)
-// substituted for T exercises the genericSubst_-driven element-type/stride
+// substituted for T exercises the subst_-driven element-type/stride
 // selection in wrapArrayAsIEnumerable. Sum of "ab"(2)+"cde"(3)+"f"(1) = 6.
 BEZEL_TEST(ienumerable_vtable_linq_995,
            generic_method_string_array_as_ienumerable_rejected_9783) {

@@ -3,16 +3,17 @@
 // concrete layout.
 //
 // `Emitter::fieldAddr` hand-rolled its generic substitution and installed only
-// the LLVM-type map `genericSubst_`, never the sema-type map
-// `genericSubstSemaTy_`. A nullable value field `V: T?` is laid out as the
+// the LLVM-type map `subst_.llvmTypes()`, never the sema-type map
+// `subst_.semaTypes()`. A nullable value field `V: T?` is laid out as the
 // tagged struct `{i8, value}` whose `value` slot is chosen in lowerTypeRef's
-// nullable bare-param branch FROM genericSubstSemaTy_; with that map empty it
+// nullable bare-param branch FROM subst_.semaTypes(); with that map empty it
 // fell to the `{i8, i32}` placeholder. For `Box<bool>` the extracted value was
 // `i32` while the force-unwrap branched on it (`br i32 %nv.val`), failing IR
 // verification ("Branch condition is not 'i1' type!"). `int` worked only by
 // luck (int == i32). This is the direct-field twin of #768 (property getter)
-// and shares the mechanism of #766/#769. The fix builds genericSubstSemaTy_
-// alongside genericSubst_ in all three fieldAddr branches and restores both.
+// and shares the mechanism of #766/#769. The fix builds subst_.semaTypes()
+// alongside subst_.llvmTypes() in all three fieldAddr branches and restores
+// both.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
 #include "test_harness.hpp"

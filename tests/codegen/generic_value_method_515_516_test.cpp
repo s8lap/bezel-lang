@@ -18,7 +18,7 @@
 //   Note: U can ALSO be resolved from the call's *result* type (via
 //   unifyMethodReturnTypeArg at the main-substitution stage), but that runs AFTER
 //   the lambda is already compiled during the pre-pass. Fix: in the pre-pass,
-//   ALSO seed genericSubst_ from the call's explicit typeArgs (U is given as string
+//   ALSO seed subst_ from the call's explicit typeArgs (U is given as string
 //   in `Apply<string>(...)`), so lowerTypeRef(U) = ptr before lowerLambda runs.
 //
 // #515 (SIGSEGV at runtime):

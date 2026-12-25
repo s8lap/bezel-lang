@@ -11,7 +11,7 @@
 //
 // Cause: the itable-dispatch site (emitMethodCall) selects the per-
 // instantiation itab from the receiver's static type read through
-// genericSubstSemaTy_. At a call lowered inside a monomorphized generic body
+// subst_.semaTypes(). At a call lowered inside a monomorphized generic body
 // that environment binds the INTERFACE's own parameters (`T`) to the
 // receiver's arguments, not the caller's `X`, so `IL<X>` stayed open and the
 // shared itab (the first instantiation) was used.

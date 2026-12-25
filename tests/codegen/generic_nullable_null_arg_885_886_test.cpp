@@ -7,7 +7,7 @@
 // concrete type (int, etc.). The binding from a null literal then blocked the
 // correct binding from a subsequent concrete argument (e.g. `fallback: T = 42`
 // → int) and from the explicit type args (<int>), because the loop skips
-// already-bound params. As a result genericSubstSemaTy_["T"] held the Object
+// already-bound params. As a result subst_.semaTypes()["T"] held the Object
 // TypeRef; nullableTypeParamConcrete resolved T? → Object? which is NOT a
 // nullable value type; the null arg was not wrapped to the {i8,T} struct;
 // the specialized function typed the T? param as `ptr`; and lowerCoalesce /

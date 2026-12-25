@@ -2,7 +2,7 @@
 // field of the same class (e.g. `GBox<T>._m := GBox<T>._m - 1`) was writing
 // to the UNINSTANTIATED (template-level) global when T was a value or string
 // type, because the shared type-erased disposer runs WITHOUT an active
-// genericSubst_ and staticFieldGlobal() falls through to the template-level
+// subst_ and staticFieldGlobal() falls through to the template-level
 // `bz$GBox$_m` global instead of the per-instantiation `bz$GBox$int$_m`.
 //
 // Root cause: specializedVtableFor only triggered a per-instantiation Dispose
@@ -16,7 +16,7 @@
 //   bool needsSpecDispose = classHasOwnedTypeParamField(ts)
 //                        || findDestructor(ts) != nullptr;
 // This ensures any generic class with a user-defined destructor runs that
-// destructor body with genericSubst_ active, so instantiation-dependent
+// destructor body with subst_ active, so instantiation-dependent
 // symbol accesses (static fields, etc.) resolve to the correct
 // per-instantiation global.
 //
@@ -28,7 +28,7 @@
 //
 // Related:
 //   #697 — per-instantiation static access from a non-generic context.
-//   #536 — per-instantiation static state via method calls (genericSubst_ path).
+//   #536 — per-instantiation static state via method calls (subst_ path).
 //   #816 — specialized disposer for owned type-parameter fields.
 
 // AOT MIGRATION (#1769 / #1763): this file runs under the AOT driver (runAot).
@@ -190,7 +190,7 @@ BEZEL_TEST(codegen_generic_dtor_static_field_1247,
 
 // §28.3 regression guard: a non-generic class with a static counter in its
 // destructor must still work correctly (the fix only changes specializedVtableFor
-// which is skipped when genericSubst_ is empty — i.e. for non-generic classes).
+// which is skipped when subst_ is empty — i.e. for non-generic classes).
 BEZEL_TEST(codegen_generic_dtor_static_field_1247,
            non_generic_class_dtor_static_unaffected_spec_28_3) {
     BEZEL_EXPECT_EQ(run(

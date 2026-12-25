@@ -18,7 +18,7 @@
 // inferred type argument: sema re-types the call to the concrete return type
 // and records it on the call's exprType; lowerCall unifies the method's
 // *declared* return TypeRef against that concrete type to recover the unbound
-// method type parameter and primes `genericSubst_`/`genericSubstSemaTy_` before
+// method type parameter and primes `subst_` before
 // emitting the body, so `new T()` constructs the real type instead of falling
 // to the i32 placeholder (LlvmBackend_Calls.cpp::unifyMethodReturnTypeArg).
 // Before this codegen change the typed-local program below SEGFAULTED at run

@@ -16,7 +16,7 @@
 // payload-free case form calls `choiceStruct(choiceTy)` with no substitution
 // active, so it took the unspecialized arm. The PAYLOAD-carrying form —
 // `Res<int>.Ok(5)` — is lowered by `lowerCall`, which installs the same
-// substitution via `RecordSubstGuard` (`choiceCtorSubst`), which is why only
+// substitution via `recordBindings` (`choiceCtorSubst`), which is why only
 // the payload-free form aborted. `lowerTypeRef`'s concrete-choice branch is the
 // single place that decides the specialized-vs-erased spelling, so the fix
 // routes the case value through it (its `allUnbound` guard keeps an
@@ -103,7 +103,7 @@ BEZEL_TEST(choice_nullary_case_generic_specialization,
 
 // ── Row 3 — CONTROL, and the falsification guard for the fix's own rule. The
 // payload-carrying form already worked pre-fix (it goes through `lowerCall`'s
-// `RecordSubstGuard`), so it must still work — this row fails if the change
+// `recordBindings`), so it must still work — this row fails if the change
 // disturbed the construction path.
 //
 // It also pins the DISCRIMINATOR the diagnosis rests on: the failing shape is
@@ -131,7 +131,7 @@ BEZEL_TEST(choice_nullary_case_generic_specialization,
 // ── Row 4 — the DISCRIMINATOR itself: the payload-carrying case value is
 // passed INLINE at the same call, in the same program, to the same specialized
 // method as Row 1. Pre-fix this single line compiled (via `lowerCall`'s
-// `RecordSubstGuard`) while the payload-free line beside it aborted, so the
+// `recordBindings`) while the payload-free line beside it aborted, so the
 // pair is the differential control: if a future change makes BOTH fail, Row 4
 // catches the regression that Row 1 alone would misattribute.
 BEZEL_TEST(choice_nullary_case_generic_specialization,

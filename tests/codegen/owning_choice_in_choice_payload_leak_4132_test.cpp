@@ -32,9 +32,9 @@
 // a recursive call into the same emit. The recursive call alloca's a fresh
 // slot of the NESTED choice's SPECIALIZED struct (the substituted
 // instantiation's layout, not the bare choice declaration's — `choiceStruct`
-// specializes under an active `RecordSubstGuard` per #2047), stores the
+// specializes under an active `recordBindings` scope per #2047), stores the
 // extracted payload value into it, and recurses. The nested emit's own
-// `RecordSubstGuard` re-installs the nested choice's substitution so the
+// `recordBindings` scope re-installs the nested choice's substitution so the
 // innermost per-tag switch reads the correct tag and dispatches the
 // innermost `owned` field's Dispose.
 //

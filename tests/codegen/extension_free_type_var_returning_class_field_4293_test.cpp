@@ -21,7 +21,8 @@
 // MECHANISM. §26.5 / #714 binds the extension's free type variables (here
 // `W`) at the call site via `lookupExtensionMember`'s recorded binding
 // (`ctx_.exprExtBinding`), keyed on the call's MemberAccessExpr. Codegen reads
-// that binding at LlvmBackend_Calls2.cpp ~L11148 and installs `genericSubst_[W]
+// that binding at LlvmBackend_Calls2.cpp ~L11148 and installs
+// `subst_.llvmTypes()[W]
 // = ptrTy()` so a body that mentions `W` directly (a parameter type, a return
 // type, or a method-local declared as `W`) lowers through `lowerTypeRef` to
 // the concrete LLVM type.
@@ -29,7 +30,7 @@
 // What the binding does NOT cover is the RECEIVER CLASS's OWN type variable
 // (`Box<U>`'s `U`). Reading `this._v` accesses `_v: U` — a NAMED-with-no-
 // declaration type ref whose name is `U`, not `W`. `lowerTypeRef` looks the
-// name up in `genericSubst_`, doesn't find it (only `W` is bound), falls
+// name up in `subst_.llvmTypes()`, doesn't find it (only `W` is bound), falls
 // through, and returns the i32 placeholder. `classStruct` uses the same
 // substitution for the receiver's field layout, so the field is laid out at
 // the placeholder width (4 bytes) — the field load produces 4 bytes where a
@@ -37,8 +38,8 @@
 //
 // The fix is symmetric: the codegen call site also extracts the receiver
 // CLASS's free variables from the receiver's `genericArgs` against the
-// receiver class's `genericParams`, and installs them into `genericSubst_` /
-// `genericSubstSemaTy_` ALONGSIDE the extension's free var binding (a
+// receiver class's `genericParams`, and installs them into `subst_.llvmTypes()`
+// / `subst_.semaTypes()` ALONGSIDE the extension's free var binding (a
 // distinct name space — `U` vs `W` here — so there is no collision even when
 // they happen to spell the same).
 //
@@ -195,12 +196,12 @@ BEZEL_TEST(extension_free_type_var_returning_class_field_4293,
 
 // CONTROL — the VALUE-TYPE binding (`Box<int>`) already works on the unfixed
 // tree (the field's declared type is `U`, substituted via
-// `genericSubst_[U] = i32()` by the existing class-method call-site binding at
-// LlvmBackend_Calls2.cpp ~L10939, which the extension path used to inherit
-// indirectly). The fix is ADDITIVE — it adds a binding for the receiver class's
-// free var where there was none before; a working path must keep working.
-// Asserting the exit code is the cleanest oracle: an int return makes the
-// program observable without leaning on stdout text.
+// `subst_.llvmTypes()[U] = i32()` by the existing class-method call-site
+// binding at LlvmBackend_Calls2.cpp ~L10939, which the extension path used to
+// inherit indirectly). The fix is ADDITIVE — it adds a binding for the receiver
+// class's free var where there was none before; a working path must keep
+// working. Asserting the exit code is the cleanest oracle: an int return makes
+// the program observable without leaning on stdout text.
 //
 // The return is spelled `W`, the extension's own free variable, and the `int`
 // is taken at the CALL SITE by an explicit §5.2 conversion. It cannot be

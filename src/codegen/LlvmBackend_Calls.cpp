@@ -1589,13 +1589,13 @@ bool Emitter::isCollectionInterfaceName(const sema::TypeRef* rt) {
 // actually carries synthesized GetHashCode/Equals (positional records, or
 // auto-hashable body records — §9.1 / §9.2). For such keys the generic
 // per §11.8's strategy latitude (this implementation monomorphizes; proposal 0103 records the choice): see the header comment. Build and
-// install `genericSubst_` from the receiver `target`'s concrete instantiation
-// of `parent`, returning the previous BOTH maps (`genericSubst_` AND
-// `genericSubstSemaTy_`) for the caller to restore. Restoring only
-// `genericSubst_` would leave the sema-type map polluted with the inner
-// receiver's bindings — a subsequent generic-subst lookup on a DIFFERENT
-// generic receiver in the same Main would then resolve its `_v: T` field at
-// the wrong offset. Latent bug surfaced by the pre-gate review of the
+// install `subst_.llvmTypes()` from the receiver `target`'s concrete
+// instantiation of `parent`, returning the previous BOTH maps
+// (`subst_.llvmTypes()` AND `subst_.semaTypes()`) for the caller to restore.
+// Restoring only `subst_.llvmTypes()` would leave the sema-type map polluted
+// with the inner receiver's bindings — a subsequent generic-subst lookup on a
+// DIFFERENT generic receiver in the same Main would then resolve its `_v: T`
+// field at the wrong offset. Latent bug surfaced by the pre-gate review of the
 // #3346/#3348 narrow fix; the METHOD twin (Calls.cpp:~8980) and the property
 // inline-body twin (Exprs.cpp:~5360) already save and restore BOTH maps —
 // this function now mirrors that discipline.
@@ -1603,8 +1603,8 @@ Emitter::SavedReceiverSubst
 Emitter::setupReceiverGenericSubst(const ast::Expr* target,
                                    const sema::TypeSymbol* parent) {
     SavedReceiverSubst saved;
-    saved.subst = genericSubst_;
-    saved.semaTy = genericSubstSemaTy_;
+    saved.subst = subst_.llvmTypes();
+    saved.semaTy = subst_.semaTypes();
     if (!target || !parent) return saved;
     // fix #3143 (§14.1 / §2.5, v0.254): the parameter names through the one
     // both-sources accessor. The old `!parent->decl` early-out plus the AST-only
@@ -1674,8 +1674,8 @@ Emitter::setupReceiverGenericSubst(const ast::Expr* target,
                 ancSema;
             if (computeAncestorGenericSubst(recvTy, parent, ancSubst,
                                             ancSema)) {
-                genericSubst_ = std::move(ancSubst);
-                genericSubstSemaTy_ = std::move(ancSema);
+                subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 return saved;
             }
             // Path (c) — accessor declared on a non-generic class whose
@@ -1700,8 +1700,8 @@ Emitter::setupReceiverGenericSubst(const ast::Expr* target,
                 }
             }
             if (!addSubst.empty()) {
-                genericSubst_ = std::move(addSubst);
-                genericSubstSemaTy_ = std::move(addSema);
+                subst_.unscopedWrite().llvmTypes = std::move(addSubst);
+                subst_.unscopedWrite().semaTypes = std::move(addSema);
                 return saved;
             }
         }
@@ -1734,8 +1734,8 @@ Emitter::setupReceiverGenericSubst(const ast::Expr* target,
             if (lit != localGenericSubst_.end()) newSubst = lit->second;
         }
     }
-    genericSubst_ = std::move(newSubst);
-    genericSubstSemaTy_ = std::move(newSema);
+    subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+    subst_.unscopedWrite().semaTypes = std::move(newSema);
     return saved;
 }
 
@@ -1852,13 +1852,13 @@ llvm::Function* Emitter::emitImportedIndexerGetterInheritedWrapper(
     // We use `instanceStorageTypes` under the
     // substitution and the struct's `disposedFlagIndex` to derive the exact
     // slot index.
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::StructType* specialized = classStruct(ps->parent);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!specialized) return nullptr;
     // Find the offset of the inherited type-parameter field. The body is
     // `_v: T`; the offset depends on which field T is. For the common
@@ -1874,11 +1874,11 @@ llvm::Function* Emitter::emitImportedIndexerGetterInheritedWrapper(
     if (idxIt == fieldIndex_.end()) {
         // Re-run classStruct to populate fieldIndex_ under the substitution
         // — mirrors the equivalent retry in implicitFieldAddr (~line 5184).
-        genericSubst_ = subst;
-        genericSubstSemaTy_ = substSema;
+        subst_.unscopedWrite().llvmTypes = subst;
+        subst_.unscopedWrite().semaTypes = substSema;
         (void)classStruct(ps->parent);
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSemaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
         idxIt = fieldIndex_.find(storage[0]);
         if (idxIt == fieldIndex_.end()) return nullptr;
     }
@@ -1887,11 +1887,11 @@ llvm::Function* Emitter::emitImportedIndexerGetterInheritedWrapper(
     // (`T get(ptr this, idx...)`). Use the substituted return type —
     // `lowerTypeRef(resolveTypeParamRef(retRef))` resolves T to Pt under
     // the substitution we just installed (saved and restored below).
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Type* retTy = lowerTypeRef(resolveTypeParamRef(retRef));
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!retTy) retTy = i32();
     std::vector<llvm::Type*> paramTys;
     paramTys.push_back(ptrTy());   // `this`
@@ -1931,14 +1931,14 @@ llvm::Function* Emitter::emitImportedIndexerGetterInheritedWrapper(
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     currentFn_ = fn;
     builder_.SetInsertPoint(entry);
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Value* thisPtr = &*fn->args().begin();
     llvm::Value* slot = builder_.CreateStructGEP(specialized, thisPtr, slotIdx);
     llvm::Value* result = builder_.CreateLoad(retTy, slot, "idxget.inh");
     builder_.CreateRet(result);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     currentFn_ = savedFn;
     if (savedInsert) builder_.SetInsertPoint(savedInsert, savedIP);
     return fn;
@@ -1978,7 +1978,7 @@ llvm::Function* Emitter::emitImportedVirtualIndexerSubstWrapper(
     auto cached = cache.find(cacheKey);
     if (cached != cache.end()) return cached->second;
 
-    // THE SUBSTITUTION. Two sources, in the same order `GenericRecvSubstGuard`
+    // THE SUBSTITUTION. Two sources, in the same order `receiverBindings`
     // (#6319) composes them: the receiver's OWN arguments bind the parameters of
     // the receiver's own class (the accessor declared on `LIB.VB<T>` itself),
     // which `computeAncestorGenericSubst` refuses by design (`cur == ancestor`);
@@ -1986,8 +1986,8 @@ llvm::Function* Emitter::emitImportedVirtualIndexerSubstWrapper(
     // ANCESTOR (`class D: Mid<int>` reaching `Root<T>`). A chain it cannot pin
     // every link of is REFUSED — the "never install a substitution we cannot
     // prove" discipline — leaving the pre-fix (erased) wrapper in place.
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
     bool installed = false;
     std::unordered_map<std::string_view, llvm::Type*> recvSubst;
     std::unordered_map<std::string_view, const sema::TypeRef*> recvSema;
@@ -2015,8 +2015,8 @@ llvm::Function* Emitter::emitImportedVirtualIndexerSubstWrapper(
             for (auto& [pname, pref] : recvSema) {
                 if (pref) recvSubst[pname] = lowerTypeRef(pref);
             }
-            genericSubst_ = recvSubst;
-            genericSubstSemaTy_ = recvSema;
+            subst_.unscopedWrite().llvmTypes = recvSubst;
+            subst_.unscopedWrite().semaTypes = recvSema;
             installed = true;
         }
     }
@@ -2047,18 +2047,18 @@ llvm::Function* Emitter::emitImportedVirtualIndexerSubstWrapper(
     // one (the same `memberRef` lowered with the substitution removed) is the
     // direct expression of it.
     if (ok) {
-        genericSubst_ = savedSubst;
-        genericSubstSemaTy_ = savedSemaTy;
+        subst_.unscopedWrite().llvmTypes = savedSubst;
+        subst_.unscopedWrite().semaTypes = savedSemaTy;
         llvm::Type* erasedTy = memberRef ? lowerTypeRef(memberRef) : nullptr;
         if (erasedTy && erasedTy == elemTy) ok = false;
         if (installed) {
-            genericSubst_ = recvSubst;
-            genericSubstSemaTy_ = recvSema;
+            subst_.unscopedWrite().llvmTypes = recvSubst;
+            subst_.unscopedWrite().semaTypes = recvSema;
         }
     }
     if (!ok || !elemTy) {
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSemaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
         return nullptr;
     }
 
@@ -2100,8 +2100,8 @@ llvm::Function* Emitter::emitImportedVirtualIndexerSubstWrapper(
     else builder_.CreateRet(r);
     currentFn_ = savedFn;
     if (savedInsert) builder_.SetInsertPoint(savedInsert, savedIP);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     return fn;
 }
 
@@ -2148,33 +2148,33 @@ llvm::Function* Emitter::emitImportedIndexerSetterInheritedWrapper(
         }
     }
     if (!retIsGenericParam) return nullptr;
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::StructType* specialized = classStruct(ps->parent);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!specialized) return nullptr;
     std::vector<const sema::Symbol*> storage;
     collectInstanceStorage(ps->parent, storage);
     if (storage.empty()) return nullptr;
     auto idxIt = fieldIndex_.find(storage[0]);
     if (idxIt == fieldIndex_.end()) {
-        genericSubst_ = subst;
-        genericSubstSemaTy_ = substSema;
+        subst_.unscopedWrite().llvmTypes = subst;
+        subst_.unscopedWrite().semaTypes = substSema;
         (void)classStruct(ps->parent);
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSemaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
         idxIt = fieldIndex_.find(storage[0]);
         if (idxIt == fieldIndex_.end()) return nullptr;
     }
     unsigned slotIdx = idxIt->second;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Type* retTy = lowerTypeRef(resolveTypeParamRef(retRef));
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!retTy) retTy = i32();
     std::vector<llvm::Type*> paramTys;
     paramTys.push_back(ptrTy());
@@ -2202,8 +2202,8 @@ llvm::Function* Emitter::emitImportedIndexerSetterInheritedWrapper(
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     currentFn_ = fn;
     builder_.SetInsertPoint(entry);
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Value* thisPtr = &*fn->args().begin();
     llvm::Value* slot = builder_.CreateStructGEP(specialized, thisPtr, slotIdx);
     // The `value` parameter is the LAST argument (after `this` and the
@@ -2212,8 +2212,8 @@ llvm::Function* Emitter::emitImportedIndexerSetterInheritedWrapper(
     llvm::Value* value = &*std::next(fn->args().end(), -1);
     builder_.CreateStore(value, slot);
     builder_.CreateRetVoid();
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     currentFn_ = savedFn;
     if (savedInsert) builder_.SetInsertPoint(savedInsert, savedIP);
     return fn;
@@ -2250,33 +2250,33 @@ llvm::Function* Emitter::emitImportedPropGetterInheritedWrapper(
         }
     }
     if (!retIsGenericParam) return nullptr;
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::StructType* specialized = classStruct(ps->parent);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!specialized) return nullptr;
     std::vector<const sema::Symbol*> storage;
     collectInstanceStorage(ps->parent, storage);
     if (storage.empty()) return nullptr;
     auto idxIt = fieldIndex_.find(storage[0]);
     if (idxIt == fieldIndex_.end()) {
-        genericSubst_ = subst;
-        genericSubstSemaTy_ = substSema;
+        subst_.unscopedWrite().llvmTypes = subst;
+        subst_.unscopedWrite().semaTypes = substSema;
         (void)classStruct(ps->parent);
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSemaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
         idxIt = fieldIndex_.find(storage[0]);
         if (idxIt == fieldIndex_.end()) return nullptr;
     }
     unsigned slotIdx = idxIt->second;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Type* retTy = lowerTypeRef(resolveTypeParamRef(retRef));
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!retTy) retTy = i32();
     std::vector<llvm::Type*> paramTys;
     paramTys.push_back(ptrTy());   // `this`
@@ -2298,14 +2298,14 @@ llvm::Function* Emitter::emitImportedPropGetterInheritedWrapper(
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     currentFn_ = fn;
     builder_.SetInsertPoint(entry);
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Value* thisPtr = &*fn->args().begin();
     llvm::Value* slot = builder_.CreateStructGEP(specialized, thisPtr, slotIdx);
     llvm::Value* result = builder_.CreateLoad(retTy, slot, "propget.inh");
     builder_.CreateRet(result);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     currentFn_ = savedFn;
     if (savedInsert) builder_.SetInsertPoint(savedInsert, savedIP);
     return fn;
@@ -2338,33 +2338,33 @@ llvm::Function* Emitter::emitImportedPropSetterInheritedWrapper(
         }
     }
     if (!retIsGenericParam) return nullptr;
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::StructType* specialized = classStruct(ps->parent);
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!specialized) return nullptr;
     std::vector<const sema::Symbol*> storage;
     collectInstanceStorage(ps->parent, storage);
     if (storage.empty()) return nullptr;
     auto idxIt = fieldIndex_.find(storage[0]);
     if (idxIt == fieldIndex_.end()) {
-        genericSubst_ = subst;
-        genericSubstSemaTy_ = substSema;
+        subst_.unscopedWrite().llvmTypes = subst;
+        subst_.unscopedWrite().semaTypes = substSema;
         (void)classStruct(ps->parent);
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSemaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
         idxIt = fieldIndex_.find(storage[0]);
         if (idxIt == fieldIndex_.end()) return nullptr;
     }
     unsigned slotIdx = idxIt->second;
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Type* retTy = lowerTypeRef(resolveTypeParamRef(retRef));
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     if (!retTy) retTy = i32();
     std::vector<llvm::Type*> paramTys;
     paramTys.push_back(ptrTy());   // `this`
@@ -2387,15 +2387,15 @@ llvm::Function* Emitter::emitImportedPropSetterInheritedWrapper(
     auto* entry = llvm::BasicBlock::Create(llvm_, "entry", fn);
     currentFn_ = fn;
     builder_.SetInsertPoint(entry);
-    genericSubst_ = subst;
-    genericSubstSemaTy_ = substSema;
+    subst_.unscopedWrite().llvmTypes = subst;
+    subst_.unscopedWrite().semaTypes = substSema;
     llvm::Value* thisPtr = &*fn->args().begin();
     llvm::Value* slot = builder_.CreateStructGEP(specialized, thisPtr, slotIdx);
     llvm::Value* value = &*std::next(fn->args().begin(), 1);
     builder_.CreateStore(value, slot);
     builder_.CreateRetVoid();
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     currentFn_ = savedFn;
     if (savedInsert) builder_.SetInsertPoint(savedInsert, savedIP);
     return fn;
@@ -2697,7 +2697,7 @@ llvm::Value* Emitter::emitRemoveElementEquality(llvm::Value* el,
             (ty && ty->kind == K::Named) ? ty->declaration : nullptr;
         if (ets && (ets->kind == ast::TypeDeclKind::Record ||
                     ets->kind == ast::TypeDeclKind::Choice)) {
-            RecordSubstGuard elemSubst(this, ty);
+            TypeSubstitution::Scope elemSubst(subst_, recordBindings(ty));
             llvm::Function* userEq = nullptr;
             llvm::Function* userHash = nullptr;
             if (userValueEqualityPair(ets, userEq, userHash)) {
@@ -7182,14 +7182,14 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
                 return nullptr;
             CallableInfo ci;
             if (!callableInfo(cmpMs, ci)) return nullptr;
-            auto savedSubst = genericSubst_;
-            auto savedSemaTy = genericSubstSemaTy_;
-            genericSubst_ = std::move(ancSubst);
-            genericSubstSemaTy_ = std::move(ancSema);
+            auto savedSubst = subst_.llvmTypes();
+            auto savedSemaTy = subst_.semaTypes();
+            subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+            subst_.unscopedWrite().semaTypes = std::move(ancSema);
             llvm::Function* specFn =
                 buildSpecializedMethodFn(cmpMs, ci, {ptrTy(), ptrTy()});
-            genericSubst_ = std::move(savedSubst);
-            genericSubstSemaTy_ = std::move(savedSemaTy);
+            subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
             if (!specFn) return nullptr;
             // The specialization's OWN shape decides whether it can carry
             // this call: `int CompareTo(ptr this, ptr other)`.
@@ -11649,7 +11649,7 @@ llvm::Value* Emitter::tryLowerCollectionInstanceCall(const ast::CallExpr& call) 
         // fix #569 / §14.1: inside a monomorphized generic body the element
         // genericArg is a BARE nullable type-parameter (`T?`), for which
         // isNullableValueTy is false (T resolves to no known value type). Resolve
-        // it through the active monomorphization (genericSubstSemaTy_, the #567/
+        // it through the active monomorphization (subst_.semaTypes(), the #567/
         // #568 mechanism) to the concrete nullable value type so Add wraps the
         // bare T value into the SAME tagged {i8, T} struct the (now 8-byte) esz
         // and the caller-side `arr[i]` decode expect. Without this the bare value
@@ -17788,7 +17788,7 @@ llvm::Value* Emitter::tryLowerResultCombinatorCall(const ast::CallExpr& call) {
     // The receiver choice struct type (specialized per-instantiation via the
     // active substitution — `Result<int, string>` lays Error's payload as
     // {ptr} for string, {i32} for int, etc., so the slot types match). The
-    // genericSubst_ populated by lowerTypeRef/RecordSubstGuard at the call
+    // subst_ populated by lowerTypeRef/recordBindings at the call
     // site also drives the result struct below.
     llvm::StructType* recvSt = choiceStruct(recvTy->declaration);
     // §35.13 / §14.1: a GENERIC choice specializes its payload layout per
@@ -17805,8 +17805,8 @@ llvm::Value* Emitter::tryLowerResultCombinatorCall(const ast::CallExpr& call) {
     auto savedRecvSubstPair =
         setupReceiverGenericSubst(ma->target.get(), recvTy->declaration);
     llvm::StructType* recvStSpec = choiceStruct(recvTy->declaration);
-    genericSubst_ = std::move(savedRecvSubstPair.subst);
-    genericSubstSemaTy_ = std::move(savedRecvSubstPair.semaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedRecvSubstPair.subst);
+    subst_.unscopedWrite().semaTypes = std::move(savedRecvSubstPair.semaTy);
     if (recvStSpec) recvSt = recvStSpec;
     // Lower the receiver expression. A local/parameter receiver lowers to a
     // pointer (the spilled struct slot); a fresh construction or match
@@ -17858,9 +17858,10 @@ llvm::Value* Emitter::tryLowerResultCombinatorCall(const ast::CallExpr& call) {
     // `Result<long, string>` which lays Error's payload as {ptr} (string)
     // and Ok's payload as {i64} (long). Install the result TypeRef's
     // substitution so the result choiceStruct AND every buildChoiceStructValue
-    // call (which reads genericSubst_ to materialize the payload struct type)
+    // call (which reads subst_ to materialize the payload struct type)
     // return the specialized struct — not the unspecialized template.
-    RecordSubstGuard resultSubst(this, m == "UnwrapOr" ? nullptr : resultSemTy);
+    TypeSubstitution::Scope resultSubst(
+        subst_, recordBindings(m == "UnwrapOr" ? nullptr : resultSemTy));
     if (m != "UnwrapOr") {
         resultSt = choiceStruct(resultSemTy->declaration);
     }
@@ -20968,7 +20969,7 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
         auto comparableCompareTo = [&]() -> MathOrdering {
             const sema::TypeRef* declared = ctx_.exprType(call);
             const sema::TypeRef* t = resolveTypeParamRef(declared);
-            if (t == declared) t = types_->substitute(t, genericSubstSemaTy_);
+            if (t == declared) t = types_->substitute(t, subst_.semaTypes());
             return {t, compareToWitness(ctx_, *witnesses_, t)};
         };
         // fix #2785 (stdlib §2.2 / §9.6, spec §4.6, v0.240): is this argument a
@@ -21625,14 +21626,14 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             // declaring type has at `T` (§14.1): without them the call would
             // reach the erased template, which reads every field at the
             // placeholder layout.
-            auto savedSubst = genericSubst_;
-            auto savedSubstSema = genericSubstSemaTy_;
+            auto savedSubst = subst_.llvmTypes();
+            auto savedSubstSema = subst_.semaTypes();
             if (!order.compareTo.typeArgs.empty()) {
                 std::unordered_map<std::string_view, llvm::Type*> lowered;
                 for (const auto& [name, arg] : order.compareTo.typeArgs)
                     lowered[name] = lowerTypeRef(arg);
-                genericSubst_ = std::move(lowered);
-                genericSubstSemaTy_ = order.compareTo.typeArgs;
+                subst_.unscopedWrite().llvmTypes = std::move(lowered);
+                subst_.unscopedWrite().semaTypes = order.compareTo.typeArgs;
             }
             llvm::Value* recv = a;
             if ((cmpMs->parent->kind == ast::TypeDeclKind::Record ||
@@ -21652,8 +21653,8 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
             llvm::Value* r =
                 emitMethodCall(cmpMs, cargs, /*baseQualified=*/false,
                                /*argExprs=*/nullptr, call.span.begin);
-            genericSubst_ = std::move(savedSubst);
-            genericSubstSemaTy_ = std::move(savedSubstSema);
+            subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedSubstSema);
             return r;
         };
         // fix #10186 (spec §5.1, §8.6, §14.5, stdlib §2.2, v0.361): the

@@ -27,7 +27,7 @@
 // Codegen: the receiver-substitution block (previously guarded with
 // `!isStaticMethod(ms)`) is extended to also handle the case where the
 // receiver is a generic-type IdentifierExpr with explicit type args.  The
-// genericSubst_/genericSubstSemaTy_ maps are seeded from the IdentifierExpr's
+// subst_ maps are seeded from the IdentifierExpr's
 // typeArgs so that the generic method body is monomorphized with the correct
 // concrete type.
 //

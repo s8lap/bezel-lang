@@ -256,7 +256,7 @@ BEZEL_TEST(case_relop_nullable_1074,
 // issue 3899. ⚠ The issue's OWN filed root cause ("armSubst installed too
 // late, after patternMatches has already run") does NOT hold, per commit
 // 85c633a's own investigation: `patternMatches`'s record-scrutinee
-// DestructuringPattern branch installs its OWN `RecordSubstGuard`
+// DestructuringPattern branch installs its OWN `recordBindings` scope
 // (`destrSubst`) before its slot loops — `armSubst`/the arm-body guard is a
 // DIFFERENT one (fix #1254) and is not implicated here. (That stale framing
 // still lingers as a comment at LlvmBackend_Exprs2.cpp:10653-10709, added by
@@ -491,9 +491,9 @@ BEZEL_TEST(case_relop_nullable_1074, generic_record_slot_non_nullable_instantiat
 // POSITIVE CONTROL 2: two DIFFERENT instantiations of the same generic
 // record matched in sequence, in one function, via CONSTANT slots (not
 // ordering patterns, so neither triggers the new rejection) — exercises
-// `RecordSubstGuard`'s save/restore end to end (sema's `substituteGenericFieldType`
-// AND codegen's per-arm `destrSubst`) and proves the sema fix does not
-// perturb the non-ordering destructuring path at all.
+// `recordBindings`'s save/restore end to end (sema's
+// `substituteGenericFieldType` AND codegen's per-arm `destrSubst`) and proves
+// the sema fix does not perturb the non-ordering destructuring path at all.
 BEZEL_TEST(case_relop_nullable_1074, generic_record_slot_two_instantiations_value_admitted_3898) {
     BEZEL_EXPECT_EQ(run(
         "module M; record Box<T>(X: T, Y: int); "

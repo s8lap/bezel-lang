@@ -21,7 +21,7 @@
 //
 // THE FIX. Insert `setupReceiverGenericSubst(ix.target.get(), ps->parent)`
 // before inlining the setter body, mirroring lowerIndexerSet's line 3500.
-// Restore `genericSubst_` / `genericSubstSemaTy_` after the body, mirroring
+// Restore `subst_` after the body, mirroring
 // lowerIndexerSet's save/restore around line 2615.
 
 #include <string>

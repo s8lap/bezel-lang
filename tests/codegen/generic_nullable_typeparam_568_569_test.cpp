@@ -26,7 +26,7 @@
 //   `arr[0]!` decoded garbage (e.g. 0 instead of 42).
 //
 // After fix (codegen): a bare nullable type-parameter resolves through the active
-// monomorphization binding (genericSubstSemaTy_, the #567 resolveTypeParamRef
+// monomorphization binding (subst_.semaTypes(), the #567 resolveTypeParamRef
 // mechanism) to the concrete nullable value type — lowerTypeRef returns its
 // {i8, T} struct (#568), ReturnStmt wraps `return null`/`return <value>` into it,
 // and Array<T?>.Add wraps the bare element into it (#569). A specialized-vs-

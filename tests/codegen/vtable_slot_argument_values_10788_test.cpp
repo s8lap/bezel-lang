@@ -14,7 +14,7 @@
 // parameter at the widened position is the tagged `{i8 hasValue, T}` carrier.
 // `emitMethodCall` built every call to such a slot against that same uniform
 // ABI — but only when NO generic substitution was active
-// (`genericSubst_.empty()`). A receiver whose type is a generic
+// (`subst_.llvmTypes().empty()`). A receiver whose type is a generic
 // INSTANTIATION has one active (the receiver's own type arguments), so the
 // guard skipped the boxing exactly on the vtable path a #5247-unbound generic
 // candidate forces: the slot holds the uniform (wide) function, the call

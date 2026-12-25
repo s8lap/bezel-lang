@@ -5000,8 +5000,8 @@ const sema::TypeSymbol* Emitter::serializationFactoryTarget(
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(ma.target.get());
     if (!id || !dynamic_cast<const sema::GenericParamSymbol*>(sym))
         return nullptr;
-    auto sit = genericSubstSemaTy_.find(id->name);
-    if (sit == genericSubstSemaTy_.end() || !sit->second ||
+    auto sit = subst_.semaTypes().find(id->name);
+    if (sit == subst_.semaTypes().end() || !sit->second ||
         sit->second->kind != sema::TypeRef::Kind::Named)
         return nullptr;
     return sit->second->declaration;

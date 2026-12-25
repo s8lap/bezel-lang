@@ -798,7 +798,7 @@ const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
     if (!ix.target) return nullptr;
     const sema::TypeRef* origTy = ctx_.exprType(*ix.target);
     const sema::TypeRef* recvTy = collectionIndexerReceiverType(
-        origTy, genericSubstSemaTy_, templateGenericParamNames_,
+        origTy, subst_.semaTypes(), templateGenericParamNames_,
         emittingGenericTemplateBody_);
     if (!recvTy) return nullptr;
     // The ERASED template body carries no binding of its own, so there is no
@@ -814,7 +814,7 @@ const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
     if (paramName.empty()) return recvTy;
     // The active monomorphization must BIND this type parameter; an unbound
     // one has no bound to resolve.
-    if (genericSubstSemaTy_.count(paramName) == 0) return recvTy;
+    if (subst_.semaTypes().count(paramName) == 0) return recvTy;
     // The resolved BOUND: a built-in collection that declares no indexer, or
     // (fix #11404) a USER type that declares none.
     if (recvTy->kind != sema::TypeRef::Kind::Named) return recvTy;
@@ -3581,7 +3581,7 @@ const sema::TypeSymbol* Emitter::indexReceiverDecl(const ast::Expr* target) {
             tt->astNode && tt->astNode->name &&
             tt->astNode->name->parts.size() == 1) {
             auto sit = substSemaFind(tt);
-            if (sit != genericSubstSemaTy_.end() && sit->second &&
+            if (sit != subst_.semaTypes().end() && sit->second &&
                 sit->second->kind == sema::TypeRef::Kind::Named &&
                 sit->second->declaration)
                 return sit->second->declaration;
@@ -3733,7 +3733,7 @@ const sema::TypeSymbol* Emitter::indexAccessReceiverDecl(
     // the UNSPECIALIZED template body of a GENERIC extension method
     // (`extension Array<T> … return this[0];`) is lowered once with `T` unbound
     // purely to keep the module's IR valid — it is dead code, never called; only
-    // the per-instantiation specialization (genericSubst_ binding `T`, which
+    // the per-instantiation specialization (subst_ binding `T`, which
     // recovers the receiver and lowers the access) ever runs. Its receiver is a
     // builtin whose TypeRef has no TypeSymbol, so the recovery above cannot
     // succeed for it by construction, and the "DROPPED" announcement was a false
@@ -4004,8 +4004,8 @@ erased_body::Fit Emitter::exportedBodyFit(const sema::MemberSymbol& member,
         return std::all_of(
             owner->genericParams.begin(), owner->genericParams.end(),
             [&](const sema::Symbol* gp) {
-                auto it = genericSubstSemaTy_.find(gp->name);
-                return it == genericSubstSemaTy_.end() || !it->second ||
+                auto it = subst_.semaTypes().find(gp->name);
+                return it == subst_.semaTypes().end() || !it->second ||
                        isBareTypeParamRef(it->second) || test(*it->second);
             });
     };
@@ -4091,11 +4091,11 @@ erased_body::Fit Emitter::exportedBodyFit(const sema::MemberSymbol& member,
             return types;
         };
         const auto here = lowered();
-        auto savedSubst = std::exchange(genericSubst_, {});
-        auto savedSema = std::exchange(genericSubstSemaTy_, {});
+        auto savedSubst = std::exchange(subst_.unscopedWrite().llvmTypes, {});
+        auto savedSema = std::exchange(subst_.unscopedWrite().semaTypes, {});
         const auto compiled = lowered();
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSema);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSema);
         const erased_body::Fit fit = erased_body::fit(
             ctx_.erasedBodyUse(&m), argumentsAreInt, argumentsAreStoredAsInt,
             argumentsAreValues, here == compiled, object,
@@ -4205,22 +4205,22 @@ bool Emitter::rejectUnfitExportedBody(SourceLocation at,
     // The question, with the arguments of `owner` in `subst`.
     auto askAtSubst = [&] {
         instantiation = spell(substSema);
-        auto savedSubst = std::exchange(genericSubst_, std::move(subst));
+        auto savedSubst = std::exchange(subst_.unscopedWrite().llvmTypes, std::move(subst));
         auto savedSema =
-            std::exchange(genericSubstSemaTy_, std::move(substSema));
+            std::exchange(subst_.unscopedWrite().semaTypes, std::move(substSema));
         fit = exportedBodyFit(*member, &unfit);
-        genericSubst_ = std::move(savedSubst);
-        genericSubstSemaTy_ = std::move(savedSema);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSema);
     };
     const bool everyParameterBound = std::all_of(
         owner->genericParams.begin(), owner->genericParams.end(),
         [&](const sema::Symbol* gp) {
-            return genericSubstSemaTy_.count(gp->name) != 0;
+            return subst_.semaTypes().count(gp->name) != 0;
         });
     if (substitutionIsActive) {
         // Without the bindings nothing says which instantiation this is.
         if (!everyParameterBound) return false;
-        instantiation = spell(genericSubstSemaTy_);
+        instantiation = spell(subst_.semaTypes());
         fit = exportedBodyFit(*member, &unfit, forSlot);
     } else if (receiverInstantiationSubst(surface, owner, subst, substSema)) {
         askAtSubst();
@@ -4235,7 +4235,7 @@ bool Emitter::rejectUnfitExportedBody(SourceLocation at,
             // A body of the class itself, rebuilt here for one instantiation:
             // the active substitution is that instantiation.
             if (!everyParameterBound) return false;
-            instantiation = spell(genericSubstSemaTy_);
+            instantiation = spell(subst_.semaTypes());
             fit = exportedBodyFit(*member, &unfit);
         } else {
             // A class derived from it: its inheritance clauses bind the
@@ -4757,7 +4757,7 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
             // yields the i32 erasure placeholder and the call passes a pointer
             // against an i32 prototype (LLVM verify failure). Same for the
             // generic ELEMENT type, where the mismatch is silent instead.
-            // No-op for a non-generic receiver (see GenericRecvSubstGuard).
+            // No-op for a non-generic receiver (see receiverBindings).
             // Scoped to the signature build ALONE: the receiver and index
             // expressions below are lowered in the ENCLOSING scope, where the
             // receiver's own parameter names are not in scope and a same-named
@@ -4765,8 +4765,9 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
             llvm::Type* retTy = nullptr;
             std::vector<llvm::Type*> paramTys;
             {
-                GenericRecvSubstGuard recvSubst(this, ctx_.exprType(*ix.target),
-                                                     ps->parent);
+                TypeSubstitution::Scope recvSubst(
+                    subst_,
+                    receiverBindings(ctx_.exprType(*ix.target), ps->parent));
                 retTy = lowerType(pd->type.get());
                 if (!retTy) retTy = i32();
                 paramTys.push_back(ptrTy());
@@ -4950,10 +4951,10 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
             std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
             if (computeAncestorGenericSubst(idxRecvTy4973, ps->parent,
                                             ancSubst, ancSema)) {
-                savedIdxSubst = std::move(genericSubst_);
-                savedIdxSema = std::move(genericSubstSemaTy_);
-                genericSubst_ = std::move(ancSubst);
-                genericSubstSemaTy_ = std::move(ancSema);
+                savedIdxSubst = std::move(subst_.unscopedWrite().llvmTypes);
+                savedIdxSema = std::move(subst_.unscopedWrite().semaTypes);
+                subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 idxSubstInstalled = true;
             }
         } else if (idxRecvTy4973 &&
@@ -4978,8 +4979,8 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
         // fix #4973 restore: drop the ancestor subst installed above before the
         // indexer block-getter build/call.
         if (idxSubstInstalled) {
-            genericSubst_ = std::move(savedIdxSubst);
-            genericSubstSemaTy_ = std::move(savedIdxSema);
+            subst_.unscopedWrite().llvmTypes = std::move(savedIdxSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedIdxSema);
         }
         // §31.1/§31.2: a throw inside the standalone getter leaves the pending
         // exception set and returns; route it to the enclosing unwind target,
@@ -5186,8 +5187,8 @@ llvm::Value* Emitter::lowerIndexerGet(const ast::IndexExpr& ix) {
     currentThis_ = savedThis;
     locals_ = std::move(savedLocals);
     paramSlots_ = std::move(savedParams);
-    genericSubst_ = std::move(savedSubstPair.subst);
-    genericSubstSemaTy_ = std::move(savedSubstPair.semaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubstPair.subst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSubstPair.semaTy);
     // fix #2814 (§28.3 "Unbound owned temporaries", v0.240): the INDEX half
     // of the same sentence the property half (#2751) covers — "used only by
     // borrowing operations within the expression … as a member or INDEX
@@ -5860,8 +5861,9 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
             llvm::Type* valTy = nullptr;
             std::vector<llvm::Type*> paramTys;
             {
-                GenericRecvSubstGuard recvSubst(this, ctx_.exprType(*ix.target),
-                                                     ps->parent);
+                TypeSubstitution::Scope recvSubst(
+                    subst_,
+                    receiverBindings(ctx_.exprType(*ix.target), ps->parent));
                 valTy = lowerType(pd->type.get());
                 if (!valTy) valTy = i32();
                 paramTys.push_back(ptrTy());
@@ -6141,8 +6143,8 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     currentThis_ = savedThis;
     locals_ = std::move(savedLocals);
     paramSlots_ = std::move(savedParams);
-    genericSubst_ = std::move(savedSubstPair.subst);
-    genericSubstSemaTy_ = std::move(savedSubstPair.semaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubstPair.subst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSubstPair.semaTy);
     return true;
 }
 
@@ -6916,8 +6918,9 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             llvm::Type* elemTy = nullptr;
             std::vector<llvm::Type*> paramTys;
             {
-                GenericRecvSubstGuard recvSubst(this, ctx_.exprType(*ix->target),
-                                                     ps->parent);
+                TypeSubstitution::Scope recvSubst(
+                    subst_,
+                    receiverBindings(ctx_.exprType(*ix->target), ps->parent));
                 elemTy = lowerType(pd->type.get());
                 if (!elemTy) elemTy = i32();
                 paramTys.push_back(ptrTy());
@@ -7166,10 +7169,10 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
             std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
             if (computeAncestorGenericSubst(cidxRecvTy4973, ps->parent,
                                             ancSubst, ancSema)) {
-                savedCidxSubst = std::move(genericSubst_);
-                savedCidxSema = std::move(genericSubstSemaTy_);
-                genericSubst_ = std::move(ancSubst);
-                genericSubstSemaTy_ = std::move(ancSema);
+                savedCidxSubst = std::move(subst_.unscopedWrite().llvmTypes);
+                savedCidxSema = std::move(subst_.unscopedWrite().semaTypes);
+                subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 cidxSubstInstalled = true;
             }
         }
@@ -7178,8 +7181,8 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         // fix #4973 restore: drop the ancestor subst installed above before
         // the indexer block-getter build/call.
         if (cidxSubstInstalled) {
-            genericSubst_ = std::move(savedCidxSubst);
-            genericSubstSemaTy_ = std::move(savedCidxSema);
+            subst_.unscopedWrite().llvmTypes = std::move(savedCidxSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedCidxSema);
         }
         emitPendingCheck();
     } else {
@@ -7348,8 +7351,8 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
         currentThis_ = savedThis;
         locals_ = std::move(savedLocals);
         paramSlots_ = std::move(savedParams);
-        genericSubst_ = std::move(savedSubstPair.subst);
-        genericSubstSemaTy_ = std::move(savedSubstPair.semaTy);
+        subst_.unscopedWrite().llvmTypes = std::move(savedSubstPair.subst);
+        subst_.unscopedWrite().semaTypes = std::move(savedSubstPair.semaTy);
     }
     if (!cur) return false;
 
@@ -7514,12 +7517,12 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
     currentThis_ = savedThis;
     locals_ = std::move(savedLocals);
     paramSlots_ = std::move(savedParams);
-    // fix #5341 (§14.1 / §23.4, v0.315): restore genericSubst_ so the
+    // fix #5341 (§14.1 / §23.4, v0.315): restore subst_ so the
     // substitution installed before the setter body does not leak into the
     // surrounding scope — mirroring the save/restore pattern lowerIndexerSet
     // uses (line 2615 / line ~2635).
-    genericSubst_ = std::move(savedSubstPair.subst);
-    genericSubstSemaTy_ = std::move(savedSubstPair.semaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubstPair.subst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSubstPair.semaTy);
     return true;
 }
 
@@ -8240,7 +8243,7 @@ bool Emitter::isInliningComputedGetter(sema::Symbol* sym) const {
 // key names.
 //
 // RESOLUTION, AND THE REFUSAL. `buildSpecializedAccessorFn` mints no tag when
-// `genericSubst_` is empty, and a substitution that does not name the OWNER's
+// `subst_` is empty, and a substitution that does not name the OWNER's
 // own type parameters is no resolution at all — it is some enclosing context's
 // unrelated binding, and building the body under it would be the same
 // wrong-layout accessor under a different key. So the gate asks the question
@@ -8270,9 +8273,9 @@ llvm::Value* Emitter::callComputedGetterFn(sema::PropertySymbol* ps,
             sema::genericParamNames(cls);
         bool resolved = !gpNames.empty();
         for (std::string_view n : gpNames) {
-            auto lit = genericSubst_.find(n);
-            if (lit == genericSubst_.end() || !lit->second ||
-                genericSubstSemaTy_.find(n) == genericSubstSemaTy_.end()) {
+            auto lit = subst_.llvmTypes().find(n);
+            if (lit == subst_.llvmTypes().end() || !lit->second ||
+                subst_.semaTypes().find(n) == subst_.semaTypes().end()) {
                 resolved = false;
                 break;
             }
@@ -9034,16 +9037,16 @@ bool Emitter::propertyReadIsLend(sema::PropertySymbol* ps,
 // This list is the reason this guard is not simply "reset everything". Each
 // was confirmed live at a nested emitter's entry too — but its value is
 // CORRECT there:
-//   * genericSubst_ — NOT cleared, and not even saved here (each emitter still
-//     saves/restores it). The memoised getter's SIGNATURE is built by
+//   * subst_.llvmTypes() — NOT cleared, and not even saved here (each emitter
+//     still saves/restores it). The memoised getter's SIGNATURE is built by
 //     `lowerType(pd->type.get())` BEFORE this guard runs, under the caller's
 //     substitution; clearing the map would lower the BODY under a different
 //     substitution than the signature it must satisfy. A generic class's block
 //     getter would stop resolving `T` at all.
-//   * genericSubstSemaTy_ — genericSubst_'s sema-level twin, read on the same
-//     paths. Saved and restored here (it was saved by NONE of the emitters,
-//     so a `new Foo<T>()` inside a getter body desynchronised the two halves)
-//     but likewise NOT cleared, for the same reason.
+//   * subst_.semaTypes() — subst_.llvmTypes()'s sema-level twin, read on the
+//     same paths. Saved and restored here (it was saved by NONE of the
+//     emitters, so a `new Foo<T>()` inside a getter body desynchronised the two
+//     halves) but likewise NOT cleared, for the same reason.
 //   * currentEnumMethod_ — `enumTypeOf` (LlvmBackend_Setup.cpp ~288) falls back
 //     to it to resolve a bare `this` in an enum member. DECLINED alongside
 //     the #4143 choice fix above rather than bundled with it (fix #4143
@@ -9110,7 +9113,7 @@ Emitter::NestedBodyScope::NestedBodyScope(Emitter& e)
       pendingArgsDisposal_(e.pendingArgsDisposal_),
       pendingChainOutDisposals_(e.pendingChainOutDisposals_),  // fix #4975
       lastLambdaCells_(std::move(e.lastLambdaCapturedCells_)),  // fix #8827
-      genericSubstSemaTy_(e.genericSubstSemaTy_) {   // COPY: inherited, not cleared
+      savedSemaTypes_(e.subst_.semaTypes()) {   // COPY: inherited, not cleared
     // Clear the non-frame emitter state a nested body must not INHERIT.
     e.currentReturnTypeNode_     = nullptr;
     e.currentLambdaReturnSemaTy_ = nullptr;
@@ -9150,10 +9153,10 @@ Emitter::NestedBodyScope::NestedBodyScope(Emitter& e)
 #define BEZEL_SM_FRAME_NBSCOPE_CLEAR(TYPE, MEMBER, NEUTRAL) e.MEMBER = NEUTRAL;
     BEZEL_SM_FRAME_MEMBERS(BEZEL_SM_FRAME_NBSCOPE_CLEAR)
 #undef BEZEL_SM_FRAME_NBSCOPE_CLEAR
-    // genericSubstSemaTy_ is intentionally left as-is (see the note above):
+    // subst_.semaTypes() is intentionally left as-is (see the note above):
     // saved so a nested body's writes do not desynchronise it from
-    // genericSubst_, but NOT cleared, because the body must resolve its type
-    // parameters under the same substitution its signature was built with.
+    // subst_.llvmTypes(), but NOT cleared, because the body must resolve its
+    // type parameters under the same substitution its signature was built with.
 }
 
 Emitter::NestedBodyScope::~NestedBodyScope() {
@@ -9189,7 +9192,7 @@ Emitter::NestedBodyScope::~NestedBodyScope() {
     e_.pendingArgsDisposal_       = std::move(pendingArgsDisposal_);
     e_.pendingChainOutDisposals_  = std::move(pendingChainOutDisposals_);  // fix #4975
     e_.lastLambdaCapturedCells_   = std::move(lastLambdaCells_);  // fix #8827
-    e_.genericSubstSemaTy_        = std::move(genericSubstSemaTy_);
+    e_.subst_.unscopedWrite().semaTypes = std::move(savedSemaTypes_);
 }
 
 
@@ -9368,7 +9371,7 @@ llvm::Function* Emitter::ensurePropertyBlockGetter(
     auto* savedCaught    = currentCaughtExc_;
     auto  savedUD        = unwindScopeDepth_;
     auto  savedDiv       = diverged_;
-    auto  savedGSubst    = genericSubst_;
+    auto  savedGSubst    = subst_.llvmTypes();
     // fix #2702 (§23.3/§30.5/§28.4, v0.240): everything a nested body emission
     // must not inherit — the #2170 state-machine pair (smKind_/smStateStruct_),
     // the #2694 return-contract pair, and the members those two fixes missed
@@ -9739,7 +9742,7 @@ llvm::Function* Emitter::ensurePropertyBlockGetter(
     currentCaughtExc_   = savedCaught;
     unwindScopeDepth_   = savedUD;
     diverged_           = savedDiv;
-    genericSubst_       = std::move(savedGSubst);
+    subst_.unscopedWrite().llvmTypes       = std::move(savedGSubst);
     inStandalonePropBlockGetter_ = savedStandalonePropBlockGetter;  // fix #6449
     // fix #6397 (§28.9 / §29.2, v0.338): close the accessor-body attribution
     // channel opened above. Deliberately in this explicit block and NOT in
@@ -9974,7 +9977,7 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
         SubstStringSlotGetter rec;
         auto boundIt = substSemaFind(retTyRef);
         rec.nullable = retTyRef->nullable ||
-                       (boundIt != genericSubstSemaTy_.end() &&
+                       (boundIt != subst_.semaTypes().end() &&
                         boundIt->second && boundIt->second->nullable);
         rec.bodyYieldsPlusOne = slotGetterBodyYieldsPlusOneString(ps);
         substStringSlotGetters_[fn] = rec;
@@ -10026,7 +10029,7 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
     auto* savedCaught    = currentCaughtExc_;
     auto  savedUD        = unwindScopeDepth_;
     auto  savedDiv       = diverged_;
-    auto  savedGSubst    = genericSubst_;
+    auto  savedGSubst    = subst_.llvmTypes();
     // #2170 / §30.5: an accessor (block getter/setter) built during vtable
     // emission may also be reached from an async body; the saved/restored
     // smKind_/smStateStruct_ here ensures the accessor's `return` does not
@@ -10463,7 +10466,7 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
                 // is the deliberate safe direction, per the test's own
                 // comment) and only arms the substitution-erased-template
                 // case where the body references a generic-base field with
-                // no active `genericSubst_`. A generic class with a
+                // no active `subst_`. A generic class with a
                 // non-type-param property (`Item: int get => a`) has
                 // matching body and return types, so the coercion no-ops
                 // even when the predicate fires.
@@ -10810,7 +10813,7 @@ llvm::Function* Emitter::ensurePropertyAccessorFn(const sema::TypeSymbol* cls,
     currentCaughtExc_   = savedCaught;
     unwindScopeDepth_   = savedUD;
     diverged_           = savedDiv;
-    genericSubst_       = std::move(savedGSubst);
+    subst_.unscopedWrite().llvmTypes       = std::move(savedGSubst);
     // smKind_/smStateStruct_ (#2170) are restored by ~NestedBodyScope, which
     // runs after this block. currentEnumMethod_ stays this function's own (it is
     // SET to `cls` for an enum above, #574) — the guard deliberately does not
@@ -10896,7 +10899,7 @@ llvm::Function* Emitter::ensureIndexerBlockGetter(
     auto* savedCaught    = currentCaughtExc_;
     auto  savedUD        = unwindScopeDepth_;
     auto  savedDiv       = diverged_;
-    auto  savedGSubst    = genericSubst_;
+    auto  savedGSubst    = subst_.llvmTypes();
     // fix #2694 / §23.4 / §28.9 (v0.240): the same memoized-getter-inherits-the-
     // caller's-return-contract hole as ensurePropertyBlockGetter — see the long
     // note there for the reasoning, the +0 call-site contract (the read path at
@@ -11031,7 +11034,7 @@ llvm::Function* Emitter::ensureIndexerBlockGetter(
     currentCaughtExc_   = savedCaught;
     unwindScopeDepth_   = savedUD;
     diverged_           = savedDiv;
-    genericSubst_       = std::move(savedGSubst);
+    subst_.unscopedWrite().llvmTypes       = std::move(savedGSubst);
     // The #2694 return-contract pair and the #2170/#2701 state-machine fields
     // are restored by ~NestedBodyScope, which runs after this block.
     inStandalonePropBlockGetter_ = savedStandaloneIdxBlockGetter;  // fix #10459
@@ -11209,7 +11212,7 @@ llvm::Function* Emitter::importedVirtualAccessorSlotFn(
 //
 // WHY THE CALLERS REPLACE, AND WHY THE MERGE WAS REVERTED. An earlier version
 // of this commit installed with `installAccessorAncestorGenericSubst`, which
-// MERGED the base-clause map over the ambient `genericSubst_` and let the
+// MERGED the base-clause map over the ambient `subst_` and let the
 // ambient binding win a name collision, citing
 // `ancestorGenericSubstAdditions` (LlvmBackend_Layout.cpp:1793) as precedent.
 // That was wrong, and measurably so. `ancestorGenericSubstAdditions`'s
@@ -11342,7 +11345,7 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
     std::unordered_map<std::string_view, const sema::TypeRef*> idxAccessorSema;
     // `idxOwnAccessor` is the gate AND the "there is something to install"
     // answer in one: if no substitution is derivable the block below must not
-    // run at all, because it moves `genericSubst_` out and would otherwise
+    // run at all, because it moves `subst_` out and would otherwise
     // hand `ensureIndexerBlockGetter` a MOVED-FROM map instead of the ambient
     // one it had on entry.
     const bool idxOwnAccessor =
@@ -11357,13 +11360,14 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
     if (getterBlock) {
         llvm::Function* fn = nullptr;
         if (idxOwnAccessor) {
-            auto savedIdxSubst  = std::move(genericSubst_);
-            auto savedIdxSemaTy = std::move(genericSubstSemaTy_);
-            genericSubst_       = std::move(idxAccessorSubst);
-            genericSubstSemaTy_ = std::move(idxAccessorSema);
+            auto savedIdxSubst  = std::move(subst_.unscopedWrite().llvmTypes);
+            auto savedIdxSemaTy = std::move(subst_.unscopedWrite().semaTypes);
+            subst_.unscopedWrite().llvmTypes       =
+                std::move(idxAccessorSubst);
+            subst_.unscopedWrite().semaTypes = std::move(idxAccessorSema);
             fn = ensureIndexerBlockGetter(pd, getterBlock, ps);
-            genericSubst_       = std::move(savedIdxSubst);
-            genericSubstSemaTy_ = std::move(savedIdxSemaTy);
+            subst_.unscopedWrite().llvmTypes       = std::move(savedIdxSubst);
+            subst_.unscopedWrite().semaTypes = std::move(savedIdxSemaTy);
         } else {
             fn = ensureIndexerBlockGetter(pd, getterBlock, ps);
         }
@@ -11411,18 +11415,18 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
     auto* savedCaught   = currentCaughtExc_;
     auto  savedUD       = unwindScopeDepth_;
     auto  savedDiv      = diverged_;
-    auto  savedGSubst   = genericSubst_;
+    auto  savedGSubst   = subst_.llvmTypes();
     // fix #6349 (§14.1 / §23.4 / §12.1, v0.338): install the class's own
     // base-clause substitution for the BODY emission, restoring both maps at
     // the bottom with `savedGSubst` (this function already saves/restores
-    // `genericSubst_`; `genericSubstSemaTy_` needs its own pair because the
+    // `subst_.llvmTypes()`; `subst_.semaTypes()` needs its own pair because the
     // existing inventory does not carry one). See the block-bodied twin above
     // for why the signature needs nothing and why the gate is `ps->parent ==
     // cls`.
-    auto  savedGSemaTy  = genericSubstSemaTy_;
+    auto  savedGSemaTy  = subst_.semaTypes();
     if (idxOwnAccessor) {
-        genericSubst_       = std::move(idxAccessorSubst);
-        genericSubstSemaTy_ = std::move(idxAccessorSema);
+        subst_.unscopedWrite().llvmTypes       = std::move(idxAccessorSubst);
+        subst_.unscopedWrite().semaTypes = std::move(idxAccessorSema);
     }
     // fix #2748 (§23.4 / §23.2, v0.240): the vtable/itable slot for an
     // expression-bodied INDEXER GETTER sits on the same memoised-standalone-
@@ -11438,7 +11442,7 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
     // and `emitExportedIndexerGetters`, all above the method-body loop), so
     // every member the guard resets is ALREADY neutral at every reachable
     // entry — adopting the guard is pure hardening, identical in shape to
-    // the three already-guarded emitters. `genericSubst_` is one of the six
+    // the three already-guarded emitters. `subst_` is one of the six
     // deliberately-INHERITED members (#2702); the explicit save/restore
     // below stays.
     NestedBodyScope nestedScope(*this);
@@ -11528,8 +11532,8 @@ llvm::Function* Emitter::ensureIndexerGetterFn(const sema::TypeSymbol* cls,
     currentCaughtExc_ = savedCaught;
     unwindScopeDepth_ = savedUD;
     diverged_         = savedDiv;
-    genericSubst_     = std::move(savedGSubst);
-    genericSubstSemaTy_ = std::move(savedGSemaTy);  // fix #6349
+    subst_.unscopedWrite().llvmTypes     = std::move(savedGSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedGSemaTy);  // fix #6349
     if (savedBB) builder_.SetInsertPoint(savedBB, savedBBOffset);
     return fn;
 }
@@ -11665,12 +11669,12 @@ llvm::Function* Emitter::ensureIndexerSetterFn(const sema::TypeSymbol* cls,
     auto* savedCaught   = currentCaughtExc_;
     auto  savedUD       = unwindScopeDepth_;
     auto  savedDiv      = diverged_;
-    auto  savedGSubst   = genericSubst_;
+    auto  savedGSubst   = subst_.llvmTypes();
     // fix #6349: the setter's own install/restore pair; see the getter twin.
-    auto  savedGSemaTy  = genericSubstSemaTy_;
+    auto  savedGSemaTy  = subst_.semaTypes();
     if (setOwnAccessor) {
-        genericSubst_       = std::move(setAccessorSubst);
-        genericSubstSemaTy_ = std::move(setAccessorSema);
+        subst_.unscopedWrite().llvmTypes       = std::move(setAccessorSubst);
+        subst_.unscopedWrite().semaTypes = std::move(setAccessorSema);
     }
     // fix #2748 (§23.4 / §23.2, v0.240): the SETTER twin of the indexer getter
     // just above — the vtable/itable slot for an expression-bodied INDEXER
@@ -11680,7 +11684,7 @@ llvm::Function* Emitter::ensureIndexerSetterFn(const sema::TypeSymbol* cls,
     // cross-function `br` waiting to happen on a state-machine emitter — it is
     // the same module-level pattern, and the same hardening applies. See the
     // sibling comment at `ensureIndexerGetterFn` for the per-channel
-    // inventory. `genericSubst_` stays in the explicit save/restore below;
+    // inventory. `subst_` stays in the explicit save/restore below;
     // `NestedBodyScope` leaves it inherited (#2702).
     NestedBodyScope nestedScope(*this);
 
@@ -11743,8 +11747,8 @@ llvm::Function* Emitter::ensureIndexerSetterFn(const sema::TypeSymbol* cls,
     currentCaughtExc_ = savedCaught;
     unwindScopeDepth_ = savedUD;
     diverged_         = savedDiv;
-    genericSubst_     = std::move(savedGSubst);
-    genericSubstSemaTy_ = std::move(savedGSemaTy);  // fix #6349
+    subst_.unscopedWrite().llvmTypes     = std::move(savedGSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedGSemaTy);  // fix #6349
     if (savedBB) builder_.SetInsertPoint(savedBB, savedBBOffset);
     return fn;
 }
@@ -11841,7 +11845,7 @@ llvm::Value* Emitter::wrapSetterValue(llvm::Value* v, const ast::Expr& target,
     std::vector<Disposal> kept;
     std::vector<llvm::AllocaInst*> ownedWraps;
     v = wrapEnumerableArg(
-        v, types_->substitute(ctx_.exprType(target), genericSubstSemaTy_),
+        v, types_->substitute(ctx_.exprType(target), subst_.semaTypes()),
         owned ? "owned" : "", valueExpr, ownedWraps, minted,
         mayKeep && !owned && !isFreshOwnedClassProducer(valueExpr) ? &kept
                                                                    : nullptr);
@@ -12342,10 +12346,10 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
             std::unordered_map<std::string_view, const sema::TypeRef*> ancSema;
             if (computeAncestorGenericSubst(setRecvTy4973, ps->parent,
                                             ancSubst, ancSema)) {
-                savedGSubstSet = std::move(genericSubst_);
-                savedGSemaSet = std::move(genericSubstSemaTy_);
-                genericSubst_ = std::move(ancSubst);
-                genericSubstSemaTy_ = std::move(ancSema);
+                savedGSubstSet = std::move(subst_.unscopedWrite().llvmTypes);
+                savedGSemaSet = std::move(subst_.unscopedWrite().semaTypes);
+                subst_.unscopedWrite().llvmTypes = std::move(ancSubst);
+                subst_.unscopedWrite().semaTypes = std::move(ancSema);
                 substInstalledSet = true;
             }
         } else if (!setRecvTy4973->genericArgs.empty()) {
@@ -12374,10 +12378,11 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
                     // the wrong type can produce wrong values / mismatched
                     // ICmp, so build the SEMA-side subst too, matching the
                     // getter's #768 mechanism.
-                    savedGSubstSet = std::move(genericSubst_);
-                    savedGSemaSet = std::move(genericSubstSemaTy_);
-                    genericSubst_ = std::move(newSubst);
-                    genericSubstSemaTy_ = std::move(newSema);
+                    savedGSubstSet =
+                        std::move(subst_.unscopedWrite().llvmTypes);
+                    savedGSemaSet = std::move(subst_.unscopedWrite().semaTypes);
+                    subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+                    subst_.unscopedWrite().semaTypes = std::move(newSema);
                     substInstalledSet = true;
                 }
             }
@@ -12460,8 +12465,8 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     // fix #4973 / fix #4983 restore: drop the subst installed at the top
     // of this instance branch before the inline body emission.
     if (substInstalledSet) {
-        genericSubst_ = std::move(savedGSubstSet);
-        genericSubstSemaTy_ = std::move(savedGSemaSet);
+        subst_.unscopedWrite().llvmTypes = std::move(savedGSubstSet);
+        subst_.unscopedWrite().semaTypes = std::move(savedGSemaSet);
     }
     return true;
 }
@@ -19143,8 +19148,8 @@ llvm::Value* Emitter::wrapDictionaryEntryArrayAsIEnumerable(
 // a type that names no open parameter?
 bool Emitter::bindsTypeParamsOf(const sema::TypeSymbol* t) const {
     for (std::string_view name : sema::genericParamNames(t)) {
-        auto it = genericSubstSemaTy_.find(name);
-        if (it == genericSubstSemaTy_.end()) return false;
+        auto it = subst_.semaTypes().find(name);
+        if (it == subst_.semaTypes().end()) return false;
         const sema::TypeRef* arg = it->second;
         // `Guid` and its like have no declaration either, but name a type.
         const bool builtin = arg && arg->kind == sema::TypeRef::Kind::Named &&
@@ -19160,11 +19165,11 @@ llvm::Function* Emitter::instanceMemberFn(const sema::MemberSymbol* member) {
     const sema::TypeSymbol* owner = member->parent;
     const bool instantiated =
         !owner->genericParams.empty() && bindsTypeParamsOf(owner);
-    auto savedSubst = genericSubst_;
-    auto savedSema = genericSubstSemaTy_;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSema = subst_.semaTypes();
     if (!instantiated) {
-        genericSubst_.clear();
-        genericSubstSemaTy_.clear();
+        subst_.unscopedWrite().llvmTypes.clear();
+        subst_.unscopedWrite().semaTypes.clear();
     }
     llvm::Function* fn = nullptr;
     if (auto* ms = dynamic_cast<const sema::MethodSymbol*>(member)) {
@@ -19181,8 +19186,8 @@ llvm::Function* Emitter::instanceMemberFn(const sema::MemberSymbol* member) {
             fn = ensureVirtualStringGetterOwnershipThunk(
                 ps, fn, /*allowNullableResult=*/true);
     }
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSema);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSema);
     return fn;
 }
 
@@ -19235,7 +19240,8 @@ llvm::GlobalVariable* Emitter::itmapWithEnumerator(const sema::TypeSymbol* cls,
         self.kind = sema::TypeRef::Kind::Named;
         self.declaration = const_cast<sema::TypeSymbol*>(cls);
         auto getter = [&](const sema::MemberSymbol* m) -> llvm::Function* {
-            GenericRecvSubstGuard bindings(this, &self, m->parent);
+            TypeSubstitution::Scope bindings(subst_,
+                receiverBindings(&self, m->parent));
             llvm::Function* fn = instanceMemberFn(m);
             return fn && fn->arg_size() == 1 ? fn : nullptr;
         };
@@ -19309,7 +19315,7 @@ std::optional<UserEnumerable> Emitter::userEnumerable(
         for (const sema::Symbol* sym : ctx_.importedSymbols()) implementer(sym);
         if (genericValueImplementer && !otherImplementer) return std::nullopt;
         const sema::TypeRef* element =
-            types_->substitute(declared, genericSubstSemaTy_);
+            types_->substitute(declared, subst_.semaTypes());
         UserEnumerable asked;
         asked.source.ofObject = true;
         // `()` is stored as its placeholder (§4.7), as an iterator's
@@ -19336,16 +19342,17 @@ std::optional<UserEnumerable> Emitter::userEnumerable(
     self.declaration = const_cast<sema::TypeSymbol*>(cls);
     const sema::TypeRef* recv =
         ty && ty->declaration == cls
-            ? types_->substitute(ty, genericSubstSemaTy_)
+            ? types_->substitute(ty, subst_.semaTypes())
             : &self;
-    GenericRecvSubstGuard bindings(this, recv, get->parent);
-    ret = types_->substitute(ret, genericSubstSemaTy_);
+    TypeSubstitution::Scope bindings(subst_,
+                receiverBindings(recv, get->parent));
+    ret = types_->substitute(ret, subst_.semaTypes());
 
     UserEnumerable out;
     // The element: `E` of the interface `IEnumerator<E>`, or the type of
     // `Current` where the declared return is a class.
     auto setElement = [&](const sema::TypeRef* declared) {
-        const sema::TypeRef* t = types_->substitute(declared, genericSubstSemaTy_);
+        const sema::TypeRef* t = types_->substitute(declared, subst_.semaTypes());
         // `()` is stored as its placeholder (§4.7), as an iterator's
         // `Current` returns it.
         out.element.type = unitStorageTy(lowerTypeRef(t));
@@ -19367,7 +19374,8 @@ std::optional<UserEnumerable> Emitter::userEnumerable(
         else
             declared = ctx_.importedMemberType(current);
         if (!declared) return std::nullopt;
-        GenericRecvSubstGuard currentBindings(this, ret, current->parent);
+        TypeSubstitution::Scope currentBindings(subst_,
+                receiverBindings(ret, current->parent));
         setElement(declared);
     }
     if (!out.element.type) return std::nullopt;
@@ -26630,8 +26638,8 @@ llvm::StoreInst* Emitter::inlinedParamBindStore(const llvm::AllocaInst* slot,
 
 unsigned Emitter::accessorSpecTagNow() const {
     if (accessorSpecTag_ == 0) return 0;
-    if (genericSubst_ != accessorSpecSubst_) return 0;
-    if (genericSubstSemaTy_ != accessorSpecSubstSema_) return 0;
+    if (subst_.llvmTypes() != accessorSpecSubst_) return 0;
+    if (subst_.semaTypes() != accessorSpecSubstSema_) return 0;
     return accessorSpecTag_;
 }
 

@@ -10,7 +10,7 @@
 //          nullptr, the bare type-parameter shape) — NOT Primitive String —
 //          and so fell through to emitIsA, which read `bz_string*`'s word 0
 //          (the `char* data` pointer) as a descriptor pointer and walked it
-//          (SIGSEGV, MEASURED). Fix: resolve opTy through genericSubstSemaTy_
+//          (SIGSEGV, MEASURED). Fix: resolve opTy through subst_.semaTypes()
 //          so the static decision arm fires for monomorphized bodies; widen
 //          staticTypeMightHoldBareString so the unmonomorphized template
 //          still gates the descriptor walk through bz_obj_is_string.
@@ -50,7 +50,7 @@
 using bezel::test::runAotOut;
 
 // §12.7 / §17.4 (#4925): `T1<T>(v: T)` with T = string. The static decision
-// arm must resolve opTy through genericSubstSemaTy_ so the bare-type-param
+// arm must resolve opTy through subst_.semaTypes() so the bare-type-param
 // shape is recognized as Primitive String at the monomorphized body site.
 // Pre-fix: SIGSEGV (the emitter walked the bz_string*'s char* data as a
 // descriptor chain).  Expected post-fix: r = 30 (4 + 8 + 16 + 2 — string

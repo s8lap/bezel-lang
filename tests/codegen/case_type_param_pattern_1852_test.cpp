@@ -14,7 +14,7 @@
 //     codegen abort).
 //
 // Fix (src/codegen): patternMatches resolves a bare type-parameter pattern
-// through the active monomorphization substitution (`genericSubstSemaTy_`) and
+// through the active monomorphization substitution (`subst_.semaTypes()`) and
 // emits the concrete type-test via the shared `emitTypeParamPatternTest` helper.
 // Two blockers the FIRST attempt hit, fixed here:
 //   BLOCKER 1 (crash): a value-builtin substitution (DateTime/Guid/…) entered

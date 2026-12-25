@@ -49,7 +49,7 @@
 // catch-arm pair, the narrow per-call channels, and #2694's return-contract
 // pair), so the invariant holds by construction instead of depending on each
 // new field being remembered at three separate call sites. Members that are
-// CORRECT to inherit (`genericSubst_`, `genericSubstSemaTy_`,
+// CORRECT to inherit (`subst_.llvmTypes()`, `subst_.semaTypes()`,
 // `currentEnumMethod_`, `currentSpecMethodSymbol_`, the template-body flags)
 // are listed explicitly on the guard with the reason each is left alone.
 //
@@ -244,7 +244,7 @@ BEZEL_TEST(codegen_nested_body_scope_2702,
 
 // (5) OVER-CORRECTION CONTROL — the guard must NOT reset what it inherits
 // correctly. A block-bodied getter on a GENERIC class resolves its own return
-// type through `genericSubst_`/`genericSubstSemaTy_`, which the guard
+// type through `subst_`, which the guard
 // deliberately leaves alone (the getter's SIGNATURE is built under the caller's
 // substitution before the guard runs, so clearing the map would lower the body
 // against a different substitution than its signature). If a future edit adds

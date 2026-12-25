@@ -7,12 +7,12 @@
 // return Counter<int>.n + Counter<string>.n` returned 4 instead of 42, because
 // both qualified accesses resolved to the SAME template-level global
 // (`bz$Counter$n`).  The per-instantiation path in staticFieldGlobal() was
-// guarded by `!genericSubst_.empty()`, which is only true when the access
+// guarded by `!subst_.llvmTypes().empty()`, which is only true when the access
 // happens INSIDE a monomorphized generic method body.  Direct external access
-// from a non-generic method (e.g. static Main) never set genericSubst_, so it
+// from a non-generic method (e.g. static Main) never set subst_, so it
 // fell through to the shared global.
 //
-// The fix: when genericSubst_ is empty, staticFieldGlobal() inspects the
+// The fix: when subst_ is empty, staticFieldGlobal() inspects the
 // expression itself — for a `Counter<int>.n` MemberAccessExpr the target
 // IdentifierExpr carries a sema-resolved Named TypeRef with genericArgs.
 // Those args are extracted and used to build the per-instantiation key and
@@ -24,7 +24,7 @@
 //   §14.1  — generic classes are monomorphized per type argument.
 //
 // Related:
-//   #536 — per-instantiation static state via method calls (genericSubst_ path).
+//   #536 — per-instantiation static state via method calls (subst_ path).
 //   #684 — per-instantiation static state for IMPORTED generics.
 //   #696 — sema diagnostic for bare unqualified generic static access outside class.
 
@@ -188,8 +188,8 @@ BEZEL_TEST(codegen_generic_static_local_direct_697,
 // ── Mix: direct external write then method-body read (both paths agree) ───────
 
 // §22.12 / #697: write Counter<int>.n := 5 directly from Main (path B, no
-// genericSubst_), then read it back via a static method body (path A, via
-// genericSubst_) — both must see the same per-instantiation global.
+// subst_), then read it back via a static method body (path A, via
+// subst_) — both must see the same per-instantiation global.
 BEZEL_TEST(codegen_generic_static_local_direct_697,
            external_write_then_method_read_same_global_spec_22_12) {
     BEZEL_EXPECT_EQ(run(
@@ -210,7 +210,7 @@ BEZEL_TEST(codegen_generic_static_local_direct_697,
 // ── #684 regression guard: imported-generic statics still work ───────────────
 
 // §22.12 / #684 regression guard: the fix must not disturb the imported-generic
-// per-instantiation path (path (A) guard, genericSubst_ non-empty).  A local
+// per-instantiation path (path (A) guard, subst_ non-empty).  A local
 // generic class whose statics are accessed only via methods (the #536 shape)
 // must continue to work correctly.
 BEZEL_TEST(codegen_generic_static_local_direct_697,

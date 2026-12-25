@@ -244,7 +244,7 @@ const char* kNestedHashConsistency =
 // `recordToStringHelperFns_`/`recordEqualityHelperFns_`/
 // `recordHashCodeHelperFns_` on a bare `TypeSymbol*` and re-deriving the
 // struct type in-function via `recordStruct(rec)` under whatever ambient
-// `genericSubst_` happens to be active, instead of trusting the
+// `subst_` happens to be active, instead of trusting the
 // caller-supplied concrete `recTy` — and rebuilding `bezelc` from that
 // reconstruction makes this EXACT program SEGFAULT (measured on this box:
 // exit 139; restored to the real fix and rebuilt afterward, confirmed via
@@ -255,7 +255,7 @@ const char* kNestedHashConsistency =
 // NOT affected by the pre-existing, out-of-scope #4251 gap (a DIFFERENT
 // bug: a nested generic-record field over a REFERENCE type like `string`
 // loses content-equality/hash because `recordMemberTypeResolved` returns
-// an unresolved bare `T` with no active `RecordSubstGuard` at the
+// an unresolved bare `T` with no active `recordBindings` scope at the
 // nested-recursion call sites). This control uses `int`, a value type
 // whose raw bits directly encode the value — #4251's own issue text notes
 // this is why that gap does not manifest for non-reference fields, and the

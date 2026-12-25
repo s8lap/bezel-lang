@@ -26,7 +26,7 @@
 //
 // #2433 (a sibling attempt at the *type-parameter* category, NOT this
 // issue's categories) was retracted after it preempted #590's deliberate
-// codegen-deferred (`genericSubstSemaTy_`) by-name member resolution for a
+// codegen-deferred (`subst_.semaTypes()`) by-name member resolution for a
 // genuinely-declared generic type parameter. That hazard does not apply
 // here: `IEnumerator<T>`/`IAsyncEnumerator<T>`/`DictionaryEntry<K, V>`/
 // `DrainedEntry<K, V>` are fixed builtin synthetic types, never declared

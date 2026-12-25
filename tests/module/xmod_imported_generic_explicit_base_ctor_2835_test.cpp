@@ -20,7 +20,7 @@
 // source text into the artifact, the importer re-parses it into a fresh
 // SemaContext, attaches the `ast::ConstructorDecl` to the imported
 // ConstructorSymbol, and `inlineCtorBody` (LlvmBackend_Setup.cpp ~11290)
-// lowers the body under the per-instantiation `genericSubst_` so its field
+// lowers the body under the per-instantiation `subst_` so its field
 // stores land at the substitution's offsets (T → %record.Pt) and not at
 // the placeholder's (T → i32). The `dynamic_cast<ast::ConstructorDecl*>
 // (target->decl)` gate the inline path requires is satisfied by the

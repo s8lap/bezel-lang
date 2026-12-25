@@ -33,19 +33,20 @@
 //   2. `ensureExprGetterThunk` IS reachable from ordinary expression lowering
 //      (seven caller chains enumerated in the issue; the load-bearing ones are
 //      `emitFunctionBody`, `buildSpecializedMethodFn`, `emitInlineGenericMethod`
-//      — exactly the contexts where `genericSubst_` is non-empty). The same
-//      field-by-field hazard the guard exists to neutralise is therefore live
-//      here. No repro was constructed, but the path is reachable and the
+//      — exactly the contexts where `subst_.llvmTypes()` is non-empty). The
+//      same field-by-field hazard the guard exists to neutralise is therefore
+//      live here. No repro was constructed, but the path is reachable and the
 //      guard's premises hold.
 //
-// THE HAZARD FOR #3 SPECIFICALLY. The thunk originally CLEARED `genericSubst_`
-// (`diverged_ = false; genericSubst_.clear();`), the odd-one-out of the six
-// lazy emitters. The thunk's signature `retTy` is passed IN by the caller,
-// computed under the caller's substitution, which is exactly the argument
+// THE HAZARD FOR #3 SPECIFICALLY. The thunk originally CLEARED
+// `subst_.llvmTypes()` (`diverged_ = false; subst_.llvmTypes().clear();`), the
+// odd-one-out of the six lazy emitters. The thunk's signature `retTy` is passed
+// IN by the caller, computed under the caller's substitution, which is exactly
+// the argument
 // #2702 used to justify NOT clearing. Adopting the guard as-is would have left
-// `genericSubst_` cleared while `genericSubstSemaTy_` was inherited —
+// `subst_.llvmTypes()` cleared while `subst_.semaTypes()` was inherited —
 // desynced in the OPPOSITE direction from the desync #2702 fixed. The
-// explicit clear is removed; `genericSubst_` is now inherited like every
+// explicit clear is removed; `subst_.llvmTypes()` is now inherited like every
 // other per-body emitter, and the save/restore stays (consistent with the
 // other five).
 //
@@ -55,7 +56,7 @@
 // `async_chained_return_nested_body_2731_test.cpp` (8 cases) and
 // `requires_prologue_nested_body_2731_test.cpp` (6 cases); the smoke tests
 // here exist to prove that adding the guard to the three NEW emitters did
-// not silently break the inherited `genericSubst_` plumbing on the three
+// not silently break the inherited `subst_.llvmTypes()` plumbing on the three
 // ALREADY-guarded ones (a guard-widening error would be loudest there).
 //
 // The tests run on the PLAIN oracle (`runAot`) and on `runAotChecked`
@@ -205,7 +206,7 @@ BEZEL_TEST(codegen_unguarded_lazy_emitters_2748,
 // `IEnumerable<T>`-implementing class's `Current` accessor is an `=>`
 // expression. This is the REACHABLE one of the three unguarded lazy emitters
 // (seven caller chains enumerated in the issue). The original code cleared
-// `genericSubst_`; the new code inherits it (per #2702), so this test
+// `subst_`; the new code inherits it (per #2702), so this test
 // confirms the thunk still produces the right value after both changes.
 // ────────────────────────────────────────────────────────────────────────────
 
@@ -309,15 +310,15 @@ BEZEL_TEST(codegen_unguarded_lazy_emitters_2748,
 // defect-pinning tests live in `async_chained_return_nested_body_2731_test.cpp`
 // and `requires_prologue_nested_body_2731_test.cpp`; these are smoke tests
 // that the guard-adoption on the three NEW emitters did not silently break
-// the inherited `genericSubst_` plumbing on the three ALREADY-guarded ones.
+// the inherited `subst_` plumbing on the three ALREADY-guarded ones.
 // A guard-widening error — e.g. clearing a member the guard inherits —
 // would surface here as a wrong value or a build failure.
 // ────────────────────────────────────────────────────────────────────────────
 
 // (4) `ensurePropertyBlockGetter` — §23.3 `get => do ... end`. A
 // block-bodied property whose body touches a member that requires the
-// caller's `genericSubst_` (here the receiver's `Foo` is a non-generic
-// class so `genericSubst_` is empty by construction, which is the safe
+// caller's `subst_` (here the receiver's `Foo` is a non-generic
+// class so `subst_` is empty by construction, which is the safe
 // direction).
 static const std::string kPropertyBlockGetter =
     "module M; "
@@ -347,7 +348,7 @@ BEZEL_TEST(codegen_unguarded_lazy_emitters_2748,
 }
 
 // (5) `ensureIndexerBlockGetter` — §23.4 `property [i: int]: T get => do ... end`.
-// A block-bodied indexer getter. Same no-`genericSubst_` invariant.
+// A block-bodied indexer getter. Same no-`subst_` invariant.
 static const std::string kIndexerBlockGetter =
     "module M; "
     "class B "

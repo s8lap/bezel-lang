@@ -10,8 +10,8 @@
 // happens to be NAMED is wrong code.
 //
 // MECHANISM. `lowerValueSemMethodOn`'s record arm installs a
-// `RecordSubstGuard` — which REPLACES the substitution with the record's own
-// param→arg map (`T` → `int`) — and only then resolved and lowered the
+// `recordBindings` scope — which REPLACES the substitution with the record's
+// own param→arg map (`T` → `int`) — and only then resolved and lowered the
 // ARGUMENT. The argument's type is the CALLEE's `T` (bound to `Pair<int>`),
 // so it was read as the record's `T` = `int`; `equalsArgSettlesFalse` then
 // answered a static `False` (an int is never a Pair). The fix resolves and

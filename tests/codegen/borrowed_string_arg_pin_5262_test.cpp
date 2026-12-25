@@ -417,7 +417,7 @@ BEZEL_TEST(borrowed_string_arg_pin_5262,
 // SHAPE 5 — the INLINE constructor (fix-forward #5262-ff, row 1 of 3)
 //
 // #5262's pin sat ONLY in lowerNew's `!needsInlineForLayout` arm. But
-// `needsInlineForLayout = !genericSubst_.empty()`, so a GENERIC class with
+// `needsInlineForLayout = !subst_.llvmTypes().empty()`, so a GENERIC class with
 // an ACTIVE substitution routes its constructor body to `inlineCtorBody` —
 // in the CALLER's frame, with no call edge. The hazard is identical (the
 // inlined body still stores over the aliased field twice, and the borrowed

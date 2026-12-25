@@ -21,14 +21,14 @@
 //
 // WHY the vtable was missing: `Emitter::emitInstanceInit`
 // (src/codegen/LlvmBackend_Setup.cpp) installs the vtable of an IMPORTED generic
-// class only when a type substitution is active (`!genericSubst_.empty()`), and
-// `buildImportedGenericVtable` returns null without one. An OPEN type parameter
-// installs no substitution (the `#732` all-unbound rule in `lowerNew`,
-// src/codegen/LlvmBackend_Exprs2.cpp), so the imported-generic arm was skipped,
-// `specializedVtableFor` found no vtable for another module's type, and the
-// object was left with a NULL vtable. The SAME-MODULE twin of that body
-// installs the class's own shared `vt$<T>`, which is why the single-module
-// program ran.
+// class only when a type substitution is active
+// (`!subst_.llvmTypes().empty()`), and `buildImportedGenericVtable` returns
+// null without one. An OPEN type parameter installs no substitution (the `#732`
+// all-unbound rule in `lowerNew`, src/codegen/LlvmBackend_Exprs2.cpp), so the
+// imported-generic arm was skipped, `specializedVtableFor` found no vtable for
+// another module's type, and the object was left with a NULL vtable. The
+// SAME-MODULE twin of that body installs the class's own shared `vt$<T>`, which
+// is why the single-module program ran.
 //
 // The consumer (`App`) reaches the exporter's placeholder-compiled template
 // (`bz$Mid.G.1$SetV`): the importer does not reconstruct a generic class's

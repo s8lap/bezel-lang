@@ -35,7 +35,7 @@
 // before this fix (the constraint check itself blocked them) newly
 // reachable:
 //   - `.Equals(...)` / `.GetHashCode()` on a bare-T choice receiver: SAFE —
-//     #1091's existing genericSubstSemaTy_ redirect
+//     #1091's existing subst_.semaTypes() redirect
 //     (`tryLowerValueSemanticsCall`) already explicitly includes Choice in
 //     `concreteValSem` and dispatches through `lowerValueSemMethodOn` /
 //     `emitChoiceEquality` / `emitChoiceHashCode`, which were already

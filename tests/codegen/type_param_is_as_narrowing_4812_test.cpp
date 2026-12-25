@@ -26,7 +26,7 @@
 //      so the narrowed read publishes the tested type and #4768's arm never
 //      sees the unnarrowed `T` for it.
 //   2. codegen: the SPECIALIZED (monomorphized) body already resolves a bare
-//      type-parameter operand through `genericSubstSemaTy_`
+//      type-parameter operand through `subst_.semaTypes()`
 //      (LlvmBackend_Layout.cpp, widen #4925's `opTyResolved`) reused here for
 //      the non-pointer concrete-value-operand branch — this is what makes the
 //      runtime `is`/`as` test and the narrowed read correct once

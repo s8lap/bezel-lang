@@ -251,7 +251,7 @@ const char* kGenLib2884 =
 // T1 — the READ half, which the issue could only INFER (the setter's link
 // error aborts the build first). Reproduced: it is the same hard link error.
 // Post-#2893 the read lowers through the re-parsed PropertyDecl with
-// `genericSubst_` active, evaluates `_s + 100` at the imported
+// `subst_` active, evaluates `_s + 100` at the imported
 // instantiation's layout, and returns 100.
 // ===========================================================================
 BEZEL_TEST(xmod_generic_property_2884, computed_property_read_works) {

@@ -531,6 +531,7 @@ add_library(bezel_core STATIC
     src/codegen/SymbolQueries.cpp
     src/codegen/TypeIdentity.cpp
     src/codegen/TypeInstantiator.cpp
+    src/codegen/TypeSubstitution.cpp
     src/codegen/WitnessResolver.cpp
     src/codegen/LlvmBackend_Setup.cpp
     src/codegen/LlvmBackend_EscapeAnalysis.cpp

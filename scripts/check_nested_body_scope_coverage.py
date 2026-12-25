@@ -177,7 +177,7 @@ CANONICAL_FIELDS = [
     'pendingOwnedParams_',
     'pendingArgsDisposal_',
     # deliberately inherited (#2702 "DELIBERATELY INHERITED")
-    'genericSubstSemaTy_',
+    'savedSemaTypes_',
 ]
 # The macro is checked separately - its presence in the preamble implies
 # all frame members are saved (it expands to a member list, not a sentinel
@@ -754,7 +754,7 @@ Emitter::NestedBodyScope::NestedBodyScope(Emitter& e)
       asyncBorrowedReturn_(e.asyncBorrowedReturn_),
       pendingOwnedParams_(e.pendingOwnedParams_),
       pendingArgsDisposal_(e.pendingArgsDisposal_),
-      genericSubstSemaTy_(e.genericSubstSemaTy_) {
+      savedSemaTypes_(e.subst_.semaTypes()) {
     e.currentReturnTypeNode_ = nullptr;
 }
 ''', 0, 0),

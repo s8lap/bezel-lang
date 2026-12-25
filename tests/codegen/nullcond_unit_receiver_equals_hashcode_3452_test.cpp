@@ -301,7 +301,7 @@ BEZEL_TEST(codegen_nullcond_unit_receiver_equals_hashcode_3452,
 // choice/record/enum arms, all three) routes `Foo<int>(s, 7)` to
 // `equalsArgSettlesFalse` directly and emits `False` per §8.3/§8.6 —
 // matching T5b. The dead abstract-template pass is unaffected (its
-// `genericSubstSemaTy_` is empty, so `resolveTypeParamRef` returns the bare-
+// `subst_.semaTypes()` is empty, so `resolveTypeParamRef` returns the bare-
 // unresolved ref unchanged). What this row now proves is: a generic method
 // whose type parameter resolves to a known-settles-False argument compiles,
 // runs, and PRINTS `False` (rc=0) — strictly better than the prior

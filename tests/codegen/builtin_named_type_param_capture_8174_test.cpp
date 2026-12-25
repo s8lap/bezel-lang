@@ -6,11 +6,11 @@
 // `h.G` where `Holder.G` is declared `Guid` (the built-in, in a declaration
 // where no type parameter is in scope) was lowered through Box's active
 // substitution `Guid -> int` BY NAME: `lowerTypeRef`, and every receiver /
-// argument / element site that asked `genericSubst_` or `genericSubstSemaTy_`
-// for the TypeRef's head name, retyped the 16-byte `%bz.guid` as a 4-byte
-// `int`. The program compiled and printed `1` (the issue's repro) where the
-// `class Box<T>` twin prints `36`; an element or key read crashed; at
-// `Box<string>` the IR did not verify.
+// argument / element site that asked `subst_.llvmTypes()` or
+// `subst_.semaTypes()` for the TypeRef's head name, retyped the 16-byte
+// `%bz.guid` as a 4-byte `int`. The program compiled and printed `1` (the
+// issue's repro) where the `class Box<T>` twin prints `36`; an element or key
+// read crashed; at `Box<string>` the IR did not verify.
 //
 // THE SPEC. §14.1 *Type-parameter names* (v0.355): "Type parameters of
 // declarations that do not nest share no scope". §2.7 rule 1: "A type

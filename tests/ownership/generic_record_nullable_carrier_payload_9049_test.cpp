@@ -12,7 +12,7 @@
 //
 // WHAT WAS BROKEN. `Emitter::nullableValueStructTy` (src/codegen/
 // LlvmBackend_Layout.cpp) re-derived the payload struct ITSELF through
-// `RecordSubstGuard`, which ALWAYS specialises a generic record/choice — while
+// `recordBindings`, which ALWAYS specialises a generic record/choice — while
 // the VALUE of the same type was lowered through `lowerTypeRef`, which keeps
 // the ERASED struct when every type argument is still unbound. In the
 // UNSPECIALIZED template body of `class Cache<V>` the two disagreed: the

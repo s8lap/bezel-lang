@@ -8,7 +8,7 @@
 // THE DEFECT. `Emitter::lowerTypeTest` resolves the target's descriptor with
 // `boxDescriptorFor(rt)` first, then `perInstDescriptorForTarget(rt)`. Neither
 // path recognized a bare type-parameter placeholder as a place to substitute
-// through `genericSubstSemaTy_` before re-asking. `boxDescriptorFor` only
+// through `subst_.semaTypes()` before re-asking. `boxDescriptorFor` only
 // handles Named-with-declaration / Primitive / InlineArray / Unit / Range —
 // a bare parameter Name is none of those. `perInstDescriptorForTarget` returns
 // early on `!rt->declaration`. The result was a `nullptr` descriptor, which

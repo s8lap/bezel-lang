@@ -12,11 +12,11 @@
 //   (1) read the field at the WRONG struct offset (i32 slot vs ptr slot), and
 //   (2) returned a truncated 32-bit integer instead of the full 64-bit pointer.
 // The caller typed the return as `ptr` (methodFnType used the active concrete
-// genericSubst_), so the truncated i32 was widened into garbage — SIGSEGV on
+// subst_), so the truncated i32 was widened into garbage — SIGSEGV on
 // any vtable access through the returned value.
 //
 // Fix (specializedVtableFor): a second trigger condition (b) was added.  When
-// any interface method's concrete function type (under genericSubst_) differs
+// any interface method's concrete function type (under subst_) differs
 // from the template function's type, per-instantiation itables are built
 // (replacing only the slots that differ) and a new itmap/vtable clone is
 // installed into the object.  Condition (a) (owned T field → specialized

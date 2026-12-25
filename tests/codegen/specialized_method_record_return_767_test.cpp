@@ -3,7 +3,7 @@
 //
 // For `Make<T>(): T where T: new()` called as `Make<R>` (R a record), the
 // specialized function's return type was computed as lowerTypeRef(T), which
-// yielded the cached UNSPECIALIZED record struct from genericSubst_ — while the
+// yielded the cached UNSPECIALIZED record struct from subst_ — while the
 // body's `new T()` produced the per-instantiation SPECIALIZED struct. The
 // mismatch failed IR verification ("Function return type does not match operand
 // type of return inst"). The fix re-derives the return type via recordStruct

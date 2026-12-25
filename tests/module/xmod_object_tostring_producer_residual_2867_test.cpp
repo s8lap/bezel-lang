@@ -10,7 +10,7 @@
 // cross-module one leaking, because an imported spelling resolves to a
 // different TypeRef shape than the local one. Both of #2867's arms are keyed on
 // the SAME predicates `lowerObjectToString`'s call site uses
-// (`isBuiltinExceptionTypeRef`, and the `genericSubstSemaTy_` Class/Interface
+// (`isBuiltinExceptionTypeRef`, and the `subst_.semaTypes()` Class/Interface
 // test), so producer-recognition and lowering cannot diverge across the module
 // boundary by construction — but "by construction" is an inference, and #2846's
 // history is why this file measures it instead.

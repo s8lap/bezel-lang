@@ -8,7 +8,7 @@
 //    `builder_.CreateCall(it->second, args)`), so a `new K()` inside the
 //    constructor body is a RUNTIME call — the recursion is the PROGRAM's, not
 //    the compiler's;
-//  * a GENERIC class: `needsInlineForLayout = !genericSubst_.empty()`
+//  * a GENERIC class: `needsInlineForLayout = !subst_.llvmTypes().empty()`
 //    (LlvmBackend_Exprs2.cpp) routes the body to `inlineCtorBody` — the
 //    constructor body is INLINED into the caller's frame so the T-typed field
 //    stores use the concrete layout (issue #585's ABI reason).

@@ -835,11 +835,11 @@ BEZEL_TEST(aot_cache_key, link_cache_is_reached_and_preserves_behaviour) {
 // those maps' iteration (precedent: accessorSpecTagFor), plus fixed a latent
 // order-dependence in the buildSpecializedMethodFn cache key that the name-sort
 // exposed (a hasUnresolved check on the LLVM i32 type misclassified a genuine
-// `int` arg as a placeholder fallback, desyncing genericSubst_ from
-// genericSubstSemaTy_ and corrupting the specialization cache into an empty-idKey
-// collision — the #2192 transitive-generic break). With both fixes the compiler
-// is deterministic across processes/forks and the byte-equality pin is restored.
-// // per #1608 / #3020
+// `int` arg as a placeholder fallback, desyncing subst_.llvmTypes() from
+// subst_.semaTypes() and corrupting the specialization cache into an
+// empty-idKey collision — the #2192 transitive-generic break). With both fixes
+// the compiler is deterministic across processes/forks and the byte-equality
+// pin is restored. // per #1608 / #3020
 BEZEL_TEST(aot_cache_key, split_build_matches_the_combined_build_byte_for_byte) {
     const std::string dir = bezel::test::aot_detail::makeWorkDir();
     BEZEL_EXPECT_TRUE(!dir.empty());

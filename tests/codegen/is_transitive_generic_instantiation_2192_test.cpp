@@ -11,7 +11,7 @@
 //   new B<(int)->int>()   // or new B<int>()
 // the receiver `a`'s type is `A<U>`, so its type argument is the still-open `U`.
 // The callee substitution the method call installs was composing the LLVM side
-// (lowerTypeRef reads genericSubst_, the outer map) but NOT the SEMA side
+// (lowerTypeRef reads subst_.llvmTypes(), the outer map) but NOT the SEMA side
 // (newSema — which drives perInstDescriptorForTarget / the #2012
 // rejectCollapsedTypeTestTarget guard), leaving the callee env `T -> U` instead
 // of the fully-monomorphized `T -> (int)->int` / `T -> int`. Every `A<U>` then
@@ -31,7 +31,7 @@
 //
 // The FIX (LlvmBackend_Calls2.cpp, the method-call substitution setup) composes
 // the SEMA argument through the active outer substitution
-// (TypeInstantiator::substitute over genericSubstSemaTy_) so the callee's
+// (TypeInstantiator::substitute over subst_.semaTypes()) so the callee's
 // descriptor env is the fully-monomorphized argument. Then:
 //   * the false-FALSE direction becomes the PRECISE per-instantiation answer
 //     (#1843/#1939): a reified `Wrap<int>` matches `is Wrap<T=int>` and a sibling

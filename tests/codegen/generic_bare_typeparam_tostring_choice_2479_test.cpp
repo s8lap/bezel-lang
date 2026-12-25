@@ -13,7 +13,7 @@
 //      and enums already use.
 //   2. A bare-T generic call under `where T: value` (this issue's own
 //      literal scope) — the SAME dispatcher, reached through the
-//      genericSubstSemaTy_ redirect that already exists for Record/Enum.
+//      subst_.semaTypes() redirect that already exists for Record/Enum.
 //   3. A choice-typed interpolation hole (`$"{c}"`) — interpolation
 //      (LlvmBackend_Exprs.cpp) has its OWN hand-rolled ToString dispatch,
 //      entirely separate from `lowerValueSemMethodOn`, and had no Choice

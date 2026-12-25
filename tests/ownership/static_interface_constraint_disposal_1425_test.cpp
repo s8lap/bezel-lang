@@ -19,7 +19,7 @@
 // GENERIC, unsubstituted `T` (sema type-checks the generic body ONCE, never
 // per instantiation) — `declaration == nullptr` — so the check read false
 // even while `buildSpecializedMethodFn` is compiling a genuine CLASS
-// instantiation (`Sum$Meters`) with `genericSubstSemaTy_["T"] == Meters`
+// instantiation (`Sum$Meters`) with `subst_.semaTypes()["T"] == Meters`
 // ACTIVE. `total`'s LocalDecl was therefore never recognized as "a definitely-
 // owned plain class/interface local", so
 // `Emitter::disposeDisplacedOwnedClassLocal` (keyed on that SAME

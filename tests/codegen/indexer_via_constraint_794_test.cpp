@@ -5,7 +5,7 @@
 // parameter, so `lowerIndexerGet`/`Set` never reached the concrete indexer.
 //
 // The fix resolves the type parameter through the active monomorphization
-// (`genericSubstSemaTy_`) to its concrete class/record declaration — mirroring
+// (`subst_.semaTypes()`) to its concrete class/record declaration — mirroring
 // the method-call constraint devirtualization (§14.2). It also fixed a latent
 // bug in the expression-bodied indexer inline path: the index ARGUMENT was
 // lowered after the caller's locals/params were cleared, so an index that

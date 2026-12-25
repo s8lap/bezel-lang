@@ -11,7 +11,7 @@
 // two arms: an explicit constructor is either CALLED (`builder_.CreateCall`)
 // or INLINED into the allocating frame (`inlineCtorBody`). The call arm emits
 // `emitInvariantCheck`; the inline arm did not. The arm is chosen by
-// `needsInlineForLayout = !genericSubst_.empty()` — so EVERY constructed
+// `needsInlineForLayout = !subst_.llvmTypes().empty()` — so EVERY constructed
 // generic took the inline arm and §22.16's construction-exit row was silently
 // absent for every generic construction, whatever its arity and however
 // public its constructor.

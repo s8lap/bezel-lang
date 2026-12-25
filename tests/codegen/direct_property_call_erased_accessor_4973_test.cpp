@@ -7,9 +7,9 @@
 // a non-generic receiver `e: E: B<string>` named the function as the ERASED
 // template `bz$prop$<name>$get` (signature `i32(ptr)`), because
 // `ensurePropertyBlockGetter` builds the name+signature from
-// `lowerType(pd->type.get())` and — when no `genericSubst_` is active — `T`
-// falls back to `i32()`. The receiver is a ptr to the COMPOSED layout (8 bytes
-// for string), but the call type-mismatched it. The setter twin
+// `lowerType(pd->type.get())` and — when no `subst_.llvmTypes()` is active —
+// `T` falls back to `i32()`. The receiver is a ptr to the COMPOSED layout (8
+// bytes for string), but the call type-mismatched it. The setter twin
 // (`lowerPropertySetValue` in LlvmBackend_Assign.cpp) had the parallel defect:
 // the inlined setter body lowered `_v := value` against the erased B<T> struct
 // (T=i32) while `value` was bound to a ptr slot, so the write succeeded via the
@@ -31,7 +31,7 @@
 // ~5989: when the receiver is a non-generic class whose declared class is not
 // the property's declaring class, and the declaring class has `genericParams`,
 // `computeAncestorGenericSubst` walks the base chain and installs the resulting
-// substitution into `genericSubst_` / `genericSubstSemaTy_` BEFORE
+// substitution into `subst_` BEFORE
 // `ensurePropertyBlockGetter` runs. Save+restore keeps the subst from leaking
 // into the enclosing expression. The SETTER twin at LlvmBackend_Assign.cpp:6859
 // has the parallel install-subst-before-inline fix; the INDEXER twin at

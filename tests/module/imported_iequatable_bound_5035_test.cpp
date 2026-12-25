@@ -25,7 +25,7 @@
 // The placeholder body's `a.Equals(b)` / `a.CompareTo(b)` call lowers through
 // a fast path that requires the receiver/argument's SEMA type to already be
 // resolved to a concrete `Primitive` (the `#730` substitution, gated on a
-// non-empty `genericSubstSemaTy_` map). That map is populated ONLY for a
+// non-empty `subst_.semaTypes()` map). That map is populated ONLY for a
 // per-call-site monomorphization — which never happens for the placeholder,
 // compiled once, generically, for cross-module linkage. So the substitution
 // never fires, the receiver stays an unresolved bare `T`, the fast path is
@@ -47,7 +47,7 @@
 // ── THE FIX ──────────────────────────────────────────────────────────────
 //
 // `LlvmBackend_Exprs.cpp`, `genericParamSoundAtI32ForPlaceholder`: when no
-// `genericSubstSemaTy_` substitution resolves a bare type parameter of the
+// `subst_.semaTypes()` substitution resolves a bare type parameter of the
 // method CURRENTLY being compiled, and every "type" constraint on that
 // parameter is a synthesized builtin interface (no `new()`, no user-type
 // bound — fix-forward 4's own "sound at i32" set), treat it as `int`

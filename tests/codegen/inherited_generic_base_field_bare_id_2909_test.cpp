@@ -22,12 +22,12 @@
 // `computeAncestorGenericSubst` to derive the inherited class's params.
 //
 // THE ROOT CAUSE. In the SHARED TEMPLATE body of the generic enclosing class
-// (e.g. `Coll<U>`), `genericSubstSemaTy_` is empty — U has no concrete
+// (e.g. `Coll<U>`), `subst_.semaTypes()` is empty — U has no concrete
 // binding yet, the template body is dead code that only has to verify. The
 // `computeAncestorGenericSubst` seed step (LlvmBackend_Calls2.cpp ~8933,
 // added by #2889 for the monomorphized-body case) bails with `return false`
 // the moment ANY of the enclosing class's params is missing from
-// `genericSubstSemaTy_`. For `class Coll<U> : Base<string>` U is missing —
+// `subst_.semaTypes()`. For `class Coll<U> : Base<string>` U is missing —
 // but the base clause `Base<string>` does NOT reference U (it is fully
 // concrete), so the walk could have proceeded: the chain goes Coll → Base,
 // the base ref's arg is the concrete `string`, and `curArgs[T]` becomes

@@ -15,7 +15,7 @@
 // THE DEFECT (the PRODUCER half of §23.4 generic-indexer dispatch).
 // `ensureIndexerGetterFn` / `ensureIndexerSetterFn` (LlvmBackend_Assign.cpp) are
 // the emitters that build the function going INTO the vtable slot. They saved
-// and restored `genericSubst_` around the body but never INSTALLED one, so
+// and restored `subst_` around the body but never INSTALLED one, so
 // `lowerExpr` on an accessor body that reads an inherited `T`-typed field GEP'd
 // `%class.B` — the erased struct — and loaded the i32 erasure placeholder,
 // while the accessor is declared with the CONCRETE substituted element.

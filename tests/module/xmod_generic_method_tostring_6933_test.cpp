@@ -11,7 +11,7 @@
 //
 // `x.ToString()` on a bare `T` receiver inside that template had no
 // lowering: both ToString redirects need an active substitution
-// (`genericSubstSemaTy_`), and the erased template has none. The call fell
+// (`subst_.semaTypes()`), and the erased template has none. The call fell
 // through to the end of the dispatch chain, reported the FALSE
 // "internal: codegen cannot dispatch member 'ToString' on receiver of type
 // 'T'" line (§8.1 declares the member on every `T`; the compiler had no

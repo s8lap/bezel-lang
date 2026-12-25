@@ -7,7 +7,7 @@
 // IR, so `Maker<A>.Run` and `Maker<B>.Run` produced the SAME key `[ptr]`. The
 // second instantiation hit the cache and REUSED the first's specialized
 // function. Once a specialized body contained a CONCRETE-CLASS-SPECIFIC
-// disposer call (`using var a := new T()`, resolved via genericSubstSemaTy_),
+// disposer call (`using var a := new T()`, resolved via subst_.semaTypes()),
 // `Maker<B>.Run` would run `A`'s disposer on a `B` object — A's destructor body
 // executes, B's never runs, and A's field layout is used to dispose B's block
 // (a latent UAF / wrong-free when the layouts differ).

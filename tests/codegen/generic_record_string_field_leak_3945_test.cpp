@@ -17,8 +17,8 @@
 // no active generic substitution to consult even after swapping to
 // `recordMemberTypeResolved`. The fix widens `recordHasStringFields` and
 // `emitRecordStringFieldReleases_impl` to take the record's own
-// per-instantiation TypeRef and install a `RecordSubstGuard` for it (a no-op
-// for a non-generic TypeRef) — every existing call site already held that
+// per-instantiation TypeRef and install a `recordBindings` scope for it (a
+// no-op for a non-generic TypeRef) — every existing call site already held that
 // TypeRef, it was simply being discarded (`->declaration`) before reaching
 // these functions.
 //
@@ -125,7 +125,7 @@ BEZEL_TEST(generic_record_string_field_leak_3945, mixed_bare_and_concrete_string
 
 // §14.1 / §9.7 / §9.1 struct-layout correctness canary. `recordHasStringFields`
 // / `emitRecordStringFieldReleases_impl` now call `recordStruct(ts)` UNDER the
-// installed `RecordSubstGuard` — necessary, not decorative: `recordStruct`
+// installed `recordBindings` — necessary, not decorative: `recordStruct`
 // itself branches on the ACTIVE substitution to decide between the record's
 // unspecialized (generic-placeholder, `i32`-typed `T`) struct and its
 // specialized (concrete-typed `T`) struct (LlvmBackend_Layout.cpp). Without
@@ -138,7 +138,7 @@ BEZEL_TEST(generic_record_string_field_leak_3945, mixed_bare_and_concrete_string
 // (string, needs 8-byte alignment) at byte 16 (after two 4-byte `i32`
 // placeholders + a 4-byte `int`), specialized places it at byte 8 (after two
 // 1-byte fields padded to 4 for `Y`'s alignment, then `Y`, aligned to 8 for
-// `S`). MEASURED on a build with the `RecordSubstGuard` install temporarily
+// `S`). MEASURED on a build with the `recordBindings` scope install temporarily
 // removed from `emitRecordStringFieldReleases_impl` (see the fixing lane's
 // verification): this exact shape produced an ASan stack-buffer-overflow
 // (an 8-byte OOB read at the wrong GEP-computed offset) at `b`'s scope-end
@@ -454,7 +454,7 @@ BEZEL_TEST(generic_record_string_field_leak_3945, cls2_generic_class_plusone_no_
 // placeholder) struct, computing the WRONG byte offset for `S` whenever a
 // preceding bare-`T` field's specialized width isn't absorbed by trailing
 // alignment padding (both `long` (i64) and `string` (ptr) are 8 bytes,
-// vs. the i32 placeholder's 4). #3945's RecordSubstGuard install inside
+// vs. the i32 placeholder's 4). #3945's recordBindings install inside
 // emitRecordStringFieldReleases_impl fixes this PRE-EXISTING corruption as
 // a byproduct, not just the byte-instantiation case.
 BEZEL_TEST(generic_record_string_field_leak_3945, struct_layout_canary_long_no_corruption) {

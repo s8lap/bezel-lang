@@ -25,10 +25,10 @@
 //     returns 9 instead of 1.
 //
 // The fix resolves `scrutTy` through the active monomorphization substitution
-// (`genericSubstSemaTy_`) at the top of `patternMatches` and uses the
+// (`subst_.semaTypes()`) at the top of `patternMatches` and uses the
 // resolved type at the two failing comparison sites. The substitution is
 // already installed by `emitFunctionBody` for every instantiated body
-// (`genericSubstSemaTy_[gp.name] = args[i]`); the unspecialized template
+// (`subst_.semaTypes()[gp.name] = args[i]`); the unspecialized template
 // keeps an empty map and the dead-body backstop already emits a well-formed
 // never-match (so no template-body IR-verify failure from this change).
 //

@@ -10,7 +10,7 @@
 // concrete type (`string` = ptr) while the call site — `g.Item` where
 // `g: GBase<string>`, dynamic type `D2<int>` — computed its EXPECTED return
 // type from the AST `pd->type` (the base `T`, which `lowerType` resolves to
-// the i32 ERASED PLACEHOLDER because no `genericSubst_` is active at the
+// the i32 ERASED PLACEHOLDER because no `subst_` is active at the
 // dispatch site). Mismatch aborts the build with a raw IR-verifier report
 // (no source location):
 //
@@ -36,7 +36,7 @@
 //      (LlvmBackend_Exprs.cpp): prefer the sema-resolved `exprType(e)` —
 //      which has already applied the static type's `T → string` binding —
 //      over the AST `pd->type`, which resolves to i32 when no
-//      `genericSubst_` is active. This makes the indirect-call signature
+//      `subst_` is active. This makes the indirect-call signature
 //      match the per-instantiation slot's actual signature.
 //   2. Template-body coercion in `ensurePropertyAccessorFn`
 //      (LlvmBackend_Assign.cpp): mirror `emitReturn`'s

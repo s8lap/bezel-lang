@@ -441,7 +441,7 @@ BEZEL_TEST(xmod_imported_generic_indexer_property_3346_3348,
 // the second read walks a DIFFERENT generic receiver `q` whose own base
 // binding is `Q→Qt` (a different generic receiver, NOT a `GBase<Pt>`-shaped
 // one). Pre-fix the function returned only `savedSubst` (the LLVM-type
-// map) for the caller to restore, leaving `genericSubstSemaTy_` polluted
+// map) for the caller to restore, leaving `subst_.semaTypes()` polluted
 // with the inner receiver's bindings — a symmetry break with the METHOD
 // twin (Calls.cpp:~8980 / #3347 path) and the property inline-body twin
 // (Exprs.cpp:~5360), both of which save and restore BOTH maps. The

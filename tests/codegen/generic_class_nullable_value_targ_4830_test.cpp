@@ -7,9 +7,9 @@
 // `v: T` as the bare payload type (`i32`) instead of the tagged nullable-value
 // carrier `{i8 hasValue, i32 value}` §7 requires. The class-level substitution
 // itself (installed in `lowerCallDispatch`'s receiver-generic-args block) is
-// correct — `genericSubst_["T"]` and `genericSubstSemaTy_["T"]` both resolve
-// to `int?` with nullability preserved — but THREE downstream consumers of
-// that correct substitution independently failed to recognize the "bare `T`
+// correct — `subst_.llvmTypes()["T"]` and `subst_.semaTypes()["T"]` both
+// resolve to `int?` with nullability preserved — but THREE downstream consumers
+// of that correct substitution independently failed to recognize the "bare `T`
 // resolves, under substitution, to a nullable value type" shape (only the
 // EXPLICIT `T?`-in-source shape was handled, from fixes #567/#568):
 //
@@ -26,7 +26,7 @@
 //           non-struct value SIGSEGV'd (measured, exit 139).
 //         Repro 2: `Id(v: T): T  return v; end Id;` called as `hn.Id(null)`
 //           built a specialized function whose declared param/return type
-//           (via `lowerTypeRef`'s `genericSubst_` lookup) was correctly
+//           (via `lowerTypeRef`'s `subst_.llvmTypes()` lookup) was correctly
 //           `{i8,i32}`, but the unwrapped `ptr null` argument mismatched it —
 //           IR-verify failure.
 //   (2) `emitInlineGenericMethod`'s EXPRESSION-body ("arrow-body", `=> v;`)

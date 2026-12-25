@@ -28,7 +28,7 @@
 // `.` spelling's OWN dispatch, so the two spellings cannot disagree by
 // construction. But the twin's receiver VALUE, its TYPE and its NULL CHECK
 // were taken from three DIFFERENT resolutions: the twin's STATIC type came
-// from the active monomorphization (`genericSubstSemaTy_` — the `#730` block
+// from the active monomorphization (`subst_.semaTypes()` — the `#730` block
 // in LlvmBackend_Exprs.cpp), while the VALUE and the NULL CHECK came from
 // the SEMANTIC type (`T?`, a bare type parameter, which `isNullableValueTy`
 // does not recognise as a value type). So the twin received the

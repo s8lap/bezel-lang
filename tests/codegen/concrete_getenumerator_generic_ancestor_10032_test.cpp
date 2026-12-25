@@ -17,7 +17,7 @@
 // (`enumeratorGenericArmFns`, #9907 / #10005 / #10076). The arm for a
 // DECLARED CONCRETE class (`owned Mid`) had no such reader: it drove
 // `MoveNext` / `Current` with `emitMethodCall`, which has no receiver type
-// and so cannot know what `Mid` closes; with an empty `genericSubst_` it
+// and so cannot know what `Mid` closes; with an empty `subst_` it
 // takes the ERASED template (`T -> i32`). The erased body GEPs the ERASED
 // layout's offsets, so on the specialized object the erased `Current` read
 // the PADDING before `_t` (deterministically 0 from `calloc`) and the erased

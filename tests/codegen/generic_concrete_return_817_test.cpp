@@ -97,7 +97,7 @@ BEZEL_TEST(generic_concrete_return_817, concrete_method_ignoring_t_runs_real_bod
 // #902 §12/§14.2: a CONCRETE (non-generic) class derived from a generic base —
 // `class CtrHolder : Holder<Counter>` — must bind the base's type-argument
 // substitution when an INHERITED generic-base method is called on it. The
-// receiver has no generic args of its own, so the inherited-method genericSubst
+// receiver has no generic args of its own, so the inherited-method subst_
 // branch's `!recvTy->genericArgs.empty()` guard excluded it and the call
 // dispatched to the type-erased template (which after #817 nulls its
 // irreconcilable T-typed return → wrong null). Now it specializes to

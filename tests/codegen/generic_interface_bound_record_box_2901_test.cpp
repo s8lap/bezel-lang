@@ -36,7 +36,7 @@
 // ROOT CAUSE. The §8.6 box IS applied to every argument, by `boxForTarget`
 // inside `buildOrderedArgs`. But the method-level substitution is installed
 // later, by `applyMethodGenericSubst` — measured: at `buildOrderedArgs` time
-// `genericSubstSemaTy_` is EMPTY, so the formal `v: T` is still the bare
+// `subst_.semaTypes()` is EMPTY, so the formal `v: T` is still the bare
 // type-parameter ref (Named, `declaration == nullptr`) that
 // `isObjectOrInterfaceTarget` cannot classify. It answered "not an
 // Object/interface target", so the box was skipped for EVERY generic parameter

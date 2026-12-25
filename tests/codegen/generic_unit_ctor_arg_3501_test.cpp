@@ -33,7 +33,7 @@
 //
 // The §4.7 rescue (`unitValueForTarget` / `unitValueForCtorParam`) asks what
 // type the FORMAL has, and answers through `resolveTypeParamRef`, which reads
-// `genericSubstSemaTy_`. Both argument loops run with that binding ABSENT:
+// `subst_.semaTypes()`. Both argument loops run with that binding ABSENT:
 //
 //   * `lowerNew` lowers constructor arguments under the ENCLOSING scope's
 //     substitution on purpose (#597 — they are enclosing-scope expressions),

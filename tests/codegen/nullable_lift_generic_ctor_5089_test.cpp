@@ -23,10 +23,10 @@
 // (caller) generic substitution — deliberately, since the argument
 // expressions belong to the caller's scope — so a bare `T?` formal does not
 // yet resolve to a concrete nullable value type at that point. Only after
-// `genericSubst_` is restored to THIS type's own substitution does
+// `subst_.llvmTypes()` is restored to THIS type's own substitution does
 // `wrapArgForNullableValueFormal`'s generic-aware resolution
 // (`nullableTypeParamConcrete` / `resolveTypeParamRef`, both reading the
-// ACTIVE `genericSubstSemaTy_`) see the concrete formal — which is exactly
+// ACTIVE `subst_.semaTypes()`) see the concrete formal — which is exactly
 // the point the fix now calls it, mirroring `emitInlineGenericMethod`'s twin
 // binding loop.
 //

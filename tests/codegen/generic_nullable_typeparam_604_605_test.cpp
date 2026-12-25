@@ -17,9 +17,10 @@
 //   PrimitiveType/enum/record declaration attached. The PostfixBangExpr handler
 //   therefore fell through without extracting the {i8, T} payload field, and returned
 //   the whole struct — `ret { i8, i32 }` against the method's `i32` return → IR fail.
-//   The fix resolves the bare type-param through genericSubstSemaTy_ to the concrete
-//   nullable value type (nullableTypeParamConcrete helper, introduced in fix #568)
-//   and handles it identically to a directly-known nullable value type.
+//   The fix resolves the bare type-param through subst_.semaTypes() to the
+//   concrete nullable value type (nullableTypeParamConcrete helper, introduced
+//   in fix #568) and handles it identically to a directly-known nullable value
+//   type.
 //
 //   #605: sema resolveMemberAccess left the MemberAccessExpr `val.ToString` untyped
 //   for bare type-param receivers (kind=Named, no declaration, where T: value/notnull

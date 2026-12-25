@@ -1,8 +1,8 @@
 // Codegen — issue #462: THREE codegen sites still assumed the OLD unspecialized
 // i32 placeholder layout for a GENERIC RECORD's fields, even after #460 made
 // `recordStruct` specialize the struct layout per-instantiation (honoring
-// genericSubst_, caching a specialized StructType per distinct field-type vector
-// in specializedStructs_). The three sites:
+// subst_.llvmTypes(), caching a specialized StructType per distinct field-type
+// vector in specializedStructs_). The three sites:
 //
 //   A (CRASH)     — the `with`-expression copy of a generic record used the i32
 //                   placeholder (4 bytes), truncating an 8-byte field. For a
@@ -19,7 +19,7 @@
 //                   `b!.value` read the wrong offset → garbage.
 //
 // THE FIX routes all three sites through the SAME specialized struct #460 added:
-// set up genericSubst_/genericSubstSemaTy_ from the record's concrete type args
+// set up subst_ from the record's concrete type args
 // before calling recordStruct, so the layout (size + field offsets) and the
 // per-field equality/hash/format dispatch use the substituted concrete types.
 //

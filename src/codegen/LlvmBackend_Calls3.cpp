@@ -301,7 +301,7 @@ bool Emitter::userValueEqualityPair(const sema::TypeSymbol* ts,
     if (!eqMs || !hashMs) return false;
     // #6089 / §3.6, §8.3 (v0.338): a GENERIC type's pair is the instantiation's
     // own functions. The caller's trampoline holds the instantiation's
-    // substitution (RecordSubstGuard / the choice guard), so
+    // substitution (recordBindings / the choice guard), so
     // buildSpecializedMethodFn lowers `Equals`/`GetHashCode` for THAT
     // instantiation on demand, keyed by its substitution (the same accessor a
     // direct `g.Equals(h)` call uses). A template body in methodFns_ is not a
@@ -848,7 +848,7 @@ llvm::Function* Emitter::buildValueHashTrampoline(const sema::TypeRef* ty) {
         // issue #462 / §14.1: a GENERIC record key (`Dictionary<Box<string>, V>`)
         // needs the specialized struct layout + concrete per-field hashing inside
         // the trampoline. A no-op for a non-generic record key.
-        RecordSubstGuard keySubst(this, ty);
+        TypeSubstitution::Scope keySubst(subst_, recordBindings(ty));
         return buildRecordHashTrampoline(rec);
     }
     // §35.7 (#2047): a value-like CHOICE key hashes by tag + active payload;
@@ -856,7 +856,7 @@ llvm::Function* Emitter::buildValueHashTrampoline(const sema::TypeRef* ty) {
     // specialized layout + concrete per-payload hashing (a no-op if non-generic).
     if (ty->kind == sema::TypeRef::Kind::Named && ty->declaration &&
         ty->declaration->kind == ast::TypeDeclKind::Choice) {
-        RecordSubstGuard keySubst(this, ty);
+        TypeSubstitution::Scope keySubst(subst_, recordBindings(ty));
         return buildChoiceHashTrampoline(ty->declaration);
     }
     // fix #6207 (spec §8.3 body-only-record row / stdlib §9.8, v0.338): `Range<T>`
@@ -959,14 +959,14 @@ llvm::Function* Emitter::buildValueEqTrampoline(const sema::TypeRef* ty) {
         // issue #462 / §14.1: a GENERIC record key needs the specialized struct
         // layout + concrete per-field equality inside the trampoline. A no-op for
         // a non-generic record key.
-        RecordSubstGuard keySubst(this, ty);
+        TypeSubstitution::Scope keySubst(subst_, recordBindings(ty));
         return buildRecordEqTrampoline(rec);
     }
     // §35.7 (#2047): a value-like CHOICE key compares by tag + active payload,
     // under the instantiation subst (consistent with buildChoiceHashTrampoline).
     if (ty->kind == sema::TypeRef::Kind::Named && ty->declaration &&
         ty->declaration->kind == ast::TypeDeclKind::Choice) {
-        RecordSubstGuard keySubst(this, ty);
+        TypeSubstitution::Scope keySubst(subst_, recordBindings(ty));
         return buildChoiceEqTrampoline(ty->declaration);
     }
     llvm::Type* lt = lowerTypeRef(ty);
@@ -1120,7 +1120,7 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
     // the instantiation being emitted (§14.1, §14.2 rule 1). An element class
     // that inherits only the ordering of its base (`CompareTo(other: Base)`)
     // has no such witness, and is ordered by the member of that name.
-    const sema::TypeRef* elemTy = types_->substitute(ty, genericSubstSemaTy_);
+    const sema::TypeRef* elemTy = types_->substitute(ty, subst_.semaTypes());
     WitnessResolver::BoundWitness order =
         compareToWitness(ctx_, *witnesses_, elemTy);
     const bool hasWitness = order.method != nullptr;
@@ -1167,7 +1167,7 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
     // only the generic's half. `Array<Box<int>>` and `Array<Box<long>>` in one
     // program both mangled to `bz$classcmp$M.Box` and shared ONE thunk.
     // `gpNames.size() == genericArgs.size()` is the same concrete-instantiation
-    // test RecordSubstGuard applies (LlvmBackend_Layout.cpp); a NON-generic
+    // test recordBindings applies (LlvmBackend_Layout.cpp); a NON-generic
     // class fails it and keeps the pre-#3530 name byte-for-byte.
     const std::vector<std::string_view> gpNames =
         sema::genericParamNames(ty->declaration);
@@ -1204,7 +1204,7 @@ llvm::Function* Emitter::buildObjectCompareToThunk(const sema::TypeRef* ty) {
         instArgs.reserve(ty->genericArgs.size());
         for (const sema::TypeRef* a : ty->genericArgs)
             instArgs.push_back(
-                types_->substitute(a, genericSubstSemaTy_));
+                types_->substitute(a, subst_.semaTypes()));
     }
 
     std::string thunkName =
@@ -1301,12 +1301,12 @@ llvm::Function* Emitter::specializedClassCompareToFn(
         sema::MethodSymbol* ms,
         const std::unordered_map<std::string_view, const sema::TypeRef*>&
             typeArgs) {
-    auto savedSubst = genericSubst_;
-    auto savedSemaTy = genericSubstSemaTy_;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSemaTy = subst_.semaTypes();
     std::unordered_map<std::string_view, llvm::Type*> lowered;
     for (const auto& [name, arg] : typeArgs) lowered[name] = lowerTypeRef(arg);
-    genericSubst_ = std::move(lowered);
-    genericSubstSemaTy_ = typeArgs;
+    subst_.unscopedWrite().llvmTypes = std::move(lowered);
+    subst_.unscopedWrite().semaTypes = typeArgs;
     // The thunk passes two references. A member whose parameter is a value at
     // this instantiation cannot take them.
     llvm::Function* target = nullptr;
@@ -1320,8 +1320,7 @@ llvm::Function* Emitter::specializedClassCompareToFn(
         // unless it reads a member that this instantiation has at another
         // offset (§14.1, §2.8.2).
         llvm::StructType* here = classStruct(ms->parent);
-        genericSubst_.clear();
-        genericSubstSemaTy_.clear();
+        subst_.unscopedWrite() = {};
         llvm::StructType* erased = classStruct(ms->parent);
         auto it = methodFns_.find(ms);
         if (it != methodFns_.end() &&
@@ -1329,8 +1328,8 @@ llvm::Function* Emitter::specializedClassCompareToFn(
                                            module_->getDataLayout()))
             target = it->second;
     }
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSemaTy);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
     return target;
 }
 
@@ -1656,7 +1655,7 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
     std::vector<const sema::TypeRef*> instArgs;
     instArgs.reserve(ty->genericArgs.size());
     for (const sema::TypeRef* a : ty->genericArgs)
-        instArgs.push_back(types_->substitute(a, genericSubstSemaTy_));
+        instArgs.push_back(types_->substitute(a, subst_.semaTypes()));
 
     // The cache key is the STRUCTURAL identity (`descIdentityKey`), not the
     // emitted name: `descReadableMangle` is cosmetic, so two distinct
@@ -1670,16 +1669,16 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
     // path for the `CompareTo` body at this instantiation. The LLVM and sema
     // maps are filled in lockstep (the sibling site's discipline), so they
     // cannot desync.
-    auto savedSubst = genericSubst_;
-    auto savedSema = genericSubstSemaTy_;
+    auto savedSubst = subst_.llvmTypes();
+    auto savedSema = subst_.semaTypes();
     std::unordered_map<std::string_view, llvm::Type*> newSubst;
     std::unordered_map<std::string_view, const sema::TypeRef*> newSema;
     for (std::size_t gi = 0; gi < gpNames.size(); ++gi) {
         newSubst[gpNames[gi]] = lowerTypeRef(instArgs[gi]);
         newSema[gpNames[gi]] = instArgs[gi];
     }
-    genericSubst_ = std::move(newSubst);
-    genericSubstSemaTy_ = std::move(newSema);
+    subst_.unscopedWrite().llvmTypes = std::move(newSubst);
+    subst_.unscopedWrite().semaTypes = std::move(newSema);
     // The element's OWN struct at this instantiation (§14.1) — the same one
     // the Min/Max arm loads the element at (`lowerTypeRef` of the element
     // TypeRef installs the same substitution and asks `recordStruct` for the
@@ -1690,8 +1689,8 @@ llvm::Function* Emitter::buildGenericRecordCompareToThunk(
     // calls.
     llvm::Function* specFn =
         buildSpecializedMethodFn(cmpMs, ci, {ptrTy(), elemSt});
-    genericSubst_ = std::move(savedSubst);
-    genericSubstSemaTy_ = std::move(savedSema);
+    subst_.unscopedWrite().llvmTypes = std::move(savedSubst);
+    subst_.unscopedWrite().semaTypes = std::move(savedSema);
     if (!specFn) return nullptr;
 
     // The thunk: `int cmp(const void* a, const void* b)` — the SAME ABI as
@@ -2193,7 +2192,7 @@ llvm::Function* Emitter::buildLinqTrampoline(int kind, llvm::Type* elemTy,
             // already calls it, and the two must agree (§8.3).
             llvm::Function* userEq = nullptr;
             llvm::Function* userHash = nullptr;
-            RecordSubstGuard elemSubst(this, elemRef);
+            TypeSubstitution::Scope elemSubst(subst_, recordBindings(elemRef));
             if (userValueEqualityPair(elemRec, userEq, userHash)) {
                 llvm::Value* other = fn->getArg(1);
                 if (!userEq->getFunctionType()->getParamType(1)->isPointerTy())
@@ -9544,7 +9543,7 @@ llvm::Value* Emitter::tryLowerChannelAndDomainCall(const ast::CallExpr& call) {
     // type says. Every question below about the item asks this type.
     auto itemTypeOf = [&](const sema::TypeRef* chTy) -> const sema::TypeRef* {
         if (!chTy || chTy->genericArgs.empty()) return nullptr;
-        return types_->substitute(chTy->genericArgs[0], genericSubstSemaTy_);
+        return types_->substitute(chTy->genericArgs[0], subst_.semaTypes());
     };
     // fix #10850 (§30.15, stdlib §6.9, v0.363): the runtime send entry
     // points' `borrowedStr` flag, decided by the element type AND the shape

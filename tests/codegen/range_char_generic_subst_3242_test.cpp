@@ -11,7 +11,7 @@
 // renderer. The output reads `Start: 97` instead of `Start: a`. The same
 // substitution resolution (`resolveTypeParamRef`) the spec section's other
 // code paths already apply (e.g. #2503, the interpolation-side fix,
-// consults `genericSubstSemaTy_` for a bare T before deciding the renderer)
+// consults `subst_.semaTypes()` for a bare T before deciding the renderer)
 // was missing from `emitRangeToString`'s primitive-kind test.
 //
 // Fix: `emitRangeToString` now resolves its `elemTy` argument through

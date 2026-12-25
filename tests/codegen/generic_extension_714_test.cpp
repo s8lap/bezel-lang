@@ -9,7 +9,7 @@
 //       `IEnumerable<T>` without a `where` clause has empty genericConstraints),
 //   (b) walk the builtin receiver's interface-ancestor chain to reach
 //       IEnumerable<int> from Array<int>, or
-//   (c) record the T→int binding for codegen to set up genericSubst_.
+//   (c) record the T→int binding for codegen to set up subst_.
 //
 // Derived from spec §26.5 (generic extension matching and dispatch).
 

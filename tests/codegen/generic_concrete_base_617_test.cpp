@@ -8,9 +8,10 @@
 // LLVM's verifier rejected the module.
 //
 // Root cause A (ctor call ABI, emitChainCall): when the DERIVED class is
-// non-generic (`genericSubst_` is empty) the existing guard `!genericSubst_.empty()`
-// prevented the inline-ctor path — the base ctor was called directly using the
-// T→i32 template signature, mismatching the ptr argument.
+// non-generic (`subst_` is empty) the existing guard
+// `!subst_.llvmTypes().empty()` prevented the inline-ctor path — the base ctor
+// was called directly using the T→i32 template signature, mismatching the ptr
+// argument.
 //
 // Root cause B (struct layout, classStruct): `classStruct(StringBox)` with an
 // empty substitution resolved `_value: T` to i32 (the placeholder), allocating

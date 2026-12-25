@@ -17,10 +17,10 @@
 // ROOT CAUSE: the #2405/#3945 comments' termination argument ("sema rejects
 // a record that transitively contains itself by value, so this walk is over
 // a finite DAG") is a DECLARATION-graph guarantee; it says nothing about a
-// still-generic method's own rigid type parameter. `RecordSubstGuard` binds
+// still-generic method's own rigid type parameter. `recordBindings` binds
 // `Box`'s own param name "T" to `resolveTypeParamRef(Box<T>)` — and since
 // `Box<T>` already has a `declaration`, `resolveTypeParamRef` returns it
-// UNCHANGED, so `genericSubstSemaTy_["T"]` becomes the exact TypeRef node
+// UNCHANGED, so `subst_.semaTypes()["T"]` becomes the exact TypeRef node
 // the recursion is about to visit next. One level down, the record's OWN
 // field `Value: T` resolves through that same binding back to the SAME
 // TypeRef pointer — the recursive call target is pointer-identical to the
@@ -48,7 +48,7 @@
 // gdb confirms the crash reproduces byte-for-byte at 6f46a73 (SIGSEGV,
 // exit 139, "the monitored command dumped core" under `timeout`) with the
 // exact frame signature the issue reports:
-//   #0 RecordSubstGuard::RecordSubstGuard -> lowerTypeRef -> isNullableValueTy
+//   #0 Emitter::recordBindings -> lowerTypeRef -> isNullableValueTy
 //   #1..N  Emitter::recordHasStringFields (LlvmBackend_impl.hpp:10850),
 //          recursing into itself via the SAME line, ~43,500 times, until the
 //          stack is exhausted.
@@ -223,7 +223,7 @@ BEZEL_TEST(record_string_fields_generic_recursion_4232, self_referential_generic
 
 // ===========================================================================
 // A MUTUALLY-RECURSIVE PAIR of generic records (A<T>, B<T>, both declaring
-// their own type parameter "T" — the same bare param NAME `genericSubst_`
+// their own type parameter "T" — the same bare param NAME `subst_`
 // keys on). `B<A<T>>`'s field resolves to `A<T>`; entering `A<T>`'s own
 // frame, its field `Value: T` resolves through the SAME per-name binding
 // back to the identical `A<T>` TypeRef the frame is already processing —

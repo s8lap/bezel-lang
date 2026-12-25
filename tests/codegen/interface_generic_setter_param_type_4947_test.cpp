@@ -9,7 +9,7 @@
 // declaration (`lowerType(pd->type.get())`) UNCONDITIONALLY, ignoring the
 // sema-resolved, substituted type of the assignment target. For a generic
 // interface property (`property Q: T;` on `I<T>`), lowering the bare `T` with
-// no active genericSubst_ at the call site resolves to the i32 ERASED
+// no active subst_ at the call site resolves to the i32 ERASED
 // PLACEHOLDER, while the per-instantiation itable/vtable slot the call
 // dispatches through expects the SPECIALIZED type (e.g. `ptr` for `T =
 // string`). The mismatch aborted the build:

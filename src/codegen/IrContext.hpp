@@ -16,7 +16,7 @@ namespace bezel::codegen {
 //
 //   1    IrContext, RuntimeFunctions, RuntimeTypes
 //   2    expr_queries, symbol_queries, type_identity, TypeInstantiator,
-//        WitnessResolver
+//        TypeSubstitution, WitnessResolver
 //   3    ManagedValue, reportManagedValueDefect
 //   4    RefCounting, FrameReferences
 //   5    EnumeratorDispatch, InterfaceVariance

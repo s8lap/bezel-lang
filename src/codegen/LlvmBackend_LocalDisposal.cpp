@@ -1480,7 +1480,7 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // `v` to the same #2434/#490 "doesn't have to be correct, just
     // IR-verifiable" zero-init answer already given every other erased-generic
     // mismatch in this function. Scoped to the exact mismatch shape rather
-    // than a blanket `genericSubstSemaTy_.empty()` check so a genuine
+    // than a blanket `subst_.semaTypes().empty()` check so a genuine
     // (non-generic) type mismatch elsewhere still surfaces as-is rather than
     // being silently absorbed.
     //
@@ -1742,22 +1742,22 @@ void Emitter::lowerLocalDecl(const ast::Node* declNode, const ast::Expr* init,
     // CG-generic: record the concrete substitution for this local so that
     // method calls on it (e.g. sp2.GetFirst()) can recover the concrete type
     // args even when the sema type is still generic. Prefer the active
-    // genericSubst_ (set during field access), but fall back to
+    // subst_ (set during field access), but fall back to
     // lastCallGenericSubst_ (set during method calls that return generic types).
     //
     // fix #9032 (§14.1, §27.5, v0.359): the map is keyed on the AST decl node,
     // which every instantiation of a generic body shares, so an earlier
     // instantiation's entry (`Use$spec` at T = string: {T -> ptr}) outlived its
     // function and was read back while lowering the NEXT emission of the same
-    // body (the default `T`-placeholder one, whose genericSubst_ is empty and so
+    // body (the default `T`-placeholder one, whose subst_ is empty and so
     // never overwrote it). `f()` through `var f := lambda() => p` then lowered
     // as `call ptr` in the placeholder body's `i32`-returning lambda — an IR
     // verifier failure that depended only on which emission came first. A local
     // belongs to ONE emission: drop whatever a previous emission recorded.
     localGenericSubst_.erase(declNode);
     if (slotTy->isPointerTy()) {
-        if (!genericSubst_.empty())
-            localGenericSubst_[declNode] = genericSubst_;
+        if (!subst_.llvmTypes().empty())
+            localGenericSubst_[declNode] = subst_.llvmTypes();
         else if (!lastCallGenericSubst_.empty()) {
             localGenericSubst_[declNode] = lastCallGenericSubst_;
             lastCallGenericSubst_.clear();
@@ -4538,7 +4538,7 @@ const sema::TypeSymbol* Emitter::rawUserClassInBuiltinInterfaceSlot(
     // IDisposable), which carries NO user declaration for classOfLocal to
     // dispatch through. A generic type PARAMETER is also declaration-less, but
     // it is excluded below by the initializer test (a `new T()` initializer is
-    // declaration-less too, and is resolved through genericSubstSemaTy_ by
+    // declaration-less too, and is resolved through subst_.semaTypes() by
     // classOfLocal, which this predicate leaves alone).
     const sema::TypeRef* declTR = ctx_.resolvedType(*ld->type);
     if (!declTR || declTR->kind != sema::TypeRef::Kind::Named ||
@@ -4645,7 +4645,7 @@ std::string_view Emitter::newExprBuiltinHead(const ast::NewExpr* ne) {
     // fix #3482
     {
         const sema::TypeRef* concrete =
-            common::representationOf(rt, &genericSubstSemaTy_);
+            common::representationOf(rt, &subst_.semaTypes());
         if (concrete && concrete != rt) {
             std::string_view head = builtinTypeName(concrete);
             if (!head.empty()) return head;
@@ -4675,9 +4675,9 @@ std::string_view Emitter::usingVarBuiltinHeadName(
         // (`common::representationOf`), so the head name and the
         // representation cannot disagree.
         headName = builtinTypeName(
-            common::representationOf(headTy, &genericSubstSemaTy_));
+            common::representationOf(headTy, &subst_.semaTypes()));
         if (!headName.empty())
-            headTy = common::representationOf(headTy, &genericSubstSemaTy_);
+            headTy = common::representationOf(headTy, &subst_.semaTypes());
     }
     if (headName.empty() && ld->initializer) {
         if (auto* ne = dynamic_cast<const ast::NewExpr*>(ld->initializer.get()))
@@ -4685,9 +4685,9 @@ std::string_view Emitter::usingVarBuiltinHeadName(
         if (headName.empty()) {
             headTy = ctx_.exprType(*ld->initializer);
             headName = builtinTypeName(
-                common::representationOf(headTy, &genericSubstSemaTy_));
+                common::representationOf(headTy, &subst_.semaTypes()));
             if (!headName.empty())
-                headTy = common::representationOf(headTy, &genericSubstSemaTy_);
+                headTy = common::representationOf(headTy, &subst_.semaTypes());
         }
     }
     if (headTyOut) *headTyOut = headTy;
@@ -4725,7 +4725,7 @@ void Emitter::registerUsingDisposal(const ast::LocalDecl* ld) {
             }
             if (!repTy) repTy = ctx_.exprType(*d->initializer);
         }
-        return common::representationOf(repTy, &genericSubstSemaTy_);
+        return common::representationOf(repTy, &subst_.semaTypes());
     };
     // (2) The `await using` slot's CLASS disposal: the awaited
     // `DisposeAsync` and §28.12 step 2's reclamation, both keyed on the
@@ -8014,7 +8014,7 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
                 // interface instantiation — the sibling classifiers below
                 // ((a2) BinaryExpr operator, (a0) arm-meet, (a-1) bind-atom)
                 // already resolve the bare param through the ACTIVE
-                // substitution (resolveTypeParamRef / genericSubstSemaTy_)
+                // substitution (resolveTypeParamRef / subst_.semaTypes())
                 // before testing isClassOrInterfaceRef; this CallExpr branch
                 // was the one shape missing that fallback, so a bare-T
                 // `owned T` call result (`T.Zero()`, `T.Member()`) never
@@ -8187,7 +8187,7 @@ const sema::TypeSymbol* Emitter::unwindOwnedLocalClass(const ast::LocalDecl* ld)
             return reinterpret_cast<const sema::TypeSymbol*>(1);
         // A declared class/interface type whose declaration did not resolve
         // (a generic type parameter under the active substitution): resolve
-        // through genericSubstSemaTy_, else dispose dynamically when the
+        // through subst_.semaTypes(), else dispose dynamically when the
         // declared type is recognisably a class/interface.
         if (ld->type) {
             const sema::TypeRef* rt = ctx_.resolvedType(*ld->type);
@@ -8553,7 +8553,7 @@ const sema::TypeRef* Emitter::valueLikeChoiceLocalMintsStringPayload(
     // owner at the instantiation being lowered. `G<U>` over `U = string` is
     // `G<string>` there and takes its path; read as written, its payload was
     // no `string`, and the local neither retained nor released it.
-    rt = types_->substitute(rt, genericSubstSemaTy_);
+    rt = types_->substitute(rt, subst_.semaTypes());
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration) {
         return nullptr;
     }
@@ -8862,7 +8862,7 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     // §28.3: `rt` alone misses an `owned t: T` parameter of a generic method,
     // where T is a bare (erased) type parameter — rt->declaration is null and
     // isClassOrInterfaceRef(rt) is false even though the ACTIVE substitution
-    // (genericSubst_/genericSubstSemaTy_) binds T to a concrete class/interface
+    // (subst_) binds T to a concrete class/interface
     // for this specialization. Fall back through resolveTypeParamRef, mirroring
     // the other disposal-registration sites that already handle this case
     // (usingVarOwnsClassObjectMoveInit and the local-variable tracking).
@@ -10251,16 +10251,16 @@ bool Emitter::usingVarIsMovedClassObject(const ast::LocalDecl* ld) {
     // #572 / §28.3 / §14.1: `using var x := move item` where `item` has a
     // generic-type-parameter type (declaration == nullptr, single-part name).
     // The raw TypeRef has no declaration so isClassOrInterfaceRef returns false.
-    // Resolve through genericSubstSemaTy_ to the concrete substituted TypeRef
+    // Resolve through subst_.semaTypes() to the concrete substituted TypeRef
     // and test it instead.  Ownership has already transferred from `item` to
     // `x` via move (§28.8.1); registering disposal on `x` only, not on `item`,
     // avoids double-dispose.
     if (rt && rt->kind == sema::TypeRef::Kind::Named &&
-        rt->declaration == nullptr && !genericSubstSemaTy_.empty() &&
+        rt->declaration == nullptr && !subst_.semaTypes().empty() &&
         rt->astNode && rt->astNode->name &&
         rt->astNode->name->parts.size() == 1) {
         auto it = substSemaFind(rt);
-        if (it != genericSubstSemaTy_.end())
+        if (it != subst_.semaTypes().end())
             return isClassOrInterfaceRef(it->second);
     }
     return false;
@@ -10273,12 +10273,13 @@ bool Emitter::usingVarIsDrainedOwningElement(const ast::LocalDecl* ld) {
     // collection (OwningArray/Stack/Queue/LinkedList).  Such an element is a class
     // object with a vtable by the stdlib invariant (owning collections hold only
     // class elements).  In the GENERIC TEMPLATE body the element's static type is
-    // the unresolved type parameter `T` (declaration == null, genericSubstSemaTy_
-    // empty), so classOfLocal cannot recover a concrete class and the static-
-    // disposal path misses it — the drained element would leak.  Recognise this
-    // shape and route it to the dynamic (vtable-slot-2) dispose so it discharges
-    // exactly once.  The concrete (non-generic) case is already handled by
-    // classOfLocal returning the element's declaration before this is reached.
+    // the unresolved type parameter `T` (declaration == null,
+    // subst_.semaTypes() empty), so classOfLocal cannot recover a concrete
+    // class and the static- disposal path misses it — the drained element would
+    // leak.  Recognise this shape and route it to the dynamic (vtable-slot-2)
+    // dispose so it discharges exactly once.  The concrete (non-generic) case
+    // is already handled by classOfLocal returning the element's declaration
+    // before this is reached.
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(ld->initializer.get());
     if (!id) return false;
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
@@ -11485,7 +11486,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
     //     INSTANTIATED one.
     //
     // At a literal site OUTSIDE the generic body the active monomorphization
-    // substitution (`genericSubstSemaTy_`) is EMPTY, so `T` was still the
+    // substitution (`subst_.semaTypes()`) is EMPTY, so `T` was still the
     // PLACEHOLDER: the elements reached the span at their SOURCE width and
     // the callee read them at the PLACEHOLDER's width — a `long` element in
     // a 4-byte slot while the callee's `Array<double>` read 8 bytes
@@ -11503,7 +11504,7 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
         if (!gpNames.empty() && gpNames.size() == collTy->genericArgs.size()) {
             for (std::size_t i = 0; i < gpNames.size(); ++i) {
                 const sema::TypeRef* a = types_->substitute(
-                    collTy->genericArgs[i], genericSubstSemaTy_);
+                    collTy->genericArgs[i], subst_.semaTypes());
                 if (!a || isBareTypeParamRef(a)) continue;
                 targetSubstLl[gpNames[i]] = lowerTypeRef(a);
                 targetSubstSema[gpNames[i]] = a;
@@ -11693,14 +11694,14 @@ llvm::Value* Emitter::materializeUserTypeCollectionLiteral(
     if (!targetSubstLl.empty()) {
         CallableInfo ci;
         if (callableInfo(fclMs, ci)) {
-            auto savedLl = genericSubst_;
-            auto savedSm = genericSubstSemaTy_;
-            genericSubst_ = targetSubstLl;
-            genericSubstSemaTy_ = targetSubstSema;
+            auto savedLl = subst_.llvmTypes();
+            auto savedSm = subst_.semaTypes();
+            subst_.unscopedWrite().llvmTypes = targetSubstLl;
+            subst_.unscopedWrite().semaTypes = targetSubstSema;
             llvm::Function* specFn =
                 buildSpecializedMethodFn(fclMs, ci, {argVal->getType()});
-            genericSubst_ = std::move(savedLl);
-            genericSubstSemaTy_ = std::move(savedSm);
+            subst_.unscopedWrite().llvmTypes = std::move(savedLl);
+            subst_.unscopedWrite().semaTypes = std::move(savedSm);
             if (specFn && specFn->arg_size() == 1 &&
                 specFn->getArg(0)->getType() == argVal->getType())
                 callee = specFn;
@@ -13102,17 +13103,17 @@ const sema::TypeSymbol* Emitter::classOfLocal(const ast::LocalDecl* ld) {
                     if (rt->declaration) return rt->declaration;
                     // §28.3 / §14.2: `new T()` where T is a generic type
                     // parameter — declaration is null. Resolve T through the
-                    // active instantiation's genericSubstSemaTy_ to the
+                    // active instantiation's subst_.semaTypes() to the
                     // concrete class so that registerUsingDisposal can push a
                     // disposal entry. Without this the using-var local is never
                     // disposed (destructor never runs, block leaks). This
                     // mirrors how ownedTypeParamConcreteType resolves type-param
                     // fields for per-instantiation specialized disposers.
-                    if (!genericSubstSemaTy_.empty() && rt->astNode &&
+                    if (!subst_.semaTypes().empty() && rt->astNode &&
                         rt->astNode->name &&
                         rt->astNode->name->parts.size() == 1) {
                         auto it = substSemaFind(rt);
-                        if (it != genericSubstSemaTy_.end() && it->second &&
+                        if (it != subst_.semaTypes().end() && it->second &&
                             it->second->kind == sema::TypeRef::Kind::Named)
                             return it->second->declaration;
                     }

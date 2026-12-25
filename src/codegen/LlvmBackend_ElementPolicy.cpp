@@ -1897,7 +1897,7 @@ bool Emitter::isDictEntryStringKeyTypeRef(const sema::TypeRef* rt) const {
 bool Emitter::snapshotOwnsEntryKeys(const sema::TypeRef* elem) const {
     return elem && !elem->nullable &&
            isDictEntryStringKeyTypeRef(
-               types_->substitute(elem, genericSubstSemaTy_));
+               types_->substitute(elem, subst_.semaTypes()));
 }
 
 bool Emitter::isDrainedEntryTypeRef(const sema::TypeRef* rt) const {

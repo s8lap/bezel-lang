@@ -9,7 +9,7 @@
 // #1078/#2433's retraction left the diagnostic at the call site instead
 // of the declaration site). #2445 moves the relevant diagnostic to the
 // codegen substitution site (fieldAddr, ~3992), where the active
-// genericSubstSemaTy_ binds `T` to its concrete substituted type for
+// subst_.semaTypes() binds `T` to its concrete substituted type for
 // THIS instantiation (e.g. `T → Pt`). When the loop above resolves the
 // member by name on the substituted type's declaration and no member
 // matches, #2445 emits a SPECIFIC, REPLACEMENT diagnostic that names

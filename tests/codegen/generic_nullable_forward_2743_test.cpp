@@ -12,7 +12,7 @@
 // active substitution maps one type parameter onto ANOTHER, still-unbound one
 // (`Inner<T>` reached as `Inner<U>` from `OuterU<U>`'s template → {T -> U}).
 // `nullableTypeParamConcrete` reports SUCCESS for that mapping — it merely looks
-// the name up in `genericSubstSemaTy_` — but the result is not concrete. The
+// the name up in `subst_.semaTypes()` — but the result is not concrete. The
 // branch then tested only `isNullableValueTy(resolved)`, and on the false answer
 // fell through under the reading "resolved to a reference type → plain ptr `?`
 // lowering". `U` is neither: it is still a type parameter. The fall-through

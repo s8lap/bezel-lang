@@ -10,7 +10,7 @@
 // ROOT CAUSE (codegen only; sema already typed `??`'s result correctly as
 // the non-nullable `T`). `lowerCoalesce` (LlvmBackend_Exprs2.cpp) resolves a
 // bare, unresolved `T?` LHS to its concrete nullable form via
-// `nullableTypeParamConcrete`, which reads the ACTIVE `genericSubstSemaTy_`
+// `nullableTypeParamConcrete`, which reads the ACTIVE `subst_.semaTypes()`
 // substitution — populated only while compiling the MONOMORPHIZED
 // (specialized) body. Every generic method/constructor ALSO keeps an
 // unspecialized, i32-erased TEMPLATE version, compiled with no active

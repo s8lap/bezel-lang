@@ -14,8 +14,8 @@
 //
 // MECHANISM (MEASURED from the source). `lowerNullCondCall`
 // (src/codegen/LlvmBackend_Calls2.cpp) installs the VALUE TYPE's own type
-// parameters with `installNcValueSubst()`, which REPLACES `genericSubst_` /
-// `genericSubstSemaTy_` with the value type's own parameter map — dropping
+// parameters with `installNcValueSubst()`, which REPLACES `subst_.llvmTypes()`
+// / `subst_.semaTypes()` with the value type's own parameter map — dropping
 // the CALLER's map. The method's own type argument (`Pick<T>`) is written in
 // the CALLER's scope, so it must be resolved against the CALLER's map; the
 // bound-receiver arm (`ncBoundRecv`) passes the saved caller maps to

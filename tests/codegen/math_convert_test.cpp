@@ -551,7 +551,7 @@ BEZEL_TEST(math_comparable_1875, conforming_class_still_runs) {
 // ── #1858 / §5 (Math.Min/Max/Clamp) / §11 (IComparable) / §14.2 ──────────────
 // Math.Min/Max/Clamp over a GENERIC-record IComparable. The #1141 path handled
 // only a NON-generic record; a generic instantiation (`Box<string>`) reached
-// emitMethodCall with `genericSubst_` EMPTY at this intrinsic call site, so it
+// emitMethodCall with `subst_` EMPTY at this intrinsic call site, so it
 // fell through to a DIRECT call of the UNSPECIALIZED template `bz$Box$CompareTo`
 // (param `%record.Box` = {i32,i32}) while passing the SPECIALIZED
 // `%record.Box$spec0` receiver/argument — a "Call parameter type does not match

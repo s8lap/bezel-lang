@@ -11,7 +11,7 @@
 //   Inside `emitStaticConstructorBody`, `lowerExpr(Registry<T>.seed + 10)` calls
 //   `staticFieldGlobal` for `seed`.  Path (B) of `staticFieldGlobal` extracts
 //   the generic args from the MemberAccessExpr target `Registry<T>`.  Because
-//   the sfinit body runs with no active `genericSubst_` (it is a single template-
+//   the sfinit body runs with no active `subst_` (it is a single template-
 //   level function), `T` is an unresolved generic parameter whose TypeRef has
 //   `kind==Named, declaration==nullptr`.  `typeRefIdentityToken` returns nullptr
 //   for this TypeRef, and the mangle falls to the catch-all "t".  A spurious

@@ -1386,7 +1386,7 @@ BEZEL_TEST(cross_module_import, imported_nongeneric_new_still_ok_spec_2_5) {
 // is not a stable symbol); the importer's compile fails at sema before any
 // §14/#662 Foundation C: imported generic class with explicit ctor body now
 // COMPILES AND LINKS (ctor body text exported in metadata, re-parsed on import,
-// inlined at the `new` site with genericSubst_ active). Returns b.value = 42
+// inlined at the `new` site with subst_ active). Returns b.value = 42
 // (the ctor stored the argument into `value`).
 BEZEL_TEST(cross_module_import, imported_generic_ctor_body_native_spec_14_662c) {
     auto dir = std::filesystem::temp_directory_path();
@@ -1866,7 +1866,7 @@ BEZEL_TEST(cross_module_import, interface_inheritance_across_boundary_spec_13) {
 // §14.1 / §2.5 / §2.6 (#428): an imported POSITIONAL GENERIC RECORD can now be
 // constructed in the importing module.  The importer performs per-instantiation
 // record-struct specialization locally, riding the same codegen path as a LOCAL
-// generic record (genericSubst_ built from TypeSymbol::genericParams rather than
+// generic record (subst_ built from TypeSymbol::genericParams rather than
 // ast::TypeDecl::genericParams, since no AST exists for imported types; the
 // importedName field on T-typed field TypeRefs serves as the substitution key).
 // Imported generic CLASSes still carry a §28.3 disposal obligation that requires
@@ -2846,7 +2846,7 @@ BEZEL_TEST(cross_module_import,
 // with a mini synthetic class source, sema typechecked in a fresh context,
 // expr→symbol mappings remapped to the imported symbols in the main context,
 // and the re-parsed ConstructorDecl attached to the ConstructorSymbol so
-// inlineCtorBody can emit the body with genericSubst_ active (§14.1).
+// inlineCtorBody can emit the body with subst_ active (§14.1).
 
 // (25) §14/#662 Foundation C: imported generic class — int field, ctor stores
 // argument into field. `new Box<int>(42)` → `b.value` == 42. Proves the basic
@@ -2998,7 +2998,7 @@ BEZEL_TEST(cross_module_import,
 // the dtor body text is exported in schema v5 (dtorBodyText on MetaTypeDecl),
 // re-parsed and attached to a DestructorSymbol in the imported type. The
 // emitSpecializedDisposer path calls findDestructor + lowerScopedBlock with
-// genericSubst_ active. Simple correctness test: ctor body stores 42 → value,
+// subst_ active. Simple correctness test: ctor body stores 42 → value,
 // dtor body resets n := 0 (non-trivial body, safe int store). Main returns
 // b.value = 42 (ctor ran); no crash proves dtor body ran safely in the
 // specialized disposer.
@@ -3127,7 +3127,7 @@ BEZEL_TEST(cross_module_import,
 // instantiates the class must compile and link without crashing.
 //
 // Root cause: when emitSpecializedDisposer ran the imported destructor body
-// with genericSubst_ active, staticFieldGlobal tried to copy the initializer
+// with subst_ active, staticFieldGlobal tried to copy the initializer
 // from the template-level imported global (which was an external declaration
 // with nullptr initializer), triggering an LLVM assertion.
 //
@@ -3148,7 +3148,7 @@ BEZEL_TEST(cross_module_import,
     // destructor body. This is the exact shape that triggered the crash
     // (#684: 'GV doesn't have initializer!' from GlobalVariable::getInitializer
     // on the imported external static-field global during specialized-disposer
-    // codegen with genericSubst_ active).
+    // codegen with subst_ active).
     writeSource(aSrc.path,
         "module TagLib; "
         "public class Tag<T> "
@@ -3166,7 +3166,7 @@ BEZEL_TEST(cross_module_import,
         "    Label := label; "
         "  end constructor; "
         // The destructor body accesses the generic static field — this is
-        // the path that crashed: staticFieldGlobal looked up genericSubst_
+        // the path that crashed: staticFieldGlobal looked up subst_
         // and tried to call getInitializer() on the imported external ref.
         "  destructor "
         "    Tag<T>.disposed := Tag<T>.disposed + 1; "
@@ -3180,7 +3180,7 @@ BEZEL_TEST(cross_module_import,
 
     // Module B: imports Tag and instantiates it. This is what triggered the
     // crash in the importer — emitting the imported ctor/dtor body for Tag<int>
-    // with genericSubst_ active hit the LLVM assertion.
+    // with subst_ active hit the LLVM assertion.
     writeSource(bSrc.path,
         "module App; "
         "import TagLib; "
@@ -3230,7 +3230,7 @@ BEZEL_TEST(cross_module_import,
     // Module A: generic class Box<T> with static destroyed: int incremented in
     // the destructor. Different shape from Tag<T> (no owned fields here, just
     // a static + ctor + dtor). This is the minimal combo that triggered #684
-    // when the destructor body accesses the generic static while genericSubst_
+    // when the destructor body accesses the generic static while subst_
     // is active.
     writeSource(aSrc.path,
         "module BoxLib; "

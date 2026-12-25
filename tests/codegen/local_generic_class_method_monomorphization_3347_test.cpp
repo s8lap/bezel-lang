@@ -43,7 +43,7 @@
 // The fix prefers `currentSpecMethodSymbol_->parent` when set: that names
 // the method actually being monomorphized, whose `this` is the receiver on
 // which the base-chain walk must start. For the inlining case this routes
-// the walk through GD (whose `genericSubst_` already binds U→Pt), which then
+// the walk through GD (whose `subst_` already binds U→Pt), which then
 // derives T→Pt and returns the correct specialization. The standalone-body
 // emission case is unaffected — `currentSpecMethodSymbol_` is unset there.
 //

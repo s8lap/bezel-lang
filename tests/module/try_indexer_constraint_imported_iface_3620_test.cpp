@@ -30,7 +30,7 @@
 // loaded metadata (the `xmod_imported_property_narrowing_3616_test.cpp`
 // harness shape) and asserts the diagnostic TEXT, not `hasErrors()`. The
 // return-value codegen path (codegen devirtualizes through
-// genericSubstSemaTy_) is unchanged by the fix and is exercised separately by
+// subst_.semaTypes()) is unchanged by the fix and is exercised separately by
 // the codegen half of #794's tests — the visible defect here is purely the
 // §7.4 acceptance divergence.
 //

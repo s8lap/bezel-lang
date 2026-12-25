@@ -292,7 +292,7 @@ BEZEL_TEST(collection_universal_member_narrowing_2465,
 // `int`, a value type) calling ToString/GetHashCode/Equals must behave
 // IDENTICALLY to before this fix — the narrowed #605 block still types
 // these for it (isDeclaredParam is true), and codegen's
-// genericSubstSemaTy_-based deferred resolution (unaffected by this fix,
+// subst_.semaTypes()-based deferred resolution (unaffected by this fix,
 // which touches only sema's own gate) still computes the real values.
 // VALUE-correct, not just clean compile — the coordinator's own explicit
 // ask, and the exact shape #2433 broke (generic_record_field_590).

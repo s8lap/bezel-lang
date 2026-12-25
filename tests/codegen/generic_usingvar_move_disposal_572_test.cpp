@@ -3,7 +3,7 @@
 // is substituted with a class type.
 //
 // BUG #572: classOfLocal() and usingVarIsMovedClassObject() both failed to
-// resolve through genericSubstSemaTy_ for a MoveExpr whose source operand has
+// resolve through subst_.semaTypes() for a MoveExpr whose source operand has
 // a generic-type-parameter-typed type (declaration == nullptr).
 //
 //   usingVarIsMovedClassObject() calls isClassOrInterfaceRef(ctx_.exprType(...))
@@ -19,7 +19,7 @@
 //
 // FIX: in usingVarIsMovedClassObject, when the MoveExpr's resolved type has
 // declaration == nullptr AND is a single-part name present in
-// genericSubstSemaTy_, look up the concrete substituted TypeRef and test
+// subst_.semaTypes(), look up the concrete substituted TypeRef and test
 // isClassOrInterfaceRef on it instead.  Move already transferred ownership to
 // the using-var slot (item is consumed), so we register exactly one disposal
 // entry and avoid double-dispose of item.
@@ -280,7 +280,7 @@ const char* kNoDoubleFree =
 // a using-var must be disposed exactly once at scope end.
 // Before fix: R._n == 0 (no disposal entry pushed — classOfLocal and
 // usingVarIsMovedClassObject both failed to resolve through
-// genericSubstSemaTy_ for a MoveExpr source whose exprType has no
+// subst_.semaTypes() for a MoveExpr source whose exprType has no
 // declaration).
 BEZEL_TEST(codegen_generic_usingvar_move_disposal_572_28_3_14_1,
            repro_move_owned_param_disposes_at_scope_end_28_3) {

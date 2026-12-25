@@ -4,10 +4,10 @@
 // `Emitter::lowerCall`'s `if (!ms)` block, LlvmBackend_Calls2.cpp).
 //
 // Root cause: `tryLowerValueSemanticsCall`'s #1091 block resolves the bare
-// type-parameter's concrete substitution (via `genericSubstSemaTy_`) and
+// type-parameter's concrete substitution (via `subst_.semaTypes()`) and
 // routes GetHashCode/Equals through `lowerValueSemMethodOn`, but the same
 // commit deliberately left ToString OUT of that redirect, reasoning "ToString
-// already works via the genericSubst path in the ms==null fallback". That
+// already works via the subst_ path in the ms==null fallback". That
 // separate fallback (the `ma->member == "ToString"` case inside `lowerCall`'s
 // `if (!ms)` block) has a branch for a PRIMITIVE concrete substitution
 // (`emitPrimitiveToString`) and for a CLASS/INTERFACE concrete substitution

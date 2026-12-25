@@ -1,12 +1,13 @@
 // fix #768 / §14.1 / §23: a generic type's property getter reads its (possibly
 // nullable) fields with the receiver's CONCRETE type arguments.
 //
-// The CG33b property-getter path set up genericSubst_ (the LLVM type map) from
-// the receiver's type args but NOT genericSubstSemaTy_ (the sema-type map). The
-// getter body resolves a member type like `_v: T?` through genericSubstSemaTy_,
-// so without it the field was read with the wrong (unresolved) type — a wrong
-// value (and, before an earlier fix, an ICmp type-mismatch SIGABRT). The fix
-// builds genericSubstSemaTy_ alongside genericSubst_ and restores both.
+// The CG33b property-getter path set up subst_.llvmTypes() (the LLVM type map)
+// from the receiver's type args but NOT subst_.semaTypes() (the sema-type map).
+// The getter body resolves a member type like `_v: T?` through
+// subst_.semaTypes(), so without it the field was read with the wrong
+// (unresolved) type — a wrong value (and, before an earlier fix, an ICmp
+// type-mismatch SIGABRT). The fix builds subst_.semaTypes() alongside
+// subst_.llvmTypes() and restores both.
 
 #include "support/aot_support.hpp"   // runAot — AOT test harness (JIT->AOT migration, P1)
 #include "test_harness.hpp"

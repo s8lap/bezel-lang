@@ -29,7 +29,7 @@
 // — `$"{val}"` with nothing else evaluates to `""` either way).
 //
 // Fix: LlvmBackend_Exprs.cpp's "For struct" block now resolves a bare,
-// declaration-less `rt` through the active `genericSubstSemaTy_`
+// declaration-less `rt` through the active `subst_.semaTypes()`
 // substitution first — the SAME resolution `emitValueToString`'s own
 // bare-T redirect already performs (LlvmBackend_String.cpp) and the SAME
 // resolution the direct-call bare-T redirect in `lowerCall` already

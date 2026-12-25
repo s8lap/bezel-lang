@@ -86,7 +86,7 @@
 //     unsubstituted sema type (bare `T`) and, on a LLVM i32 value, fell
 //     through to the raw-integer render arm. Fixed by a new
 //     `resolveBareTParamConcreteHoleTy` helper (LlvmBackend_Exprs.cpp) that
-//     re-resolves a bare-`T` hole through the ACTIVE `genericSubstSemaTy_`
+//     re-resolves a bare-`T` hole through the ACTIVE `subst_.semaTypes()`
 //     substitution, gated on the resolved candidate's OWN LLVM shape
 //     actually matching the lowered value (so an unrelated, same-named
 //     parameter from a different scope can't mis-route the hole).

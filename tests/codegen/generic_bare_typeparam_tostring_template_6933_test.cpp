@@ -4,7 +4,7 @@
 // template body had NO lowering at all. Every generic declaration is emitted
 // once unspecialized, with its type parameters erased to the `int` (i32)
 // placeholder; inside that body there is no active substitution
-// (`genericSubstSemaTy_` is empty), so neither of the two ToString redirects
+// (`subst_.semaTypes()` is empty), so neither of the two ToString redirects
 // could resolve the receiver — `tryLowerValueSemanticsCall`'s #1091 / #2469
 // arms and the `if (!ms)` fallback's own primitive-substitution branch both
 // need a substitution. The call therefore fell through to the end of the

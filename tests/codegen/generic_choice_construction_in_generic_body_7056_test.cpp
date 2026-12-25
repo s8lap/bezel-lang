@@ -17,7 +17,7 @@
 // `isUnboundTemplateArg` (#3143: "so all three call this rather than
 // open-coding the test").
 //
-// The FOURTH site — `RecordSubstGuard`, the substitution install the choice
+// The FOURTH site — `recordBindings`, the substitution install the choice
 // CONSTRUCTION path (`lowerCallDispatch`'s `ChoiceCaseSymbol` arm) uses — did
 // NOT apply the rule: it installed `T := i32` (the erased placeholder) for an
 // unbound argument, so `choiceStruct` minted a `%…$spec0` struct for the
@@ -32,7 +32,7 @@
 //   * "PHI node operands are not the same type as the result!" — a case
 //     expression whose arms are generic-choice constructions (row 2).
 //
-// THE FIX. `RecordSubstGuard` applies the same `allUnbound` rule through the
+// THE FIX. `recordBindings` applies the same `allUnbound` rule through the
 // same `isUnboundTemplateArg` predicate, so with every argument unbound it
 // installs NOTHING and the construction lowers at the ERASED layout — the one
 // `lowerTypeRef` returns for the same type. With any BOUND argument nothing

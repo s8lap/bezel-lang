@@ -29,7 +29,7 @@
 //
 // Fix: `isNullableChoiceTy` (mirroring `isNullableRecordTy` exactly) and a
 // matching branch in `nullableValueStructTy` (mirroring the record branch,
-// reusing `choiceStruct` + `RecordSubstGuard` for the generic case) close
+// reusing `choiceStruct` + `recordBindings` for the generic case) close
 // the gap — `isNullableValueTy` now includes choices, so `lowerTypeRef`
 // takes the correct tagged-struct branch for every `C?` before ever
 // reaching the (now genuinely non-nullable-only) later Named/Choice

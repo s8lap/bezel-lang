@@ -4,7 +4,7 @@
 // primitive/record/enum before resolving the type parameter through the active
 // monomorphization, so `x.GetHashCode()` / `x.Equals(y)` with `x: T` (Named, no
 // declaration) fell through to a 0 stub — while ToString on the same
-// unconstrained T already worked (it resolves T→concrete via genericSubst).
+// unconstrained T already worked (it resolves T→concrete via subst_).
 // The fix mirrors the ToString path: resolve T→concrete and route to
 // lowerValueSemMethodOn (primitive/record/enum) or lowerObjectGetHashCode/
 // lowerObjectEquals (class/interface/string/Object). Found by sweep #9.

@@ -275,7 +275,7 @@ BEZEL_TEST(xmod_imported_generic_layout_identical_propget_2945,
 // reference-type instantiation, so the exported stub's offsets are wrong —
 // the decline USED to stay (the pre-#2893 fix #2945 kept the layout-moving
 // arm). Post-#2893 the propertyBodyText carriage closes it: the re-parsed
-// PropertyDecl is monomorphized per instantiation with `genericSubst_`
+// PropertyDecl is monomorphized per instantiation with `subst_`
 // active, the body reads `_w` against the SUBSTITUTED layout (the T→ptr
 // offset, not the T→i32 erased placeholder), and the read returns the right
 // value.

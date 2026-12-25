@@ -15,7 +15,7 @@
 // choice-instantiation substitution through `fieldTy` in the
 // DestructuringPattern case-arm binding (ExprTypecheck.cpp ~11418) so
 // the local symbol's declType is the INSTANTIATED payload type, and
-// (b) the CODEGEN side: install a RecordSubstGuard before the payload
+// (b) the CODEGEN side: install a recordBindings scope before the payload
 // ExtractValue (LlvmBackend_Exprs2.cpp ~5897) so the extracted payload
 // field's LLVM type matches the specialized payload struct (without
 // this the unspecialized {i32} payload slot would be GEP'd into).

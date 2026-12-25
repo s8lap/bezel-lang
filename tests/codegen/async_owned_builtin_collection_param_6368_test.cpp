@@ -721,7 +721,7 @@ BEZEL_TEST(codegen_async_owned_builtin_collection_param_6368,
 // backing (the substitution resolves once, and the collection arm consumes it
 // once). CHARACTERISED, not fixed: the arm-(5) `internal:` warning is still
 // emitted, but from the UNINSTANTIATED TEMPLATE copy of the generic method
-// where `genericSubstSemaTy_` is empty; the per-instantiation copy resolves and
+// where `subst_.semaTypes()` is empty; the per-instantiation copy resolves and
 // frees, which is why there is no leak. That warning is recorded on the issue
 // rather than coded around here.
 //

@@ -32,7 +32,7 @@
 // `mangledTypeName(TypeSymbol*)` authority (§2.8.3 rule 3: "a constructed
 // generic type is identified by its generic's identity plus the identities of
 // its arguments") — mirroring the shape of the local `mangleTy` lambda
-// `LlvmBackend_Setup.cpp`'s genericSubst path (#738) already uses, but as a
+// `LlvmBackend_Setup.cpp`'s subst_ path (#738) already uses, but as a
 // header-level function shared across TUs. Any residual name collision (e.g.
 // two distinct TypeRef* nodes that denote the SAME semantic type) is caught by
 // llvm::Function::Create's Module insertion, which auto-renames via

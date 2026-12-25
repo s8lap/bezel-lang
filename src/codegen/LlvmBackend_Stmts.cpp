@@ -5150,7 +5150,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // resolves a `Named T`→`()` formal through it before its own
         // `Kind::Unit` test — so this is that one predicate, not a second
         // spelling of it. It is a no-op outside a specialization
-        // (`genericSubstSemaTy_` empty) and for every non-type-parameter ref.
+        // (`subst_.semaTypes()` empty) and for every non-type-parameter ref.
         const sema::TypeRef* retValTy =
             rs->value ? resolveTypeParamRef(ctx_.exprType(*rs->value))
                       : nullptr;
@@ -6469,7 +6469,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 bareTypeParamResultIsCopiedString(currentSpecMethodSymbol_,
                                                   declRet)) {
                 // The substitution is read off the ACTIVE instantiation: the
-                // declared `E` resolves through `genericSubstSemaTy_` to the
+                // declared `E` resolves through `subst_.semaTypes()` to the
                 // concrete type this specialization is for. Only a
                 // runtime-managed (`string` / `string?`) substitution takes the
                 // copy — at a class substitution §28.3's callee-side clause 2
@@ -10871,7 +10871,7 @@ const sema::TypeRef* Emitter::forVarType(const ast::ForStmt* fs) {
     return types_->substitute(fs->varType
                                   ? ctx_.resolvedType(*fs->varType)
                                   : sema::forInElementType(ctx_, fs),
-                              genericSubstSemaTy_);
+                              subst_.semaTypes());
 }
 
 // §27.5 / #754: lower a for-loop body, pre-boxing the loop variable into a
@@ -10944,7 +10944,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
             // resolved through the ACTIVE substitution, as every other
             // expression type read in a generic body is.
             const sema::TypeRef* srcElem = types_->substitute(
-                sema::forInElementType(ctx_, &fs), genericSubstSemaTy_);
+                sema::forInElementType(ctx_, &fs), subst_.semaTypes());
             bool uns = srcElem && typeRefIsUnsigned(srcElem);
             llvm::Value* v =
                 builder_.CreateLoad(src->getAllocatedType(), src, "for.src");
@@ -11097,7 +11097,7 @@ bool Emitter::lowerForBody(const ast::ForStmt& fs) {
                                     ? ctx_.resolvedType(*fs.varType)
                                     : types_->substitute(
                                           sema::forInElementType(ctx_, &fs),
-                                          genericSubstSemaTy_));
+                                          subst_.semaTypes()));
                 if (fnVar) cellSeedRetainSlots_[slot] = CellSeedKind::Closure;
                 boxLocalSlot(slot, nb, /*forLoopVar=*/true);
                 locals_[&fs] = nb;
