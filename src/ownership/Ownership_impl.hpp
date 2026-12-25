@@ -780,6 +780,14 @@ public:
     // overrides or implements have an `owned` return? The bound is read there
     // as well as at the member's own declaration. // per §28.14
     void setInheritsOwnedReturn(bool v) { inheritsOwnedReturn_ = v; }
+    // §37.3 (v0.376): the METHOD whose body this pass analyses — the fact
+    // §37.3's one admitted this-rooted disposal needs: the chained
+    // `base.DisposeAsync()` is admitted "in the body of a `DisposeAsync`
+    // override itself, not in a lambda nested in it" (§37.9 step 2's chain).
+    // The method is kept so the receiver's POSITION can be read against it
+    // (a nested lambda is a scope of its own); the OVERRIDE fact is the flag
+    // the check consults. // per §37.3, §37.9
+    void setEnclosingMethod(const ast::MethodDecl* md);
     // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, §3.6 rule 2, v0.359): the
     // analysed body's GENERIC SCOPE — this member's own type parameters and
     // the enclosing type's, with their `where` constraints — for the
@@ -1751,6 +1759,18 @@ private:
     // check so a `move this.f` whose taken value is otherwise discharged is not
     // spuriously rejected. // per §28.8.1
     bool isDestructor_ = false;
+    // §37.3 (v0.376): the ENCLOSING METHOD of the body this pass analyses,
+    // whether that method is a `DisposeAsync` OVERRIDE — the one body in
+    // which §37.3 admits the chained `base.DisposeAsync()` (§37.9 step 2's
+    // chain, and not a disposal of `this`) — and the extents of the LAMBDAS
+    // nested in it (the exemption is for the override body "itself, not in a
+    // lambda nested in it", so the receiver's POSITION decides). Null for
+    // every body that is not a method body (a constructor, a destructor, an
+    // operator, an accessor, an extension body) — and for those the chain is
+    // never admitted. Set by `setEnclosingMethod`. // per §37.3, §37.9
+    const ast::MethodDecl* enclosingMethod_ = nullptr;
+    bool disposeAsyncOverrideBody_ = false;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> nestedLambdaExtents_;
     // §28.3 / §28.6 / §5.11 (#1007): the enclosing method's DECLARED return type
     // and whether it was declared `owned`. An owning-collection / owning-wrapper
     // return type (`OwningArray<T>`, `OwningTask<T>`, `Shared<T>`, …) names ELEMENT
@@ -3807,14 +3827,25 @@ private:
     // the enclosing MemberAccessExpr's span is not reliably populated by the
     // parser). An owning COLLECTION is the exception (§37.3 *Borrowed owning
     // collections*): a borrowed local or a plain call result is refused there.
+    //
+    // `member` is the member the call names (`Dispose` or `DisposeAsync`):
+    // §37.3's one admitted this-rooted disposal is the chained
+    // `base.DisposeAsync()`, and the chain's spelling is part of the
+    // question. // per §37.3, §37.9, v0.376
     void checkDisposeReceiverOwnership(const ast::Expr& spelled,
-                                        bool nullConditional);
+                                        bool nullConditional,
+                                        std::string_view member);
     // The check above for a call `x.Dispose()`, `x!.Dispose()`, `x?.Dispose()`
     // or the same with `DisposeAsync`, awaited or not; a no-op for any other
     // call. Two walks ask: the dataflow, which alone knows what a local owns,
     // and the member-wide structural walk (`scanMemberForFieldReadArgs`), which
     // reaches every body form: §37.3's "check is structural and decidable".
     void checkDisposalCall(const ast::CallExpr& call);
+    // §37.3 (v0.376): an UNQUALIFIED `Dispose()` / `DisposeAsync()` call in a
+    // class body — the implicit `this` receiver. §37.3's borrow-receiver list
+    // names `this`, and the one exemption (the chained `base.DisposeAsync()`)
+    // is a SPELLING, not this one. // per §37.3, §37.9
+    void checkUnqualifiedDisposalCall(const ast::IdentifierExpr& callee);
     // The step the call and the method-group formation (§27.6) share.
     void checkDisposalOf(std::string_view member, const ast::Expr* target,
                          bool nullConditional);
@@ -7336,6 +7367,43 @@ private:
     // applies, and a derived class may not dispose a field it inherits. A
     // `static owned` field is a borrow for everyone (§22.13).
     bool exprIsFieldDisposableHere(const ast::Expr& e) const;
+
+    // §37.3 (v0.376): the DECLARING-TYPE test that §37.3's field admission
+    // and its owning-inline-array slot admission share: "code of class C may
+    // dispose an `owned` field of any C instance it can reach — the same
+    // access symmetry as any private-member touch" (§13.1's class-level
+    // privacy, §11.6's nesting grant). The OBJECT does not matter; the CODE's
+    // type does. // per §37.3, §13.1, §11.6
+    bool codeIsOfDeclaringType(const sema::TypeSymbol* parent) const;
+
+    // §37.3 (v0.376): the receiver of an explicit disposal, when it is a SLOT
+    // of an OWNING inline array (§15.1.1). The slots are owned by the object
+    // that HOLDS the array, so §37.3 admits a disposal of such a slot only
+    // "by code of the owning object's declaring type" when the array is held
+    // by a FIELD; a slot of an array held by an owned local or `owned`
+    // parameter of the body is the other shape §37.3 names. // per §37.3,
+    // §15.1.1
+    enum class InlineArraySlotAccess {
+        NotAnInlineArraySlot,  // the receiver is not an inline-array slot
+        DisposableHere,         // §37.3 admits a disposal of this slot here
+        RefusedHere             // §37.3 admits it nowhere here
+    };
+    InlineArraySlotAccess owningInlineArraySlotAccess(const ast::Expr& e) const;
+
+    // §37.3 (v0.376): the ONE this-rooted disposal §37.3 admits — the chained
+    // `base.DisposeAsync()`, which is §37.9 step 2's chain and not a disposal
+    // of `this`. It is admitted "in the body of a `DisposeAsync` override
+    // itself, not in a lambda nested in it", so the answer needs the analysed
+    // body (the override) AND the receiver's position (a nested lambda is a
+    // scope of its own). // per §37.3, §37.9
+    bool disposeAsyncChainIsAdmittedHere(const ast::Expr& receiver) const;
+
+    // §37.3 (v0.376): the this-rooted refusal, shared by the three spellings
+    // the rule names — the `this` spelling, the `base` spelling, and the
+    // IMPLICIT receiver of an unqualified `Dispose()` / `DisposeAsync()`
+    // call — so they cannot disagree about the rule. // per §37.3
+    void reportThisRootedDisposal(SourceLocation loc, std::string_view receiver,
+                                  std::string_view remedy);
 
     // §28.6 / §5.11 (#1493): does every reachable `return` under `s` return
     // the wrapper-receiver-field-borrow shape above? Sets `sawReturn` when at

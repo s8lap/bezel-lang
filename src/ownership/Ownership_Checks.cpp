@@ -7083,6 +7083,33 @@ void MethodOwnership::checkDisposalCall(const ast::CallExpr& call) {
     else if (const auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(
                  call.callee.get()))
         checkDisposalOf(nm->member, nm->target.get(), /*nullConditional=*/true);
+    else if (const auto* id =
+                 dynamic_cast<const ast::IdentifierExpr*>(call.callee.get()))
+        checkUnqualifiedDisposalCall(*id);
+}
+
+// §37.3 (v0.376): an UNQUALIFIED `Dispose()` / `DisposeAsync()` call in a
+// class body is a call on `this` — the implicit receiver. §37.3's
+// borrow-receiver list names `this` ("an object may not dispose itself out
+// from under its owner"), and the ONE exemption is the chained
+// `base.DisposeAsync()` — a SPELLING, not this one: the chain is §37.9
+// step 2's chain, while an unqualified call dispatches on `this` (virtually,
+// so in an override it would re-enter the override).
+//
+// The refusal is the `this` arm's own, so the two spellings of the same
+// receiver cannot disagree about the rule. This is the shape issue #11325
+// measured: `await DisposeAsync();` in an ordinary method of a class whose
+// base declares a virtual `DisposeAsync`.
+// per §37.3, §37.9, v0.376
+void MethodOwnership::checkUnqualifiedDisposalCall(
+    const ast::IdentifierExpr& callee) {
+    if (callee.name != "Dispose" && callee.name != "DisposeAsync") return;
+    // Only a MEMBER call: the callee must have resolved to a method (a local
+    // function value named `Dispose` is not a disposal of `this`).
+    if (!dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(callee))) return;
+    reportThisRootedDisposal(
+        callee.span.begin, "this",
+        "let the owner dispose it, or do the work in this class's `destructor`");
 }
 
 void MethodOwnership::checkDisposalOf(std::string_view member,
@@ -7090,7 +7117,7 @@ void MethodOwnership::checkDisposalOf(std::string_view member,
                                       bool nullConditional) {
     if (member != "Dispose" && member != "DisposeAsync") return;
     if (!target) return;
-    checkDisposeReceiverOwnership(*target, nullConditional);
+    checkDisposeReceiverOwnership(*target, nullConditional, member);
 }
 
 void MethodOwnership::checkGeneratedDisposeReceiverDisposed(
@@ -25890,10 +25917,172 @@ bool MethodOwnership::exprIsFieldDisposableHere(const ast::Expr& e) const {
                          modifier) != field->modifiers.end();
     };
     if (!has("owned") || has("static")) return false;
-    if (field->parent->decl == enclosingType_) return true;
+    return codeIsOfDeclaringType(field->parent);
+}
+
+// §37.3 (v0.376): the DECLARING-TYPE test, shared by §37.3's two field-shaped
+// admissions — the `owned`-field one ("code of class C may dispose an `owned`
+// field of any C instance it can reach — the same access symmetry as any
+// private-member touch", §13.1's class-level privacy) and the owning-inline-
+// array slot one ("a slot of an owning inline array a field holds — read by
+// code of the owning object's declaring type"). The OBJECT does not matter;
+// the CODE's type does, and §11.6's nesting grant applies on both sides (a
+// nested class may reach the enclosing type's members, and the enclosing type
+// may reach a nested class's).
+//
+// Split out of `exprIsFieldDisposableHere` so the two admissions read ONE
+// test and cannot drift apart: the `owned`-field admission adds the modifier
+// requirement on top of this one, the slot admission does not (an inline
+// array is a VALUE type, so its field carries no `owned` modifier — the
+// slots it holds are owned by the object that holds the array).
+// per §37.3, §13.1, §11.6, v0.376
+bool MethodOwnership::codeIsOfDeclaringType(
+    const sema::TypeSymbol* parent) const {
+    if (!parent || !enclosingType_) return false;
+    if (parent->decl == enclosingType_) return true;
     const sema::TypeSymbol* here = typeSymbolOf(enclosingType_, ctx_);
-    return sema::isNestedWithin(here, field->parent) ||
-           sema::isNestedWithin(field->parent, here);
+    return sema::isNestedWithin(here, parent) ||
+           sema::isNestedWithin(parent, here);
+}
+
+// §37.3 (v0.376): the receiver of an explicit disposal, when it is a SLOT of
+// an OWNING inline array (§15.1.1). The slots of such an array are owned by
+// the object that HOLDS the array — "a slot of an owning inline array a field
+// holds — read by code of the owning object's declaring type, or a slot of an
+// owning inline array held by an owned local or `owned` parameter of the body".
+//
+// The HOLDING form is what decides, and it is read off the array expression
+// itself (`o.S[0]` holds the array in the FIELD `S`; `arr[0]` holds it in the
+// LOCAL `arr`):
+//   * a FIELD-held slot — §37.3 admits a disposal of it by code of the field's
+//     declaring type, and nowhere else: the slot belongs to the object that
+//     holds the array, so any other code disposing it disposes a value the
+//     holder still owns (§37.3's borrow-receiver list, §37.1's
+//     dispose-exactly-once);
+//   * a LOCAL- or PARAMETER-held slot — the holder is in the body, so the
+//     slot is the body's own (§37.3's "held by an owned local or `owned`
+//     parameter of the body"). These keep today's admission.
+//
+// The refusal is the FIELD-held case outside the declaring type — the shape
+// issue #11325 measured (`o.S[0].Dispose()` from a class that does not
+// declare `S`).
+// per §37.3, §15.1.1, §37.1, v0.376
+MethodOwnership::InlineArraySlotAccess
+MethodOwnership::owningInlineArraySlotAccess(const ast::Expr& e) const {
+    const auto* ix = dynamic_cast<const ast::IndexExpr*>(&e);
+    if (!ix || !ix->target) return InlineArraySlotAccess::NotAnInlineArraySlot;
+    const sema::TypeRef* tt = ctx_.exprType(*ix->target);
+    if (!tt || tt->kind != sema::TypeRef::Kind::InlineArray ||
+        !tt->arrayOwned)
+        return InlineArraySlotAccess::NotAnInlineArraySlot;
+    // The HOLDER of the array. A field read (`o.S`, or the implicit-`this`
+    // `S`) is the shape §37.3 gates on the declaring type; a local or a
+    // parameter of the body is the shape §37.3 admits outright.
+    const ast::Expr* holder = lookThroughForceUnwrap(ix->target.get());
+    if (const auto* field =
+            dynamic_cast<sema::FieldSymbol*>(ctx_.exprSymbol(*holder))) {
+        return codeIsOfDeclaringType(field->parent)
+                   ? InlineArraySlotAccess::DisposableHere
+                   : InlineArraySlotAccess::RefusedHere;
+    }
+    return InlineArraySlotAccess::DisposableHere;
+}
+
+// §37.3 (v0.376): the ONE this-rooted disposal §37.3 admits — the chained
+// `base.DisposeAsync()`. §37.9 step 2's chain is not a disposal of `this`,
+// so it is admitted — but only "in the body of a `DisposeAsync` override
+// itself, not in a lambda nested in it".
+//
+// Both halves are read here:
+//   * the BODY — the enclosing method must be a `DisposeAsync` OVERRIDE (the
+//     `override` modifier is what makes it an override of the base member);
+//   * the POSITION — the receiver must not sit inside a lambda nested in that
+//     body. The lambda extents are collected by `setEnclosingMethod` (the
+//     enclosing method's own lambdas), so the test does not depend on WHICH
+//     walk reached the disposal: a lambda body is a scope of its own, and the
+//     exemption is the override body's own.
+// per §37.3, §37.9, v0.376
+bool MethodOwnership::disposeAsyncChainIsAdmittedHere(
+    const ast::Expr& receiver) const {
+    if (!disposeAsyncOverrideBody_) return false;
+    if (!enclosingMethod_) return false;
+    const std::uint32_t at = receiver.span.begin.offset;
+    for (const auto& extent : nestedLambdaExtents_)
+        if (at >= extent.first && at <= extent.second) return false;
+    return true;
+}
+
+// §37.3 (v0.376): the this-rooted refusal, shared by the three spellings the
+// rule names so they cannot disagree about it: the `this` spelling, the
+// `base` spelling (the base part of the receiver — the same this-rooted
+// value), and the IMPLICIT receiver of an unqualified `Dispose()` /
+// `DisposeAsync()` call in a class body.
+//
+// The wording is the one the `this` arm has always used — the corpus cases
+// s28_6_0012 / s28_6_0033 / s28_6_0060 pin its needles ("dispose itself",
+// "cannot call `Dispose()` on `this`") — with the section number restamped to
+// the section the rule now lives in (§37.3, v0.376).
+//
+// The report is a `reportOnce` because THREE walks can reach the same call —
+// the dataflow's two (`recordMovesIn`, `handleDischarge`) and the structural
+// member walk (§37.3's "check is structural and decidable") — and the
+// unqualified spelling reaches all three, so a plain `report` would emit the
+// same refusal twice at the same place.
+// per §37.3, v0.376
+void MethodOwnership::reportThisRootedDisposal(SourceLocation loc,
+                                                std::string_view receiver,
+                                                std::string_view remedy) {
+    reportOnce(Severity::Error, loc,
+               "cannot call `Dispose()` on `" + std::string(receiver) +
+                   "` (§37.3 \"Who may call Dispose()\") — an object may not "
+                   "dispose itself out from under its owner; " +
+                   std::string(remedy));
+}
+
+// §37.3 (v0.376): the METHOD whose body this pass analyses. The facts the
+// this-rooted disposal rule needs are read off it: whether it is a
+// `DisposeAsync` OVERRIDE (the one body in which §37.3 admits the chained
+// `base.DisposeAsync()`), and the extents of the lambdas nested in it (the
+// exemption is for the override body "itself, not in a lambda nested in it").
+//
+// The lambda extents are the BODY's, not the literal's: a disposal inside a
+// nested lambda's body is inside the lambda, and a disposal in the
+// override's own statements is not. A lambda nested in a lambda is covered
+// by the outer lambda's extent too, so one test answers both.
+// per §37.3, §37.9, v0.376
+void MethodOwnership::setEnclosingMethod(const ast::MethodDecl* md) {
+    enclosingMethod_ = md;
+    disposeAsyncOverrideBody_ = false;
+    nestedLambdaExtents_.clear();
+    if (!md) return;
+    const bool isOverride =
+        std::find(md->modifiers.begin(), md->modifiers.end(), "override") !=
+        md->modifiers.end();
+    disposeAsyncOverrideBody_ = isOverride && md->name == "DisposeAsync";
+    std::vector<const ast::LambdaExpr*> lambdas;
+    for (const auto& s : md->stmts)
+        if (s) collectBodyLambdas(*s, lambdas);
+    if (md->exprBody) collectBodyLambdasExpr(*md->exprBody, lambdas);
+    for (const ast::LambdaExpr* lam : lambdas) {
+        if (!lam) continue;
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
+        bool any = false;
+        if (lam->exprBody) {
+            begin = lam->exprBody->span.begin.offset;
+            end = lam->exprBody->span.end.offset;
+            any = true;
+        }
+        for (const auto& s : lam->stmts) {
+            if (!s) continue;
+            const std::uint32_t b = s->span.begin.offset;
+            const std::uint32_t e = s->span.end.offset;
+            if (!any || b < begin) begin = b;
+            if (!any || e > end) end = e;
+            any = true;
+        }
+        if (any) nestedLambdaExtents_.emplace_back(begin, end);
+    }
 }
 
 // §28.6 / §5.11 (#1493). See the header for the full contract. Statement

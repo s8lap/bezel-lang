@@ -15232,7 +15232,8 @@ static bool everyValueIsMoved(const ast::Expr& e, bool plain,
 // plain call result IS known to be a borrow, so what the class receivers leave
 // unenforced above is refused.
 void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
-                                                     bool nullConditional) {
+                                                     bool nullConditional,
+                                                     std::string_view member) {
     // `x!` is classified as `x` is (§17.8), and so is `x!!`: every leg below
     // reads `recv`.
     const ast::Expr& recv = *peelForceUnwraps(&spelled);
@@ -15402,7 +15403,7 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
         const bool isBinding = dynamic_cast<sema::LocalSymbol*>(named) ||
                                dynamic_cast<sema::ParameterSymbol*>(named);
         if (!isBinding || !isClassOrInterfaceResult(ctx_.exprType(value))) {
-            checkDisposeReceiverOwnership(part, nullConditional);
+            checkDisposeReceiverOwnership(part, nullConditional, member);
             return;
         }
         if (disposalRefusedAt(value.span.begin)) return;
@@ -15554,12 +15555,30 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
 
     if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&recv)) {
         if (id->name == "this") {
-            report(
-                Severity::Error, loc,
-                "cannot call `Dispose()` on `this` (§28.6 \"Who may call "
-                "Dispose()\") — an object may not dispose itself out from "
-                "under its owner; let the owner dispose it, or do the work "
-                "in this class's `destructor`");
+            reportThisRootedDisposal(
+                loc, "this",
+                "let the owner dispose it, or do the work in this class's "
+                "`destructor`");
+            return;
+        }
+        // §37.3 (v0.376): the `base` spelling is this-rooted too — `base` is
+        // the base-class projection of the receiver (§22.3), so a disposal
+        // through it is a disposal of `this`. §37.3's borrow-receiver list
+        // names `this` and allows ONE this-rooted spelling: the chained
+        // `base.DisposeAsync()`, "in the body of a `DisposeAsync` override
+        // itself, not in a lambda nested in it" (§37.9 step 2's chain). Every
+        // other this-rooted disposal call is refused "in that body or
+        // elsewhere".
+        if (id->name == "base") {
+            if (member == "DisposeAsync" &&
+                disposeAsyncChainIsAdmittedHere(recv))
+                return;
+            reportThisRootedDisposal(
+                loc, "base",
+                "`base` is the base-class projection of the receiver, so a "
+                "disposal through it is a disposal of `this`; the one "
+                "admitted spelling is `base.DisposeAsync()` in the body of a "
+                "`DisposeAsync` override itself (§37.9 step 2's chain)");
             return;
         }
         sema::Symbol* sym = ctx_.exprSymbol(*id);
@@ -15672,6 +15691,48 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
                         "\"Who may call Dispose()\", §28.11) — iterate the "
                         "collection directly, or bind the item to an owned "
                         "location first");
+                    return;
+                }
+                // §41.1 (v0.376): the DEFAULT iteration over an OWNING
+                // collection yields ELEMENT BORROWS — "reads — the indexer-get
+                // and default iteration — produce borrows whose source is the
+                // collection", and "the collection still owns its elements
+                // after iteration". §37.3's borrow-receiver list names "an
+                // element borrow of an owning collection" (with the remedy:
+                // `Remove`/`RemoveAt`, the indexer-set, or `move coll[i]`), and
+                // its receiver list says in so many words that "an element of
+                // an owning collection is a borrow". So the loop variable of
+                // the default iteration is a borrow the loop body does not
+                // own, and disposing it is refused.
+                //
+                // The DRAIN iteration is the exception and stays admitted:
+                // `Drain()` returns an `IOwningEnumerable<T>` whose static
+                // type selects §29.2's owning path, so it yields OWNED
+                // elements ("a Drain-style owning enumerable yields OWNED
+                // elements, so disposing them is legal"). That is why the test
+                // is on the iterable's OWNING-COLLECTION head and not on the
+                // owning-iterable-interface head.
+                if (fs->iterable) {
+                    if (const sema::TypeRef* it =
+                            ctx_.exprType(*fs->iterable)) {
+                        if (it->kind == sema::TypeRef::Kind::Named &&
+                            common::isOwningCollectionHead(it->headName())) {
+                            reportOnce(
+                                Severity::Error, loc,
+                                std::string("cannot call `Dispose()` on "
+                                "iteration variable `") +
+                                    std::string(id->name) +
+                                    "`: the default iteration over an owning "
+                                    "collection yields a borrow of each "
+                                    "element, and the collection still owns "
+                                    "its elements (§41.1, §37.3 \"Who may call "
+                                    "Dispose()\") — take the element out first "
+                                    "with `Remove`/`RemoveAt`, the indexer-set, "
+                                    "or `move coll[i]`, or iterate "
+                                    "`coll.Drain()`, whose elements are owned");
+                            return;
+                        }
+                    }
                 }
                 return;
             }
@@ -15795,6 +15856,29 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
             return;
         }
         // Unresolved / other: conservatively not rejected.
+        return;
+    }
+
+    // §37.3 (v0.376): a SLOT of an OWNING inline array. The slots of such an
+    // array are owned by the object that HOLDS the array, so §37.3 admits a
+    // disposal of such a slot "by code of the owning object's declaring
+    // type" — the same declaring-type symmetry the `owned`-field admission
+    // applies ("code of class C may dispose an `owned` field of any C
+    // instance it can reach"). Any other code disposing the slot disposes a
+    // value the holder still owns — the shape issue #11325 measured
+    // (`o.S[0].Dispose()` from a class that does not declare `S`).
+    //
+    // A slot of an array held by an owned local or `owned` parameter of the
+    // body is the OTHER shape §37.3 names and keeps today's admission.
+    if (owningInlineArraySlotAccess(recv) ==
+        InlineArraySlotAccess::RefusedHere) {
+        reportOnce(
+            Severity::Error, loc,
+            "cannot call `Dispose()` on a slot of an owning inline array that "
+            "another object holds (§37.3 \"Who may call Dispose()\") — the "
+            "slots of such an array are owned by the object that holds it, "
+            "and only code of that object's declaring type may dispose them; "
+            "dispose the holding object instead, or move the slot out first");
         return;
     }
 
@@ -23988,6 +24072,13 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         if (md->bodyKind == ast::MethodBodyKind::Block) {
             MethodOwnership mo(ctx, enclosingType);
             describeReceiver(mo);
+            // §37.3 (v0.376): the this-rooted disposal rule needs the body's
+            // own facts — whether this method is a `DisposeAsync` OVERRIDE (the
+            // one body in which the chained `base.DisposeAsync()` is
+            // admitted) and the extents of the lambdas nested in it (the
+            // exemption is for the override body "itself, not in a lambda
+            // nested in it"). // per §37.3, §37.9
+            mo.setEnclosingMethod(md);
             // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, v0.359): the
             // body's generic scope, for the owning-collection element-category
             // question (a type-parameter element type is a class/interface at
@@ -24030,6 +24121,10 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // on expression bodies). // per §28.3, §5.11
             MethodOwnership mo(ctx, enclosingType);
             describeReceiver(mo);
+            // §37.3 (v0.376): the same body facts as the block-bodied twin
+            // above — the this-rooted disposal rule reads them. // per §37.3,
+            // §37.9
+            mo.setEnclosingMethod(md);
             mo.runExprBodyOwningReturnCheck(
                 *md->exprBody, paramSymsOf(m, ctx),
                 md->returnType.get(), md->returnOwned, methodIsAsync(*md),
@@ -24524,6 +24619,13 @@ void checkMember(const ast::Member& m, sema::SemaContext& ctx,
                  const ast::ExtensionDecl* enclosingExtension) {
     checkMemberFlow(m, ctx, enclosingType, enclosingExtension);
     MethodOwnership mo(ctx, enclosingType);
+    // §37.3 (v0.376): the this-rooted disposal rule needs the member's own
+    // body facts — whether it is a `DisposeAsync` OVERRIDE (the one body in
+    // which the chained `base.DisposeAsync()` is admitted) and the extents of
+    // the lambdas nested in it (the exemption is for the override body
+    // "itself, not in a lambda nested in it"). // per §37.3, §37.9
+    if (const auto* md = dynamic_cast<const ast::MethodDecl*>(&m))
+        mo.setEnclosingMethod(md);
     mo.scanMemberForFieldReadArgs(m);
     // fix #8963 (§28.3 closure bullet, *Provenance* clause 3 / *Set-erasing
     // positions*, v0.359): the §28.3 *Set-erasing positions* rule reached a
