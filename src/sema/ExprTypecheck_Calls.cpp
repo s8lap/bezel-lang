@@ -3000,6 +3000,44 @@ bool builtinArgIsDeclaredEntity(const TypeRef* argTy, std::string_view name) {
     return builtinTypeIsCompilerBuiltin(argTy);
 }
 
+// fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): is `t` a `Task`-FAMILY
+// VALUE — `Task`, `Task<T>` or `OwningTask<T>` — the compiler's OWN entity?
+//
+// stdlib §6.7's own words: "The parameter type `Task` accepts any subtype:
+// `Task`, `Task<T>`, and `OwningTask<T>` all satisfy the parameter." So the
+// admitted set at a `Task`-typed position is the whole family.
+//
+// The DISCRIMINATOR is the DECLARED ENTITY, never the spelling: a USER's own
+// `class Task` is a DIFFERENT type that merely shares the name, and
+// admitting it at a `Task`-typed position hands the callee an object whose
+// layout it does not expect — the same rule #8015 established for the
+// standard library's named types, and the same rule the #7200 round-2 fix
+// established for the HEAD (a user type named `Task` is not the built-in
+// `Task`).
+static bool isTaskFamilyValueType(const TypeRef* t) {
+    return builtinArgIsDeclaredEntity(t, "Task") ||
+           builtinArgIsDeclaredEntity(t, "OwningTask");
+}
+
+// fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): is `t` an ARRAY whose
+// ELEMENT is a `Task`-family value — `Array<Task>` / `Array<Task<T>>` /
+// `OwningArray<Task>` / `OwningArray<Task<T>>` /
+// `OwningArray<OwningTask<T>>`?
+//
+// (stdlib §6.7's own list declares those forms.)
+//
+// The ELEMENT decides, because the element is what the aggregate consumes:
+// an `Array<int>` is not a task array whatever its head says, and an
+// `Array<OwningTask<int>>` is.
+static bool isTaskFamilyArrayType(const TypeRef* t) {
+    if (!t || t->kind != TypeRef::Kind::Named || t->nullable) return false;
+    const std::string_view head = callsNamedTypeSimpleName(t);
+    if (head != "Array" && head != "OwningArray") return false;
+    if (!builtinTypeIsCompilerBuiltin(t)) return false;
+    if (t->genericArgs.empty() || !t->genericArgs[0]) return false;
+    return isTaskFamilyValueType(t->genericArgs[0]);
+}
+
 // per §15.4 (#1174): the admissible TARGET types for a collection literal are a
 // CLOSED list — an inline array, `Array<T>`/`OwningArray<T>`, `Set`, `Stack`,
 // `Queue`, `LinkedList`, `Dictionary`, and user types declared
@@ -39917,6 +39955,12 @@ std::string builtinParamTypePhrase(std::uint32_t kind) {
     // fix #7999 (stdlib §3.2, §4.14, §5.1, v0.350): the byte span — the
     // `destination` stdlib §3.2 declares as `Span<byte>`.
     if (kind & common::kBPTSpanByte) return "a `Span<byte>`";
+    // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): the `Task` family's
+    // own declared types — an `Exception`-derived class, a `Task`-family
+    // VALUE and an ARRAY of Task-family values.
+    if (kind & common::kBPTException) return "an `Exception`";
+    if (kind & common::kBPTTaskFamily) return "a `Task`";
+    if (kind & common::kBPTTaskArray) return "an `Array<Task>`";
     return "the declared type";
 }
 
@@ -39947,6 +39991,11 @@ std::string builtinParamTypeSpelling(std::uint32_t kind) {
     if (kind & common::kBPTRangeInt) return "Range<int>";
     // fix #7999 (stdlib §3.2, §4.14, §5.1, v0.350): the byte span.
     if (kind & common::kBPTSpanByte) return "Span<byte>";
+    // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): the `Task` family's
+    // own declared types.
+    if (kind & common::kBPTException) return "Exception";
+    if (kind & common::kBPTTaskFamily) return "Task";
+    if (kind & common::kBPTTaskArray) return "Array<Task>";
     return "the declared type";
 }
 
@@ -40202,6 +40251,19 @@ bool ExprTC::builtinArgAdmitsKind(const ast::Expr* argExpr, TypeRef* argTy,
             // destination — a read-only view is not (§5.1 carries no
             // span-to-span conversion).
             if (bit == common::kBPTSpanByte && isWritableByteSpanType(argTy))
+                return true;
+            // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): the `Task`
+            // family's OWN declared types — an `Exception`-derived class
+            // (stdlib §6.7's `FromException(owned exception: Exception)`,
+            // §31.4's own exception hierarchy), a `Task`-family VALUE
+            // (`FireAndForget(owned task: Task)`), and an ARRAY of Task-family
+            // values (`WhenAll` / `WhenAny` / `WhenEach`, borrowing and
+            // owning).
+            if (bit == common::kBPTException && isExceptionDerivedClass(argTy))
+                return true;
+            if (bit == common::kBPTTaskFamily && isTaskFamilyValueType(argTy))
+                return true;
+            if (bit == common::kBPTTaskArray && isTaskFamilyArrayType(argTy))
                 return true;
             continue;
         }
@@ -42092,16 +42154,27 @@ void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
     const std::vector<common::BuiltinParamForm> forms =
         common::builtinParamForms(head, member, ce.args.size());
     if (forms.empty()) return;
-    const common::BuiltinParamForm& form = forms.front();
     // The standard library's section that declares this head — quoted in the
     // refusal so the diagnostic points at the declaration, not at the
     // compiler.
     const char* section = head == "Task" ? "6.7" : "2.12";
-    for (std::size_t p = 0; p < form.total; ++p) {
+    // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): SEVERAL DECLARED
+    // FORMS of the same arity — stdlib §6.7's `WhenAll` family declares FIVE
+    // of them, with DIFFERENT parameter types (`Array<Task>` /
+    // `Array<Task<T>>` / `OwningArray<Task>` / `OwningArray<Task<T>>` /
+    // `OwningArray<OwningTask<T>>`) — admit an argument when ANY of them
+    // admits it, which is §22.6's overload selection: the call is applicable
+    // when SOME candidate takes it. A gate that read only the FIRST form
+    // would refuse the legal `Array<Task<int>>` argument (the generic form's
+    // own parameter type) and admit only the bare `Array<Task>` one.
+    //
+    // The refusal still names ONE declared type — the first form's own
+    // opinion at that position — so the message reads like the house one.
+    std::size_t maxPos = 0;
+    for (const auto& f : forms)
+        if (f.total > maxPos) maxPos = f.total;
+    for (std::size_t p = 0; p < maxPos; ++p) {
         if (p >= ce.args.size()) break;
-        const std::uint32_t kinds =
-            p < form.kinds.size() ? form.kinds[p] : common::kBPTAny;
-        if (kinds == common::kBPTAny) continue;  // no type opinion here
         const ast::CallArgument& arg = ce.args[p];
         if (!arg.value || arg.isDiscard) continue;
         // §22.3: a `ref`/`out`/`owned`/`scoped` modifier aliases or transfers
@@ -42120,10 +42193,28 @@ void ExprTC::checkBuiltinStaticDeclaredParams(const ast::CallExpr& ce) {
              argTy->headName() == "TimeSpan"))
             continue;
         // §5.1: is the argument admissible at a parameter whose DECLARED
-        // type is `kinds`? The shared admission test answers it — identity,
-        // the conversion table's widening, and the value-based constant
-        // narrowing.
-        if (builtinArgAdmitsKind(arg.value.get(), argTy, kinds)) continue;
+        // type is the position's opinion? The shared admission test answers
+        // it — identity, the conversion table's widening, and the
+        // value-based constant narrowing — and for the `Task` family's own
+        // declared types the DECLARED ENTITY (the compiler's own `Task` /
+        // `Task<T>` / `OwningTask<T>`, never a user's class of the same
+        // name) and the array's ELEMENT type.
+        std::uint32_t kinds = common::kBPTAny;  // the FIRST form's opinion
+        bool haveOpinion = false;
+        bool admitted = false;
+        for (const auto& f : forms) {
+            if (p >= f.total) continue;
+            const std::uint32_t k =
+                p < f.kinds.size() ? f.kinds[p] : common::kBPTAny;
+            if (k == common::kBPTAny) continue;
+            if (!haveOpinion) { kinds = k; haveOpinion = true; }
+            if (builtinArgAdmitsKind(arg.value.get(), argTy, k)) {
+                admitted = true;
+                break;
+            }
+        }
+        if (!haveOpinion) continue;  // no type opinion at this position
+        if (admitted) continue;
         // THE REFUSAL. The wording is the `Encoding.GetBytes` gate's
         // (#7999) — the two refusals of the §5.1 question at a built-in
         // position read alike — with this gate's own head, section and issue.

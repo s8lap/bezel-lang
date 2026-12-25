@@ -801,7 +801,7 @@ struct BuiltinParamRow {
     std::string_view sig;
 };
 
-constexpr std::array<BuiltinParamRow, 490> kBuiltinParams = {{
+constexpr std::array<BuiltinParamRow, 502> kBuiltinParams = {{
     // fix #7421 (stdlib §9.6, §5.1, §7.3, v0.345): the §9.6 `String` head's
     // DECLARED PARAMETER TYPES, transcribed from the standard library's own
     // listing.
@@ -1954,6 +1954,61 @@ constexpr std::array<BuiltinParamRow, 490> kBuiltinParams = {{
     {"BitConverter", "Int64BitsToDouble", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTLong, 0, 0, 0, 0, 0, 0, 0}, "Int64BitsToDouble(value: long): double"},
     {"Task", "Delay", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int): Task"},
     {"Task", "Delay", 2, 2, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTInt, 0, 0, 0, 0, 0, 0, 0}, "Delay(milliseconds: int, token: CancellationToken): Task"},
+    // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): the REST of the
+    // `Task` family's declared parameter types — the members #7200's rows
+    // did not reach.
+    //
+    // THE DEFECT, MEASURED on this lane's base (`73022ecbf`, spec v0.377),
+    // `build/bezelc` rebuilt at that tip:
+    //
+    //   var i: int := 5;  var t := Task.WhenAll(i);
+    //     -> the COMPILER ABORTED: "Call parameter type does not match
+    //        function signature! … bezelc: codegen error: IR verification
+    //        failed (malformed IR emitted)". The call was emitted with an
+    //        `i32` where the runtime function wants a pointer.
+    //   var i: int := 5;  var t := Task.WhenAny(i);   -> the same abort.
+    //   var i: int := 5;  var t := Task.WhenEach(i);   -> the same abort.
+    //   var t := Task.FromException(5);                 -> the same abort.
+    //   var i: int := 5;  Task.FireAndForget(i);       -> the same abort.
+    //
+    // Every one of those is a program the standard library's document does
+    // not define, and §5.1 decides each of them: the `Task` family's
+    // declared parameter types are `Array<Task>` / `Array<Task<T>>` /
+    // `OwningArray<...>`, an `Exception` and a `Task`-family value
+    // (`FireAndForget`), and an `int` is none of them: §5.1's table lists
+    // no row from an integer to any of them, and no reference conversion
+    // reaches them either. (The task family's declared parameter types are
+    // the standard library document's own list.)
+    //
+    // THE ROWS. One row per DECLARED FORM (stdlib §6.7's own list), each
+    // carrying the declared type of its single parameter in the table's own
+    // §5.1 vocabulary. The `WhenAll` family declares FIVE forms with
+    // DIFFERENT parameter types, so the §5.1 gate admits an argument at
+    // that position when ANY of the forms admits it (§22.6's overload
+    // selection) — a gate that read only the first form would refuse the
+    // legal `Array<Task<int>>` argument at the generic form.
+    //
+    // THE PARAMETER NAMES ARE EMPTY on purpose, exactly as #7200's rows
+    // are: `builtinParamNameCandidates` skips a row that carries no §22.5
+    // name, so these rows add NO named-argument surface.
+    //
+    // `Task.FromResult<T>(value: T)` and `Task.FromOwnedResult<T>(owned
+    // value: T)` declare a BARE TYPE PARAMETER, which §14.5 phase 1 binds
+    // to the argument's own type — so those positions carry NO type opinion
+    // (`kBPTAny`) and no row is transcribed for them. `Task.FromCancelled`
+    // declares no parameter at all.
+    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll(tasks: Array<Task>): Task"},
+    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll<T>(tasks: Array<Task<T>>): Task<Array<T>>"},
+    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll<T>(owned tasks: OwningArray<OwningTask<T>>): OwningTask<OwningArray<T>>"},
+    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll(owned tasks: OwningArray<Task>): Task"},
+    {"Task", "WhenAll", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAll<T>(owned tasks: OwningArray<Task<T>>): Task<Array<T>>"},
+    {"Task", "WhenAny", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenAny(tasks: Array<Task>): Task<int>"},
+    {"Task", "WhenEach", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach(tasks: Array<Task>): IAsyncEnumerable<Task>"},
+    {"Task", "WhenEach", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach<T>(tasks: Array<Task<T>>): IAsyncEnumerable<Task<T>>"},
+    {"Task", "WhenEach", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskArray, 0, 0, 0, 0, 0, 0, 0}, "WhenEach<T>(owned tasks: OwningArray<OwningTask<T>>): IAsyncEnumerable<OwningTask<T>>"},
+    {"Task", "FromException", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTException, 0, 0, 0, 0, 0, 0, 0}, "FromException(owned exception: Exception): Task"},
+    {"Task", "FromException", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTException, 0, 0, 0, 0, 0, 0, 0}, "FromException<T>(owned exception: Exception): Task<T>"},
+    {"Task", "FireAndForget", 1, 1, 0x01, {"", "", "", "", "", "", "", ""}, {kBPTTaskFamily, 0, 0, 0, 0, 0, 0, 0}, "FireAndForget(owned task: Task)"},
 }};
 
 

@@ -335,6 +335,14 @@ KIND_BITS = {
     # interface kinds only, so this position carried NO type opinion and
     # the §5.1 admission gate could not fire there.
     "kBPTException": "Exception",
+    # fix #11406 (stdlib §6.7, §5.1, v0.377): the `Task` family's OWN
+    # declared parameter types — a `Task`-family VALUE
+    # (`FireAndForget(owned task: Task)`) and an ARRAY of Task-family values
+    # (`WhenAll` / `WhenAny` / `WhenEach`, borrowing and owning).  The bits
+    # are a vocabulary EXTENSION (one more declared type the table can
+    # name); they relax nothing the checker decides.
+    "kBPTTaskFamily": "Task",
+    "kBPTTaskArray": "Array<Task>",
 }
 
 # ── the §-citations (fix #8021) ────────────────────────────────────────────

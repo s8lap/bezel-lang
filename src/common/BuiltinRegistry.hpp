@@ -957,6 +957,40 @@ enum BuiltinParamType : std::uint32_t {
     // `int` slot and aborted the LLVM verifier ("Load operand must be a
     // pointer"). A class-typed position needs a class-typed bit.
     kBPTException       = 1u << 24,  // `Exception` (or a class deriving from it)
+    // fix #11406 (stdlib §6.7, §30.10, §5.1, v0.377): the `Task` FAMILY's
+    // declared parameter types — a `Task`-family VALUE and an ARRAY of them.
+    //
+    // stdlib §6.7 declares the `Task` statics over two shapes of declared
+    // type, and neither has a bit in the vocabulary above (which names the
+    // SCALAR kinds, a few NAMED ones and the `Exception` class):
+    //
+    //   * a `Task`-family VALUE — `FireAndForget(owned task: Task)`, whose
+    //     parameter "accepts any subtype: `Task`, `Task<T>`, and
+    //     `OwningTask<T>` all satisfy the parameter" (stdlib §6.7's own
+    //     words); and
+    //   * an ARRAY of Task-family values — `WhenAll(tasks: Array<Task>)`,
+    //     `WhenAll<T>(tasks: Array<Task<T>>)`, the OWNING forms over
+    //     `OwningArray<Task>` / `OwningArray<Task<T>>` /
+    //     `OwningArray<OwningTask<T>>`, `WhenAny(tasks: Array<Task>)` and
+    //     `WhenEach(tasks: Array<Task>)` / `WhenEach<T>(tasks:
+    //     Array<Task<T>>)`.
+    //
+    // Without a bit for them, these positions carried NO type opinion and
+    // the §5.1 admission gate could not fire there: `Task.WhenAll(5)` was
+    // ADMITTED and reached CODEGEN, which emitted the call with an `i32`
+    // where the runtime function wants a pointer — the compiler ABORTED in
+    // the LLVM verifier ("Call parameter type does not match function
+    // signature!").
+    //
+    // The bits are safe WHERE THEY ARE USED: on MEMBER rows of the `Task`
+    // head, whose §5.1 admission gate (`ExprTC::builtinArgAdmitsKind`)
+    // answers them by the DECLARED ENTITY (the compiler's own `Task` /
+    // `Task<T>` / `OwningTask<T>`, never a user's class of the same name)
+    // and, for the ARRAY bit, by the array's ELEMENT type.
+    kBPTTaskFamily      = 1u << 25,  // `Task` / `Task<T>` / `OwningTask<T>`
+    kBPTTaskArray       = 1u << 26,  // `Array<Task>` / `Array<Task<T>>` /
+                                   // `OwningArray<Task>` / `OwningArray<Task<T>>`
+                                   // / `OwningArray<OwningTask<T>>`
 };
 
 // ONE declared form of a built-in member or constructor, read out of the ONE
