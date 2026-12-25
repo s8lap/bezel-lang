@@ -28,6 +28,7 @@
                                    // DECLARED type name (fix #9466)
 #include "sema/BuiltinPropertyRead.hpp"  // readsBuiltinRecordComponent (#11058)
 #include "sema/WithFamily.hpp"      // withSourceKind — §9.5 the `with` source's DECLARED kind (fix #9446)
+#include "sema/BuiltinRecordFields.hpp"  // fix #11452: the built-in records' POSITIONAL fields (§19.3 / §9.1)
 
 #include <cmath>
 #include <cstdlib>   // std::strtof — fix #5194 (§4.3, v0.312)
@@ -25337,6 +25338,13 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 std::string_view lastName = dp->typeName->parts.empty()
                     ? std::string_view{}
                     : dp->typeName->parts.back();
+                // fix #11452 (§19.3 / §27.8, v0.377): the BUILT-IN record the
+                // head names — its own name, or, when the head is an ALIAS of
+                // one, the alias's target's name (§27.8: an alias is a pure
+                // synonym). The built-in records have no TypeSymbol, so the
+                // NAME is what the comparison against the scrutinee's built-in
+                // record reads.
+                std::string_view builtinHead = lastName;
                 // §35.5 (v0.200, #2045): CHOICE case destructuring — mirrors
                 // the CaseStmt handler. When the scrutinee is a choice and
                 // the pattern's head names one of its cases, bind the case's
@@ -25708,11 +25716,23 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                     } else if (auto* aliasSym =
                                    dynamic_cast<TypeAliasSymbol*>(sym.get())) {
                         if (aliasSym->name == lastName) {
-                            TypeSymbol* aliasedTs =
-                                resolveAliasToTypeSymbol(aliasSym);
-                            if (aliasedTs &&
-                                aliasedTs->kind == ast::TypeDeclKind::Record) {
-                                recTy = aliasedTs; break;
+                            // fix #11452 (§19.3 / §27.8, v0.377): the head's
+                            // ALIAS resolves through §27.8 — "Type aliases ...
+                            // see through to the aliased type" — so an alias of
+                            // a USER record names that record and an alias of a
+                            // BUILT-IN record names that built-in record (which
+                            // has no TypeSymbol, so the resolution is to its
+                            // NAME). The SAME resolution codegen's pattern
+                            // lowering uses (sema::destructuringAliasRecord),
+                            // so the two layers cannot disagree about what the
+                            // head names.
+                            sema::DestructuringHeadRecord head =
+                                sema::destructuringAliasRecord(ctx_, aliasSym);
+                            if (head.userRecord) {
+                                recTy = head.userRecord; break;
+                            }
+                            if (!head.builtinRecord.empty()) {
+                                builtinHead = head.builtinRecord; break;
                             }
                         }
                     }
@@ -25745,10 +25765,20 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // for every positional pattern.
                 // §19.3 (v0.338, #6018): enum-head and non-public-member refusal.
                 rejectUnadmittedNamedSlotHead(*dp, lastName, dp->span.begin, scrutTy);
-                if (!fields.empty()) {
+                // fix #11452 (§19.3, v0.377): the record's POSITIONAL fields —
+                // §9.1's positional fields, the ones this pattern binds by
+                // position. A USER record's are its storage members; a
+                // BUILT-IN record's (stdlib §4.8's `DictionaryEntry<K, V>`,
+                // spec §31.4's `ExceptionInfo`, stdlib §2.15's
+                // `JsonOptions`) are its DECLARED COMPONENTS, and the
+                // SCRUTINEE's type decides the instantiation (§14.1).
+                std::vector<sema::DestructureField> dfields;
+                sema::destructuringPositionalFields(ctx_, fields, builtinHead,
+                                                     scrutTy, dfields);
+                if (!dfields.empty()) {
                     std::vector<std::string_view> memberNames;
-                    memberNames.reserve(fields.size());
-                    for (const auto* f : fields) memberNames.push_back(f->name);
+                    memberNames.reserve(dfields.size());
+                    for (const auto& f : dfields) memberNames.push_back(f.name);
                     normalizeNamedDestructureSlots(*dp, memberNames, lastName,
                                                    dp->span.begin);
                 }
@@ -25812,14 +25842,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 // pattern (`Pt(x, y, z)` on a 2-field record) was accepted, then
                 // codegen's patternMatches could not destructure it and bailed,
                 // leaving malformed IR ("case.end has no terminator").
-                if (recTy && !fields.empty() &&
-                    dp->subPatterns.size() != fields.size()) {
+                if (!dfields.empty() &&
+                    dp->subPatterns.size() != dfields.size()) {
                     ctx_.diagnostics().report(
                         Severity::Error, dp->span.begin,
                         "record-destructuring pattern `" + std::string(lastName) +
                         "(...)` binds " + std::to_string(dp->subPatterns.size()) +
                         " value(s) but record `" + std::string(lastName) +
-                        "` has " + std::to_string(fields.size()) +
+                        "` has " + std::to_string(dfields.size()) +
                         " positional field(s); the binding count must match "
                         "(§19.3)");
                 }
@@ -25839,7 +25869,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                 for (std::size_t i = 0; i < dp->subPatterns.size(); ++i) {
                     const auto& sp = dp->subPatterns[i];
                     TypeRef* fieldTy = nullptr;
-                    if (i < fields.size()) {
+                    if (i < dfields.size()) {
                         // fix #3957 (§19.3/§9.1/§9.2, v0.294): read the
                         // field's declared type through `storageComponentType`
                         // (sema/Symbol.hpp) rather than the bare
@@ -25852,8 +25882,14 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // ordering-pattern gate below never saw a type to
                         // reject on (part of the #3957 "imported record
                         // scrutinee bypasses every §19.3 check" defect).
-                        fieldTy = const_cast<TypeRef*>(
-                            storageComponentType(fields[i], ctx_));
+                        //
+                        // fix #11452 (§19.3, v0.377): a BUILT-IN record's slot
+                        // type comes from the SCRUTINEE's instantiation
+                        // (`DictionaryEntry<K, V>`'s `Key: K` is the
+                        // scrutinee's first type argument), so it needs no
+                        // accessor and no substitution — it is already the
+                        // concrete type.
+                        fieldTy = const_cast<TypeRef*>(dfields[i].declaredTy);
                         // fix #3898 (§14.1 / §19.3, v0.294): a GENERIC
                         // record's positional field may be declared at a bare
                         // type parameter (`record Box<T>(X: T, Y: int)`); the
@@ -25863,7 +25899,7 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                         // ordering-pattern gate just below sees the bare,
                         // non-nullable `T` instead of the substituted `int?`
                         // and wrongly admits `Box(1..5, 1)`.
-                        if (fieldTy) {
+                        if (fieldTy && dfields[i].member) {
                             fieldTy = substituteGenericFieldType(fieldTy,
                                                                  scrutTy);
                         }

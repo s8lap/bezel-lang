@@ -13,6 +13,7 @@
 #include "sema/SpanFamily.hpp"  // isIntrinsicSpanRecord — §3.3 / §4.14 / §4.15 intrinsic span records (fix #9394)
 #include "sema/WithFamily.hpp"   // builtinRecordComponents — §9.5 the built-in records' DECLARED components (fix #9445)
 #include "sema/TypeResolution.hpp"  // fix #11432: sema::typeRefEqual — §7.7's right-operand type check
+#include "sema/BuiltinRecordFields.hpp"  // builtinRecordPositionalFields — §19.3 a built-in record's positional fields (fix #11452)
 
 // This translation unit continues the definitions of Emitter's expression-lowering
 // member functions begun in LlvmBackend_Exprs.cpp.  It was split off mechanically
@@ -23399,6 +23400,12 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         std::string_view lastName = dp->typeName->parts.empty()
             ? std::string_view{} : dp->typeName->parts.back();
         const sema::TypeSymbol* recTy = nullptr;
+        // fix #11452 (§19.3 / §27.8, v0.377): the BUILT-IN record the head
+        // names — its own name, or, when the head is an ALIAS of one, the
+        // alias's target's name (§27.8: an alias is a pure synonym). The
+        // built-in records have no TypeSymbol, so the name is what the
+        // comparison against the SCRUTINEE's built-in record reads.
+        std::string_view builtinHead = lastName;
         // fix #2844 / §19.3 / §2.8.3 rule 4 (v0.240): an imported record's
         // TypeSymbol lives in `ctx_.importedSymbols()` — `ctx_.symbols()` is
         // local-only (SemaContext.hpp:90's `symbols_`), so a destructuring
@@ -23430,28 +23437,37 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // (TypeResolution.hpp) — the SAME free function sema's arms call —
         // so this codegen site and every sema site share one implementation
         // rather than each re-deriving the alias-to-TypeSymbol lookup.
-        auto considerSym = [&](const sema::Symbol* s) {
-            if (auto* ts = dynamic_cast<const sema::TypeSymbol*>(s)) {
+        auto considerSym = [&](sema::Symbol* s) {
+            if (auto* ts = dynamic_cast<sema::TypeSymbol*>(s)) {
                 if (ts->name == lastName &&
                     ts->kind == ast::TypeDeclKind::Record)
                     recTy = ts;
                 return;
             }
-            if (auto* aliasSym = dynamic_cast<const sema::TypeAliasSymbol*>(s)) {
+            if (auto* aliasSym = dynamic_cast<sema::TypeAliasSymbol*>(s)) {
                 if (aliasSym->name != lastName) return;
-                const sema::TypeSymbol* aliasedTs =
-                    sema::resolveAliasToTypeSymbol(
-                        ctx_, const_cast<sema::TypeAliasSymbol*>(aliasSym));
-                if (aliasedTs && aliasedTs->kind == ast::TypeDeclKind::Record)
-                    recTy = aliasedTs;
+                // fix #11452 (§19.3 / §27.8, v0.377): the head's ALIAS
+                // resolves through §27.8 — "Type aliases ... see through to the
+                // aliased type" — so an alias of a USER record names that
+                // record and an alias of a BUILT-IN record names that built-in
+                // record (which has no TypeSymbol, so the resolution is to its
+                // NAME). The SAME resolution sema's arm sites use
+                // (sema::destructuringAliasRecord), so the two layers cannot
+                // disagree about what the head names.
+                sema::DestructuringHeadRecord head =
+                    sema::destructuringAliasRecord(ctx_, aliasSym);
+                if (head.userRecord) {
+                    recTy = head.userRecord;
+                } else if (!head.builtinRecord.empty()) {
+                    builtinHead = head.builtinRecord;
+                }
             }
         };
         for (const auto& sym : ctx_.symbols()) considerSym(sym.get());
         if (!recTy) {
-            for (const sema::Symbol* sym : ctx_.importedSymbols())
+            for (sema::Symbol* sym : ctx_.importedSymbols())
                 considerSym(sym);
         }
-        if (!recTy) return nullptr;
         // fix #1254 / §19.3 / §14.1: for a concrete generic-record scrutinee
         // (e.g. Wrapper<Item>), install the concrete type-param substitution
         // (T→ptr for Item) so recordStruct returns the specialized layout and
@@ -23463,14 +23479,93 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
             !emittingGenericTemplateBody_)
             scrutTy = types_->substitute(scrutTy, subst_.semaTypes());
         TypeSubstitution::Scope destrSubst(subst_, recordBindings(scrutTy));
-        // Ensure the record struct (and fieldIndex_) is populated.
-        llvm::StructType* recSt = recordStruct(recTy);
-        // Collect positional (non-static) fields in declaration order.
-        std::vector<const sema::FieldSymbol*> fields;
-        for (const sema::Symbol* m : recTy->members) {
-            if (auto* fs = dynamic_cast<const sema::FieldSymbol*>(m)) {
-                if (!isStaticField(fs)) fields.push_back(fs);
+        // The record's POSITIONAL fields — §9.1's positional fields, the ones
+        // §19.3's record destructuring binds by position — as (layout slot,
+        // declared type) pairs.
+        //
+        // A USER record's are its storage members (the layout index from
+        // `fieldIndex_`, the declared type under the substitution installed
+        // above). A BUILT-IN record — the records the spec / stdlib declare
+        // and the compiler models WITHOUT a user TypeDecl (stdlib §4.8's
+        // `DictionaryEntry<K, V>`, spec §31.4's `ExceptionInfo`, stdlib
+        // §2.15's `JsonOptions`) — has NO storage members and no
+        // `recordStruct`: its runtime layout IS its DECLARED COMPONENTS'
+        // slots (sema::builtinRecordComponents), and the components' declared
+        // types come from the SCRUTINEE's INSTANTIATION (§14.1: `Key: K` /
+        // `Value: V` are the scrutinee's type arguments).
+        //
+        // fix #11452 (§19.3, v0.377): the built-in record's head resolved to
+        // NO TypeSymbol, so this function returned `nullptr` and the arm was
+        // dropped — SILENTLY in the statement form (the `case` became a
+        // no-op) and as an IR-verification abort in the expression form. The
+        // built-in record's fields are read from the ONE components table
+        // (sema::builtinRecordPositionalFields), the same table the
+        // built-in records' equality and hash halves read (§9.1 / §8.3).
+        struct DestrField {
+            unsigned slot;
+            const sema::TypeRef* ty;
+        };
+        std::vector<DestrField> fields;
+        llvm::StructType* recSt = nullptr;
+        if (recTy) {
+            // Ensure the record struct (and fieldIndex_) is populated.
+            recSt = recordStruct(recTy);
+            // Collect positional (non-static) fields in declaration order.
+            std::vector<const sema::FieldSymbol*> ufields;
+            for (const sema::Symbol* m : recTy->members) {
+                if (auto* fs = dynamic_cast<const sema::FieldSymbol*>(m)) {
+                    if (!isStaticField(fs)) ufields.push_back(fs);
+                }
             }
+            for (const sema::FieldSymbol* fs : ufields) {
+                auto idxIt = fieldIndex_.find(fs);
+                if (idxIt == fieldIndex_.end()) return nullptr;
+                fields.push_back(DestrField{idxIt->second,
+                                            recordMemberTypeResolved(fs)});
+            }
+        } else {
+            std::vector<sema::BuiltinRecordField> bfields;
+            if (!sema::builtinRecordPositionalFields(ctx_, builtinHead, scrutTy,
+                                                      bfields)) {
+                // fix #11452 (§19.3, v0.377): the head named no USER record
+                // (the lookup above found none) and it is not one of the
+                // built-in records whose layout IS its declared components.
+                //
+                // §19.3 (v0.377), QUOTED: "A destructuring head that resolves
+                // to nothing is a compile error naming the unresolved name —
+                // an unresolved head is never a silently non-matching
+                // pattern." So the head that names NO record at all is
+                // reported here, where the head is resolved and the location
+                // is known — the module is REJECTED, and the arm is never
+                // silently dropped from a module that compiles.
+                //
+                // A head that names a BUILT-IN record the backend cannot
+                // destructure (stdlib §9.8's `Range<T>`, the §3.3 / §4.14 /
+                // §4.15 span views) is NOT an unresolved head: it names a
+                // record, and this is a separate defect (reported as issue
+                // material), so it keeps the pre-existing decline.
+                //
+                // fix #11452 (§19.3 / §27.8, v0.377): the same holds for a
+                // head that names a built-in record through an ALIAS: the head
+                // RESOLVES (§27.8), so it is not reported as unresolved — the
+                // arm simply does not match (the scrutinee is not that
+                // record), the same as the direct spelling of the same head.
+                if (!sema::isBuiltinRecordName(builtinHead)) {
+                    ctx_.diagnostics().report(
+                        Severity::Error, dp->span.begin,
+                        "unresolved identifier `" + std::string(lastName) +
+                            "` — the head of a record-destructuring pattern "
+                            "must name a record (\xc2\xa7""19.3): an "
+                            "unresolved head is never a silently non-matching "
+                            "pattern");
+                }
+                return nullptr;
+            }
+            llvm::Type* lt = lowerTypeRef(scrutTy);
+            recSt = llvm::dyn_cast<llvm::StructType>(lt);
+            if (!recSt) return nullptr;
+            for (const sema::BuiltinRecordField& bf : bfields)
+                fields.push_back(DestrField{bf.slot, bf.declaredTy});
         }
         // #1234 / §19 / §9.4: when the scrutinee is a REFERENCE (Object or
         // interface — `scrut` is a box pointer), the record is heap-boxed;
@@ -23480,7 +23575,15 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         // offset 2 pointer-sized words past the box header, per the §8.6 box
         // layout { vtable*, rc, record-bytes }) and run the sub-pattern checks
         // on the loaded struct value.
-        if (scrut->getType()->isPointerTy()) {
+        //
+        // fix #11452 (§19.3, v0.377): the BOXED branch needs the record's
+        // runtime DESCRIPTOR (the is-a test's target), and a BUILT-IN record
+        // has no descriptor — the compiler models it without a user TypeDecl.
+        // So a built-in record's destructuring over a REFERENCE scrutinee
+        // takes the branch below (a statically dead no-match that still emits
+        // the arm's binding slots, so the arm body lowers and `case.end` stays
+        // terminated) instead of the boxed path.
+        if (recTy && scrut->getType()->isPointerTy()) {
             auto dit = descArray_.find(recTy);
             if (dit == descArray_.end()) return builder_.getInt1(false);
             // #1949 / §19.3/§19.5: gate the is-a on the scrutinee being
@@ -23537,12 +23640,8 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 if (i >= fields.size()) {
                     innerMatched = builder_.getInt1(false); break;
                 }
-                auto idxIt = fieldIndex_.find(fields[i]);
-                if (idxIt == fieldIndex_.end()) {
-                    innerMatched = builder_.getInt1(false); break;
-                }
                 llvm::Value* fv =
-                    builder_.CreateExtractValue(innerVal, {idxIt->second});
+                    builder_.CreateExtractValue(innerVal, {fields[i].slot});
                 if (!sp.nakedBinding.empty()) {
                     llvm::AllocaInst* slot = entryAlloca(fv->getType());
                     builder_.CreateStore(fv, slot);
@@ -23556,7 +23655,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     // #7003/#7004 (§19.5): a typed binding is a type test and
                     // binds the unwrapped/unboxed value.
                     SlotBind sb = typedSlotBind(
-                        vbp, fv, recordMemberTypeResolved(fields[i]));
+                        vbp, fv, fields[i].ty);
                     llvm::AllocaInst* slot = entryAlloca(sb.bound->getType());
                     builder_.CreateStore(sb.bound, slot);
                     if (!disposeStack_.empty())
@@ -23578,7 +23677,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                     // PLAIN dispatch on the boxed struct — malformed IR
                     // (`icmp {i8,i32}, i32`), an IR-verification failure.
                     const sema::TypeRef* fieldTy =
-                        recordMemberTypeResolved(fields[i]);
+                        fields[i].ty;
                     const sema::TypeSymbol* subEnumTy = nullptr;
                     bool subIsStr = false;
                     if (fieldTy &&
@@ -23635,7 +23734,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 // generic-substitution reasoning as the live branch below —
                 // this branch is statically dead but should still type the
                 // undef placeholder as the CONCRETE (substituted) field type.
-                const sema::TypeRef* fty = recordMemberTypeResolved(fields[i]);
+                const sema::TypeRef* fty = fields[i].ty;
                 llvm::Type* llvmFty =
                     fty ? lowerTypeRef(const_cast<sema::TypeRef*>(fty))
                         : i32();  // fallback when fieldTy is unknown
@@ -23663,10 +23762,8 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
         for (std::size_t i = 0; i < dp->subPatterns.size(); ++i) {
             const auto& sp = dp->subPatterns[i];
             if (i >= fields.size()) return nullptr;  // arity mismatch
-            auto idxIt = fieldIndex_.find(fields[i]);
-            if (idxIt == fieldIndex_.end()) return nullptr;
             llvm::Value* fieldVal =
-                builder_.CreateExtractValue(scrut, {idxIt->second});
+                builder_.CreateExtractValue(scrut, {fields[i].slot});
             if (!sp.nakedBinding.empty()) {
                 // Bare `Pt(x, y)` binding: store field value into a slot
                 // keyed on the PositionalPattern address — mirrors the sema
@@ -23692,7 +23789,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 // #7003/#7004 (§19.5): a typed binding is a type test and
                 // binds the unwrapped/unboxed value.
                 SlotBind sb = typedSlotBind(
-                    vbp, fieldVal, recordMemberTypeResolved(fields[i]));
+                    vbp, fieldVal, fields[i].ty);
                 llvm::AllocaInst* slot = entryAlloca(sb.bound->getType());
                 builder_.CreateStore(sb.bound, slot);
                 if (!disposeStack_.empty())
@@ -23725,7 +23822,7 @@ llvm::Value* Emitter::patternMatches(const ast::Pattern* pat, llvm::Value* scrut
                 // failure (`icmp {i8,i32}, i32`), never reaching the
                 // nv.range.match / nv.relop.match handlers above.
                 const sema::TypeRef* fieldTy =
-                    recordMemberTypeResolved(fields[i]);
+                    fields[i].ty;
                 const sema::TypeSymbol* subEnumTy = nullptr;
                 bool subIsStr = false;
                 if (fieldTy && fieldTy->kind == sema::TypeRef::Kind::Named &&

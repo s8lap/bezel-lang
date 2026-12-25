@@ -28005,6 +28005,12 @@ void Emitter::collectBorrowingArrayFreeEligible(
     std::vector<const ast::Node*> groupByToArrayCandidates;
     std::vector<const ast::Node*> dictEntryKeyCandidates;  // #3720
     std::vector<const ast::Node*> dictEntryValueCandidates;  // fix #6470
+    // fix #11452 (§19.3 / §37.8, v0.377): the CONSTRUCTED-entry candidates
+    // among the two vectors above (`var e := new DictionaryEntry<K, V>(…)`,
+    // #8136's shape) — the ones whose local is CONSUMED by a `case`. The
+    // walk below reads this set to apply the case-scrutinee relaxation to
+    // that family alone.
+    std::unordered_set<const void*> dictEntryCtorLocals;
     std::vector<const ast::Node*> setLiteralCandidates;   // #2142
     std::vector<const ast::Node*> dictLiteralCandidates;  // #2143
     std::vector<const ast::Node*> takeCurrentDictCandidates;  // fix #3880
@@ -28128,10 +28134,21 @@ void Emitter::collectBorrowingArrayFreeEligible(
             // shapes feed, so the escape walk and the eligibility sets are
             // the SAME machinery — one walk, one set, one disposal kind per
             // column.
-            if (isFreshDictEntryCtorLocal(v, /*slot=*/0))
+            //
+            // fix #11452 (§19.3 / §37.8 / §36.1, v0.377): the CONSTRUCTED
+            // shape is ALSO the one whose local is CONSUMED by a `case` — and
+            // the `case` scrutinee read must not read as an ESCAPE for it (see
+            // the walk below). The shape is recorded here, in the one place
+            // that recognizes it, so the walk can tell the two families apart
+            // without re-deriving the predicate.
+            if (isFreshDictEntryCtorLocal(v, /*slot=*/0)) {
                 dictEntryKeyCandidates.push_back(node);
-            if (isFreshDictEntryCtorLocal(v, /*slot=*/1))
+                dictEntryCtorLocals.insert(static_cast<const void*>(node));
+            }
+            if (isFreshDictEntryCtorLocal(v, /*slot=*/1)) {
                 dictEntryValueCandidates.push_back(node);
+                dictEntryCtorLocals.insert(static_cast<const void*>(node));
+            }
             if (isFreshBorrowingArrayMaterializerLocal(v))
                 candidates.push_back(node);
             // fix #4308 sibling: the OWNING-array twin of the branch above —
@@ -28416,6 +28433,63 @@ void Emitter::collectBorrowingArrayFreeEligible(
         // in the envdtor).
         w.dictEntryKeyReleaseMode = true;
         w.valueArgNonEscaping = &valueArg;
+        // fix #11452 (§19.3 / §37.8 / §36.1, v0.377): the CONSTRUCTED-entry
+        // local — `var e := new DictionaryEntry<K, V>(…)` — CONSUMED by a
+        // `case`. The case-scrutinee relaxation (the scrutineeBorrowMode flag
+        // comment) is the SAME relaxation #2481 derived for the user-record
+        // walk, and the argument transfers verbatim:
+        //
+        //   * §19.3 (v0.377), *Pattern binding and ownership*: "for
+        //     runtime-managed [members] (`string`, function values), the
+        //     binding is a shared reference" — a record destructuring's
+        //     positional binding over a `string` component is a BORROW of the
+        //     scrutinee's component, not a transfer of it;
+        //   * the lowering confirms it: patternMatches' built-in record
+        //     DestructuringPattern arm (LlvmBackend_Exprs2.cpp) does
+        //     `CreateExtractValue(scrut, {slot})` followed by a raw
+        //     `CreateStore(fieldVal, slot)` — NO retain — exactly the
+        //     extract-then-store shape #2481 already analyzed for the
+        //     user-record twin; the arm's binding then takes a reference of
+        //     its OWN (the case lowering's `bz_string_retain` at the arm
+        //     entry, discharged by the matching release at the arm exit), so
+        //     the component's reference count is unaffected by the match;
+        //   * the built-in record's type test is a pure structural check
+        //     (§19.3: for a record the type test is satisfied statically) and
+        //     runs no user getter, unlike a class's named-slot match — so
+        //     admitting the local itself as a scrutinee read costs nothing
+        //     beyond what `armsBindingsSafe` already proves for its bindings;
+        //   * `collectPatternBindings` / `armsBindingsSafe` are UNCHANGED and
+        //     untyped with respect to what the DestructuringPattern's head
+        //     type is (they only walk `ast::Pattern` shapes), so they already
+        //     handle the built-in record's positional destructure — and they
+        //     FAIL CLOSED on a binding that escapes its arm (a capture, a
+        //     store, a return), which is the case that would dangle the
+        //     scope-end release.
+        //
+        // WHY IT MATTERS (the defect this closes). The construction takes a
+        // reference of its own on the component (`lowerNew`), so the
+        // reference has to be given back when the record dies (§4.6: a
+        // `string` is runtime-managed, "its memory is reclaimed
+        // automatically"; §37.8: a runtime-managed value is reclaimed once
+        // no live location refers to it). The scope-end
+        // release (`dictEntryKeyRelease` / `dictEntryValueRelease`) is the
+        // discharge point, and it is armed only for a local the escape walk
+        // proves non-escaping. WITHOUT this relaxation the `case`'s scrutinee
+        // read taints the local — the match is a BORROW (§19.3), not an
+        // escape — so the discharge is never armed and the component's
+        // reference leaks: MEASURED, 6400 B direct + 890 B indirect per 200
+        // iterations for `var x := new DictionaryEntry<string, string>(…)`
+        // consumed by `case x of DictionaryEntry(var a, var b) => …`, and the
+        // same for the EXPRESSION form, which the base REFUSED (so the leak
+        // was unobservable there) — a program refused before may not become a
+        // memory error.
+        //
+        // The relaxation is applied to the CONSTRUCTED family alone: the
+        // terminal-local family (`var fe := d.First()`) keeps its
+        // pre-existing escape verdict, so no other shape's discharge set
+        // changes.
+        if (dictEntryCtorLocals.count(static_cast<const void*>(ld)))
+            w.scrutineeBorrowMode = true;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         if (!w.escaped)
             dictEntryKeyReleaseEligible_.insert(static_cast<const void*>(ld));
@@ -28480,6 +28554,11 @@ void Emitter::collectBorrowingArrayFreeEligible(
     // same safe direction the Key branch just above falls back to.
     for (const ast::Node* ld : dictEntryValueCandidates) {
         StringEscapeWalker w{ctx_, static_cast<const void*>(ld)};
+        // fix #11452 (§19.3 / §37.8 / §36.1, v0.377): the case-scrutinee
+        // relaxation, for the CONSTRUCTED-entry family alone — the argument
+        // and the measurement are the ones spelled out in the Key walk above.
+        if (dictEntryCtorLocals.count(static_cast<const void*>(ld)))
+            w.scrutineeBorrowMode = true;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         if (!w.escaped)
             dictEntryValueReleaseEligible_.insert(static_cast<const void*>(ld));

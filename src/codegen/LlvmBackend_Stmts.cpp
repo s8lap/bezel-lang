@@ -17070,7 +17070,24 @@ bool Emitter::lowerCaseStmt(const ast::CaseStmt& cs) {
             pm = patternMatches(arm.pattern.get(), armScrut, enumTy, isStr,
                                 scrutTy);
         }
-        if (!pm) {  // deferred pattern kind — degrade to no-op
+        if (!pm) {
+            // fix #11452 (§19.3, v0.377): the arm's pattern could not be
+            // lowered to a match test. The pattern shapes that reach here are
+            // the ones sema admitted and the backend cannot lower: a
+            // destructuring head over a built-in record the compiler models
+            // with no positional-field list (stdlib §9.8's `Range<T>`, the
+            // §3.3 / §4.14 / §4.15 span views), and a built-in record's head
+            // over a scrutinee of another type.
+            //
+            // A destructuring head that names NO record at all is a
+            // DIFFERENT case, and §19.3 decides it: "A destructuring head
+            // that resolves to nothing is a compile error naming the
+            // unresolved name — an unresolved head is never a silently
+            // non-matching pattern." `patternMatches` reports that error
+            // where it resolves the head (LlvmBackend_Exprs2.cpp), so the
+            // module is REJECTED here; this branch stays the no-op it has
+            // always been, and no arm is silently dropped from a module that
+            // compiles.
             builder_.CreateBr(endBB);
             builder_.SetInsertPoint(endBB);
             return false;
