@@ -19344,6 +19344,34 @@ DeclLessBuiltinIfaceConformance candidateConformsToDeclLessBuiltinIface(
     if (arg->nullable && (head == "ISerializable" ||
                           head == "IDeserializable"))
         return DeclLessBuiltinIfaceConformance::Rejects;
+    // fix #10790 (spec §5.1 "Reference conversions", §14.2 *Interface
+    // conformance* rules 1-2, §15.1, §8.7, v0.376): an INLINE ARRAY candidate.
+    //
+    // THE RULE. §14.2 rule 1 admits a CLASS ("T is a class that lists I (or
+    // any interface extending I) in its inheritance clause, that inherits from
+    // a class which conforms to I, or that conforms implicitly") and rule 2
+    // admits a RECORD or an ENUM "by declaration" (§9.6 / §10.5). An inline
+    // array is NEITHER: it is a VALUE TYPE (§15.1, §3.2) that lists no
+    // interface and cannot. §8.7's own sentence names the population
+    // ("Static classes, records, enums, choices, primitives, and inline arrays
+    // do not implement `IDisposable`"), and §5.1's interface row — "a type to
+    // an interface it implements or conforms to" — has no row for it, so an
+    // inline array reaches an interface by NO conversion: §8.6 boxes a value
+    // type only where `Object` (or an interface the value type IMPLEMENTS) is
+    // expected, and an inline array implements no interface.
+    //
+    // WHY THE ANSWER IS A REFUSAL AND NOT A DEFERRAL. A deferral refuses
+    // nothing, and the question here is DECIDED by §14.2's own rules.
+    //
+    // WHERE IT IS READ. The two §14.2 sites — the type NAMING site
+    // (`Resolver::checkOneConstraint`) and the type-argument CALL site
+    // (`ExprTC::checkMethodGenericConstraints`) — cannot see this shape at
+    // all: an inline array is not expressible as a TYPE ARGUMENT, so neither
+    // site's verdict changes. The CONVERSION site (src/sema/ExprTypecheck.cpp,
+    // the #10723 arm) is where the shape reaches an interface, and it reads
+    // this answer as a refusal.
+    if (arg->kind == TypeRef::Kind::InlineArray)
+        return DeclLessBuiltinIfaceConformance::Rejects;
     if (arg->kind != TypeRef::Kind::Named ||
         (arg->nullable && head != "ISerializable" &&
          head != "IDeserializable"))

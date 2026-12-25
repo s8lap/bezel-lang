@@ -16412,21 +16412,77 @@ void ExprTC::checkAssignable(
     // THE ANSWER. The SHARED predicate, read at the same site the §2.14 /
     // §2.15 heads already read (the #10722 arm above), so the two paths
     // cannot drift — one conformance engine, one answer, one wording.
+    //
+    // fix #10790 (spec §5.1 "Reference conversions", §14.2 *Interface
+    // conformance* rules 1-2, §15.1, §4.14 / §4.15 / §3.3, v0.376): the SOURCE
+    // population below also carries the STDLIB VALUE BUILTINS and the INLINE
+    // ARRAYS.
+    //
+    // THE DEFECT. The arm asked the SHARED predicate (§14.2's one conformance
+    // engine) for the `Object` root and for a declaration-less built-in CLASS
+    // — the two source populations the DECLARATION-KEYED `Named`↔`Named`
+    // block cannot see. Two more populations are just as invisible to it, and
+    // the predicate DECIDES both:
+    //
+    //   * the STDLIB VALUE BUILTINS — the standard library's value RECORDS
+    //     (stdlib §2.5 / §2.6 / §6.1 / §9.8 / §10.0 / §4.14 / §4.15 /
+    //     §3.3): `Span<T>`, `ReadOnlySpan<T>`, `ArraySpan<T>`,
+    //     `ReadOnlyArraySpan<T>` and `ReadOnlyStringSpan` among them. The
+    //     five span views "implement no common interface" (stdlib §4.16), and
+    //     the standard library's own declarations list no other, so §14.2
+    //     rule 2 ("records … by declaration") decides them at every head
+    //     but the two their own declaration names — `Range<T>`'s
+    //     `IEnumerable<T>` (stdlib §4.12 / §9.8) and the temporal types'
+    //     `IFormattable` (stdlib §2.18);
+    //   * an INLINE ARRAY — a VALUE TYPE (§15.1) that lists no interface and
+    //     cannot (§14.2 rules 1-2).
+    //
+    // MEASURED on the base (r30-c1, d74ba724b): `var e: IEnumerable<int> :=
+    // a.AsSpan();` over an `ArraySpan<int>` compiled with NO diagnostic, and
+    // `var e: IEnumerable<int> := ia;` over a `[3]int` compiled the same way
+    // — and then the program reached the BACKEND with a malformed module:
+    // the local's first member call aborted the link with "Load operand must
+    // be a pointer.", and the same value at an `IEnumerable<int>` PARAMETER
+    // aborted with "Call parameter type does not match function signature!".
+    // A value that is not a collection was handed to a collection interface.
+    //
+    // THE ANSWER. The SAME SHARED predicate, asked about the SAME question
+    // ("does this source conform to this interface?"), so the §5.1 refusal
+    // and the §14.2 answer are the house's own — one conformance engine, one
+    // answer, one wording. The predicate's stdlib-value-builtin arm already
+    // read the standard library's own declarations for this population
+    // (#10590 / #10532), and its inline-array arm is new here (the two §14.2
+    // sites cannot see an inline array — it is not expressible as a type
+    // argument — so their verdicts are unchanged).
     {
         const bool toIsDeclLessBuiltinIface =
             to->kind == TypeRef::Kind::Named && !to->declaration &&
             !to->isResolvedTypeParam() &&
             common::isBuiltinInterfaceHead(to->headName());
         if (toIsDeclLessBuiltinIface) {
-            // The SOURCE: the `Object` root, or a declaration-less built-in
+            // THE SOURCE: the `Object` root, or a declaration-less built-in
             // CLASS the standard library declares (`StringBuilder`,
-            // `Random`, `Counter<K>`, `EventSource<T>`, …).
+            // `Random`, `Counter<K>`, `EventSource<T>`, …), or a STDLIB VALUE
+            // BUILTIN (the standard library's value records — the span views
+            // among them), or an INLINE ARRAY. The four are the source
+            // populations the DECLARATION-KEYED `Named`↔`Named` block cannot
+            // see, so this arm is where each is decided.
             const bool fromIsObject =
                 from->kind == TypeRef::Kind::Primitive &&
                 from->primitive == PrimitiveType::Object;
             const bool fromIsBuiltinClass =
                 builtinClassConformanceFullyModelled(from);
-            if (fromIsObject || fromIsBuiltinClass) {
+            // fix #10790: a STDLIB VALUE BUILTIN is a `record` the standard
+            // library declares (§9.7) and an INLINE ARRAY is a value type
+            // (§15.1) — neither is a class, so
+            // `builtinClassConformanceFullyModelled` answers "not mine" for
+            // both (that predicate's own comment says so), and the §14.2
+            // engine that DOES decide them is the shared one below.
+            const bool fromIsStdlibValueBuiltin = isStdlibValueBuiltinType(from);
+            const bool fromIsInlineArray =
+                from->kind == TypeRef::Kind::InlineArray;
+            if (fromIsObject || fromIsBuiltinClass || fromIsStdlibValueBuiltin ||
+                fromIsInlineArray) {
                 // The CONFORMANCE question does not depend on the source's
                 // NULLABILITY: §14.2's "a class or interface bound admits
                 // only non-nullable substitutions" is a BOUND rule, and the
@@ -16485,7 +16541,43 @@ void ExprTC::checkAssignable(
                     // The §5.1 refusal the ORDINARY (user-interface) path
                     // reports for the same class — the same wording, so the
                     // two paths cannot drift.
-                    reportNotConvertible();
+                    //
+                    // fix #10790: the two populations this arm gained name
+                    // the RULE and the REMEDY in the message, because their
+                    // remedy is not the one the rule's own wording suggests
+                    // for the sources the arm already handled. The rule is
+                    // §5.1's interface row read with §14.2's rules 1-2, and
+                    // the remedy is the spelling that does convert: the
+                    // span view's own members (its `Length` and its indexer,
+                    // stdlib §4.14 / §4.15) or a copy of the range in an
+                    // `Array<T>`; for an inline array, the array's own
+                    // elements (§15.1's indexer and `Length`).
+                    std::string reason;
+                    if (fromIsStdlibValueBuiltin) {
+                        reason =
+                            "§5.1's reference conversions reach an interface "
+                            "only from a type that implements or conforms to "
+                            "it — a class by declaration or inheritance, a "
+                            "record or enum by declaration (§14.2 rules 1-2) "
+                            "— and this standard-library value type is a "
+                            "`record` that lists no interface (the span views "
+                            "\"implement no common interface\", stdlib §4.16), "
+                            "so it converts to none: read the value's own "
+                            "members — its `Length` and its indexer — or "
+                            "copy the range into an `Array<T>`";
+                    } else if (fromIsInlineArray) {
+                        reason =
+                            "§5.1's reference conversions reach an interface "
+                            "only from a type that implements or conforms to "
+                            "it — a class by declaration or inheritance, a "
+                            "record or enum by declaration (§14.2 rules 1-2) "
+                            "— and an inline array is a value type that "
+                            "lists no interface and cannot (§15.1, §8.7), so "
+                            "it converts to none: read the array's own "
+                            "elements — its `Length` and its indexer — or copy "
+                            "them into an `Array<T>`";
+                    }
+                    reportNotConvertible(reason);
                     return;
                 }
                 // §7: a nullable source at a non-nullable target.
