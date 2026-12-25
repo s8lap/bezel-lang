@@ -682,6 +682,33 @@ const sema::TypeRef* collectionIndexerReceiverType(
 
 }  // namespace
 
+// fix #7114 (round 2, §23.4 / §4.6 / §4.10 / §4.11 / §4.18 / §4.20 / §4.21,
+// v0.377): the §23.4 refusal text for a built-in collection head — the
+// CONCRETE spelling's OWN diagnostic, byte for byte, so the two spellings of
+// one operation read alike.
+//
+// The front end's texts (src/sema/ExprTypecheck_Exprs.cpp):
+//   * the #7114 / #5588 arms — "type `X<T>` does not declare an indexer —
+//     `a[i]` requires an indexer (§23.4)" for every head of the family;
+//   * stdlib §4.20's `Counter<K>` — the `tt->counterView` arm's own §4.20
+//     message, which names the two members that DO exist (`CountOf` /
+//     `Increment`) instead of the §23.4 shape.
+//
+// The two are spelled here rather than in one shared table because the front
+// end's texts live in the front end and the code generator's in the code
+// generator; this helper is the ONE place each side's spelling is written,
+// and the equality test the "already reported" check uses compares the two
+// strings.
+static std::string noIndexerRefusalText(std::string_view head) {
+    if (head == "Counter")
+        return "`Counter<K>` declares no indexer (stdlib §4.20): read a "
+               "count with `CountOf(key)` and change it with "
+               "`Increment(key, delta)` (#8472)";
+    return std::string("type `") + std::string(head) +
+           "<T>` does not declare an indexer — "
+           "`a[i]` requires an indexer (§23.4)";
+}
+
 // fix #7114 (spec §23.4 / §3.6 rule 2 / §14.1 / §14.2, v0.376): the §23.4
 // REFUSAL for an index expression whose receiver's static type is a type
 // PARAMETER bound to a collection that declares NO indexer.
@@ -731,8 +758,15 @@ const sema::TypeRef* collectionIndexerReceiverType(
 // decision belongs where the bound is resolved. A program that never
 // instantiates the generic member is never refused — the erased template
 // body carries no bound and is left alone.
+//
+// fix #7114 (round 2, §23.4 / §3.6 rule 2 / §14.1, v0.377): `refused` says
+// whether THIS call reported the §23.4 refusal, so a caller that asks the
+// question in a position where the index expression is NOT lowered as a value
+// (the RECEIVER of a member access, of a call, of another index) can tell
+// "the bound declares no indexer" from "the bound is not decidable here".
 const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
-        const ast::IndexExpr& ix) {
+        const ast::IndexExpr& ix, bool* refused) {
+    if (refused) *refused = false;
     if (!ix.target) return nullptr;
     const sema::TypeRef* origTy = ctx_.exprType(*ix.target);
     const sema::TypeRef* recvTy = collectionIndexerReceiverType(
@@ -758,7 +792,17 @@ const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
     if (recvTy->declaration && (recvTy->declaration->decl ||
                                 !recvTy->declaration->moduleName.empty()))
         return recvTy;  // a USER type: the front end owns its surface
-    const std::string_view head = builtinTypeName(recvTy);
+    // stdlib §4.20's `Counter<K>` is a VIEW of the `Dictionary<K, int>`
+    // machinery: the resolver builds the ref exactly as it builds
+    // `Dictionary<K, int>` — `genericArgs` is `[K, int]` and
+    // `aliasResolvedHead` is "Dictionary" — and sets the `counterView` bit,
+    // which is what keeps the two TYPES apart (the front end's own §4.20
+    // refusal reads that bit, not the head name). So the head name of a
+    // Counter reads "Dictionary" — a head that DOES declare an indexer — and
+    // the bit is what names the family here.
+    const std::string_view head = recvTy->counterView
+                                       ? std::string_view("Counter")
+                                       : builtinTypeName(recvTy);
     if (head.empty() || !common::isNoIndexerCollectionName(head)) return recvTy;
     // THE REFUSAL — the CONCRETE spelling's own diagnostic, so the two
     // spellings of one operation read alike. ONE diagnostic per access: the
@@ -766,20 +810,78 @@ const sema::TypeRef* Emitter::collectionIndexerReceiverTypeChecked(
     // and the increment/decrement lowerings, and more than one of them can
     // see the same expression, so a refusal already reported at this
     // location is not repeated.
+    //
+    // fix #7114 (round 2, §23.4, v0.377): the "already reported" test must
+    // match THIS refusal, not merely "some error at this location". The
+    // erased template body runs FIRST and lowers the same expression, and a
+    // position that reports its own internal notice there (#1386's "lowerExpr
+    // returned null for call argument") put an ERROR at the very same
+    // source location — so the broad test SILENCED the §23.4 refusal in the
+    // monomorphized body, and the program was refused for the internal
+    // reason instead of the §23.4 one (MEASURED: `G(x[0])` with `T` bound to
+    // `Stack<int>` reported only "#1386 lowerExpr returned null for call
+    // argument" and never the §23.4 refusal). The refusal is the diagnostic
+    // that NAMES the defect; an unrelated diagnostic at the same place must
+    // not silence it.
+    const std::string text = noIndexerRefusalText(head);
     for (const auto& d : ctx_.diagnostics().diagnostics()) {
         if (d.severity != Severity::Error) continue;
         if (d.location.line != ix.span.begin.line) continue;
         if (d.location.offset < ix.span.begin.offset) continue;
         if (d.location.offset > ix.span.end.offset) continue;
+        if (d.message != text) continue;  // a DIFFERENT diagnostic
         return nullptr;
     }
-    ctx_.diagnostics().report(
-        Severity::Error, ix.span.begin,
-        std::string("type `") + std::string(head) +
-            "<T>` does not declare an indexer — "
-            "`a[i]` requires an indexer (§23.4)");
+    ctx_.diagnostics().report(Severity::Error, ix.span.begin, text);
+    if (refused) *refused = true;
     return nullptr;
 }
+
+// fix #7114 (round 2, §23.4 / §4.6 / §4.10 / §4.11 / §4.18 / §4.20 / §4.21,
+// v0.377): the §23.4 refusal for an index over a collection that declares NO
+// indexer, in a position where the index expression is NOT lowered as a
+// value — the RECEIVER of a member access, of a call, of another index.
+//
+// THE GAP THIS CLOSES. The refusal lived in the collection path
+// (`lowerCollectionIndexerGet` and its siblings), which runs when the index
+// expression is lowered AS A VALUE. A member access whose RECEIVER is an
+// index expression never lowers it that way: the member's own surface has to
+// be resolved FIRST, and the receiver's static type — a type PARAMETER's
+// spelling, whose bound is known only at the monomorphization — does not
+// name the element type, so the member cannot be resolved, the receiver is
+// never lowered, and the index expression is never asked the §23.4 question.
+//
+// MEASURED (this lane's tip, spec v0.377), `x[0].V` with `T` bound to
+// `Stack<Box>` / `OwningStack<Box>`:
+//
+//   COMPILED, exit 0, printed `0` (the box held `V = 7`), with the internal
+//   notice "lowerLocalDecl's initializer expression failed to lower to a
+//   value for this local's slot (degraded to a zero-initialized value) —
+//   #2434";
+//
+// while the CONCRETE spelling of the very same index on the very same type
+// is refused with "type `Stack<T>` does not declare an indexer — `a[i]`
+// requires an indexer (§23.4)". The two spellings of one operation disagreed,
+// which is the asymmetry #7114 exists to close.
+//
+// THE FIX. The question is asked where the RECEIVER chain is walked, before
+// the member's own resolution: `expr_queries::indexExprInReceiverChain`
+// finds the index expression at the root of the chain, and the ONE checked
+// resolver (`Emitter::collectionIndexerReceiverTypeChecked`, whose `refused`
+// out-parameter says whether THIS call reported the refusal) answers the
+// §23.4 question about its bound — the same resolver the collection path
+// uses, so the two spellings of one operation agree by construction. The two
+// call sites are `lowerExprInner`'s READ path (`src/codegen/
+// LlvmBackend_Exprs.cpp`) and `lvalueAddr`'s WRITE path (`src/codegen/
+// LlvmBackend_Layout.cpp`); the question is asked there, not here, because
+// the helper would be a new member of `class Emitter` — and every member of
+// that class is visible to every codegen file.
+//
+// The legal twins are untouched: a bound that DOES declare an indexer
+// (stdlib §4.4's `Array<T>`, §4.5's `OwningArray<T>`, §4.14's
+// `OwningBuffer<T>`, §4.19's `FrozenArray<T>`, §4.1–§4.3's list
+// interfaces), a USER class bound through the parameter (the front end owns
+// its surface), and a concrete receiver (the front end's own refusal).
 
 // fix #682/#1079 / stdlib §4.4 / spec §16.3 (v0.182, #1579): Range-slice an
 // Array<T> — extracted from lowerCollectionIndexerGet's `arr[r]` handling so

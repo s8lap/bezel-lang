@@ -1,5 +1,6 @@
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
+#include "codegen/ExprQueries.hpp"  // fix #7114 round 2: indexExprInReceiverChain
 #include "codegen/ManagedValueDefect.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -2244,6 +2245,47 @@ static const ast::MemberAccessExpr* memberValueRead(const sema::SemaContext& ctx
 llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     diverged_ = false;  // CG40: cleared per expression; a `throw` sets it
+    // fix #7114 (round 2, §23.4 / §3.6 rule 2 / §14.1, v0.377): the §23.4
+    // refusal for an index over a collection that declares NO indexer, in a
+    // position where the index expression is NOT lowered as a value — the
+    // RECEIVER of a member access (`x[0].V`), of a call (`x[0].M()`), of
+    // another index (`x[0][1]`).
+    //
+    // THE GAP. The collection path asks the question when the index
+    // expression is lowered AS A VALUE; a member access resolves the member's
+    // own surface FIRST, and the receiver's static type — a type PARAMETER's
+    // spelling, whose bound is known only at the monomorphization — does not
+    // name the element type, so the member does not resolve, the receiver is
+    // never lowered, and the index expression is never asked the §23.4
+    // question at all.
+    //
+    // MEASURED (this lane's tip, spec v0.377), `x[0].V` with `T` bound to
+    // `Stack<Box>`: COMPILED, exit 0, printed `0` (the box held `V = 7`),
+    // with the internal notice "lowerLocalDecl's initializer expression
+    // failed to lower to a value for this local's slot (degraded to a
+    // zero-initialized value) — #2434" — while the CONCRETE spelling of the
+    // very same index on the very same type is refused with "type `Stack<T>`
+    // does not declare an indexer — `a[i]` requires an indexer (§23.4)".
+    //
+    // The question is asked HERE, before the member's own resolution, through
+    // the ONE checked resolver the collection path uses — so the two
+    // spellings of one operation agree by construction. The legal twins are
+    // untouched: a bound that DOES declare an indexer, a USER class bound
+    // through the parameter, and a concrete receiver (the front end's own
+    // refusal) all answer "no refusal" and lower exactly as before.
+    //
+    // The chain walk is `expr_queries::indexExprInReceiverChain`; the
+    // resolver is `Emitter::collectionIndexerReceiverTypeChecked`, whose
+    // `refused` out-parameter says whether THIS call reported the refusal.
+    // The helper is spelled here rather than as a member of `class Emitter`
+    // on purpose: every member of that class is visible to every codegen
+    // file, and a new one rebuilds all of them
+    // (scripts/check_emitter_member_count.py).
+    if (const ast::IndexExpr* ix = expr_queries::indexExprInReceiverChain(&e)) {
+        bool refused = false;
+        collectionIndexerReceiverTypeChecked(*ix, &refused);
+        if (refused) return nullptr;
+    }
     // §27.6 (v0.184, #1758): inside a primitive-intrinsic thunk body, a synthetic
     // argument node lowers to the thunk's incoming parameter (see
     // makePrimIntrinsicThunk). Checked only when the override map is non-empty.

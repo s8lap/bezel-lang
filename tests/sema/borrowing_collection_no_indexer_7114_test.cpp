@@ -461,3 +461,130 @@ BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(r.stdoutText.find("7") != std::string::npos);
 }
+
+// ===========================================================================
+// T6 — the RECEIVER position. The bound spelling of an index whose RESULT
+// is immediately field-hopped (`x[0].V`).
+//
+// THE GAP T5's rows did not reach. T5's rows read the index AS A VALUE
+// (`var v: int := x[0];`), and the collection path lowers that value, so the
+// §23.4 question was asked. A member access whose RECEIVER is an index
+// expression never lowers it that way: the member's own surface has to be
+// resolved FIRST, and the receiver's static type — the type PARAMETER's own
+// spelling, whose bound is known only at the monomorphization — does not
+// name the element type, so the member does not resolve, the receiver is
+// never lowered, and the index expression is never asked the §23.4 question
+// at all.
+//
+// MEASURED on this lane's tip before the fix (spec v0.377), `x[0].V` with
+// `T` bound to `Stack<Box>` / `OwningStack<Box>`:
+//
+//   COMPILED, exit 0, printed `0` (the box held `V = 7`), with the internal
+//   notice "lowerLocalDecl's initializer expression failed to lower to a
+//   value for this local's slot (degraded to a zero-initialized value) —
+//   #2434";
+//
+// while the CONCRETE spelling of the very same index on the very same type
+// is refused with "type `Stack<T>` does not declare an indexer — `a[i]`
+// requires an indexer (§23.4)". The two spellings of one operation
+// disagreed — the asymmetry #7114 exists to close.
+//
+// The two rows are the two halves of the family: the BORROWING half
+// (`Stack<T>`, stdlib §4.11) and the OWNING half (`OwningStack<T>`) — the
+// owning half is the one the owning collections' element-type rule
+// (stdlib §4.4) admits, since they take a CLASS element.
+//
+// §14.4: the owning collections admit a CLASS element type, so the owning
+// half of the family is reachable ONLY with a class element — which is why
+// the class-element read is the shape that closes the owning half.
+// ===========================================================================
+namespace {
+// A generic method whose type PARAMETER is bound to a collection of a CLASS
+// element, reading the element's field through the index.
+std::string boundClassElementSrc(const char* bound) {
+    std::string s =
+        "module M; "
+        "public class Box "
+        "  public V: int; "
+        "  public constructor(v: int) V := v; end constructor; "
+        "end Box; "
+        "class C "
+        "  public static method Main(): int "
+        "    using var a: ";
+    s += bound;
+    s += " := [new Box(7)]; "
+        "Console.WriteLine(F<";
+    s += bound;
+    s += ">(a)); "
+        "return 0; "
+        "  end Main; "
+        "  public static method F<T>(x: T): int "
+        "    var v: int := x[0].V; "
+        "    return v; "
+        "  end F; "
+        "end C;";
+    return s;
+}
+}  // namespace
+
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t6_bound_stack_class_element_field_read_is_refused_spec_23_4) {
+    // Pre-fix: COMPILED, RAN, printed 0 — the box held V = 7.
+    expectBoundRefusedWithSection234(
+        boundClassElementSrc("Stack<Box>"), "Stack");
+}
+
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t6_bound_owning_stack_class_element_field_read_is_refused_spec_23_4) {
+    // Pre-fix: COMPILED, RAN, printed 0 — the box held V = 7.
+    expectBoundRefusedWithSection234(
+        boundClassElementSrc("OwningStack<Box>"), "OwningStack");
+}
+
+// ===========================================================================
+// T7 — stdlib §4.20's `Counter<K>`.
+//
+// THE GAP. `Counter<K>` declares NO indexer — its surface is the
+// declaration itself, read through `CountOf(key)` and changed through
+// `Increment(key, delta)` — so it belongs in the no-indexer family. The
+// front end refuses the CONCRETE spelling with its own §4.20 message, and
+// the BOUND spelling (a type PARAMETER bound to a `Counter<K>`) reached
+// codegen with the parameter's own spelling, so nothing decided the
+// question there.
+//
+// MEASURED before the fix (spec v0.377), `F<Counter<string>>(t)` with
+// `var v: int := x[0];`: the COMPILER ABORTED — "Invalid operands for
+// select instruction! … codegen error: IR verification failed (malformed
+// IR emitted)". A compiler abort is the worst answer: the program is
+// refused neither cleanly nor with a diagnostic that names the defect.
+//
+// After the fix the bound spelling is refused with the CONCRETE spelling's
+// OWN §4.20 message, byte for byte.
+// ===========================================================================
+BEZEL_TEST(sema_borrowing_collection_no_indexer_7114,
+           t7_bound_counter_is_refused_stdlib_4_20) {
+    const std::string src =
+        "module M; class C "
+        "  public static method Main(): int "
+        "    using var t := new Counter<string>(); "
+        "    t.Increment(\"a\"); "
+        "    Console.WriteLine(F<Counter<string>>(t)); "
+        "    return 0; "
+        "  end Main; "
+        "  public static method F<T>(x: T): int "
+        "    var v: int := x[0]; "
+        "    return v; "
+        "  end F; "
+        "end C;";
+    auto r = runAot(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "`Counter<K>` declares no indexer (stdlib \xC2\xA7""4.20)"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(r, "CountOf(key)"));
+    // NOT the pre-fix shape: the COMPILER ABORT on malformed IR.
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "IR verification failed"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "Invalid operands"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "compiler CRASHED"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "terminated by signal"));
+    BEZEL_EXPECT_FALSE(diagnosticMessageContains(r, "Assertion"));
+}

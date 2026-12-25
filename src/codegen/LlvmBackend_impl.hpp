@@ -8266,8 +8266,14 @@ private:
     // Returns the receiver's resolved type, or null when the access is
     // refused (the §23.4 diagnostic has then been reported) or when the
     // collection path does not apply.
+    //
+    // fix #7114 (round 2, §23.4 / §3.6 rule 2 / §14.1, v0.377): `refused`
+    // says whether THIS call reported the §23.4 refusal, so a caller that
+    // asks the question where the index expression is NOT lowered as a value
+    // can tell "the bound declares no indexer" from "the bound is not
+    // decidable here".
     const sema::TypeRef* collectionIndexerReceiverTypeChecked(
-        const ast::IndexExpr& ix);
+        const ast::IndexExpr& ix, bool* refused = nullptr);
 
     // fix #682/#1079 / stdlib §4.4 / spec §16.3 (v0.182, #1579): the shared
     // Range-slice logic behind `arr[r]` (an Array<T> indexer get whose index

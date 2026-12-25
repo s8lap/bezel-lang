@@ -38,4 +38,13 @@ const sema::TypeRef* inlineOutRecipientType(const ast::NewExpr& creation,
                                             const sema::TypeRef* created,
                                             std::size_t pos,
                                             const sema::SemaContext& ctx);
+
+// fix #7114 (round 2, §23.4): the index expression in a RECEIVER position —
+// the target of a member access, of a call, of another index — or null.
+//
+// A receiver CHAIN is walked, so `x[0].V.W` finds the index at its root.
+// An index expression that is a VALUE (`x[0]` on its own) is NOT in receiver
+// position: the collection path lowers it, and the §23.4 question is asked
+// there.
+const ast::IndexExpr* indexExprInReceiverChain(const ast::Expr* e);
 }  // namespace bezel::codegen::expr_queries

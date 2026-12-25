@@ -278,4 +278,39 @@ const sema::TypeRef* inlineOutRecipientType(const ast::NewExpr& creation,
     return nullptr;
 }
 
+// fix #7114 (round 2, §23.4): the index expression in a RECEIVER position —
+// the target of a member access, of a call, of another index — or null.
+//
+// A receiver CHAIN is walked, so `x[0].V.W` finds the index at its root.
+// An index expression that is a VALUE (`x[0]` on its own) is NOT in receiver
+// position: the collection path lowers it, and the §23.4 question is asked
+// there.
+const ast::IndexExpr* indexExprInReceiverChain(const ast::Expr* e) {
+    if (!e) return nullptr;
+    const ast::Expr* recv = nullptr;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e))
+        recv = ma->target.get();
+    else if (auto* nm = dynamic_cast<const ast::NullCondMemberExpr*>(e))
+        recv = nm->target.get();
+    else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e))
+        recv = ix->target.get();
+    else if (auto* ce = dynamic_cast<const ast::CallExpr*>(e)) {
+        // `x[0].M()` — the receiver is the CALLEE's target.
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                ce->callee.get()))
+            recv = ma->target.get();
+    } else if (auto* ce = dynamic_cast<const ast::NullCondCallExpr*>(e)) {
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(
+                ce->callee.get()))
+            recv = ma->target.get();
+    } else if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e)) {
+        // `x[0]!.V` — the null-forgiving operator (§7.8) keeps the operand's
+        // type, so the operand is still the receiver.
+        recv = pb->operand.get();
+    }
+    if (!recv) return nullptr;
+    if (auto* rix = dynamic_cast<const ast::IndexExpr*>(recv)) return rix;
+    return indexExprInReceiverChain(recv);
+}
+
 }  // namespace bezel::codegen::expr_queries

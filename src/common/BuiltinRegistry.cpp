@@ -255,18 +255,30 @@ constexpr std::array<std::string_view, 11> kArrayBackedCollections = {
     "FrozenArray",
 };
 
-// fix #7114 (§23.4, stdlib §4.6 / §4.10 / §4.11 / §4.18 / §4.21, v0.376):
-// the built-in collections that declare NO indexer — the CONVERSE of the
-// array-backed gate above for the families it names: `Array` / `OwningArray`
-// / `OwningBuffer` / `FrozenArray` DO declare `property [i: int]: T`, and
-// `Stack` / `Queue` / `Set` / `SortedSet` / `LinkedList` (and the owning
-// halves of each) do NOT.
-constexpr std::array<std::string_view, 10> kNoIndexerCollections = {
+// fix #7114 (§23.4, stdlib §4.6 / §4.10 / §4.11 / §4.18 / §4.20 / §4.21,
+// v0.376): the built-in collections that declare NO indexer — the CONVERSE of
+// the array-backed gate above for the families it names: `Array` /
+// `OwningArray` / `OwningBuffer` / `FrozenArray` DO declare
+// `property [i: int]: T`, and `Stack` / `Queue` / `Set` / `SortedSet` /
+// `LinkedList` (and the owning halves of each) do NOT.
+//
+// stdlib §4.20's `Counter<K>` declares no indexer either — its surface is the
+// declaration itself, read through `CountOf(key)` and changed through
+// `Increment(key, delta)` — so it belongs here. The front end refuses the
+// CONCRETE spelling with its own §4.20 message
+// (src/sema/ExprTypecheck_Exprs.cpp's `tt->counterView` arm), and the BOUND
+// spelling — a type PARAMETER bound to a `Counter<K>` — reached codegen with
+// the parameter's own spelling, so nothing decided the question there and the
+// compiler ABORTED on malformed IR ("Invalid operands for select
+// instruction!" → "codegen error: IR verification failed"). Naming the head
+// here makes the bound spelling a REFUSAL, exactly like the concrete one.
+constexpr std::array<std::string_view, 11> kNoIndexerCollections = {
     "LinkedList", "OwningLinkedList",
     "Stack",      "OwningStack",
     "Queue",      "OwningQueue",
     "Set",        "OwningSet",
     "SortedSet",  "OwningSlotMap",
+    "Counter",
 };
 
 // §4.8 / §4.17: the bz_dict_t*-backed collections (isDictTypeName).

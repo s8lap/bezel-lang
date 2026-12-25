@@ -2,6 +2,7 @@
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/BuiltinFaceDispatch.hpp"
 #include "codegen/InterfaceVariance.hpp"
+#include "codegen/ExprQueries.hpp"  // fix #7114 round 2: indexExprInReceiverChain
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -120,6 +121,20 @@ bool Emitter::isCharTargetExpr(const ast::Expr& e) {
 
 llvm::Value* Emitter::lvalueAddr(const ast::Expr& target, llvm::Type*& elemTy,
                                  llvm::Value** outRecvPtr) {
+    // fix #7114 (round 2, §23.4 / §3.6 rule 2 / §14.1, v0.377): the §23.4
+    // refusal for an index over a collection that declares NO indexer, in a
+    // position where the index expression is NOT lowered as a value — the
+    // RECEIVER of a member access. The WRITE path (`x[0].V := 9`) reaches
+    // this function and never reaches the collection path, so the question
+    // is asked here, through the ONE checked resolver the collection path
+    // uses — the same one `lowerExprInner`'s READ path uses
+    // (`src/codegen/LlvmBackend_Exprs.cpp`), whose own comment carries the
+    // measurement and the legal twins.
+    if (const ast::IndexExpr* ix = expr_queries::indexExprInReceiverChain(&target)) {
+        bool refused = false;
+        collectionIndexerReceiverTypeChecked(*ix, &refused);
+        if (refused) return nullptr;
+    }
     // fix #3090 (§12.7 / §8.6, v0.252): a §12.7 value-narrowed identifier
     // denotes the boxed VALUE, so its address is the box payload — not the
     // `Object` slot, whose bytes are the box POINTER. Checked FIRST, ahead of
