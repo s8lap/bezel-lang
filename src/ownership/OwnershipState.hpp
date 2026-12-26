@@ -57,6 +57,18 @@ struct BorrowSource {
 
 struct LocalOwnership {
     OwnershipState state = OwnershipState::Uninitialized;
+    // The state is PolyNull because `null` was stored into a local in an owned
+    // state, or because a test found an owned local `null`. That leaves it
+    // "owned-currently-null" (§36.4, the `null` row), not free to adopt.
+    bool ownedNull = false;
+    // Whether the state match takes the local for an owned-state one (§36.3,
+    // items 1 to 3).
+    bool isOwnedState() const {
+        return state == OwnershipState::Owned ||
+               state == OwnershipState::MovedFrom ||
+               state == OwnershipState::Disposed ||
+               (state == OwnershipState::PolyNull && ownedNull);
+    }
     // Populated when state == Borrowed.
     std::optional<BorrowSource> source;
     // The other bindings the value can borrow from (K7.2): the arms of a join

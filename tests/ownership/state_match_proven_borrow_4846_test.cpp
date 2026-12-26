@@ -6,7 +6,9 @@
 // §36.3 *State match on reassignment*: "Assigning a borrow to an owned-state
 // LHS ... is rejected"; item 2: "A moved-from LHS is an owned-state LHS ... it
 // requires an owned RHS"; item 3: "An explicitly-disposed LHS requires an owned
-// RHS too".
+// RHS too". A `null` "assigned to an owned location ... leaves that location
+// owned-currently-null" (§36.4), so it is still an owned-state LHS. A lambda's
+// `owned` parameter and locals, and `??=`, are under the same rule.
 
 #include <string>
 
@@ -92,5 +94,53 @@ BEZEL_TEST(state_match_proven_borrow_4846,
                                  "q.Dispose(); q := b;")}},
                        "is in the DISPOSED state and the right-hand side is a "
                        "BORROW"),
+        std::string());
+}
+
+BEZEL_TEST(state_match_proven_borrow_4846,
+           borrow_is_refused_at_an_owned_local_that_holds_null_spec_36_4) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"field read",
+              program("var q: I? := new I(); q := null; q := k.F;")},
+             {"plain name",
+              program("var b := k.F; var q: I? := new I(); q := null; "
+                      "q := b;")},
+             {"after a first `null`",
+              program("var q: I? := null; q := new I(); q := null; "
+                      "q := k.F;")},
+             {"`??=`",
+              program("var q: I? := new I(); q := null; q ??= k.Get();")},
+             {"`??=` over a possible `null`",
+              program("var q: I? := null; if c then q := new I(); end; "
+                      "q ??= k.F;")},
+             {"in a lambda body",
+              program("var g: () -> () := lambda() => do var q: I? := new I(); "
+                      "q := null; q := k.F; end; g();")}},
+            "cannot assign a BORROW to `q`: `q` is in the OWNED state"),
+        std::string());
+}
+
+BEZEL_TEST(state_match_proven_borrow_4846,
+           lambda_body_is_state_matched_after_a_move_or_dispose_spec_36_3) {
+    const auto inLambda = [](const std::string& body) {
+        return program("var g: () -> () := lambda() => do " + body +
+                       " end; g();");
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused({{"moved-from",
+                     inLambda("var q: I? := new I(); Take(move q); "
+                              "q := k.F;")}},
+                   "is in the MOVED-FROM state and the right-hand side is a "
+                   "BORROW") +
+            notRefused(
+                {{"disposed, read after",
+                  inLambda("var q: I := new I(); q.Dispose(); q := k.F; "
+                           "Console.WriteLine(q.N);")},
+                 {"disposed, plain name",
+                  inLambda("var b := k.F; var q: I := new I(); q.Dispose(); "
+                           "q := b; Console.WriteLine(q.N);")}},
+                "is in the DISPOSED state and the right-hand side is a "
+                "BORROW"),
         std::string());
 }

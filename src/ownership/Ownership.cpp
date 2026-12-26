@@ -2324,6 +2324,7 @@ bool sameState(const BlockState& a, const BlockState& b) {
         auto it = b.find(sym);
         if (it == b.end()) return false;
         if (la.state != it->second.state) return false;
+        if (la.isOwnedState() != it->second.isOwnedState()) return false;
         if (la.implicitDischarge != it->second.implicitDischarge) return false;
         // #11056: a loan that arrives round a back edge changes an answer.
         if (la.holdsLoan != it->second.holdsLoan) return false;
@@ -3428,8 +3429,10 @@ FlowState MethodOwnership::runDataflow(
                 peGuard = peBase;
                 for (auto& [sym, lo] : peGuard)
                     if (sym && sym->name == nn &&
-                        lo.state == OwnershipState::Owned)
+                        lo.state == OwnershipState::Owned) {
                         lo.state = OwnershipState::PolyNull;
+                        lo.ownedNull = true;
+                    }
                 pePtr = &peGuard;
             }
             // §28.3 / #1407: on the FALSE edge (succs[1]) of a non-loop
@@ -8103,7 +8106,9 @@ bool MethodOwnership::storeLeavesLoan(const ast::Expr& value) {
 
 void MethodOwnership::adoptStoredValue(LocalOwnership& local,
                                        const ast::Expr& value) {
+    const bool wasOwned = local.isOwnedState();
     local.state = producerState(value);
+    local.ownedNull = wasOwned && local.state == OwnershipState::PolyNull;
     local.takenByInlineLiteral = false;  // #11478
     local.holdsLoan = local.state == OwnershipState::Borrowed &&
                       storeLeavesLoan(value);
@@ -10226,6 +10231,40 @@ bool enumeratorFamilyRhsIsBorrow(const ast::Expr& rhs, sema::SemaContext& ctx,
 
 }  // namespace
 
+bool MethodOwnership::refuseBorrowAtOwnedState(const ast::AssignmentStmt& as,
+                                               const ast::IdentifierExpr& target,
+                                               const sema::Symbol* sym,
+                                               LocalOwnership& st) {
+    // §36.3 *State match on reassignment*, items 1 to 3: an owned-state LHS
+    // refuses a borrow, and a moved-from or an explicitly disposed one
+    // "requires an owned RHS" too. At `??=` the store may happen (§6.6), so the
+    // same holds. #4846
+    if (!as.value || as.valueHasOwnedMarker) return false;
+    if (!st.isOwnedState()) return false;
+    // The assignment to a `using var` has its own diagnostic (§37.4).
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    const ast::Node* const decl = local ? local->decl : nullptr;
+    // LOCALDECL-ONLY: a `const` local is no assignment target (§21.1).
+    const auto* ld = dynamic_cast<const ast::LocalDecl*>(decl);
+    const char* moveOnlyKind = nullptr;
+    if ((ld && ld->isUsing) ||
+        common::isMoveOnlyValueType(ctx_.exprType(target), ctx_, moveOnlyKind))
+        return false;
+    if (!callResultIsAnnouncedBorrow(*as.value) &&
+        !storesProvenBorrow(*as.value))
+        return false;
+    const bool holdsNull = st.state == OwnershipState::PolyNull;
+    report(Severity::Error, as.value->span.begin,
+           enumeratorBorrowStoreMessage(
+               std::string(target.name),
+               holdsNull ? OwnershipState::Owned : st.state, std::string(),
+               /*fieldRead=*/false));
+    // A later use of a moved-from or disposed local is no second defect.
+    if (!suppressDiag_ && st.state != OwnershipState::Owned && !holdsNull)
+        st.state = OwnershipState::Poisoned;
+    return true;
+}
+
 // fix #9701 (§28.3.7, §28.3 *Indexer access*, §28.8, §28.11, v0.360). §28.3's
 // producers table: "Indexer access `coll[i]` | Borrowed (source: `coll`)". A
 // local bound from an element read of a class/interface-typed slot is an
@@ -12346,6 +12385,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                 dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
             for (auto& [sym, st] : states_) {
                 if (!refersTo(sym, *id)) continue;
+                if (refuseBorrowAtOwnedState(as, *id, sym, st)) break;
                 if (st.state == OwnershipState::PolyNull) {
                     // The assignment provably occurs; mirror the `:=` path's
                     // bare-identifier arm (§28.3, §28.7). recordMovesIn runs
@@ -13346,30 +13386,9 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // value-typed result are not classified a borrow there. The
             // diagnostic is the §28.3.3 mixed-write wording. A rejected store
             // never happens (#8328). // per §28.3, §28.6, v0.360
-            const auto* ols9 = dynamic_cast<const sema::LocalSymbol*>(sym);
-            // LOCALDECL-ONLY: the decl behind a REASSIGNMENT target; §21.1
-            // forbids reassigning a `const` local, so a `LocalConstDecl` is
-            // structurally unreachable here, and `isUsing` is a LocalDecl field.
-            const auto* old9 = ols9 ? dynamic_cast<const ast::LocalDecl*>(ols9->decl) : nullptr;
-            // A `using var` local is not reassignable at all (§28.10); its own
-            // diagnostic reports the store, so this arm leaves it alone.
-            // fix #4846 (§36.3 *State match on reassignment* items 1 to 3,
-            // §36.4, v0.377): every borrow the producers table proves is
-            // refused, and a moved-from or explicitly-disposed LHS "requires an
-            // owned RHS too".
-            if (!as.valueHasOwnedMarker && !selfRead && !moveOnlyTarget &&
-                !(old9 && old9->isUsing) && !stateMatchRejected &&
-                (st.state == OwnershipState::Owned ||
-                 st.state == OwnershipState::MovedFrom ||
-                 st.state == OwnershipState::Disposed) &&
-                (callResultIsAnnouncedBorrow(*as.value) ||
-                 storesProvenBorrow(*as.value))) {
-                report(Severity::Error, as.value->span.begin,
-                       enumeratorBorrowStoreMessage(std::string(id->name),
-                                                    st.state, std::string(),
-                                                    /*fieldRead=*/false));
+            if (!selfRead && !stateMatchRejected &&
+                refuseBorrowAtOwnedState(as, *id, sym, st))
                 stateMatchRejected = true;
-            }
             // fix #7963 (§28.3.3 first half / §28.3 *State match on
             // reassignment*, v0.355): a BORROW assigned into an OWNED-STATE
             // ENUMERATOR local.
@@ -18747,29 +18766,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                     // gates (an Owned-state LHS that is not a `using var`, a
                     // non-move-only target, an unmarked RHS) and the same
                     // §28.3.3 wording. // per §28.3, §28.6, v0.360
-                    if (as->value && !as->valueHasOwnedMarker &&
-                        st.state == OwnershipState::Owned) {
-                        const auto* ols9 =
-                            dynamic_cast<const sema::LocalSymbol*>(sym);
-                        // LOCALDECL-ONLY: as above — a reassignment target is
-                        // never a `const` local (§21.1).
-                        const auto* old9 =
-                            ols9 ? dynamic_cast<const ast::LocalDecl*>(ols9->decl)
-                                 : nullptr;
-                        const char* moKind9 = nullptr;
-                        if (!(old9 && old9->isUsing) &&
-                            !common::isMoveOnlyValueType(ctx_.exprType(*tid),
-                                                         ctx_, moKind9) &&
-                            // fix #4846: by the table, as above.
-                            (callResultIsAnnouncedBorrow(*as->value) ||
-                             storesProvenBorrow(*as->value))) {
-                            report(Severity::Error, as->value->span.begin,
-                                   enumeratorBorrowStoreMessage(
-                                       std::string(tid->name), st.state,
-                                       std::string(), /*fieldRead=*/false));
-                            break;
-                        }
-                    }
+                    if (refuseBorrowAtOwnedState(*as, *tid, sym, st)) break;
                     // fix #7963 (§28.3.3 first half / §28.3 *State match on
                     // reassignment*, v0.355): the ENUMERATOR family's §28.3.3
                     // MIXED-WRITE slot, in the LAMBDA-BODY spelling.
@@ -18959,6 +18956,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                     as->target.get())) {
                 for (auto& [sym, st] : states_) {
                     if (!refersTo(sym, *tid)) continue;
+                    if (refuseBorrowAtOwnedState(*as, *tid, sym, st)) break;
                     if (st.state == OwnershipState::PolyNull) {
                         // The assignment provably occurs; mirror the `:=` path's
                         // bare-identifier arm (§28.3, §28.7). recordMovesIn

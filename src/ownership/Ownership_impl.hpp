@@ -2548,6 +2548,11 @@ private:
     // borrowed arm counts unless an arm is owned: that join is mixed, and the
     // mixed-meet rule (K7.3) reports it.
     bool storesProvenBorrow(const ast::Expr& value);
+    // Refuse the store of a borrow by `as` into `target`, a local in an owned
+    // state (§36.3). True if the store is refused.
+    bool refuseBorrowAtOwnedState(const ast::AssignmentStmt& as,
+                                  const ast::IdentifierExpr& target,
+                                  const sema::Symbol* sym, LocalOwnership& st);
     // `value` itself, or the arms of the `??`, `if` or `case` it is, seen
     // through `!` and binding atoms: "a nested `??`, `if` or `case` arm
     // examined by its own arms" (§37.4). A block-bodied `case` arm has none.

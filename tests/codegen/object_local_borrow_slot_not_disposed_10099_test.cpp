@@ -197,25 +197,29 @@ JitResult runCapturedOverwriteBorrow() {
 }
 
 }  // namespace
-
-// 1. the issue's literal repro: the borrow of the caller's `b` survives the
-// local's last store (§28.7 disposes the displaced value of an OWNED
-// location; a location holding a borrow is not owned).
-BEZEL_TEST(object_local_borrow_slot_not_disposed_10099,
-           null_initialized_class_local_adopted_then_borrowed_keeps_the_borrow) {
-    expectClean(runOverwriteBorrow(), "400\n39800\n");
+// §36.3, §36.6: `x := null` leaves an owning local owning, currently null, so
+// the borrow `x := b` that follows it is refused and no slot can hold one.
+void expectBorrowRefused(const JitResult& r) {
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticText(r).find(
+                          "cannot assign a BORROW to `x`: `x` is in the OWNED "
+                          "state") != std::string::npos);
 }
 
-// 2. the same shape on the exception edge: the §28.3 discharge must not
-// dispose a loan the local's slot holds.
+// 1. the issue's literal repro.
 BEZEL_TEST(object_local_borrow_slot_not_disposed_10099,
-           null_initialized_class_local_borrow_survives_the_unwind) {
-    expectClean(runUnwindBorrow(), "400\n20100\n");
+           null_initialized_class_local_adopted_then_borrowed_is_refused_36_3) {
+    expectBorrowRefused(runOverwriteBorrow());
 }
 
-// 3. the same shape with the local captured by a lambda (§27.5): the store
-// reaches the capture cell, and the borrow in it must survive.
+// 2. the same shape on the exception edge.
 BEZEL_TEST(object_local_borrow_slot_not_disposed_10099,
-           captured_null_initialized_class_local_borrow_survives_the_rebind) {
-    expectClean(runCapturedOverwriteBorrow(), "400\n39800\n");
+           null_initialized_class_local_borrow_before_a_throw_is_refused_36_3) {
+    expectBorrowRefused(runUnwindBorrow());
+}
+
+// 3. the same shape with the local captured by a lambda (§27.5).
+BEZEL_TEST(object_local_borrow_slot_not_disposed_10099,
+           captured_null_initialized_class_local_borrow_is_refused_36_3) {
+    expectBorrowRefused(runCapturedOverwriteBorrow());
 }

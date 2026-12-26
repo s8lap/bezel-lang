@@ -22736,6 +22736,7 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             if (o.elementReadBorrow) st.elementReadBorrow = true;
             // #11056: a loan on either path is a loan after the join.
             if (o.holdsLoan) st.holdsLoan = true;
+            st.ownedNull = st.ownedNull || o.ownedNull;
             // fix #4246 (§28.3 / §28.6, v0.298): AND (not OR, and not the
             // implicit "keep `st`'s side" this same-state branch otherwise
             // does for every field it does not name) the sticky

@@ -57,6 +57,11 @@
 //   SUMMARY: AddressSanitizer: heap-use-after-free bezel in lam$0
 //
 // per §28.3, §28.6, v0.298, #4270, #4246, #4269.
+//
+// VERDICTS FLIPPED by fix #8936 (§36.3 item 3, v0.377): "An
+// explicitly-disposed LHS requires an owned RHS too", in a lambda body as in a
+// method body. Every program here that stores a borrow into the disposed `y` is
+// refused at that store, so no stale bit is left to reclaim through.
 
 #include <string>
 
@@ -73,6 +78,9 @@ using bezel::test::OwnershipResult;
 using bezel::test::parseAndCheckOwnership;
 using bezel::test::runAot;
 using bezel::test::runAotChecked;
+// §36.3 item 3.
+constexpr char kDisposedTarget[] =
+    "cannot assign a BORROW to `y`: `y` is in the DISPOSED state";
 
 namespace {
 
@@ -165,16 +173,14 @@ BEZEL_TEST(lambda_reassign_explicit_dispose_reclaimed_slot_4270,
     // stale `explicitDisposeReclaimedSlot` bit) is unchanged and lives in
     // the row below (`runtime_coverage_rebind_to_parameter_borrow_...`) and
     // in row D (`axis_member_access_rebind_after_reclaim_no_crash_28_3`).
+    //
+    // #8936: the store of the borrow is now the error, one statement earlier.
     BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(jr));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
-        jr, "cannot call `Dispose()` on `y`"));
-    BEZEL_EXPECT_TRUE(
-        diagnosticMessageContains(jr, "borrow (an alias) of `x`"));
-    BEZEL_EXPECT_TRUE(diagnosticMessageContains(jr, "§28.6"));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(jr, kDisposedTarget));
 }
 
 // ============================================================================
-// B. OWNERSHIP-PASS POSITIVE — the fix is a codegen/dataflow-state gate, not
+// B. THE REBIND ALONE — refused since #8936 (§36.3 item 3). Before that, the fix is a codegen/dataflow-state gate, not
 // a new rejection; the issue's own repro shape must be accepted with zero
 // ownership diagnostics.
 //
@@ -191,7 +197,7 @@ BEZEL_TEST(lambda_reassign_explicit_dispose_reclaimed_slot_4270,
 // ============================================================================
 
 BEZEL_TEST(lambda_reassign_explicit_dispose_reclaimed_slot_4270,
-           ownership_check_stays_clean_28_3) {
+           a_borrow_into_a_disposed_local_is_refused_spec_36_3) {
     OwnershipResult r = parseAndCheckOwnership(wrap(
         "var f := lambda(): int => do "
         "  var x := new Res(5); "
@@ -204,7 +210,7 @@ BEZEL_TEST(lambda_reassign_explicit_dispose_reclaimed_slot_4270,
         "  return 0; "
         "end; "
         "return f();"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kDisposedTarget));
 }
 
 // ============================================================================
@@ -253,13 +259,8 @@ BEZEL_TEST(lambda_reassign_explicit_dispose_reclaimed_slot_4270,
         "q.Dispose(); "
         "return acc;"));
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // Pre-#4270 (the sticky-bit reset removed): the stale bit makes the
-    // second y.Dispose() reclaim the CALLER's `q`; q.Dispose() then
-    // use-after-frees it. Post-#4270: the reset makes the second
-    // y.Dispose() dispatch-only (no reclaim); q.Dispose() is the sole
-    // reclaim of q's object. Clean, exit 0.
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(jr));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(jr, kDisposedTarget));
 }
 
 // ============================================================================
@@ -333,9 +334,7 @@ BEZEL_TEST(lambda_reassign_explicit_dispose_reclaimed_slot_4270,
         "end; "
         "return acc;"));
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(jr));
-    // Pre-fix: same stale-bit hazard as test A, reached via a member-access
-    // rebind instead of a bare-identifier one — the reset this fix adds
-    // does not branch on RHS shape, so both axes must be fixed together.
-    BEZEL_EXPECT_TRUE(jr.ran);
-    BEZEL_EXPECT_EQ(jr.exitCode, 0);
+    // The state match does not branch on the form of the borrow either.
+    BEZEL_EXPECT_TRUE(failedAtCompileTimeWithRealLocation(jr));
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(jr, kDisposedTarget));
 }
