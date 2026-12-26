@@ -12500,10 +12500,7 @@ bool Emitter::lowerArrayFor(const ast::ForStmt& fs) {
         refs_->emitRetainValue(elem, RcKind::String, nullptr, fullExprLoc_);
         builder_.CreateStore(elem, ownSlot);
         disposeStack_.emplace_back();
-        Disposal d{ownSlot, nullptr};
-        d.stringRelease = true;
-        d.nullSlotAfterRelease = true;
-        disposeStack_.back().push_back(d);
+        pushScopeEndStringRelease(ownSlot);
     }
     bool term = lowerForBody(fs);
     if (ownSlot) {
@@ -13812,10 +13809,7 @@ bool Emitter::lowerStringFor(const ast::ForStmt& fs) {
         ownedIterSlot = allocCleanupSlot();
         builder_.CreateStore(strPtr, ownedIterSlot);
         disposeStack_.push_back({});
-        Disposal d{ownedIterSlot, nullptr};
-        d.stringRelease = true;
-        d.nullSlotAfterRelease = true;
-        disposeStack_.back().push_back(d);
+        pushScopeEndStringRelease(ownedIterSlot);
     }
     llvm::Value* len = loadStringLen(strPtr);          // i64 code-point count
 

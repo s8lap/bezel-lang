@@ -1585,7 +1585,29 @@ void Emitter::retainCoOwnedArrayCopyOutForReturn(const ast::Expr* src,
     builder_.CreateCall(fn, {recvVal, scratch, builder_.getInt64(elemSz)});
 }
 
-llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
+// fix #11493 (§6.6 / §37.8, v0.377): THE ONE place a built-in collection's
+// index KEY is released — see the header's note. The indexer's read and
+// write and the compound-assignment path all ask the SAME question ("is
+// this key a fresh +1 producer, and who gives it back?"), so the decision
+// lives here once.
+void Emitter::releaseIndexKeyIfProducer(const ast::IndexExpr& ix,
+                                        llvm::Value* k) {
+    if (!isPlusOneStringProducer(ix.indices[0].value.get()))
+        return;
+    refs_->emitStringRelease(k);
+}
+
+// fix #11493 (§37.8, v0.377): register a scope-end (and unwind-edge)
+// release of the string held in `slot` — see the header's note.
+void Emitter::pushScopeEndStringRelease(llvm::AllocaInst* slot) {
+    Disposal d{slot, nullptr};
+    d.stringRelease = true;
+    d.nullSlotAfterRelease = true;
+    disposeStack_.back().push_back(d);
+}
+
+llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix,
+                                                 bool keyOwnedByCaller) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value)
         return nullptr;
@@ -2147,8 +2169,18 @@ llvm::Value* Emitter::lowerCollectionIndexerGet(const ast::IndexExpr& ix) {
         // is an alias into k's own buffer, so releasing any earlier would be a
         // use-after-free), before the guard-throw below so BOTH outcomes
         // (found / KeyNotFoundException) are covered.
-        if (isPlusOneStringProducer(ix.indices[0].value.get()))
-            refs_->emitStringRelease(k);
+        //
+        // fix #11493 (§6.6 / §37.8, v0.377): a key the CALLER owns is NOT
+        // released here. The compound-assignment path evaluates the key ONCE
+        // and shares that ONE value between this read and the write-back
+        // (§6.6: "every index expression in the chain is evaluated exactly
+        // once"), so the caller owns the key's lifetime and discharges that
+        // one +1 reference itself, after the store (§37.8). Releasing it here
+        // would leave the write-back reading a freed key (a use-after-free) —
+        // and releasing it here AND in the caller's own discharge would be a
+        // double release.
+        if (!keyOwnedByCaller)
+            releaseIndexKeyIfProducer(ix, k);
     }
     // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
     // read's COMPARED key position (see the mark above). It is emitted HERE:
@@ -2575,7 +2607,8 @@ void Emitter::storeRuntimeManagedElementSlot(llvm::Value* arr, llvm::Value* idx,
 bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
                                         llvm::Value* val,
                                         const ast::Expr* valueExpr,
-                                        bool valIsFreshPlusOneString) {
+                                        bool valIsFreshPlusOneString,
+                                        bool keyOwnedByCaller) {
                                             LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!ix.target || ix.indices.empty() || !ix.indices[0].value || !val)
         return false;
@@ -3551,8 +3584,15 @@ bool Emitter::lowerCollectionIndexerSet(const ast::IndexExpr& ix,
     // slot). kd/kl are computed once, immediately above, with a single use
     // in either sub-branch, so releasing a fresh +1 KEY producer here (after
     // both branches have already consumed kd/kl) is safe and covers both.
-    if (isPlusOneStringProducer(ix.indices[0].value.get()))
-        refs_->emitStringRelease(k);
+    //
+    // fix #11493 (§6.6 / §37.8, v0.377): a key the CALLER owns is NOT
+    // released here — the compound-assignment path evaluated the key ONCE and
+    // shares that ONE value between the read and this write-back (§6.6), so
+    // the caller owns the key's lifetime and discharges that one +1 reference
+    // itself, after the store (§37.8). Releasing it here as well would be a
+    // double release.
+    if (!keyOwnedByCaller)
+        releaseIndexKeyIfProducer(ix, k);
     if (!dictIsOwning2)  // #9543 lane C: an `Object` value column
         emitDictObjFnStoreHandoff(recv, managedAs(valMv, val), recvTy, valueExpr, false);
     // fix #10679 (§28.9 / §28.11, v0.361): the give-back of the indexer
@@ -7508,20 +7548,95 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
     // --- Dictionary<K,V> OP= path (fix #613 / §4.8 / §25.1) ---
     // Read via lowerCollectionIndexerGet (handles key lookup, inttoptr decode,
     // record-box decode), apply OP, write via lowerCollectionIndexerSet (handles
-    // key lookup, inttoptr encode, record-box encode).  Receiver and key are
-    // evaluated once by the helpers (each call re-evaluates via lowerExpr; to
-    // preserve single-evaluation we spill the key to an alloca and pass a fake
-    // IndexExpr — but the helpers each call lowerExpr internally, so the
-    // simplest sound approach is to fall through to the array path for isArr,
-    // and for isDict call the helpers which re-evaluate via lowerExpr.  For
-    // typical key expressions (literals / local reads) this is a no-op; for
-    // side-effecting keys it would double-evaluate but sema already disallows
-    // side-effecting dict key expressions in read-modify-write positions.
-    // The key is re-evaluated twice but the RECEIVER is re-evaluated once
-    // because both helpers look it up from ix->target via lowerExpr which for
-    // a local-variable receiver just loads the pointer — effectively free.
+    // key lookup, inttoptr encode, record-box encode).
+    //
+    // fix #11493 (§6.6, v0.377): "every constituent of the left-hand side's
+    // lvalue chain is evaluated exactly once, left to right". The getter and
+    // the setter lower the target again, so the receiver and the key are
+    // lowered here once and pinned (`exprValueOverride_`), as `??=` does.
+    //
+    // The key must live until the store, and the right operand may replace the
+    // place that it was read from. So this path holds ONE reference to a string
+    // key: it takes over that of a producer, and takes a new one otherwise. It
+    // gives it back after the store; the scope-end entry covers a throw. The
+    // strings of a record key are held in the same way.
     if (isDict) {
-        llvm::Value* cur = lowerCollectionIndexerGet(*ix);
+        // The pins are dropped on EVERY exit of this arm — the local guard's
+        // destructor runs on each return below.
+        struct PinScope {
+            Emitter* em = nullptr;
+            std::vector<const ast::Expr*> pins;
+            ~PinScope() {
+                if (!em) return;
+                for (const ast::Expr* e : pins)
+                    em->exprValueOverride_.erase(e);
+            }
+        } pinScope;
+        pinScope.em = this;
+        // Lower ONE constituent and pin it, so every later lowering of that
+        // AST node reuses the value instead of running the expression again.
+        auto pin = [&](const ast::Expr* e, llvm::Value*& out) -> bool {
+            if (!e) return true;
+            if (exprValueOverride_.count(e)) {
+                out = exprValueOverride_[e].v;
+                return out != nullptr;
+            }
+            llvm::Value* v = lowerExpr(*e);
+            if (!v) return false;
+            pinExprValue(e, v);
+            pinScope.pins.push_back(e);
+            out = v;
+            return true;
+        };
+        llvm::Value* recvVal = nullptr;
+        llvm::Value* keyVal = nullptr;
+        // §6.6's order: the base, then the index — left to right.
+        if (!pin(ix->target.get(), recvVal) ||
+            !pin(ix->indices[0].value.get(), keyVal))
+            return false;
+        const ast::Expr* keyExpr = ix->indices[0].value.get();
+        const sema::TypeRef* keyTy =
+            resolveTypeParamRef(ctx_.exprType(*keyExpr));
+        const bool stringKey = keyVal->getType()->isPointerTy() && keyTy &&
+                               keyTy->kind == sema::TypeRef::Kind::Primitive &&
+                               keyTy->primitive == sema::PrimitiveType::String;
+        // A record key: hold the strings of the pinned copy (§28.9).
+        const bool recordKey = !stringKey &&
+                               keyVal->getType()->isStructTy() && keyTy &&
+                               isRecordWithStringFieldsTypeRef(keyTy);
+        const bool canCover = !disposeStack_.empty() && !emittingDisposerBody_;
+        llvm::AllocaInst* keySlot = nullptr;
+        if (stringKey) {
+            if (!isPlusOneStringProducer(keyExpr))
+                refs_->emitStringRetain(keyVal);
+            if (canCover) {
+                keySlot = allocCleanupSlot();
+                builder_.CreateStore(keyVal, keySlot);
+                pushScopeEndStringRelease(keySlot);
+            }
+        } else if (recordKey && canCover) {
+            // Zeroed at entry, so an edge that does not pass here releases
+            // nothing.
+            keySlot = entryAlloca(keyVal->getType());
+            zeroInitEntrySlot(keySlot);
+            builder_.CreateStore(keyVal, keySlot);
+            emitRecordStringFieldRetains_impl(keySlot, keyTy);
+            Disposal d{keySlot, keyTy->declaration};
+            d.recordStringFields = true;
+            d.clsRef = keyTy;
+            disposeStack_.back().push_back(d);
+        }
+        auto releaseKey = [&]() {
+            if (stringKey) {
+                refs_->emitStringRelease(keyVal);
+                if (keySlot)
+                    builder_.CreateStore(
+                        llvm::ConstantPointerNull::get(ptrTy()), keySlot);
+            } else if (keySlot) {
+                emitRecordStringFieldReleases(keySlot, keyTy);  // nulls slots
+            }
+        };
+        llvm::Value* cur = lowerCollectionIndexerGet(*ix, /*keyOwnedByCaller=*/true);
         if (!cur) return false;
         llvm::Value* rhs = lowerExpr(*as.value);
         if (!rhs) {
@@ -7583,7 +7698,13 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
                     res = emitMethodCall(opMethod, args, /*baseQualified=*/false);
                 }
                 if (!res) return false;
-                return lowerCollectionIndexerSet(*ix, res, /*valueExpr=*/nullptr);
+                // §6.6: the store, then the key's single discharge.
+                bool stored = lowerCollectionIndexerSet(
+                    *ix, res, /*valueExpr=*/nullptr,
+                    /*valIsFreshPlusOneString=*/false,
+                    /*keyOwnedByCaller=*/true);
+                releaseKey();
+                return stored;
             }
         }
         rhs = unwrapNarrowedNullableOperand(rhs, as.value.get());
@@ -7663,8 +7784,10 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             elementPolicyFor(valTy, /*owning=*/false).cat ==
                 ElementPolicy::Category::RuntimeManaged;
         if (isStrValDict) {
-            bool ok = lowerCollectionIndexerSet(*ix, newVal,
-                /*valueExpr=*/nullptr, /*valIsFreshPlusOneString=*/true);
+            bool ok = lowerCollectionIndexerSet(
+                *ix, newVal, /*valueExpr=*/nullptr,
+                /*valIsFreshPlusOneString=*/true,
+                /*keyOwnedByCaller=*/true);
             // rhs is a +1 producer when the AST is a BinaryExpr/string-interp/
             // call (emitStringConcat does NOT consume rhs — it memcpy's its bytes
             // and leaves rhs's +1 untouched). A BORROW rhs (a named local) is NOT
@@ -7674,11 +7797,19 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
             if (ok && rhs && rhs->getType()->isPointerTy() && as.value.get() &&
                 isPlusOneStringProducer(as.value.get()))
                 refs_->emitStringRelease(rhs);
+            // §6.6: the key's single discharge, after the store.
+            releaseKey();
             return ok;
         }
         // Write back via lowerCollectionIndexerSet (encodes and dispatches to
         // bz_dict_set_str / bz_dict_set_gen, handling disposing variants).
-        return lowerCollectionIndexerSet(*ix, newVal, /*valueExpr=*/nullptr);
+        bool stored = lowerCollectionIndexerSet(
+            *ix, newVal, /*valueExpr=*/nullptr,
+            /*valIsFreshPlusOneString=*/false,
+            /*keyOwnedByCaller=*/true);
+        // §6.6: the key's single discharge, after the store.
+        releaseKey();
+        return stored;
     }
 
     if (!isArr) return false;

@@ -8370,11 +8370,51 @@ private:
     // handled; false if the target is not a built-in heap-collection IndexExpr.
     bool lowerCollectionIndexerIncrDecr(const ast::IncrementStmt& inc);
 
+    // fix #11493 (§6.6 / §37.8, v0.377): THE ONE place a built-in
+    // collection's index KEY is released. A `Dictionary<string, V>`'s key is
+    // copied into the table BY VALUE (§37.8): the runtime reads the key's
+    // bytes and never retains the `bz_string*` itself, so a fresh +1 key
+    // producer (a string concat, an interpolation, a factory call) has to be
+    // given back exactly once, by whoever last reads it.
+    //
+    // The indexer's READ and WRITE each used to spell that decision out
+    // (`isPlusOneStringProducer(ix.indices[0].value.get())` then
+    // `emitStringRelease(k)`), and the compound-assignment path needed the
+    // SAME decision for the key it evaluates ONCE (§6.6) and discharges
+    // itself. One helper holds the decision, so the ownership machinery has
+    // ONE site for it instead of three.
+    //
+    // `k` is the key value the caller just read; the release is skipped when
+    // the key expression is not a fresh +1 producer (a borrow — a local, a
+    // field — carries no reference of its own).
+    void releaseIndexKeyIfProducer(const ast::IndexExpr& ix, llvm::Value* k);
+
+    // fix #11493 (§37.8, v0.377): register a scope-end (and unwind-edge)
+    // release of the string held in `slot`. The slot must hold the value:
+    // the caller stores it first. `nullSlotAfterRelease` makes the entry
+    // idempotent — after the release the slot is nulled, so a second pass
+    // over the same scope finds nothing to release.
+    //
+    // ONE site for that decision, shared by the callers that need it (the
+    // collection compound path's key, the `for`-loop bodies' own slots).
+    void pushScopeEndStringRelease(llvm::AllocaInst* slot);
+
     // issue #388 / stdlib §4.4-§4.9: lower a HEAP-collection indexer read
     // `a[i]` / `dict[key]` against the runtime backing (bz_array_* / bz_dict_*).
     // Returns the loaded element/value, or null if `ix`'s target is not a
     // built-in heap collection (the caller falls through to other paths).
-    llvm::Value* lowerCollectionIndexerGet(const ast::IndexExpr& ix);
+    //
+    // fix #11493 (§6.6 / §37.8, v0.377): `keyOwnedByCaller` says the CALLER
+    // owns the key's lifetime: the key expression was evaluated ONCE by the
+    // caller (§6.6: "every index expression in the chain is evaluated exactly
+    // once") and the caller discharges that one +1 reference itself (§37.8).
+    // This function then does NOT release a fresh +1 key producer — releasing
+    // it here would leave the caller's write-back reading a freed key, and
+    // releasing it here AND in the caller's own discharge would be a double
+    // release. False (the default) keeps the historical behaviour: this
+    // function releases the key producer it just lowered.
+    llvm::Value* lowerCollectionIndexerGet(const ast::IndexExpr& ix,
+                                           bool keyOwnedByCaller = false);
 
     // fix #7114 (§23.4 / §3.6 rule 2 / §14.1 / §14.2, v0.376): the receiver's
     // type for a built-in collection indexer access, read through the BOUND
@@ -8429,9 +8469,17 @@ private:
     // borrowing-Dictionary<K,string> co-ownership retain (§28.9 / #429) is
     // SKIPPED — the +1 transfers into the slot. Only the dict compound path
     // sets this; the plain-set path derives +1-ness from `valueExpr`.
+    //
+    // fix #11493 (§6.6 / §37.8, v0.377): `keyOwnedByCaller` says the CALLER
+    // owns the key's lifetime — the key expression was evaluated ONCE by the
+    // caller (§6.6) and the caller discharges that one +1 reference itself
+    // (§37.8). This function then does NOT release a fresh +1 key producer;
+    // releasing it here as well would be a double release. False (the
+    // default) keeps the historical behaviour.
     bool lowerCollectionIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                                    const ast::Expr* valueExpr = nullptr,
-                                   bool valIsFreshPlusOneString = false);
+                                   bool valIsFreshPlusOneString = false,
+                                   bool keyOwnedByCaller = false);
 
     // Is `m` a static auto-property? `declareStatics` allocates its storage
     // and `staticFieldGlobal` finds it.
