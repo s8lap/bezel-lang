@@ -44,6 +44,8 @@
 
 namespace bezel::sema {
 
+enum class FrozenArrayElement;  // sema/FrozenArrayElement.hpp
+
 // fix #8360 (§26.5 rule 2 / §27.6 *No unbound instance-method reference*,
 // v0.361): is this method a STATIC member? §26.5 rule 2's own list is what a
 // type name reaches — "the type's nested types, enum constants and static
@@ -2652,7 +2654,18 @@ private:
         const void* owner = nullptr;
         const TypeRef* element = nullptr;
         std::vector<FrozenArrayScopeParam> scope;
+        // Set for the second obligation the walk carries (§9.7 *borrow-erasing
+        // position*, §3.6 rule 2): `element` is the type of a value that the
+        // body converts to this type, `Object` or an interface.
+        const TypeRef* boxedTo = nullptr;
+        SourceLocation useLoc{};
+        bool ownerIsType = false;
     };
+    // The §9.7 obligations of generic bodies, moved into the walk's list.
+    std::vector<FrozenArrayElementUse> borrowErasingUses_;
+    void noteBorrowErasingUse(TypeRef* from, TypeRef* to, SourceLocation loc);
+    FrozenArrayElement instantiationVerdict(const FrozenArrayElementUse& u,
+                                            const TypeRef* substituted);
     // The obligations, the published ones and the DERIVED ones.
     std::vector<FrozenArrayElementUse> frozenArrayElementUses_;
     // One instantiation of a generic declaration: its type arguments, bound at

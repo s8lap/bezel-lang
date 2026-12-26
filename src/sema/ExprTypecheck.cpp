@@ -1444,6 +1444,8 @@ void ExprTC::buildFrozenArraySites() {
     for (const auto& [owner, uses] : ctx_.frozenArrayElementsByOwner())
         for (const auto& u : uses)
             if (u.ownerIsType) typeOwners.insert(owner);
+    for (const FrozenArrayElementUse& u : borrowErasingUses_)
+        if (u.ownerIsType) typeOwners.insert(u.owner);
 
     // The METHOD's call sites: `genericInstantiationSites_` records one row
     // per type parameter, so the rows of ONE call are joined into one site.
@@ -1554,6 +1556,9 @@ void ExprTC::propagateFrozenArrayElementChains() {
         }
     }
     buildFrozenArraySites();
+    for (FrozenArrayElementUse& u : borrowErasingUses_)
+        frozenArrayElementUses_.push_back(std::move(u));
+    borrowErasingUses_.clear();
     if (frozenArrayElementUses_.empty()) return;
 
     // A declaration that instantiates itself at an ever larger argument
@@ -1581,7 +1586,7 @@ void ExprTC::propagateFrozenArrayElementChains() {
                               /*validateNestedInlineArrays=*/false,
                               /*aliasChainParams=*/true});
                 // Decided at this site, which reports it.
-                if (frozenArrayElementVerdict(derived, ctx_) !=
+                if (instantiationVerdict(u, derived) !=
                     FrozenArrayElement::Undecided)
                     continue;
                 // The chain's next link: the declaration that binds the
@@ -1654,6 +1659,8 @@ void ExprTC::propagateFrozenArrayElementChains() {
                 derived_use.owner = next.owner;
                 derived_use.element = derived;
                 derived_use.scope = u.scope;
+                derived_use.boxedTo = u.boxedTo;
+                derived_use.useLoc = u.useLoc;
                 if (site.inMethod)
                     for (const ast::GenericParam& gp :
                          site.inMethod->genericParams)
@@ -1671,7 +1678,9 @@ void ExprTC::propagateFrozenArrayElementChains() {
                                  std::string(gp->name)});
                 bool duplicate = false;
                 for (const FrozenArrayElementUse& e : frozenArrayElementUses_) {
-                    if (e.owner != derived_use.owner) continue;
+                    if (e.owner != derived_use.owner ||
+                        !e.boxedTo != !derived_use.boxedTo)
+                        continue;
                     if (!Resolver::typeRefEqualSameScope(e.element,
                                                          derived_use.element))
                         continue;
@@ -1710,6 +1719,42 @@ void ExprTC::propagateFrozenArrayElementChains() {
 // The predicate is the SAME one the declaration-site check reads
 // (`frozenArrayElementVerdict`, sema/FrozenArrayElement.hpp), so the two
 // sites cannot give different answers for the same element type.
+// A value whose type names a type parameter, converted to `Object` or an
+// interface in a generic body: whether it holds borrows is a derived property,
+// "evaluated at each instantiation, after substituting the type arguments"
+// (§3.6 rule 2), and §9.7's check is "per instantiation". The parameter's
+// owner carries the obligation, as for the element restriction above.
+void ExprTC::noteBorrowErasingUse(TypeRef* from, TypeRef* to,
+                                  SourceLocation loc) {
+    const ast::ExtensionDecl* ext =
+        currentExtension_
+            ? dynamic_cast<const ast::ExtensionDecl*>(currentExtension_->decl)
+            : nullptr;
+    FrozenArrayElementUse use;
+    use.owner = frozenArrayElementOwner(ctx_, from, currentMethodDecl_,
+                                        currentType_, ext, &use.ownerIsType);
+    if (!use.owner) return;
+    for (const FrozenArrayElementUse& u : borrowErasingUses_)
+        if (u.owner == use.owner &&
+            Resolver::typeRefEqualSameScope(u.element, from))
+            return;
+    use.element = from;
+    use.scope = frozenArrayElementScope(currentMethodDecl_, currentType_, ext);
+    use.boxedTo = to;
+    use.useLoc = loc;
+    borrowErasingUses_.push_back(std::move(use));
+}
+
+FrozenArrayElement ExprTC::instantiationVerdict(const FrozenArrayElementUse& u,
+                                                const TypeRef* substituted) {
+    if (!u.boxedTo) return frozenArrayElementVerdict(substituted, ctx_);
+    // A type that names no parameter derives nothing further, so "undecided"
+    // also serves for a type whose values hold no borrow.
+    return common::isBorrowBearingRecordOrSpan(substituted, ctx_)
+               ? FrozenArrayElement::Ineligible
+               : FrozenArrayElement::Undecided;
+}
+
 void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
     if (frozenArrayElementUses_.empty()) return;
     // One diagnostic per instantiation site: §3.6 rule 2 puts it at the
@@ -1735,15 +1780,33 @@ void ExprTC::checkDeferredFrozenArrayElementInstantiations() {
             if (el->kind == TypeRef::Kind::Named && !el->declaration &&
                 !el->isResolvedNonTypeParam())
                 continue;
-            if (frozenArrayElementVerdict(el, ctx_) !=
-                FrozenArrayElement::Ineligible)
+            if (instantiationVerdict(u, el) != FrozenArrayElement::Ineligible)
                 continue;
             const SourceLocation& loc = site.loc;
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(loc.line) << 32) |
                 static_cast<std::uint64_t>(loc.column);
-            if (reported.insert(key).second)
-                reportFrozenArrayElementRejected(ctx_, loc, el);
+            if (!reported.insert(key).second) {
+                if (u.boxedTo) continue;
+                break;
+            }
+            if (u.boxedTo) {
+                ctx_.diagnostics().report(
+                    Severity::Error, loc,
+                    "this instantiation gives the type `" +
+                        spellTypeRefQualified(el) +
+                        "`, whose values hold borrows, to a value that the "
+                        "generic body converts to `" +
+                        spellTypeRefQualified(u.boxedTo) + "` (line " +
+                        std::to_string(u.useLoc.line) +
+                        "): a value that holds borrows may not reach a "
+                        "borrow-erasing position (Â§""9.7, Â§""3.6 "
+                        "rule 2)");
+                // Each instantiation that decides the requirement is an error
+                // of its own.
+                continue;
+            }
+            reportFrozenArrayElementRejected(ctx_, loc, el);
             break;
         }
     }
@@ -10941,7 +11004,11 @@ void ExprTC::checkBorrowErasingPosition(TypeRef* from, TypeRef* to,
     // position is one of §9.7's two admitted ones. The source predicate needs
     // no separate IReadOnlySpan disjunct: `sourceIsBorrowBearing` already
     // includes `sourceIsIReadOnlySpan`.
-    if (!sourceIsBorrowBearing || common::isIReadOnlySpanType(to)) return;
+    if (common::isIReadOnlySpanType(to)) return;
+    if (!sourceIsBorrowBearing) {
+        noteBorrowErasingUse(from, to, loc);
+        return;
+    }
     std::string fromName(namedTypeSimpleName(from));
     if (fromName.empty()) fromName = spellMoveOnlySource(from);
     std::string toName =
