@@ -45,6 +45,10 @@ void expectClean5119(const char* src, const std::string& expected) {
 
 }  // namespace
 
+// A property refuses a fresh value at a setter that is not `set(owned)` (§39.1,
+// *Property stores of a borrow-carrying value*; #5387), so the two loops below
+// store through an indexer, whose setter borrows its `value` in the same way.
+//
 // The issue's shape (bare-T block setter at T = Item), 200 iterations; the
 // destructor count proves each temporary is disposed exactly once.
 BEZEL_TEST(setter_fresh_temp_dispose_5119, bare_t_block_setter_loop_200) {
@@ -59,10 +63,10 @@ end Item;
 public class B<T>
   private _v: T;
   public constructor(v: T) _v := v; end constructor;
-  public property Val: T
+  public property this[k: int]: T
     get => _v;
     set => do _v := value; end;
-  end Val;
+  end;
 end B;
 public class Program
   public static method Main(): int
@@ -70,7 +74,7 @@ public class Program
     do
       using var b := new B<Item>(new Item(0));
       for var i in 0..<200 do
-        b.Val := new Item(i);
+        b[0] := new Item(i);
         sum := sum + i;
       end;
     end;
@@ -83,7 +87,7 @@ end Program;
     expectClean5119(src, "201\n19900\n");
 }
 
-// The concrete twin: a non-generic `Item` property leaked identically.
+// The concrete twin: a non-generic `Item` setter leaked identically.
 BEZEL_TEST(setter_fresh_temp_dispose_5119, concrete_block_setter_loop_200) {
     const char* src = R"BZL(
 module M;
@@ -96,10 +100,10 @@ end Item;
 public class B
   private _v: Item?;
   public acc: int;
-  public property Val: Item
+  public property this[k: int]: Item
     get => _v!;
     set => do acc := acc + value.tag; end;
-  end Val;
+  end;
 end B;
 public class Program
   public static method Main(): int
@@ -107,7 +111,7 @@ public class Program
     do
       using var b := new B();
       for var i in 0..<200 do
-        b.Val := new Item(i);
+        b[0] := new Item(i);
       end;
       acc := b.acc;
     end;

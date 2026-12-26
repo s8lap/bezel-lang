@@ -33,6 +33,7 @@ void expectClean5209(const char* src, const std::string& expected) {
 }  // namespace
 
 // Virtual dispatch, plain setter, 200 fresh temporaries: each destroyed once.
+// Through an indexer: a property refuses the fresh value (§39.1, #5387).
 BEZEL_TEST(setter_fresh_temp_dispose_5209, virtual_plain_setter_loop_200) {
     const char* src = R"BZL(
 module M;
@@ -43,25 +44,25 @@ public class Item
   destructor Item.n := Item.n + 1; end destructor;
 end Item;
 public abstract class A
-  public abstract property Val: Item
+  public abstract property this[k: int]: Item
     get;
     set;
-  end Val;
+  end;
 end A;
 public class B: A
   private _v: Item?;
   public acc: int;
-  public override property Val: Item
+  public override property this[k: int]: Item
     get => _v!;
     set => do acc := acc + value.tag; end;
-  end Val;
+  end;
 end B;
 public class Program
   public static method Main(): int
     do
       using var b := new B();
       var v: A := b;
-      for var i in 0..<200 do v.Val := new Item(i); end;
+      for var i in 0..<200 do v[0] := new Item(i); end;
       Console.WriteLine(b.acc.ToString());
     end;
     Console.WriteLine(Item.n.ToString());
@@ -158,8 +159,8 @@ end Program;
     expectClean5209(src, "19900\n200\n");
 }
 
-// Interface-dispatched plain setter (the isIfaceProp arm of
-// lowerVirtualPropertySet), class implementer: each temporary destroyed once.
+// Interface-dispatched plain indexer setter, class implementer: each temporary
+// destroyed once.
 BEZEL_TEST(setter_fresh_temp_dispose_5209, interface_plain_setter_loop_200) {
     const char* src = R"BZL(
 module M;
@@ -170,25 +171,25 @@ public class Item
   destructor Item.n := Item.n + 1; end destructor;
 end Item;
 public interface IA
-  property Val: Item
+  property [k: int]: Item
     get;
     set;
-  end Val;
+  end;
 end IA;
 public class B: IA
   private _v: Item?;
   public acc: int;
-  public property Val: Item
+  public property this[k: int]: Item
     get => _v!;
     set => do acc := acc + value.tag; end;
-  end Val;
+  end;
 end B;
 public class Program
   public static method Main(): int
     do
       using var b := new B();
       var v: IA := b;
-      for var i in 0..<200 do v.Val := new Item(i); end;
+      for var i in 0..<200 do v[0] := new Item(i); end;
       Console.WriteLine(b.acc.ToString());
     end;
     Console.WriteLine(Item.n.ToString());

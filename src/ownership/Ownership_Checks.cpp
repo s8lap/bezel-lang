@@ -29750,6 +29750,17 @@ bool MethodOwnership::storeTargetIsClassField(const ast::Expr& target) const {
            owner->kind == ast::TypeDeclKind::Interface;
 }
 
+bool MethodOwnership::targetIsLendingProperty(
+        const ast::AssignmentStmt& as) const {
+    const auto* ps =
+        dynamic_cast<const sema::PropertySymbol*>(ctx_.exprSymbol(*as.target));
+    return ps && !ps->isIndexer && !ps->setterTakesOwned &&
+           std::find(ps->modifiers.begin(), ps->modifiers.end(), "static") ==
+               ps->modifiers.end() &&
+           storeTargetIsClassField(*as.target) &&
+           isBorrowableOwnedSinkType(ctx_.exprType(*as.value));
+}
+
 // #1020 / §28.6 (v0.153): a non-`owned` (borrow) field target. See the header.
 bool MethodOwnership::targetIsNonOwnedField(const ast::Expr& target) const {
     // Only a member access `obj.f` or a bare identifier resolving to a field

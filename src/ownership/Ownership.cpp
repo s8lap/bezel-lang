@@ -12294,6 +12294,47 @@ void MethodOwnership::markBorrowAssignOfLambda(const ast::AssignmentStmt& as,
     if (aliasSrc && !cap.aliasSource) cap.aliasSource = aliasSrc;
 }
 
+// `isFreshlyProducedOwnedValue` is the test the FIELD-INITIALIZER store arm
+// (`checkFieldInitializer`) asks too, so the two positions of the one rule
+// cannot drift apart (#7856). It answers for `producerState(...) == Owned` and
+// for a standard-library member the library declares `owned`-returning, whose
+// callee resolves no symbol: `producerState` classifies that call BORROWED, so
+// this check is diagnostic only and no disposal decision changes. A borrow read
+// of a parameter or a local (the legitimate back-reference store) is not fresh.
+// // per §37.3
+void MethodOwnership::refuseFreshStoreThatLends(const ast::AssignmentStmt& as) {
+    const bool property = targetIsLendingProperty(as);
+    if (!property && !targetIsNonOwnedField(*as.target)) return;
+    if (targetIsMoveOnlyValueField(*as.target) ||
+        !isFreshlyProducedOwnedValue(*as.value))
+        return;
+    std::string fieldName;
+    if (auto* ma =
+            dynamic_cast<const ast::MemberAccessExpr*>(as.target.get()))
+        fieldName = std::string(ma->member);
+    else if (auto* id =
+                 dynamic_cast<const ast::IdentifierExpr*>(as.target.get()))
+        fieldName = std::string(id->name);
+    if (property)
+        report(Severity::Error, as.value->span.begin,
+               "a freshly-produced owned value cannot be stored through the "
+               "property `" + fieldName +
+                   "`: its setter is not declared `set(owned)`, so the "
+                   "store lends the value and nothing owns it (§39.1 "
+                   "*Property stores of a borrow-carrying value*, §37.3); "
+                   "declare the setter `set(owned)`, or bind the value to a "
+                   "name that outlives the object");
+    else
+        report(Severity::Error, as.value->span.begin,
+               std::string("a freshly-produced owned value cannot be stored "
+                           "into the non-`owned` field") +
+                   (fieldName.empty() ? std::string()
+                                      : " `" + fieldName + "`") +
+                   " — the field does not own it, so the value would leak; "
+                   "declare the field `owned` (§28.5), or hand it to a "
+                   "method that takes it `owned` (§28.6)");
+}
+
 void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // Slice O4: `x := EXPR` where x is a tracked local updates x's
     // state to match the producer of EXPR.
@@ -12882,70 +12923,8 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
         if (as.value)
             reportTaskScopeInOwningPosition(*as.value,
                                             "an `out owned` parameter");
-    } else if (!flagged386 && targetIsNonOwnedField(*as.target) &&
-               !targetIsMoveOnlyValueField(*as.target) &&
-               // fix #7856 (§28.6 "Leak prevention", v0.353): THE ONE
-               // fresh-store test, `isFreshlyProducedOwnedValue` -- the SAME
-               // predicate the FIELD-INITIALIZER store arm
-               // (`checkFieldInitializer`) asks, so the two positions of the
-               // ONE §28.6 rule cannot drift apart again.
-               //
-               // The predicate answers "is this a freshly-produced owned
-               // value?" in two halves: `producerState(...) == Owned` (a
-               // `new`, a `move`, an owned operator result, or a call whose
-               // DECLARED return is `owned T`) and
-               // `isBuiltinOwnedMaterializerCallExpr(...)` (a call to a
-               // standard-library member the library declares `owned`-
-               // returning, which `producerState` CANNOT see because a
-               // builtin callee resolves NO symbol -- the builtin member-call
-               // typing path in sema lives entirely inside `if (!calleeSym)`,
-               // stdlib §5 / §4.4 / §9.6 -- so the call carries no
-               // `owned`-returning declaration to read).
-               //
-               // MEASURED at the pre-change tree (bezelc 0.0.0,
-               // `--sanitize=address`, `ASAN_OPTIONS=detect_leaks=1`):
-               // `public data: Array<byte>;` with ctor
-               // `data := g.ToByteArray();` compiled clean and leaked
-               // `SUMMARY: AddressSanitizer: 14400 byte(s) leaked in 300
-               // allocation(s)` (150 iterations x 2 allocations -- linear in
-               // the iteration count). The `Encoding.UTF8.GetBytes` twin is
-               // identical. The `public owned data: Array<byte>;` twin is
-               // CLEAN, and `data := new Array<byte>();` is already REJECTED
-               // (a `new` IS visible to `producerState`) -- so the
-               // builtin-materializer call was the one hole.
-               //
-               // IT IS DIAGNOSTIC-ONLY BY CONSTRUCTION: `producerState` still
-               // classifies these calls BORROWED, so no disposal decision
-               // changes -- exactly the posture
-               // `isBuiltinOwnedMaterializerCall`'s own header requires
-               // ("do not touch producerState": reclassifying these Owned
-               // would register a SECOND free on top of codegen's -- the
-               // double-free direction).
-               isFreshlyProducedOwnedValue(*as.value)) {
-        // #1020 / §28.6 (v0.153): a freshly-produced owned value — a `new`, an
-        // owned-returning call, a `move`, or an owned operator result
-        // (producerState == Owned) — stored into a non-`owned` (borrow) field
-        // has no owner and leaks: the field does not own its referent. The
-        // storing-side counterpart of the non-`owned`-return rule (§28.6). A
-        // bare borrow read of a parameter/local (the legitimate back-reference
-        // store) is producerState == Borrowed and is correctly not flagged.
-        // `flagged386` guards against double-reporting a borrow-of-owned-local
-        // store that checkBorrowStoreEscape already flagged. // per §28.6
-        std::string fieldName;
-        if (auto* ma =
-                dynamic_cast<const ast::MemberAccessExpr*>(as.target.get()))
-            fieldName = std::string(ma->member);
-        else if (auto* id =
-                     dynamic_cast<const ast::IdentifierExpr*>(as.target.get()))
-            fieldName = std::string(id->name);
-        report(Severity::Error, as.value->span.begin,
-               std::string("a freshly-produced owned value cannot be stored "
-                           "into the non-`owned` field") +
-                   (fieldName.empty() ? std::string()
-                                      : " `" + fieldName + "`") +
-                   " — the field does not own it, so the value would leak; "
-                   "declare the field `owned` (§28.5), or hand it to a method "
-                   "that takes it `owned` (§28.6)");
+    } else if (!flagged386) {
+        refuseFreshStoreThatLends(as);
     }
     // §28.11 (#395): an owning-collection `set(owned)` indexer assignment
     // `coll[i] := value` requires `value` to be owned — "Indexer set

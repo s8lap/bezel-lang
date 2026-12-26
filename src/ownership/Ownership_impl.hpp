@@ -4901,6 +4901,16 @@ private:
     // is not flagged. The `owned`-field case is handled by targetIsOwnedField.
     bool targetIsNonOwnedField(const ast::Expr& target) const;
 
+    // Does `as` store a value that can carry a borrow through an instance property
+    // whose setter is not `set(owned)`? Such a store is judged as one into a
+    // non-`owned` field, whatever form the property has (§39.1, *Property stores
+    // of a borrow-carrying value*).
+    bool targetIsLendingProperty(const ast::AssignmentStmt& as) const;
+
+    // Refuse `as` when it stores a freshly-produced owned value into a non-`owned`
+    // field or through a property that lends: nothing would own the value (§37.3).
+    void refuseFreshStoreThatLends(const ast::AssignmentStmt& as);
+
     // fix-forward #3575 (§28.5 / §35.4 / §15.3, v0.334): true when `target`
     // resolves to a field whose DECLARED type is a MOVE-ONLY VALUE TYPE — an
     // owning-classified choice, or an owning inline array

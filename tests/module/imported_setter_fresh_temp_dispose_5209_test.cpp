@@ -79,6 +79,10 @@ public class B
     get => _v!;
     set => do acc := acc + value.tag; end;
   end Val;
+  public property this[k: int]: Item
+    get => _v!;
+    set => do acc := acc + value.tag; end;
+  end;
 end B;
 public class BOwned
   private owned _v: Item?;
@@ -93,7 +97,8 @@ end BOwned;
 }  // namespace
 
 // Plain imported setter, 200 fresh temporaries: each destroyed once (Item.n
-// = 200, exit 200 - 100 = 100).
+// = 200, exit 200 - 100 = 100). Through an indexer: a property refuses the
+// fresh value (§39.1, #5387).
 BEZEL_TEST(imported_setter_fresh_temp_dispose_5209, plain_setter_loop_200) {
     int r = compileImportAndRun5209(kLib5209, R"BZL(module App5209;
 import ItemLib5209;
@@ -102,7 +107,7 @@ public class Program
     var r := 0;
     do
       using var b := new ItemLib5209.B();
-      for var i in 0..<200 do b.Val := new ItemLib5209.Item(i); end;
+      for var i in 0..<200 do b[0] := new ItemLib5209.Item(i); end;
       if b.acc = 19900 then r := 1; end;
     end;
     if r = 1 then return ItemLib5209.Item.n - 100; end;

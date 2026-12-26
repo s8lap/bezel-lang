@@ -5394,12 +5394,29 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     if (!ps) return false;
     // The value is converted to the indexer's type by its own signedness
     // (§5.1). The arms below only fit the result to the setter's parameter.
+    bool wrapped = false;
     if (valueExpr) {
         val = convertToDeclaredType(val, ctx_.exprType(ix), valueExpr);
         val = wrapSetterValue(val, ix, ps, valueExpr,
                               /*mayKeep=*/propSetSlot_.count(ps) != 0 ||
-                                  recvDecl->kind == ast::TypeDeclKind::Interface);
+                                  recvDecl->kind == ast::TypeDeclKind::Interface,
+                              &wrapped);
     }
+    if (!callIndexerSetter(ix, ps, recvDecl, val, valueExpr)) return false;
+    // A setter that is not `set(owned)` borrows its `value`, so a fresh owned
+    // value is an unbound temporary, disposed at the end of the assignment as
+    // at a property (`emitUnboundOwnedTempDispose`). // per §23.4, §37.6
+    if (valueExpr && !wrapped && !propSetterMayTakeOwned(ps) &&
+        isFreshOwnedClassProducer(valueExpr))
+        emitDisposeAndReclaim(val);
+    return true;
+}
+
+bool Emitter::callIndexerSetter(const ast::IndexExpr& ix,
+                                const sema::PropertySymbol* ps,
+                                const sema::TypeSymbol* recvDecl,
+                                llvm::Value* val, const ast::Expr* valueExpr) {
+    LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     // fix #9264 (§5.1 / §23.4 / §27.3, v0.359): the SETTER twin of
     // lowerIndexerGet's `lowerIndexArg` — the METHOD path's own adapter
     // (`buildOrderedArgs`) applied to the INDEX path. See
