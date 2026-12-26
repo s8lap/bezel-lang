@@ -135,7 +135,7 @@ const char* kLib =
     "  end Get; "
     "end E; "
     "public class O "
-    "  private _o: Array<int>; "
+    "  private owned _o: Array<int>; "
     "  public constructor(o: owned Array<int>) "
     "    _o := o; "
     "  end constructor; "

@@ -1378,11 +1378,10 @@ bool isStdlibSendabilityOverride(const TypeRef* rt) {
 
 // The §35.12 payload that makes a VALUE-LIKE choice not sendable, or empty: a
 // borrow-bearing or owning choice fails for its category (§35.4), not for one
-// payload.
+// payload, except an `Object` one, which no choice may send.
 std::string choiceFailurePath(const TypeRef* rt, SemaContext& ctx) {
-    if (common::classifyChoiceType(rt, ctx) !=
-        common::ChoiceClassification::ValueLike)
-        return {};
+    const bool valueLike = common::classifyChoiceType(rt, ctx) ==
+                           common::ChoiceClassification::ValueLike;
     // #3144/F9: the cases come off the SYMBOL, so an imported choice's failing
     // payload is named too. A case that cannot be inspected is skipped: this
     // function EXPLAINS a verdict `isSendableType` already reached, so a skip
@@ -1393,6 +1392,9 @@ std::string choiceFailurePath(const TypeRef* rt, SemaContext& ctx) {
             const TypeRef* ft = common::substitutedChoicePayloadType(
                 pf, rt->declaration, rt, ctx);
             if (!ft || isSendableType(ft, ctx)) continue;
+            if (!valueLike && !(ft->kind == TypeRef::Kind::Primitive &&
+                                ft->primitive == PrimitiveType::Object))
+                continue;
             return "payload `" +
                    std::string(!pf.name.empty() ? pf.name : ccs->name) +
                    "` of type `" + typeDisplayName(ft) +

@@ -44,8 +44,10 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
+using bezel::test::notRefused;
 using bezel::test::runAotChecked;
 using bezel::test::runAotCheckedLenient;
 
@@ -146,9 +148,9 @@ class P
 // is the conservative one, which keeps (leaks) the array. Red on the first
 // fix (b9ebb9728): heap-use-after-free, ran=false.
 //
-// It is ONE row with TWO spellings (the enumerator and the span), so the
-// suite's base-green budget covers both: 100 * (1+2+3) from the enumerator
-// plus 100 * (1+3) from the span = 1000.
+// It is ONE row with TWO spellings, the enumerator (100 * (1+2+3) = 600) and the
+// span. The span is a compile error: the result of a function value borrows what
+// the value captures (§39.1 provenance clause 4), and `a` ends with the method.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -175,20 +177,27 @@ class P
     var f := lambda() => a.GetEnumerator();
     return f();
   end MakeEnum;
+  public static method Main(): int
+    var s := 0;
+    for var i in 1..100 do
+      var e := MakeEnum(); while e.MoveNext() do s := s + e.Current; end;
+    end;
+    Console.WriteLine(s); return 0; end Main; end P;
+)BZL"),
+              "600\n");
+    BEZEL_EXPECT_EQ(notRefused({{"span over the captured array", R"BZL(
+module M; import System;
+class P
   static method MakeSpan(): ReadOnlyArraySpan<int>
     var a: Array<int> := [1,2,3];
     var f := lambda() => a.AsReadOnlySpan();
     return f();
   end MakeSpan;
   public static method Main(): int
-    var s := 0;
-    for var i in 1..100 do
-      var e := MakeEnum(); while e.MoveNext() do s := s + e.Current; end;
-      var sp := MakeSpan(); s := s + sp[0] + sp[2];
-    end;
-    Console.WriteLine(s); return 0; end Main; end P;
-)BZL"),
-              "1000\n");
+    Console.WriteLine(MakeSpan()[0]); return 0; end Main; end P;
+)BZL"}},
+                               "returned span views `a`"),
+                    "");
 }
 
 // ---------------------------------------------------------------------------

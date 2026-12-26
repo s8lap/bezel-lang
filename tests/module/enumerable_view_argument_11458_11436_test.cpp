@@ -432,11 +432,11 @@ BEZEL_TEST(enumerable_view_argument_11458, computed_setter_value_23_3) {
         " end constructor;"
         " public property P: IEnumerable<int>? get => null; set => do"
         " var t := 0; for var q in value! do t := t + q;"
-        " end for; N := t; end; end P; end V;",
-        "using"
-        " var a := new Array<int>(3); a.Add(1); a.Add(2); a.Add(3);    "
-        " using var v := new V();",
-        "v.P := a; n := n + v.N;");
+        " end for; N := t; end; end P;"
+        " public static method Put(xs: Array<int>): int"
+        " using var v := new V(); v.P := xs; return v.N; end Put; end V;",
+        "using var a := new Array<int>(3); a.Add(1); a.Add(2); a.Add(3);",
+        "n := n + V.Put(a);");
 }
 
 // A fresh source is owned by its wrapper and disposed once.

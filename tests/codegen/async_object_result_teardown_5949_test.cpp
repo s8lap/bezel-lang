@@ -31,6 +31,7 @@
 
 #include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::JitResult;
@@ -264,18 +265,18 @@ BEZEL_TEST(async_object_result_teardown_5949,
 // it at scope end, so the borrow `b` may not leave (§39.1), as for `Plain`.
 BEZEL_TEST(async_object_result_teardown_5949,
           task_object_array_through_object_local_is_refused_39_1) {
-    const JitResult r = runAotChecked(src(
-        "public static async method F(): Task<Object> "
-        "var a := new Array<int>(3); var b: Object := a; return b; end F; ",
-        "async method Main(): Task<int>",
-        loopAsync("do using var t := F(); var r := await t; "
-                  "n := n + 4; end;")));
-    BEZEL_EXPECT_FALSE(r.ran);
-    std::string text;
-    for (const auto& d : r.diagnostics.diagnostics()) text += d.message;
-    BEZEL_EXPECT_TRUE(text.find("returned `b` carries a borrow of `a` whose "
-                                "source is disposed at scope end") !=
-                      std::string::npos);
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefusedChecked(
+            {{"array through an `Object` local",
+              src("public static async method F(): Task<Object> "
+                  "var a := new Array<int>(3); var b: Object := a; return b; "
+                  "end F; ",
+                  "async method Main(): Task<int>",
+                  loopAsync("do using var t := F(); var r := await t; "
+                            "n := n + 4; end;"))}},
+            "returned `b` carries a borrow of `a` whose source is disposed at "
+            "scope end"),
+        std::string{});
 }
 
 // K1.6: a function value is runtime-managed; upcast into an `Object` local.
