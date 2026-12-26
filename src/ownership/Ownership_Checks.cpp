@@ -9453,11 +9453,21 @@ bool MethodOwnership::isNullSourceRecordExpr(const ast::Expr& e) const {
     };
     const std::vector<const sema::Symbol*> fields =
         sema::recordPositionalFieldSymbols(recTs);
-    for (std::size_t i = 0; i < ne->args.size() && i < fields.size(); ++i) {
-        const sema::TypeRef* ft = sema::storageComponentType(fields[i], ctx_);
+    // fix #11562 (§22.5 / §9.7, v0.377): the field a reference-typed
+    // component must be null at is the one the argument BINDS (§22.5), not
+    // the one at the argument's source position. The positional walk
+    // mis-read a named construction: `new R(B := 5, A := null)` paired the
+    // reference-typed field `A` with the argument `B := 5` and so denied
+    // the null-source form a null `A` establishes.
+    CalleeFormals formals;
+    formals.posFields = fields;
+    for (std::size_t ai = 0; ai < ne->args.size(); ++ai) {
+        const std::size_t fi = boundParamIndex(ne->args, ai, formals);
+        if (fi >= fields.size()) continue;  // binds no field (§22.5 error)
+        const sema::TypeRef* ft = sema::storageComponentType(fields[fi], ctx_);
         if (!ft) continue;
         if (!isRefType(ft)) continue;
-        const ast::Expr* arg = ne->args[i].value.get();
+        const ast::Expr* arg = ne->args[ai].value.get();
         if (!arg) return false;
         if (dynamic_cast<const ast::NullLiteralExpr*>(arg)) continue;
         // Nested borrow-bearing record argument (transitivity, §9.7): the
@@ -9599,36 +9609,23 @@ bool MethodOwnership::isNullSourceChoiceExpr(const ast::Expr& e) const {
     const auto& fields = cc->caseDecl->payload;
     // §22.5 / #2268 (v0.236): build a payloadArg[] lookup keyed on the case's
     // payload declaration order, mirroring the record codegen path
-    // (#540, LlvmBackend_Exprs2.cpp:5316-5348). A positional arg matches by
-    // source index; a named arg `name := expr` matches the payload field of
-    // the same name (sema already binds by name; the positional iteration
-    // below was the latent bug — `fields[i]` and `args[i]` disagreed on every
-    // reorder, so a borrow-carrying payload at index 0 was checked against
-    // the wrong argument, and a non-borrow payload at the same index was
-    // skipped when the named arg actually targeted a borrow-carrying sibling).
+    // (#540, LlvmBackend_Exprs2.cpp:5316-5348). fix #11562 (§22.5, v0.377):
+    // the slot an argument binds is the one it NAMES — read through the SAME
+    // §22.5 binding the record arm reads (`boundParamIndex`), so the two
+    // cannot disagree about what an argument binds. The hand-rolled walk this
+    // replaces STOPPED at the first positional argument of a mixed call
+    // ("mixed positional+named: sema rejects" — but §22.5 admits positional
+    // arguments BEFORE named ones), so a construction binding its first
+    // payload positionally and the rest by name bound NO payload at all and
+    // the borrow-carrying one went unchecked.
     std::vector<const ast::CallArgument*> payloadArg(fields.size(), nullptr);
     {
-        bool allPositional = true;
-        for (const auto& a : ce->args)
-            if (!a.name.empty()) { allPositional = false; break; }
-        if (allPositional) {
-            std::size_t argIdx = 0;
-            for (std::size_t fi = 0; fi < fields.size(); ++fi) {
-                if (argIdx < ce->args.size() && ce->args[argIdx].value)
-                    payloadArg[fi] = &ce->args[argIdx];
-                ++argIdx;
-            }
-        } else {
-            for (std::size_t ai = 0; ai < ce->args.size(); ++ai) {
-                const ast::CallArgument& a = ce->args[ai];
-                if (a.name.empty()) break;  // mixed positional+named: sema rejects
-                for (std::size_t fi = 0; fi < fields.size(); ++fi) {
-                    if (fields[fi].name == a.name) {
-                        payloadArg[fi] = &a;
-                        break;
-                    }
-                }
-            }
+        CalleeFormals formals;
+        formals.declParams = &fields;
+        for (std::size_t ai = 0; ai < ce->args.size(); ++ai) {
+            const std::size_t fi = boundParamIndex(ce->args, ai, formals);
+            if (fi >= fields.size()) continue;  // binds no slot (§22.5 error)
+            payloadArg[fi] = &ce->args[ai];
         }
     }
     for (std::size_t fi = 0; fi < fields.size(); ++fi) {
@@ -9918,8 +9915,14 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
         // then wrongly reported as the borrow's escape-bound source
         // (false-reject), and conversely a reorder where the borrow-carrying
         // arg sat at source index 0 of a value-typed field index would slip
-        // past the walker (under-reject / UAF). The named-arg lookup below
-        // matches sema's §22.5 binding (bindArgsToParams) and the codegen.
+        // past the walker (under-reject / UAF).
+        // fix #11562 (§22.5, v0.377): the lookup is now the SAME §22.5
+        // binding the other arms read (`boundParamIndex`), so the field an
+        // argument binds is the one it NAMES whatever its position — and the
+        // hand-rolled walk this replaces, which STOPPED at the first
+        // positional argument of a mixed call (§22.5 admits positional
+        // arguments BEFORE named ones), no longer leaves a mixed
+        // construction's positional field unbound and unchecked.
         // fix #3145: the positional-field list is symbol-side, so the §22.5
         // binding below works for an imported record too. Name and declared
         // type both come off the FieldSymbol.
@@ -9928,27 +9931,12 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
         std::vector<const ast::CallArgument*> fieldArg(posFields.size(),
                                                        nullptr);
         if (recordTs) {
-            bool allPositional = true;
-            for (const auto& a : ne->args)
-                if (!a.name.empty()) { allPositional = false; break; }
-            if (allPositional) {
-                std::size_t argIdx = 0;
-                for (std::size_t fi = 0; fi < posFields.size(); ++fi) {
-                    if (argIdx < ne->args.size() && ne->args[argIdx].value)
-                        fieldArg[fi] = &ne->args[argIdx];
-                    ++argIdx;
-                }
-            } else {
-                for (std::size_t ai = 0; ai < ne->args.size(); ++ai) {
-                    const ast::CallArgument& a = ne->args[ai];
-                    if (a.name.empty()) break;  // mixed: sema rejects
-                    for (std::size_t fi = 0; fi < posFields.size(); ++fi) {
-                        if (posFields[fi]->name == a.name) {
-                            fieldArg[fi] = &a;
-                            break;
-                        }
-                    }
-                }
+            CalleeFormals formals;
+            formals.posFields = posFields;
+            for (std::size_t ai = 0; ai < ne->args.size(); ++ai) {
+                const std::size_t fi = boundParamIndex(ne->args, ai, formals);
+                if (fi >= posFields.size()) continue;  // binds no field
+                fieldArg[fi] = &ne->args[ai];
             }
         }
         if (recordTs) {
@@ -29585,7 +29573,8 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
     // and compiles clean when it is imported.
     const sema::TypeSymbol* ts = rt->declaration;
     if (ts->kind != ast::TypeDeclKind::Record) return;
-    // Positional records (§9.1): argument i binds to positional field i.
+    // A positional record's fields (§9.1) are the formal list a
+    // `new Record(...)` binds against (§22.5).
     const std::vector<const sema::Symbol*> fields =
         sema::recordPositionalFieldSymbols(ts);
     // fix #10181 (§9.7, §3.6 rule 2, v0.361): a field is classified "by the
@@ -29603,15 +29592,36 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
             if (ts->genericParams[gi] && rt->genericArgs[gi])
                 instSubst[ts->genericParams[gi]->name] = rt->genericArgs[gi];
     }
-    for (std::size_t i = 0; i < ne.args.size() && i < fields.size(); ++i) {
-        const sema::Symbol* f = fields[i];
+    // fix #11562 (§22.5 / §9.7, v0.377): the field an argument BINDS is
+    // the field it NAMES, not the field at its source position. The loop
+    // walked `fields` and `ne.args` with ONE index, so a named argument was
+    // judged against the field at its written position: `new RD(B := d, A :=
+    // 5)` paired `B := d` with the field `A` and `A := 5` with the field
+    // `B`, and the verdict followed the argument's SPELLING rather than its
+    // BINDING — a valid program refused (the §9.7 diagnostic named the
+    // field `B` while `B := d` binds a named local) and the dangling
+    // construction admitted (the temporary that binds `B` was judged
+    // against the int field `A`). §22.5 is the rule that says which
+    // parameter an argument binds ("naming an argument changes which
+    // parameter it binds to, never when it runs"), and the §22.5 BINDING
+    // is already computed in this layer: `boundParamIndex` — the same
+    // mapping the owned-sink classification reads, so the two cannot
+    // disagree about what an argument binds. The formal list here is the
+    // record's positional fields (§9.1), which is the list a `new
+    // Record(...)` binds against.
+    CalleeFormals formals;
+    formals.posFields = fields;
+    for (std::size_t ai = 0; ai < ne.args.size(); ++ai) {
+        const std::size_t fi = boundParamIndex(ne.args, ai, formals);
+        if (fi >= fields.size()) continue;  // binds no field (§22.5 error)
+        const sema::Symbol* f = fields[fi];
         const sema::TypeRef* ft = sema::storageComponentType(f, ctx_);
         if (!ft) continue;
         if (!instSubst.empty())
             ft = sema::substituteGenericArgs(
                 const_cast<sema::TypeRef*>(ft), {ctx_, instSubst});
         if (!fieldTypeIsBorrowCarrying(ft)) continue;
-        const ast::Expr* arg = ne.args[i].value.get();
+        const ast::Expr* arg = ne.args[ai].value.get();
         if (!arg || !exprIsTemporary(*arg)) continue;
         // §9.7 null-source form: a `null` argument stores no borrow (the field
         // is null), so it is not a dangling borrow and is explicitly permitted.
@@ -29733,8 +29743,10 @@ void MethodOwnership::checkRecordWithFromTemporary(const ast::WithExpr& we) {
 //
 // "Verbatim" is the operative word and it is literal: the per-slot test, the
 // temporary predicate, the null carve-out and the remedy are exactly
-// `checkRecordFromTemporary`'s, with `caseDecl->payload[i]` standing in for
-// `recordPositionalFieldSymbols(ts)[i]`. Only the CARRIER differs — a choice
+// `checkRecordFromTemporary`'s, with `caseDecl->payload` standing in for
+// `recordPositionalFieldSymbols(ts)` — and, since #11562 (§22.5, v0.377),
+// with the same §22.5 BINDING (the argument that binds a slot, not the slot
+// at the argument's source position). Only the CARRIER differs — a choice
 // instead of a record — and §9.7 itself supplies that difference: "Choices
 // that hold borrows … are subject to this section's borrow-lifetime rules —
 // the bullet list below, its null-source forms included — with 'record' read
@@ -29752,17 +29764,28 @@ void MethodOwnership::checkChoiceCaseFromTemporary(
     if (!ccs.caseDecl) return;
     const std::vector<ast::Param>& payload = ccs.caseDecl->payload;
     const sema::TypeSymbol* chDecl = ccs.parent;
-    for (std::size_t i = 0; i < args.size() && i < payload.size(); ++i) {
+    // fix #11562 (§22.5 / §35.3, v0.377): the payload slot an argument
+    // BINDS is the slot it NAMES, not the slot at its source position —
+    // §22.5's rule for a choice-case construction, read through the same
+    // §22.5 binding (`boundParamIndex`) the record arm reads. A named
+    // payload argument (`Opt.Some(Value := …)`) was judged against the
+    // payload at its written position, so the verdict followed the
+    // spelling rather than the binding.
+    CalleeFormals formals;
+    formals.declParams = &payload;
+    for (std::size_t ai = 0; ai < args.size(); ++ai) {
+        const std::size_t pi = boundParamIndex(args, ai, formals);
+        if (pi >= payload.size()) continue;  // binds no slot (§22.5 error)
         // A payload marked `owned` is an OWNED-CONSUMING position (§35.3's
         // first bullet), not a borrow: a fresh producer transfers with no
         // marker there and §9.7's rule has nothing to say. §35.3's second
         // bullet keys on a "PLAIN class- or interface-typed payload slot".
-        if (payload[i].modifier == "owned") continue;
+        if (payload[pi].modifier == "owned") continue;
         const sema::TypeRef* ft =
-            common::substitutedChoicePayloadType(payload[i], chDecl, ownedInst,
+            common::substitutedChoicePayloadType(payload[pi], chDecl, ownedInst,
                                                 ctx_);
         if (!fieldTypeIsBorrowCarrying(ft)) continue;
-        const ast::Expr* arg = args[i].value.get();
+        const ast::Expr* arg = args[ai].value.get();
         if (!arg || !exprIsTemporary(*arg)) continue;
         // §9.7's null-source form, carried over verbatim: a `null` argument
         // stores no borrow, so it is never a dangling one.
@@ -29772,7 +29795,7 @@ void MethodOwnership::checkChoiceCaseFromTemporary(
             std::string("a choice that holds borrows may not be constructed "
                         "from a temporary bound to its borrow-carrying payload "
                         "`") +
-                std::string(payload[i].name) +
+                std::string(payload[pi].name) +
                 "` of case `" + std::string(ccs.caseDecl->name) +
                 "` — the argument to a plain class- or interface-typed payload "
                 "slot is a borrow, and the temporary's lifetime ends at this "

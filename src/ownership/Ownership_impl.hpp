@@ -1369,9 +1369,11 @@ public:
     // constructed from a TEMPORARY bound to one of its borrow-carrying fields —
     // the temporary's lifetime ends at the construction expression, so the record
     // immediately outlives that borrow's source (a dangling borrow). Reject at
-    // `new Record(...)` when the record is borrow-bearing and a positional arg
-    // bound to a borrow-carrying field is a temporary (not a named place). Keeps
+    // `new Record(...)` when the record is borrow-bearing and the argument that
+    // BINDS a borrow-carrying field is a temporary (not a named place). Keeps
     // long-lived-borrow construction (`var xs := […]; new Bag(xs)`) legal.
+    // fix #11562 (§22.5, v0.377): the field is the one the argument BINDS
+    // (§22.5), not the one at the argument's source position.
     void checkRecordFromTemporary(const ast::NewExpr& ne);
     // fix #4344 (§9.7 / §28.3, v0.298): the `with(name := value, …)` non-
     // destructive-update sibling of `checkRecordFromTemporary`. Same rule, same
