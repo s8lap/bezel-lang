@@ -4687,6 +4687,14 @@ private:
     // source on the enclosing-frame retry. // per §28.3, v0.330
     void checkRefOutLocationOutlivesCall(const ast::CallExpr& call,
                                          bool fromLambdaBody = false);
+    // Whether `sym`, the one `ref` or `out` location of `call`, is a plain parameter
+    // of a lambda below `src` that is otherwise only read in place: `sym.M` that
+    // yields no borrow. Its scope ends before that of `src`, so it may take a borrow
+    // of `src` (§39.1). Any other use could carry the borrow on, and the parameter's
+    // source set does not record it. #5145
+    bool lambdaReadsParameterInPlace(const ast::CallExpr& call,
+                                     const sema::Symbol* sym,
+                                     const sema::Symbol* src);
 
     // fix #5145 (§28.3, v0.330): the `ref` / plain-`out` LOCATION side of
     // checkRefOutLocationOutlivesCall — one argument's recipient. Returns a

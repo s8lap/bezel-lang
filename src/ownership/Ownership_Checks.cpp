@@ -21531,6 +21531,54 @@ MethodOwnership::refOutLocationFor(const ast::CallArgument& arg) {
     return out;
 }
 
+bool MethodOwnership::lambdaReadsParameterInPlace(const ast::CallExpr& call,
+                                                  const sema::Symbol* sym,
+                                                  const sema::Symbol* src) {
+    const auto* param = dynamic_cast<const sema::ParameterSymbol*>(sym);
+    if (!param || !param->modifier.empty() || !src->decl) return false;
+    const std::uint32_t at = src->decl->span.begin.offset;
+    const auto isParam = [&](const ast::Expr* e) {
+        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(peelTopCastBang(e));
+        return id && ctx_.exprSymbol(*id) == sym;
+    };
+    for (const auto& [lambda, params] : ctx_.allLambdaParams()) {
+        if (std::find(params.begin(), params.end(), sym) == params.end()) continue;
+        if (at >= lambda->span.begin.offset && at <= lambda->span.end.offset)
+            return false;
+        std::vector<const ast::IdentifierExpr*> uses;
+        scopedCollectCaptures(*lambda, uses);
+        auto elsewhere = std::count_if(uses.begin(), uses.end(), isParam);
+        std::size_t locations = 0;
+        for (const ast::CallArgument& arg : call.args)
+            locations += !arg.modifier.empty();
+        if (locations != 1) return false;
+        --elsewhere;  // the location itself
+        std::unordered_set<const ast::Expr*> callees;
+        const auto count = [&](const ast::Expr& whole) {
+            const ast::Expr* read = &whole;
+            if (const auto* inner = dynamic_cast<const ast::CallExpr*>(&whole)) {
+                read = inner->callee.get();
+                callees.insert(read);
+                for (const ast::CallArgument& arg : inner->args)
+                    if (!arg.modifier.empty()) return;
+            } else if (callees.count(&whole)) {
+                return;
+            }
+            const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(read);
+            if (member && isParam(member->target.get()) && argHoldsNoBorrow(whole))
+                --elsewhere;
+        };
+        if (lambda->exprBody) common::forEachSyncSubExpr(lambda->exprBody.get(), count);
+        for (const auto& stmt : lambda->stmts)
+            if (stmt)
+                visitStmtExprSites(*stmt, [&](const ast::Expr& e, bool) {
+                    common::forEachSyncSubExpr(&e, count);
+                });
+        return elsewhere == 0;
+    }
+    return false;
+}
+
 // fix #5145 (§28.3 *A `ref` or plain `out` location outlives the call*,
 // v0.330). See the declaration comment for the rule.
 //
@@ -21593,6 +21641,7 @@ void MethodOwnership::checkRefOutLocationOutlivesCall(
         if (alreadyReported(src)) return;
 
         for (const RefOutLocation& loc : locations) {
+            if (lambdaReadsParameterInPlace(call, loc.sym, src)) continue;
             bool escapes = (loc.kind == RefOutLocation::Kind::Escapes);
             if (!escapes) {
                 // The local bullet: the location's declaring block must not

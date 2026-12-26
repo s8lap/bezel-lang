@@ -261,3 +261,53 @@ end Program;
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(r.stdoutText.find("filled=7") != std::string::npos);
 }
+// §39.1 bounds a borrow by "the lifetime of its source". The lambda's own plain
+// parameter ends with the lambda's body, inside the scope of the captured local.
+BEZEL_TEST(ownership_ref_out_location_outlives_call_5145,
+           parameter_of_a_lambda_takes_a_captured_source_spec_39_1) {
+    auto r = runAotChecked(std::string(kPrelude5145) + R"BZL(
+public class Program
+  public static method Main(): int
+    using var t := new Widget("t");
+    using var d := new OwningDictionary<string, Widget>();
+    d.Add("k", new Widget("d"));
+    var f := lambda(x: Widget) => do t.Put(ref x, t); Console.WriteLine(x.Name()); end;
+    f(t);
+    var g := lambda(x: Widget?) => do _ := d.TryGetValue("k", out x); Console.WriteLine(x!.Name()); end;
+    g(null);
+    return 0;
+  end Main;
+end Program;
+)BZL");
+    BEZEL_EXPECT_FALSE(checkedToolchainSkipped(r));
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("t\nd\n"));
+}
+
+// A parameter that leaves the lambda could carry the borrow out of the scope of `t`,
+// so the call is refused there.
+BEZEL_TEST(ownership_ref_out_location_outlives_call_5145,
+           parameter_of_a_lambda_that_escapes_is_refused_spec_39_1) {
+    std::string admitted;
+    for (const std::string& escape :
+         {"k := x;", "var y := x; k := y;", "var g := lambda() => do k := x; end; g();"}) {
+        auto r = runAot(std::string(kPrelude5145) + R"BZL(
+public class Program
+  public static method Main(): int
+    using var z := new Widget("z");
+    var k := z;
+    do
+      using var t := new Widget("t");
+      var f := lambda(x: Widget) => do t.Put(ref x, t); )BZL" + escape + R"BZL( end;
+      f(z);
+    end;
+    Console.WriteLine(k.Name());
+    return 0;
+  end Main;
+end Program;
+)BZL");
+        if (!bezel::test::diagnosticMessageContains(r, "would be stored into `x`"))
+            admitted += escape + "; ";
+    }
+    BEZEL_EXPECT_EQ(admitted, std::string());
+}
