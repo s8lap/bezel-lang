@@ -17019,6 +17019,29 @@ llvm::Value* Emitter::lowerNullSafeRecordEquality(const ast::BinaryExpr& bin,
 
     builder_.SetInsertPoint(callBB);
     std::vector<llvm::Value*> args{L.payload, R.payload};
+    // fix #11471 (§25.2 / §22.5 / §5.1 / §8.4, v0.377): the operator's
+    // DECLARED parameters govern the arguments, exactly as at a method call
+    // with the same parameters — §25.2: "Parameters match operands in
+    // order", §22.5: the argument is converted to the parameter's declared
+    // type by §5.1's rules. The two values here are the operands read at
+    // their type with nullability stripped (§8.4), so a parameter declared
+    // `Bag?` takes the §5.1 *Nullable conversions* form of that payload —
+    // the `{i8, T}` carrier — while a parameter declared `Bag` takes the
+    // payload itself. The conversion is the ONE place that converts a user
+    // operator's arguments (`fitUserOperatorArgs`), the same helper every
+    // other operator call site uses; without it this call passed the bare
+    // payload where the operator's function type says the carrier, and the
+    // compiler ABORTED with malformed IR ("Call parameter type does not
+    // match function signature").
+    //
+    // `unwrap=false`: the payloads are already unwrapped here (§8.4 reads
+    // them at their type with nullability stripped), so a non-nullable
+    // parameter takes them as they are.
+    TypeSubstitution::Scope operatorInst(
+        subst_,
+        fitUserOperatorArgs(opm, args,
+                            {ctx_.exprType(*bin.left), ctx_.exprType(*bin.right)},
+                            /*unwrap=*/false, {bin.left.get(), bin.right.get()}));
     llvm::Value* opres = emitMethodCall(opm, args, /*baseQualified=*/false);
     if (!opres) return nullptr;
     llvm::BasicBlock* callEnd = builder_.GetInsertBlock();  // emitMethodCall may split
