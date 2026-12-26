@@ -10769,8 +10769,19 @@ void Emitter::disposeDisplacedOwningChoiceLocal(const ast::Expr* target,
     if (emittingDisposerBody_) return;  // disposer locals: field pass owns them
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(target);
     if (!id) return;  // field / index / static target — not a plain local
+    // The overwritten value of a parameter this body disposes is dropped as a
+    // local's is (§38.3).
+    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(ctx_.exprSymbol(*id))) {
+        const auto slot = paramSlots_.find(ps);
+        if (slot == paramSlots_.end()) return;
+        for (const auto& scope : disposeStack_)
+            for (const Disposal& d : scope)
+                if (d.owningChoice && d.slot == slot->second && d.owningChoiceRef)
+                    return emitOwningChoiceLocationDisposal(addr, d.owningChoiceRef);
+        return;
+    }
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
-    if (!loc) return;  // a parameter (borrow or owned) — excluded
+    if (!loc) return;
     // LOCALDECL-ONLY: `target` is an ASSIGNMENT target — this helper is reached
     // only from the `:=` lowering — and §21.1 makes a `const` local a
     // single-assignment binding, so sema rejects the store before codegen ever
@@ -11039,6 +11050,14 @@ void Emitter::markReturnedOwningChoice(const ast::Expr* value) {
         markOwningChoiceArgMovedFrom(retCore);
 }
 
+const sema::TypeRef* Emitter::parameterTypeOf(
+    const sema::ParameterSymbol& param) const {
+    if (param.declType) return ctx_.resolvedType(*param.declType);
+    if (param.resolvedDeclType) return param.resolvedDeclType;
+    const auto hint = lambdaParamTypeHint_.find(&param);
+    return hint != lambdaParamTypeHint_.end() ? hint->second : nullptr;
+}
+
 bool Emitter::isOwningChoiceTypeRef(const sema::TypeRef* type) {
     type = resolveTypeParamRef(type);
     if (!type || type->kind != sema::TypeRef::Kind::Named || !type->declaration ||
@@ -11096,19 +11115,7 @@ void Emitter::markOwningChoiceMovedFromCore(const ast::LocalDecl* targetLd,
         // if-expression is substituted, so every other branch shape reaches
         // the core as it did before.
         auto peelBranch = [](const ast::Expr* b) -> const ast::Expr* {
-            const ast::Expr* core = b;
-            while (core) {
-                if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(core)) {
-                    core = pb->operand.get();
-                    continue;
-                }
-                if (auto* u = dynamic_cast<const ast::UnaryExpr*>(core))
-                    if (u->op == "move") {
-                        core = u->operand.get();
-                        continue;
-                    }
-                break;
-            }
+            const ast::Expr* core = expr_queries::peelMoveAndBang(b);
             if (core && core != b &&
                 (dynamic_cast<const ast::IdentifierExpr*>(core) ||
                  dynamic_cast<const ast::ConditionalExpr*>(core)))
@@ -11138,6 +11145,24 @@ void Emitter::markOwningChoiceMovedFromCore(const ast::LocalDecl* targetLd,
                 targetLd, choice->arms[i].exprBody.get(),
                 guard ? builder_.CreateAnd(guard, taken) : taken);
         }
+        return;
+    }
+    // `l ?? r` takes what `l` holds, else `r` (§7.7).
+    if (auto* join = dynamic_cast<const ast::BinaryExpr*>(srcExpr);
+        join && join->op == "??") {
+        const auto selected = owningChoiceConditionalSelected_.find(join);
+        if (selected == owningChoiceConditionalSelected_.end() ||
+            selected->second.fn != currentFn_)
+            return;
+        llvm::Value* left =
+            builder_.CreateLoad(i1(), selected->second.flag, "ocmv.left");
+        llvm::Value* right = builder_.CreateNot(left, "ocmv.right");
+        markOwningChoiceMovedFromCore(
+            targetLd, expr_queries::peelMoveAndBang(join->left.get()),
+            guard ? builder_.CreateAnd(guard, left) : left);
+        markOwningChoiceMovedFromCore(
+            targetLd, expr_queries::peelMoveAndBang(join->right.get()),
+            guard ? builder_.CreateAnd(guard, right) : right);
         return;
     }
     // THE SOURCE must be a bare identifier naming a DIFFERENT local. A bare
@@ -11210,8 +11235,7 @@ void Emitter::markOwningChoiceMovedFromCore(const ast::LocalDecl* targetLd,
         // PARAMETER source: the declared type is the parameter's own, and the
         // storage is the parameter's slot (`bindParameters`' alloca), the same
         // slot `registerUnwindOwnedParam` enrolled in the scope-end pass.
-        rt = ps->declType ? ctx_.resolvedType(*ps->declType)
-                          : ps->resolvedDeclType;
+        rt = parameterTypeOf(*ps);
         auto pit = paramSlots_.find(ps);
         if (pit == paramSlots_.end() || !pit->second) return;
         slot = pit->second;

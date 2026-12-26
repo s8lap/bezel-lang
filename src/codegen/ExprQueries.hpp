@@ -12,6 +12,8 @@
 
 namespace bezel::codegen::expr_queries {
 const ast::Expr* peelPostfixBang(const ast::Expr* e);
+// `e` without its `!` and `move` layers (§17.8), in either order.
+const ast::Expr* peelMoveAndBang(const ast::Expr* e);
 bool isNullLiteral(const ast::Expr* e);
 // The operand whose value `e as T` and `e!` pass on, through any number of them.
 const ast::Expr* throughAsAndBang(const ast::Expr* e);

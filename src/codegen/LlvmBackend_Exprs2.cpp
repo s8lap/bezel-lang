@@ -520,6 +520,11 @@ llvm::Value* Emitter::lowerCoalesce(const ast::BinaryExpr& bin) {
                     llvm::ConstantInt::get(nullablePrimHasValTy(), 1), {0u});
                 wrappedLhs = builder_.CreateInsertValue(wrappedLhs, primVal,
                                                         {1u});
+                if (isOwningChoiceTypeRef(ctx_.exprType(bin))) {
+                    llvm::AllocaInst* flag = entryAlloca(i1());
+                    builder_.CreateStore(hasVal, flag);
+                    owningChoiceConditionalSelected_[&bin] = {currentFn_, flag};
+                }
                 builder_.CreateCondBr(hasVal, endBB, rhsBB);
                 builder_.SetInsertPoint(rhsBB);
                 // fix #9340 (§28.3.11, §7.7, v0.359): the right operand runs
@@ -6570,9 +6575,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // it: a path that moves it clears its slot (§38.4, #7904).
             if (par && par->modifier == "owned" &&
                 (par->autoDropAtScopeEnd ||
-                 isOwningChoiceTypeRef(par->declType
-                                           ? ctx_.resolvedType(*par->declType)
-                                           : par->resolvedDeclType)))
+                 isOwningChoiceTypeRef(parameterTypeOf(*par))))
                 lambdaOwnedParams.push_back({psym, slot});
         }
     }

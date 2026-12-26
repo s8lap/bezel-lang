@@ -10888,6 +10888,7 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         if (!plainMoveOnlyFormal && ps->modifier != "owned" &&
             (dynamic_cast<const ast::ConditionalExpr*>(argument) ||
              dynamic_cast<const ast::CaseExpr*>(argument) ||
+             dynamic_cast<const ast::BinaryExpr*>(argument) ||
              dynamic_cast<const ast::BindExpr*>(argument)))
             continue;
         // The entry-throws guard keeps the caller's value when the callee
@@ -10921,9 +10922,8 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         // 200). The scan's argument-shape rule classifies `b!` as `b`, so the
         // callee's admission and this mark agree.
         const ast::Expr* src = a.value.get();
-        if (plainMoveOnlyFormal)
-            if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(src))
-                src = pb->operand.get();
+        if (plainMoveOnlyFormal || ps->modifier == "owned")
+            src = expr_queries::peelMoveAndBang(src);
         markOwningChoiceArgMovedFrom(src);
     }
 }
@@ -14630,7 +14630,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                                  pi < call.args.size() && pi < rt->funcParams.size();
              ++pi)
             if (rt->funcParams[pi].modifier == "owned")
-                markOwningChoiceArgMovedFrom(call.args[pi].value.get());
+                markOwningChoiceArgMovedFrom(
+                    expr_queries::peelMoveAndBang(call.args[pi].value.get()));
         // Build function type: (ptr env, user_params...) -> ret.
         // Use the actual argument LLVM types where the declared type resolves
         // to i32 (unresolved generic param T) — e.g. (T)->T with T=string

@@ -6368,6 +6368,7 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
             for (std::size_t i = 0; i < ne->args.size(); ++i) {
                 const ast::CallArgument& a = ne->args[i];
                 if (!a.value) continue;
+                const ast::Expr* source = a.value.get();
                 if (cs) {
                     std::size_t pi = cs->params.size();
                     if (a.name.empty()) {
@@ -6386,8 +6387,10 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 ps->modifier == "out owned" ||
                                 ps->modifier == "scoped")
                                 continue;
+                            else if (ps->modifier == "owned")
+                                source = expr_queries::peelMoveAndBang(source);
                 }
-                markOwningChoiceArgMovedFrom(a.value.get());
+                markOwningChoiceArgMovedFrom(source);
             }
         }
         return made;

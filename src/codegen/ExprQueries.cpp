@@ -172,6 +172,18 @@ const ast::Expr* peelPostfixBang(const ast::Expr* e) {
     return e;
 }
 
+const ast::Expr* peelMoveAndBang(const ast::Expr* e) {
+    while (true) {
+        const auto* moved = dynamic_cast<const ast::UnaryExpr*>(e);
+        if (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            e = bang->operand.get();
+        else if (moved && moved->op == "move")
+            e = moved->operand.get();
+        else
+            return e;
+    }
+}
+
 // fix #10035 (§8.6 / §28.9, v0.361): is this source expression the `null`
 // LITERAL? A null literal is the ABSENCE of a value: it holds neither a §8.6
 // box nor a value of unknown provenance, so every "what kind of thing does

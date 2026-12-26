@@ -8913,8 +8913,7 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
     // `dynamicDispose`/`unwindOnly` path already dispatches through the live
     // object's own vtable, exactly as it does for an interface-typed slot), so
     // no further plumbing of the resolved type is needed here.
-    const sema::TypeRef* rt =
-        ps->declType ? ctx_.resolvedType(*ps->declType) : ps->resolvedDeclType;
+    const sema::TypeRef* rt = parameterTypeOf(*ps);
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, §35.4, v0.359): a
     // MOVE-ONLY (owning-classified choice) PARAMETER is a LIVE owning binding
     // in the callee, and the callee owns the value.

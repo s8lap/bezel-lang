@@ -59,7 +59,16 @@ public class X
     return (case p of One(v) => v.N, Nil => 0);
   end Read;
   public method Inst(owned p: Pick): owned Pick => p;
+  public static method Reset(owned p: Pick): int p := Pick.Nil; return 1; end Reset;
+  public static method Renew(owned p: Pick, k: int): int
+    if k mod 4 < 2 then p := Pick.One(new Item()); end;
+    return 1;
+  end Renew;
 end X;
+public class Holder
+  public constructor() end constructor;
+  public constructor(owned p: Pick) end constructor;
+end Holder;
 public class Program
   public static method Main(): int
     var n := 0;
@@ -133,6 +142,43 @@ BEZEL_TEST(owned_choice_parameter_disposal_7904,
             call.replace(call.find('#'), 1, value);
             const auto r = runAotChecked(program(call));
             if (checkedToolchainSkipped(r) || r.stdoutText != "700 live 0\n")
+                wrong += call + " " + r.stdoutText + "; ";
+        }
+    BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// §38.3: "its prior owned value is disposed (else leaks) before the overwrite".
+BEZEL_TEST(owned_choice_parameter_disposal_7904,
+           overwritten_parameter_drops_its_value_spec_38_3) {
+    std::string wrong;
+    for (const std::string callee : {"X.Reset(#)", "X.Renew(#, i)"})
+        for (const std::string value :
+             {"move p", "Pick.One(new Item())", "(if i mod 2 = 0 then p else Pick.Nil)"}) {
+            std::string call = callee;
+            call.replace(call.find('#'), 1, value);
+            const auto r = runAotChecked(program("n := n + " + call + ";"));
+            if (checkedToolchainSkipped(r) || r.stdoutText != "200 live 0\n")
+                wrong += call + " " + r.stdoutText + "; ";
+        }
+    BEZEL_EXPECT_EQ(wrong, std::string());
+}
+
+// §17.8, §7.7: `o!` and `o ?? q` select an owned operand, which moves (§36.3).
+BEZEL_TEST(owned_choice_parameter_disposal_7904,
+           nullable_choice_moves_through_bang_and_coalesce_spec_36_3) {
+    std::string wrong;
+    for (const std::string value :
+         {"move o!", "o ?? Pick.Nil", "m ?? Pick.One(new Item())"})
+        for (const std::string use :
+             {"n := n + X.Reset(#);", "n := n + one(#);",
+              "using var h := new Holder(#); n := n + 1;"}) {
+            std::string call = use;
+            call.replace(call.find('#'), 1, value);
+            const auto r = runAotChecked(program(
+                "var o: Pick? := Pick.One(new Item()); var m: Pick? := null; "
+                "var one := lambda(owned z: Pick): int => 1; "
+                "if i mod 2 = 0 then m := Pick.One(new Item()); end; " + call));
+            if (checkedToolchainSkipped(r) || r.stdoutText != "200 live 0\n")
                 wrong += call + " " + r.stdoutText + "; ";
         }
     BEZEL_EXPECT_EQ(wrong, std::string());

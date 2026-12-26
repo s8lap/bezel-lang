@@ -23473,6 +23473,8 @@ private:
     // Whether `type`, under the active instantiation, is a choice that owns a
     // payload (§35.4).
     bool isOwningChoiceTypeRef(const sema::TypeRef* type);
+    // The declared type of a parameter, or the one inferred for a lambda's.
+    const sema::TypeRef* parameterTypeOf(const sema::ParameterSymbol& param) const;
     // fix #6182 (§20 *Ownership*, v0.338): which branch an if-expression of
     // owning-choice type selected, as an entry-block `i1` flag written by
     // `lowerConditional` — "the **selected** branch's value moves", so the
@@ -23484,7 +23486,8 @@ private:
         llvm::Function* fn = nullptr;
         llvm::AllocaInst* flag = nullptr;
     };
-    // A `case` expression records the index of the arm it selected, as an `i32`.
+    // A `case` expression records the index of the arm it selected, as an `i32`,
+    // and `l ?? r` whether `l` held a value.
     std::unordered_map<const ast::Expr*, SelectedBranchFlag>
         owningChoiceConditionalSelected_;
     // fix #5436 (§15.3 *Parameter passing*, v0.315): the call-argument sweep —
