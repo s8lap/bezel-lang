@@ -43,21 +43,6 @@ const char* kBagNullableParam =
     "  public static method operator <>(a: Bag?, b: Array<int>): bool => a is not null;\n"
     "end Bag;\n";
 
-// The twin: the same parameters, declared on a STATIC METHOD instead of an
-// operator. The method path was always right; the operator path must agree.
-const char* kBagNullableParamMethod =
-    "public record Bag(X: int)\n"
-    "  public static method Eq(a: Bag?, b: Array<int>): bool => a is null;\n"
-    "  public static method Ne(a: Bag?, b: Array<int>): bool => a is not null;\n"
-    "end Bag;\n";
-
-// The other half of the matrix: the parameter declared BARE (`Bag`).
-const char* kBagBareParam =
-    "public record Bag(X: int)\n"
-    "  public static method operator =(a: Bag, b: Array<int>): bool => a is null;\n"
-    "  public static method operator <>(a: Bag, b: Array<int>): bool => a is not null;\n"
-    "end Bag;\n";
-
 std::string program(const std::string& decls, const std::string& mainBody) {
     return std::string("module M;\n") + "import System;\n" +
            "import System.Collections.Generic;\n" + decls +
@@ -106,25 +91,12 @@ BEZEL_TEST(codegen_user_operator_nullable_param_11471, nullable_param_nonnullabl
         std::string("False True\nexit=0"));
 }
 
-// The operator's parameter is the BARE `Bag` and the operand is `Bag?`:
-// the other nullability alone. Unchanged by the fix.
-BEZEL_TEST(codegen_user_operator_nullable_param_11471, bare_param_nullable_operand) {
-    BEZEL_EXPECT_EQ(runOut(program(kBagBareParam,
-        "    using var q: Array<int> := [1, 2];\n"
-        "    var b: Bag? := new Bag(2);\n"
-        "    Console.WriteLine($\"{b = q} {b <> q}\");\n")),
-        std::string("False True\nexit=0"));
-}
-
-// The METHOD twin with the same parameters: the same answers, so the operator
-// path and the method path agree on what a `Bag?` parameter receives.
-BEZEL_TEST(codegen_user_operator_nullable_param_11471, method_twin_same_parameters) {
-    BEZEL_EXPECT_EQ(runOut(program(kBagNullableParamMethod,
-        "    using var q: Array<int> := [1, 2];\n"
-        "    var b: Bag? := new Bag(2);\n"
-        "    Console.WriteLine($\"{Bag.Eq(b, q)} {Bag.Ne(b, q)}\");\n")),
-        std::string("False True\nexit=0"));
-}
+// The two rows the review moved OUT of this file — the operator's parameter
+// declared BARE (`Bag`) with a `Bag?` operand, and the METHOD twin with the
+// same parameters — were GREEN on the base, so as gtest rows they pinned
+// nothing (lane contract §7). They are corpus candidates now: the lane's
+// `probes/corpus-candidates/` holds both programs, with the sentence each
+// one answers.
 
 // ---- the absent cases (§8.4) ----------------------------------------------
 

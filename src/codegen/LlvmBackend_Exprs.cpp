@@ -17351,11 +17351,25 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
     // lowering reused). An unbound T (the dead unspecialized template body,
     // #817 posture) also falls through: its operands lower as the placeholder
     // scalar, which the intrinsic path handles type-correctly.
+    // The conforming type the constraint's operator binds to (§25.2): the
+    // type parameter's own type at this specialization.
+    const sema::TypeRef* concrete = nullptr;
     if (opm && opm->parent &&
         opm->parent->kind == ast::TypeDeclKind::Interface) {
-        const sema::TypeRef* lt =
-            bin.left ? ctx_.exprType(*bin.left) : nullptr;
-        const sema::TypeRef* concrete = resolveTypeParamRef(lt);
+        // fix #11470 (§25.2, §11.8, v0.377): the type-parameter operand may
+        // be on EITHER side — the constraint's operator is matched IN ORDER
+        // (§25.2), so only the type-parameter side names the conforming type
+        // the call binds to ("bound at instantiation to the conforming type's
+        // own declarations"). Find that side.
+        for (const ast::Expr* o : {bin.left.get(), bin.right.get()}) {
+            const sema::TypeRef* t = o ? ctx_.exprType(*o) : nullptr;
+            if (!t) continue;
+            const sema::TypeRef* c = resolveTypeParamRef(t);
+            if (c && c != t) {
+                concrete = c;
+                break;
+            }
+        }
         sema::MethodSymbol* impl = nullptr;
         // §25.2 (v0.181, #1498): resolve by the ACTUAL operator token used at
         // this call site (`bin.op`), NOT the witness member's token. Under the
@@ -17364,18 +17378,46 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
         // `<`,`>`,`<=`,`>=`); the conforming type declares the full group, so
         // dispatch to ITS `>` — matching on `opm->operatorToken` (`<`) would
         // mis-route to the wrong member.
-        if (concrete && concrete != lt &&
-            concrete->kind == sema::TypeRef::Kind::Named &&
+        //
+        // The declaration is the conforming type's OWN, the one that
+        // IMPLEMENTS the constraint's operator (§25.2): the finder matches
+        // the interface member's own parameters. The OPERANDS are not read —
+        // the sema chose the interface's operator.
+        if (concrete && concrete->kind == sema::TypeRef::Kind::Named &&
             concrete->declaration) {
-            for (sema::Symbol* m : concrete->declaration->members) {
-                auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
-                if (cand && cand->isOperator &&
-                    cand->operatorToken == bin.op &&
-                    cand->params.size() == 2) {
-                    impl = cand;
-                    break;
-                }
+            const sema::TypeRef* bound = sema::ifaceBound(&bin);
+            const sema::TypeRef* ifaceInst =
+                bound ? types_->boundAtDeclaringInterface(bound, opm->parent)
+                      : nullptr;
+            if (ifaceInst)
+                ifaceInst = types_->substitute(ifaceInst, subst_.semaTypes());
+            impl = findStaticInterfaceImplementation(
+                opm, concrete, ifaceInst, bin.op, /*wantOperator=*/true);
+            if (!impl) {
+                // No declaration implements the constraint's operator: the
+                // conformance check admitted the conforming type, so this is
+                // an internal error — never another declaration of the token.
+                ctx_.diagnostics().report(
+                    Severity::Error, bin.span.begin,
+                    "internal: the conforming type declares no `" +
+                        std::string(bin.op) +
+                        "` operator that implements the constraint's operator "
+                        "(§25.2, §11.8)");
             }
+        }
+        // fix #11470 (§25.2, §11.8, v0.377): the DEAD template body (the
+        // unspecialized pass, #817 posture) has no conforming type to bind
+        // the operator to, and the intrinsic path below compares the two
+        // operands with ONE `icmp` — which needs the SAME type, and in the
+        // mixed shape they do not. Emit the type-correct PLACEHOLDER value
+        // instead, as the static-interface-member call path does for an
+        // unsubstituted `T` (LlvmBackend_Calls2.cpp's #421/#410 arm).
+        if (!impl && emittingGenericTemplateBody_) {
+            const sema::TypeRef* resTy = ctx_.exprType(bin);
+            llvm::Type* rt =
+                resTy ? lowerTypeRef(resolveTypeParamRef(resTy)) : nullptr;
+            if (rt && !rt->isVoidTy())
+                return llvm::Constant::getNullValue(rt);
         }
         opm = impl;  // null → primitive/placeholder: intrinsic path below
     }
@@ -17456,8 +17498,15 @@ llvm::Value* Emitter::lowerBinary(const ast::BinaryExpr& bin) {
             // (IR_FAIL "Call parameter type does not match function signature").
             auto savedOpSubst = subst_.llvmTypes();
             auto savedOpSema = subst_.semaTypes();
-            for (const ast::Expr* operand : {bin.left.get(), bin.right.get()}) {
-                const sema::TypeRef* opTy = ctx_.exprType(*operand);
+            // The instance of the operator's declaring type: an operand of
+            // that type, or — in the mixed shape, where the only operand
+            // of the type parameter's type IS the type parameter itself —
+            // the conforming type the constraint bound the call to (§25.2).
+            std::vector<const sema::TypeRef*> instances;
+            for (const ast::Expr* operand : {bin.left.get(), bin.right.get()})
+                instances.push_back(ctx_.exprType(*operand));
+            instances.push_back(concrete);
+            for (const sema::TypeRef* opTy : instances) {
                 if (!opTy || opTy->kind != sema::TypeRef::Kind::Named ||
                     opTy->declaration != opm->parent ||
                     opTy->genericArgs.empty())

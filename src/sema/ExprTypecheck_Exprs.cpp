@@ -14223,6 +14223,19 @@ void ExprTC::bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be,
     checkCollectionLiteralElementAssignability(*lit, target);
 }
 
+void ExprTC::typeCollectionLiteralAtOperatorParam(
+    const ast::CollectionLiteralExpr& cl, const MethodSymbol* opm,
+    std::size_t pos) {
+    if (!opm || opm->params.size() <= pos) return;
+    auto* par = dynamic_cast<ParameterSymbol*>(opm->params[pos]);
+    if (!par) return;
+    TypeRef* pt = par->declType ? ctx_.resolvedType(*par->declType)
+                                : par->resolvedDeclType;
+    if (!pt) return;
+    ctx_.setExprType(&cl, pt);
+    checkCollectionLiteralElementAssignability(cl, pt);
+}
+
 void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                              bool& stringArithRuleReached) {
     const auto& op = be.op;
@@ -14351,65 +14364,122 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
                 return isInScopeTypeParam(n) ? n : std::string_view{};
             };
             std::string_view lp = typeParamNameOf(be.left.get());
-            if (!lp.empty() && lp == typeParamNameOf(be.right.get())) {
+            std::string_view rp = typeParamNameOf(be.right.get());
+            // The constraint operator's RESULT type: its declared return with
+            // the interface's recurrence parameter substituted by the
+            // call-site parameter (the type-parameter operand's own TypeRef);
+            // a concrete return (bool for `<`) passes through. `tpExpr` is the
+            // type-parameter operand.
+            auto applyConstraintResult = [&](MethodSymbol* iop,
+                                             const ast::Expr* tpExpr) {
+                TypeRef* resTy = nullptr;
+                if (auto* od = dynamic_cast<const ast::OperatorDecl*>(
+                        iop->decl)) {
+                    if (od->returnType)
+                        resTy = ctx_.resolvedType(*od->returnType);
+                } else if (ctx_.isImported(iop)) {
+                    // §2.5/§11.8 (#2359 bug 2b): the constraint interface
+                    // itself is imported, so `iop` (its static operator
+                    // member) carries no AST at all (`decl == nullptr`)
+                    // — mirror the `isImported(opm)` fallback above for
+                    // the NAMED-type operator case: read the loader's
+                    // stashed resolved return type keyed on the symbol.
+                    resTy = ctx_.importedReturnType(iop);
+                }
+                if (resTy && resTy->kind == TypeRef::Kind::Named &&
+                    !resTy->declaration) {
+                    // Bare recurrence-parameter return → the operand type.
+                    resTy = tpExpr ? ctx_.exprType(*tpExpr) : nullptr;
+                }
+                if (resTy) ctx_.setExprType(&be, resTy);
+            };
+            // §25.2 (v0.181, #1498): the candidate set for an operator on a
+            // type parameter is drawn SOLELY from its static-interface
+            // constraints (§11.8) — a type parameter declares no operators
+            // of its own. When an ORDERING operator does not resolve through
+            // any constraint (none declares a comparison-group operator, so
+            // the complete-group entitlement above found nothing), the
+            // candidate set is empty: reject cleanly here. Falling through to
+            // the built-in relational result-type rule below would type the
+            // expression `bool` with no operator symbol, and codegen would
+            // then emit a primitive `icmp`/`fcmp` on the instantiated
+            // operands — a crash on any non-primitive instantiation (the
+            // LLVM ICmp assertion of #1498). `=`/`<>` are NOT rejected here:
+            // reference/structural equality is always available (§8.3).
+            auto rejectRelational = [&](std::string_view tpName) {
+                if (op != "<" && op != ">" && op != "<=" && op != ">=")
+                    return false;
+                ctx_.diagnostics().report(
+                    Severity::Error, be.span.begin,
+                    "operator `" + std::string(op) + "` is not available on "
+                    "type parameter `" + std::string(tpName) + "` — a type "
+                    "parameter declares no operators of its own, and none of "
+                    "its constraints declares a comparison operator; add a "
+                    "`where " + std::string(tpName) + ": INumber<" +
+                    std::string(tpName) + ">` (or `ISteppable<" +
+                    std::string(tpName) + ">`) bound (\xC2\xA7""25.2/\xC2\xA7"
+                    "11.8)");
+                ctx_.setExprType(
+                    &be, ctx_.primitiveTypeRef(PrimitiveType::Bool));
+                return true;
+            };
+            if (!lp.empty() && lp == rp) {
                 TypeRef* bound = nullptr;
                 if (MethodSymbol* iop =
                         findConstraintStaticOperator(lp, op, &bound)) {
                     ctx_.setExprSymbol(&be, iop);
-                    // Result type: the operator's declared return with the
-                    // interface's recurrence parameter substituted by the
-                    // call-site parameter (i.e. the operand's own TypeRef);
-                    // a concrete return (bool for `<`) passes through.
-                    TypeRef* resTy = nullptr;
-                    if (auto* od = dynamic_cast<const ast::OperatorDecl*>(
-                            iop->decl)) {
-                        if (od->returnType)
-                            resTy = ctx_.resolvedType(*od->returnType);
-                    } else if (ctx_.isImported(iop)) {
-                        // §2.5/§11.8 (#2359 bug 2b): the constraint interface
-                        // itself is imported, so `iop` (its static operator
-                        // member) carries no AST at all (`decl == nullptr`)
-                        // — mirror the `isImported(opm)` fallback above for
-                        // the NAMED-type operator case: read the loader's
-                        // stashed resolved return type keyed on the symbol.
-                        resTy = ctx_.importedReturnType(iop);
-                    }
-                    if (resTy && resTy->kind == TypeRef::Kind::Named &&
-                        !resTy->declaration) {
-                        // Bare recurrence-parameter return → the operand type.
-                        resTy = be.left ? ctx_.exprType(*be.left) : nullptr;
-                    }
-                    if (resTy) ctx_.setExprType(&be, resTy);
+                    applyConstraintResult(iop, be.left.get());
+                    // The bound the interface's operator was read at (§14.2):
+                    // codegen binds the call to the conforming type's own
+                    // declaration of it (§25.2).
+                    setIfaceBound(&be, bound);
                     return;
                 }
-                // §25.2 (v0.181, #1498): the candidate set for an operator on a
-                // type parameter is drawn SOLELY from its static-interface
-                // constraints (§11.8) — a type parameter declares no operators
-                // of its own. When an ORDERING operator does not resolve through
-                // any constraint (none declares a comparison-group operator, so
-                // the complete-group entitlement above found nothing), the
-                // candidate set is empty: reject cleanly here. Falling through to
-                // the built-in relational result-type rule below would type the
-                // expression `bool` with no operator symbol, and codegen would
-                // then emit a primitive `icmp`/`fcmp` on the instantiated
-                // operands — a crash on any non-primitive instantiation (the
-                // LLVM ICmp assertion of #1498). `=`/`<>` are NOT rejected here:
-                // reference/structural equality is always available (§8.3).
-                if (op == "<" || op == ">" || op == "<=" || op == ">=") {
-                    ctx_.diagnostics().report(
-                        Severity::Error, be.span.begin,
-                        "operator `" + std::string(op) + "` is not available on "
-                        "type parameter `" + std::string(lp) + "` — a type "
-                        "parameter declares no operators of its own, and none of "
-                        "its constraints declares a comparison operator; add a "
-                        "`where " + std::string(lp) + ": INumber<" +
-                        std::string(lp) + ">` (or `ISteppable<" +
-                        std::string(lp) + ">`) bound (\xC2\xA7""25.2/\xC2\xA7"
-                        "11.8)");
-                    ctx_.setExprType(
-                        &be, ctx_.primitiveTypeRef(PrimitiveType::Bool));
+                if (rejectRelational(lp)) return;
+            } else if (!lp.empty() || !rp.empty()) {
+                // fix #11470 (§25.2 *Type-parameter operands*, §11.8, v0.377):
+                // the OTHER operand need not be the type parameter. §25.2:
+                // "for an operand whose static type is a type parameter `T`,
+                // the candidate set is drawn from the static-interface
+                // constraints on `T` (§11.8): the `static operator` members
+                // those interfaces declare, MATCHED IN ORDER AS ABOVE and
+                // bound at instantiation to the conforming type's own
+                // declarations" — so the constraint's operator is matched
+                // against the operands in order, and its parameter at the
+                // type-parameter operand's position is the interface's own
+                // recurrence parameter while the parameter at the other
+                // position matches the other operand. The pre-#11470 rule
+                // ("Both operands must be the SAME parameter") refused the
+                // whole class, so the call fell through to the built-in
+                // equality rule and codegen emitted an intrinsic comparison
+                // between a record and a pointer — malformed IR.
+                const std::size_t tpPos = lp.empty() ? 1 : 0;
+                const std::string_view tpName = lp.empty() ? rp : lp;
+                const ast::Expr* tpExpr =
+                    tpPos == 0 ? be.left.get() : be.right.get();
+                const ast::Expr* otherArg =
+                    tpPos == 0 ? be.right.get() : be.left.get();
+                TypeRef* bound = nullptr;
+                if (MethodSymbol* iop = findConstraintStaticOperator(
+                        tpName, op, &bound, otherArg, tpPos)) {
+                    ctx_.setExprSymbol(&be, iop);
+                    applyConstraintResult(iop, tpExpr);
+                    // The bound the interface's operator was read at (§14.2):
+                    // codegen binds the call to the conforming type's own
+                    // declaration of it (§25.2).
+                    setIfaceBound(&be, bound);
+                    // §15.4: the literal is typed against the operator
+                    // parameter it reaches.
+                    if (auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
+                            otherArg))
+                        typeCollectionLiteralAtOperatorParam(*cl, iop,
+                                                            1 - tpPos);
                     return;
                 }
+                // An ORDERING operator that resolves through no constraint has
+                // an empty candidate set: reject cleanly here, as the
+                // both-operands case above does.
+                if (rejectRelational(tpName)) return;
             }
         }
         // §7.11 (#1132) / proposal 0114 D8 (v0.267): user-defined operator

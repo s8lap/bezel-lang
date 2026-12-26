@@ -12575,6 +12575,100 @@ std::vector<StringArgTemp> Emitter::prepareCallArgProducerRelease(
     return temps;
 }
 
+sema::MethodSymbol* Emitter::findStaticInterfaceImplementation(
+    const sema::MethodSymbol* ifaceMember, const sema::TypeRef* concrete,
+    const sema::TypeRef* ifaceInst, std::string_view token,
+    bool wantOperator) {
+    if (!ifaceMember || !concrete ||
+        concrete->kind != sema::TypeRef::Kind::Named || !concrete->declaration)
+        return nullptr;
+    // The type arguments of `owner`, the conforming type or a class it derives
+    // from, in the instantiation `concrete` (§14.1): its operator's parameter
+    // `Box<T>` is `Box<int>` there.
+    auto argumentsOf = [&](const sema::TypeSymbol* owner) {
+        TypeSubstitution::Bindings inst;
+        if (owner != concrete->declaration) {
+            if (!computeAncestorGenericSubst(concrete, owner, inst.llvmTypes,
+                                             inst.semaTypes))
+                inst.semaTypes.clear();
+            return inst.semaTypes;
+        }
+        const std::vector<std::string_view> names =
+            sema::genericParamNames(owner);
+        if (names.size() == concrete->genericArgs.size())
+            for (std::size_t i = 0; i < names.size(); ++i)
+                inst.semaTypes[names[i]] = concrete->genericArgs[i];
+        return inst.semaTypes;
+    };
+    auto paramTypeOf = [&](const sema::MethodSymbol* m,
+                            std::size_t pos) -> const sema::TypeRef* {
+        auto* ps = pos < m->params.size()
+                       ? dynamic_cast<sema::ParameterSymbol*>(m->params[pos])
+                       : nullptr;
+        if (!ps) return nullptr;
+        return ps->declType ? ctx_.resolvedType(*ps->declType)
+                            : ps->resolvedDeclType;
+    };
+    // The interface member's own parameter types (§25.2), with the
+    // interface's type parameters replaced by the arguments its instantiation
+    // carries (§11.8).
+    std::vector<const sema::TypeRef*> want;
+    if (wantOperator) {
+        if (!ifaceInst || !ifaceInst->declaration ||
+            ifaceInst->declaration != ifaceMember->parent)
+            return nullptr;
+        const std::vector<std::string_view> names =
+            sema::genericParamNames(ifaceMember->parent);
+        if (names.size() != ifaceInst->genericArgs.size()) return nullptr;
+        std::unordered_map<std::string_view, const sema::TypeRef*> map;
+        for (std::size_t i = 0; i < names.size(); ++i)
+            map[names[i]] = ifaceInst->genericArgs[i];
+        for (std::size_t i = 0; i < ifaceMember->params.size(); ++i) {
+            const sema::TypeRef* pt = paramTypeOf(ifaceMember, i);
+            want.push_back(pt ? types_->substitute(pt, map) : nullptr);
+        }
+    }
+    // The conforming type and the base classes it inherits from (§11.2: the
+    // witness may be INHERITED).
+    std::vector<const sema::TypeSymbol*> chain{concrete->declaration};
+    std::unordered_set<const sema::TypeSymbol*> seen;
+    while (!chain.empty()) {
+        const sema::TypeSymbol* cur = chain.back();
+        chain.pop_back();
+        if (!cur || !seen.insert(cur).second) continue;
+        bool levelNameFound = false;
+        const auto ownArgs = argumentsOf(cur);
+        for (sema::Symbol* m : cur->members) {
+            auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
+            if (!cand) continue;
+            if (wantOperator) {
+                if (!cand->isOperator || cand->operatorToken != token) continue;
+                if (cand->params.size() != want.size()) continue;
+                bool ok = true;
+                for (std::size_t i = 0; ok && i < want.size(); ++i) {
+                    const sema::TypeRef* pt = paramTypeOf(cand, i);
+                    ok = pt && want[i] &&
+                         sema::typeRefEqual(types_->substitute(pt, ownArgs),
+                                            want[i]);
+                }
+                if (ok) return cand;
+                continue;
+            }
+            if (cand->isOperator || cand->name != ifaceMember->name) continue;
+            levelNameFound = true;
+            if (!symbol_queries::isStaticMethod(cand)) continue;
+            if (cand->params.size() != ifaceMember->params.size()) continue;
+            return cand;
+        }
+        // The nearest declaration of the name wins: a class that declares a
+        // static of that name itself hides the base's (§12.2).
+        if (!wantOperator && levelNameFound) break;
+        for (const sema::TypeSymbol* b : cur->baseTypes)
+            if (b && b->kind == ast::TypeDeclKind::Class) chain.push_back(b);
+    }
+    return nullptr;
+}
+
 llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
@@ -19554,47 +19648,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 const sema::TypeRef* concrete = nullptr;
                 auto sit = subst_.semaTypes().find(tid->name);
                 if (sit != subst_.semaTypes().end()) concrete = sit->second;
-                sema::MethodSymbol* impl = nullptr;
-                if (concrete && concrete->kind == sema::TypeRef::Kind::Named &&
-                    concrete->declaration) {
-                    // The §11.8 conformance check guarantees a signature-exact
-                    // static; match by name + arity (statics don't overload on
-                    // the interface surface in v1).
-                    //
-                    // fix #11330 (§11.2 / §11.8 / §14.2, v0.377): the witness
-                    // may be INHERITED — §11.2: "A static interface member
-                    // (§11.8) has no `abstract` form in a class, so the class
-                    // declares it with a body or INHERITS one that matches."
-                    // The search below walks the base-class chain, exactly as
-                    // the sema check (`checkStaticInterfaceConformance`) does;
-                    // the NEAREST declaration wins, because a derived class
-                    // HIDES the base's member (§12.2).
-                    std::vector<const sema::TypeSymbol*> chain{
-                        concrete->declaration};
-                    std::unordered_set<const sema::TypeSymbol*> seen;
-                    while (!chain.empty() && !impl) {
-                        const sema::TypeSymbol* cur = chain.back();
-                        chain.pop_back();
-                        if (!cur || !seen.insert(cur).second) continue;
-                        bool levelNameFound = false;
-                        for (sema::Symbol* m : cur->members) {
-                            auto* cand = dynamic_cast<sema::MethodSymbol*>(m);
-                            if (!cand || cand->isOperator) continue;
-                            if (cand->name != ms->name) continue;
-                            levelNameFound = true;
-                            if (!symbol_queries::isStaticMethod(cand)) continue;
-                            if (cand->params.size() != ms->params.size()) continue;
-                            impl = cand;
-                            break;
-                        }
-                        // The nearest declaration wins: a class that declares a
-                        // static of that name itself hides the base's (§12.2).
-                        if (impl || levelNameFound) break;
-                        for (const sema::TypeSymbol* b : cur->baseTypes)
-                            if (b && b->kind == ast::TypeDeclKind::Class)
-                                chain.push_back(b);
-                    }
-                }
+                // The conforming type's own declaration of the member — the
+                // ONE finder, shared with the operator path (§11.8).
+                sema::MethodSymbol* impl = findStaticInterfaceImplementation(
+                    ms, concrete, nullptr, {}, /*wantOperator=*/false);
                 if (impl) {
                     ms = impl;  // direct static call on the concrete type
                 } else {

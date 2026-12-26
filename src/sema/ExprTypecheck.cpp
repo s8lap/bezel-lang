@@ -27430,7 +27430,9 @@ bool ExprTC::forEachInheritedConstraintBound(
 // present.
 MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
                                                    std::string_view op,
-                                                   TypeRef** outBound) {
+                                                   TypeRef** outBound,
+                                                   const ast::Expr* otherArg,
+                                                   std::size_t tpPos) {
     auto isRel = [](std::string_view s) {
         return s == "<" || s == ">" || s == "<=" || s == ">=";
     };
@@ -27441,6 +27443,29 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
     MethodSymbol* found = nullptr;          // exact-token witness (preferred)
     MethodSymbol* groupWitness = nullptr;   // complete-group sibling witness
     TypeRef* groupBound = nullptr;
+    // fix #11470 (§25.2, §11.8, v0.377): the other operand of a
+    // constraint-operator call must be admissible at the other parameter,
+    // graded by the METHOD path's own argument grader (§22.6 / §5.1). A
+    // collection literal has no static type of its own (§15.4): it is typed
+    // against the parameter it reaches.
+    auto operandMatchesParameter = [&](const ast::Expr* e,
+                                       const TypeRef* pt) -> bool {
+        if (!e || !pt) return false;
+        const TypeRef* et =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(e)
+                ? nullptr
+                : ctx_.exprType(*e);
+        switch (gradeArgumentCell(e, et, pt, /*isRefOut=*/false,
+                                  /*isGenericCandidate=*/false)) {
+            case CellGrade::Exact:
+            case CellGrade::Convert:
+            case CellGrade::Unknown:
+                return true;
+            case CellGrade::NotApplicable:
+                break;
+        }
+        return false;
+    };
     // §11.8 (#1425 sub-item 1): `where T: IRich<T>` where `IRich<T>: INumber<T>`
     // — IRich declares no operators of its own, they live on the ANCESTOR
     // INumber. forEachConstraintBound yields only the DIRECT bound (IRich<T>);
@@ -27460,11 +27485,31 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
     // common ancestor) against a double report; it can never be a true cycle
     // (interface inheritance cycles are rejected elsewhere, §12.10).
     auto scanClosure = [&](TypeSymbol* rootIface, TypeRef* rootBound) -> bool {
+        // The interface's own type parameters, replaced by the arguments the
+        // constraint gave the interface (§14.1): in `where T: IEq<T, long>`
+        // the interface's `U` is the type `long`.
+        auto instFor = [&](TypeSymbol* iface,
+                           const std::unordered_map<std::string_view, TypeRef*>&
+                               parentInst,
+                           const TypeRef* args) {
+            std::unordered_map<std::string_view, TypeRef*> m;
+            if (!args || args->kind != TypeRef::Kind::Named) return m;
+            const std::vector<std::string_view> names = genericParamNames(iface);
+            if (names.size() != args->genericArgs.size()) return m;
+            for (std::size_t i = 0; i < names.size(); ++i)
+                m[names[i]] = substituteGenericArgs(args->genericArgs[i],
+                                                    {ctx_, parentInst});
+            return m;
+        };
         std::vector<TypeSymbol*> frontier{rootIface};
+        std::vector<std::unordered_map<std::string_view, TypeRef*>> frontierInst;
+        frontierInst.push_back(instFor(rootIface, {}, rootBound));
         std::unordered_set<TypeSymbol*> visited;
         std::size_t i = 0;
         while (i < frontier.size()) {
             TypeSymbol* iface = frontier[i++];
+            const std::unordered_map<std::string_view, TypeRef*> inst =
+                i - 1 < frontierInst.size() ? frontierInst[i - 1] : decltype(inst){};
             if (!iface || !visited.insert(iface).second) continue;
             if (iface->kind != ast::TypeDeclKind::Interface) continue;
             // The interface's own type-parameter names (`T` in `INumber<T>`).
@@ -27478,8 +27523,14 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
                 bool group = !exact && sameGroup(op, ms->operatorToken);
                 if (!exact && !group) continue;
                 if (ms->params.size() != 2) continue;
-                // Both parameters must be the recurrence parameter itself so
-                // the substituted signature is (paramName, paramName).
+                // fix #11470 (§25.2, §11.8, v0.377): the parameter at the
+                // TYPE-PARAMETER operand's position must be the interface's
+                // own recurrence parameter; the parameter at the OTHER
+                // position matches the other operand (§25.2: "matched in
+                // order"). With BOTH operands the type parameter, both
+                // parameters must be the recurrence parameter (§2.19's
+                // shape) — the pre-#11470 rule, kept verbatim.
+                //
                 // §2.8.2/§11.8 (#2359 bug 2a): an IMPORTED interface's
                 // operator parameter carries no syntactic `declType` at all
                 // (ModuleLoader::convertParams populates `resolvedDeclType`
@@ -27491,22 +27542,38 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
                 // `astNode` is null) instead of requiring `astNode`
                 // directly, so an imported bare-type-parameter reference is
                 // recognized rather than unconditionally rejected.
-                bool bothRecur = true;
-                for (Symbol* ps : ms->params) {
-                    auto* par = dynamic_cast<ParameterSymbol*>(ps);
+                bool shapeOk = true;
+                for (std::size_t i = 0; i < 2; ++i) {
+                    auto* par = dynamic_cast<ParameterSymbol*>(ms->params[i]);
                     TypeRef* pt = par ? (par->declType
                                              ? ctx_.resolvedType(*par->declType)
                                              : par->resolvedDeclType)
                                        : nullptr;
-                    if (!pt || pt->kind != TypeRef::Kind::Named ||
-                        pt->declaration || pt->nullable ||
-                        pt->headName().empty() ||
-                        !ifaceParams.count(pt->headName())) {
-                        bothRecur = false;
+                    const bool isRecur =
+                        pt && pt->kind == TypeRef::Kind::Named &&
+                        !pt->declaration && !pt->nullable &&
+                        !pt->headName().empty() &&
+                        ifaceParams.count(pt->headName());
+                    if (!otherArg || i == tpPos) {
+                        // The type-parameter side: the recurrence parameter.
+                        if (!isRecur) { shapeOk = false; break; }
+                        continue;
+                    }
+                    // The other side: the other operand, graded by the METHOD
+                    // path's own argument rule (§22.6 / §5.1) — §25.2 makes
+                    // an operator's parameters match its operands exactly as a
+                    // method call's do. The parameter is read at the
+                    // interface's INSTANTIATION (§14.1): `where T: IEq<T, long>`
+                    // makes the interface's `U` the type `long`.
+                    TypeRef* ptInst =
+                        pt ? substituteGenericArgs(pt, {ctx_, inst}) : nullptr;
+                    if (!operandMatchesParameter(otherArg, ptInst)) {
+                        shapeOk = false;
                         break;
                     }
                 }
-                if (!bothRecur) continue;
+                if (!shapeOk) continue;
+
                 if (exact) {
                     found = ms;
                     if (outBound) *outBound = rootBound;
@@ -27516,8 +27583,17 @@ MethodSymbol* ExprTC::findConstraintStaticOperator(std::string_view paramName,
                 // exact hit.
                 if (!groupWitness) { groupWitness = ms; groupBound = rootBound; }
             }
-            for (TypeSymbol* b : iface->baseTypes)
-                if (b) frontier.push_back(b);
+            for (std::size_t bi = 0; bi < iface->baseTypes.size(); ++bi) {
+                TypeSymbol* b = iface->baseTypes[bi];
+                if (!b) continue;
+                // The ancestor's own type parameters, one hop further than
+                // the interface that names it (§14.1).
+                const TypeRef* bref = bi < iface->baseTypeRefs.size()
+                                          ? iface->baseTypeRefs[bi]
+                                          : nullptr;
+                frontier.push_back(b);
+                frontierInst.push_back(instFor(b, inst, bref));
+            }
         }
         return false;
     };

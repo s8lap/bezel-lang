@@ -24353,6 +24353,15 @@ private:
                                    const sema::TypeRef* fieldTy);
 
     llvm::Value* lowerBinary(const ast::BinaryExpr& bin);
+    // §11.8 (v0.176, #807): the conforming type's own declaration of a STATIC
+    // INTERFACE member at this specialization. A METHOD: that name and arity
+    // on the conforming type or a base class (§11.2), the nearest winning
+    // (§12.2). An OPERATOR: the call site's token, with the interface
+    // member's own parameters (§25.2) — the operands are not read.
+    sema::MethodSymbol* findStaticInterfaceImplementation(
+        const sema::MethodSymbol* ifaceMember, const sema::TypeRef* concrete,
+        const sema::TypeRef* ifaceInst, std::string_view token,
+        bool wantOperator);
     // §7.11 / §7.4 / §5.1 (#6830, #6831, #6901): fit each argument of a
     // user-defined operator call to its FORMAL's nullable-value shape.
     // `argTys[i]` is the operand's declared sema type. A nullable-value

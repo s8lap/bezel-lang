@@ -995,9 +995,24 @@ private:
     // a static OPERATOR member matching `op` with two parameters of the
     // interface's own recurrence parameter. Returns the interface's operator
     // MethodSymbol and stores the bound's instantiation TypeRef in *outBound.
+    //
+    // fix #11470 (§25.2 *Type-parameter operands*, §11.8, v0.377): the OTHER
+    // operand need not be the type parameter. §25.2: "for an operand whose
+    // static type is a type parameter `T`, the candidate set is drawn from
+    // the static-interface constraints on `T` (§11.8): the `static operator`
+    // members those interfaces declare, MATCHED IN ORDER AS ABOVE and bound
+    // at instantiation to the conforming type's own declarations" — so the
+    // operator's parameter at the type-parameter operand's position is the
+    // interface's own recurrence parameter, and the parameter at the OTHER
+    // position matches the other operand. `otherArg` is that other operand
+    // (null when BOTH operands are the type parameter, where the §2.19 shape
+    // `static operator +(a: T, b: T)` is the only admitted one); `tpPos` says
+    // which side the type parameter is on (0 = left, 1 = right).
     MethodSymbol* findConstraintStaticOperator(std::string_view paramName,
                                                std::string_view op,
-                                               TypeRef** outBound);
+                                               TypeRef** outBound,
+                                               const ast::Expr* otherArg = nullptr,
+                                               std::size_t tpPos = 0);
     // §11.8: enumerate the `type`-kind constraint bounds declared for
     // `paramName` (method constraints first, then the enclosing type's),
     // invoking `fn` with each resolved bound TypeRef until it returns true.
@@ -8700,6 +8715,15 @@ private:
     void bindCollectionLiteralEqualityOperand(const ast::BinaryExpr& be,
                                               bool operatorDiagnosed);
     bool equalityMayTypeLiteral(const ast::Expr* other);
+
+    // fix #11470 (§15.4, §25.2, v0.377): a collection-literal OPERAND of a
+    // constraint-dispatched operator is typed against the operator parameter
+    // it reaches — §15.4: "A collection literal there is typed against its
+    // substituted parameter type" (fix #11319's rule, applied to the §25.2
+    // constraint dispatch). `pos` is the literal's operand position.
+    void typeCollectionLiteralAtOperatorParam(const ast::CollectionLiteralExpr& cl,
+                                              const MethodSymbol* opm,
+                                              std::size_t pos);
 
     // §17.1 result-type table for unary operators (slice 3c).
     // §25: a user-defined unary `operator <op>` (one parameter) declared on
