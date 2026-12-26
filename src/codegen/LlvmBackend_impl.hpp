@@ -1528,6 +1528,74 @@ struct CapturedCell {
     bool outVarRefMoved = false;  // the capture moved the slot's reference
 };
 
+// fix #11571 (§17.6 / §6.6 / §37.8, v0.377): the HELD index key of a
+// read-modify-write through a BUILT-IN collection's indexer.
+//
+// (The Emitter is forward-declared here: the scope below is the Emitter's
+// counterpart, and the two are each other's friend.)
+class Emitter;
+
+// §17.6 (v0.377), *Increment/decrement on indexer slots*: "Each subexpression
+// in the LHS — the collection expression and every index expression — is
+// evaluated exactly once."
+//
+// §6.6 (v0.377), *Compound assignments*: "every constituent of the left-hand
+// side's lvalue chain (grammar A.6 `LValue`) is evaluated exactly once, left
+// to right: the base identifier or `this`, each mid-chain member hop (a
+// property hop's getter is invoked once as part of locating the target), and
+// every index expression in the chain".
+//
+// §37.8 (v0.377), *Held while referenced*: "a runtime-managed value is not
+// reclaimed while any live location refers to it". A `string` is
+// runtime-managed, and the statement's pinned key is such a live location,
+// so the key must stay live until the STORE and the one reference it carries
+// must be given back exactly once, by whoever last reads it.
+//
+// The index expression is evaluated ONCE (§17.6 / §6.6) and the key must
+// stay live until the STORE (§37.8). This scope holds that
+// reference: it takes over the reference of a fresh +1 key producer (or takes
+// a new one for a borrow), registers a scope-end entry that covers a throw,
+// and gives the reference back when it ends — after the store, or at the scope
+// end if the statement never reached the store.
+//
+// The scope also owns the PINS of the evaluated receiver and index, so the
+// read and the store share those values.
+//
+// It is at NAMESPACE scope, not inside `class Emitter`: it is the shape the
+// Emitter's own members read and build, and a member of the class would make
+// every codegen file rebuild for it (see
+// scripts/check_emitter_member_count.py).
+class HeldIndexKey {
+public:
+    HeldIndexKey() = default;
+    ~HeldIndexKey();
+    HeldIndexKey(const HeldIndexKey&) = delete;
+    HeldIndexKey& operator=(const HeldIndexKey&) = delete;
+    // Evaluate `e` ONCE and PIN it, so a later lowering of the same node
+    // reuses the value instead of running the expression again (§6.6).
+    // `out` receives the value.
+    bool pin(Emitter* em, const ast::Expr* e, llvm::Value** out);
+    // Give the held reference back. Idempotent: this release and the
+    // scope-end entry are the SAME release, and whichever runs first nulls
+    // the slot so the other finds nothing.
+    void release();
+    // Is a reference held (a string key, or a record key's strings)?
+    bool held() const { return held_; }
+    // The pinned key value.
+    llvm::Value* key() const { return key_; }
+private:
+    friend class Emitter;
+    Emitter* em_ = nullptr;
+    std::vector<const ast::Expr*> pins_;
+    llvm::Value* key_ = nullptr;
+    llvm::AllocaInst* slot_ = nullptr;
+    const sema::TypeRef* keyTy_ = nullptr;
+    bool stringKey_ = false;
+    bool recordKey_ = false;
+    bool held_ = false;
+    bool released_ = false;
+};
+
 // Per-module emitter. Holds the LLVM context/module/builder and lowers the
 // checked AST. Grows one expression/statement kind per codegen slice.
 class Emitter {
@@ -1552,6 +1620,10 @@ public:
                                               const ast::CallExpr& call);
 
 private:
+    // fix #11571 (§17.6 / §6.6 / §37.8, v0.377): the scope that
+    // HOLDS a built-in collection's index key across a read-modify-write —
+    // see the header's note on `HeldIndexKey`.
+    friend class HeldIndexKey;
     sema::SemaContext& ctx_;
     llvm::LLVMContext& llvm_;
     std::unique_ptr<llvm::Module> module_;
@@ -8362,6 +8434,46 @@ private:
     // lowerCollectionIndexerSet. Returns true if handled; false if the target is
     // not a built-in heap collection (user-defined indexer, inline array).
     bool lowerCollectionIndexerCompound(const ast::AssignmentStmt& as);
+
+    // fix #11571 (§17.6 / §6.6 / §37.8, v0.377): THE ONE place a
+    // built-in collection's index is evaluated ONCE, PINNED, and its key HELD
+    // across a read-modify-write.
+    //
+    // §17.6 (v0.377), *Increment/decrement on indexer slots*: "Each
+    // subexpression in the LHS — the collection expression and every index
+    // expression — is evaluated exactly once."
+    //
+    // §6.6 (v0.377), *Compound assignments*: "every constituent of the
+    // left-hand side's lvalue chain (grammar A.6 `LValue`) is evaluated
+    // exactly once, left to right: the base identifier or `this`, each
+    // mid-chain member hop (a property hop's getter is invoked once as part
+    // of locating the target), and every index expression in the chain".
+    //
+    // §37.8 (v0.377): a string key is copied into the table BY VALUE, so the
+    // reference of a fresh +1 key producer must be given back exactly once,
+    // by whoever last reads it.
+    //
+    // The read-modify-write paths over a built-in collection's indexer — the
+    // compound assignment (§6.6) and the increment/decrement (§17.6) — need
+    // the same three things, and #11493's compound-assignment path had its
+    // own copy of them:
+    //
+    //   - the receiver and the index are evaluated ONCE and PINNED, so the
+    //     read and the store share those values (§17.6 / §6.6);
+    //   - the key's reference is HELD until the store (§37.8), with a
+    //     scope-end entry that covers a throw;
+    //   - the indexer's own read and write do NOT release the held key
+    //     (`keyOwnedByCaller`).
+    //
+    // This helper does all three. `hold` is the scope that owns the pins and
+    // the held key; the caller keeps it until the store and lets it give the
+    // reference back.
+    //
+    // Returns the read value, or null when the target is not a built-in heap
+    // collection (the caller falls back to its own read) — nothing is
+    // lowered in that case.
+    llvm::Value* lowerCollectionIndexerReadHeld(const ast::IndexExpr& ix,
+                                                 HeldIndexKey* hold);
 
     // fix #613 / §25.1 / §4.4 / §4.8: `arr[i]++` / `arr[i]--` / `dict[k]++` /
     // `dict[k]--` on a BUILT-IN heap collection (Array<T>, Dictionary<K,V>, and
