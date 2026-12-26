@@ -1020,6 +1020,24 @@ bool instanceFactoryReturnsFreshOwned(const ast::MethodDecl& md,
 bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
                                  sema::SemaContext& ctx);
 
+// fix #11548 (§2.7 rule 1, v0.377): is `rt` one of the four builtin SPAN
+// VIEWS — `Span` / `ReadOnlySpan` / `ArraySpan` / `ReadOnlyArraySpan`
+// (§4.14 / §4.15)?  A TYPE PARAMETER of one of those names is NOT the span
+// view: §2.7 rule 1 gives the type parameter the bare name ("The type
+// parameters in scope are among the types this rule finds"), so the
+// always-available built-in is shadowed and the span's own rules — the §9.7
+// borrow of the backing Array / OwningBuffer — do not apply to it.  The
+// RESOLVER's ORIGIN record decides (`TypeRef::isResolvedTypeParam`, #8213),
+// never the spelling's: `ArraySpan` is a head name and a type parameter's
+// name at once.
+//
+// The ONE home of that question, so the three consumers — the §9.7
+// borrow-bearing-record walk (`isBorrowBearingRecordOrSpan`), the record
+// FIELD walk (`recordFieldTypeIsBorrowCarryingCommon`) and the ownership
+// layer's own `MethodOwnership::isBuiltinSpanTypeRef` — cannot drift apart
+// on it.  // per §2.7 rule 1, §4.14, §4.15, §9.7, v0.377
+bool isBuiltinSpanViewType(const sema::TypeRef* rt);
+
 // §4.16 (v0.307, issue #4751): the `IReadOnlySpan<TElement>` INTERFACE — the
 // unifying read-only surface for every concrete span type (stdlib §4.16).
 // `isBorrowBearingRecordOrSpan` is a declaration-based predicate and does not

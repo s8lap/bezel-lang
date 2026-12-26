@@ -5692,6 +5692,11 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                       !returnType_->name->parts.empty() &&
                       common::isTaskFamilyHead(
                           returnType_->name->parts.front()) &&
+                      // fix #11548 (§2.7 rule 1, v0.377): a return type that
+                      // names a TYPE PARAMETER is not the task — the
+                      // parameter does not announce a task-frame transfer, so
+                      // the `move` marker is not redundant there.
+                      !returnTypeIsTypeParameter() &&
                       !isAsync_))) {
                     // fix #5144 / §17.8 (v0.309): `return move x!;` is the SAME
                     // redundant marker as `return move x;` — the `!` is
@@ -5770,7 +5775,11 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                 common::isIterFormatEnumerableHead(
                     returnType_->name->parts.front()) &&
                 common::isOwningIterableInterfaceHead(
-                    returnType_->name->parts.front());
+                    returnType_->name->parts.front()) &&
+                // fix #11548 (§2.7 rule 1, v0.377): a return type that names
+                // a TYPE PARAMETER is not the owning interface — it
+                // announces no consumer-owns transfer.
+                !returnTypeIsTypeParameter();
             if (owningIter) {
                 if (auto* ue =
                         dynamic_cast<const ast::UnaryExpr*>(ys->value.get())) {
@@ -5805,7 +5814,10 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
             if (returnType_ && returnType_->kind == ast::TypeKind::Named &&
                 returnType_->name && !returnType_->name->parts.empty() &&
                 common::isOwningIterableInterfaceHead(
-                    returnType_->name->parts.back()))
+                    returnType_->name->parts.back()) &&
+                // fix #11548 (§2.7 rule 1, v0.377): a return type that names a
+                // TYPE PARAMETER is not the owning interface.
+                !returnTypeIsTypeParameter())
                 checkOwningYieldOperand(*ys->value);
             handleDischarge(*ys->value);
             // fix #1863 / §29.1 v0.196 (IOwningEnumerable ownership transfer): in
@@ -7294,11 +7306,21 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                 if (rt->kind == sema::TypeRef::Kind::Named &&
                     rt->astNode && rt->astNode->name &&
                     !rt->astNode->name->parts.empty()) {
-                    if (isOwningCollectionNameHead(rt->headName()))
-                        return OwnershipState::Borrowed;
-                    if (isOwningTypeNameHead(rt->headName()) &&
-                        methodReturnsOnlyWrapperReceiverBorrow(*md))
-                        return OwnershipState::Borrowed;
+                    // fix #11548 (§2.7 rule 1, v0.377): the call's RESULT type
+                    // that is a TYPE PARAMETER is not the always-available
+                    // built-in it is spelled like — the origin record decides
+                    // (the same question as the two arms above). A type
+                    // parameter named `Array` / `OwningArray` / `Shared` is
+                    // the type parameter, and §36.6's bare-type-parameter row
+                    // governs the call at every instantiation. // per §2.7
+                    // rule 1, §36.6, §28.3
+                    if (!rt->isResolvedTypeParam()) {
+                        if (isOwningCollectionNameHead(rt->headName()))
+                            return OwnershipState::Borrowed;
+                        if (isOwningTypeNameHead(rt->headName()) &&
+                            methodReturnsOnlyWrapperReceiverBorrow(*md))
+                            return OwnershipState::Borrowed;
+                    }
                 }
             // SB01-A (§28.3 "Task-family calls produce owned frames", v0.190,
             // SB-01, #1786): the CALLER-side half — a CALL whose DECLARED
@@ -7699,6 +7721,27 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                     if (calleeTy->funcReturn &&
                         calleeTy->funcReturn->kind ==
                             sema::TypeRef::Kind::Named &&
+                        // fix #11548 (§2.7 rule 1, v0.377): a TYPE PARAMETER is
+                        // not the always-available built-in it is spelled like.
+                        // §2.7 rule 1: "The type parameters in scope are among
+                        // the types this rule finds" — so a method whose own
+                        // type parameter is named `Task` declares a return type
+                        // that is the TYPE PARAMETER, and the built-in `Task` is
+                        // shadowed: no frame is announced for it, and §36.6's
+                        // bare-type-parameter row governs the call at every
+                        // instantiation. The resolver's ORIGIN record
+                        // (`TypeRef::isResolvedTypeParam`, #8213) is what tells
+                        // the built-in from the type parameter of the same name
+                        // — the SPELLING cannot (`Task` is a head name and a
+                        // type parameter's name at once).
+                        //
+                        // WITHOUT THIS the call was classified Owned, so the
+                        // §28.8 owned-sink guard did not fire on
+                        // `Take(g.Go<Res>(c))` and the callee disposed a value
+                        // it only borrows (a double free — MEASURED: a
+                        // use-after-free under ASan, a segfault in the plain
+                        // build). // per §2.7 rule 1, §36.6, §28.8
+                        !calleeTy->funcReturn->isResolvedTypeParam() &&
                         common::isTaskFamilyHead(
                             calleeTy->funcReturn->headName()))
                         return OwnershipState::Owned;
@@ -7726,6 +7769,13 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                     if (calleeTy->funcReturn &&
                         calleeTy->funcReturn->kind ==
                             sema::TypeRef::Kind::Named &&
+                        // fix #11548 (§2.7 rule 1, v0.377): the same origin
+                        // record as the Task-family arm above — a type
+                        // parameter named `IEnumerable` (or any of the other
+                        // six iterable heads) is the TYPE PARAMETER, not the
+                        // built-in interface, so it announces no frame.
+                        // per §2.7 rule 1, §36.6, §28.3.6
+                        !calleeTy->funcReturn->isResolvedTypeParam() &&
                         common::isIterableInterfaceHead(
                             calleeTy->funcReturn->headName()))
                         return OwnershipState::Owned;
@@ -7795,7 +7845,15 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                 // caller carries no disposal obligation and the freshly-
                 // allocated state-machine frame leaks at program exit.
                 std::string_view head = retTy->headName();
-                if (common::isOwningTypeHead(head))
+                // fix #11548 (§2.7 rule 1, v0.377): a RESULT type that is a
+                // TYPE PARAMETER is not the always-available built-in it is
+                // spelled like — the origin record decides (the same question
+                // as the arms above). A type parameter named `OwningTask` /
+                // `Shared` / `OwningArray` is the type parameter, and §36.6's
+                // bare-type-parameter row governs the call at every
+                // instantiation. // per §2.7 rule 1, §36.6, §28.3
+                if (!retTy->isResolvedTypeParam() &&
+                    common::isOwningTypeHead(head))
                     return OwnershipState::Owned;
             }
         }
@@ -16044,6 +16102,21 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
     // or subscription here).
 }
 
+// fix #11548 (§2.7 rule 1, v0.377): does the enclosing member's DECLARED
+// return type name a TYPE PARAMETER? See the header for the rule and for
+// why the answer is the resolver's ORIGIN record rather than the spelling.
+//
+// The return type's TypeRef is resolved ONCE, in the scope the member's body
+// is written in, so the stamp says what the name means THERE — which is
+// exactly §2.7 rule 1's question ("the type parameters in scope are among
+// the types this rule finds").
+bool MethodOwnership::returnTypeIsTypeParameter() const {
+    if (!returnType_) return false;
+    const sema::TypeRef* rt = ctx_.resolvedType(*returnType_);
+    if (!rt) return false;
+    return rt->isResolvedTypeParam();
+}
+
 // §28.3 / §28.6 / §5.11 (#1007): a method declared `: OwningArray<T>` (or any
 // owning-collection / owning-wrapper return type) WITHOUT the `owned` qualifier
 // hands the caller a value the caller tracks as OWNED — the caller must
@@ -16068,6 +16141,18 @@ void MethodOwnership::checkBorrowReturnedThroughOwningType(const ast::Expr& e) {
     if (!returnType_ || returnType_->kind != ast::TypeKind::Named ||
         !returnType_->name || returnType_->name->parts.empty())
         return;
+    // fix #11548 (§2.7 rule 1 / §36.6, v0.377): a return type that names a
+    // TYPE PARAMETER is not a built-in at all. §2.7 rule 1: "The type
+    // parameters in scope are among the types this rule finds … inside `class
+    // Box<Array>`, a bare `Array` is the type parameter" — so a type parameter
+    // named `Task` (or `OwningTask`, or any other built-in name) SHADOWS the
+    // always-available built-in, and the built-in's own return rules do not
+    // apply to it. The head-name test below answers "is this the built-in
+    // task?", and for a type parameter the answer is NO: the method returns
+    // the class's own parameter, whose ownership is the caller's business at
+    // each instantiation (§36.6's bare-type-parameter returns), not the
+    // task-frame rule's.
+    if (returnTypeIsTypeParameter()) return;
     std::string head(returnType_->name->parts.front());
     // SB01-B (§28.3 "Task-family calls produce owned frames", v0.190, SB-01):
     // a plain `Task`/`Task<T>` return in a NON-`async` body is
@@ -22342,7 +22427,11 @@ void MethodOwnership::checkOwnedFieldReturn(const ast::Expr& e) {
         returnType_->kind == ast::TypeKind::Named && returnType_->name &&
         !returnType_->name->parts.empty()) {
         auto& headSv = returnType_->name->parts.front();
-        if (headSv == "Task" || headSv == "OwningTask")
+        // fix #11548 (§2.7 rule 1, v0.377): a return type that names a TYPE
+        // PARAMETER is not the task — the task-frame carve does not apply to
+        // it.
+        if ((headSv == "Task" || headSv == "OwningTask") &&
+            !returnTypeIsTypeParameter())
             return;
     }
     report(

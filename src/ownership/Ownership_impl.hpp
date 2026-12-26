@@ -3243,6 +3243,23 @@ private:
     // unaffected. Fires from handleReturn; a no-op for non-owning return types.
     void checkBorrowReturnedThroughOwningType(const ast::Expr& e);
 
+    // fix #11548 (§2.7 rule 1, v0.377): does the enclosing member's DECLARED
+    // return type name a TYPE PARAMETER? §2.7 rule 1: "The type parameters in
+    // scope are among the types this rule finds, each of arity 0 … inside
+    // `class Box<Array>`, a bare `Array` is the type parameter" — so a type
+    // parameter named `Task` (or `OwningTask`, or any other built-in name)
+    // SHADOWS the always-available built-in of that name, and the built-in's
+    // rules do not apply to it.
+    //
+    // The answer is the resolver's, not the spelling's: `TypeRef::
+    // isResolvedTypeParam` reads the ORIGIN record the resolver stamped on the
+    // spelling (fix #6530 / #8213), which is the one test that tells a
+    // built-in from a type parameter of the same name (`class Box<Guid>`).
+    // False when the return type does not resolve (a null TypeRef) or the
+    // resolver did not resolve the spelling (`TypeParamBinding::Unknown`),
+    // in which case the caller keeps its existing behaviour.
+    bool returnTypeIsTypeParameter() const;
+
     // §28.3 SB01-B (v0.190, #1919): the internal machinery behind the two public
     // checkLambdaTaskFamilyBorrowReturns* entry points (declared above). The two
     // collectors walk a body/expression gathering every LambdaExpr (mirroring the

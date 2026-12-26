@@ -100,8 +100,20 @@ struct CallBoundedDeclaration {
 // the ones `common::isTaskFamilyHead` / `common::isIterableInterfaceHead`
 // name (the registry the whole compiler reads — §28.3 *Deferred-activation
 // callees*).
+//
+// fix #11548 (§2.7 rule 1, v0.377): a TYPE PARAMETER is not the built-in it
+// is spelled like. §2.7 rule 1: "The type parameters in scope are among the
+// types this rule finds" — so a method whose OWN type parameter is named
+// `Task` (or `IEnumerable`, or any other head here) declares a return type
+// that is the TYPE PARAMETER, and the always-available built-in is shadowed:
+// the built-in's frame announcement does not apply to it, and §36.6's
+// bare-type-parameter row governs the call at every instantiation. The
+// resolver's ORIGIN record (`TypeRef::isResolvedTypeParam`, #8213) decides —
+// the SPELLING cannot (`Task` is a head name and a type parameter's name at
+// once).
 inline bool typeAnnouncesDeferredFrame(const sema::TypeRef* t) {
     if (!t || t->kind != sema::TypeRef::Kind::Named) return false;
+    if (t->isResolvedTypeParam()) return false;
     const std::string_view head = t->headName();
     return common::isTaskFamilyHead(head) ||
            common::isIterableInterfaceHead(head);
@@ -118,6 +130,21 @@ inline bool declaredReturnIsFrameFree(const CallBoundedDeclaration& d) {
     // A FUNCTION-typed return could carry the callback OUT of the call.
     if (rt->kind == sema::TypeRef::Kind::Function) return false;
     if (rt->kind == sema::TypeRef::Kind::Named) {
+        // fix #11548 (§2.7 rule 1, v0.377): the METHOD'S OWN type parameter
+        // is not the always-available built-in it is spelled like, so the
+        // built-in's frame announcement does not apply to it — and it stays
+        // abstract in every override (§12.1), so it cannot become a frame at
+        // any instantiation either. The ORIGIN already carries that answer
+        // (`ReturnOrigin::MethodTypeParam`, decided by the resolver's
+        // `isResolvedTypeParam` on the local path and by the exported
+        // type-parameter names on the imported one), so it is asked BEFORE
+        // the head-name test: a type parameter named `Task` would otherwise
+        // be read as the built-in `Task` and the callee would be admitted
+        // as FRAME-RESIDENT (the callback kept alive by a frame that does
+        // not exist).
+        if (d.returnOrigin ==
+            CallBoundedDeclaration::ReturnOrigin::MethodTypeParam)
+            return true;
         const std::string_view head = rt->headName();
         // The announced deferred-activation heads: a Task-family or iterable-
         // interface return mints a frame that may hold the callback for the
@@ -125,9 +152,7 @@ inline bool declaredReturnIsFrameFree(const CallBoundedDeclaration& d) {
         if (common::isTaskFamilyHead(head) ||
             common::isIterableInterfaceHead(head))
             return false;
-        return d.returnOrigin == CallBoundedDeclaration::ReturnOrigin::Concrete ||
-               d.returnOrigin ==
-                   CallBoundedDeclaration::ReturnOrigin::MethodTypeParam;
+        return d.returnOrigin == CallBoundedDeclaration::ReturnOrigin::Concrete;
     }
     // A primitive, a record, a choice: no frame, no callback carried out.
     return true;

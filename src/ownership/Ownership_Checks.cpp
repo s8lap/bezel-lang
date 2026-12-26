@@ -9175,6 +9175,16 @@ namespace {
 // span. // per §9.7, §4.14, §4.15
 bool isBuiltinSpanTypeRef(const sema::TypeRef* rt) {
     if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    // fix #11548 (§2.7 rule 1, v0.377): a TYPE PARAMETER named after a span
+    // is NOT the builtin span — §2.7 rule 1 gives the type parameter the bare
+    // name ("The type parameters in scope are among the types this rule
+    // finds"), so the always-available built-in is shadowed and the §9.7
+    // span-borrow rule does not apply to it. The resolver's ORIGIN record
+    // decides (`TypeRef::isResolvedTypeParam`, #8213), never the spelling's:
+    // `ArraySpan` is a head name and a type parameter's name at once. The
+    // shared `common::isBuiltinSpanViewType` carries the same question for
+    // the common layer's two consumers, so the three cannot drift.
+    if (rt->isResolvedTypeParam()) return false;
     std::string_view n;
     if (!rt->declaration) {
         n = rt->headName();
@@ -27686,7 +27696,13 @@ void MethodOwnership::checkOwnedReturnDirectBorrow(const ast::Expr& e) {
         // header comment (BuiltinRegistry.hpp) for the full load-bearing
         // reasoning. // per stdlib §4.12, §4.13, #3419, #3993, #4004, #4005,
         // #4007, #4010
-        if (common::isNonOwningIterFormatEnumerableHead(head)) return;
+        if (common::isNonOwningIterFormatEnumerableHead(head) &&
+            // fix #11548 (§2.7 rule 1, v0.377): a return type that names a
+            // TYPE PARAMETER is not the iterable interface — the exemption
+            // rests on the interface's own non-disposable surface, which a
+            // type parameter does not have.
+            !returnTypeIsTypeParameter())
+            return;
     }
     if (auto* un = dynamic_cast<const ast::UnaryExpr*>(&e))
         if (un->op == "move") return;

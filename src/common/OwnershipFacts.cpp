@@ -905,10 +905,29 @@ bool producesFreshOwnedValue(const ast::Expr& e, const sema::SemaContext& ctx) {
         return true;
     // §36.5 rows 2-3: a call of a mint-announcing declared type mints its
     // frame, the `Task` family and the eight iterable heads alike.
+    //
+    // fix #11548 (§2.7 rule 1, v0.377): a declared return type that names a
+    // TYPE PARAMETER is not the always-available built-in it is spelled like.
+    // §2.7 rule 1: "The type parameters in scope are among the types this
+    // rule finds" — so inside `class G { method Go<Task>(x: Task): Task }` the
+    // spelling `Task` is the METHOD'S OWN type parameter, the built-in
+    // `Task` is shadowed, and §36.6's bare-type-parameter row governs the
+    // call at every instantiation ("no type-keyed classification applies to
+    // such a call at any instantiation"). The resolver's ORIGIN record
+    // (`TypeRef::isResolvedTypeParam`, #8213) is what tells the built-in
+    // from the type parameter of the same name — the SPELLING cannot.
+    //
+    // WITHOUT THIS the call's result counted as an owned/mint-announcing
+    // frame, so the §28.8 owned-sink guard did not fire on
+    // `Take(g.Go<Res>(c))`: the callee disposed a value it only borrows and
+    // the caller's own `using var c` disposed it again (a double free —
+    // MEASURED, a use-after-free under ASan and a segfault in the plain
+    // build). // per §2.7 rule 1, §36.6, §28.8
     if (const ast::MethodDecl* md = calleeMethodDecl(*call, ctx)) {
         const sema::TypeRef* declared =
             md->returnType ? ctx.resolvedType(*md->returnType) : nullptr;
         return declared && declared->kind == sema::TypeRef::Kind::Named &&
+               !declared->isResolvedTypeParam() &&
                (isTaskFamilyHead(declared->headName()) ||
                 isIterableInterfaceHead(declared->headName()));
     }
@@ -1788,12 +1807,12 @@ bool recordFieldTypeIsBorrowCarryingCommon(
     // MethodOwnership::isBuiltinSpanTypeRef, Ownership_Checks.cpp, so the
     // declaration-site and instantiation-site checks classify identically,
     // #1595). // per §9.7
-    {
-        const std::string_view sn = borrowSpanNameHead(ft);
-        if (sn == "Span" || sn == "ReadOnlySpan" ||
-            sn == "ArraySpan" || sn == "ReadOnlyArraySpan")
-            return true;
-    }
+    //
+    // fix #11548 (§2.7 rule 1, v0.377): a field whose type is a TYPE
+    // PARAMETER named after a span is not a span view — the resolver's
+    // origin record decides (see `isBuiltinSpanViewType`), so the field
+    // falls through to the bare-type-parameter leg below.
+    if (isBuiltinSpanViewType(ft)) return true;
     switch (ft->kind) {
         case sema::TypeRef::Kind::Named: {
             // stdlib §4.8: `record DictionaryEntry<K, V>(Key: K, Value: V)`
@@ -2058,6 +2077,21 @@ RecordSubstEnv::Entry resolveRecordFieldSubst(const sema::TypeRef* ft,
     return {ft, env};
 }
 
+// fix #11548 (§2.7 rule 1, v0.377): the ONE home of "is this resolved type
+// one of the four builtin SPAN VIEWS?".  See the header for the rule (a type
+// parameter SHADOWS the always-available built-in of the same name, so a type
+// parameter named `ArraySpan` is not the span view) and for the resolver's
+// ORIGIN record being what decides it. // per §2.7 rule 1, §4.14, §4.15, §9.7
+bool isBuiltinSpanViewType(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named) return false;
+    // The type parameter the resolver bound this spelling to is NOT the
+    // built-in of the same name (§2.7 rule 1, #8213).
+    if (rt->isResolvedTypeParam()) return false;
+    const std::string_view n = borrowSpanNameHead(rt);
+    return n == "Span" || n == "ReadOnlySpan" ||
+           n == "ArraySpan" || n == "ReadOnlyArraySpan";
+}
+
 bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
                                  sema::SemaContext& ctx) {
     if (!rt) return false;
@@ -2066,10 +2100,11 @@ bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
     // CancellationToken (§30.8) is a value builtin with no Record decl and is
     // not in this list — correctly not flagged; likewise the string-backed
     // spans (runtime-managed `string`, §9.7).
-    const std::string_view n = borrowSpanNameHead(rt);
-    if (n == "Span" || n == "ReadOnlySpan" ||
-        n == "ArraySpan" || n == "ReadOnlyArraySpan")
-        return true;
+    //
+    // fix #11548 (§2.7 rule 1, v0.377): a TYPE PARAMETER of a span's name is
+    // not the span view — the resolver's origin record decides, not the
+    // spelling (see `isBuiltinSpanViewType`).
+    if (isBuiltinSpanViewType(rt)) return true;
     // fix #5627 (§9.7, v0.326): an inline array of borrow-bearing records
     // is borrow-carrying. §9.7: "a borrow-bearing inline array (one whose element
     // type is a reference type or a borrow-bearing record …)" applies element-
