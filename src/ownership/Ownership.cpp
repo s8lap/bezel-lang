@@ -9836,6 +9836,10 @@ bool MethodOwnership::usingVarInitIsRecognizedBorrow(const ast::Expr& init) cons
         // NOT recognized — it keeps its frame adoption. // per §28.10, §28.11,
         // stdlib §4.5 v0.195, #2146
         if (common::isOwningCollectionDrainAliasCall(*ce, ctx_)) return true;
+        // §36.5, the function-value row: its type states the result's ownership.
+        if (isFunctionValueCall(*ce))
+            return !ctx_.exprType(*ce->callee)->funcReturnOwned &&
+                   isClassOrInterfaceResult(ctx_.exprType(*ce));
         if (const ast::MethodDecl* md = common::calleeMethodDecl(*ce, ctx_)) {
             bool isAsync = false;
             for (std::string_view mod : md->modifiers)

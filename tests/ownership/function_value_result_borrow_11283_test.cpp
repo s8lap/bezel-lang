@@ -1,0 +1,69 @@
+// Issues #11283, #10909 and #11399 — the result of a call through a function value
+// lent nothing, so it outlived what the function captures and what the call passes.
+//
+// §36.5, *Function values*: the result's sources are the function value's own and
+// what every argument contributes. §37.4: `using var` over a call without an owned
+// return pins the borrow, and the object's owner disposes it.
+#include <string>
+
+#include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
+#include "test_harness.hpp"
+
+using bezel::test::notRefused;
+
+namespace {
+
+std::string program(const std::string& body, const std::string& members = "") {
+    return R"(module M;
+import System;
+public class R
+  public N: int;
+  public constructor(n: int) N := n; end constructor;
+  public method Get(): int => N;
+  public method Me(): R => this;
+  destructor N := -9; end destructor;
+end R;
+)" + members + R"(
+public class Program
+  public static method Main(): int
+    )" + body + R"(
+    return 0;
+  end Main;
+end Program;
+)";
+}
+
+// `mk` makes a method reference over `c`.
+const std::string relay =
+    "var f: () -> int := lambda() => 1; do using var c := new R(7); "
+    "var mk := lambda() => c.Get; f := mk(); end; Console.WriteLine(f());";
+
+}  // namespace
+
+BEZEL_TEST(function_value_result_borrow_11283,
+           using_var_over_a_borrowed_result_pins_spec_37_4) {
+    const auto r = bezel::test::runAotChecked(program(
+        "var t := 0; for var i in 0..<50 do var k := new R(3); "
+        "var f: (R) -> R := lambda(x) => x; using var c := f(k); "
+        "t := t + c.N; end; Console.WriteLine(t);"));
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string{"150\n"});
+}
+
+BEZEL_TEST(function_value_result_borrow_11283,
+           result_that_outlives_a_capture_or_an_argument_is_refused_spec_36_5) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"captured local",
+              program("var k: R? := null; do using var c := new R(7); var f := "
+                      "lambda() => c; k := f(); end; Console.WriteLine(k!.N);")},
+             {"argument",
+              program("var k: R? := null; do using var c := new R(7); var f: (R) "
+                      "-> R := lambda(x) => x; k := f(c); end; "
+                      "Console.WriteLine(k!.N);")},
+             {"function the function returns",
+              program(relay)}},
+            "would outlive its source `c`"),
+        std::string{});
+}

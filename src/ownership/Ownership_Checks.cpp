@@ -12958,6 +12958,31 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
             }))
             return source;
     }
+    // §36.5, the function-value row: the result borrows from what the value
+    // captures and from what each argument contributes. #11283, #10909
+    if (const auto* call =
+            dynamic_cast<const ast::CallExpr*>(peelTopCastBang(&rhs));
+        call && isFunctionValueCall(*call)) {
+        const sema::TypeRef* result = ctx_.exprType(*call);
+        if (ctx_.exprType(*call->callee)->funcReturnOwned ||
+            !(isBorrowableOwnedSinkType(result) ||
+              (result && result->kind == sema::TypeRef::Kind::Function)))
+            return nullptr;
+        sema::Symbol* source = nullptr;
+        forEachSinkCapture(
+            *call->callee,
+            [&](const ast::IdentifierExpr&, sema::Symbol* captured) {
+                source = shorterLivedSource(
+                    source, isEscapeBoundLocal(captured)
+                                ? captured
+                                : capturedAliasEscapeBoundSource(captured));
+            });
+        for (const ast::CallArgument& arg : call->args)
+            if (arg.value && !arg.isDiscard)
+                source = shorterLivedSource(source,
+                                            borrowSourceForExpr(*arg.value));
+        return source;
+    }
     // Announcement table, row 5: what a call with a bare-type-parameter return
     // borrows, read through a local that is a borrow itself.
     if (const auto* call =
@@ -24638,6 +24663,22 @@ void MethodOwnership::collectCaptureSourceFixpointInit(const ast::Node& ld) {
 void MethodOwnership::collectCaptureSourcesInto(sema::Symbol* holder,
                                                const ast::Expr& value) {
     if (!holder || !isFunctionTypedLocal(holder)) return;
+    // §36.5, the function-value row: `f := mk()` carries what `mk` captures.
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(&value);
+        call && isFunctionValueCall(*call)) {
+        collectCaptureSourcesInto(holder, *call->callee);
+        for (const ast::CallArgument& arg : call->args) {
+            if (!arg.value || argHoldsNoBorrow(*arg.value)) continue;
+            collectCaptureSourcesInto(holder, *arg.value);
+            const ast::IdentifierExpr* root = identifierRoot(*arg.value);
+            sema::Symbol* lent = root ? ctx_.exprSymbol(*root) : nullptr;
+            if (!lent || isFunctionTypedLocal(lent)) continue;
+            auto& leaves = captureLeafSets_[holder];
+            if (std::find(leaves.begin(), leaves.end(), lent) == leaves.end())
+                leaves.push_back(lent);
+        }
+        return;
+    }
     if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(&value)) {
         std::vector<const ast::IdentifierExpr*> ids;
         collectLambdaIdentifiers(*lam, ids);
