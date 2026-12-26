@@ -4583,47 +4583,57 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                                  pt == P::UShort|| pt == P::Byte;
                             bool isFP          = pt == P::Double|| pt == P::Float;
                             if (isSignedInt || isUnsignedInt || isFP) {
-                                llvm::Value* lhs = lowerExpr(*ma->target);
-                                llvm::Value* rhs = lowerExpr(*call->args[0].value);
-                                if (!lhs || !rhs) return nullptr;
-                                // Widen both sides to a uniform LLVM type if needed
-                                // (e.g. char is i32 code-point in codegen).
-                                if (lhs->getType() != rhs->getType()) {
+                                // fix #11550 (§14.2, §11.2, v0.377): a bound
+                                // `IComparable<string>` gives the parameter
+                                // its own type. In the placeholder body the
+                                // receiver `T` reads as `int`, so the
+                                // ARGUMENT decides: one that is no number is
+                                // not this overload, and the general lowering
+                                // below makes the interface call.
+                                const ast::Expr& arg = *call->args[0].value;
+                                const sema::TypeRef* argTy =
+                                    resolveTypeParamRef(ctx_.exprType(arg));
+                                if (argTy &&
+                                    argTy->kind == sema::TypeRef::Kind::Named &&
+                                    !argTy->declaration)
+                                    if (auto* p =
+                                            genericParamSoundAtI32ForPlaceholder(
+                                                ctx_, currentMethod_,
+                                                argTy->headName()))
+                                        argTy = p;
+                                // A narrowed `int?` is a number too (§7.4).
+                                auto isOfFamily = [&](P recv) {
+                                    return primitiveEqualsArgSameFamily(
+                                        argTy, /*argNullable=*/false, recv);
+                                };
+                                if (isOfFamily(P::Int) || isOfFamily(P::Double)) {
+                                    llvm::Value* lhs = lowerExpr(*ma->target);
+                                    llvm::Value* rhs = lowerExpr(arg);
+                                    if (!lhs || !rhs) return nullptr;
+                                    // §5.1: the argument converts to the
+                                    // parameter's type, the receiver's. A
+                                    // literal can be the wider one.
+                                    rhs = coerceNumericToType(
+                                        rhs, lhs->getType(),
+                                        isUnsignedTargetExpr(arg));
+                                    lhs = coerceNumericToType(
+                                        lhs, rhs->getType(), isUnsignedInt);
+                                    // Emit: (a > b) as i32 - (a < b) as i32
+                                    llvm::Value* gt, *lt;
                                     if (isFP) {
-                                        // Widen float to double.
-                                        auto* dty = llvm::Type::getDoubleTy(llvm_);
-                                        lhs = builder_.CreateFPExt(lhs, dty, "cmp.ldw");
-                                        rhs = builder_.CreateFPExt(rhs, dty, "cmp.rdw");
+                                        gt = builder_.CreateFCmpOGT(lhs, rhs, "cmp.gt");
+                                        lt = builder_.CreateFCmpOLT(lhs, rhs, "cmp.lt");
+                                    } else if (isUnsignedInt) {
+                                        gt = builder_.CreateICmpUGT(lhs, rhs, "cmp.gt");
+                                        lt = builder_.CreateICmpULT(lhs, rhs, "cmp.lt");
                                     } else {
-                                        // Integer mismatch: widen narrower side.
-                                        unsigned lb = lhs->getType()->getIntegerBitWidth();
-                                        unsigned rb = rhs->getType()->getIntegerBitWidth();
-                                        if (lb < rb) {
-                                            lhs = isUnsignedInt
-                                                ? builder_.CreateZExt(lhs, rhs->getType(), "cmp.lzx")
-                                                : builder_.CreateSExt(lhs, rhs->getType(), "cmp.lsx");
-                                        } else {
-                                            rhs = isUnsignedInt
-                                                ? builder_.CreateZExt(rhs, lhs->getType(), "cmp.rzx")
-                                                : builder_.CreateSExt(rhs, lhs->getType(), "cmp.rsx");
-                                        }
+                                        gt = builder_.CreateICmpSGT(lhs, rhs, "cmp.gt");
+                                        lt = builder_.CreateICmpSLT(lhs, rhs, "cmp.lt");
                                     }
+                                    llvm::Value* gtI = builder_.CreateZExt(gt, i32(), "cmp.gti");
+                                    llvm::Value* ltI = builder_.CreateZExt(lt, i32(), "cmp.lti");
+                                    return builder_.CreateSub(gtI, ltI, "cmp.res");
                                 }
-                                // Emit: (a > b) as i32 - (a < b) as i32
-                                llvm::Value* gt, *lt;
-                                if (isFP) {
-                                    gt = builder_.CreateFCmpOGT(lhs, rhs, "cmp.gt");
-                                    lt = builder_.CreateFCmpOLT(lhs, rhs, "cmp.lt");
-                                } else if (isUnsignedInt) {
-                                    gt = builder_.CreateICmpUGT(lhs, rhs, "cmp.gt");
-                                    lt = builder_.CreateICmpULT(lhs, rhs, "cmp.lt");
-                                } else {
-                                    gt = builder_.CreateICmpSGT(lhs, rhs, "cmp.gt");
-                                    lt = builder_.CreateICmpSLT(lhs, rhs, "cmp.lt");
-                                }
-                                llvm::Value* gtI = builder_.CreateZExt(gt, i32(), "cmp.gti");
-                                llvm::Value* ltI = builder_.CreateZExt(lt, i32(), "cmp.lti");
-                                return builder_.CreateSub(gtI, ltI, "cmp.res");
                             }
                         }
                         // #863 / stdlib §9.1–§9.5: Equals(other: T): bool —
