@@ -7525,7 +7525,7 @@ bool Emitter::lowerIndexerCompoundCore(const ast::Expr& targetExpr,
 // minimal.  lowerCollectionIndexerGet already handles both string and generic
 // (non-string) keys and the full inttoptr / box decode.  lowerCollectionIndexerSet
 // handles the matching encode + bz_dict_set_str / bz_dict_set_gen write-back.
-// fix #11571 (§17.6 / §6.6 / §37.8, v0.377): the HELD index key —
+// fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): the HELD index key —
 // see the header's note on `HeldIndexKey`.
 //
 // Evaluate `e` ONCE and PIN it, so a later lowering of the same node reuses
@@ -7571,7 +7571,7 @@ HeldIndexKey::~HeldIndexKey() {
     for (const ast::Expr* e : pins_) em_->exprValueOverride_.erase(e);
 }
 
-// fix #11571 (§17.6 / §6.6 / §37.8, v0.377): THE ONE place a
+// fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): THE ONE place a
 // built-in collection's index is evaluated ONCE, PINNED, and its key HELD
 // across a read-modify-write.
 //
@@ -7690,9 +7690,9 @@ bool Emitter::lowerCollectionIndexerCompound(const ast::AssignmentStmt& as) {
     // the setter lower the target again, so the receiver and the key are
     // lowered here once and pinned (`exprValueOverride_`), as `??=` does.
     //
-    // fix #11571 (§17.6 / §6.6 / §37.8, v0.377): that work is now
-    // the ONE helper (`lowerCollectionIndexerReadHeld`), which the
-    // increment/decrement path uses too: it evaluates the receiver and
+    // fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): that work is now
+    // the ONE helper (`lowerCollectionIndexerReadHeld`), shared with the
+    // increment/decrement and the `??=` paths: it evaluates the receiver and
     // the key once, pins them, holds the key until the store, and reads
     // through the indexer with the held key (`keyOwnedByCaller`). The key
     // must live until the store, and the right operand may replace the place
@@ -13632,7 +13632,25 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
     }
 
     // §6.6: "The LHS chain is evaluated once as above, the getter once".
-    llvm::Value* cur = lowerExpr(*as.target);
+    //
+    // fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): a BUILT-IN
+    // collection's index is read through the ONE helper, which evaluates the
+    // receiver and the index ONCE, pins them, and HOLDS the key until the
+    // store (§37.8: the key's reference must live until the store, and the
+    // right operand may replace the place the key was read from). The
+    // indexer's own read does not release the held key (`keyOwnedByCaller`),
+    // and the store does not either — the scope gives the reference back.
+    //
+    // A USER indexer keeps the generic read: the helper declines it (it is
+    // not a built-in heap collection) and nothing is lowered.
+    HeldIndexKey hold;
+    llvm::Value* cur = nullptr;
+    if (ix) {
+        cur = lowerCollectionIndexerReadHeld(*ix, &hold);
+        if (!cur) cur = lowerExpr(*as.target);
+    } else {
+        cur = lowerExpr(*as.target);
+    }
     if (!cur) { unpinAll(); return false; }
 
     // The null test. §7.2: a nullable VALUE type is the tagged
@@ -13719,7 +13737,12 @@ bool Emitter::lowerAccessorNullCoalescingAssign(const ast::AssignmentStmt& as) {
                 lowerImportedPropertySetValue(*as.target, rhs, as.value.get());
         if (!stored && ix) stored = lowerIndexerSet(*ix, rhs, as.value.get());
         if (!stored && ix)
-            stored = lowerCollectionIndexerSet(*ix, rhs, as.value.get());
+            // fix #11572 (§6.6 / §37.8, v0.377): the held key is the
+            // CALLER's (§37.8) — the store does not release it; the scope
+            // gives the one reference back.
+            stored = lowerCollectionIndexerSet(*ix, rhs, as.value.get(),
+                                               /*valIsFreshPlusOneString=*/false,
+                                               /*keyOwnedByCaller=*/true);
     }
     if (!terminatorOrNull(builder_.GetInsertBlock()))
         builder_.CreateBr(endBB);

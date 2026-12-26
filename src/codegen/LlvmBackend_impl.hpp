@@ -1528,7 +1528,7 @@ struct CapturedCell {
     bool outVarRefMoved = false;  // the capture moved the slot's reference
 };
 
-// fix #11571 (§17.6 / §6.6 / §37.8, v0.377): the HELD index key of a
+// fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): the HELD index key of a
 // read-modify-write through a BUILT-IN collection's indexer.
 //
 // (The Emitter is forward-declared here: the scope below is the Emitter's
@@ -1620,7 +1620,7 @@ public:
                                               const ast::CallExpr& call);
 
 private:
-    // fix #11571 (§17.6 / §6.6 / §37.8, v0.377): the scope that
+    // fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): the scope that
     // HOLDS a built-in collection's index key across a read-modify-write —
     // see the header's note on `HeldIndexKey`.
     friend class HeldIndexKey;
@@ -8435,7 +8435,7 @@ private:
     // not a built-in heap collection (user-defined indexer, inline array).
     bool lowerCollectionIndexerCompound(const ast::AssignmentStmt& as);
 
-    // fix #11571 (§17.6 / §6.6 / §37.8, v0.377): THE ONE place a
+    // fix #11571 / #11572 (§17.6 / §6.6 / §37.8, v0.377): THE ONE place a
     // built-in collection's index is evaluated ONCE, PINNED, and its key HELD
     // across a read-modify-write.
     //
@@ -8453,10 +8453,11 @@ private:
     // reference of a fresh +1 key producer must be given back exactly once,
     // by whoever last reads it.
     //
-    // The read-modify-write paths over a built-in collection's indexer — the
-    // compound assignment (§6.6) and the increment/decrement (§17.6) — need
-    // the same three things, and #11493's compound-assignment path had its
-    // own copy of them:
+    // The three read-modify-write paths over a built-in collection's indexer
+    // — the compound assignment (§6.6), the increment/decrement (§17.6) and
+    // the null-coalescing assignment (§6.6's `??=`) — need the same three
+    // things, and #11493's compound-assignment path had its own copy of
+    // them:
     //
     //   - the receiver and the index are evaluated ONCE and PINNED, so the
     //     read and the store share those values (§17.6 / §6.6);
