@@ -38754,6 +38754,32 @@ void ExprTC::visitStmt(const ast::Stmt& s) {
                         "representable compile-time-constant value "
                         "(§17.14)");
                     }
+            } else if (p == P::Decimal) {
+                // fix #11500 (§6.4 / §17.14, v0.377): a `decimal` constant
+                // expression that FAULTS is a compile error at the constant
+                // expression — "a faulting constant expression is never
+                // reclassified as a runtime const" (§17.14), and "the three
+                // rejected examples under Evaluation are compile errors at
+                // local scope exactly as at class level".
+                //
+                // MEASURED: `const C: decimal := 1.0m / 0.0m;` compiled
+                // clean and raised `System.DivideByZeroException` at RUN
+                // time (exit status 70) — the deferred runtime fault §17.14
+                // forbids. The CLASS-level const with the identical
+                // initializer is refused ("the decimal constant expression
+                // `/` would raise `DivideByZeroException`"), and so is the
+                // same expression in a default value and as an explicit
+                // conversion's operand; the local const was the one position
+                // that missed.
+                //
+                // The fold is the ONE decision: `foldNumConstExprTC` reports
+                // §6.4's fault itself, at the faulting constant expression,
+                // with the text the class-level const gets. The binary-float
+                // types are not this arm's business — §6.3 gives them no
+                // division fault and no overflow fault ("Overflow produces
+                // ±Infinity. No exception is raised"), so `1.0 / 0.0` folds
+                // to `Infinity` there, as at run time.
+                foldNumConstExprTC(*lc->value);
             }
         }
         if (currentScope_ && !lc->name.empty()) {
