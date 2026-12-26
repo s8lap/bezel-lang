@@ -92,11 +92,8 @@
 //     twin is reported once, by the arm that owns it.
 //   * the §28.3 K3.4 IF-ARM twin keeps its own diagnostic: the new arm must
 //     not fire on the marked arm, so the row pins the single report.
-//   * the CLASS-typed twins of the §28.3.3 arms stay ACCEPTED on purpose:
-//     the general rule for every type and every RHS spelling is issue
-//     #4846's (a new reject rule over the whole corpus, with its own
-//     blast-radius measurement). This change is the ENUMERATOR family's
-//     instance of it, which is what #7963 asks for.
+//   * the CLASS-typed twins of the §28.3.3 arms were ACCEPTED here on purpose
+//     until #4846 took the rule for every type (§36.3, v0.377).
 //
 // ── THE SECOND ATTEMPT — WHAT THE FIRST ONE MISSED ─────────────────────────
 //
@@ -892,21 +889,15 @@ BEZEL_TEST(borrow_state_family_7963_7974,
         "    a.Dispose();\n"
         "  end Use;\n",
         "    using var h := new H();\n    h.Use();\n"));
-    BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());
-    BEZEL_EXPECT_TRUE(hasErrorMessage(r, kDisposeThroughBorrow));
-    BEZEL_EXPECT_TRUE(hasErrorMessage(r, "§28.6"));
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "`a` is in the OWNED state and the right-hand side is a BORROW"));
 }
 
-// CONTROL — the CLASS-typed twin of the §28.3.3 slot stays ACCEPTED: the
-// general rule for every type is issue #4846's (a new reject rule over the
-// whole corpus, with its own blast-radius measurement) and is deliberately
-// NOT taken here. The row pins that the enumerator family's arm did not
-// widen into the class family.
-//
-// MEASURED on the base and on the v1 tip: ACCEPTED (one §28.3 auto-drop
-// WARNING, no error).
+// FLIPPED by the fix of #4846 (§36.3 item 1, v0.377): this row held the class
+// twin of the enumerator store as ACCEPTED until #4846 took the rule for every
+// type. "Assigning a borrow to an owned-state LHS ... is rejected."
 BEZEL_TEST(borrow_state_family_7963_7974,
-           class_borrow_into_owned_local_control_accepted_spec_28_3) {
+           class_borrow_into_owned_local_rejected_spec_36_3) {
     OwnershipResult r = parseAndCheckOwnership(
         "module M; "
         "class Res "
@@ -932,7 +923,8 @@ BEZEL_TEST(borrow_state_family_7963_7974,
         "    return 0; "
         "  end Main; "
         "end C; ");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(hasErrorMessage(
+        r, "`a` is in the OWNED state and the right-hand side is a BORROW"));
 }
 
 // FLIPPED by fix-forward #10206 (v0.361): this row pinned "a NON-ENUMERATOR

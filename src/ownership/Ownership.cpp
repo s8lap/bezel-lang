@@ -13671,10 +13671,17 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             const auto* old9 = ols9 ? dynamic_cast<const ast::LocalDecl*>(ols9->decl) : nullptr;
             // A `using var` local is not reassignable at all (§28.10); its own
             // diagnostic reports the store, so this arm leaves it alone.
+            // fix #4846 (§36.3 *State match on reassignment* items 1 to 3,
+            // §36.4, v0.377): every borrow the producers table proves is
+            // refused, and a moved-from or explicitly-disposed LHS "requires an
+            // owned RHS too".
             if (!as.valueHasOwnedMarker && !selfRead && !moveOnlyTarget &&
-                !(old9 && old9->isUsing) &&
-                st.state == OwnershipState::Owned &&
-                callResultIsAnnouncedBorrow(*as.value)) {
+                !(old9 && old9->isUsing) && !stateMatchRejected &&
+                (st.state == OwnershipState::Owned ||
+                 st.state == OwnershipState::MovedFrom ||
+                 st.state == OwnershipState::Disposed) &&
+                (callResultIsAnnouncedBorrow(*as.value) ||
+                 storesProvenBorrow(*as.value))) {
                 report(Severity::Error, as.value->span.begin,
                        enumeratorBorrowStoreMessage(std::string(id->name),
                                                     st.state, std::string(),
@@ -19055,7 +19062,9 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                         if (!(old9 && old9->isUsing) &&
                             !common::isMoveOnlyValueType(ctx_.exprType(*tid),
                                                          ctx_, moKind9) &&
-                            callResultIsAnnouncedBorrow(*as->value)) {
+                            // fix #4846: by the table, as above.
+                            (callResultIsAnnouncedBorrow(*as->value) ||
+                             storesProvenBorrow(*as->value))) {
                             report(Severity::Error, as->value->span.begin,
                                    enumeratorBorrowStoreMessage(
                                        std::string(tid->name), st.state,
