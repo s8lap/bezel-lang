@@ -5439,6 +5439,7 @@ void MethodOwnership::checkInvokedClosureOverDisposedCapture(
         const ast::CallExpr& call) {
     if (lambdaPrepassStmtDepth_ == 0) return;
     checkPassedClosuresOverDisposedCaptures(call, call.callee.get(), call.args);
+    checkArgumentConsumeFreeze(call.args);
     const auto* calleeId =
         dynamic_cast<const ast::IdentifierExpr*>(call.callee.get());
     if (!calleeId) return;
@@ -7313,6 +7314,45 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
     }
 }
 
+// §39.2: "A borrow of the consumed binding passed as an argument or operand
+// evaluated before a consuming argument of the same call" is live at that argument,
+// "its use being the call itself": `Sink(x, move x)`, `Sink(x.Child(), move x)`.
+void MethodOwnership::checkArgumentConsumeFreeze(
+    const std::vector<ast::CallArgument>& args) {
+    std::vector<sema::Symbol*> lent;
+    for (const ast::CallArgument& arg : args) {
+        if (!arg.value) continue;
+        const auto freeze = [&](const ast::Expr& consumed, std::string_view name) {
+            const sema::Symbol* const sym = ctx_.exprSymbol(consumed);
+            if (sym && std::find(lent.begin(), lent.end(), sym) != lent.end())
+                reportOnce(Severity::Error, consumed.span.begin,
+                           "cannot consume `" + std::string(name) +
+                               "` here: an earlier argument of this call is a live "
+                               "borrow of it, which the callee would hold beside its "
+                               "`owned` parameter (§39.2) — transfer `" +
+                               std::string(name) +
+                               "` first and borrow from the new owner, or borrow "
+                               "after the call");
+        };
+        bool moves = false;
+        common::forEachSyncSubExpr(arg.value.get(), [&](const ast::Expr& node) {
+            if (const auto* marked = dynamic_cast<const ast::MarkedTransferExpr*>(&node)) {
+                moves = true;
+                freeze(*marked, marked->name);
+            } else if (const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&node);
+                       unary && unary->op == "move" && unary->operand) {
+                moves = true;
+                if (const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
+                        peelTopCastBang(unary->operand.get())))
+                    freeze(*name, name->name);
+            }
+        });
+        if (moves || !arg.modifier.empty()) continue;
+        const std::vector<sema::Symbol*> from = borrowSourcesForExpr(*arg.value).all;
+        lent.insert(lent.end(), from.begin(), from.end());
+    }
+}
+
 // §28.2 (v0.357), #7435: see the declaration.
 const ast::LambdaExpr* MethodOwnership::lambdaLiteralOfFunctionLocal(
         sema::Symbol* sym) const {
@@ -8375,6 +8415,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*call, call->callee.get(),
                                                     call->args);
+            checkArgumentConsumeFreeze(call->args);
         }
         for (const auto& a : call->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
@@ -8410,6 +8451,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         }
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*nc, nc->callee.get(), nc->args);
+            checkArgumentConsumeFreeze(nc->args);
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
         for (const auto& a : nc->args)
@@ -8472,6 +8514,7 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         }
         if (!insideLambda) {
             checkPassedClosuresOverDisposedCaptures(*ne, nullptr, ne->args);
+            checkArgumentConsumeFreeze(ne->args);
         }
         for (const auto& a : ne->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);

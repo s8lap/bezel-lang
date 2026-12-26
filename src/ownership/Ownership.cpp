@@ -3964,6 +3964,15 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
             if (!trueSyms.empty())
                 condTrueEdgeOutOwnedSyms_[&block] = std::move(trueSyms);
         }
+        // §39.2: read before the condition's own consumes take effect.
+        if (!suppressDiag_)
+            common::forEachSyncSubExpr(
+                block.condition, [&](const ast::Expr& node) {
+                    if (const auto* call = dynamic_cast<const ast::CallExpr*>(&node))
+                        checkArgumentConsumeFreeze(call->args);
+                    else if (const auto* made = dynamic_cast<const ast::NewExpr*>(&node))
+                        checkArgumentConsumeFreeze(made->args);
+                });
         handleDischarge(*block.condition);
         // §27 / §28.3 v0.184 (#1967): a controlling expression (if / while
         // condition) is reached by handleDischarge but not by the
