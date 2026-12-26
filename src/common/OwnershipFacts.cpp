@@ -1673,13 +1673,11 @@ bool isReferenceTypeForRecordField(const sema::TypeRef* rt) {
     if (!rt) return true;  // unknown → conservative
     switch (rt->kind) {
         case sema::TypeRef::Kind::Primitive:
+            return rt->primitive == sema::PrimitiveType::Object;
         case sema::TypeRef::Kind::Function:
             return false;
         case sema::TypeRef::Kind::Named:
-            if (!rt->declaration) return false;  // generic param
-            if (rt->declaration->isValueBuiltin) return false;
-            return rt->declaration->kind == ast::TypeDeclKind::Class ||
-                   rt->declaration->kind == ast::TypeDeclKind::Interface;
+            return sema::isLendingReferenceType(rt);
         case sema::TypeRef::Kind::Error:
             return true;  // unresolved → conservative
         default:
@@ -1688,9 +1686,7 @@ bool isReferenceTypeForRecordField(const sema::TypeRef* rt) {
 }
 
 // §9.7: true when `rt` is itself a borrow-bearing record (recursion target of
-// the field walk below) — mirrors MethodOwnership::isBorrowBearingRecordImpl
-// (Ownership_Checks.cpp) exactly, so the declaration-site and instantiation-
-// site checks classify identically (#1595). `seen` is the #1611 cycle guard —
+// the field walk below). `seen` is the #1611 cycle guard —
 // the set of TypeRefs on the CURRENT DFS path (inserted on entry, erased on
 // exit), keyed on the visited TypeRef (not the TypeDecl: two distinct
 // INSTANTIATIONS of one generic record on a chain —
@@ -1813,37 +1809,40 @@ bool recordFieldTypeIsBorrowCarryingCommon(
     // origin record decides (see `isBuiltinSpanViewType`), so the field
     // falls through to the bare-type-parameter leg below.
     if (isBuiltinSpanViewType(ft)) return true;
+    if (ft->kind == sema::TypeRef::Kind::Primitive &&
+        ft->primitive == sema::PrimitiveType::Object)
+        return true;
     switch (ft->kind) {
         case sema::TypeRef::Kind::Named: {
-            // stdlib §4.8: `record DictionaryEntry<K, V>(Key: K, Value: V)`
-            // has no declaration to walk; its type arguments are its fields.
-            if (!ft->declaration && ft->genericArgs.size() == 2 &&
-                borrowSpanNameHead(ft) == "DictionaryEntry") {
-                for (const sema::TypeRef* arg : ft->genericArgs)
-                    if (recordFieldTypeIsBorrowCarryingCommon(arg, ctx, seen,
-                                                              env, choiceSeen))
-                        return true;
-                return false;
+            // A record of the standard library has no declaration to walk.
+            if (const auto holds = sema::stdlibValueHolds(ft)) {
+                if (*holds != sema::StdlibValueHolds::TypeArguments)
+                    return *holds == sema::StdlibValueHolds::Borrow;
+                return std::any_of(
+                    ft->genericArgs.begin(), ft->genericArgs.end(),
+                    [&](const sema::TypeRef* arg) {
+                        return recordFieldTypeIsBorrowCarryingCommon(
+                            arg, ctx, seen, env, choiceSeen);
+                    });
             }
             if (!ft->declaration) {
                 // §9.7 / §30.1 (#2145): a bare type-parameter field of a
                 // generic record — resolve through the instantiation-site
                 // environment and classify the SUBSTITUTED type in its own
-                // environment. Unresolvable (no env / uninstantiated / a
-                // null-declaration builtin head) stays not-borrow-carrying,
-                // the declaration-site conservative reading (§30.1 defers
-                // those to the instantiation-site re-check).
+                // environment. Unresolvable (no env / uninstantiated) stays
+                // not-borrow-carrying, the declaration-site conservative
+                // reading (§30.1 defers those to the instantiation-site
+                // re-check).
                 const RecordSubstEnv::Entry sub =
                     resolveRecordFieldSubst(ft, env);
                 if (sub.ty && sub.ty != ft)
                     return recordFieldTypeIsBorrowCarryingCommon(
                         sub.ty, ctx, seen, sub.env, choiceSeen);
-                return false;  // generic param (uninstantiated)
             }
-            if (ft->declaration->isValueBuiltin) return false;
-            if (ft->declaration->kind == ast::TypeDeclKind::Class ||
-                ft->declaration->kind == ast::TypeDeclKind::Interface)
-                return true;
+            // §9.7: "a reference type (class or interface ...)", a built-in one
+            // included. #10886
+            if (sema::isLendingReferenceType(ft)) return true;
+            if (!ft->declaration || ft->declaration->isValueBuiltin) return false;
             if (ft->declaration->kind == ast::TypeDeclKind::Record)
                 return isBorrowBearingRecordCommon(ft, ctx, seen, env,
                                                    choiceSeen);
@@ -2092,6 +2091,18 @@ bool isBuiltinSpanViewType(const sema::TypeRef* rt) {
            n == "ArraySpan" || n == "ReadOnlyArraySpan";
 }
 
+bool recordFieldIsBorrowCarrying(const sema::TypeRef* ft,
+                                 sema::SemaContext& ctx,
+                                 const RecordSubstEnv* env) {
+    std::unordered_set<const sema::TypeRef*> seen;
+    return recordFieldTypeIsBorrowCarryingCommon(ft, ctx, seen, env);
+}
+
+bool isBorrowBearingRecord(const sema::TypeRef* rt, sema::SemaContext& ctx) {
+    std::unordered_set<const sema::TypeRef*> seen;
+    return isBorrowBearingRecordCommon(rt, ctx, seen, /*env=*/nullptr);
+}
+
 bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
                                  sema::SemaContext& ctx) {
     if (!rt) return false;
@@ -2123,13 +2134,11 @@ bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
             return isBorrowBearingRecordOrSpan(el, ctx);
         return false;
     }
-    std::unordered_set<const sema::TypeRef*> seen;
     // A built-in without a declaration: the entry record, whose fields are its
     // type arguments.
-    if (rt->kind == sema::TypeRef::Kind::Named && !rt->declaration)
-        return recordFieldTypeIsBorrowCarryingCommon(rt, ctx, seen,
-                                                     /*env=*/nullptr);
-    return isBorrowBearingRecordCommon(rt, ctx, seen, /*env=*/nullptr);
+    if (sema::stdlibValueHolds(rt) == sema::StdlibValueHolds::TypeArguments)
+        return recordFieldIsBorrowCarrying(rt, ctx, /*env=*/nullptr);
+    return isBorrowBearingRecord(rt, ctx);
 }
 
 // §4.16 + §9.7 (v0.307, issue #4751): classify a TypeRef as the
@@ -2361,8 +2370,12 @@ bool payloadFieldTypeIsBorrowCarrying(
                 resolveRecordFieldSubst(ft->arrayElement, env).ty;
             return isReferenceTypeForRecordField(el ? el : ft->arrayElement);
         }
+        case sema::TypeRef::Kind::Primitive:
+            // §35.4: "a payload declared `Object` or an interface type is
+            // borrow-carrying". #5879
+            return ft->primitive == sema::PrimitiveType::Object;
         default:
-            return false;  // Primitive, Unit, Function, Error
+            return false;  // Unit, Function, Error
     }
 }
 
@@ -2950,6 +2963,11 @@ const sema::TypeRef* substitutedChoicePayloadType(
     // fix #3144 (family F9 of #3152): `decl` is the choice's `TypeSymbol`, not
     // its `ast::TypeDecl`, which is null for every imported choice.
     return sema::typeAtInstantiation(ftTemplate, decl, rt, ctx);
+}
+
+bool choicePayloadEndsWalk(const sema::TypeRef* payload, sema::SemaContext& ctx,
+                           const std::unordered_set<const sema::TypeRef*>& path) {
+    return choicePayloadPathEdge(payload, ctx, path) != ChoicePathEdge::Classify;
 }
 
 std::optional<ChoiceClassification> classifyChoiceType(

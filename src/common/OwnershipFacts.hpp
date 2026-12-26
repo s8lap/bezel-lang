@@ -1071,8 +1071,6 @@ bool isIReadOnlySpanType(const sema::TypeRef* rt);
 // composes through nesting). An empty/absent environment reproduces the
 // declaration-site behaviour exactly: a bare parameter classifies
 // not-borrow-carrying, deferring to the §30.1 instantiation-site re-check.
-// Both copies of the walk (common::isBorrowBearingRecordCommon and
-// MethodOwnership::isBorrowBearingRecordImpl, #1595 lockstep) share this type.
 struct RecordSubstEnv {
     struct Entry {
         const sema::TypeRef* ty = nullptr;   // the substituted type argument
@@ -1097,6 +1095,13 @@ void seedRecordSubstEnv(const sema::TypeSymbol& ts, const sema::TypeRef& rt,
                         const RecordSubstEnv* incoming, RecordSubstEnv& out);
 void seedRecordSubstEnv(const ast::TypeDecl& decl, const sema::TypeRef& rt,
                         const RecordSubstEnv* incoming, RecordSubstEnv& out);
+
+// §9.7: does the record type `rt` hold a borrow-carrying field, and is a field of
+// type `ft`, read under `env`, one? `static` fields are no part of a value (§9.2).
+bool isBorrowBearingRecord(const sema::TypeRef* rt, sema::SemaContext& ctx);
+bool recordFieldIsBorrowCarrying(const sema::TypeRef* ft,
+                                 sema::SemaContext& ctx,
+                                 const RecordSubstEnv* env);
 
 // Resolve `ft` through `env` when it is a BARE type-parameter reference (a
 // declaration-less, argument-less Named TypeRef whose head names an entry).
@@ -1158,6 +1163,13 @@ enum class ChoiceClassification {
 std::optional<ChoiceClassification> classifyChoiceType(
     const sema::TypeRef* rt, sema::SemaContext& ctx,
     const RecordSubstEnv* env = nullptr);
+
+// Must a walk over choice payloads that has the instantiations `path` open not
+// enter `payload`? True for one that is open, for a declaration that names itself
+// by value (§35.1), and for a chain past the implementation limit (§14.6), which
+// `classifyChoiceType` reports.
+bool choicePayloadEndsWalk(const sema::TypeRef* payload, sema::SemaContext& ctx,
+                           const std::unordered_set<const sema::TypeRef*>& path);
 
 // per §15.3 (#3775, promoted from a TU-local predicate in ExprTypecheck.cpp
 // that carried the same #2912 citation): is `t` a MOVE-ONLY value type? §15.3

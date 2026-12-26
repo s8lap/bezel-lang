@@ -1556,9 +1556,9 @@ const TypeRef* storageComponentType(const Symbol* m, const SemaContext& ctx);
 // for every positional field. That mis-read caused a real false-reject once
 // (a `sealed class Node(owned l: Leaf)` rejected as "not `owned`").
 //
-// Auto-properties are deliberately NOT included: the §9.7 walk this serves has
-// always been fields-only, and widening it here would be a silent semantic
-// change riding on a plumbing fix.
+// Auto-properties are included: §9.2 makes each of them storage of the record,
+// so §9.7's "Reference-typed fields in records are always borrows" reads them
+// as it reads a field (#6708).
 bool anyRecordStorageField(
     const TypeSymbol* ts, const SemaContext& ctx,
     const std::function<bool(const Symbol*, const TypeRef*)>& pred);
@@ -1572,7 +1572,7 @@ std::vector<const Symbol*> recordPositionalFieldSymbols(const TypeSymbol* ts);
 // FACTS — `symbol`, `name`, `type`, `isPositional`, `isStatic`, `isOwned`,
 // `isAutoProperty` — for every §30.14 rule 2 storage member of `ts`. The three
 // callers that previously walked `members` in three different ways
-// (`anyRecordStorageField` for fields-only-existential, `recordPositionalFieldSymbols`
+// (`anyRecordStorageField` for the existential, `recordPositionalFieldSymbols`
 // for the positional-only-indexed view, and `forEachStorageMember` in
 // Sendability.cpp for the full per-member walk with the §28.1 `owned` marker)
 // now each delegate to this one enumeration.

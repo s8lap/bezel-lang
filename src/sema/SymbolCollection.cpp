@@ -1855,8 +1855,8 @@ bool recordStorageMembers(
 }
 
 // fix #3145 (§9.1 / §9.2 / §2.8.3 rule 4, v0.252) — refactor #3169: the
-// fields-only existential. Delegates to `recordStorageMembers` (the unified
-// primitive); auto-properties are skipped, only FieldSymbols are visited.
+// storage existential. Delegates to `recordStorageMembers` (the unified
+// primitive), so an auto-property counts as the storage it is (§9.2, #6708).
 //
 // `static` is excluded because a static field is per-TYPE storage, not part of
 // a VALUE — `recordStorageMembers` already filters it. Positional fields
@@ -1875,7 +1875,6 @@ bool anyRecordStorageField(
     recordStorageMembers(
         ts, ctx,
         [&](const RecordStorageMember& rsm) {
-            if (rsm.isAutoProperty) return true;  // fields-only existential
             if (pred(rsm.member, rsm.type)) {
                 result = true;
                 return false;  // stop

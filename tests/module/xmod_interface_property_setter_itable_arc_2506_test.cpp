@@ -296,30 +296,32 @@ BEZEL_TEST(xmod_interface_property_setter_itable_arc_2506,
 // Object field leaks on origin-main regardless of this fix — the pre-existing,
 // accepted record-field leak characteristic (#2500-T4 documents the same),
 // NOT a defect this test should fail on. This cell proves the discriminant
-// holds: no UAF/crash is introduced on the record path.
+// holds: no UAF/crash is introduced on the record path. The property is a
+// `string`: a record with an `Object` property holds a borrow, and §9.7 refuses
+// its conversion to an interface (#10886).
 // ===========================================================================
 BEZEL_TEST(xmod_interface_property_setter_itable_arc_2506,
            interface_record_box_direct_producer_no_uaf_control_9_7) {
     const std::string src =
         "module LocalVirt2506T5; "
         "public interface IHolder2506T5 "
-        "  property Val: Object get; set; end; "
+        "  property Val: string get; set; end; "
         "end IHolder2506T5; "
         "public record RImpl2506T5: IHolder2506T5 "
-        "  public property Val: Object := 1; "
+        "  public property Val: string := \"init\"; "
         "end RImpl2506T5; "
         "public class Program2506T5 "
         "  public static method Main(): int "
         "    var r := new RImpl2506T5(); "
         "    var iref: IHolder2506T5 := r; "
-        "    iref.Val := 99; "
-        "    iref.Val := 100; "
-        "    return 0; "
+        "    iref.Val := \"a\" + iref.Val; "
+        "    iref.Val := \"b\" + iref.Val; "
+        "    return iref.Val.Length; "
         "  end Main; "
         "end Program2506T5;";
     int r = compileRunAsan2506Local(src, /*leaks=*/false);
     if (r == -2) return;
-    BEZEL_EXPECT_EQ(r, 0);  // no UAF/crash (pre-existing record-field leak accepted)
+    BEZEL_EXPECT_EQ(r, 6);  // no UAF/crash (pre-existing record-field leak accepted)
 }
 
 // ===========================================================================

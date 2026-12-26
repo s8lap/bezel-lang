@@ -9324,7 +9324,7 @@ namespace {
 // carries NO user Record TypeDecl (it resolves to a Named TypeRef whose
 // `declaration` is null — TypeResolution_Names.cpp — or a value-builtin
 // TypeSymbol), so the TypeDecl-based record-field walk in
-// isBorrowBearingRecordImpl misses it on BOTH legs (the isValueBuiltin /
+// common::isBorrowBearingRecord misses it on BOTH legs (the isValueBuiltin /
 // null-declaration bail AND the user-Record recurse, which needs a user decl).
 // Recognizing it by name-head makes a record with a span field borrow-bearing
 // (§9.7 transitivity: "another borrow-bearing record … (transitivity)" applied
@@ -9379,444 +9379,123 @@ bool isBuiltinSpanTypeRef(const sema::TypeRef* rt) {
 }  // namespace
 
 bool MethodOwnership::isBorrowBearingRecord(const sema::TypeRef* rt) const {
-    std::unordered_set<const sema::TypeRef*> seen;
-    return isBorrowBearingRecordImpl(rt, seen, /*env=*/nullptr);
+    return common::isBorrowBearingRecord(rt, ctx_);
 }
 
-// §9.7's borrow-carrying-field kinds for one resolved field type (see header;
-// mirrors common::recordFieldTypeIsBorrowCarryingCommon, #1595 lockstep): a
-// class/interface reference field (nullable or not), an inline array whose
-// element is a reference type, or another borrow-bearing record
-// (transitivity). string / function / boxed and value-typed fields do not
-// make a record borrow-bearing.
-bool MethodOwnership::recordFieldIsBorrowCarrying(
-        const sema::TypeRef* ft,
-        std::unordered_set<const sema::TypeRef*>& seen,
-        const common::RecordSubstEnv* env) const {
-    if (!ft) return false;
-    // §9.7 transitivity / §4.14 / §4.15 (#2127): a builtin span VIEW field
-    // (Span / ReadOnlySpan / ArraySpan / ReadOnlyArraySpan) is a borrow of
-    // its backing Array / OwningBuffer but has no user Record TypeDecl, so
-    // neither the isValueBuiltin/null-declaration bail nor the user-Record
-    // recurse below fires for it — recognize it by name-head here so a
-    // record with a span field is classified borrow-bearing. // per §9.7
-    if (isBuiltinSpanTypeRef(ft)) return true;
-    switch (ft->kind) {
-        case sema::TypeRef::Kind::Named: {
-            if (!ft->declaration) {
-                // §9.7 / §30.1 (#2145): a bare type-parameter field of a
-                // generic record — resolve through the instantiation-site
-                // environment and classify the SUBSTITUTED type in its own
-                // environment. Unresolvable (no env / uninstantiated / a
-                // null-declaration builtin head) stays not-borrow-carrying:
-                // the declaration-site conservative reading, deferred to the
-                // §30.1 instantiation-site re-check.
-                const common::RecordSubstEnv::Entry sub =
-                    common::resolveRecordFieldSubst(ft, env);
-                if (sub.ty && sub.ty != ft)
-                    return recordFieldIsBorrowCarrying(sub.ty, seen, sub.env);
-                return false;  // generic param (uninstantiated)
-            }
-            // §2.5 / §2.6 / §6.1 / §28 (issue #434): value-type builtins
-            // are scalars/structs; they never carry a borrow. // per §28
-            if (ft->declaration->isValueBuiltin) return false;
-            if (ft->declaration->kind == ast::TypeDeclKind::Class ||
-                ft->declaration->kind == ast::TypeDeclKind::Interface)
-                return true;
-            if (ft->declaration->kind == ast::TypeDeclKind::Record)
-                return isBorrowBearingRecordImpl(ft, seen, env);  // transitive
-            // §9.7 transitivity (v0.226, #2159): "Its type is another borrow-
-            // bearing record, or a borrow-bearing choice (§35.4) (transitivity)."
-            // A CHOICE-kind field makes the record borrow-bearing iff that choice
-            // is borrow-bearing AT THIS instantiation — consult the single §35.4
-            // authority (common::classifyChoiceType), threading `env` so a
-            // generic choice field whose args are the record's parameters
-            // (`Holder<T>(K: Opt<T>)`) resolves through the record's
-            // substitution. The classifier self-guards the record↔choice mutual
-            // recursion its consultation opens. Mirrors
-            // common::recordFieldTypeIsBorrowCarryingCommon's Choice leg (#1595
-            // lockstep). (An OWNING choice cannot be a record field — §9.7/§15.3
-            // — so only the borrow-bearing verdict matters.) // per §9.7, §35.4
-            if (ft->declaration->kind == ast::TypeDeclKind::Choice) {
-                auto cls = common::classifyChoiceType(ft, ctx_, env);
-                return cls &&
-                       *cls == common::ChoiceClassification::BorrowBearing;
-            }
-            return false;  // enum
-        }
-        case sema::TypeRef::Kind::InlineArray: {
-            if (!ft->arrayElement || ft->arrayOwned) return false;
-            // §9.7: "an inline array whose element type is a reference type"
-            // — resolve a bare-parameter ELEMENT through the environment
-            // first (`[N]T` at `T := C` is an array of references). // #2145
-            const sema::TypeRef* el =
-                common::resolveRecordFieldSubst(ft->arrayElement, env).ty;
-            return isBorrowableType(el ? el : ft->arrayElement);
-        }
+// §9.7, the static-field bullet: does a value of type `t` hold a reference of
+// any kind, `string` and function values included, at any depth? A type
+// parameter that `env` does not bind is judged at the instantiation.
+bool MethodOwnership::typeHoldsReference(
+    const sema::TypeRef* t, const common::RecordSubstEnv* env,
+    std::unordered_set<const sema::TypeSymbol*>& path) const {
+    if (!t) return false;
+    const common::RecordSubstEnv::Entry sub =
+        common::resolveRecordFieldSubst(t, env);
+    if (sub.ty && sub.ty != t) return typeHoldsReference(sub.ty, sub.env, path);
+    switch (t->kind) {
         case sema::TypeRef::Kind::Primitive:
-            // string / Object / numeric: runtime-managed or value type;
-            // never a borrow source. (Object is boxed when holding a
-            // value; the §9.7 list excludes boxed value types.)
-            return false;
+            return t->primitive == sema::PrimitiveType::String ||
+                   t->primitive == sema::PrimitiveType::Object;
+        case sema::TypeRef::Kind::Function:
+            return true;
+        case sema::TypeRef::Kind::InlineArray:
+            return typeHoldsReference(t->arrayElement, env, path);
+        case sema::TypeRef::Kind::Named:
+            break;
         default:
-            return false;  // Unit, Function (runtime-managed), Error
+            return false;  // Unit, Error
     }
+    if (sema::isLendingReferenceType(t) ||
+        sema::isRuntimeManagedBuiltinReference(t))
+        return true;
+    if (const auto holds = sema::stdlibValueHolds(t)) {
+        if (*holds != sema::StdlibValueHolds::TypeArguments)
+            return *holds == sema::StdlibValueHolds::Borrow;
+        return std::any_of(t->genericArgs.begin(), t->genericArgs.end(),
+                           [&](const sema::TypeRef* arg) {
+                               return typeHoldsReference(arg, env, path);
+                           });
+    }
+    const sema::TypeSymbol* ts = t->declaration;
+    if (!ts || !path.insert(ts).second) return false;
+    common::RecordSubstEnv own;
+    common::seedRecordSubstEnv(*ts, *t, env, own);
+    const common::RecordSubstEnv* ownEnv = own.map.empty() ? nullptr : &own;
+    bool holds = false;
+    if (ts->kind == ast::TypeDeclKind::Record) {
+        sema::recordStorageMembers(
+            ts, ctx_, [&](const sema::RecordStorageMember& m) {
+                holds = typeHoldsReference(m.type, ownEnv, path);
+                return !holds;
+            });
+    } else if (ts->kind == ast::TypeDeclKind::Choice) {
+        for (const sema::ChoiceCaseSymbol* c : sema::choiceCasesOf(ts))
+            if (c->caseDecl)
+                for (const ast::Param& pf : c->caseDecl->payload)
+                    holds = holds || (pf.type && typeHoldsReference(
+                                                     ctx_.resolvedType(*pf.type),
+                                                     ownEnv, path));
+    }
+    path.erase(ts);
+    return holds;
 }
 
-// per §9.7, #1611: see header for the visited-set rationale.
-bool MethodOwnership::isBorrowBearingRecordImpl(
-        const sema::TypeRef* rt,
-        std::unordered_set<const sema::TypeRef*>& seen,
-        const common::RecordSubstEnv* env) const {
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
-        return false;
-    // fix #3145 (§2.8.3 rule 4, v0.252): symbol-side, exactly as its #1595
-    // lockstep partner common::isBorrowBearingRecordCommon. Both used to cast
-    // `->decl` and walk the AST, which is null for an import — so BOTH answered
-    // "not borrow-bearing" for every imported record and §9.7's reject never
-    // fired across a module boundary.
-    const sema::TypeSymbol* ts = rt->declaration;
-    if (ts->kind != ast::TypeDeclKind::Record) return false;
-    // #1611: a record TypeRef already being visited on this call chain
-    // (reached only through a self- or mutually-referential STATIC field,
-    // since an instance-field cycle is already rejected earlier by
-    // Resolver::recordValueContainsSelf) contributes no new information —
-    // stop here rather than recurse without bound. // per §9.7
-    if (!seen.insert(rt).second) return false;
-
-    // §9.7 / §30.1 (#2145): this instantiation's substitution environment for
-    // the field walk below (empty → declaration-site behaviour).
-    common::RecordSubstEnv myEnv;
-    common::seedRecordSubstEnv(*ts, *rt, env, myEnv);
-    const common::RecordSubstEnv* fieldEnv =
-        myEnv.map.empty() ? nullptr : &myEnv;
-
-    // §9.1 positional fields and §9.2 body fields in one walk. The `static`
-    // exclusion moved INTO sema::anyRecordStorageField and is unchanged in
-    // substance: §9.2 (v0.182) / #1611 — "Static members are ignored… The same
-    // static-member exemption applies wherever this membership rule is reused"
-    // — a static field is per-TYPE storage, not part of any instance's layout,
-    // so it neither qualifies nor disqualifies a record's borrow-bearing-ness
-    // (and, being legally self- or mutually-referential per the §9.2 `Origin`
-    // pattern, must not be walked as if it were instance storage). Positional
-    // fields carry no modifiers and are never static. // per §9.2, §9.7
-    const bool carrying = sema::anyRecordStorageField(
-        ts, ctx_, [&](const sema::Symbol*, const sema::TypeRef* ft) {
-            return ft && recordFieldIsBorrowCarrying(ft, seen, fieldEnv);
-        });
-    // PATH semantics, not visited-set memoization: un-mark on exit so a
-    // SIBLING field can re-classify the same field TypeRef under its OWN
-    // substitution env — one shared `NRec<X>` node reached through both
-    // `PairR<int>` and `PairR<Res>` frames must answer per-frame, or the
-    // benign-first walk vacuously classifies the borrow-carrying sibling
-    // (#2145 diamond). Termination is unaffected: a genuinely cyclic chain
-    // still repeats a TypeRef on the CURRENT path and is cut above. Mirrors
-    // common::isBorrowBearingRecordCommon exactly (#1595 lockstep).
-    // // per §9.7, #1611, #2145
-    seen.erase(rt);
-    return carrying;
-}
-
-// §9.7 (v0.180, #1540): see header for the null-source-form contract. Uses
-// the SAME borrow-carrying-field notion as isBorrowBearingRecordImpl — the
-// shared recordFieldIsBorrowCarrying helper (a class/interface reference
-// field, an inline array of reference elements, a span field, or a
-// transitively borrow-bearing record field), with the #2145 substitution env
-// so a generic record's substituted fields classify identically here and in
-// the classifier (a vacuous "no borrow-carrying field" verdict would bypass
-// the §9.7 field/collection-store rejection for `new Wrap<Res>(res)`) —
-// deliberately NOT fieldTypeIsBorrowCarrying, which also counts builtin heap
-// collections (Array<T>, …) by name and is scoped to checkRecordFromTemporary's
-// own (broader) construction-from-temporary rule. Using a mismatched predicate
-// here would let this recognizer demand a builtin-collection field be `null`
-// even when isBorrowBearingRecord (the gate every caller applies first) never
-// considered that field a borrow in the first place. (A span field stays
-// borrow-carrying here too: a span is never `null`, so a record with a span
-// argument is never null-source, #2127.) Only recognizes a direct
-// `new Rec(...)` construction (positional fields); a record value read back
-// from a local/parameter/field is never null-source here, matching the
-// reject-not-trust posture documented on the header.
-bool MethodOwnership::isNullSourceRecordExpr(const ast::Expr& e) const {
-    const auto* ne = dynamic_cast<const ast::NewExpr*>(&e);
-    if (!ne) return false;
-    const sema::TypeRef* rt =
-        ne->type ? ctx_.resolvedType(*ne->type) : ctx_.exprType(e);
-    if (!rt || rt->kind != sema::TypeRef::Kind::Named || !rt->declaration)
-        return false;
-    const sema::TypeSymbol* recTs = rt->declaration;
-    if (recTs->kind != ast::TypeDeclKind::Record) return false;
-    // fix #3141 (family F3 of umbrella #3152, §9.7 / §2.8.3 rule 4): the field
-    // walk is symbol-side. Reaching it through `->decl` returned "not
-    // null-source" for EVERY imported record, and #3145 had just made
-    // `isBorrowBearingRecord` answer correctly across the boundary — so the two
-    // together FALSE-REJECTED the §9.7 exemption the rule itself names.
-    // Measured on that base: a class field `h: Holder := new Holder(null, 7)`
-    // over `record Holder(r: Res?, tag: int)` compiled and ran when `Holder` was
-    // local, and was rejected with the §9.7 diagnostic when the byte-identical
-    // `Holder` was imported.
-    //
-    // fix #5590 (§9.7, v0.315): replaced isBorrowCarrying (which needed the
-    // env for generic record field substitution) with isRefType, which does
-    // not require env-threaded resolution. The env and seedRecordSubstEnv call
-    // are removed.
-    // fix #5590 (§9.7, v0.315): the null-source quantifier is over
-    // reference-typed fields, not borrow-carrying ones. isBorrowCarrying
-    // returns false for string / function types (they don't make a record
-    // borrow-bearing), but they ARE reference-typed per §9.7 and must also
-    // be null. Mirrors staticReadonlyFieldIsReferenceTyped
-    // (TypeResolution_Checks.cpp:15580). This lambda is non-recursive; the
-    // inline-array case checks the element type directly.
-    auto isRefType = [&](const sema::TypeRef* ft) -> bool {
-        if (!ft) return false;
-        switch (ft->kind) {
-            case sema::TypeRef::Kind::Primitive:
-                // Only string and Object are reference-typed primitives.
-                return ft->primitive == sema::PrimitiveType::String ||
-                       ft->primitive == sema::PrimitiveType::Object;
-            case sema::TypeRef::Kind::Function:
-                return true;  // runtime-managed, reference-typed
-            case sema::TypeRef::Kind::InlineArray: {
-                // An inline-array field is reference-typed when its element
-                // type is reference-typed (elements are heap references).
-                const sema::TypeRef* el = ft->arrayElement;
-                if (!el) return false;
-                if (el->kind == sema::TypeRef::Kind::Primitive)
-                    return el->primitive == sema::PrimitiveType::String ||
-                           el->primitive == sema::PrimitiveType::Object;
-                if (el->kind == sema::TypeRef::Kind::Function) return true;
-                if (el->kind == sema::TypeRef::Kind::Named) {
-                    if (!el->declaration) {
-                        return common::isHeapPointerReferenceBuiltin(el->headName()) ||
-                               el->headName() == "Channel" ||
-                               el->headName() == "Task" ||
-                               el->headName() == "CancellationTokenSource";
-                    }
-                    const auto k = el->declaration->kind;
-                    if (k == ast::TypeDeclKind::Class) return true;
-                    if (k == ast::TypeDeclKind::Interface) return true;
-                    return el->declaration->isValueBuiltin &&
-                           el->headName() == "CancellationToken";
-                }
-                return false;
-            }
-            case sema::TypeRef::Kind::Named: {
-                if (!ft->declaration) {
-                    // Builtin reference types: heap pointers, Channel, Task,
-                    // CancellationTokenSource.
-                    return common::isHeapPointerReferenceBuiltin(ft->headName()) ||
-                           ft->headName() == "Channel" ||
-                           ft->headName() == "Task" ||
-                           ft->headName() == "CancellationTokenSource";
-                }
-                // Class / interface are reference-typed; records / choices /
-                // enums are value-typed for §9.7's purpose.
-                const auto k = ft->declaration->kind;
-                if (k == ast::TypeDeclKind::Class) return true;
-                if (k == ast::TypeDeclKind::Interface) return true;
-                // CancellationToken is a value builtin but IS reference-typed
-                // at the field level per §9.7 (references nothing when null).
-                return ft->declaration->isValueBuiltin &&
-                       ft->headName() == "CancellationToken";
-            }
-            default:
-                return false;
-        }
-    };
-    const std::vector<const sema::Symbol*> fields =
-        sema::recordPositionalFieldSymbols(recTs);
-    // fix #11562 (§22.5 / §9.7, v0.377): the field a reference-typed
-    // component must be null at is the one the argument BINDS (§22.5), not
-    // the one at the argument's source position. The positional walk
-    // mis-read a named construction: `new R(B := 5, A := null)` paired the
-    // reference-typed field `A` with the argument `B := 5` and so denied
-    // the null-source form a null `A` establishes.
+// §9.7: see the header.
+bool MethodOwnership::isNullSourceExpr(const ast::Expr& e) const {
+    if (dynamic_cast<const ast::NullLiteralExpr*>(&e)) return true;
+    const sema::TypeRef* type = ctx_.exprType(e);
+    const std::vector<ast::CallArgument>* args = nullptr;
     CalleeFormals formals;
-    formals.posFields = fields;
-    for (std::size_t ai = 0; ai < ne->args.size(); ++ai) {
-        const std::size_t fi = boundParamIndex(ne->args, ai, formals);
-        if (fi >= fields.size()) continue;  // binds no field (§22.5 error)
-        const sema::TypeRef* ft = sema::storageComponentType(fields[fi], ctx_);
-        if (!ft) continue;
-        if (!isRefType(ft)) continue;
-        const ast::Expr* arg = ne->args[ai].value.get();
+    if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
+        if (const auto* c = dynamic_cast<const sema::ChoiceCaseSymbol*>(
+                ctx_.exprSymbol(*ma)))
+            return c->caseDecl && c->caseDecl->payload.empty();
+        return ma->member == "None" && type &&
+               sema::namedTypeSimpleName(type) == "CancellationToken" &&
+               sema::stdlibValueHolds(type).has_value();
+    }
+    if (const auto* ne = dynamic_cast<const ast::NewExpr*>(&e)) {
+        if (ne->type) type = ctx_.resolvedType(*ne->type);
+        if (!type || !type->declaration ||
+            type->declaration->kind != ast::TypeDeclKind::Record)
+            return false;
+        args = &ne->args;
+        formals = resolveCtorParams(*ne, ctx_);
+        if (!formals.valid())
+            formals.posFields =
+                sema::recordPositionalFieldSymbols(type->declaration);
+    } else if (const auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
+        const auto* c = ce->callee ? dynamic_cast<const sema::ChoiceCaseSymbol*>(
+                                         ctx_.exprSymbol(*ce->callee))
+                                   : nullptr;
+        if (!c || !c->caseDecl) return false;
+        args = &ce->args;
+        formals.declParams = &c->caseDecl->payload;
+    } else {
+        return false;
+    }
+    common::RecordSubstEnv env;
+    if (type && type->declaration)
+        common::seedRecordSubstEnv(*type->declaration, *type, nullptr, env);
+    for (std::size_t i = 0; i < args->size(); ++i) {
+        const ast::Expr* arg = (*args)[i].value.get();
         if (!arg) return false;
         if (dynamic_cast<const ast::NullLiteralExpr*>(arg)) continue;
-        // Nested borrow-bearing record argument (transitivity, §9.7): the
-        // outer construction is null-source only if this one is too.
-        if (!isNullSourceRecordExpr(*arg)) return false;
-    }
-    return true;
-}
-
-// §35.4 / §9.7 (v0.226, #2209): null-source-form recognizer for a
-// borrow-bearing choice — parallel to isNullSourceRecordExpr (the #1540 pair
-// the field/collection/initializer reject paths consult for records). Recognizes
-// two static shapes:
-//
-//   (a) A PAYLOAD-FREE case reference — a `MemberAccessExpr` whose resolved
-//       symbol is a ChoiceCaseSymbol with `caseDecl->payload.empty()`. The
-//       canonical pattern is `Opt.None`, `Box.Empty`, `CancellationToken.None`
-//       (the stdlib's sentinel-value shape, which #1540's record rule already
-//       exempts via isNullSourceRecordExpr for records that happen to wrap it).
-//
-//   (b) A CASE CONSTRUCTION (`Choice.Case(arg0, arg1, …)`) whose callee resolves
-//       to a ChoiceCaseSymbol and whose every BORROW-CARRYING payload field is
-//       bound to a literal `null` (recursing into a nested null-source
-//       record/choice argument). A borrow-typed payload that is not literal-null
-//       — including a `local` of borrow-typed value, a record constructor, or
-//       any other non-`null` expression — fails this check. Choice payload
-//       args are positional here, exactly as record construction args are
-//       (the §35.3 construction path always passes them positionally),
-//       matching isNullSourceRecordExpr's positional-field indexing.
-//
-// Anything else — an IdentifierExpr reading a local of borrow-bearing choice
-// type, an IndexExpr, a MemberAccessExpr whose access path is not a payload-
-// free case, a non-construction CallExpr whose callee is not a choice case, a
-// `null` literal of bare choice type that does not name a case at all — is
-// treated as NOT null-source, matching the reject-not-trust posture that
-// #1540 applies to every other record read site: a value read back from a
-// place is never provably null at the static level here, even if it happens to
-// hold one at run time. The doc-style of nested borrow-bearing record/choice
-// arguments (transitivity, §9.7) keeps the check consistent with
-// isNullSourceRecordExpr, which recurses through `new Rec(null, new Inner(null))`
-// — the choice leg below extends the same shape to `Choice.Borrowed(new
-// Inner(null))` / `ChoiceWrapper.Borrowed(Choice.Borrowed(null))`.
-// // per §35.4, §9.7 (v0.226, #2209)
-bool MethodOwnership::isNullSourceChoiceExpr(const ast::Expr& e) const {
-    // (a) Payload-free case reference: `Opt.None` — a static, payload-free
-    // case accessor resolved as a MemberAccessExpr.
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
-        if (sema::Symbol* sym = ctx_.exprSymbol(*ma)) {
-            if (auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(sym)) {
-                if (cc->caseDecl && cc->caseDecl->payload.empty())
-                    return true;
-                // (c) A MemberAccessExpr naming a PAYLOAD case without a
-                // trailing call — `Opt.Some` taken as a value — is not
-                // well-formed (the payload fields have no values to bind);
-                // sema rejects it elsewhere. The bare read produced by some
-                // error path is rejected here for symmetry with the record
-                // path's "not-construction" rejection below.
-                return false;
-            }
-        }
-    }
-    // (b) Case construction: `Choice.Case(arg0, arg1, …)`. Recognised by the
-    // callee resolving to a ChoiceCaseSymbol, whose `caseDecl->payload` lists
-    // the case's payload fields, indexed by the corresponding CallArgument.
-    const auto* ce = dynamic_cast<const ast::CallExpr*>(&e);
-    if (!ce || !ce->callee) return false;
-    sema::Symbol* sym = ctx_.exprSymbol(*ce->callee);
-    if (!sym) return false;
-    auto* cc = dynamic_cast<sema::ChoiceCaseSymbol*>(sym);
-    if (!cc || !cc->caseDecl) return false;
-    // §35.4 / §9.7 / §30.1 (#2183): the per-instantiation substitution env
-    // for this choice's payload field walk is no longer needed here:
-    // fix #5590 replaced recordFieldIsBorrowCarrying with the reference-typed
-    // predicate, which does not require env-threaded resolution of generic
-    // parameters. (The old env and seedRecordSubstEnv call are removed.)
-    //
-    // fix #3144 (family F9 of #3152): the choice's SYMBOL. This read was
-    // `dynamic_cast<const ast::TypeDecl*>(chTs->decl)`, null for every
-    // imported choice, so the env stayed EMPTY and an imported generic
-    // choice's bare-parameter payloads were classified at the declaration
-    // template instead of at the instantiation. It is the SECOND AST-gated
-    // read in this function — the audit's F9 table lists only the `caseDecl`
-    // one, which the case-list channel fixes on its own (reported on #3168).
-    // fix #5590 (§9.7, v0.315): same fix as isNullSourceRecordExpr — the
-    // null-source quantifier is over reference-typed payloads, not borrow-
-    // carrying ones. Mirrors the isRefType lambda in isNullSourceRecordExpr.
-    auto isRefType = [&](const ast::Param& pf) -> bool {
-        if (!pf.type) return false;
-        const sema::TypeRef* rt = ctx_.resolvedType(*pf.type);
-        if (!rt) return false;
-        switch (rt->kind) {
-            case sema::TypeRef::Kind::Primitive:
-                return rt->primitive == sema::PrimitiveType::String ||
-                       rt->primitive == sema::PrimitiveType::Object;
-            case sema::TypeRef::Kind::Function:
-                return true;
-            case sema::TypeRef::Kind::InlineArray:
-                if (!rt->arrayElement) return false;
-                // Recurse on the element type: check if element is ref-typed.
-                {
-                    const sema::TypeRef* el = rt->arrayElement;
-                    if (el->kind == sema::TypeRef::Kind::Primitive)
-                        return el->primitive == sema::PrimitiveType::String ||
-                               el->primitive == sema::PrimitiveType::Object;
-                    if (el->kind == sema::TypeRef::Kind::Function) return true;
-                    if (el->kind == sema::TypeRef::Kind::Named) {
-                        if (!el->declaration) {
-                            return common::isHeapPointerReferenceBuiltin(
-                                       el->headName()) ||
-                                   el->headName() == "Channel" ||
-                                   el->headName() == "Task" ||
-                                   el->headName() == "CancellationTokenSource";
-                        }
-                        const auto k = el->declaration->kind;
-                        if (k == ast::TypeDeclKind::Class) return true;
-                        if (k == ast::TypeDeclKind::Interface) return true;
-                        return el->declaration->isValueBuiltin &&
-                               el->headName() == "CancellationToken";
-                    }
-                    return false;
-                }
-            case sema::TypeRef::Kind::Named: {
-                if (!rt->declaration) {
-                    return common::isHeapPointerReferenceBuiltin(rt->headName()) ||
-                           rt->headName() == "Channel" ||
-                           rt->headName() == "Task" ||
-                           rt->headName() == "CancellationTokenSource";
-                }
-                const auto k = rt->declaration->kind;
-                if (k == ast::TypeDeclKind::Class) return true;
-                if (k == ast::TypeDeclKind::Interface) return true;
-                return rt->declaration->isValueBuiltin &&
-                       rt->headName() == "CancellationToken";
-            }
-            default:
-                return false;
-        }
-    };
-    const auto& fields = cc->caseDecl->payload;
-    // §22.5 / #2268 (v0.236): build a payloadArg[] lookup keyed on the case's
-    // payload declaration order, mirroring the record codegen path
-    // (#540, LlvmBackend_Exprs2.cpp:5316-5348). fix #11562 (§22.5, v0.377):
-    // the slot an argument binds is the one it NAMES — read through the SAME
-    // §22.5 binding the record arm reads (`boundParamIndex`), so the two
-    // cannot disagree about what an argument binds. The hand-rolled walk this
-    // replaces STOPPED at the first positional argument of a mixed call
-    // ("mixed positional+named: sema rejects" — but §22.5 admits positional
-    // arguments BEFORE named ones), so a construction binding its first
-    // payload positionally and the rest by name bound NO payload at all and
-    // the borrow-carrying one went unchecked.
-    std::vector<const ast::CallArgument*> payloadArg(fields.size(), nullptr);
-    {
-        CalleeFormals formals;
-        formals.declParams = &fields;
-        for (std::size_t ai = 0; ai < ce->args.size(); ++ai) {
-            const std::size_t fi = boundParamIndex(ce->args, ai, formals);
-            if (fi >= fields.size()) continue;  // binds no slot (§22.5 error)
-            payloadArg[fi] = &ce->args[ai];
-        }
-    }
-    for (std::size_t fi = 0; fi < fields.size(); ++fi) {
-        const ast::Param& f = fields[fi];
-        if (!isRefType(f)) continue;
-        const ast::CallArgument* a = payloadArg[fi];
-        if (!a || !a->value) return false;
-        const ast::Expr* arg = a->value.get();
-        // Direct `null` literal borrow — the simple, no-dynamic-knowledge
-        // null-source admission. The literal form is the only admissible
-        // source of `null` here: a `null`-typed local of borrow-bearing
-        // record/choice type is the same; nested borrow-bearing record/choice
-        // constructors are accepted iff they themselves are null-source.
-        if (dynamic_cast<const ast::NullLiteralExpr*>(arg)) continue;
-        // Nested borrow-bearing RECORD argument (transitivity, §9.7): the
-        // outer construction is null-source only if this one is too. The
-        // choice-call analog is checked below.
-        if (isNullSourceRecordExpr(*arg)) continue;
-        if (isNullSourceChoiceExpr(*arg)) continue;
-        return false;
+        const std::size_t at = boundParamIndex(*args, i, formals);
+        const sema::TypeRef* ft = nullptr;
+        if (!formals.posFields.empty())
+            ft = at < formals.posFields.size()
+                     ? sema::storageComponentType(formals.posFields[at], ctx_)
+                     : nullptr;
+        else if (const ast::Type* dt = formals.declType(at))
+            ft = ctx_.resolvedType(*dt);
+        else
+            ft = formals.resolvedType(at);
+        if (!ft) ft = ctx_.exprType(*arg);
+        std::unordered_set<const sema::TypeSymbol*> path;
+        if (typeHoldsReference(ft, env.map.empty() ? nullptr : &env, path) &&
+            !isNullSourceExpr(*arg))
+            return false;
     }
     return true;
 }
@@ -9995,7 +9674,7 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
         // wrong: `new Holder(p.AsSpan(), s.Count)` with `s` escape-bound would
         // spuriously reject though only an int is stored in the int field. Pair
         // each arg with decl->positionalFields and skip the non-borrow-carrying
-        // positions, exactly as isNullSourceRecordExpr (~2780) already does for
+        // positions, exactly as isNullSourceExpr (~2780) already does for
         // the null-source ACCEPT recognizer. A builtin span view (typeIsSpan —
         // no user Record decl, no positional fields) keeps the conservative
         // every-arg check: we have no field info to gate on. // per §9.7
@@ -10017,8 +9696,7 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
                                            recordEnv);
                 fieldEnv = recordEnv.map.empty() ? nullptr : &recordEnv;
                 isBorrowCarryingField = [&](const sema::TypeRef* ft) -> bool {
-                    std::unordered_set<const sema::TypeRef*> seen;
-                    return recordFieldIsBorrowCarrying(ft, seen, fieldEnv);
+                    return common::recordFieldIsBorrowCarrying(ft, ctx_, fieldEnv);
                 };
             }
         }
@@ -11151,30 +10829,8 @@ bool MethodOwnership::receiverCarriesBorrowForSink(
     sema::TypeRef self;
     self.kind = sema::TypeRef::Kind::Named;
     self.declaration = rt;
-    if (rt->kind == ast::TypeDeclKind::Record) {
-        if (isBorrowBearingRecordOrSpan(&self)) return true;
-        // §9.7: "Reference-typed fields in records are always borrows", and a
-        // body record's components are its auto-properties (§9.2; §9.1 calls
-        // the positional ones auto-properties too, in §23.1's sense). The
-        // shared classifier walks fields only (sema::anyRecordStorageField's
-        // recorded scope), so #6630's own record repro — `public readonly
-        // property W: Widget;` — reads as borrow-free there. This leg reads
-        // every instance storage member, auto-properties included, with the
-        // same field-level predicate. The classifier's gap is #6708.
-        bool carries = false;
-        std::unordered_set<const sema::TypeRef*> seen;
-        seen.insert(&self);
-        sema::recordStorageMembers(
-            rt, ctx_, [&](const sema::RecordStorageMember& rsm) {
-                if (rsm.type && recordFieldIsBorrowCarrying(rsm.type, seen,
-                                                            nullptr)) {
-                    carries = true;
-                    return false;  // stop
-                }
-                return true;
-            });
-        return carries;
-    }
+    if (rt->kind == ast::TypeDeclKind::Record)
+        return isBorrowBearingRecordOrSpan(&self);
     if (rt->kind == ast::TypeDeclKind::Choice)
         return choiceIsMoveOnly(rt) || isBorrowBearingChoice(&self);
     return false;  // enum: carries no borrow
@@ -11540,10 +11196,7 @@ bool MethodOwnership::scopedCaptureTypeHoldsBorrowImpl(
 bool MethodOwnership::scopedCaptureTypeHoldsBorrow(
     const sema::TypeRef* t) const {
     if (!t) return true;
-    {
-        std::unordered_set<const sema::TypeRef*> seen;
-        if (recordFieldIsBorrowCarrying(t, seen, nullptr)) return true;
-    }
+    if (common::recordFieldIsBorrowCarrying(t, ctx_, nullptr)) return true;
     if (recordInstantiationCarriesBorrow(t)) return true;
     std::unordered_set<const sema::TypeRef*> path;
     return scopedCaptureTypeHoldsBorrowImpl(t, path, nullptr, 0);
@@ -12072,32 +11725,13 @@ bool MethodOwnership::checkReceiverCaptureAtSink(const ast::Expr& e,
     return false;  // recorded, decided at the instantiation sites
 }
 
-// The receiverCarriesBorrowForSink record walk, read under the
-// instantiation's substitution: §9.7's field kinds over every instance storage
-// member, auto-properties included (#6708), each bare-parameter component
-// resolved to its type argument (#2145's RecordSubstEnv).
+// The receiverCarriesBorrowForSink record question at one instantiation.
 bool MethodOwnership::recordInstantiationCarriesBorrow(
     const sema::TypeRef* inst) const {
-    if (!inst || inst->kind != sema::TypeRef::Kind::Named ||
-        !inst->declaration ||
-        inst->declaration->kind != ast::TypeDeclKind::Record)
-        return false;
-    if (isBorrowBearingRecordOrSpan(inst)) return true;
-    common::RecordSubstEnv env;
-    common::seedRecordSubstEnv(*inst->declaration, *inst, nullptr, env);
-    const common::RecordSubstEnv* envp = env.map.empty() ? nullptr : &env;
-    bool carries = false;
-    std::unordered_set<const sema::TypeRef*> seen;
-    seen.insert(inst);
-    sema::recordStorageMembers(
-        inst->declaration, ctx_, [&](const sema::RecordStorageMember& rsm) {
-            if (rsm.type && recordFieldIsBorrowCarrying(rsm.type, seen, envp)) {
-                carries = true;
-                return false;  // stop
-            }
-            return true;
-        });
-    return carries;
+    return inst && inst->kind == sema::TypeRef::Kind::Named &&
+           inst->declaration &&
+           inst->declaration->kind == ast::TypeDeclKind::Record &&
+           isBorrowBearingRecordOrSpan(inst);
 }
 
 namespace {
@@ -12225,8 +11859,7 @@ void MethodOwnership::checkGenericReceiverCaptureInstantiations(
             // type argument, and the structural reason".
             std::string offending;
             for (std::size_t i = 0; i < args.size(); ++i) {
-                std::unordered_set<const sema::TypeRef*> seenArg;
-                if (!recordFieldIsBorrowCarrying(args[i], seenArg, nullptr))
+                if (!common::recordFieldIsBorrowCarrying(args[i], ctx_, nullptr))
                     continue;
                 std::string pn =
                     i < rec->genericParams.size() && rec->genericParams[i]
@@ -14375,9 +14008,7 @@ static bool typeCarriesNoBorrow(const sema::TypeRef* t,
         if (!seen.insert(t).second) return true;  // cycle adds nothing new
         // Walk EVERY non-static instance storage member, auto-properties
         // included (§9.2: a body record's storage IS its auto-properties; §9.1:
-        // a positional component is an auto-property). `anyRecordStorageField`
-        // skips them by contract, so it would call a record with a class-typed
-        // auto-property "no borrow". An unresolvable member type is null and
+        // a positional component is an auto-property). An unresolvable member type is null and
         // `typeCarriesNoBorrow(null)` is false, so it fails closed.
         bool carrying = false;
         sema::recordStorageMembers(
@@ -19297,11 +18928,8 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
         // holds-borrows side.
         if (holdsBorrows) {
             const bool nullSource =
-                isBorrowBearingChoice(vt)
-                    ? isNullSourceChoiceExpr(*v)
-                    : (isBorrowBearingRecord(vt)
-                           ? isNullSourceRecordExpr(*v)
-                           : false);  // a builtin span has no null-source form
+                (isBorrowBearingChoice(vt) || isBorrowBearingRecord(vt)) &&
+                isNullSourceExpr(*v);  // a span has no null-source form
             if (nullSource) continue;
         }
 
@@ -19589,8 +19217,8 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // escaped the check: the field's runtime value would carry the borrow,
     // outliving `local` after auto-drop — the same shape §9.7 rejects for
     // records, just on the choice axis. The CHOICE branch uses the new
-    // `isNullSourceChoiceExpr` (#2209) for the same reason the record branch
-    // uses `isNullSourceRecordExpr`: an `Opt.None` / `Choice.Empty` / explicit
+    // `isNullSourceExpr` (#2209) for the same reason the record branch
+    // uses `isNullSourceExpr`: an `Opt.None` / `Choice.Empty` / explicit
     // `Borrowed(null)` payload admits the storage. Two distinct diagnostics
     // so the message names the carrier kind.
     //
@@ -19616,7 +19244,7 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // No null-source exemption applies on the span leg: §9.7's exception is
     // "every borrow component `null`", and a span's backing-store field is
     // non-nullable (stdlib §4.14/§4.15) — there is no null-source span. (The
-    // recognizer agrees: isNullSourceRecordExpr requires a `new Rec(...)` of
+    // recognizer agrees: isNullSourceExpr requires a `new Rec(...)` of
     // a user Record TypeDecl, which a builtin span never has.) A separate
     // diagnostic names the span and its backing store so the remedy is the
     // concrete one, matching the span/record split the §9.7 return-escape
@@ -19679,7 +19307,7 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // free. The null-source DECLARATION form (`_s: IReadOnlySpan<int>?`) is
     // admitted by §9.7 — only the STORE of a parameter whose runtime value
     // carries a borrow is rejected, exactly as the existing record / span /
-    // choice legs do (`isNullSourceRecordExpr` / `isNullSourceChoiceExpr`).
+    // choice legs do (`isNullSourceExpr`).
     // An `IReadOnlySpan<TElement>?` RHS whose value carries a non-null span
     // is also rejected here — the existing record leg's null-source skip
     // requires a user `new Rec(...)` of a user Record TypeDecl, which an
@@ -19724,8 +19352,7 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
                     "`AsSpan()` at the use site)"));
             return true;
         }
-        if ((rhsIsRecord && !isNullSourceRecordExpr(*as.value)) ||
-            (rhsIsChoice && !isNullSourceChoiceExpr(*as.value))) {
+        if ((rhsIsRecord || rhsIsChoice) && !isNullSourceExpr(*as.value)) {
             report(
                 Severity::Error, as.span.begin,
                 rhsIsChoice
@@ -19760,7 +19387,7 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
         // record leg's null-source skip: the only null-source shape an
         // `IReadOnlySpan<TElement>` RHS admits is a bare `null` literal
         // (an interface has no constructor, so the record leg's
-        // `isNullSourceRecordExpr` predicate — which requires a user
+        // `isNullSourceExpr` predicate — which requires a user
         // `new Rec(...)` of a user Record TypeDecl — never applies). A
         // non-null interface-typed RHS — including a parameter, a value
         // derived from a parameter, or a span-typed RHS already covered by
@@ -21342,7 +20969,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
         // use — names the four builtin span types by head, closing this
         // hole. No null-source exemption applies on the span leg: a span's
         // backing-store field is non-nullable per §4.14/§4.15, and
-        // `isNullSourceRecordExpr` requires a user Record decl a span never
+        // `isNullSourceExpr` requires a user Record decl a span never
         // has. The diagnostic names the collection-store bullet and the
         // span's backing store so the remedy is the concrete one.
         // // per §9.7, §4.14, §4.15, §28.11
@@ -21374,8 +21001,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
                     "use site)");
                 continue;
             }
-            if ((argIsRecord && !isNullSourceRecordExpr(*a.value)) ||
-                (argIsChoice && !isNullSourceChoiceExpr(*a.value))) {
+            if ((argIsRecord || argIsChoice) && !isNullSourceExpr(*a.value)) {
                 const std::string recvName =
                     recvRoot ? std::string(recvRoot->name) : std::string("it");
                 report(
@@ -28353,6 +27979,29 @@ void MethodOwnership::checkGetterFreshOwnedReturn(
     }
 }
 
+void MethodOwnership::checkCapturedPrimaryParams(const ast::TypeDecl& td) {
+    const sema::TypeSymbol* type = typeSymbolOf(&td, ctx_);
+    if (!type) return;
+    for (const sema::Symbol* member : type->members) {
+        const auto* field = dynamic_cast<const sema::FieldSymbol*>(member);
+        if (!field || !field->posParam || !field->posParamBodyRef ||
+            !field->posParam->modifier.empty() || !field->posParam->type)
+            continue;
+        const sema::TypeRef* t = ctx_.resolvedType(*field->posParam->type);
+        const bool isChoice = isBorrowBearingChoice(t);
+        if (!isChoice && !isBorrowBearingRecordOrSpan(t)) continue;
+        report(Severity::Error, field->declLoc,
+               std::string("primary-constructor parameter `") +
+                   std::string(field->name) +
+                   "` is read in a member body, which stores it in a field, and "
+                   "a borrow-bearing " +
+                   (isChoice ? "choice" : "record") +
+                   " may not be stored in an instance field of a class (§9.7, "
+                   "§22.10; store the borrow's source instead, and re-derive the "
+                   "value where it is used)");
+    }
+}
+
 // #1484 / §28.6: a field initializer that stores a fresh owned value into a
 // non-`owned` field. See the header. Mirrors handleAssignment's
 // targetIsNonOwnedField branch exactly: an `owned` field is the §28.5 storage
@@ -28557,8 +28206,8 @@ void MethodOwnership::checkFieldInitializer(const ast::FieldDecl& fd,
                 "the use site)");
             return;
         }
-        if ((initIsRecord && !isNullSourceRecordExpr(*fd.initializer)) ||
-            (initIsChoice && !isNullSourceChoiceExpr(*fd.initializer))) {
+        if ((initIsRecord || initIsChoice) &&
+            !isNullSourceExpr(*fd.initializer)) {
             report(
                 Severity::Error, fd.initializer->span.begin,
                 std::string(initIsChoice
@@ -29724,73 +29373,45 @@ void MethodOwnership::scanGetterReturns(
     }
 }
 
-// #1066 / §9.7 (v0.153): a borrow-carrying field type. Used ONLY by
-// checkRecordFromTemporary (isBorrowBearingRecord keeps its own predicate, so
-// the #360 return-escape behaviour is unchanged). Unlike that predicate, this
-// one also recognizes the BUILTIN heap reference types (Array<T>,
-// Dictionary<K,V>, … — which carry no user TypeDecl, so declaration is null) as
-// borrow-carrying; the §9.7 repro `record Bag(Items: Array<int>)` is exactly
-// such a field.
-bool MethodOwnership::fieldTypeIsBorrowCarrying(const sema::TypeRef* ft) const {
-    if (!ft) return false;
-    switch (ft->kind) {
-        case sema::TypeRef::Kind::Named: {
-            if (ft->declaration) {
-                if (ft->declaration->isValueBuiltin) return false;
-                if (ft->declaration->kind == ast::TypeDeclKind::Class ||
-                    ft->declaration->kind == ast::TypeDeclKind::Interface)
-                    return true;
-                if (ft->declaration->kind == ast::TypeDeclKind::Record)
-                    return isBorrowBearingRecord(ft);  // transitive
-                return false;  // enum
-            }
-            // Builtin generic with no user TypeDecl: a heap reference collection
-            // carries a borrow. The value-type builtins (DateTime / TimeSpan /
-            // Guid / CancellationToken) and `string` are not heap collections and
-            // are excluded by name.
-            //
-            // fix #11530 (§9.7 / §28.3 / §15.4 / §2.8.3 rule 4, v0.377): the
-            // name is read from WHICHEVER shape carries it. An IMPORTED field's
-            // type is reconstructed from the dependency's metadata (§2.5), and
-            // a reconstructed TypeRef has NO `astNode` — the loader carries the
-            // type's name in `importedName` instead (ModuleLoader.cpp's
-            // `Loader::convert` / `bindNamed`). The `astNode`-only read below
-            // therefore answered "not borrow-carrying" for EVERY imported
-            // field of a builtin collection type, so §9.7's "a borrow-bearing
-            // record may not be constructed from a temporary bound to one of
-            // its borrow-carrying fields" never fired across the module
-            // boundary: `new ImportedBag([10, 20, 30])` compiled (and the
-            // literal was then LOST — the record's field kept its §7.9
-            // default), where the one-module twin is REFUSED.
-            //
-            // §2.8.3 rule 4 makes the cross-module half binding: "the program
-            // types the same way whichever artifact declared the type".
-            //
-            // The name is read through `sema::namedTypeSimpleName` — the ONE
-            // reader of a Named TypeRef's simple name (declaration name /
-            // imported name / alias-resolved head / syntactic head), so this
-            // predicate asks the same question of a local and an imported
-            // field type. The collection-name SET is unchanged: §9.7's
-            // borrow-carrying field kinds are a closed list, and the fix
-            // restores the imported half of the SAME list rather than
-            // introducing a second one.
-            const std::string_view h = sema::namedTypeSimpleName(ft);
-            if (h == "Array" || h == "OwningArray" || h == "Dictionary" ||
-                h == "OwningDictionary" || h == "List" || h == "LinkedList" ||
-                h == "OwningLinkedList" || h == "Set" || h == "OwningSet" ||
-                h == "Stack" || h == "OwningStack" || h == "Queue" ||
-                h == "OwningQueue" || h == "OwningBuffer")
-                return true;
-            return false;
-        }
-        case sema::TypeRef::Kind::InlineArray:
-            return ft->arrayElement && !ft->arrayOwned &&
-                   isBorrowableType(ft->arrayElement);
-        case sema::TypeRef::Kind::Primitive:
-            return false;  // string / Object / numeric — not a borrow source
-        default:
-            return false;  // Unit, Function, enum, Error
-    }
+// §9.7: does a construction bind an unbound temporary to a borrow-carrying field
+// or payload slot of type `slot`? `arg` is judged arm by arm (K7.2). An arm in
+// the null-source form binds none, nor does a value boxed at an `Object` or
+// interface slot: a box has no owner (K1.6).
+bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
+                                             const ast::Expr& arg) {
+    if (!slot) return false;
+    const auto isObject = [](const sema::TypeRef* t) {
+        return t->kind == sema::TypeRef::Kind::Primitive &&
+               t->primitive == sema::PrimitiveType::Object;
+    };
+    const bool reference =
+        isObject(slot) || sema::isLendingReferenceType(slot);
+    const bool carries =
+        slot->kind == sema::TypeRef::Kind::InlineArray
+            ? slot->arrayElement && !slot->arrayOwned &&
+                  isBorrowableType(slot->arrayElement)
+            : reference || isBorrowBearingRecord(slot);
+    if (!carries) return false;
+    bool temporary = false;
+    forEachValueArm(*peelTopCastBang(&arg), [&](const ast::Expr& arm) {
+        const ast::Expr* value = peelTopCastBang(&arm);
+        // What a static method lends is a temporary only where an argument is.
+        const auto* call = dynamic_cast<const ast::CallExpr*>(value);
+        if (call && forEachLentArgument(*call, [&](const ast::Expr& lent) {
+                temporary |=
+                    dynamic_cast<const ast::CollectionLiteralExpr*>(&lent) ||
+                    bindsTemporaryToBorrow(ctx_.exprType(lent), lent);
+            }))
+            return;
+        const sema::TypeRef* own = ctx_.exprType(*value);
+        const bool boxed =
+            reference && own && own->kind != sema::TypeRef::Kind::Error &&
+            !dynamic_cast<const ast::CollectionLiteralExpr*>(value) &&
+            !isObject(own) && !sema::isLendingReferenceType(own);
+        temporary |=
+            !boxed && exprIsTemporary(*value) && !isNullSourceExpr(*value);
+    });
+    return temporary;
 }
 
 // #1066 / §9.7 (v0.153): a temporary (non-place) expression. See header.
@@ -29844,12 +29465,7 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
     if (isBorrowBearingRecordOrSpan(rt) && !isBorrowBearingRecord(rt)) {
         for (const ast::CallArgument& a : ne.args) {
             const ast::Expr* arg = a.value.get();
-            if (!arg || !exprIsTemporary(*arg)) continue;
-            // §9.7 null-source form — inapplicable to a span (both backing
-            // fields are non-nullable, stdlib §4.14/§4.15), but skipped for
-            // the same reason the record leg skips it: a `null` argument
-            // stores no borrow, so it is never a dangling one.
-            if (dynamic_cast<const ast::NullLiteralExpr*>(arg)) continue;
+            if (!arg) continue;
             // A collection literal is §9.7's own named temporary ("a
             // collection or array literal"). It is recognized structurally as
             // well as by type because §15.4 gives a literal no standalone
@@ -29858,7 +29474,7 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
             const bool literalSource =
                 dynamic_cast<const ast::CollectionLiteralExpr*>(arg) != nullptr;
             if (!literalSource &&
-                !fieldTypeIsBorrowCarrying(ctx_.exprType(*arg)))
+                !bindsTemporaryToBorrow(ctx_.exprType(*arg), *arg))
                 continue;
             report(
                 Severity::Error, ne.span.begin,
@@ -29934,12 +29550,8 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
         if (!instSubst.empty())
             ft = sema::substituteGenericArgs(
                 const_cast<sema::TypeRef*>(ft), {ctx_, instSubst});
-        if (!fieldTypeIsBorrowCarrying(ft)) continue;
         const ast::Expr* arg = ne.args[ai].value.get();
-        if (!arg || !exprIsTemporary(*arg)) continue;
-        // §9.7 null-source form: a `null` argument stores no borrow (the field
-        // is null), so it is not a dangling borrow and is explicitly permitted.
-        if (dynamic_cast<const ast::NullLiteralExpr*>(arg)) continue;
+        if (!arg || !bindsTemporaryToBorrow(ft, *arg)) continue;
         report(
             Severity::Error, ne.span.begin,
             std::string("a borrow-bearing record may not be constructed from a "
@@ -29967,7 +29579,7 @@ void MethodOwnership::checkRecordFromTemporary(const ast::NewExpr& ne) {
 // is impossible here; a null field symbol means the source's record type
 // did not resolve, which is a no-op for this check).
 //
-// Predicate: reuses `fieldTypeIsBorrowCarrying` from
+// Predicate: reuses `bindsTemporaryToBorrow` from
 // `checkRecordFromTemporary` for the borrow-classification logic
 // (LANE_RULES §6 — "the fastest way to comply is to reuse what already
 // classifies the predicate"). EXCEPT that the inline-array arm is
@@ -30024,13 +29636,7 @@ void MethodOwnership::checkRecordWithFromTemporary(const ast::WithExpr& we) {
         // is over-eager on this shape but is left alone here (different
         // file fence, different lane).
         if (ft->kind == sema::TypeRef::Kind::InlineArray) continue;
-        if (!fieldTypeIsBorrowCarrying(ft)) continue;
-        if (!exprIsTemporary(*ia.value)) continue;
-        // §9.7 null-source form: a `null` argument stores no borrow (the
-        // field is null), so it is not a dangling borrow and is
-        // explicitly permitted — mirrors the positional arm's null-
-        // literal carve-out at line 12677 above.
-        if (dynamic_cast<const ast::NullLiteralExpr*>(ia.value.get())) continue;
+        if (!bindsTemporaryToBorrow(ft, *ia.value)) continue;
         report(
             Severity::Error, we.span.begin,
             std::string("a borrow-bearing record may not be constructed from a "
@@ -30098,12 +29704,8 @@ void MethodOwnership::checkChoiceCaseFromTemporary(
         const sema::TypeRef* ft =
             common::substitutedChoicePayloadType(payload[pi], chDecl, ownedInst,
                                                 ctx_);
-        if (!fieldTypeIsBorrowCarrying(ft)) continue;
         const ast::Expr* arg = args[ai].value.get();
-        if (!arg || !exprIsTemporary(*arg)) continue;
-        // §9.7's null-source form, carried over verbatim: a `null` argument
-        // stores no borrow, so it is never a dangling one.
-        if (dynamic_cast<const ast::NullLiteralExpr*>(arg)) continue;
+        if (!arg || !bindsTemporaryToBorrow(ft, *arg)) continue;
         report(
             Severity::Error, arg->span.begin,
             std::string("a choice that holds borrows may not be constructed "
@@ -34929,38 +34531,7 @@ std::vector<const ast::Stmt*> stmtPtrs(
 }  // namespace
 
 bool MethodOwnership::isBorrowBearingRecordOrSpan(const sema::TypeRef* rt) const {
-    if (!rt) return false;
-    // Builtin span *views* carry a borrow of their backing Array / OwningBuffer
-    // (a reference type) but have no user Record TypeDecl, so isBorrowBearing
-    // Record misses them. The string-backed span ReadOnlyStringSpan views a
-    // runtime-managed `string` and is NOT borrow-bearing (§9.7); CancellationToken (§30.8) is a value builtin and
-    // is likewise not in this list — its exemption is the single enumerated
-    // stdlib carve-out. // per §30.1, §4.14, §4.15
-    const std::string_view n = builtinTypeRefNameHead(rt);
-    if (n == "Span" || n == "ReadOnlySpan" ||
-        n == "ArraySpan" || n == "ReadOnlyArraySpan")
-        return true;
-    // fix #5627 (§9.7, v0.326): an inline array of borrow-bearing records
-    // is borrow-carrying. §9.7: "a borrow-bearing inline array (one whose element
-    // type is a reference type or a borrow-bearing record …)" applies element-
-    // wise, so [1]Str2 (where Str2 has a Box field) carries a borrow of Box.
-    // Without this, isBorrowBearingRecordOrSpan returned false for InlineArray
-    // kind and carriedBorrowSourceOfValueExpr returned nullptr, so the outer-
-    // local escape check never fired. // per §9.7, v0.326
-    if (rt->kind == sema::TypeRef::Kind::InlineArray && !rt->arrayOwned &&
-        rt->arrayElement) {
-        const sema::TypeRef* el = rt->arrayElement;
-        // Class/interface element → borrow-carrying
-        if (isBorrowableType(el)) return true;
-        // Record element → check if the record is borrow-bearing
-        if (el->kind == sema::TypeRef::Kind::Named && el->declaration &&
-            el->declaration->kind == ast::TypeDeclKind::Record) {
-            std::unordered_set<const sema::TypeRef*> seen;
-            return isBorrowBearingRecordImpl(el, seen, /*env=*/nullptr);
-        }
-        return false;
-    }
-    return isBorrowBearingRecord(rt);
+    return common::isBorrowBearingRecordOrSpan(rt, ctx_);
 }
 
 // Forward declaration: choiceHoldsBorrows (defined just below
@@ -34998,7 +34569,8 @@ static bool choiceHoldsBorrows(const sema::TypeRef* rt,
 // choices' case payloads under §9.7's field-level predicate (the same one
 // `recordFieldIsBorrowCarrying` applies), recursing `holds-borrows` into any
 // nested choice payload per §35.4's "this property at a nested choice payload"
-// transitivity clause. PATH-style cycle guard mirrors isBorrowBearingRecordImpl.
+// transitivity clause. PATH-style cycle guard mirrors
+// common::isBorrowBearingRecordCommon.
 // // per §35.4 / §9.7 (v0.307)
 bool MethodOwnership::isBorrowBearingChoice(const sema::TypeRef* rt) const {
     if (!rt) return false;
@@ -35014,7 +34586,7 @@ bool MethodOwnership::isBorrowBearingChoice(const sema::TypeRef* rt) const {
 // field-level definition (class/interface, inline-array-of-references,
 // borrow-bearing record), with §35.4's transitivity reading `holds-borrows`
 // at any nested choice payload — guarded against record↔choice mutual
-// recursion via a path set (mirror of isBorrowBearingRecordImpl's #1611).
+// recursion via a path set (common::isBorrowBearingRecordCommon's #1611).
 static bool choiceHoldsBorrows(const sema::TypeRef* rt,
                                sema::SemaContext& ctx,
                                std::unordered_set<const sema::TypeRef*>& seen) {
@@ -35035,7 +34607,7 @@ static bool choiceHoldsBorrows(const sema::TypeRef* rt,
     // `choice B<T> Y(a: A<T>)` — both Owning) never terminated and bezelc
     // exhausted the stack (SIGSEGV) instead of reaching §35.1's
     // value-cycle rejection. PATH semantics (insert on entry, erase on exit),
-    // matching isBorrowBearingRecordImpl's #1611 guard exactly: a TypeRef
+    // matching common::isBorrowBearingRecordCommon's #1611 guard exactly: a TypeRef
     // already ON THIS CALL CHAIN contributes no new information, while a
     // sibling payload may still re-classify the same TypeRef under its own
     // substitution. Termination, not a depth cap — a cap that silently
@@ -35050,54 +34622,21 @@ static bool choiceHoldsBorrows(const sema::TypeRef* rt,
             if (!pf.type) continue;
             if (pf.modifier == "owned") continue;  // erased → value slot
                                                  //   (§35.4 + §28.1 erasure).
-            const sema::TypeRef* ft = ctx.resolvedType(*pf.type);
+            const sema::TypeRef* ft = common::substitutedChoicePayloadType(
+                pf, rt->declaration, rt, ctx);
             if (!ft) continue;
-            switch (ft->kind) {
-                case sema::TypeRef::Kind::Named: {
-                    if (!ft->declaration) continue;  // uninstantiated bare param.
-                    if (ft->declaration->isValueBuiltin) continue;
-                    if (ft->declaration->kind == ast::TypeDeclKind::Class ||
-                        ft->declaration->kind == ast::TypeDeclKind::Interface) {
-                        result = true;
-                    } else if (ft->declaration->kind ==
-                               ast::TypeDeclKind::Record) {
-                        // Record transitive: rely on the shared predicate,
-                        // which walks fields through §9.7 + §35.4 transitivity.
-                        // The shared record-walk's own Choice-leg only keys
-                        // on `cls == BorrowBearing`, but records cannot hold
-                        // owning choices (sema's checkRecordRestrictions
-                        // rejects an Owning-classified choice field at line
-                        // 2205 of TypeResolution_Checks.cpp), so the record's
-                        // own nested-choice leg reaches only BorrowBearing-
-                        // classified choices — the OLD predicate is correct
-                        // for that sub-walk.
-                        if (common::isBorrowBearingRecordOrSpan(ft, ctx))
-                            result = true;
-                    } else if (ft->declaration->kind ==
-                               ast::TypeDeclKind::Choice) {
-                        // §35.4 transitivity: nested choice reads THIS property.
-                        if (choiceHoldsBorrows(ft, ctx, seen)) result = true;
-                    }
-                    break;
-                }
-                case sema::TypeRef::Kind::InlineArray: {
-                    if (ft->arrayOwned || !ft->arrayElement) continue;
-                    const sema::TypeRef* el = ft->arrayElement;
-                    if (el && el->kind == sema::TypeRef::Kind::Named &&
-                        el->declaration &&
-                        (el->declaration->kind == ast::TypeDeclKind::Class ||
-                         el->declaration->kind ==
-                             ast::TypeDeclKind::Interface))
-                        result = true;
-                    break;
-                }
-                case sema::TypeRef::Kind::Error:
-                    // unresolved → conservative; treat as borrow.
-                    result = true;
-                    break;
-                default:
-                    break;
-            }
+            // §35.4 transitivity: a nested choice reads THIS property. Every
+            // other payload is read as a record field is (§9.7); an unresolved
+            // one counts as a borrow.
+            const bool nestedChoice =
+                ft->kind == sema::TypeRef::Kind::Named && ft->declaration &&
+                ft->declaration->kind == ast::TypeDeclKind::Choice;
+            result = nestedChoice
+                         ? !common::choicePayloadEndsWalk(ft, ctx, seen) &&
+                               choiceHoldsBorrows(ft, ctx, seen)
+                         : ft->kind == sema::TypeRef::Kind::Error ||
+                               common::recordFieldIsBorrowCarrying(ft, ctx,
+                                                                   nullptr);
             if (result) break;
         }
         if (result) break;
@@ -38244,9 +37783,7 @@ bool MethodOwnership::captureTypeHoldsNoBorrow(
         // positional field an auto-property and an explicit body auto-property
         // is a storage component too, so `record BR public readonly property
         // It: Res; … end BR;` holds a borrow (§9.7 "Reference-typed fields in
-        // records are always borrows"). `sema::anyRecordStorageField` skips
-        // auto-properties by contract (the #6708 gap), so the full storage
-        // walk is used instead. An `owned` member holds an owned reference, and
+        // records are always borrows"). An `owned` member holds an owned reference, and
         // an event is storage this walk does not classify: both answer no.
         for (const sema::Symbol* ms : ts->members)
             if (dynamic_cast<const sema::EventSymbol*>(ms)) {

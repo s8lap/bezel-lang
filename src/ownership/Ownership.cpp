@@ -24997,6 +24997,7 @@ void checkOwnedFieldDA(const ast::TypeDecl& td, sema::SemaContext& ctx) {
 void checkNoCtorScreenForType(const ast::TypeDecl& td, sema::SemaContext& ctx) {
     if (td.kind == ast::TypeDeclKind::Class) {
         checkOwnedFieldDA(td, ctx);
+        MethodOwnership(ctx, &td).checkCapturedPrimaryParams(td);
     }
 }
 

@@ -143,21 +143,19 @@ BEZEL_TEST(box_builtin_class_soundness_5242, record_box_stopwatch_param_type) {
         "end C; "), 7);
 }
 
-// ── `Box<Stopwatch>` as a class FIELD type.
+// ── `Box<Stopwatch?>` as a class FIELD type. The field holds the one value §9.7
+// admits there, whose references are all null (#10886: a `Stopwatch` borrows).
 BEZEL_TEST(box_builtin_class_soundness_5242, record_box_stopwatch_class_field_type) {
     BEZEL_EXPECT_EQ(runChecked(
         "module M; import System.Diagnostics; "
         "record Box<T>(value: T); "
         "class H "
-        "  public b: Box<Stopwatch>; "
-        "  public constructor(x: Box<Stopwatch>) b := x; end constructor; "
+        "  public b: Box<Stopwatch?> := new Box<Stopwatch?>(null); "
         "end H; "
         "class C "
         "  public static method Main(): int "
-        "    using var s := new Stopwatch(); "
-        "    var h := new H(new Box<Stopwatch>(s)); "
-        "    s.Start(); "
-        "    if h.b.value.IsRunning then return 7; end; "
+        "    var h := new H(); "
+        "    if h.b.value is null then return 7; end; "
         "    return 1; "
         "  end Main; "
         "end C; "), 7);

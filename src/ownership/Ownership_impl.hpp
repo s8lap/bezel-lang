@@ -960,6 +960,9 @@ public:
     // that cannot name the declaring type. // per §9.7
     void checkFieldInitializer(const ast::FieldDecl& fd,
                                const ast::TypeDecl* enclosingType = nullptr);
+    // A class's primary-constructor parameter read in a member body is stored in
+    // a private field (§22.10), where §9.7 admits no value that holds borrows.
+    void checkCapturedPrimaryParams(const ast::TypeDecl& td);
     void checkAutoPropertyInitializer(const ast::PropertyDecl& pd);
 
     // fix #8963 (§28.3 closure bullet, *Provenance* clause 3 / *Set-erasing
@@ -1380,7 +1383,7 @@ public:
     // validated every `InitAssign.name` against the source record's declared
     // members (ExprTypecheck_Exprs.cpp:10843-10872), so an unresolvable name
     // is impossible here. The predicate deliberately OMITS the inline-array
-    // arm of `fieldTypeIsBorrowCarrying`: an inline-array-of-references
+    // arm of `bindsTemporaryToBorrow`: an inline-array-of-references
     // literal moves its elements into the new record at the `with(...)`
     // boundary (the record OWNS the elements), so there is no §9.7 violation
     // there — see `checkRecordWithFromTemporary`'s implementation comment
@@ -1651,13 +1654,8 @@ public:
     // // per §27.6, §28.3.8, §9.4, v0.361
     const ast::IdentifierExpr* methodReferenceCapture(const ast::Expr& value,
                                                      std::string& why);
-    // True when `ft` is a borrow-carrying field type (a class/interface
-    // reference — including the BUILTIN heap collections Array/Dictionary/… that
-    // carry no user TypeDecl — an inline array of references, or a transitively
-    // borrow-bearing record). Used by checkRecordFromTemporary; intentionally
-    // distinct from isBorrowBearingRecord's own predicate (which is left
-    // unchanged, so the #360 return-escape behaviour does not shift).
-    bool fieldTypeIsBorrowCarrying(const sema::TypeRef* ft) const;
+    // The no-temporary-source rule of §9.7 at one field or payload slot.
+    bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg);
     // True when `e` is a temporary (not a named place — identifier / member
     // access / index slot — whose storage can outlive the construction).
     bool exprIsTemporary(const ast::Expr& e) const;
@@ -6666,68 +6664,18 @@ private:
     // or another borrow-bearing record). String/function/boxed and
     // value-typed fields do not make a record borrow-bearing. STATIC
     // fields are excluded (§9.2's "static members are ignored" exemption,
-    // reused here) and delegates to isBorrowBearingRecordImpl with a fresh
-    // visited set. // per §9.7, #1611
+    // reused here). // per §9.7, #1611
     bool isBorrowBearingRecord(const sema::TypeRef* rt) const;
 
-    // Recursive worker for isBorrowBearingRecord (#1611). `seen` holds the
-    // record TypeRefs on the CURRENT DFS path (inserted on entry, erased on
-    // exit) so a self- or mutually-referential record type (e.g. a legal §9.2
-    // `Origin`-style static field whose type is the enclosing record) is
-    // visited at most once per path instead of recursing without bound (keyed
-    // on the TypeRef, not the TypeDecl: two instantiations of one generic
-    // record on a chain — `Wrap<Wrap<ArraySpan<int>>>`, #2145 — are distinct
-    // subjects, while a genuinely cyclic chain revisits the SAME cached field
-    // TypeRef; path — not visited-set — semantics so one field TypeRef shared
-    // by SIBLING frames re-classifies under each frame's own env, the #2145
-    // diamond). `env` is the §9.7/#2145 instantiation-site substitution
-    // environment for a generic record's bare-parameter fields; null =
-    // declaration-site behaviour. Mirrors common::isBorrowBearingRecordCommon
-    // exactly (#1595 lockstep). // per §9.7
-    bool isBorrowBearingRecordImpl(
-        const sema::TypeRef* rt,
-        std::unordered_set<const sema::TypeRef*>& seen,
-        const common::RecordSubstEnv* env) const;
-
-    // §9.7's borrow-carrying-field kinds applied to ONE resolved field type in
-    // substitution environment `env` (the split-out former field lambda of
-    // isBorrowBearingRecordImpl, #2145 — a substituted field type must be
-    // re-classified in the environment carried by its substitution entry).
-    // Also the single field predicate isNullSourceRecordExpr consults, so the
-    // null-source recognizer and the classifier cannot drift. // per §9.7
-    bool recordFieldIsBorrowCarrying(
-        const sema::TypeRef* ft,
-        std::unordered_set<const sema::TypeRef*>& seen,
-        const common::RecordSubstEnv* env) const;
-
-    // §9.7 (v0.180, #1540): true when `e` is provably the **null-source
-    // form** of a borrow-bearing record — a direct `new Rec(...)`
-    // construction where every argument bound to a borrow-carrying
-    // positional field is a literal `null` (recursing into a nested
-    // borrow-bearing record argument). This is a conservative, purely
-    // syntactic recognizer: a record value read back from a local,
-    // parameter, or field is never treated as null-source here even if it
-    // happens to hold one at run time — matching the reject-not-trust
-    // posture the field-store and collection-store rules below apply to
-    // every OTHER case. Used to exempt the stdlib "sentinel" shape (e.g.
-    // `CancellationToken.None`) from the otherwise-unconditional storage
-    // rejection. // per §9.7
-    bool isNullSourceRecordExpr(const ast::Expr& e) const;
-
-    // §35.4 / §9.7 (v0.226, #2209): true when `e` is provably the
-    // **null-source form** of a borrow-bearing choice (§35.4 with "record"
-    // read as "record or choice" per §9.7's umbrella clause). A choice case
-    // construction `Choice.Case(args…)` is null-source iff either the case
-    // is payload-free (e.g. `Opt.None`, `Box.Empty` — no borrow to be
-    // sourced) or every borrow-carrying payload argument is a literal
-    // `null` (recursing into nested null-source record/choice arguments,
-    // same shape as isNullSourceRecordExpr). A choice value read back from
-    // a local/parameter/field is never treated as null-source even if it
-    // happens to hold one at run time — matching the reject-not-trust
-    // posture of the parallel record rule. Exempts the analogous stdlib
-    // sentinel shape (`CancellationToken.None`, via its choice form) from
-    // the otherwise-unconditional storage rejection. // per §35.4, §9.7
-    bool isNullSourceChoiceExpr(const ast::Expr& e) const;
+    // §9.7, the static-field bullet: is `e` the null-source form of a record or
+    // choice value (`null`, `CancellationToken.None`, a payload-free case, or a
+    // construction)? "A null-source value holds no reference of any kind", at
+    // any depth. A value read back from a local, a parameter or a field is not
+    // recognised.
+    bool isNullSourceExpr(const ast::Expr& e) const;
+    bool typeHoldsReference(
+        const sema::TypeRef* t, const common::RecordSubstEnv* env,
+        std::unordered_set<const sema::TypeSymbol*>& path) const;
 
     // §30.1 / §9.7 (v0.179, #1438/#1448): true when `rt` is borrow-bearing for
     // the async-signature and across-suspension rules — a user borrow-bearing
@@ -6792,8 +6740,8 @@ private:
     // CLASS / INTERFACE element type is §28.11's own store rule with its
     // residual: parameter-, receiver- and field-sourced elements are
     // ADMITTED, and only an element whose borrow source is a scope-bound
-    // binding of this frame is rejected. isNullSourceRecordExpr /
-    // isNullSourceChoiceExpr exempt the §9.7 null-source form in both
+    // binding of this frame is rejected. isNullSourceExpr
+    // exempts the §9.7 null-source form in both
     // regimes. // per §9.7, §28.11, v0.338
     bool checkCollectionCopyStoreEscape(
         const ast::Expr& rhs, const ast::Expr& dest, bool destOutlivesFrame,
