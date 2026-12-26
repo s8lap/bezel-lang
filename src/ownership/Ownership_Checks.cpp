@@ -20082,7 +20082,34 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
             targetLocal = ls;
         }
     }
-    if (dest == Dest::None && !targetLocal) return false;
+    // §39.1: "A parameter's scope is the body's outermost block for this comparison",
+    // so a plain parameter may not take a borrow whose source is declared in a nested
+    // block.
+    if (dest == Dest::None && !targetLocal) {
+        if (scope != EscapeScope::Method) return false;
+        const auto* name = dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+        const auto* parameter =
+            name ? dynamic_cast<const sema::ParameterSymbol*>(ctx_.exprSymbol(*name))
+                 : nullptr;
+        const sema::Symbol* source =
+            parameter && parameter->modifier.empty()
+                ? ownedLocalBorrowSource(*as.value, OwnedSourceKinds::LocalOnly)
+                : nullptr;
+        const auto depth =
+            source ? localDepth_.find(source->decl) : localDepth_.end();
+        if (source && (isCatchBorrow(const_cast<sema::Symbol*>(source)) ||
+                       (depth != localDepth_.end() && depth->second > 0))) {
+            const std::string held(source->name);
+            report(Severity::Error, as.span.begin,
+                   "borrow held by `" + std::string(parameter->name) +
+                       "` would outlive its source `" + held + "` — `" + held +
+                       "` ends with its block, and the parameter lives for the whole "
+                       "body (§39.1; declare `" +
+                       held + "` in the body's outermost block)");
+            return true;
+        }
+        return false;
+    }
 
     // §9.7 (v0.180, #1540): a borrow-bearing record value may not be stored
     // in an INSTANCE FIELD of a class at all — unconditionally, regardless
