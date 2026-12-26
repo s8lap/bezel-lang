@@ -20,6 +20,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"       // runAotChecked — AOT + ASan/LSan oracle
 #include "test_harness.hpp"
 
@@ -48,12 +49,11 @@ BEZEL_TEST(record_closure_capture_escape_2144, local_invoke_accepted) {
     BEZEL_EXPECT_EQ(r.exitCode, 7);
 }
 
-// §9.7: an escaping capture whose carried source is a PARAMETER — the record
-// views the caller's array, which outlives the callee frame (a parameter is
-// not an escape-bound obligation; mirrors the #1966 param-sourced-span
-// accept). The caller keeps `arr` alive across the invocation, so the read is
-// sound. == 7.
-BEZEL_TEST(record_closure_capture_escape_2144, param_source_capture_returned_accepted) {
+// §9.7: an escaping capture whose carried source is a PARAMETER. A return slot
+// announces no source, so the caller could not keep `a` alive for the closure: the
+// capture is refused "whichever sources the record carries, a parameter's included"
+// (#11583; accepted before).
+BEZEL_TEST(record_closure_capture_escape_2144, param_source_capture_returned_rejected) {
     std::string src =
         "module M; record Holder(S: ArraySpan<int>); class C "
         "  public static method Make(a: Array<int>): () -> int "
@@ -67,8 +67,10 @@ BEZEL_TEST(record_closure_capture_escape_2144, param_source_capture_returned_acc
         "  end Main; "
         "end C;";
     auto r = runAotChecked(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 7);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "returned closure captures `h`, a holder of a borrow of `a`, a plain "
+           "(borrowing) parameter"));
 }
 
 // §9.7: the CLASS-field record sibling of local_invoke_accepted (issue #2144

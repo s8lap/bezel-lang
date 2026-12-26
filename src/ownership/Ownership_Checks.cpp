@@ -9020,80 +9020,24 @@ bool MethodOwnership::checkFnValueCapturesEscape(
         // leg below (a plain class, not a record), or the §28.3 owned-
         // capture leg further below (never Owned in `states_` — it is
         // a borrow, not an owned local) recognise it.
-        if (scope == EscapeScope::Method && isPlainBorrowParam(sym)) {
-            report(
-                Severity::Error, id->span.begin,
-                std::string("returned closure captures `") +
-                std::string(sym->name) +
-                "`, a plain (borrowing) parameter — its source is this "
-                "call, which the returned closure necessarily outlives; "
-                "a function type announces no source set, so no caller "
-                "could bound the escaping borrow (§27.5 closure-capture "
-                "rule / §28.3, v0.298; copy the data you need into an "
-                "owned value the closure can capture, or restructure so "
-                "the closure does not escape)");
-            return true;  // one diagnostic per return is enough
-        }
-        // fix #8849 (§28.3 *Provenance* clause 1, v0.359): the ALIAS of
-        // a plain (borrowing) parameter — the SAME rule as the direct leg
-        // above, reached through the alias's own provenance.
-        //
-        // §28.3 counts a captured binding by "that binding's source"
-        // (provenance clause 1: "a captured borrowed local or parameter
-        // that binding's source"), and §28.3's producers make an ALIAS a
-        // BORROW of its initializer's root (§28.3.4: "Local-variable read
-        // `x` where `x` is borrowed | Borrowed (source: same as `x`'s
-        // source)"), so `var b := w;` binds `b` to a borrow of the plain
-        // parameter `w` — whose own source is "this call" ("Parameter `p`
-        // (no modifier) | Borrowed (source: caller)"). A returned closure
-        // necessarily outlives the call, so the alias carries exactly the
-        // hazard the DIRECT capture has.
-        //
-        // MEASURED (issue #8849's repro): `var b := w; return lambda() =>
-        // b.v;` over a plain `w: Widget` parameter compiled with ZERO
-        // diagnostics before this fix, while the DIRECT capture of `w`
-        // was rejected by the leg above — the alias resolves to a LOCAL,
-        // so no leg recognised it and its provenance was dropped on the
-        // way in.
-        //
-        // This arm reads the DECLARATION chain, not the dataflow, so it
-        // does not need `states_` — a `const` local is not tracked there
-        // at all, and the `const` spelling of the same alias
-        // (`const b := w;`) must be rejected too. It sits BEFORE the
-        // §9.7 record/span/choice leg and the §28.3 owned-capture leg
-        // below, which answer about a VALUE-typed carrier and about an
-        // OWNED capture respectively — neither of which a plain borrow
-        // parameter's alias is.
-        //
-        // An OWNED capture is EXCLUDED: that is the §28.3 owned-capture
-        // obligation below, which names it precisely ("whose source is
-        // disposed at scope end") and must keep that wording. A MOVE-ONLY
-        // capture is the §28.9 exception below, likewise.
-        if (scope == EscapeScope::Method) {
-            auto ownedIt = states_.find(sym);
-            const bool ownedCapture =
-                ownedIt != states_.end() &&
-                ownedIt->second.state == OwnershipState::Owned;
-            if (!ownedCapture && !isLiveMoveOnlyChoiceLocal(sym)) {
-                if (sema::Symbol* param =
-                        plainBorrowParamAliasSource(sym)) {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("returned closure captures `") +
-                        std::string(sym->name) +
-                        "`, an alias of the plain (borrowing) "
-                        "parameter `" +
-                        std::string(param->name) +
-                        "` — its source is this call, which the returned "
-                        "closure necessarily outlives; a function type "
-                        "announces no source set, so no caller could "
-                        "bound the escaping borrow (§27.5 closure-capture "
-                        "rule / §28.3 *Provenance* clause 1, v0.359; copy "
-                        "the data you need into an owned value the "
-                        "closure can capture, or restructure so the "
-                        "closure does not escape)");
-                    return true;  // one diagnostic per return is enough
-                }
+        // An OWNED or move-only capture has its own legs below, with their own
+        // wording.
+        const auto ownedAt = states_.find(sym);
+        if (scope == EscapeScope::Method && !isLiveMoveOnlyChoiceLocal(sym) &&
+            (ownedAt == states_.end() ||
+             ownedAt->second.state != OwnershipState::Owned)) {
+            if (const sema::Symbol* parameter = capturedParameterBorrow(sym)) {
+                report(
+                    Severity::Error, id->span.begin,
+                    std::string("returned closure ") +
+                    parameterCaptureText(*id, sym, parameter) +
+                    "which the returned closure necessarily outlives; "
+                    "a function type announces no source set, so no caller "
+                    "could bound the escaping borrow (§27.5 closure-capture "
+                    "rule / §39.1; copy the data you need into an "
+                    "owned value the closure can capture, or restructure so "
+                    "the closure does not escape)");
+                return true;  // one diagnostic per return is enough
             }
         }
         // §9.7 (#2144): "A borrow-bearing record may not be captured by a
@@ -10254,6 +10198,76 @@ sema::Symbol* MethodOwnership::plainBorrowParamAliasSource(sema::Symbol* sym) {
     return nullptr;
 }
 
+// §39.1, provenance clause 1: see the header.
+sema::Symbol* MethodOwnership::capturedParameterBorrow(sema::Symbol* sym) {
+    const auto lends = [&](sema::Symbol* binding) {
+        if (isPlainBorrowParam(binding)) return true;
+        const auto* parameter =
+            dynamic_cast<const sema::ParameterSymbol*>(binding);
+        if (!parameter || !parameter->modifier.empty() ||
+            !methodParamSet_.count(binding))
+            return false;
+        const sema::TypeRef* type = parameter->declType
+                                        ? ctx_.resolvedType(*parameter->declType)
+                                        : parameter->resolvedDeclType;
+        return isBorrowBearingRecordOrSpan(type) || isBorrowBearingChoice(type);
+    };
+    if (lends(sym)) return sym;
+    if (sema::Symbol* parameter = plainBorrowParamAliasSource(sym))
+        return parameter;
+    sema::Symbol* found = nullptr;
+    anyCarriedSourceLiveAt(sym, kWholeBody, [&](sema::Symbol* source) {
+        if (lends(source)) found = source;
+        return found != nullptr;
+    });
+    return found;
+}
+
+void MethodOwnership::forEachSinkCapture(
+    const ast::Expr& value,
+    const std::function<void(const ast::IdentifierExpr&, sema::Symbol*)>& fn) {
+    forEachValueArm(value, [&](const ast::Expr& arm) {
+        const ast::Expr* function = peelTopCastBang(&arm);
+        if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(function)) {
+            std::vector<const ast::IdentifierExpr*> ids;
+            deepCaptureWalk_ = true;
+            collectLambdaIdentifiers(*lambda, ids);
+            deepCaptureWalk_ = false;
+            for (const ast::IdentifierExpr* id : ids)
+                if (sema::Symbol* sym = ctx_.exprSymbol(*id)) fn(*id, sym);
+            return;
+        }
+        if (const ast::IdentifierExpr* receiver =
+                methodReferenceCaptureId(*function)) {
+            if (sema::Symbol* sym = ctx_.exprSymbol(*receiver))
+                fn(*receiver, sym);
+            return;
+        }
+        // A function-typed local carries what its lambdas capture (clause 6).
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(function))
+            for (sema::Symbol* source : captureSourcesOf(ctx_.exprSymbol(*id)))
+                fn(*id, source);
+    });
+}
+
+std::string MethodOwnership::parameterCaptureText(const ast::IdentifierExpr& id,
+                                                  const sema::Symbol* captured,
+                                                  const sema::Symbol* parameter) {
+    std::string text = std::string("captures `") + std::string(captured->name) +
+                       "`, ";
+    if (captured->name != id.name)
+        text = "is held by `" + std::string(id.name) + "` and " + text;
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(captured);
+    if (local && local->declType &&
+        (isBorrowableType(local->declType) ||
+         isDeclarationlessBuiltinClassType(local->declType)))
+        return text + "an alias of the plain (borrowing) parameter `" +
+               std::string(parameter->name) + "` — its source is this call, ";
+    if (captured != parameter)
+        text += "a holder of a borrow of `" + std::string(parameter->name) + "`, ";
+    return text + "a plain (borrowing) parameter — its source is this call, ";
+}
+
 // fix #7468 (§28.3 *Diagnostics* "The trust-admission report", v0.357): is this
 // MEMBER a `static` one (per-type storage)? Read off `MemberSymbol::modifiers`,
 // which `SymbolCollection` fills from the AST declaration for a local member and
@@ -10624,95 +10638,28 @@ void MethodOwnership::checkRefOutLambdaCaptureOnStore(
         // §28.3, v0.314). The MemberAccessExpr arm above handles
         // `obj.Prop := …`; the bare-IdentifierExpr arm above handles
         // `Prop := …` (field, property, out-param). This arm handles
-        // `Items[i] := …` for a local indexer variable.
+        // `Items[i] := …`, whatever holds the collection.
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get())) {
-            if (ix->target) {
-                const auto* base = dynamic_cast<const ast::IdentifierExpr*>(
-                    ix->target.get());
-                if (base) {
-                    sema::Symbol* sym = ctx_.exprSymbol(*base);
-                    if (sym && !dynamic_cast<sema::FieldSymbol*>(sym)) {
-                        dest = Dest::Field;
-                        destName = base->name;
-                    }
-                }
+            if (const auto* base = dynamic_cast<const ast::IdentifierExpr*>(
+                    ix->target.get())) {
+                dest = Dest::Field;
+                destName = base->name;
+            } else if (const auto* member =
+                           dynamic_cast<const ast::MemberAccessExpr*>(
+                               ix->target.get())) {
+                dest = Dest::Field;
+                destName = member->member;
             }
         }
         if (dest == Dest::None) return;
     }
 
-    // Find lambdas in the RHS.
-    std::vector<const ast::LambdaExpr*> lambdas;
-    std::function<void(const ast::Expr&)> findLambdas =
-        [&](const ast::Expr& x) {
-            if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&x)) {
-                lambdas.push_back(lam);
-                return;
-            }
-            if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&x)) {
-                if (cd->thenValue) findLambdas(*cd->thenValue);
-                if (cd->elseValue) findLambdas(*cd->elseValue);
-                return;
-            }
-        };
-    findLambdas(*as.value);
-    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the METHOD-
-    // REFERENCE spelling — a bound method reference CAPTURES its receiver
-    // (§27.6: "the instance is captured at formation"), and §28.3.8 clause 2
-    // reads its source set off that receiver, so the SAME legs below judge it.
-    //
-    // MEASURED on r30-c1 (issue #10510): `cb := p.Val;` over a plain
-    // parameter `p` was ADMITTED while the lambda twin `cb := lambda() =>
-    // p.Val();` was rejected ("closure stored in a field (`cb`) captures
-    // `p`, a plain (borrowing) parameter"). §28.3.8's sink rule reads the
-    // function value's SOURCE SET, and the two spellings have the same one.
-    std::vector<const ast::IdentifierExpr*> methodRefCaptures;
-    std::function<void(const ast::Expr&)> findMethodRefs =
-        [&](const ast::Expr& x) {
-            if (const ast::IdentifierExpr* recv =
-                    methodReferenceCaptureId(x)) {
-                methodRefCaptures.push_back(recv);
-                return;
-            }
-            if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(&x)) {
-                if (cd->thenValue) findMethodRefs(*cd->thenValue);
-                if (cd->elseValue) findMethodRefs(*cd->elseValue);
-                return;
-            }
-        };
-    findMethodRefs(*as.value);
-    if (lambdas.empty() && methodRefCaptures.empty()) return;
-
-    for (const ast::LambdaExpr* lam : lambdas) {
-        std::vector<const ast::IdentifierExpr*> ids;
-        collectLambdaIdentifiers(*lam, ids);
-        for (const ast::IdentifierExpr* id : ids) {
-            sema::Symbol* sym = ctx_.exprSymbol(*id);
-            if (!sym) continue;
-            // fix #4709 (§27.5 / §28.3, v0.298/v0.307): the plain-borrow-
-            // parameter twin of the ref/out leg — see `isPlainBorrowParam`'s
-            // declaration for the full rationale. MEASURED (s27_5_0006,
-            // corpus): `_cb := lambda() => w.Greet();` over a plain
-            // `w: Widget` parameter compiled with zero diagnostics before
-            // this fix. fix #10510: the legs are in the shared reporter, so
-            // the METHOD-REFERENCE spelling is judged by them too.
-            if (reportRefOutCaptureOnStore(*id, sym, dest == Dest::Field,
-                                           destName))
-                return;  // one diagnostic per assignment is enough
-        }
-    }
-
-    // fix #10510 (§27.6, §28.3.8 *Provenance* clause 2, v0.361): the METHOD-
-    // REFERENCE spelling — a bound method reference CAPTURES its receiver
-    // (§27.6: "the instance is captured at formation"), and §28.3.8 clause 2
-    // reads its source set off that receiver, so the SAME legs judge it.
-    for (const ast::IdentifierExpr* id : methodRefCaptures) {
-        sema::Symbol* sym = ctx_.exprSymbol(*id);
-        if (!sym) continue;
-        if (reportRefOutCaptureOnStore(*id, sym, dest == Dest::Field,
-                                       destName))
-            return;  // one diagnostic per assignment is enough
-    }
+    bool reported = false;  // one diagnostic per assignment is enough
+    forEachSinkCapture(*as.value, [&](const ast::IdentifierExpr& id,
+                                      sema::Symbol* sym) {
+        reported = reported || reportRefOutCaptureOnStore(
+                                   id, sym, dest == Dest::Field, destName);
+    });
 }
 
 // fix #10510 (§27.5 / §28.3, v0.361): the ref/out-parameter and the plain-
@@ -10728,7 +10675,8 @@ bool MethodOwnership::reportRefOutCaptureOnStore(const ast::IdentifierExpr& id,
                                                  bool destIsField,
                                                  std::string_view destName) {
     const bool refOut = isRefOutParam(sym);
-    const bool plainBorrow = !refOut && isPlainBorrowParam(sym);
+    const sema::Symbol* plainBorrow =
+        refOut ? nullptr : capturedParameterBorrow(sym);
     if (!refOut && !plainBorrow) return false;
     auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
     if (destIsField) {
@@ -10737,9 +10685,8 @@ bool MethodOwnership::reportRefOutCaptureOnStore(const ast::IdentifierExpr& id,
                 Severity::Error, id.span.begin,
                 std::string("closure stored in a field (`") +
                 std::string(destName) +
-                "`) captures `" + std::string(sym->name) +
-                "`, a plain (borrowing) parameter — its source is "
-                "this call, which the field necessarily outlives; a "
+                "`) " + parameterCaptureText(id, sym, plainBorrow) +
+                "which the field necessarily outlives; a "
                 "function type announces no source set, so no "
                 "caller could bound the escaping borrow (§27.5 "
                 "closure-capture rule / §28.3, v0.298; copy the "
@@ -10765,9 +10712,8 @@ bool MethodOwnership::reportRefOutCaptureOnStore(const ast::IdentifierExpr& id,
                 Severity::Error, id.span.begin,
                 std::string("closure written through `") +
                 std::string(destName) +
-                "` captures `" + std::string(sym->name) +
-                "`, a plain (borrowing) parameter — its source is "
-                "this call, which the out/ref recipient necessarily "
+                "` " + parameterCaptureText(id, sym, plainBorrow) +
+                "which the out/ref recipient necessarily "
                 "outlives; a function type announces no source set, "
                 "so no caller could bound the escaping borrow "
                 "(§27.5 closure-capture rule / §28.3, v0.298; copy "
@@ -12414,7 +12360,28 @@ void MethodOwnership::checkReceiverCaptureCollectionStore(
         // per-instantiation record (a generic record's capture is decided at
         // each instantiation). One diagnostic per call.
         if (checkReceiverCaptureAtSink(*a.value, what)) return;
+        bool reported = false;
+        forEachSinkCapture(*a.value, [&](const ast::IdentifierExpr& id,
+                                         sema::Symbol* sym) {
+            reported = reported ||
+                       reportParameterCaptureInCollection(id, sym, what);
+        });
+        if (reported) return;
     }
+}
+
+bool MethodOwnership::reportParameterCaptureInCollection(
+    const ast::IdentifierExpr& id, sema::Symbol* captured,
+    const std::string& what) {
+    const sema::Symbol* parameter = capturedParameterBorrow(captured);
+    if (!parameter) return false;
+    report(Severity::Error, id.span.begin,
+           "closure " + what + " " +
+               parameterCaptureText(id, captured, parameter) +
+               "and a function value with a source may not be stored in any "
+               "collection (§39.1, the sink rule; copy the data the closure "
+               "needs into a local and capture that)");
+    return true;
 }
 
 // Defined further down, beside the §30.5 indirect-escape check that first
@@ -13603,7 +13570,8 @@ bool MethodOwnership::anyCarriedSourceLiveAt(
             for (const RecordBorrowSource& e : it->second)
                 // The window bounds the holder's own sources; a further hop
                 // counts for the whole body.
-                if (!cur.direct || (atOffset >= e.from && atOffset < e.until))
+                if (!cur.direct || atOffset == kWholeBody ||
+                    (atOffset >= e.from && atOffset < e.until))
                     sources.push_back(const_cast<sema::Symbol*>(e.source));
         for (sema::Symbol* source : sources) {
             if (!seen.insert(source).second) continue;

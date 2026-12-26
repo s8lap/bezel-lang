@@ -17,6 +17,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"       // runAotChecked — AOT + ASan/LSan oracle
 #include "test_harness.hpp"
 
@@ -47,13 +48,11 @@ BEZEL_TEST(closure_capture_escape_2181, record_capture_in_if_block_lambda_local_
     BEZEL_EXPECT_EQ(r.exitCode, 7);
 }
 
-// §9.7: an ESCAPING (returned) block lambda whose control-flow-nested capture's
-// carried source is a PARAMETER — the record views the caller's array, which
-// outlives the callee frame (a parameter is not an escape-bound obligation,
-// mirroring the #2144 param-sourced accept). The widened collector makes `h`
-// visible under the `if`, but carriedEscapeBoundSourceLiveAt resolves no
-// escape-bound source, so it stays accepted. == 7.
-BEZEL_TEST(closure_capture_escape_2181, param_source_capture_in_if_block_lambda_returned_accepted) {
+// §9.7: an ESCAPING (returned) block lambda whose control-flow-nested capture
+// carries a borrow of a PARAMETER. The widened collector makes `h` visible under
+// the `if`, and a closure that carries any source may not be returned, "a
+// parameter's included" (#11583; accepted before).
+BEZEL_TEST(closure_capture_escape_2181, param_source_capture_in_if_block_lambda_returned_rejected) {
     std::string src =
         "module M; record Holder(S: ArraySpan<int>); class C "
         "  public static method Make(a: Array<int>): () -> int "
@@ -70,8 +69,10 @@ BEZEL_TEST(closure_capture_escape_2181, param_source_capture_in_if_block_lambda_
         "  end Main; "
         "end C;";
     auto r = runAotChecked(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 7);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "returned closure captures `h`, a holder of a borrow of `a`, a plain "
+           "(borrowing) parameter"));
 }
 
 // §28.9: an owned class local captured ONLY under an `if` inside a block lambda

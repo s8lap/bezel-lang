@@ -4407,7 +4407,8 @@ private:
     sema::Symbol* carriedEscapeBoundSourceLiveAt(const sema::Symbol* holder,
                                                  std::uint32_t atOffset) const;
     // The walk under it: does `fn` hold of a source that `holder` carries, at any
-    // number of hops, at `atOffset`?
+    // number of hops, at `atOffset`, or anywhere for `kWholeBody`?
+    static constexpr std::uint32_t kWholeBody = UINT32_MAX;
     bool anyCarriedSourceLiveAt(
         const sema::Symbol* holder, std::uint32_t atOffset,
         const std::function<bool(sema::Symbol*)>& fn) const;
@@ -6481,6 +6482,22 @@ private:
     // (`isPlainBorrowParam`), and a LAMBDA's own parameter resolves inside
     // the lambda and contributes no source (§28.3, v0.307, #4757).
     sema::Symbol* plainBorrowParamAliasSource(sema::Symbol* sym);
+    // The plain parameter of this body whose borrow the captured binding `sym`
+    // holds, itself included, or null (§39.1, provenance clause 1). A record, span,
+    // choice or token local counts for every value it is assigned.
+    sema::Symbol* capturedParameterBorrow(sema::Symbol* sym);
+    // Visit each binding that a function value `value` yields captures, with the
+    // identifier that names it at the sink: in a lambda, as the receiver of a
+    // method reference, or through a function-typed local.
+    void forEachSinkCapture(
+        const ast::Expr& value,
+        const std::function<void(const ast::IdentifierExpr&, sema::Symbol*)>& fn);
+    static std::string parameterCaptureText(const ast::IdentifierExpr& id,
+                                            const sema::Symbol* captured,
+                                            const sema::Symbol* parameter);
+    bool reportParameterCaptureInCollection(const ast::IdentifierExpr& id,
+                                            sema::Symbol* captured,
+                                            const std::string& what);
 
     // §28.3 *Diagnostics* "The trust-admission report" (v0.307, #4605).
     // `trustFieldStoreCarrier` — is this borrow carrier one the report mode

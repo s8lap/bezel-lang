@@ -27,6 +27,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"       // runAotChecked — AOT + ASan/LSan oracle
 #include "test_harness.hpp"
 
@@ -62,13 +63,11 @@ BEZEL_TEST(choice_closure_capture_escape_2180, choice_local_capture_local_invoke
     BEZEL_EXPECT_EQ(r.exitCode, 7);
 }
 
-// §35.4: an ESCAPING (returned) closure capturing a borrow-bearing choice LOCAL
-// whose carried source is a PARAMETER — the choice views the caller's array,
-// which outlives the callee frame (a parameter is not an escape-bound
-// obligation, mirroring the #2144 param-sourced accept). The choice-local
-// provenance resolves b -> hh -> a (a param), so carriedEscapeBoundSourceLiveAt
-// finds no escape-bound source and it stays accepted. == 7.
-BEZEL_TEST(choice_closure_capture_escape_2180, param_source_choice_local_returned_accepted) {
+// §35.4, §9.7: an ESCAPING (returned) closure that captures a borrow-bearing choice
+// LOCAL whose carried source is a PARAMETER. A return slot announces no source, so
+// it is refused "whichever sources the record carries, a parameter's included"
+// (#11583; accepted before).
+BEZEL_TEST(choice_closure_capture_escape_2180, param_source_choice_local_returned_rejected) {
     std::string src =
         "module M; record Holder(S: ArraySpan<int>); "
         "choice Box Got(h: Holder), Nothing; end Box; "
@@ -90,8 +89,10 @@ BEZEL_TEST(choice_closure_capture_escape_2180, param_source_choice_local_returne
         "  end Main; "
         "end C;";
     auto r = runAotChecked(src);
-    BEZEL_EXPECT_TRUE(r.ran);
-    BEZEL_EXPECT_EQ(r.exitCode, 7);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "returned closure captures `b`, a holder of a borrow of `a`, a plain "
+           "(borrowing) parameter"));
 }
 
 // §35.4.3: a VALUE-LIKE choice (no borrow-carrying payload) LOCAL captured by a
