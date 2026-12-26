@@ -5,8 +5,13 @@
 // hands over an owned value is asked in LlvmBackend_OwnedValues.cpp. New code that
 // emits IR goes to the lowering of its construct instead.
 
+#include <llvm/ADT/ScopeExit.h>
+
+#include <limits>
+
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/OwningReturnFaces.hpp"
+#include "codegen/PrimaryCtorSlots.hpp"
 #include "codegen/RefCounting.hpp"
 #include "codegen/ExprQueries.hpp"
 #include "codegen/TypeIdentity.hpp"
@@ -30123,6 +30128,39 @@ struct BoxEscapeWalker {
     // the map on the leak side of the line, never the over-release side.
     const std::unordered_map<const void*, bool>* boxAliasBorrowTargets = nullptr;
 
+    // `PrimaryCtorSlots::holdsArgument`, and how many stores of the target into
+    // such a slot each box of the target certainly gets. Only a store next to
+    // the declaration of the target counts; one in a branch or a loop may not
+    // run. A lambda has a reference of its own, so its store counts as another.
+    std::function<bool(const ast::NewExpr&, std::size_t)>
+        primarySlotHoldsArgument;
+    int slotStores = 0;
+    int branchDepth = 0;
+    int targetBranchDepth = 0;
+    int fewestStores = std::numeric_limits<int>::max();
+    bool lambdaStores = false;
+
+    // Counts `arg` if it is the target, stored in such a slot when `held`.
+    void noteSlotStore(const ast::Expr* arg, bool held) {
+        if (!held || !isTargetIdent(expr_queries::throughAsAndBang(arg)) ||
+            !isBoxingTarget(ctx.exprType(*arg)))
+            return;
+        if (inLambda)
+            lambdaStores = true;
+        else if (branchDepth == targetBranchDepth)
+            ++slotStores;
+    }
+    // A path ends here, or the target gets another box.
+    void noteStoresEnd() {
+        if (slotStores > 0) fewestStores = std::min(fewestStores, slotStores);
+    }
+    int storesOfOneBox() {
+        noteStoresEnd();
+        return lambdaStores ? 2
+               : fewestStores == std::numeric_limits<int>::max() ? 0
+                                                                 : fewestStores;
+    }
+
     bool isTargetIdent(const ast::Expr* e) {
         auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
         if (!id) return false;
@@ -30724,7 +30762,18 @@ struct BoxEscapeWalker {
             noteSlotWrites(n->args);
             const bool fillsArray =
                 copyRoot && builtinKeepsNoRawEntry(n, "", n->args.size());
-            for (auto& a : n->args) expr(a.value.get(), /*safeRead=*/fillsArray);
+            for (std::size_t i = 0; i < n->args.size(); ++i) {
+                const ast::Expr* arg = n->args[i].value.get();
+                // §37.8 (v0.377): a primary-constructor slot that takes a
+                // reference of its own leaves the local's to the local.
+                // In an arm of a conditional the local hands its box over.
+                const bool slot = !copyRoot && primarySlotHoldsArgument &&
+                                  primarySlotHoldsArgument(*n, i);
+                noteSlotStore(arg, slot);
+                expr(arg, /*safeRead=*/fillsArray ||
+                              (slot && isTargetIdent(
+                                           expr_queries::throughAsAndBang(arg))));
+            }
             return;
         }
         if (auto* w = dynamic_cast<const ast::WithExpr*>(e)) {
@@ -30821,13 +30870,27 @@ struct BoxEscapeWalker {
                dynamic_cast<const ast::MarkedTransferExpr*>(e);
     }
 
+    static bool isBranchOrLoop(const ast::Stmt* s) {
+        return dynamic_cast<const ast::IfStmt*>(s) ||
+               dynamic_cast<const ast::WhileStmt*>(s) ||
+               dynamic_cast<const ast::ForStmt*>(s) ||
+               dynamic_cast<const ast::TryStmt*>(s) ||
+               dynamic_cast<const ast::CaseStmt*>(s);
+    }
+
     void stmt(const ast::Stmt* s) {
         if (!s || escaped) return;
+        const int depth = branchDepth;
+        if (isBranchOrLoop(s)) ++branchDepth;
+        const auto leave =
+            llvm::make_scope_exit([this, depth] { branchDepth = depth; });
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s)) {
             // fix-forward #6753: the slot-write question records that the
             // scanned root declares its target (see `declSeen`).
             if (slotWriteMode && static_cast<const void*>(ld) == target)
                 declSeen = true;
+            if (static_cast<const void*>(ld) == target)
+                targetBranchDepth = branchDepth;
             // Binding the target into ANOTHER local escapes it (the new local may
             // be returned/stored/aliased). Walk the initializer as an escape
             // position — its sub-reads (e.g. `o as T`) are still recognized.
@@ -30972,6 +31035,8 @@ struct BoxEscapeWalker {
             // source local); the scanned root declares it here.
             if (slotWriteMode && static_cast<const void*>(lc) == target)
                 declSeen = true;
+            if (static_cast<const void*>(lc) == target)
+                targetBranchDepth = branchDepth;
             // fix #6309 / §5.1 / §8.6 / §21.1 / §28.9 (v0.338): the §21.1
             // `const` SPELLING of the box alias relaxation added to the
             // LocalDecl arm above — the same mirror #3417 made when it admitted
@@ -31006,13 +31071,13 @@ struct BoxEscapeWalker {
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s)) {
             if (leavesWithStrings(r->value.get())) { escaped = true; return; }
-            expr(r->value.get(), /*safeRead=*/false); return;
+            expr(r->value.get(), /*safeRead=*/false); noteStoresEnd(); return;
         }
         if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(s)) {
             expr(es->expr.get(), /*safeRead=*/false); return;
         }
         if (auto* ts = dynamic_cast<const ast::ThrowStmt*>(s)) {
-            expr(ts->value.get(), /*safeRead=*/false); return;
+            expr(ts->value.get(), /*safeRead=*/false); noteStoresEnd(); return;
         }
         if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(s)) {
             // fix #2960 / §8.6 / §28.9: a plain `:=` overwrite of the
@@ -31060,6 +31125,9 @@ struct BoxEscapeWalker {
                     : -1;
                 if (kind < 0) { escaped = true; return; }
                 if (as->op == "??=" && kind <= 0) { escaped = true; return; }
+                noteStoresEnd();
+                if (as->op == ":=" && branchDepth == targetBranchDepth)
+                    slotStores = 0;
                 sawManagedAssignment = true;
                 if (kind > 0) sawBoxAssignment = true;
                 return;
@@ -31330,6 +31398,10 @@ void Emitter::collectBoxReleaseEligible(
     // callee's body proof, read over THIS body (a local bound to a lambda
     // literal is admitted only when this body declares it and never writes
     // it). Both passes read it, so pass 2 stays a superset of pass 1.
+    const auto boxPrimarySlotArg = [this](const ast::NewExpr& ne,
+                                          std::size_t i) {
+        return primarySlots_->holdsArgument(ne, i);
+    };
     const auto boxFnValueArg =
         [this, &body](const ast::Expr* callee, std::size_t i) {
             return functionValueCalleeParamNonEscaping(callee, i, body);
@@ -31360,6 +31432,7 @@ void Emitter::collectBoxReleaseEligible(
                 };
             w.userCallArgNonEscaping = boxUserArg;   // fix #6149
             w.functionValueParamNonEscaping = boxFnValueArg;  // #9206
+            w.primarySlotHoldsArgument = boxPrimarySlotArg;
             // Round 0 reads an EMPTY map, which disables the relaxation
             // everywhere and reproduces the pre-#6309 verdicts exactly; later
             // rounds read the previous round's.
@@ -31400,9 +31473,21 @@ void Emitter::collectBoxReleaseEligible(
         w.boxAliasBorrowTargets = &boxAliasBorrowTargets;   // fix #6309
         w.userCallArgNonEscaping = boxUserArg;               // fix #6149
         w.functionValueParamNonEscaping = boxFnValueArg;     // #9206
+        w.primarySlotHoldsArgument = boxPrimarySlotArg;
         for (auto& s : body) { w.stmt(s.get()); if (w.escaped) break; }
         bool hasManagedBox =
             isPlusOneBoxProducer(ld) || w.sawBoxAssignment;
+        if (hasManagedBox) {
+            BoxEscapeWalker n{ctx_, static_cast<const void*>(ld),
+                              [this](const ast::Expr* value) {
+                                  return boxLocalAssignmentSourceKind(value);
+                              },
+                              /*isKnownBoxReceiver=*/{}};
+            n.slotWriteMode = true;  // walks the whole body
+            n.primarySlotHoldsArgument = boxPrimarySlotArg;
+            for (auto& s : body) n.stmt(s.get());
+            primarySlots_->noteStores(ld, n.storesOfOneBox());
+        }
         if (w.escaped || !hasManagedBox) continue;
         // A sidecar alloca cannot survive an async/iterator suspension unless
         // it has its own frame field. Do not arm reassignment management for a
@@ -36347,13 +36432,11 @@ void Emitter::collectBoxStorageFields() {
         // implementation note). The dynamic discipline is that test, and it
         // leaves every non-box occupant alone.
         //
-        // The balance is the base's own: the box a caller passes is the
-        // caller's +1 (the escape analysis keeps the caller's local from
-        // releasing it — the constructor argument ESCAPES), so the dynamic
-        // release drops that one +1 exactly as the box-only release did. A
-        // non-box occupant is left alone, which is the fix: the base handed a
-        // class instance and a string to `bz_box_release` (a fatal
-        // over-release and a SEGV respectively).
+        // The reference that the release drops is the one that
+        // `PrimaryCtorSlots::store` gave the slot. A non-box occupant is left
+        // alone, which is the fix: the base handed a class instance and a
+        // string to `bz_box_release` (a fatal over-release and a SEGV
+        // respectively).
         const bool isPrimaryCtorParam = primaryCtorParamFields.count(m) != 0;
         // fix #8438 (§28.9 / §8.6, v0.357): a field an IMPORTER can write is
         // not box-ONLY when the dynamic discipline is available for it. The

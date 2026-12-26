@@ -190,6 +190,19 @@ bool isNullLiteral(const ast::Expr* e) {
     return e && dynamic_cast<const ast::NullLiteralExpr*>(e) != nullptr;
 }
 
+const ast::Expr* throughAsAndBang(const ast::Expr* e) {
+    for (;;) {
+        auto* b = dynamic_cast<const ast::PostfixBangExpr*>(e);
+        auto* t = dynamic_cast<const ast::TypeTestExpr*>(e);
+        if (b)
+            e = b->operand.get();
+        else if (t && t->op == "as")
+            e = t->operand.get();
+        else
+            return e;
+    }
+}
+
 // fix #4653 (§28.3 K1.5 "Calls lend by default", §21.1 *Runtime `const` locals*
 // "Ownership", v0.307): the four materializer recognizers
 // (`isFreshBorrowingArrayMaterializerLocal`, `isFreshGroupByToArrayLocal`,

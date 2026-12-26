@@ -13,6 +13,8 @@
 namespace bezel::codegen::expr_queries {
 const ast::Expr* peelPostfixBang(const ast::Expr* e);
 bool isNullLiteral(const ast::Expr* e);
+// The operand whose value `e as T` and `e!` pass on, through any number of them.
+const ast::Expr* throughAsAndBang(const ast::Expr* e);
 bool collectionLiteralElementsAllFresh(const ast::CollectionLiteralExpr* lit);
 const ast::CollectionLiteralExpr* degenerateCoalesceCollectionLiteral(const ast::Expr* init);
 const ast::CollectionLiteralExpr* localInitCollectionLiteral(const ast::Expr* init);
