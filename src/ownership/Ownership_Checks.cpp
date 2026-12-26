@@ -27824,7 +27824,11 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
     // An `owned`-returning call (row 1), a mint-announcing return (rows 2–3), a
     // recognized fresh static factory and a builtin call are not classified
     // here, so they stay admitted. // per §28.8, §28.3.5
-    if (callResultIsAnnouncedBorrow(argValue)) {
+    //
+    // fix #11203 (§36.4, §38.2, v0.377): the producers table decides for every
+    // other form too. A cast (`s as T`), a `?.` read and an arm that names an
+    // owned local are borrows by their rows, and no branch below looks at them.
+    if (callResultIsAnnouncedBorrow(argValue) || storesProvenBorrow(argValue)) {
         reportBorrowAtOwnedSink(argValue.span.begin);
         return true;
     }
@@ -27869,17 +27873,6 @@ bool MethodOwnership::checkOwnedArgOtherBorrow(const ast::Expr& argValue) {
             return false;
         if (!isNamedOwnedBinding(*body) && !ownedArgSourceIsBorrow(*body))
             return false;
-        reportBorrowAtOwnedSink(argValue.span.begin);
-        return true;
-    }
-    // fix #11263 (§36.4, the `a ?? b` row, §17.15, v0.376): the built-in `??`
-    // is the meet of its arms, and this sink did not look at it. An arm that
-    // is a borrow, a binding atom whose body names an owned binding included,
-    // makes the meet a borrow. A meet with an owned arm stays with
-    // `checkCoalesceMeetMixed`.
-    if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e);
-        be && be->op == "??") {
-        if (!storesProvenBorrow(*be)) return false;
         reportBorrowAtOwnedSink(argValue.span.begin);
         return true;
     }

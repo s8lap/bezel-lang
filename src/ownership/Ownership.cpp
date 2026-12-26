@@ -12657,6 +12657,12 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             slot || targetIsOwnedField(*as.target))
             handleOwnedFieldAssignment(as, /*borrowAlreadyFlagged=*/false,
                                        slot);
+        // The same at the slot or the property that `:=` gives an owned value.
+        if ((indexerSetterTakesOwned(*as.target) ||
+             propertySetterTakesOwned(*as.target)) &&
+            (callResultIsAnnouncedBorrow(*as.value) ||
+             storesProvenBorrow(*as.value)))
+            reportBorrowAtOwnedSink(as.value->span.begin);
         if (const auto* id =
                 dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
             for (auto& [sym, st] : states_) {
@@ -13206,7 +13212,9 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
         // `Add` does, with the same diagnostic (`reportOnce`: a pair already
         // reported by `checkOwnedArgSource` is not reported twice).
         // // per §28.6, §28.11
-        if (callResultIsAnnouncedBorrow(*as.value))
+        // fix #10954 (§36.4, v0.377): every other form the table proves too.
+        if (callResultIsAnnouncedBorrow(*as.value) ||
+            storesProvenBorrow(*as.value))
             reportBorrowAtOwnedSink(as.value->span.begin);
     }
     if (const auto* id =
