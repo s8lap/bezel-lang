@@ -9787,7 +9787,8 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
     // are excluded (their borrow-lifetime model is frame-based, not scope-based).
     if (const auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
         if (isDeferredActivationCallResult(e)) return;
-        if (forEachLentArgument(*call, [](const ast::Expr&) {}) ||
+        if (isFunctionValueCall(*call) ||
+            forEachLentArgument(*call, [](const ast::Expr&) {}) ||
             (call->callee && dynamic_cast<sema::ChoiceCaseSymbol*>(
                                  ctx_.exprSymbol(*call->callee)))) {
             reportCarriedRoots(e);
@@ -12452,6 +12453,13 @@ bool MethodOwnership::forEachLentArgument(
     return true;
 }
 
+bool MethodOwnership::isFunctionValueCall(const ast::CallExpr& call) const {
+    if (!call.callee) return false;
+    const sema::TypeRef* callee = ctx_.exprType(*call.callee);
+    return callee && callee->kind == sema::TypeRef::Kind::Function &&
+           !dynamic_cast<sema::MethodSymbol*>(ctx_.exprSymbol(*call.callee));
+}
+
 sema::Symbol* MethodOwnership::shorterLivedSource(sema::Symbol* a,
                                                   sema::Symbol* b) {
     for (sema::Symbol* s : {a, b})
@@ -13580,6 +13588,58 @@ bool MethodOwnership::anyCarriedSourceLiveAt(
         }
     }
     return false;
+}
+
+sema::Symbol* MethodOwnership::aliasedLocal(const sema::Symbol* sym) const {
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    // LOCALDECL-ONLY: a `const` binds a value (§21.1)
+    const auto* decl = local ? dynamic_cast<const ast::LocalDecl*>(local->decl)
+                             : nullptr;
+    const auto* name = decl ? dynamic_cast<const ast::IdentifierExpr*>(
+                                  peelTopCastBang(decl->initializer.get()))
+                            : nullptr;
+    if (!name ||
+        scopedAssignedSyms_.count(const_cast<sema::LocalSymbol*>(local)) ||
+        !(isBorrowableType(local->declType) ||
+          common::isBorrowBearingBuiltinClassRef(local->declType)))
+        return nullptr;
+    auto* source = ctx_.exprSymbol(*name);
+    return dynamic_cast<sema::LocalSymbol*>(source) ? source : nullptr;
+}
+
+void MethodOwnership::forEachCarriedOwner(
+    const sema::Symbol* holder,
+    const std::function<void(sema::Symbol*)>& fn) const {
+    std::vector<const sema::Symbol*> work{holder};
+    std::unordered_set<const sema::Symbol*> seen{holder};
+    const auto borrowed = [&](const sema::Symbol* s) -> const LocalOwnership* {
+        const auto state = states_.find(const_cast<sema::Symbol*>(s));
+        return state != states_.end() && state->second.source &&
+                       state->second.state == OwnershipState::Borrowed
+                   ? &state->second
+                   : nullptr;
+    };
+    const auto reach = [&](sema::Symbol* source) {
+        if (!seen.insert(source).second) return;
+        if (borrowed(source) || aliasedLocal(source))
+            work.push_back(source);
+        else if (!recordBorrowLocalSource_.count(source))
+            fn(source);
+    };
+    while (!work.empty()) {
+        const sema::Symbol* const view = work.back();
+        work.pop_back();
+        anyCarriedSourceLiveAt(view, kWholeBody, [&](sema::Symbol* source) {
+            reach(source);
+            return false;
+        });
+        if (const LocalOwnership* st = borrowed(view)) {
+            reach(st->source->sym);
+            for (sema::Symbol* source : st->otherSources) reach(source);
+        } else if (sema::Symbol* source = aliasedLocal(view)) {
+            reach(source);
+        }
+    }
 }
 
 sema::Symbol* MethodOwnership::carriedEscapeBoundSourceLiveAt(
@@ -23683,6 +23743,22 @@ void MethodOwnership::collectRecordBorrowRoots(
     if (const auto* call = dynamic_cast<const ast::CallExpr*>(value);
         call && forEachLentArgument(*call, collect))
         return;
+    // A function value's result carries what the value captures and what each
+    // argument contributes (provenance clause 4; announcement table).
+    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value);
+        call && isFunctionValueCall(*call)) {
+        if (const auto* id =
+                dynamic_cast<const ast::IdentifierExpr*>(call->callee.get())) {
+            sema::Symbol* function = ctx_.exprSymbol(*id);
+            for (sema::Symbol* source : captureSourcesOf(function))
+                if (source != self) srcs.push_back(source);
+            if (dynamic_cast<const sema::ParameterSymbol*>(function))
+                srcs.push_back(function);
+        }
+        for (const ast::CallArgument& arg : call->args)
+            if (arg.value) collect(*arg.value);
+        return;
+    }
     if (auto* ne = dynamic_cast<const ast::NewExpr*>(value)) {
         // A `new Rec(a, b)` borrow-bearing record carries a borrow from each
         // borrow-carrying constructor argument; record every arg root (the
@@ -32589,6 +32665,12 @@ void MethodOwnership::deferredActivationCaptureSources(
             // lost its scope-bound borrow. Every other type keeps
             // isBorrowableType's answer verbatim.
             // // per §28.3 v0.326, §28.1 v0.326
+            // fix #5697: what the local views is captured with it (§39.1,
+            // provenance clause 1). A frame counts no token (§39.4).
+            if (!common::isCancellationTokenType(ls->declType))
+                forEachCarriedOwner(sym, [&](sema::Symbol* owner) {
+                    out.push_back({id, owner, symbolIsOwnedObligation(owner)});
+                });
             if (ls->declType && !captureTypeIsBorrowBearing(ls->declType) &&
                 !(refByReference &&
                   sema::isDeclarationlessBuiltinClassType(ls->declType)))
@@ -39042,7 +39124,11 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             const sema::TypeRef* pDeclTy = nullptr;
             if (ps->declType) pDeclTy = ctx_.resolvedType(*ps->declType);
             else pDeclTy = ps->resolvedDeclType;
-            if (pDeclTy && !isBorrowableType(pDeclTy) &&
+            const bool classForced =
+                pDeclTy && pDeclTy->isResolvedTypeParam() && pDeclTy->astNode &&
+                pDeclTy->astNode->name &&
+                owningElemParamIsClassForced(pDeclTy->astNode->name->parts.back());
+            if (pDeclTy && !classForced && !isBorrowableType(pDeclTy) &&
                 !(refByReference &&
                   sema::isDeclarationlessBuiltinClassType(pDeclTy)))
                 continue;
@@ -39086,6 +39172,14 @@ void MethodOwnership::checkScopedAdmission(const ast::Expr& callNode,
             // (`var d := sb; e.Add(d.Xh);` is valid when `sb` precedes `e`),
             // and a built-in method's was refused where it was formed
             // (checkBuiltinMethodReferenceReceiver).
+            // fix #5697: what the local views is captured with it (§39.1,
+            // provenance clause 1).
+            forEachCarriedOwner(sym, [&](sema::Symbol* owner) {
+                anyCapture = true;
+                nonThisCaptures.push_back(id);
+                const auto* local = dynamic_cast<const sema::LocalSymbol*>(owner);
+                sources.push_back({id, owner, local ? local->decl : nullptr});
+            });
             if (ls->declType && !isBorrowableType(ls->declType) &&
                 !(refByReference &&
                   sema::isDeclarationlessBuiltinClassType(ls->declType) &&

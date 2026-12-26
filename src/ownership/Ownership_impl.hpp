@@ -4412,6 +4412,13 @@ private:
     bool anyCarriedSourceLiveAt(
         const sema::Symbol* holder, std::uint32_t atOffset,
         const std::function<bool(sema::Symbol*)>& fn) const;
+    // The local that `sym`, never reassigned, is another name of. The scan of
+    // `scoped` positions runs ahead of the dataflow and has no states to ask.
+    sema::Symbol* aliasedLocal(const sema::Symbol* sym) const;
+    // Visit the bindings at the end of that walk, which view no other.
+    void forEachCarriedOwner(
+        const sema::Symbol* holder,
+        const std::function<void(sema::Symbol*)>& fn) const;
 
     // §9.7 / stdlib §4.14 / §4.15 (v0.307): given an expression whose STATIC
     // TYPE is a borrow-bearing record or a builtin span view, return the live
@@ -4976,6 +4983,8 @@ private:
     // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
     // reports one: the one whose scope ends first bounds the value.
     sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b);
+    // Does `call` invoke a function value, not a method?
+    bool isFunctionValueCall(const ast::CallExpr& call) const;
     // Visit the plain arguments of a static call whose result borrows what each of
     // them contributes: no `ref`, `out`, `scoped` or `owned` one. False for any
     // other call, and for a declared return of a bare type parameter, which counts
