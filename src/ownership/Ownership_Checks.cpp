@@ -9571,7 +9571,8 @@ bool MethodOwnership::checkFnValueCapturesEscape(
         // skipped it and the returned closure read the payload the
         // scope-end active-case pass had already disposed.
         const bool moveOnlyCapture =
-            it != states_.end() && isLiveMoveOnlyChoiceLocal(sym);
+            it != states_.end() &&
+            (isLiveMoveOnlyChoiceLocal(sym) || ownsMoveOnlyValue(sym));
         if (st->state != OwnershipState::Owned && !moveOnlyCapture)
             continue;
         // Belt-and-braces: confirm the captured local's declared type is
@@ -10372,6 +10373,8 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
     }
 }
 
+static const sema::TypeRef* symbolTypeRef(const sema::Symbol* sym);
+
 bool MethodOwnership::isOwnedTrackedLocal(sema::Symbol* sym) const {
     if (!sym) return false;
     auto it = states_.find(sym);
@@ -10403,7 +10406,24 @@ bool MethodOwnership::isEscapeBoundLocal(sema::Symbol* sym) const {
     // local is disposed at scope end; the caught exception is disposed by the
     // runtime when the arm completes. A borrow of either may not escape.
     return isOwnedTrackedLocal(sym) || isCatchBorrow(sym) ||
-           isEnumeratorOwnedLoopVariable(sym);
+           isEnumeratorOwnedLoopVariable(sym) || ownsMoveOnlyValue(sym);
+}
+
+bool MethodOwnership::ownsMoveOnlyValue(const sema::Symbol* sym) const {
+    const auto* parameter = dynamic_cast<const sema::ParameterSymbol*>(sym);
+    const sema::TypeRef* type = parameter && parameter->declType
+                                    ? ctx_.resolvedType(*parameter->declType)
+                                    : symbolTypeRef(sym);
+    const char* kind = nullptr;
+    if (!type || borrowOnlyMoveOnlyArmBindings_.count(sym) ||
+        !common::isMoveOnlyValueType(type, ctx_, kind))
+        return false;
+    if (parameter && parameter->modifier == "ref") return false;
+    const auto it = states_.find(const_cast<sema::Symbol*>(sym));
+    return it == states_.end()
+               ? parameter != nullptr
+               : it->second.state == OwnershipState::Owned ||
+                     it->second.state == OwnershipState::Borrowed;
 }
 
 bool MethodOwnership::isEnumeratorOwnedLoopVariable(
@@ -12989,7 +13009,6 @@ bool MethodOwnership::reportParameterCaptureInCollection(
 // Defined further down, beside the §30.5 indirect-escape check that first
 // needed them; the await-borrow alias arm of `borrowSourceForExpr` reads both.
 static bool isPatternATaskType(const sema::TypeRef* rt);
-static const sema::TypeRef* symbolTypeRef(const sema::Symbol* sym);
 
 sema::Symbol* MethodOwnership::objectTypedOwnedRootBorrowSource(
     const ast::Expr& rhs) {
@@ -13158,6 +13177,13 @@ sema::Symbol* MethodOwnership::carriedSource(const sema::Symbol& holder,
         return false;
     });
     return source;
+}
+
+sema::Symbol* MethodOwnership::matchBindingSource(const sema::Symbol* sym) {
+    const auto bound = matchBindingScrutinee_.find(sym);
+    if (bound == matchBindingScrutinee_.end()) return nullptr;
+    sema::Symbol* whole = ctx_.exprSymbol(*peelTopCastBang(bound->second));
+    return ownsMoveOnlyValue(whole) ? whole : borrowSourceForExpr(*bound->second);
 }
 
 sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
@@ -13485,6 +13511,11 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                               objectTypedOwnedRootBorrowSource(rhs) != nullptr;
         const bool arrayGate =
             !baseGate && isBorrowableOwnedSinkType(ctx_.exprType(rhs));
+        // A bare read of a move-only value moves (§15.3), and one of a match
+        // binding borrows. #11225
+        const char* moveOnlyKind = nullptr;
+        if (common::isMoveOnlyValueType(ctx_.exprType(rhs), ctx_, moveOnlyKind))
+            return matchBindingSource(ctx_.exprSymbol(*shape1Core));
         if (baseGate || arrayGate) {
             if (const ast::IdentifierExpr* root =
                     identifierRootThroughCastBang(rhs)) {
@@ -13507,7 +13538,8 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                                                 : heldSource(pin->second);
                 }
                 if ((baseGate && (isOwnedTrackedLocal(sym) ||
-                                  isEnumeratorOwnedLoopVariable(sym))) ||
+                                  isEnumeratorOwnedLoopVariable(sym) ||
+                                  ownsMoveOnlyValue(sym))) ||
                     isFreshOwnedArrayMaterializerLocal(sym))
                     return sym;
                 // §31.1, §27.6 (#10910): a method reference over the caught
@@ -13524,9 +13556,8 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                     isBorrowableOwnedSinkType(ctx_.exprType(rhs)))
                     return sym;
                 // §19.3: a match binding borrows from what its scrutinee does.
-                if (const auto bound = matchBindingScrutinee_.find(sym);
-                    baseGate && bound != matchBindingScrutinee_.end())
-                    return borrowSourceForExpr(*bound->second);
+                if (baseGate && matchBindingScrutinee_.count(sym))
+                    return matchBindingSource(sym);
                 // Multi-hop alias chain (#386 case 3): the re-borrow's root is
                 // not itself owned but is a tracked local that already carries
                 // a borrow source — it was bound from a re-borrow of an owned
@@ -14484,6 +14515,20 @@ void MethodOwnership::registerCaseArmBorrowSources(
                     matchBindingScrutinee_[ls] = scrutinee;
                     break;
                 }
+    // A payload that a match over an owning choice does not transfer is borrowed
+    // from the choice (§35.5).
+    const char* kind = nullptr;
+    if (common::isMoveOnlyValueType(ctx_.exprType(*scrutinee), ctx_, kind) &&
+        !owningMatchScrutineeForm(scrutinee))
+        for (const ast::CaseArm& arm : arms) {
+            std::vector<const ast::Node*> anchors;
+            collectArmBindingAnchors(arm.pattern.get(), anchors);
+            for (const auto& s : ctx_.symbols())
+                if (auto* ls = dynamic_cast<sema::LocalSymbol*>(s.get());
+                    ls && std::find(anchors.begin(), anchors.end(), ls->decl) !=
+                              anchors.end())
+                    matchBindingScrutinee_[ls] = scrutinee;
+        }
     // §35.5: the binding's source is the SCRUTINEE's source. Resolve the
     // scrutinee to its root identifier symbol; the transitive DFS in
     // carriedEscapeBoundSourceLiveAt then resolves that symbol's OWN carried
@@ -25906,7 +25951,8 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
     // holders are matched by symbol identity, not just name.
     const sema::Symbol* consumed = nullptr;
     if (consumedSym) {
-        if (states_.count(const_cast<sema::Symbol*>(consumedSym)))
+        if (states_.count(const_cast<sema::Symbol*>(consumedSym)) ||
+            ownsMoveOnlyValue(consumedSym))
             consumed = consumedSym;
     } else {
         for (auto& [sym, st] : states_)

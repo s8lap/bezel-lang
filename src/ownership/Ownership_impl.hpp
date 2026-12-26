@@ -5041,6 +5041,9 @@ private:
     // The shortest-lived local that a value held in `holder` borrows at `at`.
     sema::Symbol* carriedSource(const sema::Symbol& holder, std::uint32_t at);
     sema::Symbol* borrowSourceForExpr(const ast::Expr& rhs);
+    // What a match binding borrows from: its scrutinee, or the scrutinee's own
+    // source (§19.3). Null for a symbol that is no such binding.
+    sema::Symbol* matchBindingSource(const sema::Symbol* sym);
     // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
     // reports one: the one whose scope ends first bounds the value.
     sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b);
@@ -6009,6 +6012,10 @@ private:
     // borrow (store-to-field, out/ref param, multi-hop alias, closure
     // capture). // per §28.3, §31.1
     bool isEscapeBoundLocal(sema::Symbol* sym) const;
+
+    // A live local or parameter that disposes the move-only value it holds
+    // (§15.3), which a binding to a storage read or a match binding does not.
+    bool ownsMoveOnlyValue(const sema::Symbol* sym) const;
 
     // fix #7891 (§28.9, §15.3, §35.4, v0.357): is `sym` a LIVE local of an
     // owning-classified choice type — the move-only local §28.9's capture
@@ -9066,8 +9073,8 @@ private:
     std::unordered_set<const sema::Symbol*> heldBorrowFrameHolders_;
     // The locals declared with a call whose value is a frame.
     std::unordered_set<const sema::Symbol*> heldFrameLocals_;
-    // The scrutinee that a whole-value arm binding (`case a.F of var v => …`)
-    // borrows from. An arm binding has no entry in `states_`. // per §39.3
+    // The scrutinee that an arm binding borrows from: a whole-value one
+    // (`case a.F of var v => …`), or a payload of an owning choice. An arm binding has no entry in `states_`. // per §39.3
     std::unordered_map<const sema::Symbol*, const ast::Expr*>
         matchBindingScrutinee_;
     // Set once any holder is bound in this method (`bindHeldBorrows`): the

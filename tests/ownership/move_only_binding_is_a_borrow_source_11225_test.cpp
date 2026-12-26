@@ -1,0 +1,150 @@
+// Issue #11225 — `var s := a[0]; a := other;` over an owning inline array `a` was accepted,
+// and `s` then named an object that the store had disposed. A lambda's `out owned` slot and
+// a payload of an owning choice were open in the same way.
+//
+// §15.3: moving or overwriting a move-only local is frozen while a borrow of it is live, "a
+// borrow of any slot's object included". §39.2: so is the callee's slot of an `out owned`
+// parameter. §39.1: a borrow may not outlive its source.
+#include <string>
+
+#include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
+#include "test_harness.hpp"
+
+using bezel::test::notRefused;
+
+namespace {
+
+std::string program(const std::string& body, const std::string& members = "") {
+    return R"(module M;
+import System;
+import System.Collections.Generic;
+public class R
+  public N: int;
+  public constructor(n: int) N := n; end constructor;
+  public method Get(): int => N;
+  public method Me(): R => this;
+  destructor N := -9; end destructor;
+end R;
+public choice P
+  One(owned V: R),
+  Nil;
+end P;
+)" + members + R"(
+public class Program
+  public static method Run(c: bool): int
+    )" + body + R"(
+    return 0;
+  end Run;
+  public static method Main(): int => Run(true);
+end Program;
+)";
+}
+
+}  // namespace
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           overwrite_under_a_live_slot_borrow_is_refused_spec_15_3) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"local",
+              program("var a: [2 owned]R := [new R(1), new R(2)]; var s := "
+                      "a[0]; a := [new R(3), new R(4)]; "
+                      "Console.WriteLine(s.N);")},
+             {"whole move",
+              program("var a: [2 owned]R := [new R(1), new R(2)]; var s := "
+                      "a[0]; var b := a; Console.WriteLine(s.N + b[1].N);")},
+             {"loop",
+              program("var a: [2 owned]R := [new R(1), new R(2)]; for var x "
+                      "in a do a := [new R(3), new R(4)]; "
+                      "Console.WriteLine(x.N); end;")},
+             {"lambda local",
+              program("var f := lambda() => do var a: [2 owned]R := [new "
+                      "R(1), new R(2)]; var s := a[0]; a := [new R(3), new "
+                      "R(4)]; Console.WriteLine(s.N); end; f();")},
+             {"payload of a choice",
+              program("var q: P := P.One(new R(1)); var s: R? := null; case "
+                      "q of One(var v) => do s := v; end, Nil => "
+                      "Console.WriteLine(0) end case; q := P.Nil; "
+                      "Console.WriteLine(s!.N);")}},
+            "is still live"),
+        std::string{});
+}
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           overwrite_of_a_borrowed_out_slot_is_refused_spec_39_2) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"`out owned` array",
+              program("U.G(out var r); Console.WriteLine(r[0].N);",
+                      "public class U public F: R? := null; public static "
+                      "method G(out owned r: [2 owned]R): () r := [new "
+                      "R(1), new R(2)]; var s := r[0]; r := [new R(3), new "
+                      "R(4)]; Console.WriteLine(s.N); end G; end U;")},
+             {"plain `out` array",
+              program("U.G(out var r); Console.WriteLine(r[0].N);",
+                      "public class U public F: R? := null; public static "
+                      "method G(out r: [2 owned]R): () r := [new R(1), new "
+                      "R(2)]; var s := r[0]; r := [new R(3), new R(4)]; "
+                      "Console.WriteLine(s.N); end G; end U;")},
+             {"lambda",
+              program("var f := lambda(out owned r: R) => do r := new R(1); "
+                      "var s := r; r := new R(2); Console.WriteLine(s.N); "
+                      "end; f(out var z); Console.WriteLine(z.N);")}},
+            "is still live"),
+        std::string{});
+}
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           slot_borrow_may_not_outlive_its_array_spec_39_1) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"outer local",
+              program("var s: R? := null; do var a: [2 owned]R := [new "
+                      "R(1), new R(2)]; s := a[0]; end; "
+                      "Console.WriteLine(s!.N);")},
+             {"field",
+              program("var k := new U(); k.G(); Console.WriteLine(k.F!.N);",
+                      "public class U public F: R? := null; public method "
+                      "G(): () var a: [2 owned]R := [new R(1), new R(2)]; F "
+                      ":= a[0]; end G; end U;")},
+             {"collection",
+              program("var xs := new Array<R>(); do var a: [2 owned]R := "
+                      "[new R(1), new R(2)]; xs.Add(a[0]); end; "
+                      "Console.WriteLine(xs[0].N);")}},
+            "`a` is an owned scope-bound local"),
+        std::string{});
+}
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           returned_closure_over_an_owning_array_is_refused_spec_27_5) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"array",
+              program("var f := U.G(); Console.WriteLine(f());",
+                      "public class U public F: R? := null; public static "
+                      "method G(): () -> int var a: [2 owned]R := [new "
+                      "R(1), new R(2)]; return lambda() => a[0].N; end G; "
+                      "end U;")},
+             {"slot borrow",
+              program("var f := U.G(); Console.WriteLine(f());",
+                      "public class U public F: R? := null; public static "
+                      "method G(): () -> int var a: [2 owned]R := [new "
+                      "R(1), new R(2)]; var s := a[0]; return lambda() => "
+                      "s.N; end G; end U;")}},
+            "whose source is disposed at scope end"),
+        std::string{});
+}
+
+BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
+           payload_borrow_may_not_outlive_its_choice_spec_35_5) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"outer local",
+              program("var s: R? := null; do var q: P := P.One(new R(1)); "
+                      "case q of One(var v) => do s := v; end, Nil => "
+                      "Console.WriteLine(0) end case; end; "
+                      "Console.WriteLine(s!.N);")}},
+            "would outlive its source `q`"),
+        std::string{});
+}

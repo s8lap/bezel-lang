@@ -13076,6 +13076,11 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             if (rhsCore && exprIsOwnedFieldRead(*rhsCore))
                 aliasSrc = ctx_.exprSymbol(*rhsCore);
         }
+        // §15.3: the store disposes the displaced value of a move-only binding.
+        if (ownsMoveOnlyValue(ctx_.exprSymbol(*id)) &&
+            !isOwnedTrackedLocal(ctx_.exprSymbol(*id)))
+            checkConsumeFreeze(id->name, as.target->span.begin,
+                               ctx_.exprSymbol(*id));
         for (auto& [sym, st] : states_) {
             if (!refersTo(sym, *id)) continue;
             // §22.3 + §28.8: assigning an owned value to an `out owned`
@@ -17657,7 +17662,9 @@ void MethodOwnership::seedCapturedOuterLocals(
     if (const std::vector<sema::Symbol*>* ownParams = ctx_.lambdaParams(&lam)) {
         for (sema::Symbol* sym : *ownParams) {
             auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-            if (!ps || ps->modifier != "owned") continue;
+            // An `out owned` slot is frozen as a local is (§39.2). #11225
+            if (!ps || (ps->modifier != "owned" && ps->modifier != "out owned"))
+                continue;
             if (ownedParamMarkerErased(*ps, ctx_)) continue;
             LocalOwnership lo;
             lo.state = OwnershipState::Owned;
@@ -18710,6 +18717,10 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                                  disposeAliasChainRoot(rsym, states_))
                         aliasSrc = root;
                 }
+                if (ownsMoveOnlyValue(ctx_.exprSymbol(*tid)) &&
+                    !isOwnedTrackedLocal(ctx_.exprSymbol(*tid)))
+                    checkConsumeFreeze(tid->name, as->target->span.begin,
+                                       ctx_.exprSymbol(*tid));
                 for (auto& [sym, st] : states_) {
                     if (!refersTo(sym, *tid)) continue;
                     if (st.state == OwnershipState::Owned && st.maybeConsumed &&

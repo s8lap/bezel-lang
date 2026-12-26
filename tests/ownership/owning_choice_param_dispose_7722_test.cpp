@@ -791,9 +791,9 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
 // OF IT IS HELD PAST THE CALL: the same local at two formals (`Take33`), as
 // an argument and inside a nested consumer call (`Take39`, and the case
 // construction `Outer.W(a52, Take52(a52))`), a payload borrow taken before
-// the call and read after it (`Take42`, `Take49`, and `M48` on its own
+// the call and read after it (`Take42`, and `M48` on its own
 // parameter), and a callee that RETURNS a borrow of its parameter's payload
-// (`PeekR`, `PeekP`); and an ARM BINDING over the method's own parameter
+// (`PeekR`); and an ARM BINDING over the method's own parameter
 // that is live while the parameter is consumed inside the arm (`ArmTake`),
 // stored in a borrow field (`ArmStore`) or handed to a method that stores it
 // (`ArmPass`). The pre-call mark zero-stores the slot once, before the
@@ -804,7 +804,8 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
 // forced-ASan leg reports a use-after-free but not a leak). Sema accepts
 // every shape here today; if a later change rejects one (§15.3 *Parameter
 // passing*, v0.359: "The caller's argument expression is in moved-from state
-// after the call"), that shape leaves this row with the flip.
+// after the call"), that shape leaves this row with the flip. #11225 rejects a
+// payload binding kept past the call (`Take49`) or returned (`PeekP`): both left.
 // RED under the wrong fix 9fbdc5699 (heap-use-after-free; lane r42-f35-7722
 // probes f33 / f39 / f42 / f48 / f49 / f52 / f46b / f47b / g02 / g04 / g08).
 BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
@@ -833,11 +834,6 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "class Pk "
         "  public constructor() end constructor; "
         "  public method PeekR(o: OChoice): Res? return o.Get(); end PeekR; "
-        "  public method PeekP(o: OChoice): Res? "
-        "    var res: Res? := null; "
-        "    case o of Text(var r) => do res := r; end, Empty => () end; "
-        "    return res; "
-        "  end PeekP; "
         "end Pk; "
         "class Program "
         "  public static method TakeA(o: OChoice): int return 1; end TakeA; "
@@ -852,7 +848,6 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "    if rr <> null then n := n + rr!.V; end if; "
         "    return n; "
         "  end M48; "
-        "  public static method Take49(p: OChoice): int return p.Describe(); end Take49; "
         "  public static method Take52(p: OChoice): int return p.Describe(); end Take52; "
         "  public static method TakeG(p: OChoice): int return p.Describe(); end TakeG; "
         "  public static method ArmTake(o: OChoice): int "
@@ -893,19 +888,11 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "      if rr <> null then tot := tot + rr!.V; end if; "
         "      var a48 := OChoice.Text(new Res()); "
         "      tot := tot + M48(a48); "
-        "      var a49 := OChoice.Text(new Res()); "
-        "      var keep: Res? := null; "
-        "      case a49 of Text(var r) => do keep := r; end, Empty => () end; "
-        "      var n49 := Take49(a49); "
-        "      if keep <> null then tot := tot + keep!.V; end if; "
         "      var a52 := OChoice.Text(new Res()); "
         "      var w52 := Outer.W(a52, Take52(a52)); "
         "      var a46 := OChoice.Text(new Res()); "
         "      var r46 := pk.PeekR(a46); "
         "      if r46 <> null then tot := tot + r46!.V; end if; "
-        "      var a47 := OChoice.Text(new Res()); "
-        "      var r47 := pk.PeekP(a47); "
-        "      if r47 <> null then tot := tot + r47!.V; end if; "
         "      var b1 := OChoice.Text(new Res()); "
         "      tot := tot + ArmTake(b1); "
         "      var b2 := OChoice.Text(new Res()); "
@@ -925,7 +912,7 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(r.stdoutText.find("A=200") != std::string::npos);
-    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "over=0 tot=16800");
+    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "over=0 tot=14800");
     BEZEL_EXPECT_FALSE(
         bezel::test::diagnosticMessageContains(r, "sanitizer fired"));
 }
