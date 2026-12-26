@@ -6623,6 +6623,10 @@ void MethodOwnership::collectReturnBorrowRoots(
                 if (a.value)
                     collectReturnBorrowRoots(*a.value, kRootDerived, out);
             }
+        } else if (common::producesFreshOwnedValue(*ce, ctx_)) {
+            // fix #8413 (§36.5, row 1): an `owned` return announces an owned
+            // value, which borrows from no source of the call.
+            return;
         }
         next = ce->callee.get();
     } else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e))
