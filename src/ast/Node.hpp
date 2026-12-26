@@ -1364,6 +1364,10 @@ struct UnaryExpr : Expr {
     // alternative (c), at a field/slot operand as not yet lowered, issue
     // #5923); no other pass reads it.
     std::unique_ptr<Expr> replacement;
+    // §37.1: set by the ownership pass on the `move` of `(move x).Dispose()`. No
+    // other owner takes the object, so the slot keeps it: its disposal at the scope
+    // end does nothing more to a disposed object than free it.
+    bool disposedInPlace = false;
 };
 
 // §17.4: `is`, `is not`, `as` — relational-level keyword operators whose

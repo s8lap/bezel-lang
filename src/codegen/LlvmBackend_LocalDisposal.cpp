@@ -9782,7 +9782,7 @@ void Emitter::registerUnwindOwnedParam(sema::Symbol* psym,
         !isBuiltinExceptionTypeRef(rt) && !isBuiltinExceptionTypeRef(resolvedRt))
         return;
     Disposal d{slot, nullptr};
-    if (ps->autoDropAtScopeEnd) {
+    if (ps->autoDropAtScopeEnd || ps->dischargedByArmTransfer) {
         // §28.3 v0.152 (#1008 Part B): the ownership pass flagged this dropped
         // owned parameter for affine auto-drop — dispose it at method end on
         // BOTH the normal and unwind edges (the null-guarded dynamic dispatch a

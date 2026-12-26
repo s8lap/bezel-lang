@@ -8004,6 +8004,20 @@ llvm::AllocaInst* Emitter::localSlot(const ast::Expr& e) {
 }
 
 
+// The slot of a local or `owned` parameter whose null-guarded disposal covers the
+// paths that did not consume it (`dischargedByArmTransfer`, §38.4 K7.4).
+llvm::AllocaInst* Emitter::perPathDisposedSlot(const ast::IdentifierExpr& id) {
+    sema::Symbol* sym = ctx_.exprSymbol(id);
+    bool perPath = false;
+    if (auto* ps = dynamic_cast<const sema::ParameterSymbol*>(sym))
+        perPath = ps->dischargedByArmTransfer;
+    else if (auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym))
+        // LOCALDECL-ONLY: a `const` binds no owned value (§21.1)
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl))
+            perPath = ld->dischargedByArmTransfer;
+    return perPath ? localSlot(id) : nullptr;
+}
+
 // §27.5: route a local/param access through its shared heap cell when the
 // variable has been boxed for capture; otherwise use the alloca directly.
 //

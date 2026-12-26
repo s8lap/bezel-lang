@@ -88,11 +88,10 @@ class C
     return bad;
   end G;
 
-  // (7) First-landing operand bound: an `owned` PARAMETER in arm position is
-  // declined with reasons (per-path scope-end machinery for parameters is
-  // tracked with #2080's residuals).
-  public static method H(owned p: Res): int
-    var v := (if C.T() then owned p else new Res(2)).Id;
+  // (7) First-landing operand bound: an `owned` class or interface parameter is
+  // admitted in arm position (#8457); one of any other kind is still declined.
+  public static method H(owned p: StringBuilder): int
+    var v := (if C.T() then owned p else new StringBuilder("ab")).Length;
     // CHECK: :[[@LINE-1]]:{{[0-9]+}}: the arm transfer marker `owned p` is supported only on a plain `var` owned local
     // CHECK-SAME: (§28.3 K3.4/K7.4, v0.209; #2080)
     return v;

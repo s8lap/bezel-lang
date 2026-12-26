@@ -23937,6 +23937,7 @@ private:
     llvm::Value* refParamAddr(const ast::Expr& e, llvm::Type*& elemTy);
 
     llvm::AllocaInst* localSlot(const ast::Expr& e);
+    llvm::AllocaInst* perPathDisposedSlot(const ast::IdentifierExpr& id);
 
     // §27.5: given a local/param slot, return the address at which the
     // variable's value actually lives and set `elemTy` to its type. For an

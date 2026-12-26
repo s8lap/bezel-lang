@@ -6889,6 +6889,16 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                          capturedStringCellOwned(
                              static_cast<const void*>(loc->decl)));
                 }
+                if (llvm::AllocaInst* slot = perPathDisposedSlot(*id)) {
+                    // The disposal stays registered for the paths after this
+                    // `return`, and skips the null slot on this one (§38.4 K7.4).
+                    retSlot = slot;
+                    if (v && v->getType()->isPointerTy() && !cellVars_.count(slot)) {
+                        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                             slot);
+                        retSlot = nullptr;
+                    }
+                }
             }
             // fix #7537 (§15.3 *Return* + *Parameter passing*, §28.1 clause 1,
             // §35.4, v0.350): `return p;` where `p` is a by-value-move

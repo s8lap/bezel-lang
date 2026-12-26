@@ -1747,6 +1747,8 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
                 if (auto* ldAt = dynamic_cast<const ast::LocalDecl*>(lsAt->decl)) {
                     if (ldAt->dischargedByArmTransfer) continue;
                 }
+            } else if (auto* psAt = dynamic_cast<sema::ParameterSymbol*>(sym)) {
+                if (psAt->dischargedByArmTransfer) continue;  // #8457
             }
             // fix #5134 (§35.5 *The owning match*, §28.3 K3.4, v0.308): a
             // §35.5 owning-match TRANSFERRED payload binding (fix #5134's

@@ -1484,6 +1484,22 @@ void MethodOwnership::recordMovesInMaybeEvaluated(Walk&& walk, bool absorbing,
     flagPerPathDisposal(skipped);
 }
 
+static bool isDeclaredClassOrInterface(const sema::TypeRef* t) {
+    return t && t->kind == sema::TypeRef::Kind::Named && t->declaration &&
+           (t->declaration->kind == ast::TypeDeclKind::Class ||
+            t->declaration->kind == ast::TypeDeclKind::Interface) &&
+           !t->declaration->isValueBuiltin;
+}
+
+// An `owned` parameter that `dischargedByArmTransfer` can give a per-path
+// disposal (§38.4 K7.4). A state machine keeps its parameters in its frame, whose
+// disposal does not read the flag.
+bool MethodOwnership::isPerPathOwnedParam(const sema::ParameterSymbol& ps) const {
+    return ps.modifier == "owned" && !isAsync_ && !sawYield_ &&
+           isDeclaredClassOrInterface(ps.declType ? ctx_.resolvedType(*ps.declType)
+                                                  : ps.resolvedDeclType);
+}
+
 // K7.4's per-path scope-end disposal for the plain `var` locals a meet has
 // just made maybe-consumed (`before` is the state ahead of the met
 // construct); see `recordMovesInMaybeEvaluated` above.
@@ -1499,6 +1515,9 @@ void MethodOwnership::flagPerPathDisposal(const BlockState& before) {
         if (st.state != OwnershipState::Owned || !st.maybeConsumed) continue;
         auto pre = before.find(sym);
         if (pre == before.end() || pre->second.maybeConsumed) continue;
+        if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+            ps && isPerPathOwnedParam(*ps))
+            ps->dischargedByArmTransfer = true;
         auto* ls = dynamic_cast<sema::LocalSymbol*>(sym);
         // LOCALDECL-ONLY: an Owned, maybe-consumed local carries a disposal obligation, and a runtime `const` may not hold an owned production (§21.1 Ownership), so no `const` reaches this
         auto* ld = ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
@@ -3389,6 +3408,14 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // §37.3 *Who may call `Dispose()`*, before the by-name discharge below:
         // a refused receiver must not change a tracked local's state.
         checkDisposalCall(*call);
+        if (const auto* callee =
+                dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+            callee && callee->member == "Dispose" && callee->target)
+            if (const auto* marked = dynamic_cast<const ast::UnaryExpr*>(
+                    lookThroughForceUnwrap(callee->target.get()));
+                marked && marked->op == "move" &&
+                isDeclaredClassOrInterface(ctx_.exprType(*callee->target)))
+                const_cast<ast::UnaryExpr*>(marked)->disposedInPlace = true;
         // §28.11 "Storing a borrow" (v0.180, #1539): a borrow of a
         // scope-bound owned local stored (via Add/Insert/…) into a
         // BORROWING collection that provably outlives that scope is
@@ -43010,13 +43037,7 @@ void MethodOwnership::consumeMarkedArmTransfer(std::string_view name,
     auto* ls = dynamic_cast<sema::LocalSymbol*>(sym);
     // LOCALDECL-ONLY: #3591 see above
     const ast::LocalDecl* ld = ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
-    const bool classValued =
-        ls && ls->declType &&
-        ls->declType->kind == sema::TypeRef::Kind::Named &&
-        ls->declType->declaration &&
-        (ls->declType->declaration->kind == ast::TypeDeclKind::Class ||
-         ls->declType->declaration->kind == ast::TypeDeclKind::Interface) &&
-        !ls->declType->declaration->isValueBuiltin;
+    const bool classValued = ls && isDeclaredClassOrInterface(ls->declType);
     // fix #7907 (§28.3.4 producers, §28.3 K3.4/K7.4, v0.357): a builtin
     // collection CLASS (`Array<T>`, `Dictionary<K,V>`, `OwningArray<T>`, ...,
     // stdlib §3.1) carries no `ast::TypeDecl`, so the `declaration` test above
@@ -43073,10 +43094,14 @@ void MethodOwnership::consumeMarkedArmTransfer(std::string_view name,
     // half of the gate, never the class-valued one. // per §35.5, §28.3
     // K3.4, v0.308
     const bool ownTransferBind = isOwningMatchTransferredArmBinding(sym);
-    if ((!ld && !ownTransferBind) || !(classValued || builtinCollectionValued)) {
+    // An `owned` parameter is a named owned binding too (§20, #8457).
+    if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+        ps && isPerPathOwnedParam(*ps)) {
+        ps->dischargedByArmTransfer = true;
+    } else if ((!ld && !ownTransferBind) || !(classValued || builtinCollectionValued)) {
         // Targeted first-landing bound: per-path scope-end disposal is wired
         // for plain class/interface LOCALS (null-guarded dynamicDispose);
-        // owned parameters and collection-/task-valued bindings need their
+        // other owned parameters and task-valued bindings need their
         // own scope-end machinery. Decline with reasons, never a silent
         // per-path leak or double-free. // per §28.3 K3.4/K7.4 v0.209 (#2080)
         report(

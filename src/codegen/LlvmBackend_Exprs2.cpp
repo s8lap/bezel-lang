@@ -1412,11 +1412,12 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
                         return !ld->isUsing && taskLocalOwnsFrame(ld);
                     return false;
                 }();
-                if (loc->isUsing || isIterVarAutoDrop ||
-                    loc->autoDropAtScopeEnd || isArmTransferDischarge ||
-                    isPlainVarAutoDropAtScopeEnd ||
-                    isOwningMatchTransferConsume ||
-                    isClaimedIterableSource || isOwnedTaskLocalMove) {
+                if (!un.disposedInPlace &&
+                    (loc->isUsing || isIterVarAutoDrop ||
+                     loc->autoDropAtScopeEnd || isArmTransferDischarge ||
+                     isPlainVarAutoDropAtScopeEnd ||
+                     isOwningMatchTransferConsume ||
+                     isClaimedIterableSource || isOwnedTaskLocalMove)) {
                     if (llvm::AllocaInst* slotAI = localSlot(*id)) {
                         llvm::Type* ety = nullptr;
                         llvm::Value* addr = boxedStorage(slotAI, ety);
@@ -1427,6 +1428,19 @@ llvm::Value* Emitter::lowerUnary(const ast::UnaryExpr& un) {
                                 llvm::ConstantPointerNull::get(ptrTy()), addr);
                         }
                     }
+                }
+            } else if (auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
+                       ps && !un.disposedInPlace &&
+                       (ps->dischargedByArmTransfer ||
+                        (ps->autoDropAtScopeEnd && ctx_.exprType(*id) &&
+                         ctx_.exprType(*id)->declaration))) {
+                // The disposal at the end of the body skips a null slot (§38.4 K7.4).
+                if (llvm::AllocaInst* slotAI = localSlot(*id)) {
+                    llvm::Type* ety = nullptr;
+                    llvm::Value* addr = boxedStorage(slotAI, ety);
+                    if (ety && ety->isPointerTy())
+                        builder_.CreateStore(llvm::ConstantPointerNull::get(ptrTy()),
+                                             addr);
                 }
             } else if (auto* fs = dynamic_cast<sema::FieldSymbol*>(sym)) {
                 // #818 / §28.8.1: `move _field` (an UNQUALIFIED owned-field move —

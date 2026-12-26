@@ -1462,6 +1462,10 @@ struct ParameterSymbol : Symbol {
     // end on BOTH the normal and unwind edges (dynamicDispose), the same as a
     // dropped owned local. A param discharged on some path is not flagged.
     bool autoDropAtScopeEnd = false;
+    // §38.3 K3.4, §38.4 K7.4 (#8457): `LocalDecl::dischargedByArmTransfer` for an
+    // `owned` class or interface parameter. The marked arm nulls the slot, and the
+    // null-guarded disposal at the end of the body covers the other paths.
+    bool dischargedByArmTransfer = false;
     // §27.4 (v0.183, #1408): non-null when this lambda parameter was written
     // as a record-destructuring pattern (`(Entry(k, v)) => ...`). The
     // parameter itself binds no name (`name` stays empty); `resolvedDeclType`

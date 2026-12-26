@@ -2828,6 +2828,7 @@ private:
     // recorded (axiom A7's deferred bound, v0.359).
     // K7.4 per-path disposal flag for the locals a meet newly made
     // maybe-consumed (Ownership_Checks.cpp). // per §28.3 K7.4, v0.359
+    bool isPerPathOwnedParam(const sema::ParameterSymbol& ps) const;
     void flagPerPathDisposal(const BlockState& before);
     void recordMovesInBinaryOperands(const ast::BinaryExpr& be,
                                      bool skipBareMoves);

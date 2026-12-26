@@ -6709,16 +6709,22 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
     // plain `var` owned class/interface LOCAL, so locals_ always has the
     // slot.
     if (auto* mt = dynamic_cast<const ast::MarkedTransferExpr*>(&e)) {
-        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(e))) {
+        llvm::AllocaInst* slot = nullptr;
+        sema::Symbol* sym = ctx_.exprSymbol(e);
+        if (auto* ls = dynamic_cast<sema::LocalSymbol*>(sym)) {
             auto it = locals_.find(ls->decl);
-            if (it != locals_.end()) {
-                llvm::Type* ety = nullptr;
-                llvm::Value* addr = boxedStorage(it->second, ety);
-                llvm::Value* v = builder_.CreateLoad(ptrTy(), addr, "arm.take");
-                builder_.CreateStore(
-                    llvm::ConstantPointerNull::get(ptrTy()), addr);
-                return v;
-            }
+            if (it != locals_.end()) slot = it->second;
+        } else if (dynamic_cast<sema::ParameterSymbol*>(sym)) {
+            auto it = paramSlots_.find(sym);
+            if (it != paramSlots_.end()) slot = it->second;
+        }
+        if (slot) {
+            llvm::Type* ety = nullptr;
+            llvm::Value* addr = boxedStorage(slot, ety);
+            llvm::Value* v = builder_.CreateLoad(ptrTy(), addr, "arm.take");
+            builder_.CreateStore(
+                llvm::ConstantPointerNull::get(ptrTy()), addr);
+            return v;
         }
         return llvm::PoisonValue::get(ptrTy());  // rejected upstream
     }
