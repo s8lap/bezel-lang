@@ -7378,8 +7378,11 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
                    calleeType->funcParams[arg].type &&
                    calleeType->funcParams[arg].type->kind ==
                        sema::TypeRef::Kind::Function;
-        // A query that runs before it returns, `xs.Any(f)` (stdlib §5).
-        return member && !ctx_.exprSymbol(*callee) &&
+        if (!member || ctx_.exprSymbol(*callee)) return false;
+        // A comparer or a factory (stdlib §3, §4), and a query that runs before it
+        // returns, `xs.Any(f)` (stdlib §5).
+        return member->member == "Sort" || member->member == "Sorted" ||
+               (member->member == "GetOrAdd" && arg == 1) ||
                sema::stdlibLinqCallbackLookup(member->member, args.size(), arg);
     };
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -8491,6 +8494,12 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         // A call in the body of a closure that is only formed here is not checked:
         // the use is where that closure is invoked or passed (§39.3).
         if (call->callee) {
+            if (const auto* literal =
+                    dynamic_cast<const ast::LambdaExpr*>(call->callee.get());
+                literal && !insideLambda) {
+                std::set<const ast::LambdaExpr*> visited;
+                checkTransitiveCapturesDisposed(*literal, visited, call->span.begin);
+            }
             if (const auto* calleeId =
                     dynamic_cast<const ast::IdentifierExpr*>(call->callee.get())) {
                 if (sema::Symbol* sym = ctx_.exprSymbol(*calleeId)) {
