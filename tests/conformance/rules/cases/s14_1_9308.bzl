@@ -9,7 +9,8 @@
 //! notes: Harvested from the #9050 review (r3_nested_generic), reduced to one entry. `Outer<A>` holds an
 //!   `Inner<A>`, so `Inner`'s `K` is substituted by `Outer`'s own parameter, which `Main` instantiates at
 //!   string: the substitution composes through two levels. Trace: the last iteration (i = 199) puts "a199" ->
-//!   Conn("x"); `Go` returns the one drained entry's line, "a199:x;".
+//!   Conn("x"); `Go` returns the one drained entry's line, "a199:x;". `Outer.Put` hands `c` over with
+//!   `move`, as §38.2 requires of a named binding.
 module Conf;
 public class Conn
   public Name: string;
@@ -33,7 +34,7 @@ public class Inner<K> where K: hashable
 end Inner;
 public class Outer<A> where A: hashable
   private owned _in: Inner<A> := new Inner<A>();
-  public method Put(k: A, owned c: Conn) => _in.Put(k, c);
+  public method Put(k: A, owned c: Conn) => _in.Put(k, move c);
   public method Go(): string => _in.Go();
 end Outer;
 public class Program

@@ -8140,10 +8140,11 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
         // disposed (§28.3), then control leaves.
         disposeStack_.emplace_back();
         const std::size_t arrowBodyScopeDepth = disposeStack_.size() - 1;
-        // #9543 (§22.3, v0.375): the root scope of an arrow body releases what
-        // its by-value parameters took when they were bound.
-        for (auto& [psym, slot] : pendingOwnedParams_)
-            ownStringSlotsOf(psym, slot, /*bind=*/false);
+        // The drain `lowerScopedBlock` performs for a block body: the root scope
+        // releases what the by-value parameters took when they were bound
+        // (#9543), and owns an `owned` parameter the body does not discharge
+        // (§37.5). #8428
+        registerPendingOwnedParams(/*arrowBody=*/true);
         // fix #633 / §33.4: the same root-scope drain `lowerScopedBlock`
         // performs — Main's args-array disposal is queued in the prolog,
         // before any scope exists. Draining it here gives the array the same
@@ -15491,6 +15492,28 @@ llvm::Value* Emitter::lowerCollectionLiteralElementOrUnitNull(
 }
 
 
+void Emitter::registerPendingOwnedParams(bool arrowBody) {
+    auto pending = std::move(pendingOwnedParams_);
+    pendingOwnedParams_.clear();
+    for (auto& [psym, slot] : pending) {
+        // #9543: see holdsStringSlots
+        ownStringSlotsOf(psym, slot, /*bind=*/false);
+        // The callers of an arrow body keep the slots of an owning inline array:
+        // see `inlineArrayArgOwner` (#11478).
+        const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(psym);
+        const sema::TypeRef* type =
+            !ps ? nullptr
+                : ps->declType ? ctx_.resolvedType(*ps->declType)
+                               : ps->resolvedDeclType;
+        if (arrowBody && type && type->kind == sema::TypeRef::Kind::InlineArray)
+            continue;
+        registerUnwindOwnedParam(psym, slot);
+    }
+    if (arrowBody)
+        for (Disposal& d : disposeStack_.front())
+            if (d.owningChoice) d.choiceKeptByCallerOnUnwind = true;
+}
+
 bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& body,
                                std::size_t startIdx,
                                const std::vector<Disposal>* scopeDisposals,
@@ -15511,15 +15534,7 @@ bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& bo
     // here, where a scope finally exists, then clear so nested scopes don't
     // re-register. (A lambda/thunk body that opens its own root scope inherits
     // an empty pendingOwnedParams_ unless its own bindParameters filled it.)
-    if (disposeStack_.size() == 1 && !pendingOwnedParams_.empty()) {
-        auto pending = std::move(pendingOwnedParams_);
-        pendingOwnedParams_.clear();
-        for (auto& [psym, slot] : pending) {
-            // #9543: see holdsStringSlots
-            ownStringSlotsOf(psym, slot, /*bind=*/false);
-            registerUnwindOwnedParam(psym, slot);
-        }
-    }
+    if (disposeStack_.size() == 1) registerPendingOwnedParams();
     // fix-forward (rev-m07 finding 1) / §22.13 / §28.3 (v0.361): the
     // PER-INSTANTIATION ensureinit a GENERIC class's static method runs before
     // its body (the specialized `$spec` callee — see buildSpecializedMethodFn)

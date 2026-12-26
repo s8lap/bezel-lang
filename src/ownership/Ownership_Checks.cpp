@@ -1555,7 +1555,7 @@ void MethodOwnership::flagPerPathDisposal(const BlockState& before) {
 //
 // A `move x` / `await` unary, a bare identifier and a call or `new` are NOT
 // walked here: the caller's own arms consume those (walking them again would
-// record the same consume twice). A collection literal ARGUMENT keeps #9670's
+// record the same consume twice). A collection literal keeps #9670's
 // plain walk (no arm join can arise inside it). A marked-arm construct is
 // `processMarkedArmConstruct`'s (`recordMovesIn` returns for it unwalked).
 //
@@ -1563,7 +1563,25 @@ void MethodOwnership::flagPerPathDisposal(const BlockState& before) {
 void MethodOwnership::recordDischargeOperandMoves(const ast::Expr& e,
                                                   bool isArgument) {
     if (dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
-        if (isArgument) recordMovesIn(e);
+        const BlockState before = states_;
+        recordMovesIn(e);
+        // Another `return` may leave the local owned (K7.4). The `move` nulls
+        // the slot, so its disposal is per path.
+        if (!isArgument)
+            for (const auto& [sym, st] : states_) {
+                const auto pre = before.find(sym);
+                const auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+                // LOCALDECL-ONLY: a `const` binds no owned value (§21.1)
+                const auto* ld =
+                    ls ? dynamic_cast<const ast::LocalDecl*>(ls->decl) : nullptr;
+                const char* kind = nullptr;
+                if (ld && !ls->isUsing && st.state == OwnershipState::MovedFrom &&
+                    pre != before.end() && !pre->second.maybeConsumed &&
+                    pre->second.state == OwnershipState::Owned &&
+                    !common::isMoveOnlyValueType(ls->declType, ctx_, kind))
+                    const_cast<ast::LocalDecl*>(ld)->dischargedByArmTransfer =
+                        true;
+            }
         return;
     }
     const auto* be = dynamic_cast<const ast::BinaryExpr*>(&e);
@@ -11907,6 +11925,58 @@ thread_local std::vector<GenericReceiverCaptureObligation>*
     tlGenericReceiverCaptureObligations = nullptr;
 }  // namespace
 
+thread_local GenericOwnedLoans* tlGenericOwnedLoans = nullptr;
+
+void MethodOwnership::noteHeldOwnedParameter(const ast::Expr& returned) {
+    if (!tlGenericOwnedLoans || !enclosingMethod_) return;
+    forEachValueArm(returned, [&](const ast::Expr& arm) {
+        const auto* made = dynamic_cast<const ast::NewExpr*>(&arm);
+        const sema::TypeRef* type =
+            made && made->type ? ctx_.resolvedType(*made->type) : nullptr;
+        if (!type || !type->declaration ||
+            type->declaration->kind != ast::TypeDeclKind::Record)
+            return;
+        for (const ast::CallArgument& arg : made->args) {
+            const auto* name = dynamic_cast<const ast::IdentifierExpr*>(
+                peelTopCastBang(arg.value.get()));
+            const auto* param =
+                name ? dynamic_cast<const sema::ParameterSymbol*>(
+                           ctx_.exprSymbol(*name))
+                     : nullptr;
+            if (!param || param->modifier != "owned" ||
+                !typeRefIsClassAssumedTypeParam(ctx_.exprType(*name)))
+                continue;
+            for (std::size_t i = 0; i < enclosingMethod_->params.size(); ++i)
+                if (enclosingMethod_->params[i].name == param->name)
+                    tlGenericOwnedLoans->held[enclosingMethod_].insert(i);
+        }
+    });
+}
+
+void MethodOwnership::noteOwnedClassArguments(const ast::CallExpr& call) {
+    const ast::MethodDecl* callee =
+        tlGenericOwnedLoans ? common::calleeMethodDecl(call, ctx_) : nullptr;
+    if (!callee || callee->genericParams.empty()) return;
+    CalleeFormals formals;
+    formals.declParams = &callee->params;
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        const std::size_t at = boundParamIndex(call.args, i, formals);
+        const ast::Expr* value = call.args[i].value.get();
+        if (at >= callee->params.size() || !value ||
+            callee->params[at].modifier != "owned" ||
+            !callee->params[at].type)
+            continue;
+        const sema::TypeRef* formal =
+            ctx_.resolvedType(*callee->params[at].type);
+        const sema::TypeRef* given = ctx_.exprType(*value);
+        if (formal && formal->isResolvedTypeParam() && given &&
+            (isBorrowableType(given) ||
+             common::isBorrowBearingBuiltinClassRef(given)))
+            tlGenericOwnedLoans->classCalls.push_back(
+                {callee, at, call.span.begin});
+    }
+}
+
 std::vector<GenericReceiverCaptureObligation>*
 activeGenericReceiverCaptureObligations() {
     return tlGenericReceiverCaptureObligations;
@@ -16829,10 +16899,9 @@ void MethodOwnership::checkSetErasingPositionsInExpr(const ast::Expr& e) {
 // DECLARATION-SITE positions of a member are the ones #8031's K8 mark already
 // reaches (a field initializer, an auto-property initializer, a parameter's
 // default value, a contract clause, a class invariant); the EXPRESSION-body
-// positions are the `=> E` bodies, which are not a block body and so never
-// reached `run`.
+// positions are the `=> E` bodies of a property and its accessors.
 //
-// A BLOCK body is deliberately NOT walked here: `run` classifies it already,
+// The body of a method or operator is NOT walked here: `run` classifies it,
 // and walking it twice would report the same position twice. The same holds
 // for an accessor BLOCK body — a block getter runs the full pass
 // (`runGetterBody`) when its body is proved confined, and a `set(owned)`
@@ -16872,11 +16941,7 @@ void MethodOwnership::scanMemberForSetErasingPositions(
         checkSetErasingPositionsInExpr(*p);
         callBoundedParams_.clear();
     };
-    if (auto* md = dynamic_cast<const ast::MethodDecl*>(&m)) {
-        if (md->bodyKind == ast::MethodBodyKind::Expression) exBody(md->exprBody);
-    } else if (auto* od = dynamic_cast<const ast::OperatorDecl*>(&m)) {
-        if (od->bodyKind == ast::MethodBodyKind::Expression) exBody(od->exprBody);
-    } else if (auto* fd = dynamic_cast<const ast::FieldDecl*>(&m)) {
+    if (auto* fd = dynamic_cast<const ast::FieldDecl*>(&m)) {
         // An INSTANCE field initializer and a STATIC one alike: both are
         // declaration-site expressions, and both run at a point where the
         // stored closure can outlive the frame that formed it.
@@ -36691,19 +36756,7 @@ void MethodOwnership::scopedPreScan(
     scopedPreScanVerdicts();
 }
 
-// fix #10468 (§28.14, §5.11, v0.366): the same walk over an `=> E` body, which
-// is exactly `return E`. The set-erasing positions it queues are dropped:
-// `scanMemberForSetErasingPositions` judges an expression body's own.
-void MethodOwnership::scopedPreScanExprBody(const ast::Expr& exprBody) {
-    preScanInCallCallee_ = false;
-    scopedBlockEndStack_.push_back(exprBody.span.end);
-    scopedPreScanExpr(exprBody);
-    scopedBlockEndStack_.pop_back();
-    setErasingCheckQueue_.clear();
-    scopedPreScanVerdicts();
-}
-
-// The verdicts `scopedPreScan` and `scopedPreScanExprBody` queue in their walk.
+// The verdicts `scopedPreScan` queues in its walk.
 void MethodOwnership::scopedPreScanVerdicts() {
     // §32.5 (#1719): run after the whole walk so a callback local's lambda /
     // method-reference initializer and the flow-insensitive reassignment set are
@@ -37284,6 +37337,7 @@ void MethodOwnership::scopedPreScanExpr(const ast::Expr& e) {
         if (callee && dynamic_cast<sema::ExternDeclSymbol*>(
                           ctx_.exprSymbol(*callee)))
             externOutCaptureCallQueue_.push_back(ce);
+        noteOwnedClassArguments(*ce);
     } else if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e))
         callee = nc->callee.get();
     // fix #7259 (§28.3 closure bullet *Set-erasing positions*, clause 4
@@ -41487,7 +41541,7 @@ void MethodOwnership::checkAccessorCallBounded(
     if (exprBody) {
         // A getter's `=> E` IS its returned value, so a call-bounded source
         // there is the return sink — the twin of the expression-bodied
-        // method's (`runExprBodyOwningReturnCheck`) and of a lambda's `=> E`
+        // method's and of a lambda's `=> E`
         // (`callBoundedWalkExpr`), frame residence under a deferred-activation
         // declared type included.
         sema::ParameterSymbol* src =
@@ -43601,141 +43655,6 @@ void MethodOwnership::finishBindAtom(const ast::BindExpr& bx) {
             states_.erase(it);
         }
         everOwnedPlainLocals_.erase(lsym);
-    }
-}
-
-// §17.15 / K8.5 (#2098, review F2): see the declaration comment — the
-// `=>`-body structural siblings of finishBindAtom's staged rejections.
-void MethodOwnership::checkBindAtomExprBodyStaged(const ast::BindExpr& bx) {
-    const common::TypeParamResolver identity =
-        [](const sema::TypeRef* t) { return t; };
-    std::vector<const sema::Symbol*> ownedClauseSyms;
-    for (std::size_t i = 0; i < bx.clauses.size(); ++i) {
-        const auto& cl = bx.clauses[i];
-        if (!cl || !cl->initializer) continue;
-        const bool ownedProduction =
-            common::bindClauseIsOwnedProduction(*cl, ctx_, identity);
-        // (a) producerState-vs-predicate mismatch: an owned producer the
-        // shared disposal predicate does not claim — codegen registers no
-        // boundary disposal, so accepting it here would silently leak
-        // (the `=> (var t := C.Get(); 0)` Task-frame shape).
-        if (!ownedProduction &&
-            producerState(*cl->initializer) == OwnershipState::Owned) {
-            report(
-                Severity::Error, cl->initializer->span.begin,
-                std::string("this owned initializer form is not "
-                "supported for a binding-atom clause (`") +
-                std::string(cl->name) +
-                "`) in this version — bind it at statement level "
-                "(`using var`, §28.10) (§17.15 / §28.3 K8.5, v0.216)");
-            continue;
-        }
-        if (!ownedProduction) continue;
-        if (sema::LocalSymbol* lsym = findLocalSymbol(*cl))
-            ownedClauseSyms.push_back(lsym);
-        // (b) conditional consume: spelled somewhere in the atom but not on
-        // the straight-line evaluation — the same K7.4 bound the block-body
-        // dataflow cross-check enforces, derived structurally.
-        if (common::bindClauseConsumedInAtom(bx, i) &&
-            !common::bindClauseConsumedUnconditionally(bx, i)) {
-            report(
-                Severity::Error, cl->initializer->span.begin,
-                std::string("binding-atom binding `") +
-                std::string(cl->name) +
-                "` is consumed on only some paths inside the atom — "
-                "per-path boundary disposal (K7.4) is not supported "
-                "for a binding atom in this version; consume it "
-                "unconditionally, or bind it at statement level "
-                "(§17.15 / §28.3 K8.5, v0.216)");
-        }
-    }
-    if (ownedClauseSyms.empty()) return;
-    // (c) closures referencing owned clause bindings — conservative in `=>`
-    // position (the precise #1958 captured-consume scan needs the dataflow;
-    // a block body keeps read captures legal).
-    std::vector<const ast::LambdaExpr*> lambdas;
-    std::function<void(const ast::Expr*)> findLambdas =
-        [&](const ast::Expr* e) {
-            if (!e) return;
-            if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
-                lambdas.push_back(lam);
-                return;
-            }
-            if (auto* nb = dynamic_cast<const ast::BindExpr*>(e)) {
-                for (const auto& c : nb->clauses)
-                    if (c) findLambdas(c->initializer.get());
-                findLambdas(nb->body.get());
-                return;
-            }
-            if (auto* be = dynamic_cast<const ast::BinaryExpr*>(e)) {
-                findLambdas(be->left.get());
-                findLambdas(be->right.get());
-                return;
-            }
-            if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(e)) {
-                findLambdas(ue->operand.get());
-                return;
-            }
-            if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(e)) {
-                findLambdas(cd->condition.get());
-                findLambdas(cd->thenValue.get());
-                findLambdas(cd->elseValue.get());
-                return;
-            }
-            if (auto* ce = dynamic_cast<const ast::CaseExpr*>(e)) {
-                findLambdas(ce->scrutinee.get());
-                for (const auto& arm : ce->arms) {
-                    findLambdas(arm.guard.get());
-                    if (arm.bodyKind == ast::CaseArmBodyKind::Expression)
-                        findLambdas(arm.exprBody.get());
-                }
-                return;
-            }
-            if (auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
-                findLambdas(call->callee.get());
-                for (const auto& a : call->args)
-                    if (a.value) findLambdas(a.value.get());
-                return;
-            }
-            if (auto* ne = dynamic_cast<const ast::NewExpr*>(e)) {
-                for (const auto& a : ne->args)
-                    if (a.value) findLambdas(a.value.get());
-                return;
-            }
-            if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
-                findLambdas(ma->target.get());
-                return;
-            }
-            if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
-                findLambdas(ix->target.get());
-                for (const auto& a : ix->indices)
-                    if (a.value) findLambdas(a.value.get());
-                return;
-            }
-        };
-    for (const auto& cl : bx.clauses)
-        if (cl) findLambdas(cl->initializer.get());
-    findLambdas(bx.body.get());
-    for (const ast::LambdaExpr* lam : lambdas) {
-        std::vector<const ast::IdentifierExpr*> ids;
-        collectLambdaIdentifiers(*lam, ids);
-        for (const ast::IdentifierExpr* id : ids) {
-            sema::Symbol* sym = ctx_.exprSymbol(*id);
-            if (!sym) continue;
-            for (const sema::Symbol* oc : ownedClauseSyms) {
-                if (sym == oc) {
-                    report(
-                        Severity::Error, id->span.begin,
-                        std::string("a closure inside a binding atom may "
-                        "not reference the atom's owned binding `") +
-                        std::string(id->name) +
-                        "` in an expression-bodied member in this version "
-                        "— use a block body (§17.15 / §28.3 K8.5 / §28.3 "
-                        "v0.184, v0.216)");
-                    return;
-                }
-            }
-        }
     }
 }
 

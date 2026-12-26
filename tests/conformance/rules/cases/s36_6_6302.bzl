@@ -9,7 +9,8 @@
 //! notes: r49-m77-10790 probes/corpus-candidates/11099_admit_sound_spelling.bzl.
 //!   The slot is declared with a `Task`-family return, so the formation is
 //!   mint-classified before the substitution and the instantiation is
-//!   admitted; the first line is "3".
+//!   admitted; the first line is "3". `Make` is `async`, because a body that is
+//!   not may not invoke a call-bounded callback that mints a task (§36.6).
 
 module Conf;
 import System;
@@ -17,7 +18,7 @@ import System.Collections.Generic;
 import System.Threading;
 import System.Threading.Tasks;
 public class Q
-  public static method Make<T>(f: () -> Task<T>): Task<T> => f();
+  public static async method Make<T>(f: () -> Task<T>): Task<T> => await f();
 end Q;
 public class Program
   public static method Main(): int

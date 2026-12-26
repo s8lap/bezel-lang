@@ -71,6 +71,21 @@ std::vector<GenericReceiverCaptureObligation>*
 activeGenericReceiverCaptureObligations();
 void setActiveGenericReceiverCaptureObligations(
     std::vector<GenericReceiverCaptureObligation>* sink);
+// §9.7, §3.6 rule 2: a static method that returns `new Rec<T>(a)` over an
+// `owned a: T` returns a borrow of `a` where `T` is a class, and a copy of it
+// where `T` is a value. The body and the calls are met at the end of the pass.
+struct GenericOwnedLoans {
+    // The parameters whose value the returned record holds.
+    std::unordered_map<const ast::MethodDecl*, std::unordered_set<std::size_t>>
+        held;
+    struct Call {
+        const ast::MethodDecl* callee;
+        std::size_t parameter;
+        SourceLocation loc;
+    };
+    std::vector<Call> classCalls;
+};
+extern thread_local GenericOwnedLoans* tlGenericOwnedLoans;
 
 // fix #7483 (§15.3 *Parameter passing* / §22.3, v0.355): is this formal's
 // DECLARED TYPE a MOVE-ONLY VALUE TYPE — the owning inline array
@@ -788,6 +803,8 @@ public:
     // (a nested lambda is a scope of its own); the OVERRIDE fact is the flag
     // the check consults. // per §37.3, §37.9
     void setEnclosingMethod(const ast::MethodDecl* md);
+    // The body is `=> E`, run as the statement it stands for (§22.2).
+    void setIsArrowBody() { isArrowBody_ = true; }
     // fix #9053 (§28.3 K3.1, §28.11, §14.2, §14.4, §3.6 rule 2, v0.359): the
     // analysed body's GENERIC SCOPE — this member's own type parameters and
     // the enclosing type's, with their `where` constraints — for the
@@ -873,27 +890,6 @@ public:
         if (sym == ownedAccessorValue_) return true;
         return dynamic_cast<const sema::ParameterSymbol*>(sym) != nullptr;
     }
-
-    // §28.3 / §5.11 (#1007): apply ONLY the borrow-returned-through-owning-type
-    // check to an expression-bodied method `M(): T => exprBody` (which the full
-    // block dataflow above is not run on). Seeds the parameters so a borrowed
-    // param is classified correctly, then runs `checkBorrowReturnedThroughOwning
-    // Type(exprBody)` and — v0.180, #1547 — `checkStaticBorrowReturn(exprBody)`
-    // when `isStatic` — nothing else, so no unrelated diagnostics are
-    // introduced on expression bodies. // per §28.3, §5.11
-    // `isAsync` (v0.190, SB01-B / #1786): threaded so the Task-family callee-
-    // return check (`checkBorrowReturnedThroughOwningType`) can exempt an
-    // `async` expression body — its `=> E` body is the AWAITED value (type T),
-    // not a task, and an async body auto-satisfies the owned-frame obligation.
-    // Without it, `async method N(v): Task<int> => v` (v0.190) misfires: the
-    // block-body path already passes `methodIsAsync(*md)`, this path did not.
-    void runExprBodyOwningReturnCheck(
-        const ast::Expr& exprBody,
-        const std::vector<sema::Symbol*>* paramSyms,
-        const ast::Type* returnType, bool returnOwned,
-        bool isAsync = false,
-        bool isStatic = false,
-        const GenericReturnContext* genericCtx = nullptr);
 
     // #926 / §28.6 (v0.153): a property/indexer GETTER may not return a freshly-
     // produced owned value — a getter is a borrow-producing position (properties
@@ -1044,8 +1040,8 @@ public:
     // LAMBDA / function-value bodies wherever they appear — the spec is explicit
     // that it governs "a non-`async` method OR lambda". These pre-passes drive
     // the rejection over every lambda in a body/expression that is not otherwise
-    // ownership-analysed for it. #1919 wired them into run() (block method/ctor/
-    // operator bodies) and runExprBodyOwningReturnCheck (`=>` method bodies);
+    // ownership-analysed for it. #1919 wired them into run()
+    // (method, constructor and operator bodies);
     // #1926 additionally wires them into the field-initializer, property/indexer
     // accessor (get AND set), and expression-bodied-operator entry points in
     // checkMember, so they are public. The internal collectors and the single-
@@ -1771,6 +1767,8 @@ private:
     // operator, an accessor, an extension body) — and for those the chain is
     // never admitted. Set by `setEnclosingMethod`. // per §37.3, §37.9
     const ast::MethodDecl* enclosingMethod_ = nullptr;
+    void noteHeldOwnedParameter(const ast::Expr& returned);
+    void noteOwnedClassArguments(const ast::CallExpr& call);
     bool disposeAsyncOverrideBody_ = false;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> nestedLambdaExtents_;
     // §28.3 / §28.6 / §5.11 (#1007): the enclosing method's DECLARED return type
@@ -2726,29 +2724,6 @@ private:
     // caller.
     void checkBindAtomBodyEscape(const ast::BindExpr& bx);
 
-    // §17.15 / K8.5 (#2098, review F2): the `=>`-body STRUCTURAL siblings of
-    // finishBindAtom's staged rejections. An expression-bodied member runs
-    // no ownership dataflow, but codegen lowers the K8.5 boundary
-    // unconditionally via the shared predicate — so the three staged bounds
-    // must hold there too, decidable without states_:
-    //   (a) an owned producer OUTSIDE the shared predicate's decidable set
-    //       (producerState says Owned, bindClauseIsOwnedProduction does not
-    //       claim it — a Task-family mint, a `move`, a `??`-owned): codegen
-    //       would register no boundary disposal — a silent leak; reject.
-    //   (b) a CONDITIONAL consume (consumed per the scan but not on the
-    //       straight-line evaluation — bindClauseConsumedUnconditionally):
-    //       codegen would suppress the boundary disposal while the
-    //       not-selected path leaks (or an IIFE-selected path double-frees);
-    //       reject.
-    //   (c) a closure ANYWHERE inside the atom that references an
-    //       owned-production clause binding (collectLambdaIdentifiers,
-    //       symbol-resolved): the dataflow's #1958 captured-consume scan
-    //       cannot run here, so the reference is conservatively rejected in
-    //       `=>` position (a read capture is legal in a BLOCK body, where
-    //       the precise scan runs; the remedy is a block body).
-    // Called from runExprBodyOwningReturnCheck's atom walk only — block
-    // bodies keep finishBindAtom's precise dataflow cross-check.
-    void checkBindAtomExprBodyStaged(const ast::BindExpr& bx);
 
     // §17.15 (#2098): per-block-visit dedup for processBindAtom (see above).
     // Cleared at the start of every processBlock so fixpoint iterations
@@ -3311,6 +3286,7 @@ private:
     // `states_` and `fieldMovedFrom_` (the lambda body is its own scope) and
     // descends into the lambda's stmts and any nested lambdas.
     void applyUsingVarBorrowPinInLambdaBody(const ast::LambdaExpr& lam);
+    void applyUsingVarBorrowPinInLambdaStmts(const ast::LambdaExpr& lam);
     // fix #8939 (§28.3, v0.359): the lambda-body END-OF-BODY discharge check.
     // `lambdaExitStates_` collects the walker's `states_` at every `return`
     // of the lambda body being walked (the walkers above save / clear /
@@ -3602,8 +3578,7 @@ private:
     // checkGetterFreshOwnedReturn / scanGetterReturns), and a static-method
     // return of a static PROPERTY read stays admitted because
     // ownedArgSourceIsBorrow does not classify a property read as a borrow.
-    // Fires from handleReturn (block bodies) and runExprBodyOwningReturnCheck
-    // (`=>` expression bodies). // per §28.3, §28.6
+    // Fires from handleReturn. // per §28.3, §28.6
     void checkStaticBorrowReturn(const ast::Expr& e);
 
     // §28.3 (v0.196, #1885) — the INSTANCE-method sibling of
@@ -3621,8 +3596,8 @@ private:
     // (checkStaticBorrowReturn), owning-type returns
     // (checkBorrowReturnedThroughOwningType), bare-T returns
     // (checkBareTypeParamReturn admits parameter-sourced borrows, §28.3 v0.194),
-    // and receiver-sourced returns. Fires from handleReturn and
-    // runExprBodyOwningReturnCheck. // per §28.3, §26.7
+    // and receiver-sourced returns. Fires from
+    // handleReturn. // per §28.3, §26.7
     void checkInstanceBorrowReturn(const ast::Expr& e);
     bool returnValueIsFreshOwned(const ast::Expr& e);
 
@@ -3646,14 +3621,13 @@ private:
     // patterns, which are wrong at every class / interface instantiation. With an
     // EMPTY source set the factory regime governs the body instead (checkStatic-
     // BorrowReturn / the factory rule) — this check is a no-op there. Fires from
-    // handleReturn (block bodies) and runExprBodyOwningReturnCheck (`=>` bodies).
-    // // per §28.3 v0.194, §3.6 rule 2
+    // handleReturn. // per §28.3 v0.194, §3.6 rule 2
     void checkBareTypeParamReturn(const ast::Expr& e);
     // §28.3 (v0.194, #1801 S6): precompute `returnIsBareTypeParam_` and
     // `bareReturnSourceSetEmpty_` from the declared return type, the static-ness,
     // the parameter symbols (for the source set), and the threaded generic context
     // (for positional recognition and the `where T: value` exclusion). Runs once
-    // at the top of run() / runExprBodyOwningReturnCheck(), before any return is
+    // at the top of run(), before any return is
     // classified. // per §28.3 v0.194
     void computeBareReturnContext(
         const std::vector<sema::Symbol*>* paramSyms,
@@ -3726,9 +3700,8 @@ private:
     // `return _transactions` leak is the separate #1007 case). An `owned` return
     // type is the legal transfer and is exempt. Scoped to owned FIELD `move`s
     // only; owned-LOCAL returns (`var r := new T(); return r;`) are a separate
-    // concern (#1006a) and are NOT handled here. Fires from handleReturn (block
-    // bodies) and runExprBodyOwningReturnCheck (`=>` expression bodies).
-    // // per §28.6
+    // concern (#1006a) and are NOT handled here. Fires from
+    // handleReturn. // per §28.6
     void checkOwnedFieldReturn(const ast::Expr& e);
 
     // fix #4311 (§30.5 "Result lifetime and task disposal", Pattern A result
@@ -3751,8 +3724,7 @@ private:
     // `out owned` parameter. Scoped to the PLAIN `Task` head only, never
     // `OwningTask` (Pattern B) — mirrors `checkBorrowReturnedThroughOwningType`'s
     // `plainTaskInSyncBody` gate's documented two-pattern split. Fires from
-    // handleReturn (block bodies) and runExprBodyOwningReturnCheck (`=>`
-    // expression bodies). // per §30.5, §28.3, §28.6
+    // handleReturn. // per §30.5, §28.3, §28.6
     void checkAsyncPatternABorrowedIdentifierReturn(const ast::Expr& e);
 
     // fix #5949 follow-up (§30.5 kind 1, v0.338): true when the current body
@@ -3769,8 +3741,8 @@ private:
 
     // fix #4349 (§30.5 Pattern A / §28.3 Producers, v0.298): the LAMBDA-BODY
     // sibling of `checkAsyncPatternABorrowedIdentifierReturn`. The latter is
-    // wired only into `handleReturn` / `runExprBodyOwningReturnCheck` (the
-    // entry points for a top-level METHOD's own return statements / expression
+    // wired only into `handleReturn` (the
+    // entry point for a top-level METHOD's own return statements / expression
     // body) and is never invoked for a lambda's own body — lambda bodies are
     // walked by the separate `checkLambdaTaskFamilyBorrowReturns{,Expr}`
     // pre-pass (SB01-B), a DIFFERENT, narrower question (whether the lambda
@@ -3880,6 +3852,9 @@ private:
     // True while that walk is in a body no dataflow judges: an expression body,
     // an initializer or a getter, with the lambdas they contain.
     bool localsHaveNoDataflow_ = false;
+    // `=> move x` and `=> (move x)!.Dispose()` are accepted, unlike the same
+    // text in a block.
+    bool isArrowBody_ = false;
     // Whether the engine already holds a refusal of the receiver at `loc`.
     bool disposalRefusedAt(SourceLocation loc) const;
 
@@ -7850,8 +7825,8 @@ private:
     // with tailored field-vs-general-borrow messaging) and a bare owned-field
     // read (checkOwnedFieldReturn's job, with the §28.6-bullet-2 "use `return
     // move <field>;`" remedy) so each borrow shape is diagnosed exactly once.
-    // Fires from handleReturn (block bodies, BEFORE the bare-identifier fast
-    // path swallows the return) and runExprBodyOwningReturnCheck (`=>` bodies).
+    // Fires from handleReturn (BEFORE the bare-identifier fast
+    // path swallows the return).
     // // per §28.3 *Borrow lifetime rules*, §28.6 *Methods returning `this`*, §28.8
     void checkOwnedReturnDirectBorrow(const ast::Expr& e);
 
@@ -9112,7 +9087,6 @@ private:
     // initializer anchors, then check every call with a `scoped` formal
     // (admission) and every use of a `scoped` param / field (callee rules).
     void scopedPreScan(const std::vector<std::unique_ptr<ast::Stmt>>& body);
-    void scopedPreScanExprBody(const ast::Expr& exprBody);
     void scopedPreScanVerdicts();
     void scopedPreScanStmt(const ast::Stmt& s);
     void scopedPreScanExpr(const ast::Expr& e);
@@ -9767,8 +9741,8 @@ private:
     // the body under analysis is `OwningTask<T>` (the owning task — its
     // RESULT slot is an owning position, §30.3 / §30.10) or `Object` (the
     // builtin root class — the one class-typed `static` return the §28.3.6
-    // declaration-site rule does not reach, MEASURED). Used by handleReturn /
-    // runExprBodyOwningReturnCheck to place the §6.10 owning-position
+    // declaration-site rule does not reach, MEASURED). Used by
+    // handleReturn to place the §6.10 owning-position
     // rejection on those two slots.
     // // per stdlib §6.10, spec §28.3.6, §30.3, §30.10, §8.1, v0.355
     bool declaredReturnIsOwningTask() const;

@@ -31913,10 +31913,8 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // temps are discharged just before the return, after the mint.
         disposeStack_.emplace_back();
         const std::size_t specArrowScopeDepth = disposeStack_.size() - 1;
-        // #9543 (§22.3, v0.375): the root scope of an arrow body releases what
-        // its by-value parameters took when they were bound.
-        for (auto& [psym, slot] : pendingOwnedParams_)
-            ownStringSlotsOf(psym, slot, /*bind=*/false);
+        // The drain `emitMethodBody`'s arrow face performs (#9543, #8428).
+        registerPendingOwnedParams(/*arrowBody=*/true);
         // fix-forward (rev-m07 finding 1) / §28.3 (v0.361): the deferred
         // per-instantiation guard runs INSIDE the arrow body's own scope, so a
         // raising initializer unwinds through a scope that exists (the block
@@ -34166,8 +34164,15 @@ llvm::Value* Emitter::emitInlineGenericMethod(
     const bool arrowBodyIsCollectionLiteral =
         ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody &&
         dynamic_cast<const ast::CollectionLiteralExpr*>(ci.exprBody) != nullptr;
+    // For the same reason, a method that takes an `owned` parameter has its own
+    // function, whose root scope disposes the parameter. #8428
+    const bool arrowTakesOwned = std::any_of(
+        ms->params.begin(), ms->params.end(), [](const sema::Symbol* p) {
+            const auto* ps = dynamic_cast<const sema::ParameterSymbol*>(p);
+            return ps && ps->modifier == "owned";
+        });
     if (ci.bodyKind == ast::MethodBodyKind::Expression && ci.exprBody &&
-        !asyncExprBody && !arrowBodyIsCollectionLiteral) {
+        !asyncExprBody && !arrowBodyIsCollectionLiteral && !arrowTakesOwned) {
         // fix #11451 (§14.1 / §22.2, v0.377): mark this method's body as
         // BEING INLINED for the duration of the body's lowering. A call back
         // into the same method (the self-call of a recursive generic method)
@@ -34405,7 +34410,7 @@ llvm::Value* Emitter::emitInlineGenericMethod(
             bodyEmitted = result != nullptr;
         }
     } else if (ci.bodyKind == ast::MethodBodyKind::Block || asyncExprBody ||
-               arrowBodyIsCollectionLiteral) {
+               arrowBodyIsCollectionLiteral || arrowTakesOwned) {
         // Block body: compile a specialized function and call it.
         // Inlining block bodies is problematic because `return` generates
         // `ret` in the outer function. Instead, monomorphize: compile a
@@ -34452,36 +34457,6 @@ llvm::Value* Emitter::emitInlineGenericMethod(
             //
             // §22.2: `=> E` IS `{ return E; }` — so the obligations the
             // BLOCK form's body carries are the arrow body's obligations too.
-            // One of them is the §28.3 auto-drop of an `owned` PARAMETER the
-            // body never discharges: `F<T, U>(t: owned T): owned Array<U>
-            // where T: U => [t];` neither moves nor returns nor disposes
-            // `t` (the literal READS its element), so the parameter is
-            // undischarged and the method owes its disposal at its end —
-            // exactly what the block twin's `return [t];` does (MEASURED on
-            // the block twin: the parameter is disposed in the specialisation
-            // body's scope-exit path).
-            //
-            // The OWNERSHIP pass cannot deliver that verdict for an arrow
-            // body: it analyses a BLOCK body in full (`MethodOwnership::run`
-            // — which sets the auto-drop verdict) and an EXPRESSION body
-            // only with the narrow return-position checks
-            // (`runExprBodyOwningReturnCheck`), so an arrow body's `owned`
-            // parameter never gets the verdict and the specialisation's
-            // scope registers it for the UNWIND edge only — an arrow body
-            // has no unwind edge, so the parameter was never disposed and
-            // LEAKED on every call (MEASURED: 3200 byte(s) in 200
-            // allocation(s) under ASan — one `Dog` per call).
-            //
-            // The verdict applied here is the BLOCK form's, and it is safe
-            // for the same reason the block form's is: the scope-exit
-            // disposal is NULL-GUARDED on the parameter's slot, so a body
-            // that DID discharge the parameter (a `move` or a `Dispose()`
-            // inside the literal) leaves the slot empty and the disposal
-            // stands down.
-            for (sema::Symbol* sym : ms->params) {
-                auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-                if (ps && ps->modifier == "owned") ps->autoDropAtScopeEnd = true;
-            }
             std::vector<std::unique_ptr<ast::Stmt>> synthBody;
             auto ret = std::make_unique<ast::ReturnStmt>();
             ret->span = ci.exprBody->span;

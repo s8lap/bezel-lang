@@ -161,9 +161,12 @@ BEZEL_TEST(bare_owned_field_owned_return_2368,
 // the spec's ONLY transfer-to-caller form. The §28.8.1 field-restoration
 // obligation is enforced separately (a terminal `move _f` with no restoration
 // is rejected by the §28.8.1 check on block bodies); `checkOwnedFieldReturn`
-// itself must NOT fire on the `move` form. Expression body.
+// itself must NOT fire on the `move` form. Expression body: §22.2 makes it the
+// `return` of the same expression, so the same §28.8.1 check refuses it.
+// VERDICT FLIPPED by fix #7904: before that, no check of a moved-out field
+// read an expression body, and the object kept the field it had given away.
 BEZEL_TEST(bare_owned_field_owned_return_2368,
-           move_form_owned_return_exprbody_clean) {
+           move_form_owned_return_exprbody_unrestored_field_rejected) {
     auto r = parseAndCheckOwnership(mod(
         "class Holder "
         "  public owned _c: Cell; "
@@ -171,7 +174,9 @@ BEZEL_TEST(bare_owned_field_owned_return_2368,
         "  destructor end destructor; "
         "  public method Take(): owned Cell => move _c; "
         "end Holder;"));
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_FALSE(errorSays(r, kRepro));
+    BEZEL_EXPECT_TRUE(
+        errorSays(r, "field `_c` left in moved-from state at method exit"));
 }
 
 // A fresh `new` through an `owned` return — a genuine owned producer, not a

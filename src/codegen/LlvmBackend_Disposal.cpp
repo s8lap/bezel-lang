@@ -1,5 +1,6 @@
 #include <llvm/ADT/ScopeExit.h>
 
+#include "codegen/ExprQueries.hpp"
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/ManagedValueDefect.hpp"
 #include "codegen/RefCounting.hpp"
@@ -5375,6 +5376,12 @@ void Emitter::nullExplicitlyDisposedBuiltinSlot(const ast::Expr& recvExpr,
             target = bang->operand.get();
         }
     }
+    // `(move p)!.Dispose()`: the disposed value came out of `p`'s slot, and an
+    // `owned` parameter's slot is read again at the end of the body (§37.1).
+    if (const auto* mv = dynamic_cast<const ast::UnaryExpr*>(
+            expr_queries::peelPostfixBang(target));
+        mv && mv->op == "move" && mv->operand)
+        target = mv->operand.get();
     if (!dynamic_cast<const ast::IdentifierExpr*>(target) &&
         !dynamic_cast<const ast::MemberAccessExpr*>(target))
         return;
@@ -16527,6 +16534,7 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // slot value is whatever the active case holds at scope end, and
         // disposing it is the SOLE path for those payloads.
         if (it->owningChoice) {
+            if (isUnwind && it->choiceKeptByCallerOnUnwind) continue;
             // fix #4552 / §35.5 (v0.306): an `unwindOnly` owning-choice entry
             // is a case-scrutinee temporary whose NORMAL-edge disposal is
             // emitted at the construct's completion (lowerCaseStmt); this

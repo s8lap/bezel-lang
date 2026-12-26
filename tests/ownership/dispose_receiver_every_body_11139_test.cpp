@@ -380,6 +380,7 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
               getter("var z := (if 1 = 1 then this.H.L else this.H.L); "
                      "z.Dispose();"),
               kView},
+             // An expression body has a dataflow, which names the collection.
              {"block lambda in an expression body",
               program("public class R "
                       "  public static method Run(f: () -> ()): int f(); "
@@ -389,7 +390,7 @@ BEZEL_TEST(dispose_receiver_every_body_11139,
                       "  public static method M(o: OwningArray<I>): int => "
                       "    R.Run(lambda() => do var z := o; z.Dispose(); end); "
                       "end X; ", ""),
-              kView}}),
+              "cannot call `Dispose` on a borrowed owning collection"}}),
         "");
 }
 

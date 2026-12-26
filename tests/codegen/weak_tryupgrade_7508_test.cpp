@@ -103,7 +103,7 @@ const char* kIssueRepro =
     "    new OwningArray<Weak<Item>>(); "
     "  public constructor() "
     "  end constructor; "
-    "  public method Register(owned w: Weak<Item>) => _items.Add(w); "
+    "  public method Register(owned w: Weak<Item>) => _items.Add(move w); "
     "  public method Sweep(): int "
     "    var live := 0; "
     "    for var w in _items do "

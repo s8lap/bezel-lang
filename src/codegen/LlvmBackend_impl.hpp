@@ -4131,6 +4131,12 @@ private:
         // is statically known to be an owning choice via the
         // payload-marker walk).
         bool owningChoice = false;
+        // An arrow body's `owned` parameter of an owning choice type, dropped
+        // on a normal return only. When the body throws, the CALLER disposes
+        // the value: `markMoveOnlyChoiceArgsMovedFrom`'s call-site form
+        // excludes an arrow callee, so the caller's slot is still live
+        // (§37.5, #7538, #7707).
+        bool choiceKeptByCallerOnUnwind = false;
         // §35.4 (#2045 stage 3): the choice TypeSymbol whose owning-
         // classified payload fields the active-case disposal switch must
         // traverse. Set together with `owningChoice = true`. Used by the
@@ -18539,6 +18545,10 @@ private:
     // is not this local's to dispose, and the instance the local adopted
     // earlier is discharged at the §28.7 drop-on-overwrite that displaced it.
     std::unordered_set<const void*> loanSlotLocals_;
+
+    // Registers the parameters of the function being emitted with its root
+    // scope, which a block body and an arrow body both open.
+    void registerPendingOwnedParams(bool arrowBody = false);
 
     // §28.3 (line 4910): register an `owned` parameter for exception-unwind
     // disposal (same unwindOnly mechanism / eligibility as plain owned locals).

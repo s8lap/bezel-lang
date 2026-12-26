@@ -75,7 +75,7 @@ BEZEL_TEST(owning_inline_array_storage_read_refusals_11477, arrow_body_read) {
         "",
         "  static method T(h: H): [2 owned]Item => h.O;\n",
         "using var h := new H(); var q := T(h); return q[0].N;",
-        "cannot move a read of storage into the method's result"));
+        "cannot move a read of storage into a `return`"));
 }
 
 // §15.3 *Parameter passing*: by value-move.

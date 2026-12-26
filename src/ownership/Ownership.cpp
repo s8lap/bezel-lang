@@ -40,6 +40,34 @@ namespace bezel::ownership {
 // checkOwnership entry point and its supporting free functions.
 
 namespace {
+
+// The one-statement block that an expression body stands for (§22.2). It lends the
+// statement the declaration's own expression and takes it back.
+struct ExprBodyAsBlock {
+    ExprBodyAsBlock(const ast::Expr& body, bool returnsValue) {
+        auto* expr = const_cast<ast::Expr*>(&body);
+        if (returnsValue) {
+            auto ret = std::make_unique<ast::ReturnStmt>();
+            ret->value.reset(expr);
+            lent_ = &ret->value;
+            stmts.push_back(std::move(ret));
+        } else {
+            auto stmt = std::make_unique<ast::ExpressionStmt>();
+            stmt->expr.reset(expr);
+            lent_ = &stmt->expr;
+            stmts.push_back(std::move(stmt));
+        }
+        stmts.front()->span = body.span;
+    }
+    ~ExprBodyAsBlock() { (void)lent_->release(); }
+    ExprBodyAsBlock(const ExprBodyAsBlock&) = delete;
+    ExprBodyAsBlock& operator=(const ExprBodyAsBlock&) = delete;
+
+    std::vector<std::unique_ptr<ast::Stmt>> stmts;
+
+private:
+    std::unique_ptr<ast::Expr>* lent_;
+};
 // narrow #5704 / fix #5949 follow-up (§30.5, v0.338): the builtin `Object`
 // type, nullable or not — a Primitive-kind TypeRef with no declaration.
 bool isPlainObjectType(const sema::TypeRef* t) {
@@ -2208,367 +2236,6 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // a `try`/`catch` nested in a lambda body is never reached by the
     // dataflow's ReturnStmt arm. // per §31.1 v0.283
     checkLambdaBodyEscapes(body);
-}
-
-void MethodOwnership::runExprBodyOwningReturnCheck(
-        const ast::Expr& exprBody,
-        const std::vector<sema::Symbol*>* paramSyms,
-        const ast::Type* returnType, bool returnOwned, bool isAsync,
-        bool isStatic, const GenericReturnContext* genericCtx) {
-    returnType_ = returnType;
-    returnOwned_ = returnOwned;
-    // SB01-B (§28.3, v0.190, #1786): set `isAsync_` so
-    // `checkBorrowReturnedThroughOwningType` exempts an `async` expression body
-    // (its `=> E` body is the awaited value, not a task). The block-body path
-    // seeds this via `run(...)`; the `=>` path previously left it default-false.
-    isAsync_ = isAsync;
-    isStatic_ = isStatic;
-    // fix-forward #8118 (stdlib §6.10, v0.355; #5657): the `=> E` twin of
-    // handleReturn's TaskScope owning-return rejection.
-    if (returnOwned_)
-        reportTaskScopeInOwningPosition(exprBody, "an `owned` return slot");
-    // fix #8160 (stdlib §6.10, v0.355; #5657): the `=> E` twin of handleReturn's
-    // two added owning RETURN slots — an `OwningTask<T>` result slot (an async
-    // method) and a `static` method's class-typed return slot. See handleReturn's
-    // own comment for the reasoning; the `isAsync_` / `isStatic_` seeds this
-    // arm reads are set ABOVE it.
-    if (!returnOwned_) {
-        if (isAsync_ && declaredReturnIsOwningTask())
-            reportTaskScopeInOwningPosition(exprBody,
-                                            "an `OwningTask<T>` result slot");
-        else if (isStatic_ && declaredReturnIsObject())
-            reportTaskScopeInOwningPosition(exprBody,
-                                            "a `static` method's return slot");
-    }
-    // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S6): classify the return
-    // context before the narrow checks run (the `=>` body IS the return value).
-    computeBareReturnContext(paramSyms, genericCtx);
-    // #1818 T8 (§28.14 frame residence / §28.3 capture-set contribution, v0.196):
-    // seed the enclosing method's parameter symbols (as run() does), so the
-    // deferred-activation capture check below (checkDeferredActivationTempSites-
-    // Expr) can distinguish a captured ENCLOSING `owned` parameter — a live owned
-    // obligation whose escaping frame must be rejected — from a lambda-internal
-    // parameter. Without this the `=>` sibling of the block-body ReturnStmt sink
-    // silently admitted `M(owned s): IEnumerable<int> => Doubled(nums, (x) =>
-    // s.Apply(x));`, which the block-body `{ return <same>; }` form rejects
-    // (deferredActivationCaptureSources' methodParamSet_ gate treats every
-    // parameter capture as lambda-internal when the set is empty). // per §28.14 v0.196
-    if (paramSyms)
-        for (sema::Symbol* sym : *paramSyms) methodParamSet_.insert(sym);
-    // §28.3 v0.196 (#1910): also cache the ordered parameter symbol list for
-    // checkInstanceBorrowReturn's S10 positional-source check. Mirror of the
-    // run() path above. Without this the expression-body `=>` form would
-    // over-reject source-position parameter returns (e.g. `Pick(a: C, b: C):
-    // C => a;` from #1885's positive test).
-    if (paramSyms) {
-        paramSyms_.clear();
-        paramSyms_.reserve(paramSyms->size());
-        for (sema::Symbol* sym : *paramSyms) paramSyms_.push_back(sym);
-    }
-    // Seed `owned` / `out owned` parameters as Owned locals (as run() does) so
-    // returning an owned param is classified as an owned transfer, not a borrow.
-    // Non-owned params stay out of `states_`; the ParameterSymbol branch in
-    // ownedArgSourceIsBorrow classifies them as borrows by modifier. // per §28.8
-    if (paramSyms) {
-        for (sema::Symbol* sym : *paramSyms) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-            if (!ps) continue;
-            if (ps->modifier == "owned" || ps->modifier == "out owned") {
-                LocalOwnership lo;
-                lo.state = OwnershipState::Owned;
-                lo.obligationOrigin = ps->decl;
-                states_[sym] = lo;
-            }
-        }
-    }
-    checkBorrowReturnedThroughOwningType(exprBody);
-    // fix #7450 (§28.3.8 sink rule / §22.2, v0.359): an expression-bodied
-    // member `M(): T => E` IS `return E;` for ownership purposes — §22.2 says
-    // "When the body is a single expression, `=> expression` replaces the
-    // block" — so §28.3.8's announcement-erasing sink rule ("While its source
-    // set is non-empty, a function value … may not be returned from the
-    // enclosing method") applies to the `=>` body exactly as it does to a
-    // block body's `return`.
-    //
-    // The block-body path drives that rule from handleReturn's
-    // `checkClosureEscapesOnReturn(e)`; the `=>` path had NO driver, so the
-    // sink rule was unreachable from an expression body: the v0.348 §28.3.8
-    // example — `public static method Label(i: Item): () -> string =>
-    // lambda() => i.Name;  // error (sink rule): a return slot announces no
-    // source set` — compiled with zero diagnostics, while the byte-identical
-    // block-bodied `return lambda() => i.Name;` was rejected (the #4709
-    // plain-parameter capture leg). MEASURED (base b279e8daf): the accepted
-    // program is a heap-use-after-free at run time (ASan: heap-use-after-free,
-    // READ of size 8 in `lam$0`, freed by `main`) — the returned closure
-    // reads the `Item` the caller's `using var` disposed at scope end.
-    //
-    // The leg that fires is the §28.3.8 closure-bullet plain-parameter
-    // capture (#4709): `i` is a plain (borrowing) parameter of this method,
-    // so its only source is this call, and the returned closure necessarily
-    // outlives the call — a function type announces no source set, so no
-    // caller could bound the escaping borrow. `methodParamSet_` is seeded
-    // above (as `run()` seeds it), so `isPlainBorrowParam` sees this
-    // method's own parameters; a lambda's OWN parameter is not a capture
-    // (#4757) and stays admitted.
-    //
-    // Placed BEFORE the #6634 receiver-capture arm, mirroring handleReturn's
-    // own order (`checkClosureEscapesOnReturn(e)` then the receiver leg), so
-    // the two body kinds report the same diagnostic for the same program.
-    // // per §28.3.8, §22.2
-    checkClosureEscapesOnReturn(exprBody, EscapeScope::Method);
-    // fix #6634 (§28.3 sink rule, §9.4, v0.340): `M(): () -> T => lambda() =>
-    // this.x` returns the lambda exactly as the block form's `return` does.
-    checkReceiverCaptureAtSink(exprBody, "returned from the method");
-    // fix #4428 (§9.7, v0.301): the `=>` expression-body sibling of the
-    // block-body `handleReturn -> checkRecordBorrowEscapesOnReturn` call.
-    // Mirrors the block-body return-site coverage so an expression-bodied
-    // `static method Trim(s: ReadOnlySpan<byte>): ReadOnlySpan<byte> =>
-    // s.Slice(1);` reaches the parameter-root rejection exactly as
-    // `return s.Slice(1);` does. A no-op when the body's static type is not
-    // a borrow-bearing record or a builtin span view (the function's first
-    // gate is `isBorrowBearingRecordOrSpan(rt)`). // per §9.7 v0.301
-    checkRecordBorrowEscapesOnReturn(exprBody);
-    // §28.3 (v0.180, #1547): the `=>` expression-body sibling of the
-    // handleReturn call — rejects `static method Pick(a: Res, b: Res): Res =>
-    // a;` exactly as the block-body `return a;` form is rejected. A no-op
-    // when `isStatic` is false. // per §28.3
-    checkStaticBorrowReturn(exprBody);
-    // §28.3 (v0.196, #1885): the `=>` sibling of the handleReturn call — rejects
-    // `method Extract(h: Holder): Inner => h._inner;` (a parameter-sourced borrow
-    // returned from an instance method). A no-op for static / receiver-sourced /
-    // bare-T returns. // per §28.3
-    checkInstanceBorrowReturn(exprBody);
-    // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S6): the `=>` sibling of
-    // the handleReturn call — the callee-side per-instantiation admission for a
-    // bare-type-parameter return (`Sel<T>(a: T, owned b: T): T => b;` is rejected;
-    // `=> a;` and a value instantiation stay accepted). A no-op unless the return
-    // type is a bare parameter with a non-empty source set. // per §28.3 v0.194
-    checkBareTypeParamReturn(exprBody);
-    // §28.6 (#1005): the `=>` expression-body sibling of the handleReturn call —
-    // rejects `Take(): Cell? => move v;` (the bare-read `=> v;` borrow is
-    // legal). // per §28.6
-    checkOwnedFieldReturn(exprBody);
-    // fix #4311 (§30.5 Pattern A kind 1, §28.3 Producers, v0.298): the `=>`
-    // expression-body sibling of the handleReturn call — rejects
-    // `GetAsync(h: Box): Task<Cell> => borrowed;` naming a borrowed
-    // local/parameter/implicit field. A no-op outside an async Pattern-A
-    // `Task<T>` body. // per §30.5, §28.3
-    checkAsyncPatternABorrowedIdentifierReturn(exprBody);
-    // §28.6 / §28.8 / §28.8.1 (#1995): the `=>` expression-body sibling of the
-    // handleReturn call — rejects `Take(b: Cell): owned Cell => move b;` where
-    // `b` is a BORROW returned as owned (double-free). A no-op unless the return
-    // type is `owned` and the body is `move <borrow>`. // per §28.6, §28.8
-    checkOwnedReturnBorrowSource(exprBody);
-    // §28.3 *Borrow lifetime rules* / §28.6 *Methods returning `this`* (issue
-    // #3993): the `=>` expression-body sibling of the handleReturn call —
-    // rejects `Pick(a: Res, b: Res): owned Res => b;` (a borrowed parameter
-    // returned through an `owned` return type, double-free). // per §28.3, §28.6
-    checkOwnedReturnDirectBorrow(exprBody);
-    // §28.3 arm-meet (v0.184, #1661) / K7.3 (v0.307, #4987, #5071): the
-    // `=>` expression-body sibling of the handleReturn driver above —
-    // `=> (if c then move y else g);` reaches the return site with the same
-    // mixed Owned/Borrowed arm set the block-body `return <same>;` form does,
-    // so the K7.3 rejection the `=>` body otherwise skipped (and which the
-    // local-decl-INITIALIZER driver does not see for the body itself) fires
-    // here too. A no-op outside a ConditionalExpr/CaseExpr body and any arm
-    // set that does not mix Owned with Borrowed-class-typed. Also handles
-    // `=> (_w ?? new W()).Name()` — the MemberAccessExpr peel finds the `??`.
-    // // per §28.3, K7.3, v0.307
-    // fix #7727: an expression body is its member's `return` (§20).
-    checkMoveOnlyChoiceMeetMixed(exprBody, /*consumingPosition=*/true);
-    if (enclosingMethod_)
-        reportStorageReadConsume(exprBody, "the method's result");  // #11477
-    checkArmMeetMixed(exprBody);
-    // #1530 (§30.3 / §30.5): the expression-body sibling of `checkResultSites`
-    // — an expression-bodied method's `=>` body can read `.Result` on a
-    // class-typed `Task<T>` (`M(): Conn => t.Result;`) just as a block body
-    // can, so it is subject to the same owning-location rule. The expression
-    // body IS the return value (equivalent to `return <exprBody>;`), so it is
-    // a binding position — matching the ReturnStmt driver in
-    // checkResultSitesStmt (§30.5/§28.3 v0.182, #1570). // per §30.3
-    checkResultSitesExpr(exprBody, true);
-    // #1526 (§28.3 "Deferred-activation callees", v0.179): the expression-body
-    // sibling of `checkDeferredActivationTempSites`. The `=>` body IS the
-    // return value (equivalent to `return <exprBody>;`), an escaping position,
-    // so a deferred-activation call whose unbound-owned-temp argument escapes
-    // via the return (`Wrap(): Task<int> => SumAsync(MakeRes(3));`) is rejected
-    // exactly as the block-body `return SumAsync(MakeRes(3));` form is —
-    // `escaping=true` matches the ReturnStmt driver in
-    // checkDeferredActivationTempSitesStmt. // per §28.3
-    checkDeferredActivationTempSitesExpr(exprBody, true);
-    // §28.14 v0.177 (#1419): the expression body IS the return value — a
-    // call-bounded parameter (or a closure capturing one) returned through
-    // `=> f` escapes exactly as `return f;` does. // per §28.14
-    if (paramSyms) {
-        for (sema::Symbol* sym : *paramSyms) {
-            auto* ps = dynamic_cast<sema::ParameterSymbol*>(sym);
-            if (!ps || !ps->modifier.empty()) continue;
-            const sema::TypeRef* rt =
-                ps->declType ? ctx_.resolvedType(*ps->declType)
-                             : ps->resolvedDeclType;
-            const bool fnTyped =
-                (rt && rt->kind == sema::TypeRef::Kind::Function) ||
-                (ps->declType &&
-                 ps->declType->kind == ast::TypeKind::Function);
-            if (fnTyped) callBoundedParams_.insert(sym);
-        }
-        if (sema::ParameterSymbol* src = callBoundedSourceOf(exprBody)) {
-            // §28.14 *Call-bounded × deferred activation* (v0.196): an `=>
-            // xs.Where(f)` body returns a deferred-activation FRAME carrying the
-            // callback under a deferred-activation return type — the announced
-            // frame residence, admitted (the outer caller re-establishes the
-            // frame's carried sources). Every other returned carrier is the
-            // escape sink, exactly as `return f;` is.
-            if (!(isDeferredActivationCallResult(exprBody) &&
-                  returnTypeIsDeferredActivation()))
-                reportCallBounded(exprBody.span.begin, src->name, "returned");
-        } else {
-            // fix #9142 (§28.14 *The call-bounded default*, v0.359): the `=> E`
-            // body is a USER-AUTHORED CALLEE body, so §28.14's callee-side
-            // obligations bind it exactly as they bind a block body — but only
-            // the RETURN sink above was ever reached here. A block body runs
-            // `callBoundedScan` + `scopedPreScan` (`run`); an expression body
-            // ran NEITHER, so every other sink was INVISIBLE on `=> E`:
-            // forwarding the call-bounded parameter into a `scoped` parameter
-            // position, and storing it into a collection reachable beyond the
-            // call, were SILENTLY ACCEPTED where the block-bodied twin is
-            // rejected. MEASURED on r30-c1 (#9142):
-            //   `public method M(q: () -> int): int => (new Sink()).Take(q);`
-            // compiled with zero diagnostics, while
-            //   `public method M(q: () -> int): int return (new Sink()).Take(q); end M;`
-            // was rejected with §28.14's forward diagnostic.
-            //
-            // Run the SAME call-bounded walk over the expression body; the
-            // forward-into-a-`scoped`-position sink is the admission's
-            // (`scopedPreScanExprBody` below), as in a block body. The walk
-            // ALWAYS runs (as `callBoundedScan` always does), so a body with
-            // no function-typed formal of its own is still reached when it
-            // carries a lambda that has one (#1432).
-            //
-            // It runs ONLY when the body is not itself a call-bounded source:
-            // the block-body twin's `return E;` (the ReturnStmt case of
-            // `callBoundedWalkStmt`) REPORTS the return sink and STOPS — it
-            // does not descend into the returned value — so the expression
-            // body must not descend either. // per §28.14, v0.359
-            callBoundedWalkExpr(exprBody);
-        }
-    }
-    // fix #10468 / #8825 (§28.14, caller side, v0.366): the call-site
-    // admission of every `scoped` argument in the body, as `run` makes it.
-    scopedPreScanExprBody(exprBody);
-    // fix #9201 (§28.14 *The `scoped` modifier*, v0.359): the `=> E` body is
-    // a callee body, so §28.14's callee-side obligations bind it as they bind
-    // a block body (`scopedCalleeScan`, from `run`). `E` IS the returned
-    // value (§5.11), so this is `scopedCalleeWalkStmt`'s ReturnStmt case: it
-    // reports the return and stops when `E` is itself a restricted use, and
-    // otherwise descends into it.
-    scopedCarrierPrepare(nullptr, &exprBody);  // fix-forward #9310
-    scopedReturnedExpr_ = &exprBody;  // §28.14: "the whole expression body"
-    if (!scopedRestrictedUse(exprBody, "be returned") &&
-        !scopedCarrierEscape(exprBody, "be returned"))  // fix #9310
-        scopedCalleeWalkExpr(exprBody);
-    scopedCarrierFinish();
-    // §28.3 SB01-B (v0.190, #1919): the `=>` expression-body sibling of the
-    // block-body driver above — a lambda embedded in an expression body carries
-    // the same lambda-return obligation. // per §28.3 SB01-B (v0.190)
-    //
-    // (v0.190, #1929): pass this method's declared return type as the top
-    // expected function type, so an expression-bodied METHOD whose body IS the
-    // lambda (`method M(): Fn => (t) => t`) is reached — #1926 wired this for
-    // expression-bodied OPERATORS but not methods, whose funcReturn is likewise
-    // left un-inferred in this position. // per §28.3 SB01-B (v0.190)
-    checkLambdaTaskFamilyBorrowReturnsExpr(
-        exprBody, returnType_ ? ctx_.resolvedType(*returnType_) : nullptr);
-    // fix #3546 (§31.1, v0.283): same reachability gap, same position.
-    checkLambdaBodyEscapesExpr(exprBody);
-    // §17.15 / K8.4 (v0.216, #2098): the `=>` sibling of finishBindAtom's
-    // escape check. The full ownership dataflow does not run on expression
-    // bodies, but checkBindAtomBodyEscape is deliberately self-contained
-    // (clauses classify via the shared common::bindClauseIsOwnedProduction,
-    // not the dataflow) — so a `method Ex(): owned Res => (var c := new
-    // Res(4); c);` body, whose value borrows the atom's own owned binding
-    // (dangling after the K8.5 boundary disposal), is rejected exactly as
-    // the block-body form is. Walks the body for every BindExpr (the atom
-    // may be nested inside the returned expression). // per §17.15, K8.4
-    {
-        std::function<void(const ast::Expr*)> walkAtoms =
-            [&](const ast::Expr* x) {
-                if (!x) return;
-                if (auto* bx = dynamic_cast<const ast::BindExpr*>(x)) {
-                    checkBindAtomBodyEscape(*bx);
-                    // Review F2 (#2098): the `=>`-body structural siblings
-                    // of finishBindAtom's staged rejections — mismatched
-                    // owned producers, conditional consumes, closures
-                    // referencing owned clause bindings. Codegen lowers the
-                    // K8.5 boundary via the shared predicate regardless of
-                    // body kind, so these bounds must hold here too.
-                    checkBindAtomExprBodyStaged(*bx);
-                    for (const auto& cl : bx->clauses)
-                        if (cl) walkAtoms(cl->initializer.get());
-                    walkAtoms(bx->body.get());
-                    return;
-                }
-                if (auto* be = dynamic_cast<const ast::BinaryExpr*>(x)) {
-                    walkAtoms(be->left.get());
-                    walkAtoms(be->right.get());
-                    return;
-                }
-                if (auto* ue = dynamic_cast<const ast::UnaryExpr*>(x)) {
-                    walkAtoms(ue->operand.get());
-                    return;
-                }
-                if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(x)) {
-                    walkAtoms(cd->condition.get());
-                    walkAtoms(cd->thenValue.get());
-                    walkAtoms(cd->elseValue.get());
-                    return;
-                }
-                if (auto* call = dynamic_cast<const ast::CallExpr*>(x)) {
-                    walkAtoms(call->callee.get());
-                    for (const auto& a : call->args)
-                        if (a.value) walkAtoms(a.value.get());
-                    return;
-                }
-                if (auto* ne = dynamic_cast<const ast::NewExpr*>(x)) {
-                    for (const auto& a : ne->args)
-                        if (a.value) walkAtoms(a.value.get());
-                    return;
-                }
-                if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(x)) {
-                    walkAtoms(ma->target.get());
-                    return;
-                }
-                if (auto* ix = dynamic_cast<const ast::IndexExpr*>(x)) {
-                    walkAtoms(ix->target.get());
-                    for (const auto& a : ix->indices)
-                        if (a.value) walkAtoms(a.value.get());
-                    return;
-                }
-            };
-        walkAtoms(&exprBody);
-    }
-    // fix #9579 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row
-    // / §15.4 / §28.11, v0.360): the `=>` EXPRESSION-BODY position — the
-    // method's `=> E` body IS its `return E;` (the same return position the
-    // block-bodied face uses), so an OWNING-family literal's element slot is a
-    // marker-free owned-consuming position there too, and an UNMARKED read of
-    // a named owned binding transfers ownership out of the binding.
-    //
-    // §15.4: the literal is context-typed by the position it is written in,
-    // so its target type at a `=>` body is the method's DECLARED return type
-    // (`returnType_`) — the same type the block-bodied `return` position uses,
-    // so the two faces of one method cannot disagree.
-    //
-    // A LAMBDA's `=>` body is NOT this position: an expression body has no
-    // declaration of its own, so the only binding it can name is a CAPTURED
-    // one — and a captured owned binding is BORROW-state inside the closure
-    // (§28.3), so the element read there is a borrow, not a consume. That is
-    // the closures-cells family (the captured-local consume), not this
-    // issue's owned half.
-    if (returnType_) {
-        if (const sema::TypeRef* rt = ctx_.resolvedType(*returnType_))
-            recordOwningLiteralConsumesAt(&exprBody, rt);
-    }
 }
 
 namespace {
@@ -5727,7 +5394,7 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                         bool sourceIsLocalOrParam =
                             sym && (dynamic_cast<sema::LocalSymbol*>(sym) ||
                                     dynamic_cast<sema::ParameterSymbol*>(sym));
-                        if (sourceIsLocalOrParam) {
+                        if (sourceIsLocalOrParam && !isArrowBody_) {
                             report(
                                 Severity::Error, ue->span.begin,
                                 std::string("the `move` marker is redundant "
@@ -11267,6 +10934,12 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 if (info.recognized && !info.sources.empty())
                     const_cast<ast::LocalDecl&>(ld).usingVarSourceIsBorrow = true;
             }
+            // Inside an expression body the scope end frees a value that may be
+            // a new box, as in a getter's block (`usingVarViewsBorrow`).
+            if (enclosingMethod_ && enclosingMethod_->exprBody &&
+                !ld.isAwaitUsing && !dynamic_cast<const ast::IdentifierExpr*>(init) &&
+                mayBeNewBox(*init))
+                const_cast<ast::LocalDecl&>(ld).usingVarSourceIsBorrow = false;
             lo.state = OwnershipState::Owned;
             lo.implicitDischarge = true;
         }
@@ -14959,6 +14632,7 @@ void MethodOwnership::handleReturn(const ast::Expr& e) {
     if (ctx_.diagnostics().diagnostics().size() == diagsBeforeReturn)
         checkRecordFnComponentStoreRecursive(e);
     checkRecordBorrowEscapesOnReturn(e);  // D2: §9.7 borrow-bearing record
+    noteHeldOwnedParameter(e);
     // #1066 / §9.7 (v0.153): `return new Bag([…])` from a temporary is a
     // dangling borrow exactly as a local-decl initializer is.
     // fix #5626 (§9.7, v0.315): the direct dynamic_cast matched only when the
@@ -15328,6 +15002,14 @@ bool MethodOwnership::disposeReceiverIsBorrowingCollectionElement(
     return false;
 }
 
+// Whether `e` is `move x`, with or without `!`.
+static bool isMoveOfName(const ast::Expr& e) {
+    const auto* mark =
+        dynamic_cast<const ast::UnaryExpr*>(peelForceUnwraps(&e));
+    return mark && mark->op == "move" && mark->operand &&
+           dynamic_cast<const ast::IdentifierExpr*>(mark->operand.get());
+}
+
 // Whether `e` is a `move`, or a binding atom or a join whose every value is
 // one. A `null` or `throw` arm has no value (§36.4). `moves` gets the name each
 // `move` takes, true if one of them is reached through no `case` and no atom
@@ -15552,6 +15234,7 @@ void MethodOwnership::checkDisposeReceiverOwnership(const ast::Expr& spelled,
         std::unordered_map<std::string, bool> moves;
         if (temporary &&
             (nullConditional ||
+             (isArrowBody_ && isMoveOfName(recv)) ||
              (disposalWalkIsStructural_ &&
               everyValueIsMoved(recv, true, moves) &&
               (localsHaveNoDataflow_ ||
@@ -16656,7 +16339,7 @@ void MethodOwnership::checkLambdaTaskFamilyBorrowReturns(
         // fix #4349 (§30.5 Pattern A / §28.3 Producers, v0.298): the
         // lambda-body reach for `fix #4311`'s
         // `checkAsyncPatternABorrowedIdentifierReturn`. The sibling check
-        // (Ownership.cpp, handleReturn / runExprBodyOwningReturnCheck arm)
+        // (Ownership.cpp, handleReturn arm)
         // only fires for a top-level METHOD's own body — lambda bodies
         // would otherwise be unreachable for the bare-identifier Pattern-A
         // shape, leaving the exact heap-UAF the issue measures. Drive the
@@ -16885,7 +16568,7 @@ void MethodOwnership::collectReturnDirectLambdas(
 
 // §28.3 SB01-B (v0.190, #1919): the `=>` expression-body sibling — an
 // expression-bodied method's `=> E` body can embed a lambda just as a block
-// body can (driven from runExprBodyOwningReturnCheck). // per §28.3 SB01-B
+// body can. // per §28.3 SB01-B
 //
 // `topExpected` (v0.190, #1926): the expected function type at this expression's
 // own position, when the caller knows it — a field's declared type, a getter's
@@ -17123,6 +16806,8 @@ void MethodOwnership::checkOneLambdaBodyEscapes(const ast::LambdaExpr& lam) {
         // span-containment + type check), so it runs independent of the
         // save/clear/restore window above — same reason it is safe below too.
         checkMoveOnlyArraySlotMovesInExpr(*lam.exprBody, lam);
+        const ExprBodyAsBlock block(*lam.exprBody, /*returnsValue=*/false);
+        scanLambdaBodyBorrowStores(*block.stmts.front());
         states_ = std::move(savedStates);
         localDepth_ = std::move(savedDepths);
         return;
@@ -17304,7 +16989,16 @@ void MethodOwnership::scanLambdaBodyBorrowStores(const ast::Stmt& s) {
             // so running it on every AssignmentStmt alongside the #3565 call
             // costs nothing. `fromLambdaBody=true` triggers the enclosing-
             // frame retry so a captured owned local resolves as a source.
-            checkIndexerSetBorrowStoreEscape(*as, /*fromLambdaBody=*/true);
+            //
+            // fix #9273 (§36.4, §41.1, v0.377): the slot of an owning collection
+            // takes its value `owned`, as it does in a method body.
+            if (as->value && as->target &&
+                (indexerSetterTakesOwned(*as->target) ||
+                 propertySetterTakesOwned(*as->target)) &&
+                ownedLocationSourceIsBorrow(*as->value))
+                reportBorrowAtOwnedSink(as->value->span.begin);
+            else
+                checkIndexerSetBorrowStoreEscape(*as, /*fromLambdaBody=*/true);
             // fix #6630 (§28.3 sink rule, v0.340): a receiver-capturing lambda
             // stored from inside a lambda body still captures the METHOD's
             // receiver (the lambda-body pre-pass runs on the method's own
@@ -18456,19 +18150,6 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdas(
         auto savedCapturedSyms = std::move(lambdaCapturedSyms_);
         lambdaCapturedSyms_.clear();
         seedCapturedOuterLocals(*lam, savedStates);
-        // Walk the lambda's own body. Expression-bodied lambdas carry their
-        // body as a single `exprBody`; block-bodied lambdas carry `stmts`.
-        // Neither contains a top-level LocalDecl (the lambda is a value, not
-        // a binding), so neither shape needs a direct handleLocalDecl call
-        // here — we just walk into the body to find nested LocalDecls and
-        // nested lambdas.
-        if (lam->exprBody) {
-            std::vector<const ast::LambdaExpr*> nestedLambdas;
-            collectBodyLambdasExpr(*lam->exprBody, nestedLambdas, /*descend=*/false);
-            for (const ast::LambdaExpr* nested : nestedLambdas) {
-                applyUsingVarBorrowPinInLambdaBody(*nested);
-            }
-        }
         // fix #8939 (§28.3, v0.359): collect the exit states of THIS lambda
         // body for the end-of-body discharge check (see
         // `checkLambdaBodyOwnedLocalsAtExit`); a nested lambda walked from
@@ -18477,9 +18158,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdas(
         lambdaExitStates_.clear();
         const bool savedExitUncertain = lambdaExitUncertain_;
         lambdaExitUncertain_ = false;
-        for (const auto& s : lam->stmts) {
-            if (s) applyUsingVarBorrowPinInLambdaStmt(*s);
-        }
+        applyUsingVarBorrowPinInLambdaStmts(*lam);
         checkLambdaBodyOwnedLocalsAtExit(*lam);
         // fix #9016 (§28.3.10, §28.3 K3.9, v0.359): the lambda body's PER-PATH
         // scope-end auto-drop decision, from the same exit-state join the
@@ -18512,6 +18191,21 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdas(
         states_ = std::move(savedStates);
         fieldMovedFrom_ = std::move(savedFieldMovedFrom);
     }
+}
+
+// An expression body is the one statement it stands for, as in §22.2: the value
+// it returns, or the call it makes. #8812
+void MethodOwnership::applyUsingVarBorrowPinInLambdaStmts(
+        const ast::LambdaExpr& lam) {
+    if (lam.exprBody) {
+        const sema::TypeRef* t = ctx_.exprType(*lam.exprBody);
+        const ExprBodyAsBlock block(
+            *lam.exprBody, t && t->kind != sema::TypeRef::Kind::Unit);
+        applyUsingVarBorrowPinInLambdaStmt(*block.stmts.front());
+        return;
+    }
+    for (const auto& s : lam.stmts)
+        if (s) applyUsingVarBorrowPinInLambdaStmt(*s);
 }
 
 // #2166: walk a single lambda body statement and run handleLocalDecl on any
@@ -20258,19 +19952,12 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaBody(
     auto savedCaptured = std::move(lambdaCapturedSyms_);
     lambdaCapturedSyms_.clear();
     seedCapturedOuterLocals(lam, savedStates);
-    if (lam.exprBody) {
-        std::vector<const ast::LambdaExpr*> nestedLambdas;
-        collectBodyLambdasExpr(*lam.exprBody, nestedLambdas, /*descend=*/false);
-        for (const ast::LambdaExpr* nested : nestedLambdas)
-            applyUsingVarBorrowPinInLambdaBody(*nested);
-    }
     // fix #8939 (§28.3, v0.359): this body's own exit-state window.
     auto savedLambdaExits = std::move(lambdaExitStates_);
     lambdaExitStates_.clear();
     const bool savedExitUncertain = lambdaExitUncertain_;
     lambdaExitUncertain_ = false;
-    for (const auto& s : lam.stmts)
-        if (s) applyUsingVarBorrowPinInLambdaStmt(*s);
+    applyUsingVarBorrowPinInLambdaStmts(lam);
     checkLambdaBodyOwnedLocalsAtExit(lam);
     // fix #9016 (§28.3.10, §28.3 K3.9, v0.359): the lambda body's PER-PATH
     // scope-end auto-drop decision, from the same exit-state join the
@@ -21723,8 +21410,7 @@ bool MethodOwnership::returnValueIsFreshOwned(const ast::Expr& e) {
 // static-storage re-exposure arm): re-exposure is the static PROPERTY getter,
 // whose `T.P` caller-side read is the sound dual; the flag emits the property
 // remedy (exprIsStaticMemberRead selects that message). Fires from
-// handleReturn (block bodies) and runExprBodyOwningReturnCheck (`=>`
-// expression bodies). // per §28.3, §28.6
+// handleReturn. // per §28.3, §28.6
 void MethodOwnership::checkStaticBorrowReturn(const ast::Expr& e) {
     if (!isStatic_) return;
     if (returnOwned_) return;
@@ -21830,8 +21516,8 @@ void MethodOwnership::checkStaticBorrowReturn(const ast::Expr& e) {
 // bare-type-parameter return admits plain-parameter-sourced borrows (§28.3
 // v0.194) and is governed by checkBareTypeParamReturn — skipped here. Owning-
 // type returns are checkBorrowReturnedThroughOwningType's; value/record/runtime-
-// managed returns are not borrows (isBorrowableType). Fires from handleReturn
-// (block bodies) and runExprBodyOwningReturnCheck (`=>` bodies). // per §28.3, §26.7
+// managed returns are not borrows (isBorrowableType). Fires from handleReturn.
+// // per §28.3, §26.7
 void MethodOwnership::checkInstanceBorrowReturn(const ast::Expr& e) {
     if (isStatic_) return;              // static: checkStaticBorrowReturn's job
     if (returnOwned_) return;           // `owned` return transfers ownership
@@ -22510,8 +22196,7 @@ void MethodOwnership::checkOwnedFieldReturn(const ast::Expr& e) {
 // mirrors `checkBorrowReturnedThroughOwningType`'s `plainTaskInSyncBody`
 // gate's documented two-pattern split; Pattern B's producer-side rules for
 // this shape are a separate, unmeasured question (filed alongside this fix).
-// Fires from handleReturn (block bodies) and runExprBodyOwningReturnCheck
-// (`=>` expression bodies). // per §30.5, §28.3, §28.6
+// Fires from handleReturn. // per §30.5, §28.3, §28.6
 //
 // CLASS-T GATE (send-back during self-testing, TWO rounds):
 //
@@ -22831,7 +22516,7 @@ void MethodOwnership::reportAsyncPatternABorrowedIdentifierReturn(
 
 // fix #4349 (§30.5 Pattern A / §28.3 Producers, v0.298): the LAMBDA-BODY
 // sibling of `checkAsyncPatternABorrowedIdentifierReturn`. The latter is wired
-// only into `handleReturn` / `runExprBodyOwningReturnCheck` (the entry points
+// only into `handleReturn` (the entry point
 // for a top-level METHOD's own return statements / expression body) and is
 // NEVER invoked for a lambda's own body — lambda bodies are walked by the
 // separate `checkLambdaTaskFamilyBorrowReturns{,Expr}` pre-pass (SB01-B),
@@ -23613,8 +23298,8 @@ bool methodIsAsync(const ast::MethodDecl& md) {
 // ConstructorDecl/EventDecl/ConstDecl). §26.3 rejects a `static` modifier
 // inside an extension block, so a method for which this returns true is
 // never an extension method — it unambiguously has no receiver. Used to gate
-// checkStaticBorrowReturn via MethodOwnership::run /
-// runExprBodyOwningReturnCheck's `isStatic` parameter. // per §28.3
+// checkStaticBorrowReturn via MethodOwnership::run's
+// `isStatic` parameter. // per §28.3
 bool methodIsStatic(const ast::MethodDecl& md) {
     for (std::string_view mod : md.modifiers)
         if (mod == "static") return true;
@@ -24224,7 +23909,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
         // parameters and `where` constraints, and (when the method is a type
         // member) the enclosing type's, so a bare `T` return that names either
         // level is recognized positionally and the `where T: value` exclusion is
-        // seen. Threaded into run() / runExprBodyOwningReturnCheck(). // per §28.3
+        // seen. Threaded into run(). // per §28.3
         GenericReturnContext genericCtx;
         genericCtx.methodParams = &md->genericParams;
         genericCtx.methodConstraints = &md->genericConstraints;
@@ -24353,28 +24038,27 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                    isGenericBody);
         } else if (md->bodyKind == ast::MethodBodyKind::Expression &&
                    md->exprBody) {
-            // §28.3 / §5.11 (#1007): an expression-bodied method `M(): T => E`
-            // is exactly `return E` for ownership purposes — but the full block
-            // dataflow is not run on it. Run the narrow borrow-returned-through-
-            // owning-type check so `Identity(a): OwningArray<T> => a` (the #1007
-            // double-free) is rejected at its definition site, the same as the
-            // block-body `return a;` form — and (v0.180, #1547) the narrow
-            // static-borrow-return check so `static method Pick(a: Res, b:
-            // Res): Res => a;` is rejected the same as its block-body form.
-            // Seed the params so a borrowed param / owned param is classified
-            // correctly, then apply only these checks (not the full
-            // handleReturn, which would introduce unrelated new diagnostics
-            // on expression bodies). // per §28.3, §5.11
+            // §22.2: "`=> expression` replaces the block", so the body is
+            // analysed as the one statement it stands for: `return E;` under a
+            // declared return type, and `E;` without one. #7904
             MethodOwnership mo(ctx, enclosingType);
             describeReceiver(mo);
-            // §37.3 (v0.376): the same body facts as the block-bodied twin
-            // above — the this-rooted disposal rule reads them. // per §37.3,
-            // §37.9
             mo.setEnclosingMethod(md);
-            mo.runExprBodyOwningReturnCheck(
-                *md->exprBody, paramSymsOf(m, ctx),
-                md->returnType.get(), md->returnOwned, methodIsAsync(*md),
-                methodIsStatic(*md), &genericCtx);
+            mo.setGenericScope(
+                &md->genericParams, &md->genericConstraints,
+                genericCtx.enclosingParams, genericCtx.enclosingConstraints);
+            const sema::TypeRef* declared =
+                md->returnType ? ctx.resolvedType(*md->returnType) : nullptr;
+            const ExprBodyAsBlock block(
+                *md->exprBody,
+                md->returnType &&
+                    !(declared && declared->kind == sema::TypeRef::Kind::Unit));
+            mo.setIsArrowBody();
+            mo.run(block.stmts, paramSymsOf(m, ctx), methodIsAsync(*md),
+                   /*isDestructor=*/false, md->returnType.get(),
+                   md->returnOwned, methodIsStatic(*md), &genericCtx,
+                   !md->genericParams.empty() ||
+                       (enclosingType && !enclosingType->genericParams.empty()));
         }
         // §28.3 v0.201 (#2048 / proposal 0048): the declaration-site
         // static-return ERROR — independent of bodyKind (Block / Expression /
@@ -24476,21 +24160,17 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                    isGenericOpBody);
         } else if (od->bodyKind == ast::MethodBodyKind::Expression &&
                    od->exprBody) {
-            // §28.3 SB01-B (v0.190, #1926) / fix #4004: an EXPRESSION-bodied
-            // operator (`operator +(...): T => E`) is otherwise not
-            // ownership-analysed at all beyond the narrow lambda-borrow-
-            // return pre-pass. Run the FULL expression-body owning-return
-            // check (mirrors the MethodDecl Expression arm above) — it
-            // already includes that same pre-pass
-            // (checkLambdaTaskFamilyBorrowReturnsExpr /
-            // checkLambdaBodyEscapesExpr are called from inside it), so the
-            // two calls this arm used to make standalone are now redundant
-            // with (and would double-report alongside) the full check.
+            // The one-statement block, as for a method above (§22.2). #7904
             MethodOwnership mo(ctx, enclosingType);
-            mo.runExprBodyOwningReturnCheck(
-                *od->exprBody, paramSymsOf(m, ctx), od->returnType.get(),
-                od->returnOwned, /*isAsync=*/false, /*isStatic=*/true,
-                &opGenericCtx);
+            mo.setGenericScope(
+                nullptr, nullptr,
+                opGenericCtx.enclosingParams, opGenericCtx.enclosingConstraints);
+            const ExprBodyAsBlock block(*od->exprBody, /*returnsValue=*/true);
+            mo.setIsArrowBody();
+            mo.run(block.stmts, paramSymsOf(m, ctx), /*isAsync=*/false,
+                   /*isDestructor=*/false, od->returnType.get(),
+                   od->returnOwned, /*isStatic=*/true, &opGenericCtx,
+                   isGenericOpBody);
         }
     } else if (auto* fd = dynamic_cast<const ast::FieldDecl*>(&m)) {
         // #1484 / §28.6: a field INITIALIZER (`f: T := E`) is an ownership-
@@ -25823,8 +25503,28 @@ bool checkOwnership(const ast::SourceFile& src, sema::SemaContext& ctx) {
         }
         ~CollectorScope() { setActiveGenericReceiverCaptureObligations(prev); }
     } collectorScope(&obligations);
+    GenericOwnedLoans ownedLoans;
+    GenericOwnedLoans* const outerLoans =
+        std::exchange(tlGenericOwnedLoans, &ownedLoans);
     for (const auto& d : src.topDecls) {
         if (d) checkTopDecl(*d, ctx);
+    }
+    tlGenericOwnedLoans = outerLoans;
+    std::unordered_set<std::uint32_t> refusedCalls;
+    for (const GenericOwnedLoans::Call& call : ownedLoans.classCalls) {
+        const auto held = ownedLoans.held.find(call.callee);
+        if (held == ownedLoans.held.end() ||
+            !held->second.count(call.parameter) ||
+            !refusedCalls.insert(call.loc.offset).second)
+            continue;
+        const std::string name(call.callee->name);
+        ctx.diagnostics().report(
+            Severity::Error, call.loc,
+            "`" + name + "` returns a record that borrows its `owned` parameter `" +
+                std::string(call.callee->params[call.parameter].name) +
+                "`, which is disposed when the call returns, so the parameter "
+                "may not take a class value here (§9.7; declare it without "
+                "`owned`, or constrain its type with `where T: value`)");
     }
     std::vector<sema::RecordedTypeInstantiation> sites =
         sema::takeTypeInstantiations(ctx);
