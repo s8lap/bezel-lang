@@ -23868,9 +23868,9 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
             !mt->nullable && mt->primitive != sema::PrimitiveType::None &&
             mt->primitive != sema::PrimitiveType::String &&
             mt->primitive != sema::PrimitiveType::Object) {
-            const ast::Expr* root = ma->target.get();
+            const ast::Expr* root = peelTopCastBang(ma->target.get());
             while (auto* inner = dynamic_cast<const ast::MemberAccessExpr*>(root))
-                root = inner->target.get();
+                root = peelTopCastBang(inner->target.get());
             if (auto* rid = dynamic_cast<const ast::IdentifierExpr*>(root)) {
                 recordBorrowUseIdent(*rid, attributeOffset, /*narrow=*/true);
                 return;
@@ -24138,7 +24138,10 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
             } else {
                 if (tid && as->op == "??=" && as->value)
                     noteParameterStore(*tid, *as->value, /*onEveryPath=*/false);
-                recordBorrowUseExpr(*as->target);
+                if (tid && as->op == "??=")  // a null test, which lends nothing
+                    recordBorrowUseIdent(*tid, 0, /*narrow=*/true);
+                else
+                    recordBorrowUseExpr(*as->target);
             }
         }
         return;

@@ -12471,10 +12471,8 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     // consume-and-restore idiom. // per §28.3, #1900
                     if (st.state == OwnershipState::Owned)
                         definitelyRestoredLocals_.insert(sym);
-                    // §28.9 / §9.7 indirect-escape tracking: `??=` writes a
-                    // fresh value, so any prior borrow source is cleared —
-                    // the local no longer aliases the old referent.
-                    st.clearSources();
+                    // The local held null, so it borrows what this value does.
+                    setBorrowSources(st, borrowSourcesForExpr(*as.value), sym);
                 } else if (st.state == OwnershipState::Borrowed &&
                            storeLeavesLoan(*as.value)) {
                     // The local keeps its value or takes this one (§6.6).
