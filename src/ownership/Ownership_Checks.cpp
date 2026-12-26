@@ -4748,7 +4748,9 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
             sources + " — `" + holder + "` ";
         if (hs.heldBorrowsInRecord)
             msg += std::string("is a borrow-bearing ") +
-                   (isBorrowBearingChoice(ctx_.exprType(id)) ? "choice" : "record") +
+                   (isBorrowBearingInlineArray(ctx_.exprType(id)) ? "inline array"
+                    : isBorrowBearingChoice(ctx_.exprType(id))   ? "choice"
+                                                                 : "record") +
                    (named.size() == 1
                 ? " that holds a borrow of that "
                   "value (§9.7), and the disposal reaches this use on every "
@@ -4952,6 +4954,11 @@ const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
             // indexer returns, is sourced at the receiver.
             const sema::TypeRef* t =
                 ix->target ? ctx_.exprType(*ix->target) : nullptr;
+            // A slot read of a local inline array carries its whole set (§15.1.2).
+            if (const auto* array = dynamic_cast<const ast::IdentifierExpr*>(
+                    peelTopCastBang(ix->target.get()));
+                array && isBorrowBearingInlineArray(t))
+                return array;
             if (!t || t->kind != sema::TypeRef::Kind::Named ||
                 (!t->declaration && !isOwningTypeNameHead(t->headName())))
                 return nullptr;
@@ -5038,6 +5045,7 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     };
     // The record, span or choice that a static method lends from its arguments
     // carries what each of them does (§36.5).
+    const auto* const holderLocal = dynamic_cast<const sema::LocalSymbol*>(holder);
     const sema::TypeRef* initType = ctx_.exprType(*init);
     bool lent = false;
     bool lentNamed = true;
@@ -5221,6 +5229,15 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
             if (!a.value || a.isDiscard || !a.modifier.empty()) return;
             if (!nameHeldBorrowsOf(*a.value)) return;
         }
+        inRecord = true;
+    } else if (const auto* literal =
+                   dynamic_cast<const ast::CollectionLiteralExpr*>(init);
+               literal && holderLocal &&
+               isBorrowBearingInlineArray(holderLocal->declType)) {
+        // The inline array holds what its elements lend (§15.1.2).
+        if (heldBorrowMemberStoreRoots_.count(holder)) return;
+        for (const auto& element : literal->elements)
+            if (!element || !nameHeldBorrowsOf(*element)) return;
         inRecord = true;
     } else {
         return;
@@ -10388,6 +10405,14 @@ MethodOwnership::BorrowSources MethodOwnership::loopElementSources(
     if (!type) return sources;
     std::vector<sema::Symbol*> held;
     collectStoredSources(*loop.iterable, held, true);
+    if (const auto* array = dynamic_cast<const ast::IdentifierExpr*>(
+            peelTopCastBang(loop.iterable.get()));
+        array && isBorrowBearingInlineArray(type) && ctx_.exprSymbol(*array))
+        anyCarriedSourceLiveAt(ctx_.exprSymbol(*array), loop.span.begin.offset,
+                               [&](sema::Symbol* source) {
+                                   held.push_back(source);
+                                   return false;
+                               });
     if (isOwningCollectionNameHead(type->headName()))
         for (sema::Symbol* s : borrowSourcesForExpr(*loop.iterable).all)
             held.push_back(s);
@@ -13030,6 +13055,16 @@ bool MethodOwnership::isBorrowPin(const sema::Symbol* sym) const {
     return ld && ld->isUsing && ld->usingVarSourceIsBorrow;
 }
 
+sema::Symbol* MethodOwnership::carriedSource(const sema::Symbol& holder,
+                                             std::uint32_t at) {
+    sema::Symbol* source = nullptr;
+    anyCarriedSourceLiveAt(&holder, at, [&](sema::Symbol* held) {
+        if (isEscapeBoundLocal(held)) source = shorterLivedSource(source, held);
+        return false;
+    });
+    return source;
+}
+
 sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
     // §31.1 (issue #392) — a re-borrow of a catch-bound exception variable.
     // `var b := ex;` binds `b` to the in-flight exception's borrow; the source
@@ -13368,6 +13403,9 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                 // `MethodDecl` to read `owned` from), so the state check
                 // alone misses it; the class-instance twin is caught by the
                 // state. // per §28.3, §28.3.8, §28.3.9, stdlib §9.6
+                // A slot read carries the array's whole set (§15.1.2).
+                if (isBorrowBearingInlineArray(symbolTypeRef(sym)))
+                    return carriedSource(*sym, rhs.span.begin.offset);
                 if (baseGate && isBorrowPin(sym)) {
                     const auto pin = states_.find(sym);
                     return pin == states_.end() ? nullptr
@@ -13767,10 +13805,13 @@ void MethodOwnership::checkIndirectEscapeOnReturn(const ast::Expr& e) {
                 // A span never carries a catch borrow (it views an Array /
                 // OwningBuffer), but a borrow-bearing record can wrap a caught
                 // exception — keep the §31.1 wording for that source kind.
-                const bool holderIsSpan =
-                    !holderIsChoice && !isBorrowBearingRecord(holderTy);
+                const bool holderIsArray = isBorrowBearingInlineArray(holderTy);
+                const bool holderIsSpan = !holderIsChoice && !holderIsArray &&
+                                          !isBorrowBearingRecord(holderTy);
                 const std::string kind =
-                    holderIsChoice ? "borrow-bearing choice" : "borrow-bearing record";
+                    holderIsChoice  ? "borrow-bearing choice"
+                    : holderIsArray ? "borrow-bearing inline array"
+                                    : "borrow-bearing record";
                 if (isCatchBorrow(src)) {
                     report(
                         Severity::Error, id->span.begin,
@@ -20711,6 +20752,14 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
             ? OwnedSourceKinds::LocalOrOwnedParam
             : OwnedSourceKinds::LocalOnly;
     sema::Symbol* src = ownedLocalBorrowSource(*as.value, srcKinds);
+    // An inline array carries what its elements do (§15.1.2).
+    if (const auto* literal =
+            dynamic_cast<const ast::CollectionLiteralExpr*>(as.value.get());
+        literal && isBorrowBearingInlineArray(ctx_.exprType(*as.target)))
+        for (const auto& element : literal->elements)
+            if (element)
+                src = shorterLivedSource(src,
+                                         ownedLocalBorrowSource(*element, srcKinds));
     // fix #7975 (§28.3, §28.5, v0.350): a bare read of a field typed at a
     // sync-enumerator head (`h2.En := h.En!`, `h.E2 := h.En!`) is a borrow
     // of `h`'s frame exactly like the class-typed `h2.B := h.B!`, which the
@@ -24678,6 +24727,12 @@ void MethodOwnership::collectRecordBorrowRoots(
         return;
     }
     if (forEachLentArgument(*value, collect)) return;
+    // An inline array carries what its elements do (§15.1.2).
+    if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(value)) {
+        for (const auto& element : literal->elements)
+            if (element) collect(*element);
+        return;
+    }
     // A function value contributes what it captures (provenance clause 1).
     if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(value)) {
         std::vector<const ast::IdentifierExpr*> names;
@@ -25074,9 +25129,11 @@ void MethodOwnership::collectRecordBorrowSource(const ast::Node& ld) {
     // borrow's source" (§35.4, applying §9.7's rules with "record" read as
     // "record or choice"), so collect its construction roots into the same
     // provenance map. // per §35.4, §9.7 (v0.220)
-    if (!isBorrowBearingRecordOrSpan(rt) && !isBorrowBearingChoice(rt)) return;
     sema::LocalSymbol* lsym = findLocalSymbol(ld);
     if (!lsym) return;
+    if (!isBorrowBearingRecordOrSpan(rt) && !isBorrowBearingChoice(rt) &&
+        !isBorrowBearingInlineArray(lsym->declType))
+        return;
     std::vector<const sema::Symbol*> srcs;
     collectRecordBorrowRoots(*init, lsym, srcs);
     if (srcs.empty()) return;
@@ -25190,17 +25247,20 @@ void MethodOwnership::collectCollectionBorrowStoreSource(const ast::Node& stmt) 
     auto* rlsym = dynamic_cast<sema::LocalSymbol*>(rsym);
     if (!rlsym) return;
     const sema::TypeRef* tt = ctx_.exprType(*receiver);
-    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
-        return;
+    if (!tt || tt->declaration) return;
+    const bool inlineArray = isBorrowBearingInlineArray(tt);
+    if (!inlineArray && tt->kind != sema::TypeRef::Kind::Named) return;
     const std::string_view cn = tt->headName();
-    if (cn != "Array" && cn != "Dictionary" && cn != "SortedDictionary" &&
+    if (!inlineArray && cn != "Array" && cn != "Dictionary" && cn != "SortedDictionary" &&
         cn != "Set" && cn != "SortedSet" && cn != "Stack" && cn != "Queue" &&
         cn != "LinkedList")
         return;
     // (b) above: a non-borrow-bearing element carries no borrow.
     const sema::TypeRef* et = tt->genericArgs.empty() ? nullptr
                                                       : tt->genericArgs[0];
-    if (!isBorrowBearingRecordOrSpan(et) && !isBorrowBearingChoice(et)) return;
+    if (!inlineArray && !isBorrowBearingRecordOrSpan(et) &&
+        !isBorrowBearingChoice(et))
+        return;
     std::vector<const sema::Symbol*> srcs;
     collectRecordBorrowRoots(*stored, rlsym, srcs);
     if (srcs.empty()) return;
@@ -25452,8 +25512,10 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
     const bool wasTracked = it != recordBorrowLocalSource_.end();
 
     const sema::TypeRef* rt = ctx_.exprType(producer);
+    const auto* const local = dynamic_cast<const sema::LocalSymbol*>(lsym);
     const bool borrowBearing =
-        isBorrowBearingRecordOrSpan(rt) || isBorrowBearingChoiceHere(rt);
+        isBorrowBearingRecordOrSpan(rt) || isBorrowBearingChoiceHere(rt) ||
+        (local && isBorrowBearingInlineArray(local->declType));
 
     std::vector<const sema::Symbol*> newSrcs;
     if (borrowBearing)
@@ -35835,8 +35897,16 @@ std::vector<const ast::Stmt*> stmtPtrs(
 }
 }  // namespace
 
+bool MethodOwnership::isBorrowBearingInlineArray(const sema::TypeRef* rt) const {
+    if (!rt || rt->kind != sema::TypeRef::Kind::InlineArray || rt->arrayOwned)
+        return false;
+    const sema::TypeRef* element = rt->arrayElement;
+    return isBorrowableOwnedSinkType(element) ||
+           isBorrowBearingRecordOrSpan(element) || isBorrowBearingChoice(element);
+}
+
 bool MethodOwnership::isBorrowBearingRecordOrSpan(const sema::TypeRef* rt) const {
-    return common::isCancellationTokenType(rt) ||
+    return isBorrowBearingInlineArray(rt) || common::isCancellationTokenType(rt) ||
            common::isBorrowBearingRecordOrSpan(rt, ctx_);
 }
 

@@ -5031,6 +5031,8 @@ private:
     // — the per-shape gating below ensures a value-typed local is never
     // flagged. Conservative: returns null when it cannot prove an owned
     // source, so it never manufactures a false escape.
+    // The shortest-lived local that a value held in `holder` borrows at `at`.
+    sema::Symbol* carriedSource(const sema::Symbol& holder, std::uint32_t at);
     sema::Symbol* borrowSourceForExpr(const ast::Expr& rhs);
     // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
     // reports one: the one whose scope ends first bounds the value.
@@ -6788,6 +6790,10 @@ private:
     // Record decl and is not in the span list, so it is correctly NOT flagged;
     // likewise the string-backed span `ReadOnlyStringSpan` (string is
     // runtime-managed, §9.7). // per §30.1
+    // §15.1.2: an inline array without `owned` over a class, an interface or a
+    // value that holds borrows.
+    bool isBorrowBearingInlineArray(const sema::TypeRef* rt) const;
+    // An inline array that holds borrows counts as such a record.
     bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt) const;
 
     // §35.4 / §9.7 (v0.220, #2180): true when `rt` is a BORROW-BEARING choice
