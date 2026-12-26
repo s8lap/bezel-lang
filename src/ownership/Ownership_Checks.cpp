@@ -5330,8 +5330,10 @@ const ast::IdentifierExpr* MethodOwnership::boundMethodReferenceOverLocal(
     // property or field read that happens to resolve to a method.
     const sema::TypeRef* ty = ctx_.exprType(*ma);
     if (!ty || ty->kind != sema::TypeRef::Kind::Function) return nullptr;
-    return dynamic_cast<const ast::IdentifierExpr*>(
-        peelTopCastBang(ma->target.get()));
+    // A receiver read out of the local, `bx.B.Up`, borrows the local (K2.2).
+    const ast::Expr* receiver = peelTopCastBang(ma->target.get());
+    const auto* name = dynamic_cast<const ast::IdentifierExpr*>(receiver);
+    return name ? name : receiverSourcedReadRoot(*receiver);
 }
 
 void MethodOwnership::markExplicitlyDisposed(const ast::IdentifierExpr& id) {
