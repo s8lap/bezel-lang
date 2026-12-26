@@ -3298,6 +3298,24 @@ const sema::ChoiceCaseSymbol* Emitter::choiceCaseByName(
 // (1 + caseIndex); a payload-free case still needs a slot for layout
 // uniformity, so it gets the i8 placeholder. NB: this does NOT include
 // the tag — the tag is added by choiceStruct at field 0.
+//
+// fix #11546 (§35.1 / §4.7, v0.377): a payload field of the UNIT type
+// takes the §4.7 one-byte placeholder, exactly as a record's unit-typed
+// component does. §35.1 admits a payload field of ANY type — "each
+// `Identifier ":" Type`" — and §4.7 makes `()` a type with exactly one
+// value, so `Nothing(p: ())` is a legal case. `lowerType` answers LLVM
+// `void` for it (`lowerTypeRef`'s `Kind::Unit` arm), and `void` is not a
+// legal struct-member type: `llvm::StructType::get` on a `void` element
+// reaches a `DataLayout` `llvm_unreachable`, which in this LLVM build is
+// a hardware trap — `bezelc` died of SIGILL with NO diagnostic, on a
+// program §35.1 admits (measured: exit 132, `choice Q { Nothing(p: ()),
+// Some(v: int) }`). The substitution is `unitStorageTy`'s — the ONE
+// spelling of "the STORAGE form of a lowered type" — so the unit payload
+// and the payload-free case share the same inert slot and the record /
+// field / auto-property / inline-array sites that already ask for it
+// cannot drift from this one. §4.7's "exactly one value" is what makes
+// the byte faithful: no byte pattern distinguishes one `()` from another,
+// and the payload is never read.
 llvm::StructType* Emitter::choiceCasePayloadStruct(
         const sema::TypeSymbol* /*choiceTy*/,
         const sema::ChoiceCaseSymbol* cc) {
@@ -3310,7 +3328,7 @@ llvm::StructType* Emitter::choiceCasePayloadStruct(
             fieldTys.push_back(i32());  // defensive — unresolved → i32
             continue;
         }
-        fieldTys.push_back(lowerType(pf.type.get()));
+        fieldTys.push_back(unitStorageTy(lowerType(pf.type.get())));
     }
     return llvm::StructType::get(llvm_, fieldTys, /*isPacked=*/false);
 }
