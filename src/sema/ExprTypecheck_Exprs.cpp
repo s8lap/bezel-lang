@@ -17098,7 +17098,8 @@ std::string ExprTC::moveOnNonOwnedFieldName(const ast::Expr& operand) const {
     // never reaches here, #3149).
     auto isReferenceFieldType = [](const TypeRef* ft) -> bool {
         if (!ft) return false;
-        if (ft->kind == TypeRef::Kind::Primitive) return false;
+        if (ft->kind == TypeRef::Kind::Primitive)
+            return ft->primitive == PrimitiveType::Object;
         if (ft->kind == TypeRef::Kind::Named) {
             if (ft->declaration) {
                 auto k = ft->declaration->kind;

@@ -3782,6 +3782,13 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
                         ++pos;
                         continue;
                     }
+                    if (ownedSink &&
+                        dynamic_cast<const ast::IndexExpr*>(
+                            lookThroughForceUnwrap(un->operand.get())) &&
+                        checkOwnedArgSource(*a.value, un->span.begin)) {
+                        ++pos;
+                        continue;
+                    }
                     // fix #4721 / §22.3 (v0.307): a `move`-wrapped fresh producer
                     // (NewExpr / CallExpr) at an owned parameter position is a
                     // redundant marker — the spec says "no live binding is
@@ -27854,6 +27861,13 @@ bool MethodOwnership::isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id
 }
 
 bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
+    // A read at `Object` is a borrow whatever the object is (§36.4): an instance
+    // has another owner, a box or a string has none.
+    const auto lendsAtOwnedSink = [](const sema::TypeRef* t) {
+        return isBorrowableOwnedSinkType(t) ||
+               (t && t->kind == sema::TypeRef::Kind::Primitive &&
+                t->primitive == sema::PrimitiveType::Object);
+    };
     const ast::Expr* e = &argValue;
     // Unwrap a leading `move`: `move b` of a borrow is no more an owned value
     // than the bare `b`. (`move this.f` / `move coll[i]` unwrap to a member /
@@ -27932,7 +27946,7 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
             // "not over-rejected" semantics — T erases to a by-value
             // boundary and the conservative answer is to NOT classify as
             // borrow (mirrors #1985's own generic-param carve-out).
-            if (!isBorrowableOwnedSinkType(ctx_.exprType(*e))) return false;
+            if (!lendsAtOwnedSink(ctx_.exprType(*e))) return false;
             // Fall through to the place-read branches below — same code path
             // as the bare-identifier / bare-field cases. // per §17.8
         } else {
@@ -27992,6 +28006,14 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
     // `isBorrowableType` is conservative (unknown → borrowable), and no legal
     // owned producer is a bare IndexExpr, so flagging an untyped one is sound.
     // // per §28.3, §28.8.1, §28.11
+    // §41.1: a borrowing collection's slots admit no `move`.
+    if (const auto* slot = dynamic_cast<const ast::IndexExpr*>(e);
+        unwrappedMove && slot && slot->target) {
+        const sema::TypeRef* held = ctx_.exprType(*slot->target);
+        if (held && held->kind == sema::TypeRef::Kind::Named &&
+            isBorrowingCollectionNameHead(held->headName()))
+            return lendsAtOwnedSink(ctx_.exprType(*e));
+    }
     if (!unwrappedMove) {
         if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
             // §15.6 / §28.3 (#7825): a RANGE index (`xs[0..1]`, `xs[r]`) is a
@@ -28010,7 +28032,7 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
                     idxTy->declaration && idxTy->declaration->isBuiltinRangeSym())
                     return false;
             }
-            return isBorrowableOwnedSinkType(rt);
+            return lendsAtOwnedSink(rt);
         }
     }
     // §28.3 (issue #407): a *bare* read of ANY class-typed field `obj.f` — owned
@@ -28029,13 +28051,13 @@ bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
         if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(e)) {
             if (sema::Symbol* msym = ctx_.exprSymbol(*ma)) {
                 if (dynamic_cast<sema::FieldSymbol*>(msym))
-                    return isBorrowableOwnedSinkType(ctx_.exprType(*e));
+                    return lendsAtOwnedSink(ctx_.exprType(*e));
             }
         }
         // fix #11058 (stdlib §4.8, §36.4, v0.376): the same read on a record
         // the standard library declares (`entry.Value`), which has no symbol.
         if (sema::readsBuiltinRecordComponent(ctx_, *e))
-            return isBorrowableOwnedSinkType(ctx_.exprType(*e));
+            return lendsAtOwnedSink(ctx_.exprType(*e));
     }
     const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e);
     // fix #4008 (§28.3 / §20, v0.294): a borrow returned through either
