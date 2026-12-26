@@ -385,15 +385,14 @@ constexpr const char* kContainerInsert =
 // widening is a filed follow-up), so the backing is never reclaimed.
 // MEASURED (this tree, `bezelc --sanitize=address`): "780 byte(s) leaked in
 // 8 allocation(s)".
-constexpr const char* kLeakySetFieldStore =
-    "module M; class Box public Items: Set<int> := []; end Box; "
-    "class C public static method Main(): int "
-    "  var b: Box := new Box(); "
-    "  var s: Set<int> := [1, 2, 3]; "
-    "  b.Items := s; "
-    "  Console.WriteLine(b.Items.Count); "
-    "  return 0; "
-    "end Main; end C;";
+constexpr const char* kLeakyReturnedArray =
+    "module M; class C "
+    "  static method Mk(): Object "
+    "    var a := new Array<int>(3); return a; end Mk; "
+    "  public static method Main(): int "
+    "    var o := Mk(); Console.WriteLine(o is null); return 0; "
+    "  end Main; "
+    "end C;";
 
 }  // namespace
 
@@ -619,14 +618,13 @@ BEZEL_TEST(builtin_collection_borrow_arg_leak_7127,
 // so the row above cannot be satisfied by a counter that never ticks.
 // The container-insert shape used to play this role; #7209 rejects it at
 // compile time, so the control is now a program that leaks through a
-// DIFFERENT and still-open gap (a `Set<T>` collection-literal local stored
-// into a field — see kLeakySetFieldStore).
+// DIFFERENT and still-open gap (an `Array<T>` local returned as `Object`; the
+// field store of a `Set<T>` local, the control before it, is refused, §36.4).
 BEZEL_TEST(builtin_collection_borrow_arg_leak_7127,
            leak_counter_moves_for_a_program_that_leaks) {
     LeakEnv env("report");
     const std::size_t before = leakCount();
-    // MEASURED to leak 780 B / 8 allocations on this tree.
-    auto r = runAot(kLeakySetFieldStore);
+    auto r = runAot(kLeakyReturnedArray);
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());

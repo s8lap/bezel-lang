@@ -9,10 +9,15 @@
 //!   22
 //!   -1
 //!   2
+//! notes: The list reaches the field through a constructor parameter: §39.1 lets no borrowed local be assigned to
+//!   a field.
 module Conf;
 public class Counter
   public property N: int := 0;
   public property L: LinkedList<int>? := null;
+  public constructor(l: LinkedList<int>?)
+    this.L := l;
+  end constructor;
   public method Get(): LinkedList<int>?
     this.N := this.N + 1;
     return this.L;
@@ -23,9 +28,8 @@ public class Program
     using var l := new LinkedList<int>();
     _ := l.AddLast(11);
     _ := l.AddLast(22);
-    using var cn := new Counter();
-    using var cn2 := new Counter();
-    cn.L := l;
+    using var cn := new Counter(l);
+    using var cn2 := new Counter(null);
     Console.WriteLine(cn.Get()?.First ?? -1);
     Console.WriteLine(cn.Get()?.Last ?? -1);
     Console.WriteLine(cn2.Get()?.First ?? -1);

@@ -178,17 +178,14 @@ BEZEL_TEST(borrowing_array_literal_field_store_3706,
 }
 
 // =============================================================================
-// CONTROL (known, deliberately-scoped gap) — a `Set<T>` collection literal
-// local stored into a field the SAME way is NOT rejected by this fix: the
-// recognizer is scoped to the `Array<T>` head only (this issue's exact title
-// and measured repro). `Set<T>`/`Dictionary<K,V>` share the identical K1.5
-// shape and gap; widening to them is filed as a follow-up rather than folded
-// in silently here. This row pins the CURRENT (unchanged) behavior so a
-// future widening is a deliberate, reviewed change to this test, not a
-// silent one.
+// REJECT (flipped by #11398) — a `Set<T>` collection literal local stored into a
+// field the SAME way. The row used to pin the `Array<T>`-only scope of #3706's
+// recognizer as a known gap; a local of any built-in class is a borrow source
+// since #11398, so §39.1's "a borrowed local may not be assigned to any field"
+// reaches it.
 // =============================================================================
 BEZEL_TEST(borrowing_array_literal_field_store_3706,
-           set_literal_field_store_not_yet_rejected_known_gap_control) {
+           set_literal_field_store_rejected_spec_39_1) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class Box public Items: Set<int> := []; end Box; "
@@ -200,5 +197,6 @@ BEZEL_TEST(borrowing_array_literal_field_store_3706,
         "    return b.Items.Count; "
         "  end Main; "
         "end C;");
-    BEZEL_EXPECT_FALSE(r.diagnostics.hasErrors());
+    BEZEL_EXPECT_TRUE(diagContains(
+        r, "borrow of `xs` stored into a field would outlive its source"));
 }

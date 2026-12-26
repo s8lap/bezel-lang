@@ -441,38 +441,59 @@ BEZEL_TEST(codegen_builtin_method_reference_10910,
         std::string::npos);
 }
 
-// narrow #10910: the borrow of a built-in class is not followed through a
-// local that views the object without owning it, so a reference whose receiver
-// is read through one is refused where it is formed, and so is one over a
-// receiver that is no binding, or one that is the value of a conditional arm.
-// Each of these was accepted and lowered to nothing.
+// A reference whose receiver is read through a local that views the object is
+// formed, and borrows what the local borrows (§27.6, §39.1 clause 2).
 BEZEL_TEST(codegen_builtin_method_reference_10910,
-           reference_through_a_view_refused_spec_27_6) {
+           reference_through_a_view_borrows_its_source_spec_27_6) {
+    const std::string own =
+        "    using var c := new CancellationTokenSource();\n"
+        "    using var xs := new OwningArray<CancellationTokenSource>();\n"
+        "    xs.Add(new CancellationTokenSource());\n";
+    const std::string show =
+        "    Console.WriteLine($\"{c.IsCancellationRequested} \"\n"
+        "        + $\"{xs[0].IsCancellationRequested}\");\n";
+    const char* decls = "class C\n  static method Run(f: () -> ()) f(); end Run;\n";
+    for (const char* body :
+         {"var d := c; var f: () -> () := d.Cancel; f();\n",
+          "var d: CancellationTokenSource? := c; var f := d?.Cancel;\n"
+          "    if f <> null then f(); end if;\n",
+          "var d := c; var e := d; C.Run(e.Cancel);\n",
+          "var o: Object := c;\n"
+          "    var f: () -> () := (o as CancellationTokenSource)!.Cancel; f();\n"})
+        BEZEL_EXPECT_EQ(run(own + "    " + body + show, decls), "True False\n");
+    BEZEL_EXPECT_EQ(run(own + "    var d := xs[0]; var f: () -> () := d.Cancel; f();\n" +
+                            show,
+                        decls),
+                    "False True\n");
+    for (const char* view : {"var d := z; return d.Cancel;",
+                             "var d: Object := z;\n"
+                             "    return (d as CancellationTokenSource)!.Cancel;"})
+        BEZEL_EXPECT_TRUE(
+            firstError("", std::string("class C\n  static method Mk(): () -> ()\n"
+                                       "    var z := new CancellationTokenSource();\n"
+                                       "    ") +
+                               view + "\n  end Mk;\n")
+                .find("returned closure captures `d`, a borrow of `z`") !=
+            std::string::npos);
+}
+
+// narrow #10910: a reference is refused where it is formed when its receiver is
+// read through a loop variable or a captured view, when the receiver is no
+// binding, and when the reference is the value of a conditional arm. Each of
+// these was accepted and lowered to nothing.
+BEZEL_TEST(codegen_builtin_method_reference_10910,
+           reference_through_a_loop_or_captured_view_refused_spec_27_6) {
     const auto view = [](const std::string& body, const std::string& name) {
         return firstError(
                    "    using var c := new CancellationTokenSource();\n"
                    "    using var xs := new OwningArray<CancellationTokenSource>();\n"
-                   "    xs.Add(new CancellationTokenSource());\n" + body,
-                   "class C\n"
-                   "  static method Run(f: () -> ()) f(); end Run;\n")
+                   "    xs.Add(new CancellationTokenSource());\n" + body)
                    .find("a reference to a built-in type's method through `" +
                          name + "` is not yet supported") != std::string::npos;
     };
-    BEZEL_EXPECT_TRUE(view("    var d := c; var f: () -> () := d.Cancel;\n", "d"));
-    BEZEL_EXPECT_TRUE(
-        view("    var d: CancellationTokenSource? := c; var f := d?.Cancel;\n",
-             "d"));
-    BEZEL_EXPECT_TRUE(
-        view("    var d := c; var e := d; C.Run(e.Cancel);\n", "e"));
-    BEZEL_EXPECT_TRUE(
-        view("    var d := xs[0]; var f: () -> () := d.Cancel;\n", "d"));
     BEZEL_EXPECT_TRUE(
         view("    for var d in xs do var f: () -> () := d.Cancel; end for;\n",
              "d"));
-    BEZEL_EXPECT_TRUE(
-        view("    var o: Object := c;\n"
-             "    var f: () -> () := (o as CancellationTokenSource)!.Cancel;\n",
-             "o"));
     BEZEL_EXPECT_TRUE(
         view("    var d := c; var g := lambda() => do\n"
              "      var f: () -> () := d.Cancel; f(); end;\n",

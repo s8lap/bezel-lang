@@ -6432,7 +6432,10 @@ void MethodOwnership::checkBorrowEscapesOnReturn(const ast::Expr& e) {
     // cannot outlive its source (§28.3: a borrowed local "may not be
     // returned from a method at all unless ... value-typed returns ...";
     // a value-typed projection is a copy, so it is never a borrow escape).
-    bool mayBorrow = returnedExprMayBorrow(e);
+    // A built-in class counts too, unless the expression hands over a fresh value.
+    bool mayBorrow = returnedExprMayBorrow(e) ||
+                     (common::isBorrowBearingBuiltinClassRef(ctx_.exprType(e)) &&
+                      !common::producesFreshOwnedValue(e, ctx_));
     if (!mayBorrow) return;
     // fix #4959: whether the returned `??` is an OWNED producer (#1029), in
     // which case its bare owned-local operands are transferred, not borrowed.
@@ -12716,6 +12719,12 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         });
         return source;
     }
+    // §36.5 row 4: a built-in `StringBuilder` chain returns its root under another
+    // name, so it borrows what the root borrows. #11398
+    if (const ast::Expr* top = peelTopCastBang(&rhs))
+        if (const ast::Expr& root = common::builderFluentRoot(*top, ctx_);
+            &root != top)
+            return borrowSourceForExpr(root);
     // fix #5225 (§28.3 returns table source 1 `this`, K2.2, v0.313): a call
     // whose resolved callee returns only receiver-sourced borrows (`return
     // this;` / a receiver-rooted field read) yields a borrow whose source is
@@ -12859,6 +12868,8 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         // a value-typed element read (`a[0]` of an `Array<string>`) stays a
         // copy. // per §28.3, §28.3.9
         const bool baseGate = returnedExprMayBorrow(rhs) ||
+                              (common::isBorrowBearingBuiltinClassRef(ctx_.exprType(rhs)) &&
+                               !common::producesFreshOwnedValue(rhs, ctx_)) ||
                               objectTypedOwnedRootBorrowSource(rhs) != nullptr;
         const bool arrayGate =
             !baseGate && isBorrowableOwnedSinkType(ctx_.exprType(rhs));
@@ -19880,6 +19891,16 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // non-borrowable, so the same store was admitted. See the helper.
     if (!src && dest == Dest::Field)
         src = ownedEnumeratorFieldReadStoreSource(*as.value, srcKinds);
+    // A lambda body transfers its own owned local of a built-in class into an
+    // `owned` field at a bare read, as a method body does (§38.2); codegen drops
+    // the local's scope-end disposal there (#8813).
+    if (src && scope == EscapeScope::LambdaBody && dest == Dest::Field &&
+        targetIsOwnedField(*as.target) &&
+        !isBorrowableType(ctx_.exprType(*as.value)))
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                peelTopCastBang(as.value.get()));
+            id && ctx_.exprSymbol(*id) == src)
+            return false;
     // fix #3727 (§28.3 *Borrow lifetime rules* / §28.9 / §27.5, v0.286): the
     // query above asked about the CHECKED LAMBDA BODY's frame — `states_` was
     // cleared and re-seeded from that body alone by `checkOneLambdaBodyEscapes`
@@ -21253,7 +21274,7 @@ void MethodOwnership::checkCollectionBorrowStoreEscape(
         // (§28.3's Producers table) — so it is a §21.1 rule's business, not
         // this one, and it is filed separately.
         bool srcIsBorrowingArrayLiteralLocal = false;
-        if (!src && !bulkStoring) {
+        if (!bulkStoring) {
             if (sema::LocalSymbol* arrSrc =
                     borrowingArrayLiteralLocalFieldStoreSource(*a.value)) {
                 src = arrSrc;
@@ -24457,7 +24478,8 @@ void MethodOwnership::recollectAliasBorrowSourceOnReassign(
         // An identifier with no resolvable symbol: fall through to the
         // fail-closed default below rather than guessing.
     }
-    if (dynamic_cast<const ast::NewExpr*>(&producer)) {
+    if (dynamic_cast<const ast::NewExpr*>(&producer) ||
+        dynamic_cast<const ast::NullLiteralExpr*>(&producer)) {
         // issue #4250: the one shape this fix explicitly trusts to close
         // without reopening (see the function comment above).
         closeOpenWindows();
@@ -24504,12 +24526,18 @@ const sema::Symbol* MethodOwnership::resolveAliasChainRoot(
 
 std::optional<std::pair<std::uint32_t, std::uint32_t>>
 MethodOwnership::aliasBorrowConsumedWindow(const sema::Symbol* holder,
-                                           const sema::Symbol* consumed) const {
+                                           const sema::Symbol* consumed,
+                                           std::uint32_t consumeOffset) const {
     auto it = aliasBorrowSourceWindows_.find(holder);
     if (it == aliasBorrowSourceWindows_.end()) return std::nullopt;
     std::optional<std::pair<std::uint32_t, std::uint32_t>> best;
     for (const RecordBorrowSource& e : it->second) {
         if (e.source != consumed) continue;
+        // §39.2: the borrow the consume meets is the one its window holds. A
+        // holder re-bound to the same variable (`b := a;`) takes a fresh borrow
+        // in a window of its own, and a use there is no use of this one.
+        if (e.from <= consumeOffset && consumeOffset < e.until)
+            return std::pair{e.from, e.until};
         if (!best) best = {e.from, e.until};
         else {
             best->first = std::min(best->first, e.from);
@@ -24666,7 +24694,8 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         // over-rejection default.
         bool live = st.implicitDischarge;
         if (!live) {
-            if (auto win = aliasBorrowConsumedWindow(holder, consumed))
+            if (auto win = aliasBorrowConsumedWindow(holder, consumed,
+                                                     consumeLoc.offset))
                 live = borrowHolderUsedAfterInWindow(holder, consumeLoc.offset,
                                                      win->first, win->second,
                                                      consumed);
@@ -30277,6 +30306,15 @@ const ast::IdentifierExpr* MethodOwnership::methodReferenceCaptureId(
                     dynamic_cast<const ast::PostfixBangExpr*>(base)) {
                 if (!pb->operand) break;
                 base = pb->operand.get();
+                continue;
+            }
+            // `(o as C)!.M` over a class reads the object that `o` views.
+            const ast::Expr* read = peelTopCastBang(base);
+            const sema::TypeRef* viewed = ctx_.exprType(*base);
+            if (read != base && viewed &&
+                (isBorrowableType(viewed) ||
+                 isDeclarationlessBuiltinClassType(viewed))) {
+                base = read;
                 continue;
             }
             break;

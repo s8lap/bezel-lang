@@ -158,7 +158,8 @@ BEZEL_TEST(property_setter_collection_literal_materializes_4345,
 
 // Plain-expression RHS on the same property shape — must stay accepted.
 // A non-literal `value` was never affected by the gap (lowerExpr returns a
-// real value for it), so the post-fix compiler must keep it working.
+// real value for it), so the post-fix compiler must keep it working. The array
+// comes from a parameter: a plain field takes no borrow of a local (§36.4).
 BEZEL_TEST(property_setter_collection_literal_materializes_4345,
            plain_value_rhs_unaffected_15_4) {
     auto r = runAot(
@@ -172,12 +173,15 @@ BEZEL_TEST(property_setter_collection_literal_materializes_4345,
         "  end; "
         "end Holder; "
         "class C "
-        "  public static method Main(): int "
+        "  static method Put(arr: Array<int>): int "
         "    var h := new Holder(); "
-        "    var arr := new Array<int>(); "
-        "    arr.Add(42); "
         "    h.P := arr; "
         "    return h.P[0]; "
+        "  end Put; "
+        "  public static method Main(): int "
+        "    var arr := new Array<int>(); "
+        "    arr.Add(42); "
+        "    return Put(arr); "
         "  end Main; "
         "end C;");
     BEZEL_EXPECT_TRUE(r.ran);

@@ -5142,7 +5142,8 @@ private:
     // aliasing is left for a follow-up. // per §28.3, #4225
     std::optional<std::pair<std::uint32_t, std::uint32_t>>
     aliasBorrowConsumedWindow(const sema::Symbol* holder,
-                              const sema::Symbol* consumed) const;
+                              const sema::Symbol* consumed,
+                              std::uint32_t consumeOffset) const;
     // §28.3: collect the identifier-root source symbols the borrow-bearing
     // producer `e` carries (the initializer chain root, or every arg root of a
     // `new Rec(...)`) into `srcs`, excluding the local `self` itself (a

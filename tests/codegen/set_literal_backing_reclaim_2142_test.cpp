@@ -56,6 +56,7 @@
 // the expected value. // per §28.9, §28.11 (issue #2142, spec v0.220)
 
 #include "support/aot_support.hpp"   // runAotChecked — ASan/LSan AOT harness
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
@@ -227,18 +228,11 @@ BEZEL_TEST(set_literal_backing_reclaim_2142, set_literal_escape_via_return_no_do
         3);
 }
 
-// ── REVIEWER PRE-EMPT control: does the scope-end reclaim double-free when the
-// Set ESCAPES via a FIELD STORE? `c.bag := s;` binds the literal's backing
-// into a class field that outlives Main's scope. The escape walk must treat
-// this store as an escape (not a safe borrow-position read) and exclude `s`
-// from setLiteralFreeEligible_ — so Main's scope-end drop is skipped and the
-// field's later read is not a UAF. Confirmed leaking-but-not-crashing under
-// ASan (pre-existing, out-of-scope — see the return-escape control above);
-// runValueOnly asserts the value only. Value: c.bag.Count = 3.
-// per §28.9, §28.11 (issue #2142 self-pass)
-BEZEL_TEST(set_literal_backing_reclaim_2142, set_literal_escape_via_field_store_no_double_free) {
-    BEZEL_EXPECT_EQ(runValueOnly(
-        "module M; "
+// The store `c.bag := s` into a plain field lends the local, which ends before
+// `c` does (§36.4): refused. It was accepted and leaked the collection.
+BEZEL_TEST(set_literal_backing_reclaim_2142, set_literal_field_store_of_a_local_is_refused_36_4) {
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefused({{"field store", "module M; "
         "class C "
         "  public bag: Set<int> := []; "
         "  public static method Main(): int "
@@ -247,8 +241,10 @@ BEZEL_TEST(set_literal_backing_reclaim_2142, set_literal_escape_via_field_store_
         "    c.bag := s; "
         "    return c.bag.Count; "
         "  end Main; "
-        "end C;"),
-        3);
+        "end C;"}},
+                                "borrow of `s` stored into a field would "
+                                "outlive its source"),
+        std::string());
 }
 
 // ── ITERATION safety: `for var x in s do ... end` must be treated as a

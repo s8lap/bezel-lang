@@ -52,6 +52,7 @@
 // spec v0.220)
 
 #include "support/aot_support.hpp"   // runAotChecked — ASan/LSan AOT harness
+#include "support/refusal_table.hpp"
 #include "test_harness.hpp"
 
 using bezel::test::runAot;
@@ -231,16 +232,11 @@ BEZEL_TEST(dict_literal_backing_reclaim_2143, dict_literal_escape_via_return_no_
         2);
 }
 
-// ── REVIEWER PRE-EMPT control: does the scope-end reclaim double-free when the
-// Dictionary ESCAPES via a FIELD STORE? `c.bag := d;` must be classified as an
-// escape, excluding `d` from dictLiteralFreeEligible_ in Main's scope — the
-// field's later read must not be a UAF. Confirmed leaking-but-not-crashing
-// under ASan (pre-existing, out-of-scope — see the return-escape control
-// above); runValueOnly asserts the value only. Value: c.bag.Count = 2.
-// per §28.9, §28.11 (issue #2143 self-pass)
-BEZEL_TEST(dict_literal_backing_reclaim_2143, dict_literal_escape_via_field_store_no_double_free) {
-    BEZEL_EXPECT_EQ(runValueOnly(
-        "module M; "
+// The store `c.bag := d` into a plain field lends the local, which ends before
+// `c` does (§36.4): refused. It was accepted and leaked the collection.
+BEZEL_TEST(dict_literal_backing_reclaim_2143, dict_literal_field_store_of_a_local_is_refused_36_4) {
+    BEZEL_EXPECT_EQ(
+        bezel::test::notRefused({{"field store", "module M; "
         "class C "
         "  public bag: Dictionary<string, int> := []; "
         "  public static method Main(): int "
@@ -249,8 +245,10 @@ BEZEL_TEST(dict_literal_backing_reclaim_2143, dict_literal_escape_via_field_stor
         "    c.bag := d; "
         "    return c.bag.Count; "
         "  end Main; "
-        "end C;"),
-        2);
+        "end C;"}},
+                                "borrow of `d` stored into a field would "
+                                "outlive its source"),
+        std::string());
 }
 
 // ── ITERATION safety: `for var kv in d do ... end` must be a borrow-read (the
