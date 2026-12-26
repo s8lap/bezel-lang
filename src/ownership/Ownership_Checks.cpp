@@ -10611,55 +10611,101 @@ bool MethodOwnership::isPlainBorrowParam(sema::Symbol* sym) {
 // outlives the call, so the alias carries exactly the hazard the DIRECT
 // capture has.
 //
-// The chain is walked through the DECLARATION's initializer and its ROOT
-// identifier, exactly as `borrowSourceForExpr`'s Shape 1 reads a re-borrow's
-// root (`identifierRootThroughCastBang`), and the SHAPE set is Shape 1's: a
-// bare identifier or a member / null-conditional-member / index read. A CALL
-// result is not followed here: §28.3's announcement table gives a call its own
-// source (the receiver for a receiver-sourced return), which is a DIFFERENT
-// route to the same hazard and is filed separately.
-//
-// The borrow-vs-copy gate is `returnedExprMayBorrow` — the same predicate
-// Shape 1 uses: a value-typed projection (`var n := w.v;` over an `int` field)
-// is a COPY, not a borrow, and carries no source set at all (§28.3's
-// producers).
+// The declaration's value is read in every form that §36.4 calls a borrow: a name,
+// a member or an element, the arms of a join, and a call, which lends from its
+// receiver or its arguments (§36.5, §36.6). A value-typed projection
+// (`var n := w.v;` over an `int` field) is a COPY, not a borrow, and carries no
+// source set at all (§28.3's producers). #8890
 //
 // The alias must be a LOCAL of this body: a PARAMETER is the direct case
 // (`isPlainBorrowParam`), and a LAMBDA's own parameter resolves inside the
 // lambda and contributes no source (§28.3, v0.307, #4757).
-//
-// `sym` may be an alias of an alias (`var b := w; var c := b;`): the walk
-// follows the chain to the plain parameter at its root. The chain is a DAG
-// over declaration order (a link always points at an EARLIER declaration), so
-// the walk terminates; the depth bound is a belt-and-braces guard against a
-// malformed cycle.
 sema::Symbol* MethodOwnership::plainBorrowParamAliasSource(sema::Symbol* sym) {
-    sema::Symbol* cur = sym;
-    for (int depth = 0; depth < 64 && cur; ++depth) {
-        auto* ls = dynamic_cast<sema::LocalSymbol*>(cur);
-        if (!ls) return nullptr;  // a parameter is the DIRECT case
-        const ast::Expr* init = nullptr;
-        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl))
-            init = ld->initializer.get();
-        else if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(ls->decl))
-            init = lc->value.get();
-        if (!init) return nullptr;
-        // The alias's VALUE must be a borrow (a reference), not a copy.
-        if (!returnedExprMayBorrow(*init)) return nullptr;
-        const ast::Expr* core = peelTopCastBang(init);
-        if (!dynamic_cast<const ast::IdentifierExpr*>(core) &&
-            !dynamic_cast<const ast::MemberAccessExpr*>(core) &&
-            !dynamic_cast<const ast::NullCondMemberExpr*>(core) &&
-            !dynamic_cast<const ast::IndexExpr*>(core))
-            return nullptr;
-        const ast::IdentifierExpr* root = identifierRootThroughCastBang(*init);
-        if (!root) return nullptr;
-        sema::Symbol* src = ctx_.exprSymbol(*root);
-        if (!src) return nullptr;
-        if (isPlainBorrowParam(src)) return src;
-        cur = src;  // another local — keep walking the chain
-    }
-    return nullptr;
+    std::unordered_set<const sema::Symbol*> seen;
+    std::function<sema::Symbol*(const ast::Expr&)> lentBy;
+    std::function<sema::Symbol*(sema::Symbol*)> lentByBinding;
+    const auto lends = [&](const ast::Expr& read) {
+        return returnedExprMayBorrow(read) ||
+               (common::isBorrowBearingBuiltinClassRef(ctx_.exprType(read)) &&
+                !common::producesFreshOwnedValue(read, ctx_));
+    };
+    lentByBinding = [&](sema::Symbol* binding) -> sema::Symbol* {
+        if (isPlainBorrowParam(binding)) return binding;
+        const auto* local = dynamic_cast<const sema::LocalSymbol*>(binding);
+        if (!local || !seen.insert(binding).second) return nullptr;
+        const ast::Expr* value = nullptr;
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(local->decl)) {
+            value = ld->initializer.get();
+        } else if (auto* lc =
+                       dynamic_cast<const ast::LocalConstDecl*>(local->decl)) {
+            value = lc->value.get();
+        } else if (auto* loop =
+                       dynamic_cast<const ast::ForStmt*>(local->decl)) {
+            // An element that the loop does not own is the collection's.
+            if (loop->iterable && !enumeratorOwnsElements(*loop->iterable) &&
+                isBorrowableOwnedSinkType(local->declType))
+                if (const ast::IdentifierExpr* root =
+                        identifierRootThroughCastBang(*loop->iterable))
+                    return lentByBinding(ctx_.exprSymbol(*root));
+        }
+        sema::Symbol* parameter = value ? lentBy(*value) : nullptr;
+        if (const auto stored = storedValues_.find(binding);
+            stored != storedValues_.end())
+            for (const ast::Expr* later : stored->second)
+                if (!parameter) parameter = lentBy(*later);
+        return parameter;
+    };
+    lentBy = [&](const ast::Expr& value) -> sema::Symbol* {
+        sema::Symbol* found = nullptr;
+        const auto add = [&](sema::Symbol* parameter) {
+            if (!found) found = parameter;
+        };
+        forEachValueArm(value, [&](const ast::Expr& arm) {
+            const ast::Expr* core = peelTopCastBang(&arm);
+            if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(core)) {
+                if (lends(*core)) add(lentByBinding(ctx_.exprSymbol(*id)));
+                return;
+            }
+            const auto* call = dynamic_cast<const ast::CallExpr*>(core);
+            if (!call) {
+                if (!lends(*core)) return;
+                if (const ast::IdentifierExpr* root =
+                        identifierRootThroughCastBang(*core))
+                    add(lentByBinding(ctx_.exprSymbol(*root)));
+                return;
+            }
+            if (!isBorrowableOwnedSinkType(ctx_.exprType(*call))) return;
+            if (isFunctionValueCall(*call)) {
+                if (ctx_.exprType(*call->callee)->funcReturnOwned) return;
+                forEachSinkCapture(*call->callee,
+                                   [&](const ast::IdentifierExpr&,
+                                       sema::Symbol* captured) {
+                                       add(lentByBinding(captured));
+                                   });
+                for (const ast::CallArgument& arg : call->args)
+                    if (arg.value && !arg.isDiscard) add(lentBy(*arg.value));
+                return;
+            }
+            if (forEachLentArgument(
+                    *call, [&](const ast::Expr& arg) { add(lentBy(arg)); }))
+                return;
+            const BareBorrowCallInfo bare = analyzeBareBorrowCall(*call);
+            if (bare.recognized) {
+                for (sema::Symbol* source : bare.sources)
+                    add(lentByBinding(source));
+                return;
+            }
+            const auto* method = dynamic_cast<const sema::MethodSymbol*>(
+                ctx_.exprSymbol(*call->callee));
+            const auto* callee =
+                dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+            if (method && callee && callee->target &&
+                !sema::methodReturnsOwned(*method, ctx_))
+                add(lentBy(*callee->target));
+        });
+        return found;
+    };
+    return dynamic_cast<sema::LocalSymbol*>(sym) ? lentByBinding(sym) : nullptr;
 }
 
 bool MethodOwnership::holdsBorrowAtSomeInstantiation(
@@ -37912,6 +37958,7 @@ void MethodOwnership::scopedPreScanStmt(const ast::Stmt& s) {
                 dynamic_cast<const ast::IdentifierExpr*>(as->target.get())) {
             if (sema::Symbol* tsym = ctx_.exprSymbol(*tid)) {
                 scopedAssignedSyms_.insert(tsym);
+                if (as->value) storedValues_[tsym].push_back(as->value.get());
                 if (assignmentGivesOwnedValue(*as, preScanLambda_))
                     noteOwnedStoreInBody(tsym, as->span.begin);  // per §28.3
                 // §28.2 holder rule (#7435): a store made inside a lambda body
@@ -38444,6 +38491,13 @@ void MethodOwnership::scopedPreScanExpr(const ast::Expr& e) {
                             {SetErasingPosition::ObjectParameter,
                              a.value.get()});
                     }
+                }
+            }
+            if (const auto* call = dynamic_cast<const ast::CallExpr*>(&e)) {
+                std::vector<const ast::Expr*> lent;
+                if (const auto* local = borrowingRefOutLocal(*call, a, lent)) {
+                    auto& stored = storedValues_[local];
+                    stored.insert(stored.end(), lent.begin(), lent.end());
                 }
             }
             // An `out`/`ref` argument overwrites its identifier — a lambda-

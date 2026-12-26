@@ -6562,14 +6562,9 @@ private:
     // alias resolves to a LOCAL, so the leg above never fires for it and the
     // alias's provenance was dropped on the way in.
     //
-    // The chain is walked through the DECLARATION's initializer and its ROOT
-    // identifier, exactly as `borrowSourceForExpr`'s Shape 1 reads a
-    // re-borrow's root (`identifierRootThroughCastBang`), and the SHAPE set
-    // is Shape 1's: a bare identifier or a member / null-conditional-member /
-    // index read. The borrow-vs-copy gate is `returnedExprMayBorrow`, Shape
-    // 1's own: a value-typed projection (`var n := w.v;` over an `int`
-    // field) is a COPY, not a borrow, and carries no source set at all
-    // (§28.3's producers).
+    // The declaration's value is read through a name, a member, an element, the
+    // arms of a join, and a call, which lends from its receiver or its arguments
+    // (§36.5, §36.6). A value-typed projection is a copy (§36.4).
     //
     // The alias must be a LOCAL of this body: a PARAMETER is the direct case
     // (`isPlainBorrowParam`), and a LAMBDA's own parameter resolves inside
@@ -9035,6 +9030,10 @@ private:
     // local among them is NOT verifiable (the binding may have been swapped
     // before the call site — the pre-scan is flow-insensitive).
     std::unordered_set<sema::Symbol*> scopedAssignedSyms_;
+    // Every value that an assignment, or an argument of a call with a `ref` or `out`
+    // location, can leave in a binding.
+    std::unordered_map<const sema::Symbol*, std::vector<const ast::Expr*>>
+        storedValues_;
     // §28.2 (v0.357) holder rule, #7435 / #7441 — two flow-insensitive sets
     // the same pre-scan fills, both consulted by `bindHeldBorrows`:
     //   heldBorrowOpaqueSyms_   a symbol stored into where the dataflow's
