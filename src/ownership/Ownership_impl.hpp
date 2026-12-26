@@ -1994,6 +1994,11 @@ private:
     // SourceLocation::offset (0-based buffer index) is a total source order.
     std::unordered_map<const sema::Symbol*, std::vector<std::uint32_t>>
         borrowUseOffsets_;
+    // The text of an assignment that ends the borrow its target held.
+    struct BorrowRebind {
+        std::uint32_t begin;
+        std::uint32_t end;
+    };
     // §28.3 (v0.180) consume-site freeze: one `while` / `for` loop body.
     //
     // `first`/`second` are the [lo, hi] source-offset extent of the body
@@ -2018,6 +2023,11 @@ private:
         // gone unseen: the body is OPAQUE and no per-iteration holder may be
         // judged confined to its iteration. Fails closed. // per §28.3.9
         bool opaque = false;
+        // §39.2: the assignments every iteration reaches (see
+        // `borrowRebinds_`), and the nesting that says so.
+        std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>>
+            rebinds;
+        unsigned baseDepth = 0;
     };
     std::vector<LoopBodyScan> loopBodySpans_;
     // issue #9678: the locals with at least one recorded read that is NOT a
@@ -2149,39 +2159,13 @@ private:
     // the alias chain — Shape 1 of borrowSourceForExpr records the root) is
     // still a live escape-bound obligation here. // per §28.3, v0.359
     sema::Symbol* capturedAliasEscapeBoundSource(const sema::Symbol* sym) const;
-    // issue #4225 (§28.3/§28.7/§30.14 v0.180): the sibling window table for a
-    // PLAIN identifier alias holder (`var y := x;` / `y := x;` where the
-    // source is a class/interface-typed local, tracked via
-    // `states_[holder].source`, NOT a borrow-bearing record/span/choice
-    // value). `recordBorrowLocalSource_` is documented above as being for
-    // locals that carry "NO LocalOwnership.source" — a plain alias holder
-    // does carry one, and checkConsumeFreeze's states_-based holder loop
-    // already reads it to decide which holder currently aliases `consumed`.
-    // What that loop lacked was a WINDOW bound on "later use": once `y` is
-    // rebound away from `x` (`y := new Res(1);`), any further touch of `y`
-    // was still counted as a live use of the OLD alias, because
-    // `borrowUseOffsets_` is a whole-body pre-scan with no notion of when an
-    // alias retires. This map closes that gap with the exact window
-    // discipline `recordBorrowLocalSource_` already uses (#1741): each entry
-    // is the offset range over which `holder`'s tracked source equals a given
-    // symbol, closed at a later unconditional rebind and reopened (or left
-    // closed) whenever the rebind's RHS is itself a bare identifier naming a
-    // different symbol — a purely STRUCTURAL match, not `borrowSourceForExpr`
-    // (which cannot run in this pre-pass at all; see
-    // collectAliasBorrowSource's comment for why). It does not need to be
-    // authoritative about "is this really a borrow": it is consulted only
-    // for a holder checkConsumeFreeze's states_-based loop has ALREADY
-    // confirmed, from the live `states_[holder].source`, aliases `consumed`
-    // right now — this map only answers WHEN that confirmed alias retires.
-    // Kept SEPARATE from
-    // `recordBorrowLocalSource_` rather than merged into it: that map's
-    // second checkConsumeFreeze loop has no "holder still alive" guard
-    // (unneeded there, since record/span locals never reach Disposed/
-    // MovedFrom) — merging would need that guard added defensively, whereas
-    // here the existing states_-based loop already performs it for the
-    // holder before ever consulting this map. // per §28.3, #1741
-    std::unordered_map<const sema::Symbol*, std::vector<RecordBorrowSource>>
-        aliasBorrowSourceWindows_;
+    // §39.2: where a local is assigned a value that does not read the local
+    // itself. The borrow it held ends there, so a use past that point is no use
+    // of it. `borrowRebinds_` has the assignments that every path through the
+    // body (or, for a lambda's own local, the lambda) reaches; a loop's record
+    // has those that every iteration reaches.
+    std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>>
+        borrowRebinds_;
     // §28.3 (#1741): conditional-nesting depth of the freeze pre-pass walk. The
     // method body and unconditional `do…end` blocks are depth 0; each if / elif
     // / else / while / for / try-catch-finally body adds one. A reassignment's
@@ -4981,7 +4965,23 @@ private:
     sema::Symbol* borrowSourceForExpr(const ast::Expr& rhs);
     // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
     // reports one: the one whose scope ends first bounds the value.
-    sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b) const;
+    sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b);
+    // Every source the value of `rhs` can borrow from (K7.2): the answer of
+    // `borrowSourceForExpr`, and the other ones.
+    struct BorrowSources {
+        sema::Symbol* nearest = nullptr;
+        std::vector<sema::Symbol*> all;
+    };
+    BorrowSources borrowSourcesForExpr(const ast::Expr& rhs);
+    // Give `st` the borrow sources of the value stored in `self`.
+    static void setBorrowSources(LocalOwnership& st, const BorrowSources& from,
+                                 const sema::Symbol* self);
+    // The source of the borrow that `st` holds, noted with its other ones.
+    sema::Symbol* heldSource(const LocalOwnership& st);
+    std::vector<sema::Symbol*> sourcesSeen_;
+    // Whether `sym` is a `using var` that pins a borrow. It owns nothing, so a
+    // copy of its value borrows from what the pin borrows from (§37.4).
+    bool isBorrowPin(const sema::Symbol* sym) const;
 
     // §28.3 (v0.180) consume-site freeze pre-pass. Walk the method body once,
     // recording every READ-use of a local into borrowUseOffsets_ and the extent
@@ -5047,84 +5047,8 @@ private:
     void recollectRecordBorrowSourceOnReassign(const sema::Symbol* lsym,
                                                const ast::Expr& producer,
                                                std::uint32_t reassignOffset);
-    // issue #4225: follow a chain of PLAIN alias holders already recorded in
-    // aliasBorrowSourceWindows_ EARLIER in this same forward pre-scan pass
-    // (only statements already visited have entries, since the scan is a
-    // straightforward single forward pass) to its ultimate root — the
-    // state-independent equivalent of borrowSourceForExpr's own "multi-hop
-    // alias chain" resolution (Shape 1, Ownership_Checks.cpp), which cannot
-    // run here (states_ is not live yet). Needed for soundness, not just
-    // precision: without it, `var w := x; y := w;` would record `y`'s window
-    // against `w` instead of `x`, so `aliasBorrowConsumedWindow(y, x)` would
-    // find nothing and checkConsumeFreeze's holder loop would silently
-    // MISS-reject a later consume of `x` while `y` (via `w`) still has a
-    // reachable use — the false ACCEPT this issue's own steering warned
-    // against. Returns `sym` itself when it carries no currently-open
-    // tracked alias (the base case: an unaliased identifier, or a plain
-    // owned root). `seen` guards a cycle (structurally not expected, cheap
-    // to defend). // per §28.3, #4225
-    const sema::Symbol* resolveAliasChainRoot(const sema::Symbol* sym) const;
-    // issue #4225 (§28.3/§28.7/§30.14 v0.180): sibling of
-    // collectRecordBorrowSource for a PLAIN identifier alias of a
-    // class/interface-typed source (`var y := x;`) — see
-    // aliasBorrowSourceWindows_'s comment for why this is a separate map
-    // rather than a widening of collectRecordBorrowSource. Records a
-    // STRUCTURAL match only (the initializer is a bare identifier naming
-    // symbol S) — NOT borrowSourceForExpr, which reads live states_ and
-    // cannot run in this pre-pass at all (states_ has no entries yet when
-    // collectBorrowUses runs; see this function's own definition comment for
-    // the measured failure of an earlier draft that tried). Called from the
-    // freeze pre-pass at each LocalDecl / LocalConstDecl. // per §28.3, #4225
-    void collectAliasBorrowSource(const ast::Node& ld);
-    // issue #4225 / #4250 (send-back — measured heap-use-after-free):
-    // re-collect a plain alias holder's tracked-source window when it is
-    // REASSIGNED (`y := <producer>;`) at source offset `reassignOffset` —
-    // the plain-alias sibling of recollectRecordBorrowSourceOnReassign.
-    // FAILS CLOSED BY DEFAULT: only two RHS shapes are trusted to retire
-    // (close-without-reopening, or close-then-reopen) a window —
-    //   (1) self-assignment (the RHS names `lsym` itself) is a no-op: it
-    //       touches nothing, since assigning a holder to its own current
-    //       value cannot change what it aliases;
-    //   (2) a bare identifier naming a DIFFERENT symbol closes then opens a
-    //       new window against the chain-resolved root (unchanged from the
-    //       original #4225 fix);
-    //   (3) a `new` expression closes without reopening (the one shape this
-    //       fix's own regression tests rely on).
-    // EVERY OTHER RHS shape — `this.w`, `x.Field`, `w[0]`, `w!`, a call, and
-    // any future shape nobody has written a case for — leaves every open
-    // window untouched, so the old unbounded, conservative query stays in
-    // force for that holder/source pair. #4250 measured that the prior
-    // "close unconditionally, reopen only for a bare identifier" default
-    // silently retired a window real dataflow still considered open, for
-    // both self-assignment (a live heap-use-after-free) and member-access
-    // RHS (`borrowSourceForExpr`'s own Shape 1 recognizes
-    // MemberAccessExpr/NullCondMemberExpr/IndexExpr as alias-producing;
-    // this state-free pre-pass cannot evaluate those live-states_ gates to
-    // know whether a given instance actually does, so it must not guess).
-    // Called only at depth 0 (an unconditional rebind), matching
-    // recollectRecordBorrowSourceOnReassign's own #1741 depth-0 restriction:
-    // a conditional rebind might not execute, so the old window must stay
-    // open on the not-taken path (sound over-rejection). // per §28.3,
-    // #4225, #4250
-    void recollectAliasBorrowSourceOnReassign(const sema::Symbol* lsym,
-                                              const ast::Expr& producer,
-                                              std::uint32_t reassignOffset);
-    // issue #4225: the source-offset window [from, until) during which
-    // `holder`'s tracked alias (via aliasBorrowSourceWindows_) is `consumed`,
-    // unioned across entries the same way recordBorrowConsumedWindow does —
-    // or nullopt if `holder` was never tracked as aliasing `consumed` at all.
-    // ⚠ KNOWN SCOPE LIMIT vs. recordBorrowConsumedWindow's record-local case:
-    // no multi-hop chain resolution. `var b := r; var c := b;` records `c`'s
-    // tracked source as `b` (the immediate RHS identifier), NOT the ultimate
-    // owned root `r` — a consume of `r` while `c` (but not `b`) has a later
-    // use falls back to the unbounded, sound-over-rejecting default in
-    // checkConsumeFreeze, rather than this window. Only the direct,
-    // single-hop alias this issue's repro exercises is covered; chained
-    // aliasing is left for a follow-up. // per §28.3, #4225
-    std::optional<std::pair<std::uint32_t, std::uint32_t>>
-    aliasBorrowConsumedWindow(const sema::Symbol* holder,
-                              const sema::Symbol* consumed,
-                              std::uint32_t consumeOffset) const;
+    // Record `as` in `borrowRebinds_`, or in the innermost loop being scanned.
+    void noteBorrowRebind(const ast::AssignmentStmt& as);
     // §28.3: collect the identifier-root source symbols the borrow-bearing
     // producer `e` carries (the initializer chain root, or every arg root of a
     // `new Rec(...)`) into `srcs`, excluding the local `self` itself (a
@@ -5747,6 +5671,9 @@ private:
                              std::uint32_t attributeOffset = 0);
     // Extend every loop currently on loopScanStack_ to include `off`. // per §28.3
     void noteLoopScanOffset(std::uint32_t off);
+    // Start and finish the scan of one loop. // per §39.2
+    void openLoopScan();
+    void closeLoopScan();
     // issue #8988: record `decl` — the declaration node of a local declared
     // inside the loop body currently being scanned — as a PER-ITERATION
     // binding of every loop on loopScanStack_ (a nested loop's declarations

@@ -13,6 +13,7 @@
 #include "test_harness.hpp"
 
 using bezel::test::notRefused;
+using bezel::test::runAotChecked;
 
 namespace {
 
@@ -117,4 +118,79 @@ BEZEL_TEST(borrow_through_if_case_arm_8885,
                                "else t))")}},
             "borrow held by `o` would outlive its source `t`"),
         std::string());
+}
+
+namespace {
+
+// `F` with an identity method and two owned locals, `t` and `u`, in scope.
+std::string consumes(const std::string& body) {
+    return R"(module M;
+public class Cell
+  public v: int;
+  public constructor(x: int) this.v := x; end constructor;
+  public method Me(): Cell => this;
+end Cell;
+public class Program
+  static method Id<T>(i: T): T => i;
+  static method Eat(owned c: Cell): int => c.v;
+  static method F(c: bool, p: Cell): int
+    var t := new Cell(1);
+    var u := new Cell(2);
+    var n := 0;
+    )" + body + R"(
+  end F;
+  public static method Main(): int
+    using var z := new Cell(4);
+    Console.WriteLine(F(true, z) + F(false, z));
+    return 0;
+  end Main;
+end Program;
+)";
+}
+
+}  // namespace
+
+// §39.2: "a borrow is live at a consume site when some path from the site
+// reaches a later use of it", for each source in the union.
+BEZEL_TEST(borrow_through_if_case_arm_8885,
+           every_source_of_a_join_is_frozen_spec_39_2_k7_2) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"second arm of an `if`",
+              consumes("var b := (if c then t else u); u := new Cell(3); "
+                       "return b.v;")},
+             {"`if` statement",
+              consumes("var b: Cell := p; if c then b := t; else b := u; end; "
+                       "u := new Cell(3); return b.v;")},
+             {"copy of the holder",
+              consumes("var b := (if c then t else u); var d := b; "
+                       "u := new Cell(3); return d.v;")},
+             {"use at the head of the next iteration",
+              consumes("var b: Cell := p; for var i in 0..<3 do n := n + b.v; "
+                       "b := (if c then t else u); u := new Cell(3); end; "
+                       "return n;")}},
+            "cannot consume `u` here: the borrow held by") +
+            notRefused(
+                {{"rebound through its own method",
+                  consumes("var b: Cell := t; b := b.Me(); t := new Cell(3); "
+                           "return b.v;")},
+                 {"rebound through a generic identity",
+                  consumes("var b: Cell := t; b := Id(b); t := new Cell(3); "
+                           "return b.v;")},
+                 {"assigned from a generic identity",
+                  consumes("var b: Cell := p; b := Id(t); t := new Cell(3); "
+                           "return b.v;")}},
+                "cannot consume `t` here: the borrow held by"),
+        std::string());
+}
+
+// The assignment `b := p` ends the borrow of `t`, so no path from the consume
+// reaches a use of it. The compiler refused the loop.
+BEZEL_TEST(borrow_through_if_case_arm_8885,
+           a_rebound_holder_frees_its_old_source_spec_39_2) {
+    const auto r = runAotChecked(
+        consumes("var b: Cell := t; for var i in 0..<200 do t := new Cell(i); "
+                 "b := p; n := n + b.v; end; return n + u.v;"));
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("1604\n"));
 }

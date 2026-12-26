@@ -2340,6 +2340,11 @@ bool sameState(const BlockState& a, const BlockState& b) {
             if (ha[i].source != hb[i].source ||
                 ha[i].disposed != hb[i].disposed)
                 return false;
+        // K7.2: a source that arrives round a back edge freezes a consume.
+        for (sema::Symbol* s : la.otherSources)
+            if (!it->second.borrowsFrom(s)) return false;
+        for (sema::Symbol* s : it->second.otherSources)
+            if (!la.borrowsFrom(s)) return false;
     }
     return true;
 }
@@ -4731,7 +4736,8 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
         // directly without consulting this local's own `.state`. // per
         // §21.1, §28.3, #3687
         if (lc->value) {
-            sema::Symbol* src = borrowSourceForExpr(*lc->value);
+            const BorrowSources from = borrowSourcesForExpr(*lc->value);
+            sema::Symbol* src = from.nearest;
             // fix #4236 send-back / §28.3, §28.6 (v0.298), LANE_RULES §6 sibling
             // trap: `disposeAliasSource` (OwnershipState.hpp) is the DEDICATED
             // field `checkDisposeReceiverOwnership` reads to reject `.Dispose()`
@@ -4811,11 +4817,7 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                     LocalOwnership lo;
                     lo.state = OwnershipState::Borrowed;
                     lo.elementReadBorrow = moveBorrow;
-                    if (src) {
-                        BorrowSource bs;
-                        bs.sym = src;
-                        lo.source = bs;
-                    }
+                    if (src) setBorrowSources(lo, from, lsym);
                     if (aliasSrc) lo.disposeAliasSource = aliasSrc;
                     states_[lsym] = lo;
                 }
@@ -11055,12 +11057,14 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
             // borrow-escape source to `using var` would add a predicate with
             // no reachable consumer. Left exactly as before; only
             // `disposeAliasSource` below changes.
+            if (isBorrowPin(lsym)) {
+                states_[lsym].clearSources();
+                for (sema::Symbol* s : borrowSourcesForExpr(*ld.initializer).all)
+                    states_[lsym].addSource(s);
+            }
             if (!ld.isUsing) {
-                if (sema::Symbol* src = borrowSourceForExpr(*ld.initializer)) {
-                    BorrowSource bs;
-                    bs.sym = src;
-                    states_[lsym].source = bs;
-                }
+                const BorrowSources from = borrowSourcesForExpr(*ld.initializer);
+                if (from.nearest) setBorrowSources(states_[lsym], from, lsym);
                 // fix #4603 (§28.11, v0.330): element-borrow use-after-removal
                 // lint B. When a local is initialized from an indexer-get on an
                 // owning collection (`var w := xs[0]`), record the collection
@@ -12404,11 +12408,13 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                     // §28.9 / §9.7 indirect-escape tracking: `??=` writes a
                     // fresh value, so any prior borrow source is cleared —
                     // the local no longer aliases the old referent.
-                    st.source.reset();
+                    st.clearSources();
                 } else if (st.state == OwnershipState::Borrowed &&
                            storeLeavesLoan(*as.value)) {
                     // The local keeps its value or takes this one (§6.6).
                     st.holdsLoan = true;
+                    for (sema::Symbol* s : borrowSourcesForExpr(*as.value).all)
+                        if (s != sym) st.addSource(s);
                 }
                 break;
             }
@@ -12900,7 +12906,8 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
         // Set when the RHS re-borrows / aliases an owned scope-bound local,
         // and CLEARED otherwise so a stale source does not linger across a
         // rebind to a non-borrowing value (e.g. `b := null;`).
-        sema::Symbol* src = borrowSourceForExpr(*as.value);
+        const BorrowSources from = borrowSourcesForExpr(*as.value);
+        sema::Symbol* src = from.nearest;
         // fix #4236 (§28.3, §28.6, v0.298): same recompute-before-the-loop
         // discipline for `disposeAliasSource` (OwnershipState.hpp) — a bare
         // identifier RHS whose root is, right now, a still-Owned tracked
@@ -13799,13 +13806,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                                 ->becomesOwnedViaReassign = true;
                 }
             }
-            if (src && src != sym) {
-                BorrowSource bs;
-                bs.sym = src;
-                st.source = bs;
-            } else {
-                st.source.reset();
-            }
+            setBorrowSources(st, from, sym);
             // fix #4236: mirror the reset/set above for disposeAliasSource.
             st.disposeAliasSource =
                 (aliasSrc && aliasSrc != sym) ? aliasSrc : nullptr;
@@ -13939,7 +13940,7 @@ void MethodOwnership::handleMarkedOwnedAssignment(const ast::AssignmentStmt& as)
     tst->maybeConsumed = false;
     tst->takenByInlineLiteral = false;  // #11478
     tst->awaitSpent = false;
-    tst->source.reset();
+    tst->clearSources();
     // §28.7 / §28.3 (#1625): a polymorphic-null target (`var y: T? := null;`) that
     // adopts owned state via the marked transfer is flagged for codegen so its
     // drop-on-overwrite (§28.7) and scope-end disposal (§28.3) treat it as an
@@ -18567,7 +18568,8 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                 // Computed BEFORE the states_ scan (mirrors handleAssignment,
                 // Ownership.cpp ~6650) so it observes the pre-reassignment
                 // Owned state of any source local.
-                sema::Symbol* src = borrowSourceForExpr(*as->value);
+                const BorrowSources from = borrowSourcesForExpr(*as->value);
+                sema::Symbol* src = from.nearest;
                 // fix #4269 (§28.3/§28.6, v0.298): the `disposeAliasSource`
                 // twin of `src` above — this arm ports `handleAssignment`'s
                 // `st.source` recompute (fix #4217, below) but never got the
@@ -18904,13 +18906,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                     // rather than whatever the target borrowed before this
                     // reassignment — mirrors handleAssignment (Ownership.cpp
                     // ~6870).
-                    if (src && src != sym) {
-                        BorrowSource bs;
-                        bs.sym = src;
-                        st.source = bs;
-                    } else {
-                        st.source.reset();
-                    }
+                    setBorrowSources(st, from, sym);
                     // fix #4269: mirror the reset/set above for
                     // disposeAliasSource — see this arm's own #4269 comment
                     // above (~line 9364) for why this line was missing.
@@ -19013,7 +19009,7 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
                         // §28.9 / §9.7 indirect-escape tracking: `??=` writes
                         // a fresh value, so any prior borrow source is cleared
                         // — the local no longer aliases the old referent.
-                        st.source.reset();
+                        st.clearSources();
                     }
                     break;
                 }

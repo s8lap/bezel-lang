@@ -6603,6 +6603,22 @@ void MethodOwnership::checkBorrowEscapesOnReturn(const ast::Expr& e) {
         // borrow-return is handled by checkInstanceBorrowReturn /
         // checkStaticBorrowReturn, so it stays excluded here. // per §28.3
         const bool usingVar = st.implicitDischarge;
+        // §37.4: a pin owns nothing, so its value is a borrow of what the pin
+        // borrows from.
+        if (isBorrowPin(sym)) {
+            for (sema::Symbol* source : st.otherSources)
+                if (isEscapeBoundLocal(source)) {
+                    reported.insert(root->name);
+                    report(Severity::Error, root->span.begin,
+                           "borrow returned from `" + std::string(root->name) +
+                               "` would outlive its source `" +
+                               std::string(source->name) +
+                               "`, which is disposed at scope end (§28.3 "
+                               "borrow-lifetime rule)");
+                    break;
+                }
+            break;
+        }
         const bool plainOwnedLocal = st.state == OwnershipState::Owned &&
                                      everOwnedPlainLocals_.count(sym) != 0;
         // fix #7107 (§28.3.8, §28.2, v0.357): an EXPLICITLY DISPOSED plain
@@ -12772,13 +12788,51 @@ sema::Symbol* MethodOwnership::objectTypedOwnedRootBorrowSource(
 }
 
 sema::Symbol* MethodOwnership::shorterLivedSource(sema::Symbol* a,
-                                                  sema::Symbol* b) const {
+                                                  sema::Symbol* b) {
+    for (sema::Symbol* s : {a, b})
+        if (s) sourcesSeen_.push_back(s);
     if (!a || !b) return a ? a : b;
     const auto depth = [&](const sema::Symbol* s) {
         const auto it = localDepth_.find(s->decl);
         return it == localDepth_.end() ? -1 : it->second;
     };
     return depth(b) > depth(a) ? b : a;
+}
+
+MethodOwnership::BorrowSources MethodOwnership::borrowSourcesForExpr(
+    const ast::Expr& rhs) {
+    std::vector<sema::Symbol*> outer = std::exchange(sourcesSeen_, {});
+    BorrowSources sources;
+    sources.nearest = borrowSourceForExpr(rhs);
+    sources.all = std::exchange(sourcesSeen_, std::move(outer));
+    if (sources.nearest) sources.all.push_back(sources.nearest);
+    return sources;
+}
+
+void MethodOwnership::setBorrowSources(LocalOwnership& st,
+                                       const BorrowSources& from,
+                                       const sema::Symbol* self) {
+    st.clearSources();
+    if (from.nearest && from.nearest != self)
+        st.source = BorrowSource{from.nearest};
+    for (sema::Symbol* s : from.all)
+        if (s != self) st.addSource(s);
+}
+
+sema::Symbol* MethodOwnership::heldSource(const LocalOwnership& st) {
+    sema::Symbol* source = st.source ? st.source->sym : nullptr;
+    if (source) sourcesSeen_.push_back(source);
+    for (sema::Symbol* s : st.otherSources)
+        source = shorterLivedSource(source, s);
+    return source;
+}
+
+bool MethodOwnership::isBorrowPin(const sema::Symbol* sym) const {
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    const ast::Node* const decl = local ? local->decl : nullptr;
+    // LOCALDECL-ONLY: a `using var` is never a `const` local (§21.1).
+    const auto* ld = dynamic_cast<const ast::LocalDecl*>(decl);
+    return ld && ld->isUsing && ld->usingVarSourceIsBorrow;
 }
 
 sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
@@ -12863,7 +12917,7 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                     auto it = states_.find(sym);
                     if (it != states_.end() && it->second.source &&
                         isEscapeBoundLocal(it->second.source->sym))
-                        return it->second.source->sym;
+                        return heldSource(it->second);
                 }
             }
         }
@@ -13101,6 +13155,11 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                 // `MethodDecl` to read `owned` from), so the state check
                 // alone misses it; the class-instance twin is caught by the
                 // state. // per §28.3, §28.3.8, §28.3.9, stdlib §9.6
+                if (baseGate && isBorrowPin(sym)) {
+                    const auto pin = states_.find(sym);
+                    return pin == states_.end() ? nullptr
+                                                : heldSource(pin->second);
+                }
                 if ((baseGate && isOwnedTrackedLocal(sym)) ||
                     isFreshOwnedArrayMaterializerLocal(sym))
                     return sym;
@@ -13135,7 +13194,7 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                           isEscapeBoundLocal(it->second.source->sym)) ||
                          isFreshOwnedArrayMaterializerLocal(
                              it->second.source->sym)))
-                        return it->second.source->sym;
+                        return heldSource(it->second);
                 }
             }
         } else if (dynamic_cast<const ast::IdentifierExpr*>(shape1Core)) {
@@ -13959,11 +14018,9 @@ void MethodOwnership::populateReturnAtomClauseBorrowSources(const ast::Expr& e) 
             // and `using var` is a §28.10 pin (no `return`-escape source).
             if (cl->initializerHasOwnedMarker || cl->isUsing) continue;
             if (sema::LocalSymbol* lsym = findLocalSymbol(*cl)) {
-                if (sema::Symbol* src = borrowSourceForExpr(*cl->initializer)) {
-                    BorrowSource bs;
-                    bs.sym = src;
-                    states_[lsym].source = bs;
-                }
+                const BorrowSources from =
+                    borrowSourcesForExpr(*cl->initializer);
+                if (from.nearest) setBorrowSources(states_[lsym], from, lsym);
             }
         }
         if (bx->body) populateReturnAtomClauseBorrowSources(*bx->body);
@@ -16780,8 +16837,8 @@ void MethodOwnership::scanBaseArgsForFieldReadArgs(const ast::TypeDecl& td) {
     if (base == self->baseTypes.end()) return;
     const CalleeFormals formals =
         resolveCtorFormals(*base, td.primaryBaseCtorArgs, /*exclude=*/nullptr,
-    std::unordered_set<const sema::FieldSymbol*> given;
                            CtorSelect::NewSite, ctx_);
+    std::unordered_set<const sema::FieldSymbol*> given;
     for (std::size_t i = 0; i < td.primaryBaseCtorArgs.size(); ++i) {
         // §17.8: `y!` is classified by position as `y` is.
         const ast::Expr* value =
@@ -22585,11 +22642,21 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             LocalOwnership& st;
             std::vector<LocalOwnership::HeldBorrow> merged;
             bool inRecord = false;
+            // K7.2: what the value borrows from on either path.
+            std::vector<sema::Symbol*> sources;
             ~HeldBorrowJoin() {
+                for (sema::Symbol* s : sources) st.addSource(s);
                 st.heldBorrowsInRecord = !merged.empty() && inRecord;
                 st.heldBorrows = std::move(merged);
             }
-        } heldBorrowJoin{st, {}, false};
+        } heldBorrowJoin{st, {}, false, {}};
+        for (const LocalOwnership* side : {&std::as_const(st), &o}) {
+            if (side->source)
+                heldBorrowJoin.sources.push_back(side->source->sym);
+            heldBorrowJoin.sources.insert(heldBorrowJoin.sources.end(),
+                                          side->otherSources.begin(),
+                                          side->otherSources.end());
+        }
         if (!st.heldBorrows.empty() &&
             st.heldBorrows.size() == o.heldBorrows.size()) {
             bool same = true;
@@ -23374,6 +23441,20 @@ void MethodOwnership::noteLoopScanOffset(std::uint32_t off) {
     }
 }
 
+void MethodOwnership::openLoopScan() {
+    loopScanStack_.emplace_back();
+    loopScanStack_.back().baseDepth = borrowUseCondDepth_;
+}
+
+void MethodOwnership::closeLoopScan() {
+    LoopBodyScan lr = std::move(loopScanStack_.back());
+    loopScanStack_.pop_back();
+    if (lr.first > lr.second) return;
+    noteLoopScanOffset(lr.first);
+    noteLoopScanOffset(lr.second);
+    loopBodySpans_.push_back(std::move(lr));
+}
+
 // issue #8988: a binding DECLARED inside a loop body is re-created on every
 // iteration of that loop. Record its declaration node on every loop currently
 // being scanned (a nested loop's declarations are re-created by the enclosing
@@ -23582,39 +23663,20 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
         // issue #9678: a read inside a lambda body is a CAPTURE, and the
         // closure value may be stored anywhere — every such read is wide.
         ++borrowLambdaDepth_;
+        std::unordered_set<const ast::Node*> lambdaDecls;
         if (lam->exprBody) recordBorrowUseExpr(*lam->exprBody, attributeOffset);
         for (const auto& st : lam->stmts)
             if (st) {
-                // issue #4225: a lambda-body statement gets none of
-                // collectBorrowUsesStmt's per-statement dispatch (identifiers
-                // are gathered flatly below instead), so a TOP-LEVEL
-                // declaration or bare-identifier rebind inside a lambda never
-                // opened/closed an aliasBorrowSourceWindows_ window the way
-                // the identical statement would at method scope — the
-                // false-reject this issue reports reproduces identically
-                // inside a lambda body via the pre-existing `move`-RHS
-                // consuming path. Mirror the two window-affecting shapes
-                // collectBorrowUsesStmt already handles, restricted (like its
-                // own depth-0 restriction) to a statement that is a DIRECT,
-                // unconditional statement of the lambda body — a rebind
-                // nested inside an if/while INSIDE the lambda keeps the old,
-                // sound, over-rejecting default. // per §28.3, #4225
-                if (auto* ld = dynamic_cast<const ast::LocalDecl*>(st.get())) {
-                    collectAliasBorrowSource(*ld);
-                } else if (auto* lcd = dynamic_cast<const ast::LocalConstDecl*>(
-                               st.get())) {
-                    collectAliasBorrowSource(*lcd);
-                } else if (auto* as =
-                               dynamic_cast<const ast::AssignmentStmt*>(
-                                   st.get())) {
-                    auto* tid = dynamic_cast<const ast::IdentifierExpr*>(
-                        as->target.get());
-                    if (tid && as->op == ":=" && as->value) {
-                        if (sema::Symbol* lsym = ctx_.exprSymbol(*tid))
-                            recollectAliasBorrowSourceOnReassign(
-                                lsym, *as->value, tid->span.begin.offset);
-                    }
-                }
+                // LOCALDECL-ONLY: no assignment has a `const` target (§21.1).
+                if (dynamic_cast<const ast::LocalDecl*>(st.get()))
+                    lambdaDecls.insert(st.get());
+                const auto* const as =
+                    dynamic_cast<const ast::AssignmentStmt*>(st.get());
+                const auto* const target =
+                    as && as->op == ":="
+                        ? dynamic_cast<const ast::IdentifierExpr*>(
+                              as->target.get())
+                        : nullptr;
                 std::vector<const ast::IdentifierExpr*> ids;
                 collectIdentifiersInStmt(*st, ids);
                 for (const ast::IdentifierExpr* id : ids) {
@@ -23622,11 +23684,19 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
                                             ? attributeOffset
                                             : id->span.begin.offset;
                     noteLoopScanOffset(off);
+                    if (id == target) continue;  // a write, no use
                     if (sema::Symbol* s = ctx_.exprSymbol(*id)) {
                         borrowUseOffsets_[s].push_back(off);
                         borrowWideUse_.insert(s);  // issue #9678: a capture
                     }
                 }
+                // §39.2: a statement of the lambda body ends the borrow of the
+                // lambda's own local. For any other local, the lambda may not
+                // run before the use.
+                if (const sema::Symbol* s =
+                        target ? ctx_.exprSymbol(*target) : nullptr;
+                    s && lambdaDecls.count(s->decl))
+                    noteBorrowRebind(*as);
             }
         --borrowLambdaDepth_;
         return;
@@ -23716,15 +23786,8 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
                     if (sema::Symbol* lsym = ctx_.exprSymbol(*tid)) {
                         recollectRecordBorrowSourceOnReassign(
                             lsym, *as->value, tid->span.begin.offset);
-                        // issue #4225: sibling re-collection for a PLAIN
-                        // identifier alias holder — see
-                        // aliasBorrowSourceWindows_'s comment. Same depth-0
-                        // gate: a conditional rebind might not execute, so
-                        // the old window must stay open on the not-taken
-                        // path.
-                        recollectAliasBorrowSourceOnReassign(
-                            lsym, *as->value, tid->span.begin.offset);
                     }
+                noteBorrowRebind(*as);
             } else {
                 recordBorrowUseExpr(*as->target);
             }
@@ -23751,10 +23814,6 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // plain args, so consuming a contributing source while the result is live
         // must freeze exactly as a live span over that source does.
         collectBareTypeParamCallBorrowSource(*ld);
-        // issue #4225: DISJOINT sibling — a PLAIN identifier alias of a
-        // class/interface-typed source (`var y := x;`) opens its own
-        // rebind-bounded window (aliasBorrowSourceWindows_).
-        collectAliasBorrowSource(*ld);
         return;
     }
     // fix #3591 (§28.3 v0.180 #1741, v0.286): §21.1's runtime `const` is a
@@ -23787,7 +23846,6 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         if (lcd->value) recordBorrowUseExpr(*lcd->value);
         collectRecordBorrowSource(*lcd);
         collectBareTypeParamCallBorrowSource(*lcd);
-        collectAliasBorrowSource(*lcd);  // issue #4225
         return;
     }
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
@@ -23845,32 +23903,20 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     }
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
         ++borrowUseCondDepth_;  // per §28.3 (#1741): loop body is conditional
-        loopScanStack_.push_back(LoopBodyScan{});
+        openLoopScan();
         if (ws->condition) recordBorrowUseExpr(*ws->condition);
         collectBorrowUses(ws->body);
-        LoopBodyScan lr = loopScanStack_.back();
-        loopScanStack_.pop_back();
-        if (lr.first <= lr.second) {
-            noteLoopScanOffset(lr.first);
-            noteLoopScanOffset(lr.second);
-            loopBodySpans_.push_back(lr);
-        }
+        closeLoopScan();
         --borrowUseCondDepth_;
         return;
     }
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
         ++borrowUseCondDepth_;  // per §28.3 (#1741): loop body is conditional
-        loopScanStack_.push_back(LoopBodyScan{});
+        openLoopScan();
         if (fs->iterable) recordBorrowUseExpr(*fs->iterable);
         if (fs->withExpr) recordBorrowUseExpr(*fs->withExpr);
         collectBorrowUses(fs->body);
-        LoopBodyScan lr = loopScanStack_.back();
-        loopScanStack_.pop_back();
-        if (lr.first <= lr.second) {
-            noteLoopScanOffset(lr.first);
-            noteLoopScanOffset(lr.second);
-            loopBodySpans_.push_back(lr);
-        }
+        closeLoopScan();
         --borrowUseCondDepth_;
         return;
     }
@@ -24294,13 +24340,17 @@ sema::Symbol* MethodOwnership::capturedAliasEscapeBoundSource(
     const sema::Symbol* sym) const {
     if (!sym || !dynamic_cast<const sema::LocalSymbol*>(sym)) return nullptr;
     auto it = states_.find(const_cast<sema::Symbol*>(sym));
-    if (it == states_.end() || !it->second.source || !it->second.source->sym)
-        return nullptr;
     // Only a BORROWED holder: an owned local's own capture is the Owned leg's,
     // and a moved-from / disposed holder carries no live borrow.
-    if (it->second.state != OwnershipState::Borrowed) return nullptr;
-    sema::Symbol* src = it->second.source->sym;
-    return isEscapeBoundLocal(src) ? src : nullptr;
+    if (it == states_.end() || it->second.state != OwnershipState::Borrowed)
+        return nullptr;
+    const LocalOwnership& st = it->second;
+    if (st.source && isEscapeBoundLocal(st.source->sym)) return st.source->sym;
+    // K7.2: a join holds a borrow of the sources of every arm.
+    const auto other = std::find_if(
+        st.otherSources.begin(), st.otherSources.end(),
+        [this](sema::Symbol* s) { return isEscapeBoundLocal(s); });
+    return other == st.otherSources.end() ? nullptr : *other;
 }
 
 
@@ -24583,187 +24633,29 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
     }
 }
 
-void MethodOwnership::collectAliasBorrowSource(const ast::Node& ld) {
-    // issue #4225 (§28.3/§28.7/§30.14 v0.180): see aliasBorrowSourceWindows_'s
-    // comment.
-    //
-    // ⚠ This runs from the collectBorrowUses PRE-PASS (Ownership.cpp:381),
-    // called ONCE before the forward dataflow walk even starts — states_ has
-    // NO entries at all yet. borrowSourceForExpr is therefore NOT usable
-    // here: its Shape-1 owned-re-borrow arm gates on isOwnedTrackedLocal /
-    // isEscapeBoundLocal, both direct reads of states_, so it would return
-    // null for every ordinary case at this phase and the map would never
-    // populate. (Measured: an earlier draft of this fix called
-    // borrowSourceForExpr here and left the false-reject completely
-    // unfixed — same message, same offset, before and after.)
-    //
-    // No such authority is needed anyway. This map is consulted ONLY from
-    // checkConsumeFreeze's states_-based holder loop, which has ALREADY used
-    // the REAL, live states_[holder].source to confirm `holder` currently
-    // aliases `consumed` at the consume site — this map's only job is to say
-    // WHEN that already-confirmed alias later retires. A plain structural
-    // match (the initializer is a bare identifier naming some symbol S) is
-    // sufficient: recording a window for a harmless non-borrow S (e.g. a
-    // value-typed copy) is inert, because states_[holder].source was never
-    // set for it by the real walk in the first place, so loop 1's own first
-    // gate already skips that holder before this map is ever consulted.
-    // // per §28.3, #4225
-    const ast::Expr* init = nullptr;
-    if (auto* d = dynamic_cast<const ast::LocalDecl*>(&ld)) {
-        if (d->isUsing || d->initializerHasOwnedMarker) return;
-        init = d->initializer.get();
-    } else if (auto* c = dynamic_cast<const ast::LocalConstDecl*>(&ld)) {
-        init = c->value.get();
+void MethodOwnership::noteBorrowRebind(const ast::AssignmentStmt& as) {
+    const auto* target =
+        dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
+    const sema::Symbol* sym = target ? ctx_.exprSymbol(*target) : nullptr;
+    if (!sym || as.op != ":=" || !as.value) return;
+    // A value that reads the local can carry its borrow on (`b := b.Next();`).
+    std::vector<const ast::IdentifierExpr*> reads;
+    collectIdentifiersIn(*as.value, reads);
+    for (const ast::IdentifierExpr* id : reads)
+        if (ctx_.exprSymbol(*id) == sym) return;
+    const std::uint32_t begin = target->span.begin.offset;
+    const std::uint32_t end =
+        std::max(begin, as.value->span.end.offset);
+    if (const auto it = borrowUseOffsets_.find(sym);
+        it != borrowUseOffsets_.end())
+        for (const std::uint32_t off : it->second)
+            if (off > begin && off <= end) return;
+    if (!loopScanStack_.empty()) {
+        if (borrowUseCondDepth_ == loopScanStack_.back().baseDepth)
+            loopScanStack_.back().rebinds[sym].push_back({begin, end});
+    } else if (borrowUseCondDepth_ == 0) {
+        borrowRebinds_[sym].push_back({begin, end});
     }
-    if (!init) return;
-    auto* id = dynamic_cast<const ast::IdentifierExpr*>(init);
-    if (!id) return;
-    sema::Symbol* rawSrc = ctx_.exprSymbol(*id);
-    if (!rawSrc) return;
-    // issue #4225: resolve THROUGH an intermediate alias holder to its
-    // ultimate root (`var w := x; var y := w;` records `y`'s source as `x`,
-    // not `w`) — see resolveAliasChainRoot's comment for why this is
-    // required for soundness, not just precision.
-    const sema::Symbol* src = resolveAliasChainRoot(rawSrc);
-    sema::LocalSymbol* lsym = findLocalSymbol(ld);
-    if (!lsym || src == lsym) return;
-    aliasBorrowSourceWindows_[lsym].push_back(
-        {src, init->span.begin.offset, UINT32_MAX});
-}
-
-void MethodOwnership::recollectAliasBorrowSourceOnReassign(
-        const sema::Symbol* lsym, const ast::Expr& producer,
-        std::uint32_t reassignOffset) {
-    // issue #4225 / #4250 (send-back — measured heap-use-after-free): examine
-    // the RHS BEFORE deciding whether to retire any open window, rather than
-    // closing unconditionally and only conditionally reopening as the
-    // original #4225 fix did. That unconditional close was unsound in two
-    // ways #4250 measured directly:
-    //
-    //  (a) SELF-ASSIGNMENT (`y := y;`) is a complete no-op for the tracked
-    //      alias — the RHS evaluates `lsym`'s CURRENT value, so whatever
-    //      `lsym` aliased before this statement, it still aliases after it.
-    //      Closing unconditionally retired a genuinely still-open window;
-    //      the reopen check then called resolveAliasChainRoot(lsym), which,
-    //      having JUST been closed, found no `until == UINT32_MAX` entry to
-    //      follow and returned `lsym` itself — `src == lsym` failed the
-    //      reopen guard, so the window stayed closed forever while real
-    //      dataflow kept tracking the alias. Measured as a real
-    //      heap-use-after-free, method AND lambda scope (issue #4250).
-    //
-    //  (b) Any OTHER RHS shape this pre-scan does not structurally recognize
-    //      as a bare identifier (`this.w`, `x.Field`, `w[0]`, `w!`, and any
-    //      future shape) was ALSO closed unconditionally, on the reasoning
-    //      that "the real forward walk resolves those exact shapes to no
-    //      source too". That reasoning is false: `borrowSourceForExpr`'s own
-    //      Shape 1 (~line 5556 above) DOES recognize MemberAccessExpr /
-    //      NullCondMemberExpr / IndexExpr RHS as alias-producing, and this
-    //      state-free pre-pass has no way to evaluate Shape 1's live-states_
-    //      gates to know whether a given instance actually does. Closing
-    //      anyway silently retired a window real dataflow may still consider
-    //      open — measured for `y := x.other;` (compiles rc=0, zero
-    //      diagnostics, while gate 1's live states_ still says the alias
-    //      holds).
-    //
-    // FAIL CLOSED BY DEFAULT fixes both: only self-assignment (a) and a
-    // bare identifier naming a DIFFERENT symbol (unchanged from before) may
-    // close-then-reopen, and only a `new` expression (the one shape this
-    // fix's own regression tests rely on closing without reopening) may
-    // close outright. EVERY OTHER shape — enumerated here or not — leaves
-    // every open window untouched, so the old, conservative, unbounded
-    // query stays in force for that holder/source pair: always sound (it
-    // can only over-reject, never under-reject), and a shape nobody has
-    // written a case for yet is safe by construction rather than by
-    // accident. // per §28.3, #4225, #4250
-    auto closeOpenWindows = [&] {
-        auto it = aliasBorrowSourceWindows_.find(lsym);
-        if (it != aliasBorrowSourceWindows_.end())
-            for (RecordBorrowSource& e : it->second)
-                if (e.until == UINT32_MAX) e.until = reassignOffset;
-    };
-    if (auto* id = dynamic_cast<const ast::IdentifierExpr*>(&producer)) {
-        if (sema::Symbol* rawSrc = ctx_.exprSymbol(*id)) {
-            if (rawSrc == lsym) return;  // (a) self-assignment: untouched
-            closeOpenWindows();
-            // issue #4225: resolve through an intermediate alias holder, same
-            // as collectAliasBorrowSource — `y := w;` where `w` itself
-            // aliases `x` must record `y`'s new window against `x`, not `w`.
-            const sema::Symbol* src = resolveAliasChainRoot(rawSrc);
-            if (src && src != lsym)
-                aliasBorrowSourceWindows_[lsym].push_back(
-                    {src, reassignOffset, UINT32_MAX});
-            return;
-        }
-        // An identifier with no resolvable symbol: fall through to the
-        // fail-closed default below rather than guessing.
-    }
-    if (dynamic_cast<const ast::NewExpr*>(&producer) ||
-        dynamic_cast<const ast::NullLiteralExpr*>(&producer)) {
-        // issue #4250: the one shape this fix explicitly trusts to close
-        // without reopening (see the function comment above).
-        closeOpenWindows();
-        return;
-    }
-    // issue #4424 (residual of #4225/#4250): a CallExpr RHS — static factory
-    // `Factory.Make()`, instance `x.Clone()`, etc. — is the SECOND shape this
-    // pre-pass trusts to close without reopening, on the same soundness argument
-    // as NewExpr above. `borrowSourceForExpr` (Ownership_Checks.cpp ~5582) has
-    // NO CallExpr arm at all — its source recognizer matches only
-    // IdentifierExpr / MemberAccessExpr / NullCondMemberExpr / IndexExpr /
-    // UnaryExpr-await / NewExpr / LambdaExpr — so the forward walk sets
-    // `states_[holder].source = null` for ANY CallExpr, static or instance
-    // (an `x.Clone()` whose body returns `self` is structurally identical to
-    // a static `Factory.Make()` from this pre-pass's POV — both fail
-    // `borrowSourceForExpr` and both clear the source in the forward walk).
-    // Closing the pre-pass window too keeps the two passes honest; the
-    // previous fail-closed default over-rejected here. // per §28.3, #4424
-    if (dynamic_cast<const ast::CallExpr*>(&producer) ||
-        dynamic_cast<const ast::NullCondCallExpr*>(&producer)) {
-        closeOpenWindows();
-        return;
-    }
-    // issue #4250: fail-closed default — every other RHS shape leaves every
-    // open window exactly as it was.
-}
-
-const sema::Symbol* MethodOwnership::resolveAliasChainRoot(
-        const sema::Symbol* sym) const {
-    std::unordered_set<const sema::Symbol*> seen;
-    while (sym) {
-        if (!seen.insert(sym).second) return sym;  // cycle guard
-        auto it = aliasBorrowSourceWindows_.find(sym);
-        if (it == aliasBorrowSourceWindows_.end()) return sym;
-        const sema::Symbol* next = nullptr;
-        for (const RecordBorrowSource& e : it->second) {
-            if (e.until == UINT32_MAX) { next = e.source; break; }
-        }
-        if (!next) return sym;  // no currently-open tracked alias
-        sym = next;
-    }
-    return sym;
-}
-
-std::optional<std::pair<std::uint32_t, std::uint32_t>>
-MethodOwnership::aliasBorrowConsumedWindow(const sema::Symbol* holder,
-                                           const sema::Symbol* consumed,
-                                           std::uint32_t consumeOffset) const {
-    auto it = aliasBorrowSourceWindows_.find(holder);
-    if (it == aliasBorrowSourceWindows_.end()) return std::nullopt;
-    std::optional<std::pair<std::uint32_t, std::uint32_t>> best;
-    for (const RecordBorrowSource& e : it->second) {
-        if (e.source != consumed) continue;
-        // §39.2: the borrow the consume meets is the one its window holds. A
-        // holder re-bound to the same variable (`b := a;`) takes a fresh borrow
-        // in a window of its own, and a use there is no use of this one.
-        if (e.from <= consumeOffset && consumeOffset < e.until)
-            return std::pair{e.from, e.until};
-        if (!best) best = {e.from, e.until};
-        else {
-            best->first = std::min(best->first, e.from);
-            best->second = std::max(best->second, e.until);
-        }
-    }
-    return best;
 }
 
 bool MethodOwnership::recordBorrowAliasesConsumed(
@@ -24831,8 +24723,33 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
     auto inWindow = [&](std::uint32_t off) {
         return off >= winFrom && off < winUntil;
     };
-    for (std::uint32_t off : it->second)
-        if (off > consumeOffset && inWindow(off)) return true;
+    // §39.2: whether every way from `from` to the use at `off` first ends the
+    // borrow with one of `rebinds`, the assignments that every path through
+    // that body reaches.
+    const auto ended = [&](const auto& rebinds, std::uint32_t from,
+                           std::uint32_t off) {
+        const auto of = rebinds.find(holder);
+        return of != rebinds.end() &&
+               std::any_of(of->second.begin(), of->second.end(),
+                           [&](const BorrowRebind& r) {
+                               return r.end >= from && r.end < off;
+                           });
+    };
+    const auto within = [](const LoopBodyScan& lr, std::uint32_t off) {
+        return off >= lr.first && off <= lr.second;
+    };
+    for (std::uint32_t off : it->second) {
+        if (off <= consumeOffset || !inWindow(off)) continue;
+        if (ended(borrowRebinds_, consumeOffset, off)) continue;
+        if (std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(),
+                        [&](const LoopBodyScan& lr) {
+                            return within(lr, consumeOffset) &&
+                                   within(lr, off) &&
+                                   ended(lr.rebinds, consumeOffset, off);
+                        }))
+            continue;
+        return true;
+    }
     // Loop back edge: a use textually BEFORE the consume but inside the same
     // enclosing loop body re-executes AFTER the consume on the next iteration,
     // so it keeps the borrow live. Sound closure of the textual query over loops.
@@ -24870,7 +24787,9 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
             !borrowWideUse_.count(holder))
             continue;
         for (std::uint32_t off : it->second)
-            if (off >= lr.first && off <= lr.second && inWindow(off)) return true;
+            if (within(lr, off) && inWindow(off) &&
+                !ended(lr.rebinds, lr.first, off))
+                return true;
     }
     return false;
 }
@@ -24891,37 +24810,20 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
     if (!consumed) return;
     for (auto& [holder, st] : states_) {
         if (holder == consumed) continue;
-        if (!st.source || st.source->sym != consumed) continue;
+        if (!st.borrowsFrom(consumed)) continue;
+        // The check below reads a pin, over the pin's own range.
+        if (st.implicitDischarge && !st.source) continue;
         // A holder that is itself already consumed/dead cannot dangle.
         if (st.state == OwnershipState::MovedFrom ||
             st.state == OwnershipState::Disposed ||
             st.state == OwnershipState::Poisoned)
             continue;
-        // A `using var` borrow-pin keeps the borrow live to its scope end
-        // (§28.10); otherwise the borrow is live iff it has a reachable later
-        // use (directly, or through the closure value the holder names).
-        //
-        // issue #4225: bound that "later use" query to the window over which
-        // `holder` actually tracked `consumed` as its source
-        // (aliasBorrowSourceWindows_), when one was recorded — a use of
-        // `holder` after it was REBOUND away from `consumed` (`y := new
-        // Res(1);`) no longer keeps the OLD alias live, exactly as
-        // recordBorrowConsumedWindow already does for the record/span case
-        // below. Falls back to the unbounded whole-body query when no window
-        // was tracked (e.g. a parameter, or an alias shape
-        // collectAliasBorrowSource does not model) — the pre-#4225 sound
-        // over-rejection default.
-        bool live = st.implicitDischarge;
-        if (!live) {
-            if (auto win = aliasBorrowConsumedWindow(holder, consumed,
-                                                     consumeLoc.offset))
-                live = borrowHolderUsedAfterInWindow(holder, consumeLoc.offset,
-                                                     win->first, win->second,
-                                                     consumed);
-            else
-                live = borrowHolderUsedAfter(holder, consumeLoc.offset,
-                                              consumed);
-        }
+        // Otherwise the borrow is live if some path from here reaches a use of
+        // the holder, directly or through the closure it names, before an
+        // assignment gives the holder another value (§39.2).
+        const bool live =
+            st.implicitDischarge ||
+            borrowHolderUsedAfter(holder, consumeLoc.offset, consumed);
         if (!live) continue;
         report(Severity::Error, consumeLoc,
                std::string("cannot consume `") + std::string(consumedName) +
@@ -25057,7 +24959,8 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
             rit != recordBorrowLocalSource_.end())
             for (const RecordBorrowSource& e : rit->second)
                 starts.push_back(e.source);
-        bool pinsConsumed = false;
+        // A pin over a join records every source it can hold (K7.2).
+        bool pinsConsumed = pst.borrowsFrom(consumed);
         for (const sema::Symbol* st0 : starts)
             if (st0 && ownerAtPin(st0) == consumed) {
                 pinsConsumed = true;
@@ -25663,7 +25566,7 @@ void MethodOwnership::markOwnedByName(std::string_view name, SourceLocation loc,
     // dataflow and transitions the state as usual.
     st->state = OwnershipState::Owned;
     st->obligationOrigin = origin;
-    st->source.reset();
+    st->clearSources();
     // §28.3 (#1626): an `out owned` write deposits a fresh owned value, so
     // clear any maybe-consumed marker from a prior mixed join.
     st->maybeConsumed = false;
@@ -29453,9 +29356,7 @@ void MethodOwnership::scanGetterReturns(
     // reassignment whose RHS consumes the LHS — self-assignment `arr := arr;` …
     // self-assignment is therefore a no-op", v0.338) — not to a plain-`var`
     // owning-classified local. The compiler already implements it as a no-op
-    // for such a local, in both passes and independently of this rule:
-    // ownership's `recollectAliasBorrowSourceOnReassign` header calls
-    // self-assignment a no-op that "touches nothing", and every
+    // for such a local, independently of this rule: every
     // drop-on-overwrite site in codegen retains before releasing precisely so
     // "`b := b;` is admitted today and lowers to a" no-op (LlvmBackend_Disposal
     // .cpp "self-assigned"; LlvmBackend_Assign.cpp retain-before-release). So

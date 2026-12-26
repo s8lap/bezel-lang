@@ -15,6 +15,7 @@
 // dataflow walk, producer table, discharge analysis, branch joins,
 // move semantics, and exception-path discharge.
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -58,6 +59,22 @@ struct LocalOwnership {
     OwnershipState state = OwnershipState::Uninitialized;
     // Populated when state == Borrowed.
     std::optional<BorrowSource> source;
+    // The other bindings the value can borrow from (K7.2): the arms of a join
+    // that `source` does not name, or the source on another path to here. For a
+    // `using var` that pins a borrow, all of them, with `source` empty (§37.4).
+    std::vector<sema::Symbol*> otherSources;
+    bool borrowsFrom(const sema::Symbol* sym) const {
+        return (source && source->sym == sym) ||
+               std::find(otherSources.begin(), otherSources.end(), sym) !=
+                   otherSources.end();
+    }
+    void addSource(sema::Symbol* sym) {
+        if (sym && !borrowsFrom(sym)) otherSources.push_back(sym);
+    }
+    void clearSources() {
+        source.reset();
+        otherSources.clear();
+    }
     // fix #4236 / §28.3 "Ownership state of locals", §28.6 "Who may call
     // Dispose()" (v0.298): a DEDICATED, narrower sibling of `source` above,
     // consumed ONLY by checkDisposeReceiverOwnership. Populated at THREE
