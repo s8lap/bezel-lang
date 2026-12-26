@@ -3410,6 +3410,7 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // collection-store check above, which fires only for a builtin storing
         // method on a borrowing collection.
         checkRefOutLocationOutlivesCall(*call);
+        lendToRefOutLocations(*call);
         // §28.4 / §28.5 (#1230): explicit `.Dispose()` of an owned field of
         // THIS object inside a destructor body double-frees: the compiler-
         // generated Dispose() runs the destructor body first and then
@@ -23353,6 +23354,7 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
         if (ce->callee) recordBorrowUseExpr(*ce->callee, attributeOffset);
         for (const auto& a : ce->args)
             if (a.value) recordBorrowUseExpr(*a.value, attributeOffset);
+        collectRefOutLocationSources(*ce);
         return;
     }
     if (auto* nc = dynamic_cast<const ast::NullCondCallExpr*>(&e)) {
@@ -24358,6 +24360,82 @@ void MethodOwnership::collectCollectionBorrowStoreSource(const ast::Node& stmt) 
     std::vector<RecordBorrowSource>& entries = recordBorrowLocalSource_[rlsym];
     for (const sema::Symbol* src : srcs)
         entries.push_back({src, from, UINT32_MAX});
+}
+
+sema::LocalSymbol* MethodOwnership::borrowingRefOutLocal(
+    const ast::CallExpr& call, const ast::CallArgument& arg,
+    std::vector<const ast::Expr*>& lent) {
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(arg.value.get());
+    auto* local =
+        id ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)) : nullptr;
+    if (!local || arg.isDiscard ||
+        !(arg.modifier == "ref" || arg.modifier == "out" ||
+          arg.modifier == "out var"))
+        return nullptr;
+    const sema::TypeRef* type =
+        local->declType ? local->declType : ctx_.exprType(*id);
+    if (!type || type->kind == sema::TypeRef::Kind::Function ||
+        !(isBorrowableType(type) || isBorrowBearingRecordOrSpan(type) ||
+          isBorrowBearingChoice(type)))
+        return nullptr;
+    const CalleeFormals formals = resolveCalleeParams(call.callee.get(), ctx_);
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        const ast::CallArgument& other = call.args[i];
+        const std::string_view formal = boundModifier(call.args, i, formals);
+        if (&other == &arg) {
+            if (formal == "out owned" ||
+                builtinOutOwnedArg(call.callee.get(), i))
+                return nullptr;
+        } else if (other.value && !other.isDiscard &&
+                   (other.modifier.empty() || other.modifier == "ref") &&
+                   formal != "owned" && formal != "scoped") {
+            lent.push_back(other.value.get());
+        }
+    }
+    if (const auto* callee =
+            dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get()))
+        if (callee->target) lent.push_back(callee->target.get());
+    return local;
+}
+
+void MethodOwnership::collectRefOutLocationSources(const ast::CallExpr& call) {
+    for (const ast::CallArgument& arg : call.args) {
+        std::vector<const ast::Expr*> lent;
+        const sema::LocalSymbol* local = borrowingRefOutLocal(call, arg, lent);
+        std::vector<const sema::Symbol*> sources;
+        for (const ast::Expr* value : lent)
+            if (local && !argHoldsNoBorrow(*value))
+                collectRecordBorrowRoots(*value, local, sources);
+        for (const sema::Symbol* source : sources)
+            recordBorrowLocalSource_[local].push_back(
+                {source, call.span.end.offset, UINT32_MAX});
+    }
+}
+
+void MethodOwnership::lendToRefOutLocations(const ast::CallExpr& call) {
+    for (const ast::CallArgument& arg : call.args) {
+        std::vector<const ast::Expr*> lent;
+        sema::LocalSymbol* local = borrowingRefOutLocal(call, arg, lent);
+        if (!local || !isBorrowableType(local->declType)) continue;
+        LocalOwnership& held =
+            states_.try_emplace(local, LocalOwnership{OwnershipState::Borrowed})
+                .first->second;
+        if (held.isOwnedState()) continue;
+        BorrowSources sources;
+        const auto add = [&](sema::Symbol* source) {
+            if (!source || source == local) return;
+            sources.nearest = shorterLivedSource(sources.nearest, source);
+            sources.all.push_back(source);
+        };
+        if (arg.modifier == "ref") {
+            if (held.source) add(held.source->sym);
+            for (sema::Symbol* source : held.otherSources) add(source);
+        }
+        for (const ast::Expr* value : lent)
+            for (sema::Symbol* source : borrowSourcesForExpr(*value).all)
+                add(source);
+        setBorrowSources(held, sources, local);
+    }
 }
 
 void MethodOwnership::collectBareTypeParamCallBorrowSource(

@@ -4699,6 +4699,17 @@ private:
         const ast::CallArgument* argument = nullptr;
     };
     RefOutLocation refOutLocationFor(const ast::CallArgument& arg);
+    // #9776 (§39.1, *A `ref` or plain `out` location outlives the call*): after
+    // the call, such a location holds what the receiver, the plain arguments and
+    // the other `ref` arguments lend. The local that `arg` names, when it can
+    // hold a borrow, with the expressions that lend to it; else null.
+    sema::LocalSymbol* borrowingRefOutLocal(
+        const ast::CallExpr& call, const ast::CallArgument& arg,
+        std::vector<const ast::Expr*>& lent);
+    // For the values that carry borrows, in the pre-scan.
+    void collectRefOutLocationSources(const ast::CallExpr& call);
+    // For the locals of a class type, in the dataflow.
+    void lendToRefOutLocations(const ast::CallExpr& call);
 
     // §28.11 "Storing a borrow" (hole closed #1884) — the indexer-set sibling of
     // checkCollectionBorrowStoreEscape. §28.11 lists "Add, Insert, indexer-set"
