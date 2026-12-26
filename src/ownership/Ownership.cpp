@@ -3990,10 +3990,19 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
 // variable symbol exists (`for var _ in ...` is rejected earlier; a missing
 // symbol simply seeds nothing).
 void MethodOwnership::seedOwnedIterVar(const ast::ForStmt& fs) {
-    if (!iterableIsOwningEnumerable(fs)) return;
     sema::LocalSymbol* iterSym = findForLoopVarSymbol(fs);
     if (!iterSym) return;
     LocalOwnership lo;
+    if (!iterableIsOwningEnumerable(fs)) {
+        // §41.1, the default-iteration row: a borrow of the element.
+        const BorrowSources from = loopElementSources(fs);
+        if (!from.nearest) return;
+        lo.state = OwnershipState::Borrowed;
+        lo.holdsLoan = true;
+        setBorrowSources(lo, from, iterSym);
+        states_[iterSym] = lo;
+        return;
+    }
     lo.state = OwnershipState::Owned;
     lo.implicitDischarge = false;
     // The obligation originates at the loop: a fresh owned value is bound to
@@ -13695,6 +13704,15 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // obligation origin it had, so §28.3's scope-end auto-drop still
             // names the declaration.
             if (stateMatchRejected) return;
+            // A `for` variable over a borrowing sequence disposes nothing (§29.2),
+            // so an owned value stored in it stays the temporary it is (§37.6).
+            if (const auto* element = dynamic_cast<const sema::LocalSymbol*>(sym);
+                element && dynamic_cast<const ast::ForStmt*>(element->decl) &&
+                st.state == OwnershipState::Borrowed &&
+                producerState(*as.value) == OwnershipState::Owned) {
+                st.clearSources();
+                return;
+            }
             // fix #10087 (§28.3 *Adoption*, §28.7, v0.361): record the
             // converged OWNED facts for codegen — the displaced value is a
             // definite obligation (`lhsOwnedAtStore`), and the stored value

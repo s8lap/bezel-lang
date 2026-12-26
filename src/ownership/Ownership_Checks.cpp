@@ -10134,7 +10134,67 @@ bool MethodOwnership::isEscapeBoundLocal(sema::Symbol* sym) const {
     // Both are scope-bound borrows that may not outlive their scope: the owned
     // local is disposed at scope end; the caught exception is disposed by the
     // runtime when the arm completes. A borrow of either may not escape.
-    return isOwnedTrackedLocal(sym) || isCatchBorrow(sym);
+    return isOwnedTrackedLocal(sym) || isCatchBorrow(sym) ||
+           isEnumeratorOwnedLoopVariable(sym);
+}
+
+bool MethodOwnership::isEnumeratorOwnedLoopVariable(
+    const sema::Symbol* sym) const {
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(sym);
+    const auto* loop =
+        local ? dynamic_cast<const ast::ForStmt*>(local->decl) : nullptr;
+    return loop && loop->iterable && enumeratorOwnsElements(*loop->iterable);
+}
+
+bool MethodOwnership::enumeratorOwnsElements(const ast::Expr& iterable) const {
+    const ast::Expr* made = peelTopCastBang(&iterable);
+    if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(made))
+        if (const auto* local =
+                dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
+            // LOCALDECL-ONLY: §21.1 admits no `const` over an owned production.
+            if (const auto* decl =
+                    dynamic_cast<const ast::LocalDecl*>(local->decl);
+                decl && decl->initializer)
+                made = peelTopCastBang(decl->initializer.get());
+    const auto* call = dynamic_cast<const ast::CallExpr*>(made);
+    const ast::MethodDecl* md =
+        call ? common::calleeMethodDecl(*call, ctx_) : nullptr;
+    const sema::TypeRef* type = call ? ctx_.exprType(*call) : nullptr;
+    if (!md || !type || type->genericArgs.empty() ||
+        !isBorrowableOwnedSinkType(type->genericArgs.front()) ||
+        isOwningTypeNameHead(type->headName()))
+        return false;
+    bool owns = false;
+    for (const auto& stmt : md->stmts)
+        if (stmt)
+            forEachNestedStmt(*stmt, [&](const ast::Stmt& s) {
+                const auto* yield = dynamic_cast<const ast::YieldStmt*>(&s);
+                if (!yield || !yield->value) return;
+                const auto* marked =
+                    dynamic_cast<const ast::UnaryExpr*>(yield->value.get());
+                owns = owns || (marked && marked->op == "move") ||
+                       common::producesFreshOwnedValue(*yield->value, ctx_);
+            });
+    return owns;
+}
+
+MethodOwnership::BorrowSources MethodOwnership::loopElementSources(
+    const ast::ForStmt& loop) {
+    BorrowSources sources;
+    const sema::TypeRef* type =
+        loop.iterable ? ctx_.exprType(*loop.iterable) : nullptr;
+    if (!type) return sources;
+    std::vector<sema::Symbol*> held;
+    collectStoredSources(*loop.iterable, held, true);
+    if (isOwningCollectionNameHead(type->headName()))
+        for (sema::Symbol* s : borrowSourcesForExpr(*loop.iterable).all)
+            held.push_back(s);
+    for (sema::Symbol* s : held) {
+        if (!isEscapeBoundLocal(s)) continue;
+        sources.nearest = shorterLivedSource(sources.nearest, s);
+        sources.all.push_back(s);
+    }
+    return sources;
 }
 
 // fix #7891 (§28.9, v0.357): see the header declarations.
@@ -13086,7 +13146,8 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                     return pin == states_.end() ? nullptr
                                                 : heldSource(pin->second);
                 }
-                if ((baseGate && isOwnedTrackedLocal(sym)) ||
+                if ((baseGate && (isOwnedTrackedLocal(sym) ||
+                                  isEnumeratorOwnedLoopVariable(sym))) ||
                     isFreshOwnedArrayMaterializerLocal(sym))
                     return sym;
                 // §31.1, §27.6 (#10910): a method reference over the caught
@@ -17734,6 +17795,11 @@ void MethodOwnership::collectLocalDepthsStmt(const ast::Stmt& s, int depth) {
             // LOCALDECL-ONLY: #3591 see above
             if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&cur)) {
                 localDepth_[ld] = state.depth;
+                return;
+            }
+            // A loop variable is bound in the loop's body.
+            if (dynamic_cast<const ast::ForStmt*>(&cur)) {
+                localDepth_[&cur] = state.depth + 1;
                 return;
             }
             // fix #3520 (§31.1 "Exception ownership", v0.283): record the
@@ -24157,6 +24223,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     }
     if (auto* fs = dynamic_cast<const ast::ForStmt*>(&s)) {
         ++borrowUseCondDepth_;  // per §28.3 (#1741): loop body is conditional
+        noteLoopDecl(fs);
         openLoopScan();
         if (fs->iterable) recordBorrowUseExpr(*fs->iterable);
         if (fs->withExpr) recordBorrowUseExpr(*fs->withExpr);
@@ -25245,8 +25312,11 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
     const auto within = [](const LoopBodyScan& lr, std::uint32_t off) {
         return off >= lr.first && off <= lr.second;
     };
+    // A holder declared after the consume is bound afresh before any later use.
+    const bool boundLater =
+        holder->decl && holder->decl->span.begin.offset > consumeOffset;
     for (std::uint32_t off : it->second) {
-        if (off <= consumeOffset || !inWindow(off)) continue;
+        if (boundLater || off <= consumeOffset || !inWindow(off)) continue;
         if (ended(borrowRebinds_, consumeOffset, off)) continue;
         if (std::any_of(loopBodySpans_.begin(), loopBodySpans_.end(),
                         [&](const LoopBodyScan& lr) {
@@ -25293,9 +25363,11 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         //
         // A built-in class is also let through: a collection that takes it keeps
         // the borrow of what it was read from (`storedSources`, §41.1). #11398
+        // So is a loop variable, whose element's sources every store of it names.
         const auto* local = dynamic_cast<const sema::LocalSymbol*>(holder);
         if (declaredInLoopBody(holder, lr) &&
             ((!lr.opaque && !borrowWideUse_.count(holder)) ||
+             dynamic_cast<const ast::ForStmt*>(holder->decl) ||
              (local && common::isBorrowBearingBuiltinClassRef(local->declType))))
             continue;
         for (std::uint32_t off : it->second)

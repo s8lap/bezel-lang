@@ -94,7 +94,7 @@ BEZEL_TEST(dictionary_entry_borrow_11058,
                       "for var e in d do h.F := e.Value; end;",
                       "", "public class H public owned F: I := new I(); "
                           "end H;\n")}},
-            "a borrow cannot be stored into an `owned` field"),
+            "borrow of `i` stored into a field would outlive its source"),
         "");
     BEZEL_EXPECT_EQ(
         notRefused(

@@ -6868,6 +6868,13 @@ private:
     // copied, or from the local that holds the collection.
     void collectStoredSources(const ast::Expr& value,
                               std::vector<sema::Symbol*>& out, bool copied);
+    // What the variable of `loop` borrows, by the default-iteration row of §41.1:
+    // an owning collection, or what a borrowing one holds.
+    BorrowSources loopElementSources(const ast::ForStmt& loop);
+    // A call of an iterator with a `yield return` of a fresh owned value, which
+    // the enumerator disposes on its next advance (§29.2).
+    bool enumeratorOwnsElements(const ast::Expr& iterable) const;
+    bool isEnumeratorOwnedLoopVariable(const sema::Symbol* sym) const;
     void collectElementSources(const ast::Expr& element,
                                std::vector<sema::Symbol*>& out);
     bool mayCarryBorrowInSlot(const sema::TypeRef* type) const;
