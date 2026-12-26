@@ -6,7 +6,7 @@
 //!   record in the same way.
 //! cites: 13.7, 9.1
 //! expect: reject
-//! diagnostic: 13.7
+//! diagnostic: as visible
 //! issue: 11382
 module Conf;
 

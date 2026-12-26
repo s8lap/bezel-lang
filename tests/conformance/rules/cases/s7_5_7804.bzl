@@ -5,7 +5,7 @@
 //! rule: In a generic body, a member that returns a type parameter `T` gives `T?`
 //! cites: 7.5
 //! expect: reject
-//! diagnostic: null
+//! diagnostic: nullable
 //! issue: 11380
 module Conf;
 

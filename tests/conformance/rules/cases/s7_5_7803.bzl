@@ -2,11 +2,12 @@
 //! doc: spec
 //! section: 7.5
 //! title: a null-conditional call with a value result as a statement draws the discard warning
-//! rule: The declared type of the chain's last segment decides. A type `T` gives `T?`, a type
-//!   that is already nullable stays as it is, and `()` stays `()`.
+//! rule: The declared type of the chain's last segment decides, with the receiver's type
+//!   arguments in place. A type `T` gives `T?`, a type that is already nullable stays as it is,
+//!   and `()` stays `()`.
 //! cites: 7.5, 21.9
 //! expect: warn
-//! diagnostic: unused
+//! diagnostic: discarded
 //! issue: 11380
 module Conf;
 

@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.5
 //! title: the result of a null-conditional Count binds to a nullable int and holds the count
-//! rule: The result type is always nullable: `x?.M` binds to a nullable int, and a non-null receiver yields the count.
+//! rule: The result type is always nullable ... `x?.M` binds to a nullable int, and a non-null receiver yields the count.
 //! cites: 7.5
 //! expect: run
 //! stdout: 2

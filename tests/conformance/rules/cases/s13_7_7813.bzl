@@ -5,7 +5,7 @@
 //! rule: Both rules compare effective visibility.
 //! cites: 13.7, 11.6
 //! expect: reject
-//! diagnostic: 13.7
+//! diagnostic: as visible
 //! issue: 11382
 module Conf;
 

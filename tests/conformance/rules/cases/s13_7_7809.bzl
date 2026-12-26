@@ -6,7 +6,7 @@
 //!   covers them.
 //! cites: 13.7
 //! expect: reject
-//! diagnostic: 13.7
+//! diagnostic: as visible
 //! issue: 11382
 module Conf;
 

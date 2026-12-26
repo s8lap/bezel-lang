@@ -6,7 +6,7 @@
 //!   chooses the type argument
 //! cites: 12.9
 //! expect: reject
-//! diagnostic: 12.9
+//! diagnostic: position
 //! issue: 11383
 module Conf;
 

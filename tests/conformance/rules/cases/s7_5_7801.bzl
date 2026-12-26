@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 7.5
 //! title: a chain that ends in a procedure call has the unit type
-//! rule: The declared type of the chain's last segment decides. A type `T` gives `T?`, a type
-//!   that is already nullable stays as it is, and `()` stays `()`.
+//! rule: The declared type of the chain's last segment decides, with the receiver's type
+//!   arguments in place. A type `T` gives `T?`, a type that is already nullable stays as it is,
+//!   and `()` stays `()`.
 //! cites: 7.5, 4.7
 //! expect: run
 //! output: ran

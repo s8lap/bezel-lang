@@ -2,8 +2,9 @@
 //! doc: spec
 //! section: 13.7
 //! title: a protected member of an internal class may use an internal type
-//! rule: A type is at least as visible as a member when all code that can see the member can
-//!   see the type
+//! rule: A `protected` member of an `internal` class is visible to the derived classes in its
+//!   module only, and may use both `internal` types and the `protected` types that those
+//!   classes can see.
 //! cites: 13.7, 13.1
 //! expect: accept
 //! issue: 11382

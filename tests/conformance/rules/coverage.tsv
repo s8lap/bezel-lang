@@ -105,7 +105,7 @@ spec	12.5	Abstract classes and members	3	3	35	7	0	16	0	12	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
 spec	12.7	Type tests: is, is not, as	6	4	55	1	0	8	0	46	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
-spec	12.9	Variance	6	3	50	13	0	28	0	9	covered
+spec	12.9	Variance	6	3	51	13	0	29	0	9	covered
 spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
 spec	13	Visibility	0	0	0	0	0	0	0	0	n/a
 spec	13.1	Levels	0	0	9	2	0	6	0	1	covered
@@ -114,7 +114,7 @@ spec	13.3	Class members	1	1	4	2	0	2	0	0	covered
 spec	13.4	Modules and internal	0	0	4	1	0	3	0	0	covered
 spec	13.5	No combined visibilities	0	0	2	1	0	1	0	0	covered
 spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
-spec	13.7	Visibility and inheritance	3	1	21	8	0	12	0	1	covered
+spec	13.7	Visibility and inheritance	4	1	23	8	0	14	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	117	1	0	22	0	94	covered
 spec	14.2	Constraints	20	15	560	44	0	246	0	270	covered
