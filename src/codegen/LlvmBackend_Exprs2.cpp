@@ -15530,6 +15530,49 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     return ps->modifier;
             return {};
         };
+        // fix #11533 (§15.4, §22.5, §22.4, v0.377): the ONE lowering of a
+        // COLLECTION-LITERAL argument at an imported constructor — shared by
+        // the ALL-POSITIONAL argument loop below and the NAMED-argument loop
+        // after it, so the rule has one spelling.
+        //
+        // §15.4: "A collection literal has no standalone type. It is well-typed
+        // only in a context that provides the target type" — the formal's
+        // declared type is that context, and `lowerExpr` returns null for a
+        // `CollectionLiteralExpr` (it names no target type of its own). So the
+        // literal is MATERIALIZED against the formal's type, exactly as the
+        // same-module twin's explicit argument does.
+        //
+        // fix #10573 (companion guard, §15.4 / §2.8.3): a NESTED
+        // collection-literal element needs the ELEMENT type to type itself
+        // against, and the import side may not have it — the §2.8.3 wire
+        // carries an imported formal's type by NAME, and a NESTED type
+        // argument's name is not carried for every shape (`Array<Array<int>>`
+        // crosses as `Array<int>`). So when the literal carries a nested
+        // element and the formal's element type is not itself a collection,
+        // the call is DECLINED (null) rather than materialized against a type
+        // that cannot type it.
+        auto lowerCtorCollectionArg =
+            [&](const ast::CollectionLiteralExpr* lit,
+                const sema::TypeRef* formalTy, std::string_view formalMod)
+                -> llvm::Value* {
+            if (!lit || !formalTy) return nullptr;
+            bool nestedElementUntypable = false;
+            if (formalTy->kind == sema::TypeRef::Kind::Named &&
+                !formalTy->genericArgs.empty()) {
+                bool hasNested = false;
+                for (const auto& el : lit->elements)
+                    if (dynamic_cast<const ast::CollectionLiteralExpr*>(
+                            el.get())) {
+                        hasNested = true;
+                        break;
+                    }
+                if (hasNested &&
+                    !isCollectionTypeName(formalTy->genericArgs[0]))
+                    nestedElementUntypable = true;
+            }
+            if (nestedElementUntypable) return nullptr;
+            return importedCollectionLiteralForFormal(lit, formalTy, formalMod);
+        };
         bool allPositional = true;
         for (std::size_t ai = 0; ai < ne.args.size(); ++ai) {
             const auto& a = ne.args[ai];
@@ -15775,17 +15818,11 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                                    ne.args[ai].value.get())) {
                     // fix #10573 (§15.4 / §22.4, v0.361): a COLLECTION LITERAL
                     // passed as an EXPLICIT argument to an IMPORTED constructor.
-                    //
-                    // §15.4: "A collection literal has no standalone type. It
-                    // is well-typed only in a context that provides the target
-                    // type" — and the FORMAL's declared type is that context.
-                    // `lowerExpr` returns null for a `CollectionLiteralExpr`
-                    // (it names no target type of its own), so the literal has
-                    // to be MATERIALIZED against the formal's resolved type —
-                    // exactly what the imported-METHOD argument loop does
-                    // (LlvmBackend_Calls2.cpp's own `materializeCollection-
-                    // LiteralForArg` arm, #5309) and what the same-module
-                    // twin's explicit argument does (`buildOrderedArgs`).
+                    // fix #11533 (§15.4, §22.5, v0.377): the lowering is the
+                    // ONE shared helper the NAMED-argument loop below uses too
+                    // — the literal is materialized against the formal's
+                    // declared type (§15.4), which is the context that types
+                    // it.
                     //
                     // WITHOUT this arm the whole call was abandoned: the null
                     // `v` fell through to the `if (!v) { ok = false; break; }`
@@ -15802,103 +15839,27 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // ARGUMENT POSITION, not the argument and not the
                     // constructor.
                     //
-                    // The materialization is the ONE shared helper the §22.5
-                    // default channels use (`importedCollectionLiteralFor-
-                    // Formal`, #10554 / #10559): it lowers the literal against
-                    // the formal's declared type, builds an INLINE-array
-                    // aggregate IN PLACE (§15.1) where the heap materializer
-                    // declines it, and applies the §28.3 ownership rules (a
-                    // plain formal leaves the caller owning the fresh
-                    // collection, an `owned` formal takes ownership and the
-                    // callee discharges it) — the same rules the imported-
-                    // METHOD argument loop applies to the same literal.
-                    const sema::TypeRef* formalTy =
-                        sema::formalParamResolvedType(*cs, ai);
-                    // fix #10573 (companion guard, §15.4 / §2.8.3): a NESTED
-                    // collection-literal element needs the ELEMENT type to type
-                    // itself against, and the import side may not have it.
-                    //
-                    // MEASURED: the §2.8.3 wire carries an imported formal's type
-                    // by NAME, and a NESTED type argument's name is not carried
-                    // for every shape — `Array<Array<int>>` crosses as
-                    // `Array<int>` (the inner argument arrives flattened to the
-                    // inner ELEMENT type), so the materializer has no target
-                    // type for the nested element, lowers it to null, and
-                    // reports the #1386 internal error. That would turn a
-                    // program that BUILDS on the base into one that does NOT
-                    // build — a regression this lane must not introduce (the
-                    // base simply abandoned the call, with the #2658 warning).
-                    //
-                    // So: when the literal carries a nested element and the
-                    // formal's element type is not itself a collection, keep
-                    // the BASE's behaviour (the call is abandoned; the #2658
-                    // warning fires) instead of materializing a literal that
-                    // cannot be typed. The wire defect itself is a SEPARATE
-                    // limitation, recorded in the handback.
-                    bool nestedElementUntypable = false;
-                    if (formalTy && formalTy->kind == sema::TypeRef::Kind::Named &&
-                        !formalTy->genericArgs.empty()) {
-                        bool hasNested = false;
-                        for (const auto& el : argLit->elements)
-                            if (dynamic_cast<const ast::CollectionLiteralExpr*>(
-                                    el.get())) {
-                                hasNested = true;
-                                break;
-                            }
-                        if (hasNested &&
-                            !isCollectionTypeName(formalTy->genericArgs[0]))
-                            nestedElementUntypable = true;
-                    }
-                    if (nestedElementUntypable) {
-                        v = nullptr;
-                    } else {
-                        v = importedCollectionLiteralForFormal(
-                            argLit, formalTy, formalMod);
-                        if (!v) {
-                            // fix-forward #10573 (§15.4 / §22.4 / §22.6,
-                            // v0.361): the literal could not be materialized
-                            // against the SELECTED constructor's parameter
-                            // type — the call is ABANDONED, exactly as the
-                            // BASE did, and the §17.13 residual-loudness
-                            // warning names it.
-                            //
-                            // THE OVER-REJECTION THIS REMOVES. The imported
-                            // constructor set is OVERLOADED, and §22.6's
-                            // ranking cannot choose between the candidates
-                            // when the argument is a collection literal (a
-                            // literal has no standalone type — §15.4 — so
-                            // every candidate's slot "matches" it), so the
-                            // exact-arity candidate wins. With a candidate
-                            // whose parameter is NOT a collection target in
-                            // that position, the literal cannot target it —
-                            // and #10573 turned that into a HARD REJECT:
-                            //
-                            //   "a collection literal `[...]` cannot target
-                            //    the imported constructor's parameter type
-                            //    here — §15.4 …"
-                            //
-                            // MEASURED (rev-m96): an imported class with
-                            // `constructor(xs: Array<int>, k: int := 10)` and
-                            // `constructor(name: string)`, called as
-                            // `new Lib.C([5, 6])`, was REFUSED on the tip
-                            // where the BASE compiled it (with the #2658
-                            // "constructor body will not run" warning) and
-                            // answered 0. A rejection replacing a degraded
-                            // value is a regression of a program that BUILT,
-                            // and the message was misleading: the literal is
-                            // perfectly targetable — it is the OVERLOAD
-                            // RESOLUTION that could not pick the candidate
-                            // whose parameter admits it.
-                            //
-                            // So the call is abandoned here, as the base
-                            // abandoned it: the null `v` falls into the
-                            // `if (!v) { ok = false; break; }` guard below,
-                            // no constructor call is emitted, and the #2658
-                            // residual-loudness warning fires — the honest
-                            // report of a residual the compiler cannot lower.
-                            v = nullptr;
-                        }
-                    }
+                    // fix-forward #10573 (§15.4 / §22.4 / §22.6, v0.361): the
+                    // literal could not be materialized against the SELECTED
+                    // constructor's parameter type — the call is ABANDONED,
+                    // exactly as the BASE did, and the §17.13 residual-
+                    // loudness warning names it. The imported constructor set
+                    // is OVERLOADED, and §22.6's ranking cannot choose
+                    // between the candidates when the argument is a collection
+                    // literal (a literal has no standalone type — §15.4 — so
+                    // every candidate's slot "matches" it), so the exact-arity
+                    // candidate wins. With a candidate whose parameter is NOT
+                    // a collection target in that position, the literal cannot
+                    // target it — and #10573 turned that into a HARD REJECT,
+                    // a regression of a program that BUILT. So the call is
+                    // abandoned here, as the base abandoned it: the null `v`
+                    // falls into the `if (!v) { ok = false; break; }` guard
+                    // below, no constructor call is emitted, and the #2658
+                    // residual-loudness warning fires — the honest report of a
+                    // residual the compiler cannot lower.
+                    v = lowerCtorCollectionArg(
+                        argLit, sema::formalParamResolvedType(*cs, ai),
+                        formalMod);
                 } else {
                     v = lowerExpr(*ne.args[ai].value);
                 }
@@ -16235,7 +16196,42 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                         formalMod = ps->modifier;
                         formalTy = ps->resolvedDeclType;
                     }
-                    llvm::Value* v = lowerExpr(*a.value);
+                    llvm::Value* v = nullptr;
+                    if (const auto* argLit =
+                            dynamic_cast<const ast::CollectionLiteralExpr*>(
+                                a.value.get())) {
+                        // fix #11533 (§15.4, §22.5, v0.377): a COLLECTION
+                        // LITERAL in a NAMED argument at an imported ctor.
+                        //
+                        // §15.4: "A collection literal has no standalone
+                        // type. It is well-typed only in a context that
+                        // provides the target type" — and the FORMAL the
+                        // argument binds to is that context. `lowerExpr`
+                        // returns null for a `CollectionLiteralExpr` (it names
+                        // no target type of its own), so the literal has to be
+                        // MATERIALIZED against the formal's declared type —
+                        // the SAME lowering the all-positional loop above
+                        // uses (the `lowerCtorCollectionArg` lambda).
+                        //
+                        // WITHOUT it the null `v` fell into the
+                        // `if (!v) { ok = false; break; }` guard below, the
+                        // argument after the literal was never lowered, and
+                        // the "materialize every unfilled formal's default"
+                        // loop then asked the IMPORTER for the default of a
+                        // formal the call had ALREADY FILLED — a refusal
+                        // ("call to imported `new C` omits parameter `k`,
+                        // whose default the dependency's metadata did not
+                        // carry as a compile-time value") for a call that
+                        // named every parameter. MEASURED (#11534's review):
+                        // `new C(x := [i, 1], k := 5)` against an imported
+                        // `constructor(k: int, x: Array<int>)` was REFUSED,
+                        // while the same call with the arguments POSITIONAL
+                        // and the same class in ONE module both printed 350.
+                        v = lowerCtorCollectionArg(argLit, formalTy,
+                                                   formalMod);
+                    } else {
+                        v = lowerExpr(*a.value);
+                    }
                     if (!v) { ok = false; break; }
                     // fix #3133 / §7.2 / §2.5 (v0.252): an imported
                     // ctor's formal is a `sema::TypeRef*`, so the
