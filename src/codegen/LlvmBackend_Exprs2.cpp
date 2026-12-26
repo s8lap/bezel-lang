@@ -4335,7 +4335,7 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
                              : (ld->initializer ? ctx_.exprType(*ld->initializer)
                                                 : nullptr);
                 if (rt && rt->kind == sema::TypeRef::Kind::InlineArray &&
-                    rt->arrayOwned)
+                    rt->arrayOwned && !ld->bindsStorageRead)  // #11477
                     if (auto* at = llvm::dyn_cast<llvm::ArrayType>(ce.valTy))
                         inlineN = static_cast<unsigned>(at->getNumElements());
             }

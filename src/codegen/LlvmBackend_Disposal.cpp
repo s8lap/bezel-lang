@@ -10773,6 +10773,7 @@ void Emitter::disposeDisplacedOwningChoiceLocal(const ast::Expr* target,
     // #3591 family to silently skip. // per §21.1
     auto* ld = dynamic_cast<const ast::LocalDecl*>(loc->decl);
     if (!ld) return;
+    if (ld->bindsStorageRead) return;  // a borrow (§15.3, v0.377). #11477
     // Suppression 2 (see the header): `b := b;`.
     if (auto* rhsId = dynamic_cast<const ast::IdentifierExpr*>(rhsExpr))
         if (ctx_.exprSymbol(*rhsId) == static_cast<sema::Symbol*>(loc)) return;

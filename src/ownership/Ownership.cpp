@@ -2376,6 +2376,8 @@ void MethodOwnership::runExprBodyOwningReturnCheck(
     // // per §28.3, K7.3, v0.307
     // fix #7727: an expression body is its member's `return` (§20).
     checkMoveOnlyChoiceMeetMixed(exprBody, /*consumingPosition=*/true);
+    if (enclosingMethod_)
+        reportStorageReadConsume(exprBody, "the method's result");  // #11477
     checkArmMeetMixed(exprBody);
     // #1530 (§30.3 / §30.5): the expression-body sibling of `checkResultSites`
     // — an expression-bodied method's `=>` body can read `.Result` on a
@@ -5467,7 +5469,8 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
                                 ctx_.exprSymbol(*id)))
                             if (auto* ld = dynamic_cast<const ast::LocalDecl*>(
                                     loc->decl))
-                                if (ld->isUsing && ld->usingVarSourceIsBorrow)
+                                if ((ld->isUsing && ld->usingVarSourceIsBorrow) ||
+                                    ld->bindsStorageRead)  // #11477
                                     aliasIsBorrowPin = true;
                         if (!aliasIsBorrowPin) {
                             // §28.2 (v0.357): "or a discard of the binding" is
@@ -5611,8 +5614,11 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
             // registerInlineOwnedArrayDisposal skips the scope-end disposal
             // (no double-free). Mark the discard here so codegen emits the
             // slot disposal. // per §17.13, §15.3
+            // A local bound to a storage read is a borrow: "the discard is
+            // purely cosmetic" (§17.13, v0.377). #11477
             if (const sema::TypeRef* rt = ctx_.exprType(*ds->value))
-                if (rt->kind == sema::TypeRef::Kind::InlineArray && rt->arrayOwned)
+                if (rt->kind == sema::TypeRef::Kind::InlineArray &&
+                    rt->arrayOwned && !storageReadLocal(*ds->value))
                     const_cast<ast::DiscardStmt*>(ds)->disposeInlineOwnedArray = true;
         }
         return;
@@ -8588,8 +8594,16 @@ bool MethodOwnership::checkMoveOnlyChoiceMeetMixed(const ast::Expr& e,
     };
     if (!isMeet(top)) return false;
     if (armMeetReported_.count(top)) return false;
-    auto verdict = common::classifyChoiceType(ctx_.exprType(*top), ctx_);
-    if (!verdict || *verdict != common::ChoiceClassification::Owning)
+    const sema::TypeRef* meetTy = ctx_.exprType(*top);
+    // fix #11477 (§15.3, §20, v0.377): an owning inline array is the other
+    // move-only kind. Only a consuming position asks for one owner: a `??`
+    // that is only read through disposes nothing.
+    const bool inlineOwned = consumingPosition && meetTy &&
+                             meetTy->kind == sema::TypeRef::Kind::InlineArray &&
+                             meetTy->arrayOwned;
+    auto verdict = common::classifyChoiceType(meetTy, ctx_);
+    if (!inlineOwned &&
+        (!verdict || *verdict != common::ChoiceClassification::Owning))
         return false;
     // Flatten nested meets: `(if a then h.F else (if b then o else C.Empty))`
     // is one arm set (§28.10: "a nested `??`, `if` or `case` arm examined by
@@ -8644,7 +8658,10 @@ bool MethodOwnership::checkMoveOnlyChoiceMeetMixed(const ast::Expr& e,
             ownedArm = true;  // a payload-free case (`C.Empty`): a fresh value
             continue;
         }
-        if (producerState(*arm) == OwnershipState::Owned) ownedArm = true;
+        if (producerState(*arm) == OwnershipState::Owned ||
+            (inlineOwned &&
+             dynamic_cast<const ast::CollectionLiteralExpr*>(arm)))
+            ownedArm = true;
     }
     if (!storageArm || !ownedArm || suppressDiag_) return false;
     armMeetReported_.insert(top);
@@ -20594,8 +20611,11 @@ void MethodOwnership::applyLambdaBodyDiscardStmtFlagsStmt(
             // owning inline array (`[N owned]T` / `[N owned]T?`). Type-only
             // gate; producerState not consulted (the inline-array reclaim
             // path is unconditional once the type is identified).
+            // A local bound to a storage read is a borrow: "the discard is
+            // purely cosmetic" (§17.13, v0.377). #11477
             if (const sema::TypeRef* rt = ctx_.exprType(*ds->value))
-                if (rt->kind == sema::TypeRef::Kind::InlineArray && rt->arrayOwned)
+                if (rt->kind == sema::TypeRef::Kind::InlineArray &&
+                    rt->arrayOwned && !storageReadLocal(*ds->value))
                     const_cast<ast::DiscardStmt*>(ds)->disposeInlineOwnedArray = true;
         }
         // A discard's RHS may embed a nested lambda (rare — `lambda` is

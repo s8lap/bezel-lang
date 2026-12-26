@@ -8361,7 +8361,9 @@ bool Emitter::registerInlineOwnedArrayDisposal(const ast::LocalDecl* ld) {
     if (emittingDisposerBody_) return true;
     // §28.10 (v0.350, issue #7480): a `using var` pin over a field read owns
     // no slots — the field's holder disposes them. // per §28.10
-    if (usingVarPinsMoveOnlyFieldRead(ld, ctx_)) return true;
+    // Nor does a plain `var` over one (§15.3, v0.377). #11477
+    if (ld->bindsStorageRead || usingVarPinsMoveOnlyFieldRead(ld, ctx_))
+        return true;
     // Only register when the transfer analysis covers the current body; a
     // lambda/thunk body lowered mid-function inherits a stale set, so skip
     // (a safe leak, never a double-free).
@@ -8431,7 +8433,9 @@ bool Emitter::registerOwningChoiceDisposal(const ast::LocalDecl* ld) {
     if (emittingDisposerBody_) return true;  // class disposer walks fields directly
     // §28.10 (v0.350, issue #7480): a `using var` pin over a field read owns
     // no payload — the field's holder disposes it. // per §28.10
-    if (usingVarPinsMoveOnlyFieldRead(ld, ctx_)) return true;
+    // Nor does a plain `var` over one (§15.3, v0.377). #11477
+    if (ld->bindsStorageRead || usingVarPinsMoveOnlyFieldRead(ld, ctx_))
+        return true;
     auto it = locals_.find(ld);
     if (it == locals_.end() || !it->second) return true;
     Disposal d{it->second, nullptr};

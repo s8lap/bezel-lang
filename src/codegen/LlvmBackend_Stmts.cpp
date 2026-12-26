@@ -9108,6 +9108,15 @@ bool Emitter::lowerOwningInlineArrayReassign(const ast::Expr& target,
     // fix #3263 defect 2: the LHS was whole-value moved-from — the stale
     // alloca pointers belong to the receiver now. Suppress the entire pass.
     if (skipDisposal) return true;
+    // fix #11477 (§15.3, v0.377): a local bound to a storage read holds a
+    // borrow; the storage's holder disposes the displaced value.
+    if (dynamic_cast<const ast::IdentifierExpr*>(&target))
+        if (auto* loc =
+                dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(target)))
+            // LOCALDECL-ONLY: a `const` local is not assigned to (§21.1)
+            if (auto* ld = dynamic_cast<const ast::LocalDecl*>(loc->decl);
+                ld && ld->bindsStorageRead)
+                return true;
     // Per §15.1.1 / #747, the owning inline-array slot storage is `[N x ptr]`
     // (a null ptr means empty; a non-null ptr owns the slot's object). Iterate
     // in REVERSE order per the spec wording on #1385: "disposes each non-moved-

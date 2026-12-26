@@ -196,6 +196,13 @@ struct LocalDecl : Stmt {
     // unwindOwnedLocalClass; the ownership-side mirror localDropOnOverwriteCovered
     // reads it to admit the local to affine auto-drop.
     bool becomesOwnedViaReassign = false;
+    // fix #11477 (§15.3 *Local-to-local assignment*, v0.377): set by the
+    // ownership pass on a local bound to a READ OF STORAGE (a field, property,
+    // indexer or slot read). The read lends, so the local owes no disposal:
+    // codegen registers none for a move-only value, at scope end or on
+    // reassignment. The class path needs no flag; its locals are never
+    // disposed implicitly.
+    bool bindsStorageRead = false;
     // §28.3 v0.190 SB-01 (#1872): set by the ownership pass on a plain
     // (non-`using`) local whose CALL initializer producerState classifies
     // BORROWED because the call BORROWS an existing frame owned elsewhere —

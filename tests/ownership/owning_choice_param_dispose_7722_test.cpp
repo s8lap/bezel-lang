@@ -465,9 +465,8 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
 // probes c45, c28, c28b, c14a).
 //   * A getter / expression property that returns a FIELD, passed to a plain
 //     move-only formal (`TakeG(h2.Get())`): the receiver still disposes the
-//     field, so the call result is not a fresh value the callee owns. (Whether
-//     `return _f` is admitted at all is #6233's question; the row pins only
-//     that the callee adds no second disposal.)
+//     field, so the call result is not a fresh value the callee owns. (§15.3
+//     *Return*, v0.377: `return _f` is refused, #11477.)
 //   * `TakeB(b4!)` at a callee that is NOT admitted (it is formed as a
 //     value): §17.8 (v0.359) classifies `x!` "by its position exactly as the
 //     bare read `x` is", but only an admitted callee takes the value, so the
@@ -489,17 +488,17 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
 // `!` shape — the two the row still covers — are untouched by §23.5, and the
 // row's expectation is re-measured below: the property shapes disposed two
 // `Res` per iteration, so the count is 600 and not 1000.
+//
+// fix #11477 (§15.3 *Return*, §36.4, v0.377): the METHOD shape is refused too.
+// "Returning a move-only value transfers it to the caller", and `return _f`
+// reads the field, which lends: the caller and the object both owned the
+// payload (#6233's question). The row asserts that refusal, and the `!` and
+// plain shapes it still runs dispose two `Res` per iteration: 400.
 BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
            accessor_value_field_getter_and_bang_arguments_dispose_exactly_once) {
     std::string src = std::string(kFvPrelude) +
-        "class H2 "
-        "  private _f: OChoice := OChoice.Empty; "
-        "  public constructor() _f := OChoice.Text(new Res()); end constructor; "
-        "  public method Get(): OChoice return _f; end Get; "
-        "end H2; "
         "class Program "
         "  public static method TakeA(o: OChoice): int return 1; end TakeA; "
-        "  public static method TakeG(o: OChoice): int return 1; end TakeG; "
         "  public static method TakeB(o: OChoice): int return 1; end TakeB; "
         "  public static method Main() "
         "    var fb: (OChoice) -> int := Program.TakeB; "
@@ -507,8 +506,6 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "    while i < 200 do "
         "      var a := OChoice.Text(new Res()); "
         "      var ka := TakeA(a); "
-        "      var h2 := new H2(); "
-        "      var k2 := TakeG(h2.Get()); "
         "      var b4: OChoice? := OChoice.Text(new Res()); "
         "      var k4 := TakeB(b4!); "
         "      i := i + 1; "
@@ -520,9 +517,27 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
     BEZEL_EXPECT_FALSE(bezel::test::checkedToolchainSkipped(r));
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
-    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "600");
+    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "400");
     BEZEL_EXPECT_FALSE(
         bezel::test::diagnosticMessageContains(r, "sanitizer fired"));
+
+    // The METHOD shape (#11477): the return of a field read is refused.
+    const JitResult g = bezel::test::runAot(std::string(kFvPrelude) +
+        "class H2 "
+        "  private _f: OChoice := OChoice.Empty; "
+        "  public constructor() _f := OChoice.Text(new Res()); end constructor; "
+        "  public method Get(): OChoice return _f; end Get; "
+        "end H2; "
+        "class Program "
+        "  public static method TakeG(o: OChoice): int return 1; end TakeG; "
+        "  public static method Main() "
+        "    var h2 := new H2(); "
+        "    var k2 := TakeG(h2.Get()); "
+        "  end Main; "
+        "end Program; ");
+    BEZEL_EXPECT_TRUE(bezel::test::failedAtCompileTimeWithRealLocation(g));
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        g, "cannot move a read of storage into a `return`"));
 }
 
 // Row C — A METHOD THAT HANDS ITS OWN PARAMETER TO A BODY ITS SCOPE END

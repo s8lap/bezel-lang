@@ -5559,6 +5559,9 @@ private:
         // unmarked named slot, a non-`owned` payload, or a non-destructuring
         // arm. The two cases differ only in the diagnostic's explanation.
         bool owningMatch = false;
+        // fix #11477 (§15.3, v0.377): not a `case` binding but a local bound
+        // to a storage read, the other borrow of a move-only value.
+        bool storageRead = false;
         // §19.3 "Named-slot bindings and ownership" (v0.334): THIS binding
         // came from an UNMARKED NAMED slot (`Fetched(response = var r)`). It
         // gets its own explanation because the generic one is self-contradictory
@@ -5671,6 +5674,25 @@ private:
     // the diagnostic. // per §15.3, §35.5, §28.3 K3.12, v0.307
     void reportIfBorrowOnlyMoveOnlyArmBindingConsume(const ast::Expr& e,
                                                      const char* position);
+
+    // fix #11477 (§15.3 *Local-to-local assignment*, *Local lifetime*,
+    // §36.3, §36.4, v0.377): a storage read of a MOVE-ONLY value lends. The
+    // two questions are the class path's: does this read lend
+    // (`lendsStorage`, over the recognizers `using var` already asks), and is
+    // this operand consumed (the check points above, which a local bound to
+    // such a read joins through `borrowOnlyMoveOnlyArmBindings_`).
+    bool lendsStorage(const ast::Expr& e) const;
+    bool holderNeverDisposes(const sema::Symbol* sym) const;
+    void noteStorageReadLocal(const ast::LocalDecl& ld);
+    void noteStorageReadStore(const ast::AssignmentStmt& as);
+    // A `return` or lambda result that reads the storage itself: the receiver would own what the holder still owns.
+    void reportStorageReadConsume(const ast::Expr& e, const char* position);
+    // `move q`, `move q[i]` over a local bound to a storage read.
+    void reportIfStorageReadLocalMove(const ast::UnaryExpr& mv);
+    // The entry of `e`'s local, when it is bound to a storage read.
+    const BorrowOnlyArmBinding* storageReadLocal(const ast::Expr& e) const;
+    // Move-only locals a store has given an owned value, in source order.
+    std::unordered_set<const sema::Symbol*> ownedStoredMoveOnlyLocals_;
 
     // §28.3 (v0.186, #1726): true when the borrow-bearing-record local `recLocal`
     // transitively carries a borrow of `consumed` — a DFS over

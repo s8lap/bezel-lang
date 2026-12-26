@@ -83,6 +83,7 @@
 
 #include "ast/Node.hpp"
 #include "common/BuiltinRegistry.hpp"
+#include "common/OwnershipFacts.hpp"
 #include "ownership/FieldWriteUse.hpp"
 #include "ownership/StmtWalker.hpp"
 #include "sema/SemaContext.hpp"
@@ -456,6 +457,21 @@ private:
         return hasModifier(fs, "owned") && !hasModifier(fs, "static");
     }
 
+    // fix #11477 (§15.3, §39.3, v0.377): a field of move-only value type owns
+    // its value without the modifier, a read of it lends as an owned
+    // reference field's read does, and a reassignment disposes what it held.
+    bool ownsItsValue(const sema::FieldSymbol& fs, const ast::Expr& read) {
+        if (isOwnedInstanceField(fs)) return true;
+        if (fs.posParam || !fs.parent || hasModifier(fs, "static") ||
+            fs.parent->kind != ast::TypeDeclKind::Class)
+            return false;
+        return isMoveOnly(read);
+    }
+    bool isMoveOnly(const ast::Expr& read) {
+        const char* kind = nullptr;
+        return common::isMoveOnlyValueType(ctx_.exprType(read), ctx_, kind);
+    }
+
     // The initializer of `var b := r.f;` / `const b := r.f;` as the path it
     // borrows. `r.f!` is the direct read `r.f` (§17.8; see the file header).
     bool fieldPathOfBorrow(const ast::Expr* init, FieldPath& out,
@@ -463,11 +479,11 @@ private:
         const ast::Expr* core = peelBang(init);
         if (!core) return false;
         if (!fieldPathOf(*core, out, text)) return false;
-        // A BORROW of the value: the field holds a reference. A value-kind
-        // field (an owning inline array, an owning choice, a record) is
-        // copied or moved by a read, never aliased.
-        return isOwnedInstanceField(*out.field) &&
-               isReferenceTyped(ctx_.exprType(*core));
+        // A BORROW of the value: the field holds a reference, or a move-only
+        // value the read lends (#11477). A copyable value-kind field (a
+        // record) is copied by a read, never aliased.
+        return ownsItsValue(*out.field, *core) &&
+               (isReferenceTyped(ctx_.exprType(*core)) || isMoveOnly(*core));
     }
 
     // Cheap pre-filter: a body with no `var b := <owned field read>`
@@ -485,7 +501,7 @@ private:
             if (!core) return;
             auto* fs =
                 dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*core));
-            if (fs && isOwnedInstanceField(*fs)) found = true;
+            if (fs && ownsItsValue(*fs, *core)) found = true;
         };
         for (const auto& s : body)
             if (s) forEachNestedStmt(*s, onStmt);
@@ -846,7 +862,7 @@ private:
             // The root of `b.x := e` is a USE of `b`.
             if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(target))
                 evalExpr(ma->target.get(), st);
-            if (as.op == ":=" && isOwnedInstanceField(*path.field)) {
+            if (as.op == ":=" && ownsItsValue(*path.field, *target)) {
                 // §28.7: the disposing write. "The window ends where the
                 // write's right-hand side begins": the victims are the
                 // windows open BEFORE the operand is evaluated, the operand

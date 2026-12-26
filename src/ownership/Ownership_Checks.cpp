@@ -16770,6 +16770,17 @@ void MethodOwnership::reportIfBorrowOnlyMoveOnlyArmBindingConsume(
     auto it = borrowOnlyMoveOnlyArmBindings_.find(sym);
     if (it == borrowOnlyMoveOnlyArmBindings_.end()) return;
     const std::string name(it->second.name);
+    if (it->second.storageRead) {
+        report(Severity::Error, id->span.begin,
+               "cannot move `" + name + "` into " + position +
+                   ": `" + name + "` is bound to a read of storage, so it is "
+                   "a BORROW of a move-only value whose holder still disposes "
+                   "it (\xc2\xa7""15.3 *Local-to-local assignment*, "
+                   "\xc2\xa7""36.4, v0.377). Read through `" + name +
+                   "`, or take the value at its holder with the replacing "
+                   "`move o.f with e` (\xc2\xa7""38.4)");
+        return;
+    }
     const std::string why =
         it->second.owningMatch
             ? std::string(
@@ -16793,6 +16804,225 @@ void MethodOwnership::reportIfBorrowOnlyMoveOnlyArmBindingConsume(
                "\xc2\xa7""35.5).");
 }
 
+// Two holders do not dispose a move-only value yet (§15.3 *Field placement*
+// says they must): a member declared as a bare type parameter, and a captured
+// primary-constructor parameter without `owned` (§22.10). The local that reads
+// one is the value's only disposer, so the read must not become a borrow before
+// the holder disposes: that would turn a double disposal into a leak. #11477
+bool MethodOwnership::holderNeverDisposes(const sema::Symbol* sym) const {
+    auto* ms = dynamic_cast<const sema::MemberSymbol*>(sym);
+    if (!ms) return false;
+    auto* fs = dynamic_cast<const sema::FieldSymbol*>(ms);
+    if (fs && fs->posParam) {
+        // The `owned` modifier makes the class dispose a captured choice, not
+        // a captured inline array.
+        const sema::TypeRef* pt =
+            fs->posParam->type ? ctx_.resolvedType(*fs->posParam->type) : nullptr;
+        return fs->parent && fs->parent->kind == ast::TypeDeclKind::Class &&
+               (fs->posParam->modifier != "owned" ||
+                (pt && pt->kind == sema::TypeRef::Kind::InlineArray));
+    }
+    const ast::Type* decl = nullptr;
+    // SEAM-ACCESSOR: reads both sources; an imported member has no declaration
+    // and answers from `importedMemberType` below.
+    if (auto* fd = dynamic_cast<const ast::FieldDecl*>(ms->decl))
+        decl = fd->type.get();
+    // SEAM-ACCESSOR: as above.
+    else if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ms->decl))
+        decl = pd->type.get();
+    const sema::TypeRef* t =
+        decl ? ctx_.resolvedType(*decl) : ctx_.importedMemberType(ms);
+    // An imported generic class does not dispose its `[N owned]T` either.
+    if (t && !ms->decl && t->kind == sema::TypeRef::Kind::InlineArray &&
+        t->arrayOwned && t->arrayElement)
+        t = t->arrayElement;
+    return t && t->isResolvedTypeParam();
+}
+
+// fix #11477 (§15.3, §36.4, v0.377): does `e` lend the storage it reads? The
+// recognizers are `using var`'s own. A computed property is not a storage
+// read here: its getter may build the value it returns.
+bool MethodOwnership::lendsStorage(const ast::Expr& read) const {
+    // `(var h := …; h.F)` has its body's value (§17.15).
+    const ast::Expr& e = *common::peelBindAtomToBody(&read);
+    if (!usingVarInitIsRecognizedBorrow(e) &&
+        !usingVarMeetArmsAreStorageReads(e))
+        return false;
+    std::function<bool(const ast::Expr*)> computed =
+        [&](const ast::Expr* x) -> bool {
+        while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x))
+            x = pb->operand.get();
+        if (!x) return false;
+        if (auto* cd = dynamic_cast<const ast::ConditionalExpr*>(x))
+            return computed(cd->thenValue.get()) ||
+                   computed(cd->elseValue.get());
+        if (auto* be = dynamic_cast<const ast::BinaryExpr*>(x))
+            return computed(be->left.get()) || computed(be->right.get());
+        if (auto* cs = dynamic_cast<const ast::CaseExpr*>(x)) {
+            for (const auto& arm : cs->arms)
+                if (computed(arm.exprBody.get())) return true;
+            return false;
+        }
+        if (dynamic_cast<const ast::CallExpr*>(x)) return true;
+        const sema::Symbol* sym = ctx_.exprSymbol(*x);
+        auto* ps = dynamic_cast<const sema::PropertySymbol*>(sym);
+        if (ps && !ps->isIndexer &&
+            !sema::isAutoPropertyStorageSymbol(ps, ctx_))
+            return true;
+        return holderNeverDisposes(sym);
+    };
+    return !computed(&e);
+}
+
+const MethodOwnership::BorrowOnlyArmBinding* MethodOwnership::storageReadLocal(
+        const ast::Expr& e) const {
+    const ast::Expr* x = &e;
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(x)) {
+        if (!pb->operand) return nullptr;
+        x = pb->operand.get();
+    }
+    if (!dynamic_cast<const ast::IdentifierExpr*>(x)) return nullptr;
+    auto it = borrowOnlyMoveOnlyArmBindings_.find(ctx_.exprSymbol(*x));
+    return it != borrowOnlyMoveOnlyArmBindings_.end() && it->second.storageRead
+               ? &it->second
+               : nullptr;
+}
+
+void MethodOwnership::noteStorageReadLocal(const ast::LocalDecl& ld) {
+    if (markOnlyCaseWalk_ || !ld.initializer || ld.initializerHasOwnedMarker)
+        return;
+    const char* kind = nullptr;
+    const bool moveOnly = common::isMoveOnlyValueType(
+        ctx_.exprType(*ld.initializer), ctx_, kind);
+    // K8.4: the plain `var` twin of the `using var` refusal in
+    // handleLocalDecl. The holder is gone at the end of this statement.
+    if (moveOnly && !ld.isUsing && !suppressDiag_ &&
+        usingVarTemporaryRootedBorrowRead(*ld.initializer))
+        report(Severity::Error, ld.span.begin,
+               "`var " + std::string(ld.name) +
+                   "` over a field or property read of an unbound owned "
+                   "temporary binds a borrow that escapes the temporary's "
+                   "full-expression boundary: the receiver is disposed at the "
+                   "end of this statement (K8.4, \xc2\xa7""15.3, v0.377); "
+                   "bind the receiver to a name first");
+    if (!lendsStorage(*ld.initializer)) return;
+    const_cast<ast::LocalDecl&>(ld).bindsStorageRead = true;
+    if (!moveOnly) return;
+    BorrowOnlyArmBinding b;
+    b.name = ld.name;
+    b.storageRead = true;
+    if (const sema::Symbol* s = findLocalSymbol(ld))
+        borrowOnlyMoveOnlyArmBindings_[s] = b;
+}
+
+// §36.3's state match, for a move-only target: a borrowed-state local takes a
+// borrow (or `null`), an owned location takes an owned value. #11477
+void MethodOwnership::noteStorageReadStore(const ast::AssignmentStmt& as) {
+    if (markOnlyCaseWalk_ || as.op != ":=" || !as.target || !as.value) return;
+    const char* what = "a slot store through it";
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(as.target.get()))
+        if (const auto* q = ix->target ? storageReadLocal(*ix->target)
+                                       : nullptr) {
+            if (!suppressDiag_)
+                report(Severity::Error, as.span.begin,
+                       "`" + std::string(q->name) + "` is bound to a read of "
+                       "storage, so " + what + " is rejected: the store would "
+                       "dispose the slot's old object, which the holder still "
+                       "owns (\xc2\xa7""15.3, \xc2\xa7""15.1.1, v0.377). "
+                       "Store at the holder instead");
+            return;
+        }
+    const char* kind = nullptr;
+    if (!common::isMoveOnlyValueType(ctx_.exprType(*as.target), ctx_, kind))
+        return;
+    const ast::Expr* v = as.value.get();
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(v)) {
+        if (!pb->operand) return;
+        v = pb->operand.get();
+    }
+    if (dynamic_cast<const ast::NullLiteralExpr*>(v)) return;
+    const bool lends = !as.valueHasOwnedMarker && lendsStorage(*as.value);
+    auto* loc = dynamic_cast<const ast::IdentifierExpr*>(as.target.get())
+                    ? dynamic_cast<sema::LocalSymbol*>(
+                          ctx_.exprSymbol(*as.target))
+                    : nullptr;
+    if (storageReadLocal(*as.target)) {
+        // A borrow it names is reported at the consume check.
+        if (lends || storageReadLocal(*v) || suppressDiag_) return;
+        report(Severity::Error, as.span.begin,
+               "`" + std::string(loc->name) + "` is bound to a read of "
+               "storage and stays in the borrowed state: it takes another "
+               "borrow or `null`, not an owned move-only value, which nothing "
+               "would dispose (\xc2\xa7""36.3, \xc2\xa7""15.3, v0.377). "
+               "Bind the owned value to its own name");
+        return;
+    }
+    if (!lends) {
+        if (loc) ownedStoredMoveOnlyLocals_.insert(loc);
+        return;
+    }
+    // A local declared without a value takes its state from its first store.
+    // LOCALDECL-ONLY: a `const` local is not an assignment target (§21.1).
+    if (auto* ld = loc ? dynamic_cast<const ast::LocalDecl*>(loc->decl)
+                       : nullptr;
+        ld && !ld->isUsing && !ownedStoredMoveOnlyLocals_.count(loc) &&
+        (!ld->initializer || dynamic_cast<const ast::NullLiteralExpr*>(
+                                 ld->initializer.get()))) {
+        const_cast<ast::LocalDecl*>(ld)->bindsStorageRead = true;
+        BorrowOnlyArmBinding b;
+        b.name = ld->name;
+        b.storageRead = true;
+        borrowOnlyMoveOnlyArmBindings_[loc] = b;
+        return;
+    }
+    // `h.F := h.F` leaves the value where it is: the store disposes nothing
+    // when the old and the new value are one (§38.3).
+    auto samePath = [&](auto&& self, const ast::Expr& a,
+                        const ast::Expr& b) -> bool {
+        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&a);
+        auto* mb = dynamic_cast<const ast::MemberAccessExpr*>(&b);
+        if (ma && mb)
+            return ma->member == mb->member && ma->target && mb->target &&
+                   self(self, *ma->target, *mb->target);
+        auto* ia = dynamic_cast<const ast::IdentifierExpr*>(&a);
+        auto* ib = dynamic_cast<const ast::IdentifierExpr*>(&b);
+        return ia && ib && ia->name == ib->name;
+    };
+    // (An owning inline array's store has no such guard and stays refused.)
+    if (ctx_.exprType(*v)->kind != sema::TypeRef::Kind::InlineArray &&
+        samePath(samePath, *as.target, *v))
+        return;
+    reportStorageReadConsume(*as.value, "an assignment");
+}
+
+void MethodOwnership::reportStorageReadConsume(const ast::Expr& e,
+                                               const char* position) {
+    if (suppressDiag_ || markOnlyCaseWalk_) return;
+    const char* kind = nullptr;
+    if (!common::isMoveOnlyValueType(ctx_.exprType(e), ctx_, kind) ||
+        !lendsStorage(e))
+        return;
+    report(Severity::Error, e.span.begin,
+           std::string("cannot move a read of storage into ") + position +
+               ": the read lends a move-only value, and the storage's holder "
+               "still disposes it (\xc2\xa7""15.3, \xc2\xa7""36.4, v0.377). "
+               "Take the value with the replacing `move o.f with e` "
+               "(\xc2\xa7""38.4)");
+}
+
+void MethodOwnership::reportIfStorageReadLocalMove(const ast::UnaryExpr& mv) {
+    if (!mv.operand || suppressDiag_) return;
+    const ast::Expr* x = mv.operand.get();
+    if (auto* ix = dynamic_cast<const ast::IndexExpr*>(x)) x = ix->target.get();
+    const auto* q = x ? storageReadLocal(*x) : nullptr;
+    if (!q) return;
+    report(Severity::Error, mv.span.begin,
+           "`move` through `" + std::string(q->name) + "` is rejected: it is "
+           "bound to a read of storage, so it is a borrow of a move-only value "
+           "whose holder still disposes it (\xc2\xa7""15.3 *Local-to-local "
+           "assignment*, v0.377)");
+}
+
 void MethodOwnership::collectCaseArmBorrowSourcesExpr(const ast::Expr& e) {
     // fix #4664 (§35.5 / §28.3 K3.1, v0.307): the `move`-of-a-borrowed-arm-
     // binding check rides this walker for the same reason #4635's escape
@@ -16806,7 +17036,10 @@ void MethodOwnership::collectCaseArmBorrowSourcesExpr(const ast::Expr& e) {
     // expression walk below and the statement walk's CaseStmt action.
     // // per §35.5, §28.3 K3.1, v0.307
     if (const auto* mv = dynamic_cast<const ast::UnaryExpr*>(&e))
-        if (mv->op == "move") reportIfBorrowOnlyArmBindingMove(*mv);
+        if (mv->op == "move") {
+            reportIfBorrowOnlyArmBindingMove(*mv);
+            reportIfStorageReadLocalMove(*mv);  // fix #11477
+        }
     if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
         // fix #8031 (§28.3 K8, v0.353): the MARK-ONLY walk mode (the
         // declaration-site positions — a field initializer, a static field
@@ -16956,7 +17189,11 @@ void MethodOwnership::collectCaseArmBorrowSourcesExpr(const ast::Expr& e) {
     } else if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
         // fix #4837: a lambda body inside the arm can contain a consuming call
         // of a borrow-only case arm binding.
-        if (lam->exprBody) collectCaseArmBorrowSourcesExpr(*lam->exprBody);
+        if (lam->exprBody) {
+            collectCaseArmBorrowSourcesExpr(*lam->exprBody);
+            reportStorageReadConsume(*lam->exprBody,  // fix #11477
+                                     "a lambda's result");
+        }
         for (const auto& s : lam->stmts)
             if (s) collectCaseArmBorrowSourcesStmt(*s);
         reportIfBorrowOnlyMoveOnlyArmBindingConsume(
@@ -17028,6 +17265,25 @@ void MethodOwnership::collectCaseArmBorrowSourcesStmt(const ast::Stmt& s) {
                 reportIfBorrowOnlyMoveOnlyArmBindingConsume(
                     *ld->initializer, "a local binding (\xc2\xa7""15.3 "
                     "*Local-to-local assignment*)");
+                noteStorageReadLocal(*ld);  // fix #11477
+            }
+            return;
+        }
+        if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&cur)) {
+            // #11477: a `const` over a storage read is the same borrow. (It
+            // owns nothing in any case, §21.1, so only its uses matter.)
+            if (lc->value) {
+                collectCaseArmBorrowSourcesExpr(*lc->value);
+                const char* kind = nullptr;
+                const sema::Symbol* s = findLocalSymbol(*lc);
+                if (s && !markOnlyCaseWalk_ && lendsStorage(*lc->value) &&
+                    common::isMoveOnlyValueType(ctx_.exprType(*lc->value),
+                                                ctx_, kind)) {
+                    BorrowOnlyArmBinding b;
+                    b.name = lc->name;
+                    b.storageRead = true;
+                    borrowOnlyMoveOnlyArmBindings_[s] = b;
+                }
             }
             return;
         }
@@ -17036,6 +17292,7 @@ void MethodOwnership::collectCaseArmBorrowSourcesStmt(const ast::Stmt& s) {
                 collectCaseArmBorrowSourcesExpr(*as->value);
                 reportIfBorrowOnlyMoveOnlyArmBindingConsume(
                     *as->value, "an assignment");
+                noteStorageReadStore(*as);  // fix #11477
             }
             return;
         }
@@ -17044,14 +17301,22 @@ void MethodOwnership::collectCaseArmBorrowSourcesStmt(const ast::Stmt& s) {
                 collectCaseArmBorrowSourcesExpr(*rs->value);
                 reportIfBorrowOnlyMoveOnlyArmBindingConsume(
                     *rs->value, "a `return` (\xc2\xa7""15.3 *Return*)");
+                // Not in an accessor body: whether a property of move-only
+                // type may read its storage is §23.5's question, not this one.
+                if (enclosingMethod_)  // fix #11477
+                    reportStorageReadConsume(
+                        *rs->value, "a `return` (\xc2\xa7""15.3 *Return*)");
             }
             return;
         }
         if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&cur)) {
             if (ds->value) {
                 collectCaseArmBorrowSourcesExpr(*ds->value);
-                reportIfBorrowOnlyMoveOnlyArmBindingConsume(
-                    *ds->value, "a discard (\xc2\xa7""17.13)");
+                // §17.13 (v0.377): "a discard whose operand is in borrow
+                // state — `_ := b;` […] — disposes nothing". #11477
+                if (!storageReadLocal(*ds->value))
+                    reportIfBorrowOnlyMoveOnlyArmBindingConsume(
+                        *ds->value, "a discard (\xc2\xa7""17.13)");
             }
             return;
         }
@@ -17103,6 +17368,7 @@ void MethodOwnership::collectCaseArmBorrowSources(
     // the checker instance is reused across members. // per §35.5, v0.307
     borrowOnlyArmBindings_.clear();
     borrowOnlyMoveOnlyArmBindings_.clear();   // fix #4803, same per-method reset
+    ownedStoredMoveOnlyLocals_.clear();       // fix #11477
     owningMatchTransferBindings_.clear();   // fix #4734, same per-method reset
     for (const auto& s : body) if (s) collectCaseArmBorrowSourcesStmt(*s);
 }
