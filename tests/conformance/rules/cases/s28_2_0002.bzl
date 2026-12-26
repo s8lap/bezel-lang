@@ -9,7 +9,7 @@
 //! diagnostic: Dispose
 module Conf;
 
-record Money(Amount: decimal);
+public record Money(Amount: decimal);
 
 public class Program
   public method Demo(m: Money)

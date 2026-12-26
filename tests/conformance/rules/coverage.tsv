@@ -55,8 +55,8 @@ spec	7.1	Non-nullable and nullable types	0	0	21	0	0	14	0	7	covered
 spec	7.2	Nullable value types	0	0	14	0	0	0	0	14	covered
 spec	7.3	Assigning null	1	0	11	0	0	8	0	3	covered
 spec	7.4	Member access on nullable values	9	4	199	0	0	98	0	101	covered
-spec	7.5	Null-conditional access (?.)	0	0	204	0	0	12	0	192	covered
-spec	7.6	Null-conditional call (?(args))	0	0	9	0	0	0	0	9	covered
+spec	7.5	Null-conditional access (?.)	0	0	208	0	1	13	1	193	covered
+spec	7.6	Null-conditional call (?(args))	0	0	10	0	1	0	0	9	covered
 spec	7.7	Null-coalescing (?? and ??=)	3	0	75	0	2	12	3	58	covered
 spec	7.8	Null-forgiving (!)	0	0	11	0	0	0	0	11	covered
 spec	7.9	Definite assignment for non-nullable fields	4	4	29	1	0	12	0	16	covered
@@ -72,7 +72,7 @@ spec	8.6	Boxing	5	4	49	0	0	8	0	41	covered
 spec	8.7	Dispose is not on Object	0	2	13	0	0	7	0	6	covered
 spec	9	Records	0	0	4	0	0	0	0	4	covered
 spec	9.1	Positional records	1	0	9	2	0	3	0	4	covered
-spec	9.2	Body records	17	7	54	0	0	17	0	37	covered
+spec	9.2	Body records	17	7	55	0	0	17	0	38	covered
 spec	9.3	Combined form	7	1	15	0	0	5	0	10	covered
 spec	9.4	Mutability	9	4	114	2	0	32	0	80	covered
 spec	9.5	Non-destructive update: with	6	2	39	1	0	12	0	26	covered
@@ -105,7 +105,7 @@ spec	12.5	Abstract classes and members	3	3	35	7	0	16	0	12	covered
 spec	12.6	async and abstract	1	0	1	0	0	1	0	0	covered
 spec	12.7	Type tests: is, is not, as	6	4	55	1	0	8	0	46	covered
 spec	12.8	Constructor chaining	3	2	4	1	0	3	0	0	covered
-spec	12.9	Variance	6	2	39	7	0	23	0	9	covered
+spec	12.9	Variance	6	3	50	13	0	28	0	9	covered
 spec	12.10	Inheritance cycles	2	1	10	0	0	9	0	1	covered
 spec	13	Visibility	0	0	0	0	0	0	0	0	n/a
 spec	13.1	Levels	0	0	9	2	0	6	0	1	covered
@@ -114,7 +114,7 @@ spec	13.3	Class members	1	1	4	2	0	2	0	0	covered
 spec	13.4	Modules and internal	0	0	4	1	0	3	0	0	covered
 spec	13.5	No combined visibilities	0	0	2	1	0	1	0	0	covered
 spec	13.6	Accessor visibility	2	0	2	1	0	1	0	0	covered
-spec	13.7	Visibility and inheritance	5	0	8	3	0	4	0	1	covered
+spec	13.7	Visibility and inheritance	3	1	21	8	0	12	0	1	covered
 spec	14	Generics	0	0	0	0	0	0	0	0	n/a
 spec	14.1	Generic declarations	5	6	117	1	0	22	0	94	covered
 spec	14.2	Constraints	20	15	560	44	0	246	0	270	covered

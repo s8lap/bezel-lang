@@ -21,7 +21,7 @@ module Conf;
 // atom, whose terminator is the closing parenthesis, so the bare spelling is
 // not that construct and is rejected.
 
-choice Ev
+public choice Ev
   A, B;
 end Ev;
 

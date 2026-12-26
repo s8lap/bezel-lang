@@ -12,7 +12,7 @@
 //!   staging tip.
 module Conf;
 
-class Item
+public class Item
   public method V(): int => 7;
 end Item;
 

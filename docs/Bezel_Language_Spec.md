@@ -1,6 +1,6 @@
 # Bezel Language Specification
 
-**Version 0.377 — December 2026**
+**Version 0.378 — December 2026**
 
 Bezel is a compiled language for services and tools, with ownership-based memory management and no garbage collector. The compiler tracks ownership of every heap object and ensures that each one is disposed exactly once. Borrowing lets you pass references without transferring ownership, with lifetimes checked at compile time rather than enforced by a runtime. The result aims to give you the safety of a managed language and the predictability of a manual one, without the ceremony of either.
 
@@ -1051,15 +1051,17 @@ Where the caller should observe a change, write back with an ordinary store, `a 
 <a id="sec-null-conditional-access"></a>
 ### 7.5 Null-conditional access (`?.`)
 
-`x?.M` returns null if `x` is null; otherwise it performs the access. The result type is always nullable:
+`x?.M` returns null if `x` is null; otherwise it performs the access. The result type is always nullable, except where the chain ends in a procedure call:
 
 ```bezel
 var name: string? := user?.Name;
 var length: int? := user?.Name?.Length;
-user?.Log("Accessed");
+user?.Log("Accessed");              // a procedure: the result is `()`
 ```
 
-**Evaluation.** `?.` short-circuits. The receiver is evaluated first; if it is null the access does not occur and nothing to its right in the chain is evaluated — no member is read, no call is performed, and the argument and index expressions of the skipped suffixes are not evaluated either. If any segment of a chain is null, the remainder of the chain is skipped on the same terms and the whole chain's result is `null`: `user?.Log(Render(x))` calls neither `Log` nor `Render` when `user` is null. The chain is the whole postfix sequence (grammar [A.7](#sec-expressions)'s `PrimaryExpr`), its plain `.`, `[ ]` and `( )` suffixes included, and a suffix to the right of a `?.` is typed at the value it meets on the path where it runs — the preceding segment's own declared type, never the nullable type the `?.` gives the chain's result: `s?.Length.ToString()` over `s: string?` calls `ToString()` on an `int`, and the chain is a `string?` ([#6070](https://github.com/s8lap/bezel-lang/issues/6070)). A segment whose own declared type is nullable needs its own `?.` (or a `!`) before the next suffix, under [§7.4](#sec-member-access-on-nullable-values) — `user?.Name?.Length` where `Name` is a `string?` — and parentheses end the chain: `(s?.Length).ToString()` is a member access on an `int?`, §7.4's error.
+**Result type.** The declared type of the chain's last segment decides. A type `T` gives `T?`, a type that is already nullable stays as it is, and `()` stays `()`. So `user?.Log("Accessed");` has the type `()` whether or not the call runs, and draws no discard warning ([§21.9](#sec-statement-form-of-expressions)). In a generic body, a member that returns a type parameter `T` gives `T?`, also at an instantiation where `T` is `()`.
+
+**Evaluation.** `?.` short-circuits. The receiver is evaluated first; if it is null the access does not occur and nothing to its right in the chain is evaluated — no member is read, no call is performed, and the argument and index expressions of the skipped suffixes are not evaluated either. If any segment of a chain is null, the remainder of the chain is skipped on the same terms and the whole chain's result is `null`, or `()` for a chain of that type: `user?.Log(Render(x))` calls neither `Log` nor `Render` when `user` is null. The chain is the whole postfix sequence (grammar [A.7](#sec-expressions)'s `PrimaryExpr`), its plain `.`, `[ ]` and `( )` suffixes included, and a suffix to the right of a `?.` is typed at the value it meets on the path where it runs — the preceding segment's own declared type, never the nullable type the `?.` gives the chain's result: `s?.Length.ToString()` over `s: string?` calls `ToString()` on an `int`, and the chain is a `string?` ([#6070](https://github.com/s8lap/bezel-lang/issues/6070)). A segment whose own declared type is nullable needs its own `?.` (or a `!`) before the next suffix, under [§7.4](#sec-member-access-on-nullable-values) — `user?.Name?.Length` where `Name` is a `string?` — and parentheses end the chain: `(s?.Length).ToString()` is a member access on an `int?`, §7.4's error.
 
 <a id="sec-null-conditional-call-args"></a>
 ### 7.6 Null-conditional call (`?(args)`)
@@ -1071,7 +1073,7 @@ var handler: ((int) -> ())? := null;
 handler?(42);                       // no-op when null
 ```
 
-The result type is nullable (or `()` for procedure-typed values). Evaluation is [§7.5](#sec-null-conditional-access)'s: the function-valued operand is evaluated first, and when it is null the invocation does not occur and the argument expressions are not evaluated — `handler?(Next())` does not call `Next` when `handler` is null.
+The result type is nullable (or `()` for procedure-typed values), as [§7.5](#sec-null-conditional-access) says of a chain. Evaluation is [§7.5](#sec-null-conditional-access)'s: the function-valued operand is evaluated first, and when it is null the invocation does not occur and the argument expressions are not evaluated — `handler?(Next())` does not call `Next` when `handler` is null.
 
 <a id="sec-null-coalescing-and-="></a>
 ### 7.7 Null-coalescing (`??` and `??=`)
@@ -1396,7 +1398,7 @@ A body-only record with zero auto-properties (and no other storage) is auto-hash
 
 A storage component may carry the clause `equality skip` (`EqualityClause ::= "equality" "skip"`, Appendix [A.3](#sec-type-declarations)/[A.4](#sec-members); `equality` is a contextual keyword, Appendix [B.2](#sec-contextual-keywords) — exactly `serialized`'s row). The clause attaches to a positional field, an auto-property, an explicit field declaration, or a choice payload field ([§35.7](#sec-choice-equality)), mirroring `serialized skip`'s ([§9.8](#sec-serialization-synthesis)) grammar, placement, and discipline; only the `skip` form exists — rename and `optional` have no equality analogue, so the vocabulary is one word, closed.
 
-A storage component marked `equality skip` is removed from the auto-equality membership computation: it does not participate in the generated `=`/`<>`, `Equals(T)`, or `GetHashCode`, and it is exempt from the admissible-component-type requirement — a member whose type is inadmissible, including an explicit field declaration, does not disqualify the record when marked `equality skip`. Every other role of the member is untouched: an equality-skipped component is still storage, still a `with` target ([§9.5](#sec-non-destructive-update-with) — the copy carries its value; a copied cache is at worst stale, the cache author's existing contract), still rendered by the generated `ToString` (one clause, one effect — renderings are not contracts), and still a serialized component when the type opts into [§9.8](#sec-serialization-synthesis). The membership computation is one computation with per-package clauses; wherever it is reused — [§9.8](#sec-serialization-synthesis)'s body-record eligibility, [§35.7](#sec-choice-equality)'s choice equality (which adds a value-like gate of its own), [§3.6](#sec-derived-type-properties)'s auto-hashable property — the table below is the normative statement of what each package's readings see, and the other sites cite it:
+A storage component marked `equality skip` is removed from the auto-equality membership computation: it does not participate in the generated `=`/`<>`, `Equals(T)`, or `GetHashCode`, and it is exempt from the admissible-component-type requirement — a member whose type is inadmissible, including an explicit field declaration, does not disqualify the record when marked `equality skip`. Every other role of the member is untouched: an equality-skipped component is still storage, still a `with` target ([§9.5](#sec-non-destructive-update-with) — the copy carries its value; a copied cache is at worst stale, the cache author's existing contract), still rendered by the generated `ToString` (one clause, one effect — renderings are not contracts), and still a serialized component when the type opts into [§9.8](#sec-serialization-synthesis). The last two roles belong to auto-properties and positional fields only. An explicit field has neither, and the clause does not add them: the generated `ToString` never prints an explicit field. The membership computation is one computation with per-package clauses; wherever it is reused — [§9.8](#sec-serialization-synthesis)'s body-record eligibility, [§35.7](#sec-choice-equality)'s choice equality (which adds a value-like gate of its own), [§3.6](#sec-derived-type-properties)'s auto-hashable property — the table below is the normative statement of what each package's readings see, and the other sites cite it:
 
 | The two-package skip model | Equality package (`equality skip`, this section) | Serialization package (`serialized skip`, [§9.8](#sec-serialization-synthesis)) |
 |---|---|---|
@@ -2448,9 +2450,19 @@ interface IComparer<in T>            // illustrative: the standard library decla
 end IComparer;                       //   is invariant)
 ```
 
-`out` requires T to appear only in output positions (return types, read-only property types, `out` parameters). `in` requires T to appear only in input positions. The compiler enforces position constraints.
+`out` requires T to appear only in output positions (return types, read-only property types, `out` parameters). `in` requires T to appear only in input positions. The compiler enforces position constraints. An interface that the declaration extends is an output position too ([below](#sec-variance-and-interface-inheritance)).
 
 Position is composed across nested type constructors. A type parameter inside another generic type inherits position from that wrapper's variance: T inside `IEnumerator<T>` (where `IEnumerator` is `out T'`) has the same position the wrapper itself sits in. Function types are themselves variant (covariant in return, contravariant in parameter, see below), and the same composition rule applies. The practical consequence — relevant for event interfaces — is that T appearing inside the parameter of a function type that is itself the parameter of a method ends up in covariant position, because contravariant-of-contravariant is covariant. A concrete worked example: in `IEvent<out T>` (stdlib [§6.5](Bezel_Standard_Library.md#sec-events-ievent-eventsource)), the method `Subscribe(scoped handler: (T) -> ())` places T inside `(T) -> ()` (contravariant in T) which is itself a parameter of `Subscribe` (an input, contravariant), giving T a covariant position overall — `out T` is sound.
+
+A constraint on a method's own type parameter is an input position, because the caller chooses the type argument:
+
+```bezel
+interface ITake<out T>
+  method Take<U>(x: U): int where U: T;   // ERROR: T is `out`, and a constraint is an input position
+end ITake;
+```
+
+If this were admitted, a class that lists `ITake<Dog>` could be used as an `ITake<Animal>`, and a call `Take<Animal>` would hand its body an `Animal` where the body's constraint promises a `Dog`. A constraint on the interface's own type parameter is not a position: it is checked where the interface is instantiated.
 
 Type parameters without `out` or `in` are invariant. Classes, records, and concrete generic types are always invariant — and the variance markers are interface-only syntax: `in`/`out` on a generic parameter of a class, record, method, or type alias ([§27.8](#sec-type-aliases)) is a compile error (makes the rejection explicit; the shared `GenericParam` grammar admits the marker everywhere and outside interface declarations it is rejected semantically, Appendix A.4). A marker the language cannot honor must not parse as decoration — `class Box<out T>` silently accepted-and-ignored would promise an assignability the type does not have. Additionally, an interface declaring static members may not mark its parameters variant ([§11.8](#sec-static-interface-members)).
 
@@ -2463,7 +2475,7 @@ Function types are automatically variant — covariant in return type, contravar
 <a id="sec-variance-and-interface-inheritance"></a>
 #### Variance and interface inheritance
 
-A generic interface may extend a generic base whose variance is different from its own. The most common case in the standard library: `IList<T>` is invariant in T (it has mutating methods) and extends `IReadOnlyList<out T>` (which is covariant in T):
+A generic interface may extend a generic base whose variance is different from its own, within the limits stated at the end of this subsection. The most common case in the standard library: `IList<T>` is invariant in T (it has mutating methods) and extends `IReadOnlyList<out T>` (which is covariant in T):
 
 ```bezel
 public interface IReadOnlyCollection<out T>: IEnumerable<T>
@@ -2490,7 +2502,24 @@ This means an instance whose runtime type implements `IList<Dog>` is assignable 
 
 It is not assignable to `IList<Animal>` — the variance of the base interface does not propagate through the deriving interface's signature.
 
-The position-composition rules above continue to apply within each interface in isolation. The compiler enforces position constraints on each interface declaration independently: `IReadOnlyList<out T>` is checked with T in covariant position throughout its body; `IList<T>` is checked with T in any position throughout its body. The inheritance relation only fixes the type argument substituted into the base — it does not alter what positions T may legally appear in within the derived interface.
+The position rules apply to the list of extended interfaces as they do to the body. Whoever holds an interface can use it as any interface that it extends, just as if a member had returned that interface, so each extended interface is an output position. An argument there composes with the variance of the base's parameter:
+
+| The interface's own T is | T may be the argument of a base parameter that is |
+|---|---|
+| `out` | `out` |
+| `in` | `in` |
+| unmarked | `out`, `in` or unmarked |
+
+```bezel
+interface IHold<T>
+  method Put(x: T);
+end IHold;
+
+interface IOut<out T>: IHold<T>      // ERROR: T is `out`, and the parameter of IHold is unmarked
+end IOut;
+```
+
+If this were admitted, an `IOut<Dog>` used as an `IOut<Animal>` would also be an `IHold<Animal>`, and its `Put` would store an `Animal` as a `Dog`. The table covers an argument that is T itself. Nested arguments compose as above, and an argument that does not mention T is not restricted. Each declaration is checked on its own, with its own markers: the members that an interface inherits were checked where they are declared.
 
 <a id="sec-inheritance-cycles"></a>
 ### 12.10 Inheritance cycles
@@ -2570,10 +2599,17 @@ The auto-property shorthand `public property Name: string private set;` is equiv
 ### 13.7 Visibility and inheritance
 
 - An override must declare the same visibility as the base member.
-- Every type appearing in a member's signature must be at least as visible as the member. The rule covers: field types, parameter types, return types, property types, indexer parameter and result types, and types named in `where` clauses on a public/protected member. A type named through a module-level alias is judged as the aliased type ([§27.8](#sec-type-aliases)). The rule applies at every visibility level — a `public` member's signature types must be `public` (or more permissive); an `internal` member's signature types must be `internal` (or more); a `protected` member's must be at least `protected`; a `private` member is unconstrained (since `private` is the most restrictive level).
+- Every type appearing in a member's signature must be at least as visible as the member. The rule covers: field types, parameter types, return types, property types, indexer parameter and result types, and types named in the member's `where` clauses. It covers the parameters of constructors and operators and the positional fields of a record in the same way. A type named through a module-level alias is judged as the aliased type ([§27.8](#sec-type-aliases)).
 - A class's base class and implemented interfaces must be at least as visible as the class.
 
-The signature-type-visibility rule applies to a member's declared signature. Generic-method type parameters whose substitution at the call site could narrow visibility are not constrained — the caller's substitution is the caller's choice, not the declarer's.
+Both rules compare effective visibility. That of a member is the more restrictive of its declared visibility and the effective visibility of the type that declares it, as [§11.6](#sec-nested-types) says for a nested type. A type is at least as visible as a member when all code that can see the member can see the type:
+
+- A member that is visible to everyone needs types that are visible to everyone: a `public` member of a `public` class may not use an `internal` type.
+- A member that is visible in its module may use `internal` types. A `public` member of an `internal` class is such a member.
+- A member that is visible to derived classes in any module, such as a `public` member of a `protected` class nested in a `public` class, may use a `protected` type that those classes can see, but not an `internal` one.
+- A member whose effective visibility is `private` is unconstrained.
+
+The signature-type-visibility rule applies to a member's declared signature. The type that a caller substitutes for a method's type parameter is not constrained, because it is the caller's choice. The types named in the parameter's `where` clause are the declarer's, and the rule covers them.
 
 ```bezel
 public class Outer
@@ -2588,6 +2624,19 @@ public class Outer
   // OK: also private, matches NestedPrivate's visibility.
   private _y: NestedPrivate?;
 end Outer;
+
+class Color                                       // internal
+end Color;
+
+class Car                                         // internal
+  // OK: Car is internal, so Paint is visible in the module only, as Color is.
+  public method Paint(c: Color): int => 1;
+end Car;
+
+public class Garage
+  // ERROR: Repaint is visible to everyone, but Color is internal.
+  public method Repaint(c: Color): int => 2;
+end Garage;
 ```
 
 ---
@@ -13725,6 +13774,7 @@ This appendix consolidates the invariants the compiler enforces. It is a checkli
 - A nested type does not reference a type parameter of an enclosing type, which is not in scope in its declaration; it is one type whatever the enclosing type's instantiation ([§11.6](#sec-nested-types)).
 - `owned` — on an ordinary parameter as on an `out` parameter — and `scoped` never distinguish overloads; a pair differing only by one of them clashes at the second declaration ([§22.6](#sec-overloading), [§11.3](#sec-member-body)).
 - Variant generic parameters (`in`, `out`) appear only in the appropriate position.
+- A type parameter marked `out` appears only in output positions and one marked `in` only in input positions, composed through every type constructor around it. An extended interface is an output position, and a constraint on a method's own type parameter is an input position ([§12.9](#sec-variance)).
 - A variant assignment whose source has a value-type type argument is rejected; the type itself (e.g. `IEnumerable<int>`) is fully usable, only the variant conversion is forbidden; a variant conversion relates each pair of arguments by a reference conversion, its nullable lift, or the nullable view of a reference type, never its reverse ([§12.9](#sec-variance)). In a generic body, a variant conversion at a type argument formed over a type parameter is checked under the class-or-interface assumption and rejected at each instantiation substituting a value type there ([§3.6](#sec-derived-type-properties) rule 2).
 - A value that holds borrows reaches no borrow-erasing position — a position declared `Object` or an interface type, or at a bare type parameter the instantiation substitutes with one: a parameter, local, field, component, payload, slot, `ref`/`out` location or return slot. It is converted to `Object` or an interface only as the receiver of a member call ([§8.6](#sec-boxing), [§9.7](#sec-records-and-disposal); K2.3 + K2.4). At that position the box is subject to the same borrow-lifetime constraints as the unboxed value. Move-only inline arrays (owning forms) cannot be boxed.
 - An inline array's element type is never a move-only value type: `[N]C` or `[N]C?` over an owning choice `C` is a compile error, at the instantiation site for an element type that is a type parameter ([§15.1](#sec-inline-arrays), [§15.3](#sec-move-only-value-types)).
@@ -13762,8 +13812,8 @@ This appendix consolidates the invariants the compiler enforces. It is a checkli
 ### C.2 Visibility
 
 - Every class member declares its visibility explicitly, except the member kinds user code can never invoke or name at a use site — currently `static constructor`, `destructor`, the `polymorphic` registry, and `invariant` members — which carry no visibility keyword ([§13.3](#sec-class-members)'s principle; [§22.16](#sec-class-invariants)).
-- Every type appearing in a member's signature — field type, parameter type, return type, property type, indexer parameter and result type, types named in `where` constraints — is at least as visible as the member. The rule applies at every visibility level except `private`, which is unconstrained.
-- A class's base class and implemented interfaces are at least as visible as the class.
+- Every type appearing in a member's signature — field type, parameter type, return type, property type, indexer parameter and result type, types named in `where` constraints — is at least as visible as the member. The comparison is of effective visibility, capped on both sides by the enclosing types ([§13.7](#sec-visibility-and-inheritance)); a member whose effective visibility is `private` is unconstrained.
+- A class's base class and implemented interfaces are at least as visible as the class, by the same comparison.
 - Top-level types are `public` or `internal` only.
 - An explicit accessor visibility is no less restrictive than the property's overall visibility.
 - An override declares the same visibility as the base member.

@@ -23,7 +23,7 @@ module Conf;
 // Statement arm body "as a single statement whose terminating `;` ends the
 // arm body". So the direct spelling is admitted.
 
-choice Ev
+public choice Ev
   A, B;
 end Ev;
 

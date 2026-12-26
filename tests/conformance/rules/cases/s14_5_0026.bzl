@@ -15,7 +15,7 @@ public class Util
   end Wrap2;
 end Util;
 
-record Box<T>(V: T);
+public record Box<T>(V: T);
 
 public class Program
 

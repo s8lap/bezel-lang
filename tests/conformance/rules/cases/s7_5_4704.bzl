@@ -2,7 +2,7 @@
 //! doc: spec
 //! section: 7.5
 //! title: ?.Sum() through the list and enumerable interfaces performs the sum and is int?
-//! rule: The result type is always nullable:
+//! rule: The result type is always nullable
 //! cites: 5
 //! expect: run
 //! output: 24

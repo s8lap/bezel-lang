@@ -1,6 +1,6 @@
 # Bezel: Revision Changelog
 
-**Companion to the Bezel Language Specification, v0.377 — December 2026**
+**Companion to the Bezel Language Specification, v0.378 — December 2026**
 
 This document is the single narrative history of the normative Bezel documents — the language specification, the standard library specification, and the design rationale. One entry per revision, oldest first. Entries are normative for migration (each records what a revision made newly rejected, newly defined, newly warned, or doc-only) but are not part of the language definition: the current rule on any point is always the latest text of the specification itself, never an old entry here.
 
@@ -17244,5 +17244,36 @@ Guide pins stay at v0.359: a caveat line is not an idiom change (spec-change pro
   Compiler tests that hold the old reading, to change with the implementation: for #11330, three files (`async_disposable_conformance_7569`, `linq_inherited_where_abstract_witness_8259` and `virtual_current_generic_ancestor_10076`); for #11133, eleven files that write `method Current()`; for #10934, `generic_iface_recursive_property_5343` and `generic_interface_widened_nullable_record_10812`; for #10922, `frozenarray_upcast_8257`, `frozen_array_element_type_restriction_9238`, `atomic_647` and `array_function_element_slot_ownership_9104`.
 
   Rule corpus: 41 new cases: `s11_2_9840`–`9855`, `s12_2_0007`–`0012`, `s12_7_0078`–`0083`, `s19_3_9964`, `s30_10_0026`–`0031`, `s30_14_9966`, `s31_2_1_9503`, `s31_2_3_3603`, `l4_19_0010`, `l4_19_0011` and `l6_4_0004`. One case changes its verdict: `s12_5_8902` now rejects an abstract class that lists `IList<int>` and leaves its members out. Nine keep their verdict and change their text: `s12_5_8901` and `s14_2_9963` declare the interface member `abstract`, and `s7_7_9990`, `s7_10_9990`, `s12_9_9990`, `s14_1_9990`, `s14_1_9991`, `s29_1_9940` and `s29_1_9941` declare `Current` as a property. Requoted: `s31_2_1_0013`. The coverage matrix is regenerated.
+
+  Doc-example corpus: not regenerated (#1380).
+
+### v0.378 changelog (v0.377 → v0.378)
+
+**Four rulings on null-conditional calls, records, visibility and variance (2026-12-26).** Each settles a case that the text left open or answered in two ways.
+
+- **§7.5: a `?.` chain that ends in a procedure call has the type `()` (ruling; [#11380](https://github.com/s8lap/bezel-lang/issues/11380)).** `user?.Log("Accessed");` draws no warning for a discarded result. The section now says how the type of a chain is found: `T` gives `T?`, a nullable type stays as it is, and `()` stays `()`. §7.6 already said so of `f?(args)`. Declined: the type `()?`, because the warning would then fall on every such statement, `x?.Dispose();` included.
+- **§9.2: the generated `ToString` prints no explicit field (ruling; [#11381](https://github.com/s8lap/bezel-lang/issues/11381)).** `equality skip` takes a member out of equality and adds it to nothing. A skipped auto-property and a skipped positional field are still printed. Declined: printing a skipped explicit field.
+- **§13.7: the visibility of a signature is compared as it takes effect (ruling; [#11382](https://github.com/s8lap/bezel-lang/issues/11382)).** A member is never more visible than the type that declares it, and a nested type is never more visible than the type around it (§11.6). So a `public` member of an `internal` class may use an `internal` type. A `public` member of a `public` class may not, as before. The same comparison applies to the base class and the interfaces of a class. The section now names constructors, operators and the positional fields of a record, whose parameter and field types the rule always covered, and says that the types in a `where` clause are covered. Declined: comparing the declared keywords.
+- **§12.9: extended interfaces and method constraints take part in the variance check (ruling; [#11383](https://github.com/s8lap/bezel-lang/issues/11383)).** An interface that a declaration extends is an output position, and its arguments compose with the variance of the base's parameters: `interface IOut<out T>: IHold<T>` over an unmarked `IHold<T>` is a compile error. A constraint on a method's own type parameter is an input position, so `method Take<U>(x: U): int where U: T` is a compile error for an `out T`. Both forms let a call pass an `Animal` to code that has a `Dog`. The sentence that an extended interface does not alter the positions of T is gone. Declined: admitting the declaration and dropping the base after a variance conversion.
+
+**Classification.** Kernel: no contact. Body-locality: all four rulings are local, because they read declarations and the expression itself. The ruling on §12.9 closes a hole in type safety.
+
+**Interface deltas (Appendix E).** None.
+
+**Documents touched.** Spec §7.5, §7.6, §9.2, §12.9, §13.7, Appendix C.1 and C.2. Rationale §6.4, §7.5, §8.6 (new) and §10.4.3. The code-generation reference (visibility, generics). Four rows in the decline index. The pins of the standard library, the rationale and the code-generation reference (v0.378).
+
+**Migration.**
+
+  Newly rejected: an interface with an `out` or `in` parameter that passes it to an unmarked parameter of an interface it extends (remove the marker, or mark the parameter of the extended interface); and an `out` parameter in the constraint of a method's type parameter (remove the marker, or take the argument at the interface's own type). Every interface of the standard library passes.
+
+  Rejected by the spec before and after, and accepted by the compiler: a `public` member of a `public` class that names an `internal` type. The usual shape is a `record` or a `class` without a visibility keyword beside a `public class Program`. Write `public` on the type.
+
+  Changed at run time: a record's generated `ToString` no longer prints a skipped explicit field.
+
+  Implementation: the compiler on `main` already follows #11380, #11381 and #11383. It follows #11382 in part, and three points are open there. It does not report an `internal` type at a member that is visible to everyone, or in the parameters of a constructor or an operator, or in the positional fields of a record. It reads the declared visibility of a nested type, not the effective one. It leaves out the types of a method's `where` clause. The prerelease `r48-25714df8` is older than these fixes and has all four old behaviors.
+
+  Compiler tests that hold the old reading of §13.7, to change with the implementation: `nested_local_head_variance_6369` (a `public` interface over a `public` type nested in an `internal` class), `math_ref_constrained_typeparam_6295` (an `internal` interface in the constraint of a `public` method), and 16 lit tests that declare a type without `public` beside a `public class Program`. More gtest programs have that last shape.
+
+  Rule corpus: 30 new cases: `s7_5_7801`–`7804`, `s7_6_7801`, `s9_2_7801`, `s12_9_7801`–`7811` and `s13_7_7801`–`7813`. 42 programs broke §13.7 beside the rule they test. Their type is now `public`, and their expectations are unchanged: `l2_2_5301`, `s10_2_0002`, `s10_2_0003`, `s14_5_0026`, `s14_5_4825`, `s19_2_9911`, `s19_7_0005`, `s19_7_0006`, `s22_12_0004`, `s22_12_0006`, `s26_5_0044`, `s27_3_2003`, `s27_3_2004`, `s27_3_2017`, `s28_14_9987`, `s28_1_0004`, `s28_2_0002`, `s28_3_10_9903`, `s28_6_0060`, `s28_6_0061`, `s28_6_0062`, `s28_6_0063`, `s28_6_0065`, `s28_6_0067`, `s28_6_0069`, `s28_9_8008`, `s29_11_9940`, `s29_11_9941`, `s29_11_9944`, `s29_11_9946`, `s29_11_9947`, `s30_1_0012`, `s30_1_0015`, `s3_2_8904`, `s3_2_8905`, `s7_5_7640`, `s9_7_6436`, `s9_7_6901`, `s9_7_6902`, `s9_7_6903`, `s9_7_6905`, `s9_7_6906`. Requoted: `s7_5_4704`, `s7_5_7053`, `s7_5_9942` and `s13_7_6301`. The coverage matrix is regenerated.
 
   Doc-example corpus: not regenerated (#1380).

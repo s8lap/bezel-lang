@@ -9,7 +9,7 @@
 //! expect: accept
 module Conf;
 
-enum Level
+public enum Level
   Low, Medium, High;
 end Level;
 

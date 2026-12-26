@@ -8,7 +8,7 @@
 //! notes: Harvested from the F2 #3302 review (r43-c85-f2-3302 quiet_yield_through_indexer). The silent-roots table's fourth row (a chosen silence): `seen[i]` reaches the frame-owned `seen` only through an indexer, whose slots borrow the parameter's elements.
 module Conf;
 
-class Probe
+public class Probe
   public readonly property Id: int;
 
   public constructor(id: int)

@@ -18,7 +18,7 @@
 module Conf;
 // trace: D.Mk overrides B.Mk and returns [Name, null] with Name = "d{k}". Use(d) dispatches virtually to D.Mk, so v is a copy whose slot 0 is "d{k}" and returns its length; d.Name.Length adds the same length again. Over k = 0..199 the string "d{k}" has length 2 for k < 10, 3 for 10 <= k < 100 and 4 for 100 <= k < 200, so the sum of lengths is 10*2 + 90*3 + 100*4 = 690. Each iteration adds this length twice (two reads of the same string), so n = 2 * 690 = 1380.
 
-class B
+public class B
   public virtual method Mk(): [2]string?
     return [$"b", null];
   end Mk;

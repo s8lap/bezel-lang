@@ -22,7 +22,7 @@ module Conf;
 // parenthesis, so the bare spelling is not that construct and is rejected —
 // and the arm body's shape changes nothing about that.
 
-choice Ev
+public choice Ev
   A, B;
 end Ev;
 

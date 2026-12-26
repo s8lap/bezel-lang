@@ -1,6 +1,6 @@
 # Bezel for Code Generation
 
-*Validated against v0.377. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
+*Validated against v0.378. Companion to the Bezel Language Specification — a writing reference, not a normative document.*
 
 A dense reference for writing correct Bezel without reading the spec. It covers the syntax surface, the ownership rules, the standard-library name index, the idioms that work, and the shapes that look right and are rejected.
 
@@ -12,7 +12,7 @@ A dense reference for writing correct Bezel without reading the spec. It covers 
 
 **What this is.** Everything needed to emit compiling Bezel: the whole statement and expression grammar, the ownership discipline the compiler enforces, and an index of every standard-library name you are allowed to spell.
 
-**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.377 and `Bezel_Standard_Library.md` v0.377 so any claim here can be re-checked at its source.
+**What this is not.** Normative. Where this document and `Bezel_Language_Spec.md` disagree, the spec wins and this document has a defect. Citations (`§17.2`, `stdlib §4.5`) are to spec v0.378 and `Bezel_Standard_Library.md` v0.378 so any claim here can be re-checked at its source.
 
 **The one rule that matters most.** If a type or member does not appear in section 5 of this document, look it up in `Bezel_Standard_Library.md` — and if it is not there, it does not exist. Never guess an API. Inventing a plausible standard-library name is the single most common failure mode when writing Bezel: `MemoryStream`, `File.Open(path)`, `List<T>`, `string.Format`, `.ToList()`, `Task.Run`, `Option<T>`, `x.Dispose()` on a borrow — all plausible, all absent. Bezel's library is small and deliberately shaped; the shape is not .NET's.
 
@@ -180,7 +180,7 @@ One condition per clause. `result` names the return value inside `ensures`; `old
 
 Parameters (A.4): `ParamModifiers? name: Type (:= default)? (when true|when false)?`, with `ParamModifiers ∈ ref | out | out owned | owned | scoped`. `owned` precedes the identifier: ✗ `x: owned T` ✓ `owned x: T`. A parameter may not be named `_` (§22.5).
 
-**Generics:** `<Variance? Ident, …>` with `Variance ∈ in | out` (interfaces only); `where T: Constraint, …` with `Constraint ∈ class | value | notnull | sendable | hashable | new() | Type` (§14.2). A method's `where` goes after its return type and before any `requires`/`ensures`, in an interface member too (`method Largest<T>(xs: Array<T>): T where T: IComparable<T>;`). An override or interface implementation inherits the member's constraints: omit its `where`, or restate an equivalent set; anything else is rejected, and so is one method implementing or overriding two declarations whose sets differ (§14.2). An override or interface implementation declares the same number of type parameters of its own, matched by position, so names may differ (`Show<U>(x: U)` implements `Show<T>(x: T)`; §11.2, §12.1). Type arguments are never inferred for a class, record, interface, or choice — only call-site inference for generic methods exists (§14.5). Generic choice construction writes its arguments: `Result<int, string>.Ok(v)` (§35.3).
+**Generics:** `<Variance? Ident, …>` with `Variance ∈ in | out` (interfaces only; a `T` marked `out` may be passed only to an `out` parameter of an interface that yours extends, one marked `in` only to an `in` parameter, and an `out T` may not stand in a method's `where U: T`, §12.9); `where T: Constraint, …` with `Constraint ∈ class | value | notnull | sendable | hashable | new() | Type` (§14.2). A method's `where` goes after its return type and before any `requires`/`ensures`, in an interface member too (`method Largest<T>(xs: Array<T>): T where T: IComparable<T>;`). An override or interface implementation inherits the member's constraints: omit its `where`, or restate an equivalent set; anything else is rejected, and so is one method implementing or overriding two declarations whose sets differ (§14.2). An override or interface implementation declares the same number of type parameters of its own, matched by position, so names may differ (`Show<U>(x: U)` implements `Show<T>(x: T)`; §11.2, §12.1). Type arguments are never inferred for a class, record, interface, or choice — only call-site inference for generic methods exists (§14.5). Generic choice construction writes its arguments: `Result<int, string>.Ok(v)` (§35.3).
 
 What a use of `T` in a generic body demands, and where its absence is rejected:
 
@@ -204,7 +204,7 @@ What a use of `T` in a generic body demands, and where its absence is rejected:
 | a copy of a `T`-typed value out of a borrowed binding — the result of `x as T`, a `case` or typed-pattern binding, a capture, a `ref` referent — in a generic body | an owned operand instead: the parameter or local itself (`_f := v;` moves at a move-only `T`) | your type or method at every move-only instantiation (the §7.10 copy demand, read whatever the constraints admit) | §7.10 |
 | `OwningBuffer<T>`, `Span<T>` or `ReadOnlySpan<T>` named at your own `T` | nothing at the declaration; write the body against the members both presentations share | the instantiation at a value `T` for a class-only use (`move buf[i]`, `set(owned)`, a reliance on `IEnumerable<T?>`), and at a non-defaultable value `T` for `new OwningBuffer<T>(n)`; the presentation is read per instantiation | §14.2, stdlib §4.14 |
 
-**Visibility:** `public | internal | protected | private`. Top-level types default to `internal`; class members must state one, with exactly four exceptions (static constructor, destructor, `polymorphic`, `invariant`). No combined forms: ✗ `protected internal` (§13.2, §13.3, §13.5).
+**Visibility:** `public | internal | protected | private`. Top-level types default to `internal`; class members must state one, with exactly four exceptions (static constructor, destructor, `polymorphic`, `invariant`). No combined forms: ✗ `protected internal` (§13.2, §13.3, §13.5). Whoever can see a member must be able to see every type in its signature: a `public` member of a `public` class, a constructor included, takes and returns `public` types only, so write `public record Point(X: int, Y: int);` where a `public class Program` has a method `Area(p: Point)`. A `public` member of an `internal` class may use `internal` types (§13.7).
 
 ### 3.4 Statements, with their exact terminators
 
@@ -704,7 +704,7 @@ Section 7 lists each with its remedy. In frequency order they are: the must-use 
 
 ## 5. The standard-library index
 
-Everything below is transcribed from `Bezel_Standard_Library.md` v0.377 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
+Everything below is transcribed from `Bezel_Standard_Library.md` v0.378 with its markers intact. A signature with its markers stripped is worse than no signature: `owned`, `pure`, `ref`, `out`, `scoped`, nullability and constraints are load-bearing. If a name is not here, look it up in the stdlib document; if it is not there either, it does not exist.
 
 ### 5.0 Modules and imports
 

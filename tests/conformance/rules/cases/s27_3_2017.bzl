@@ -11,7 +11,7 @@
 //!   6
 module Conf;
 
-class Box<T>
+public class Box<T>
   private _v: int;
 
   public constructor(v: int)

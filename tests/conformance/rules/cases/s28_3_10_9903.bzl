@@ -20,7 +20,7 @@ module Conf;
 
 import System;
 
-class Pt
+public class Pt
   public v: int;
 
   public constructor(v: int)

@@ -2,7 +2,10 @@
 //! doc: spec
 //! section: 13.7
 //! title: a public member of a protected nested class may not name an internal type
-//! rule: Every type appearing in a member's signature must be at least as visible as the member. ... The rule applies at every visibility level — a `public` member's signature types must be `public` (or more permissive); an `internal` member's signature types must be `internal` (or more); a `protected` member's must be at least `protected`; a `private` member is unconstrained (since `private` is the most restrictive level).
+//! rule: Every type appearing in a member's signature must be at least as visible as the
+//!   member. ... A member that is visible to derived classes in any module, such as a `public`
+//!   member of a `protected` class nested in a `public` class, may use a `protected` type that
+//!   those classes can see, but not an `internal` one.
 //! cites: 13.7, 13.1, 11.6
 //! expect: reject
 //! diagnostic: is less visible than

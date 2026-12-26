@@ -15,7 +15,7 @@ public class Widget
   end constructor;
 end Widget;
 
-record Wrap(W: Widget);
+public record Wrap(W: Widget);
 
 public class Program
   public async method HandleAsync(w: Wrap): Task

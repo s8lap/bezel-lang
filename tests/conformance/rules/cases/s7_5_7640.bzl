@@ -9,7 +9,7 @@
 //!   30
 module Conf;
 import System;
-record Pt(X: int, Y: int);
+public record Pt(X: int, Y: int);
 public class Helper
   public method Mk(): Pt
     return new Pt(3, 4);

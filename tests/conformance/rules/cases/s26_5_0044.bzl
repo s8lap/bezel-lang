@@ -11,7 +11,7 @@
 //!   -1
 module Conf;
 
-class Box
+public class Box
   public method Contains(x: int): bool => true;
 end Box;
 

@@ -13,7 +13,7 @@
 //! output: disposed
 module Conf;
 
-class D
+public class D
   public constructor() end constructor;
   destructor Console.WriteLine("disposed"); end destructor;
 end D;
