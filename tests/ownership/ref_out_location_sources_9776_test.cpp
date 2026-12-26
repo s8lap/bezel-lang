@@ -94,3 +94,39 @@ BEZEL_TEST(ref_out_location_sources_9776,
     Console.WriteLine($"{h.V is null} {h.Tok is null}");)"));
     BEZEL_EXPECT_EQ(r.stdoutText, "True True\n");
 }
+
+// A callee that throws leaves the location as it was. A call inside a larger
+// expression stores before the next statement reads.
+BEZEL_TEST(ref_out_location_sources_9776,
+           location_after_a_throw_or_in_a_nested_call_spec_39_1) {
+    const std::string members =
+        "static method Thr(out r: C?, x: C) if x.N > 0 then "
+        "throw new Exception(\"e\"); end; r := x; end Thr;\n"
+        "  static method Try(out r: C?, x: C): bool r := x; return true; end Try;\n"
+        "  static method FromW(out r: C?, w: W) r := w.V; end FromW;";
+    const std::string caught =
+        " try Thr(out c, ab); catch e: Exception => Console.WriteLine(1); end; ";
+    const std::string after = " bx := new C(); Console.WriteLine(c!.N);";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"the callee throws",
+              program(members, "var bx := new C(); var c: C? := bx;" + caught + after)},
+             {"the callee throws, then stored",
+              program(members, "var k: C? := null; do using var bx := new C(); "
+                               "var c: C? := bx;" + caught + "k := c; end;")},
+             {"operand of `and`",
+              program(members, "var bx := new C(); var b := Try(out var c, bx) and "
+                               "true;" + after)},
+             {"interpolation hole",
+              program(members, "var bx := new C(); var c: C? := null; "
+                               "Console.WriteLine($\"{Try(out c, bx)}\");" + after)},
+             {"loop condition",
+              program(members, "var bx := new C(); var c: C? := null; var i := 0; "
+                               "while Try(out c, bx) and i < 1 do i := i + 1; end;" +
+                                   after)},
+             {"through a record argument",
+              program(members, "var bx := new C(); var w := new W(bx); "
+                               "FromW(out var c, w);" + after)}},
+            "`bx`"),
+        std::string());
+}

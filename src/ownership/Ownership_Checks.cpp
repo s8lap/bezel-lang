@@ -23721,6 +23721,21 @@ void MethodOwnership::recordBorrowUseIdent(const ast::IdentifierExpr& id,
     }
 }
 
+void MethodOwnership::recordBorrowUseStatementExpr(const ast::Expr& e) {
+    const ast::Expr* top = &e;
+    while (true) {
+        if (const auto* bang = dynamic_cast<const ast::PostfixBangExpr*>(top))
+            top = bang->operand.get();
+        else if (const auto* unary = dynamic_cast<const ast::UnaryExpr*>(top))
+            top = unary->operand.get();
+        else
+            break;
+    }
+    borrowUseStatementCall_ = dynamic_cast<const ast::CallExpr*>(top);
+    recordBorrowUseExpr(e);
+    borrowUseStatementCall_ = nullptr;
+}
+
 void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
                                           std::uint32_t attributeOffset) {
     // A self-contained recursive read-collector for the freeze liveness pre-scan.
@@ -23782,8 +23797,14 @@ void MethodOwnership::recordBorrowUseExpr(const ast::Expr& e,
     }
     if (auto* ce = dynamic_cast<const ast::CallExpr*>(&e)) {
         if (ce->callee) recordBorrowUseExpr(*ce->callee, attributeOffset);
-        for (const auto& a : ce->args)
-            if (a.value) recordBorrowUseExpr(*a.value, attributeOffset);
+        for (const auto& a : ce->args) {
+            const auto* id = dynamic_cast<const ast::IdentifierExpr*>(a.value.get());
+            if (id && (a.modifier == "out" || a.modifier == "out var"))
+                noteLoopScanOffset(attributeOffset ? attributeOffset
+                                                   : id->span.begin.offset);
+            else if (a.value)
+                recordBorrowUseExpr(*a.value, attributeOffset);
+        }
         collectRefOutLocationSources(*ce);
         return;
     }
@@ -23978,7 +23999,7 @@ void MethodOwnership::collectBorrowUses(
 
 void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
-        if (as->value) recordBorrowUseExpr(*as->value);
+        if (as->value) recordBorrowUseStatementExpr(*as->value);
         // fix #5847 (§9.7, v0.334): the indexer-set sink
         // (`spans[0] := buf.AsSpan();`) contributes to its collection local's
         // one source set. Runs BEFORE the plain-rebind arm below so the
@@ -24025,7 +24046,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // uses it to tell a back edge's fresh binding from the one the
         // question is about. // per §28.3.9
         noteLoopDecl(ld);
-        if (ld->initializer) recordBorrowUseExpr(*ld->initializer);
+        if (ld->initializer) recordBorrowUseStatementExpr(*ld->initializer);
         // §28.3 (v0.186, #1726): record the carried source of a borrow-bearing-
         // record / span local so the consume-site freeze can see it as a live
         // local borrow of that source.
@@ -24064,13 +24085,15 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // binding declared inside a loop body is a per-iteration binding too.
         // // per §28.3.9
         noteLoopDecl(lcd);
-        if (lcd->value) recordBorrowUseExpr(*lcd->value);
+        if (lcd->value) recordBorrowUseStatementExpr(*lcd->value);
         collectRecordBorrowSource(*lcd);
         collectBareTypeParamCallBorrowSource(*lcd);
         return;
     }
     if (auto* es = dynamic_cast<const ast::ExpressionStmt*>(&s)) {
-        if (es->expr) recordBorrowUseExpr(*es->expr);
+        borrowUseExprStmtCall_ =
+            dynamic_cast<const ast::CallExpr*>(es->expr.get());
+        if (es->expr) recordBorrowUseStatementExpr(*es->expr);
         // fix #5847 (§9.7, v0.334): the storing-CALL sink
         // (`spans.Add(buf.AsSpan());`) contributes to its collection local's
         // one source set.
@@ -24078,7 +24101,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(&s)) {
-        if (rs->value) recordBorrowUseExpr(*rs->value);
+        if (rs->value) recordBorrowUseStatementExpr(*rs->value);
         return;
     }
     // issue #9078 (§28.3.9, v0.359): this walk had NO arm for the yield
@@ -24103,7 +24126,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         return;
     }
     if (auto* ds = dynamic_cast<const ast::DiscardStmt*>(&s)) {
-        if (ds->value) recordBorrowUseExpr(*ds->value);
+        if (ds->value) recordBorrowUseStatementExpr(*ds->value);
         return;
     }
     if (auto* ifs = dynamic_cast<const ast::IfStmt*>(&s)) {
@@ -24111,8 +24134,9 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         // inside one might not execute, so it must not retire an old source on
         // the not-taken paths. Raise the depth so the AssignmentStmt case skips
         // the precise window retirement (leaving the sound over-rejection).
+        if (ifs->ifBranch.condition)
+            recordBorrowUseStatementExpr(*ifs->ifBranch.condition);
         ++borrowUseCondDepth_;
-        if (ifs->ifBranch.condition) recordBorrowUseExpr(*ifs->ifBranch.condition);
         collectBorrowUses(ifs->ifBranch.body);
         for (const auto& el : ifs->elifBranches) {
             if (el.condition) recordBorrowUseExpr(*el.condition);
@@ -24125,7 +24149,7 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
     if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&s)) {
         ++borrowUseCondDepth_;  // per §28.3 (#1741): loop body is conditional
         openLoopScan();
-        if (ws->condition) recordBorrowUseExpr(*ws->condition);
+        if (ws->condition) recordBorrowUseStatementExpr(*ws->condition);
         collectBorrowUses(ws->body);
         closeLoopScan();
         --borrowUseCondDepth_;
@@ -24858,16 +24882,79 @@ sema::LocalSymbol* MethodOwnership::borrowingRefOutLocal(
 }
 
 void MethodOwnership::collectRefOutLocationSources(const ast::CallExpr& call) {
+    // An `out` argument ends the borrow that the local held, where the call is
+    // sure to run (§39.2). The call that throws leaves it, so only outside a `try`.
+    const bool runs = &call == borrowUseStatementCall_;
     for (const ast::CallArgument& arg : call.args) {
+        if (const auto* id =
+                dynamic_cast<const ast::IdentifierExpr*>(arg.value.get());
+            id && runs && (arg.modifier == "out" || arg.modifier == "out var"))
+            noteBorrowRebind(*id, call);
         std::vector<const ast::Expr*> lent;
         const sema::LocalSymbol* local = borrowingRefOutLocal(call, arg, lent);
+        if (!local) continue;
+        // `lendToRefOutLocations` follows a class recipient of a statement's call.
+        if (isBorrowableType(local->declType) && &call == borrowUseExprStmtCall_)
+            continue;
+        if (runs && borrowUseCondDepth_ == 0 && arg.modifier != "ref")
+            for (RecordBorrowSource& held : recordBorrowLocalSource_[local])
+                if (held.until == UINT32_MAX) held.until = call.span.end.offset;
         std::vector<const sema::Symbol*> sources;
         for (const ast::Expr* value : lent)
-            if (local && !argHoldsNoBorrow(*value))
+            if (!argHoldsNoBorrow(*value))
                 collectRecordBorrowRoots(*value, local, sources);
         for (const sema::Symbol* source : sources)
             recordBorrowLocalSource_[local].push_back(
                 {source, call.span.end.offset, UINT32_MAX});
+    }
+}
+
+void MethodOwnership::noteOverwrittenSources(sema::Symbol& local,
+                                             const LocalOwnership& held,
+                                             const ast::Expr& by) {
+    auto& old = overwrittenSources_[&local];
+    const auto note = [&](sema::Symbol* source) {
+        const std::pair entry{source, by.span.begin.offset};
+        if (source && std::find(old.begin(), old.end(), entry) == old.end())
+            old.push_back(entry);
+    };
+    if (held.source) note(held.source->sym);
+    for (sema::Symbol* source : held.otherSources) note(source);
+}
+
+void MethodOwnership::addOverwrittenSources(BlockState& state,
+                                            const ast::TryStmt& stmt) const {
+    // Nothing before `at` in the body can throw when it only copies names.
+    const auto plain = [](const ast::Stmt& s) {
+        const ast::Expr* value = nullptr;
+        if (const auto* decl = dynamic_cast<const ast::LocalDecl*>(&s))
+            value = decl->initializer.get();
+        else if (const auto* constant =
+                     dynamic_cast<const ast::LocalConstDecl*>(&s))
+            value = constant->value.get();
+        else if (const auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s);
+                 as && as->op == ":=" &&
+                 dynamic_cast<const ast::IdentifierExpr*>(as->target.get()))
+            value = as->value.get();
+        return value &&
+               (dynamic_cast<const ast::IdentifierExpr*>(value) ||
+                dynamic_cast<const ast::NullLiteralExpr*>(value) ||
+                dynamic_cast<const ast::IntLiteralExpr*>(value));
+    };
+    std::size_t quiet = 0;
+    while (quiet < stmt.body.size() && stmt.body[quiet] && plain(*stmt.body[quiet]))
+        ++quiet;
+    if (quiet == stmt.body.size()) return;
+    const std::uint32_t from = stmt.body[quiet]->span.begin.offset;
+    std::uint32_t to = stmt.span.end.offset;
+    if (!stmt.catches.empty() && stmt.catches.front().body)
+        to = stmt.catches.front().body->span.begin.offset;
+    for (const auto& [local, sources] : overwrittenSources_) {
+        const auto held = state.find(local);
+        if (held == state.end() || held->second.isOwnedState()) continue;
+        for (const auto& [source, at] : sources)
+            if (at >= from && at < to && source != local)
+                held->second.addSource(source);
     }
 }
 
@@ -24880,6 +24967,7 @@ void MethodOwnership::lendToRefOutLocations(const ast::CallExpr& call) {
             states_.try_emplace(local, LocalOwnership{OwnershipState::Borrowed})
                 .first->second;
         if (held.isOwnedState()) continue;
+        if (arg.modifier != "ref") noteOverwrittenSources(*local, held, call);
         BorrowSources sources;
         const auto add = [&](sema::Symbol* source) {
             if (!source || source == local) return;
@@ -24891,8 +24979,22 @@ void MethodOwnership::lendToRefOutLocations(const ast::CallExpr& call) {
             for (sema::Symbol* source : held.otherSources) add(source);
         }
         for (const ast::Expr* value : lent)
+        {
             for (sema::Symbol* source : borrowSourcesForExpr(*value).all)
                 add(source);
+            if (isBorrowableType(ctx_.exprType(*value)) || argHoldsNoBorrow(*value))
+                continue;
+            std::vector<const sema::Symbol*> carried;
+            collectRecordBorrowRoots(*value, local, carried);
+            for (const sema::Symbol* source : carried) {
+                add(const_cast<sema::Symbol*>(source));
+                anyCarriedSourceLiveAt(source, call.span.end.offset,
+                                       [&](sema::Symbol* held) {
+                                           add(held);
+                                           return false;
+                                       });
+            }
+        }
         setBorrowSources(held, sources, local);
     }
 }
@@ -25033,16 +25135,21 @@ void MethodOwnership::noteParameterStore(const ast::IdentifierExpr& target,
 void MethodOwnership::noteBorrowRebind(const ast::AssignmentStmt& as) {
     const auto* target =
         dynamic_cast<const ast::IdentifierExpr*>(as.target.get());
-    const sema::Symbol* sym = target ? ctx_.exprSymbol(*target) : nullptr;
-    if (!sym || as.op != ":=" || !as.value) return;
+    if (!target || as.op != ":=" || !as.value) return;
+    noteBorrowRebind(*target, *as.value);
+}
+
+void MethodOwnership::noteBorrowRebind(const ast::IdentifierExpr& target,
+                                       const ast::Expr& value) {
+    const sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (!sym) return;
     // A value that reads the local can carry its borrow on (`b := b.Next();`).
     std::vector<const ast::IdentifierExpr*> reads;
-    collectIdentifiersIn(*as.value, reads);
+    collectIdentifiersIn(value, reads);
     for (const ast::IdentifierExpr* id : reads)
-        if (ctx_.exprSymbol(*id) == sym) return;
-    const std::uint32_t begin = target->span.begin.offset;
-    const std::uint32_t end =
-        std::max(begin, as.value->span.end.offset);
+        if (id != &target && ctx_.exprSymbol(*id) == sym) return;
+    const std::uint32_t begin = target.span.begin.offset;
+    const std::uint32_t end = std::max(begin, value.span.end.offset);
     if (const auto it = borrowUseOffsets_.find(sym);
         it != borrowUseOffsets_.end())
         for (const std::uint32_t off : it->second)
@@ -25183,8 +25290,13 @@ bool MethodOwnership::borrowHolderUsedAfterInWindow(
         // holder is the base of a primitive-typed field projection (a value
         // with no borrow in it), none sits inside a lambda, and the scan met
         // no node it does not walk. Anything less keeps the sound closure.
-        if (declaredInLoopBody(holder, lr) && !lr.opaque &&
-            !borrowWideUse_.count(holder))
+        //
+        // A built-in class is also let through: a collection that takes it keeps
+        // the borrow of what it was read from (`storedSources`, §41.1). #11398
+        const auto* local = dynamic_cast<const sema::LocalSymbol*>(holder);
+        if (declaredInLoopBody(holder, lr) &&
+            ((!lr.opaque && !borrowWideUse_.count(holder)) ||
+             (local && common::isBorrowBearingBuiltinClassRef(local->declType))))
             continue;
         for (std::uint32_t off : it->second)
             if (within(lr, off) && inWindow(off) &&
@@ -39540,6 +39652,12 @@ void MethodOwnership::scopedCaptureWalkExpr(
             for (const auto& bs : arm.stmts)
                 if (bs) scopedCaptureWalkStmt(*bs, out);
         }
+        return;
+    }
+    if (auto* atom = dynamic_cast<const ast::BindExpr*>(&e)) {
+        for (const auto& clause : atom->clauses)
+            if (clause) scopedCaptureWalkStmt(*clause, out);
+        if (atom->body) scopedCaptureWalkExpr(*atom->body, out);
         return;
     }
     // Literals / typeof / nameof / default / unit: no identifiers.

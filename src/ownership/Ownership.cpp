@@ -3390,11 +3390,12 @@ FlowState MethodOwnership::runDataflow(
             // `finally`, whose uses `heldBorrowKillPrecedesFinally` guards,
             // and the statement completes normally only when its body did.
             const bool handlerEdge =
-                anyHeldBorrows_ && b->tryForDispatch &&
-                !b->tryForDispatch->catches.empty();
+                (anyHeldBorrows_ || !overwrittenSources_.empty()) &&
+                b->tryForDispatch && !b->tryForDispatch->catches.empty();
             if (handlerEdge) {
                 if (!dischargeEdge) peDischarged = peRaw;
                 clearHeldBorrowKillsInside(peDischarged, *b->tryForDispatch);
+                addOverwrittenSources(peDischarged, *b->tryForDispatch);
             }
             const BlockState& peBase =
                 (dischargeEdge || handlerEdge) ? peDischarged : peRaw;
@@ -13837,6 +13838,7 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
                                 ->becomesOwnedViaReassign = true;
                 }
             }
+            if (as.value) noteOverwrittenSources(*sym, st, *as.value);
             setBorrowSources(st, from, sym);
             // fix #4236: mirror the reset/set above for disposeAliasSource.
             st.disposeAliasSource =

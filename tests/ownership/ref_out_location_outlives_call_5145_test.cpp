@@ -273,7 +273,7 @@ public class Program
     d.Add("k", new Widget("d"));
     var f := lambda(x: Widget) => do t.Put(ref x, t); Console.WriteLine(x.Name()); end;
     f(t);
-    var g := lambda(x: Widget?) => do _ := d.TryGetValue("k", out x); Console.WriteLine(x!.Name()); end;
+    var g := lambda(x: Widget?) => do if d.TryGetValue("k", out x) then Console.WriteLine(x!.Name()); end; end;
     g(null);
     return 0;
   end Main;
@@ -290,7 +290,8 @@ BEZEL_TEST(ownership_ref_out_location_outlives_call_5145,
            parameter_of_a_lambda_that_escapes_is_refused_spec_39_1) {
     std::string admitted;
     for (const std::string& escape :
-         {"k := x;", "var y := x; k := y;", "var g := lambda() => do k := x; end; g();"}) {
+         {"k := x;", "var y := x; k := y;", "var g := lambda() => do k := x; end; g();",
+          "k := (var y := x; y);"}) {
         auto r = runAot(std::string(kPrelude5145) + R"BZL(
 public class Program
   public static method Main(): int

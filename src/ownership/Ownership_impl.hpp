@@ -4719,6 +4719,16 @@ private:
     void collectRefOutLocationSources(const ast::CallExpr& call);
     // For the locals of a class type, in the dataflow.
     void lendToRefOutLocations(const ast::CallExpr& call);
+    // §39.1: "on an exception exit an `out` recipient keeps its prior value", and
+    // so does a local whose assignment the exception precedes. The sources that a
+    // local gave up, with the offset of the expression that replaced them, go back
+    // to it on the way into a handler of a `try` whose body has that expression.
+    void noteOverwrittenSources(sema::Symbol& local, const LocalOwnership& held,
+                                const ast::Expr& by);
+    void addOverwrittenSources(BlockState& state, const ast::TryStmt& stmt) const;
+    std::unordered_map<sema::Symbol*,
+                       std::vector<std::pair<sema::Symbol*, std::uint32_t>>>
+        overwrittenSources_;
 
     // §28.11 "Storing a borrow" (hole closed #1884) — the indexer-set sibling of
     // checkCollectionBorrowStoreEscape. §28.11 lists "Add, Insert, indexer-set"
@@ -5111,6 +5121,8 @@ private:
     std::unordered_map<const sema::Symbol*, std::vector<RecordBorrowSource>>
         parameterStoreSources_;
     void noteBorrowRebind(const ast::AssignmentStmt& as);
+    void noteBorrowRebind(const ast::IdentifierExpr& target,
+                          const ast::Expr& value);
     // §28.3: collect the identifier-root source symbols the borrow-bearing
     // producer `e` carries (the initializer chain root, or every arg root of a
     // `new Rec(...)`) into `srcs`, excluding the local `self` itself (a
@@ -5731,6 +5743,12 @@ private:
     // (their real location is the enclosing `$"..."` node). // per §28.3
     void recordBorrowUseExpr(const ast::Expr& e,
                              std::uint32_t attributeOffset = 0);
+    // The same for an expression that its statement always evaluates. The call it
+    // makes last is `borrowUseStatementCall_`: its `out` arguments are assigned
+    // whenever the statement completes.
+    void recordBorrowUseStatementExpr(const ast::Expr& e);
+    const ast::CallExpr* borrowUseStatementCall_ = nullptr;
+    const ast::CallExpr* borrowUseExprStmtCall_ = nullptr;
     // Extend every loop currently on loopScanStack_ to include `off`. // per §28.3
     void noteLoopScanOffset(std::uint32_t off);
     // Start and finish the scan of one loop. // per §39.2
