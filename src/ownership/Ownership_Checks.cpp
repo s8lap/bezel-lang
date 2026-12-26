@@ -4754,7 +4754,8 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
             return;
         held = pld->initializer.get();
     } else if (auto bit = matchBindingScrutinee_.find(sym);
-               bit != matchBindingScrutinee_.end()) {
+               bit != matchBindingScrutinee_.end() &&
+               receiverSourcedReadRoot(*bit->second)) {
         held = bit->second;
     }
     if (!held) return;
@@ -13184,6 +13185,14 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                     methodReferenceCaptureId(rhs) &&
                     !methodReferenceReceiverIsValueShaped(rhs))
                     return sym;
+                // What is read out of the caught exception borrows it (K2.2).
+                if (isCatchBorrow(sym) &&
+                    isBorrowableOwnedSinkType(ctx_.exprType(rhs)))
+                    return sym;
+                // §19.3: a match binding borrows from what its scrutinee does.
+                if (const auto bound = matchBindingScrutinee_.find(sym);
+                    baseGate && bound != matchBindingScrutinee_.end())
+                    return borrowSourceForExpr(*bound->second);
                 // Multi-hop alias chain (#386 case 3): the re-borrow's root is
                 // not itself owned but is a tracked local that already carries
                 // a borrow source — it was bound from a re-borrow of an owned
@@ -14116,15 +14125,14 @@ void MethodOwnership::populateReturnAtomClauseBorrowSources(const ast::Expr& e) 
 void MethodOwnership::registerCaseArmBorrowSources(
     const std::vector<ast::CaseArm>& arms, const ast::Expr* scrutinee) {
     if (!scrutinee) return;
-    if (receiverSourcedReadRoot(*scrutinee))
-        for (const ast::CaseArm& arm : arms)
-            if (dynamic_cast<const ast::BindingPattern*>(arm.pattern.get()))
-                for (const auto& s : ctx_.symbols())
-                    if (auto* ls = dynamic_cast<sema::LocalSymbol*>(s.get());
-                        ls && ls->decl == arm.pattern.get()) {
-                        matchBindingScrutinee_[ls] = scrutinee;
-                        break;
-                    }
+    for (const ast::CaseArm& arm : arms)
+        if (dynamic_cast<const ast::BindingPattern*>(arm.pattern.get()))
+            for (const auto& s : ctx_.symbols())
+                if (auto* ls = dynamic_cast<sema::LocalSymbol*>(s.get());
+                    ls && ls->decl == arm.pattern.get()) {
+                    matchBindingScrutinee_[ls] = scrutinee;
+                    break;
+                }
     // §35.5: the binding's source is the SCRUTINEE's source. Resolve the
     // scrutinee to its root identifier symbol; the transitive DFS in
     // carriedEscapeBoundSourceLiveAt then resolves that symbol's OWN carried
