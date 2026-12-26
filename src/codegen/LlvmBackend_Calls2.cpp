@@ -14516,6 +14516,14 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 v = wrapEnumerableArg(
                     v, boxFormal, rt->funcParams[pi].modifier, a.value.get(),
                     closureOwnedWraps);
+                // A later argument that throws leaves this one with no owner, as
+                // at a direct call (#993).
+                if (rt->funcParams[pi].modifier == "owned" &&
+                    !disposeStack_.empty() && v->getType()->isPointerTy() &&
+                    isFreshAtOwnedFormal(a.value.get()))
+                    if (llvm::AllocaInst* temp = registerFreshOwnedClassArgTemp(
+                            a.value.get(), v, "owned", disposeStack_.back()))
+                        closureOwnedWraps.push_back(temp);
             }
             args.push_back(v);
             // fix #7025 (follow-up, §28.3 / §27.6, v0.343): a FRESH owned

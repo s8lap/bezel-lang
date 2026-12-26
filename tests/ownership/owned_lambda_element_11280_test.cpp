@@ -6,6 +6,7 @@
 // disposed at the end of the full expression.
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "support/refusal_table.hpp"
 #include "test_harness.hpp"
@@ -75,4 +76,40 @@ BEZEL_TEST(owned_lambda_element_11280,
         taker));
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string{"17\n"});
+}
+
+// §35.5: a `case` disposes the scrutinee it was given; §17.8: `!` does not change
+// who owns the value.
+BEZEL_TEST(owned_lambda_element_11280,
+           result_under_a_bang_or_a_case_is_disposed_once_spec_35_5) {
+    std::string wrong;
+    for (const std::string call : {"fs[0]()", "f()", "T.Mk()()"})
+        for (const std::string use :
+             {"var a := #!; n := n + a.N;",
+              "using var a := #!; n := n + a.N;",
+              "var a: R := new R(1); a := #!; n := n + a.N;",
+              "n := n + (case # of var q => q.N);",
+              "case # of var q => do n := n + q.N; end end case;",
+              "try var ys: OwningArray<R> := [#, new R(int.Parse(\"x\"))]; "
+              "n := n + ys.Count; catch Exception => do n := n + 6; end; end try;",
+              "try n := n + T.Two(#, int.Parse(\"x\")); "
+              "catch Exception => do n := n + 6; end; end try;",
+              "try n := n + two(#, int.Parse(\"x\")); "
+              "catch Exception => do n := n + 6; end; end try;"}) {
+            std::string body = use;
+            body.replace(body.find('#'), 1, call);
+            const auto r = bezel::test::runAotChecked(program(
+                "var n := 0; for var i in 0..<50 do "
+                "var fs: Array<() -> owned R> := [lambda() => new R(6)]; "
+                "var f: () -> owned R := lambda() => new R(6); "
+                "var two := lambda(owned r: R, k: int): int => r.N; " + body +
+                    " end; Console.WriteLine(n);",
+                "public class T public static method Mk(): () -> owned R => "
+                "lambda() => new R(6); public static method Two(owned r: R, "
+                "k: int): int return r.N; end Two; end T;"));
+            if (bezel::test::checkedToolchainSkipped(r) || r.exitCode != 0 ||
+                r.stdoutText != "300\n")
+                wrong += body + " " + r.stdoutText + "; ";
+        }
+    BEZEL_EXPECT_EQ(wrong, std::string{});
 }

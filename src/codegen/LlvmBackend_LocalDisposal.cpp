@@ -10003,7 +10003,17 @@ bool Emitter::usingVarOwnsClassObjectDynamically(const ast::LocalDecl* ld) {
         // (b1) below). // per §17.4, §28.3, §28.10, #1987
         if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(
                 ld->initializer.get())) {
-            if (pb->operand && isFreshOwnedClassProducer(pb->operand.get())) {
+            // The call of a function value whose return slot is `owned` is such a
+            // producer too, as in (b1f) below.
+            const auto* invoked =
+                dynamic_cast<const ast::CallExpr*>(pb->operand.get());
+            const sema::TypeRef* invokedTy =
+                invoked && invoked->callee ? ctx_.exprType(*invoked->callee)
+                                           : nullptr;
+            if (pb->operand &&
+                (isFreshOwnedClassProducer(pb->operand.get()) ||
+                 (invokedTy && invokedTy->kind == sema::TypeRef::Kind::Function &&
+                  invokedTy->funcReturnOwned))) {
                 const sema::TypeRef* initTy = ctx_.exprType(*ld->initializer);
                 if (isClassOrInterfaceRef(initTy) ||
                     isClassOrInterfaceRef(resolveTypeParamRef(initTy)))

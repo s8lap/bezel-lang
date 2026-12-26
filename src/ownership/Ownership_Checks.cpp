@@ -1184,6 +1184,15 @@ void MethodOwnership::collectCallArgDirectLambdaTargets(
         std::unordered_map<const ast::LambdaExpr*, const sema::TypeRef*>&
             out) const {
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
+        // A literal has no type of its own (§15.4): the local's says who owns the
+        // elements.
+        const sema::TypeRef* declared =
+            ld->type ? ctx_.resolvedType(*ld->type) : nullptr;
+        if (const auto* literal =
+                dynamic_cast<const ast::CollectionLiteralExpr*>(ld->initializer.get());
+            literal && declared && isOwningTypeNameHead(declared->headName()))
+            for (const auto& element : literal->elements)
+                markResultTaken(element.get());
         if (ld->initializer) collectCallArgDirectLambdaTargetsExpr(*ld->initializer, out);
         return;
     }
@@ -1270,6 +1279,7 @@ void MethodOwnership::collectCallArgDirectLambdaTargets(
         return;
     }
     if (auto* cs = dynamic_cast<const ast::CaseStmt*>(&s)) {
+        markResultTaken(cs->scrutinee.get());  // the construct disposes it (§35.5)
         if (cs->scrutinee) collectCallArgDirectLambdaTargetsExpr(*cs->scrutinee, out);
         for (const auto& arm : cs->arms) {
             if (arm.guard) collectCallArgDirectLambdaTargetsExpr(*arm.guard, out);
@@ -1432,6 +1442,7 @@ void MethodOwnership::collectCallArgDirectLambdaTargetsExpr(
         return;
     }
     if (auto* cx = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        markResultTaken(cx->scrutinee.get());
         if (cx->scrutinee) collectCallArgDirectLambdaTargetsExpr(*cx->scrutinee, out);
         for (const auto& arm : cx->arms) {
             if (arm.guard) collectCallArgDirectLambdaTargetsExpr(*arm.guard, out);
