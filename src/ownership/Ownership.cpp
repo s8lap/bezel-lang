@@ -10977,7 +10977,10 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                         // pre-pass's record of exactly these class/interface-
                         // typed bindings; an owning match's TRANSFERRING
                         // binding is seeded Owned and is not in it.
-                        if (borrowOnlyArmBindings_.count(srcSym))
+                        // §31.1: a catch binding is a borrow of the exception in
+                        // flight, whatever type the pattern names. #11378
+                        if (borrowOnlyArmBindings_.count(srcSym) ||
+                            isCatchBorrow(srcSym))
                             const_cast<ast::LocalDecl&>(ld)
                                 .usingVarSourceIsBorrow = true;
                     }
@@ -11005,10 +11008,12 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 if (!valueIsOwned || usingVarMeetArmsAreStorageReads(*init))
                     const_cast<ast::LocalDecl&>(ld).usingVarSourceIsBorrow = true;
             } else if (dynamic_cast<const ast::BinaryExpr*>(init) &&
-                       usingVarMeetArmsAreStorageReads(*init)) {
+                       (usingVarMeetArmsAreStorageReads(*init) ||
+                        valueOwnership(*init) == ValueOwnership::Borrowed)) {
                 // fix #7688 (§28.10, v0.350): the `??` meet of field /
                 // property reads, `using var x := h.G ?? h2.G;` — a borrow-pin
                 // of the union of sources like the if-expression meet above.
+                // So is one of two borrows, a built-in class included. #11378
                 const_cast<ast::LocalDecl&>(ld).usingVarSourceIsBorrow = true;
             } else if (auto* ce = dynamic_cast<const ast::CallExpr*>(init)) {
                 // Bare-type-parameter argument-source-union borrow (#1801 S4).
