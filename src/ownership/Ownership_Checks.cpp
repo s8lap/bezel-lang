@@ -16504,18 +16504,37 @@ void MethodOwnership::scanBaseArgsForFieldReadArgs(const ast::TypeDecl& td) {
     if (base == self->baseTypes.end()) return;
     const CalleeFormals formals =
         resolveCtorFormals(*base, td.primaryBaseCtorArgs, /*exclude=*/nullptr,
+    std::unordered_set<const sema::FieldSymbol*> given;
                            CtorSelect::NewSite, ctx_);
     for (std::size_t i = 0; i < td.primaryBaseCtorArgs.size(); ++i) {
-        const ast::Expr* value = td.primaryBaseCtorArgs[i].value.get();
-        if (!dynamic_cast<const ast::IdentifierExpr*>(value)) continue;
-        const auto* field =
-            dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*value));
-        if (!field || !field->posParam || field->posParam->modifier == "owned")
-            continue;
+        // §17.8: `y!` is classified by position as `y` is.
+        const ast::Expr* value =
+            lookThroughForceUnwrap(td.primaryBaseCtorArgs[i].value.get());
         const std::size_t at =
             boundParamIndex(td.primaryBaseCtorArgs, i, formals);
-        if (at < formals.size() && formals.modifier(at) == "owned")
-            checkOwnedArgSource(*value, value->span.begin);
+        if (!value || at >= formals.size() || formals.modifier(at) != "owned")
+            continue;
+        if (!dynamic_cast<const ast::IdentifierExpr*>(value)) {
+            // fix #11536 (§36.4, §38.2, v0.377): any other form that lends.
+            checkOwnedArgOtherBorrow(*value);
+            continue;
+        }
+        const auto* field =
+            dynamic_cast<const sema::FieldSymbol*>(ctx_.exprSymbol(*value));
+        if (!field || !field->posParam) {
+            // A field or a property by its bare name lends what it holds.
+            checkOwnedArgOtherBorrow(*value);
+        } else if (field->posParam->modifier != "owned") {
+            // A bare type parameter is a class here (§36.2).
+            const sema::TypeRef* type = ctx_.exprType(*value);
+            if (!checkOwnedArgSource(*value, value->span.begin) && type &&
+                type->isResolvedTypeParam())
+                reportBorrowAtOwnedSink(value->span.begin);
+        } else if (!given.insert(field).second) {
+            report(Severity::Error, value->span.begin,
+                   "owned value in `" + std::string(field->name) +
+                       "` was already moved out at this point (§36.4)");
+        }
     }
 }
 
