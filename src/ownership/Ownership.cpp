@@ -21522,7 +21522,11 @@ void MethodOwnership::checkOneLambdaOwnedReturnDirectBorrow(
         bool isBorrow =
             atomNamesBinding ||
             sub.exprIsOwnedFieldRead(*lookThroughForceUnwrap(&re)) ||
-            sub.ownedArgSourceIsBorrow(re);
+            sub.ownedArgSourceIsBorrow(re) ||
+            // fix #11202 (§36.4, v0.377): a bare name is classified below.
+            (!dynamic_cast<const ast::IdentifierExpr*>(
+                 lookThroughForceUnwrap(&re)) &&
+             sub.ownedLocationSourceIsBorrow(re));
         if (!isBorrow) {
             // `ownedArgSourceIsBorrow` classifies a bare LOCAL (as opposed to
             // a parameter/field) purely off `states_` (Owned vs Borrowed) —

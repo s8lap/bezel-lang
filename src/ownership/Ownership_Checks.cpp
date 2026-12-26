@@ -26879,8 +26879,11 @@ bool MethodOwnership::isMaterializerCarveOutBorrow(const ast::IdentifierExpr& id
     // still leaks; that is a SEPARATE, PRE-EXISTING reclamation defect
     // (unfixed here — this change is diagnostic-only and cannot alter
     // disposal, since `producerState` still reports Borrowed for these).
+    // `producerState` classifies an owned transfer (`TakeCurrent()`, §29.1)
+    // only at a class or interface element, so one of a collection is here.
     return common::isBuiltinOwnedMaterializerCall(*mce, ctx_) ||
-           common::isBuiltinOwnedStaticFactoryCall(*mce, ctx_);
+           common::isBuiltinOwnedStaticFactoryCall(*mce, ctx_) ||
+           common::isBuiltinOwnedTransferCall(*mce, ctx_);
 }
 
 bool MethodOwnership::ownedArgSourceIsBorrow(const ast::Expr& argValue) {
@@ -27498,7 +27501,8 @@ bool MethodOwnership::callResultIsAnnouncedBorrow(const ast::Expr& e0) {
 }
 
 bool MethodOwnership::ownedLocationSourceIsBorrow(const ast::Expr& value) {
-    return ownedArgSourceIsBorrow(value) || callResultIsAnnouncedBorrow(value);
+    return ownedArgSourceIsBorrow(value) || callResultIsAnnouncedBorrow(value) ||
+           storesProvenBorrow(value);
 }
 
 bool MethodOwnership::checkOwnedArgSource(const ast::Expr& argValue,
@@ -27732,7 +27736,9 @@ void MethodOwnership::checkOwnedReturnDirectBorrow(const ast::Expr& e) {
     // producer (`new StringBuilder()`, a call returning `owned`) is not a place
     // read, so the unbound-temporary chain stays accepted.
     const ast::Expr* classified = &common::builderFluentRoot(e, ctx_);
-    if (!ownedArgSourceIsBorrow(*classified)) return;
+    // fix #11202 (§36.4, §38.2, v0.377): the forms that predicate leaves open (a
+    // call by its announcement, a cast, a `?.` read, an arm) by the table.
+    if (!ownedLocationSourceIsBorrow(*classified)) return;
     report(
         Severity::Error, e.span.begin,
         "a borrow cannot be returned as an `owned` value: the declared "

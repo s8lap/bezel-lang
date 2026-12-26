@@ -242,7 +242,7 @@ BEZEL_TEST(take_current_array_backed_set_local_reclaim_3894,
         "    using var source := C.Gen(); "
         "    using var en := source.GetOwningEnumerator(); "
         "    en.MoveNext(); "
-        "    const s := en.TakeCurrent(); "
+        "    var s := en.TakeCurrent(); "
         "    return s; "
         "  end TakeOne; "
         "  public static method Main(): int "

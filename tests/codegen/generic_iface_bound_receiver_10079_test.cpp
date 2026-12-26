@@ -1289,6 +1289,8 @@ end Prog;
 }
 
 // MEASURED pre-fix (r30-c1): IR verification failed: "Function return type does not match operand type of return inst! ret { i8, i32 } %15 ptr".
+// The result is read where the call is: `Get` returns a borrow, which an
+// `owned Item?` result of the generic method may not carry (§36.4, #11202).
 BEZEL_TEST(generic_iface_bound_receiver_10079, class_concrete_bound_null_conditional_null_receiver_spec_14_2) {
     JitResult r = runAot(R"BZL(module M;
 public record Pt(X: int, Y: int);
@@ -1319,8 +1321,8 @@ public class Prog
     if v = null then return "null"; end if;
     return $"{v!.n}";
   end S;
-  static method BC<E>(e: E?, x: Item): owned Item? where E: IGet<Item>
-    return e?.Get(x);
+  static method BC<E>(e: E?, x: Item): string where E: IGet<Item>
+    return S(e?.Get(x));
   end BC;
   public static method Main()
     var r: string := "";
@@ -1328,7 +1330,7 @@ public class Prog
       var x: Item := new Item(3);
       
       var e: Impl? := new Impl(); var n: Impl? := null;
-      r := S(BC<Impl>(n, x));
+      r := BC<Impl>(n, x);
     end for;
     Console.WriteLine(r);
   end Main;
@@ -1439,6 +1441,8 @@ end Prog;
 }
 
 // MEASURED pre-fix (r30-c1): IR verification failed: "Function return type does not match operand type of return inst! ret i32 %11 ptr".
+// The result is read where the call is: `Get` returns a borrow, which an
+// `owned Item?` result of the generic method may not carry (§36.4, #11202).
 BEZEL_TEST(generic_iface_bound_receiver_10079, nullable_class_concrete_bound_dot_null_argument_spec_14_2) {
     JitResult r = runAot(R"BZL(module M;
 public record Pt(X: int, Y: int);
@@ -1469,8 +1473,8 @@ public class Prog
     if v = null then return "null"; end if;
     return $"{v!.n}";
   end S;
-  static method BR<E>(e: E, x: Item?): owned Item? where E: IGet<Item?>
-    return e.Get(x);
+  static method BR<E>(e: E, x: Item?): string where E: IGet<Item?>
+    return S(e.Get(x));
   end BR;
   public static method Main()
     var r: string := "";
@@ -1478,7 +1482,7 @@ public class Prog
       var x: Item? := new Item(3);
       var nl: Item? := null;
       var e := new Impl();
-      r := S(BR<Impl>(e, nl));
+      r := BR<Impl>(e, nl);
     end for;
     Console.WriteLine(r);
   end Main;
