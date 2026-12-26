@@ -27151,6 +27151,47 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                 "got `") + rangeElementTypeName(elemTy) +
                         "` (\xc2\xa7""16.3)");
             }
+            // fix #11534 (§16.1, §16.3, v0.377): the OTHER endpoint.
+            //
+            // The gate above reads the endpoint that SUPPLIES the element
+            // type — the low one, or the high one when the low is absent.
+            // The other written endpoint was never read, so `1..s` over a
+            // `string` reached codegen and emitted an `icmp` over a pointer
+            // ("Both operands to ICmp instruction are not of the same
+            // type!"), and `1..b` over a `bool` compiled and ran.
+            //
+            // §16.1: "The literal is read as a `Range<T>` when every
+            // written endpoint converts to `T` under §5.1 ... and each
+            // endpoint is then a `T`" — so EVERY written endpoint is a `T`
+            // value, and §16.3 restricts `T` to the integer types and
+            // `char`. The endpoint's type at the range expression is its
+            // static type (§22.6: a read §7.4 has narrowed non-null is of
+            // its non-nullable type) — the same answer the element-type
+            // gate reads, so a narrowed nullable endpoint is judged at its
+            // non-nullable type and a still-nullable one is left to the
+            // §7 gate above (one diagnostic per range).
+            //
+            // The endpoint that SUPPLIES the element type is NOT checked
+            // here: the gate above already reports it.
+            if (re->lo && re->hi) {
+                TypeRef* hiTy = ctx_.exprType(*re->hi);
+                if (hiTy) {
+                    if (hiTy->nullable &&
+                        isNarrowedNonNullRead(re->hi.get()))
+                        hiTy = operandStaticTypeAt(re->hi.get(), hiTy);
+                    if (!hiTy->nullable && !isValidRangeElementType(hiTy)) {
+                        ctx_.diagnostics().report(
+                            Severity::Error, re->hi->span.begin,
+                            std::string("the high endpoint of the range has "
+                                        "type `") +
+                                rangeElementTypeName(hiTy) +
+                                "`, but a range literal's endpoint is a `T` "
+                                "value \xe2\x80\x94 `T` is one of the integer "
+                                "types or `char` (\xc2\xa7""16.1, "
+                                "\xc2\xa7""16.3)");
+                    }
+                }
+            }
             // fix #499 / §9.8: give the RangeExpr itself a Range-named type
             // so that `var r := a..b` infers lsym->declType = Range (not null).
             // The element type is inferred from lo (or hi if lo is absent);
