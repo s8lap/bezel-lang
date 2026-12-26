@@ -8339,6 +8339,8 @@ private:
     // has no associated source expression the walker could have armed.
     bool lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
                          const ast::Expr* valueExpr = nullptr);
+    // Disposes the fresh owned value that a borrowing setter was given.
+    void disposeSetterTemporary(llvm::Value* value);
     // The call itself: `val` is already converted to the indexer's type.
     bool callIndexerSetter(const ast::IndexExpr& ix,
                            const sema::PropertySymbol* ps,

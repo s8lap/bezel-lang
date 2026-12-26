@@ -95,5 +95,13 @@ BEZEL_TEST(property_store_of_fresh_value_5387,
         if (r.exitCode != 0 || r.stdoutText != "1225\n")
             wrong += members + " " + r.stdoutText + "; ";
     }
+    // §38.3: a null result holds nothing to dispose.
+    const auto r = bezel::test::runAotChecked(program(
+        "for var k in 0..<50 do h[0] := F.Find(k); end; Console.WriteLine(h.Sum);",
+        "public class F public static method Find(n: int): owned R? if n mod 2 = 0 then "
+        "return null; end; return new R(n); end Find; end F; "
+        "public class H public Sum: int; public property this[k: int]: R? get => null; "
+        "set => do if value <> null then Sum := Sum + value!.N; end; end; end; end H;"));
+    if (r.exitCode != 0 || r.stdoutText != "625\n") wrong += "null " + r.stdoutText;
     BEZEL_EXPECT_EQ(wrong, std::string{});
 }

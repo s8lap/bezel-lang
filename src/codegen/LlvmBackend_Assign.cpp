@@ -5408,8 +5408,19 @@ bool Emitter::lowerIndexerSet(const ast::IndexExpr& ix, llvm::Value* val,
     // at a property (`emitUnboundOwnedTempDispose`). // per §23.4, §37.6
     if (valueExpr && !wrapped && !propSetterMayTakeOwned(ps) &&
         isFreshOwnedClassProducer(valueExpr))
-        emitDisposeAndReclaim(val);
+        disposeSetterTemporary(val);
     return true;
+}
+
+void Emitter::disposeSetterTemporary(llvm::Value* value) {
+    // An `owned T?` result may be null, which holds nothing (§38.3).
+    auto* dispose = llvm::BasicBlock::Create(llvm_, "settemp.dispose", currentFn_);
+    auto* done = llvm::BasicBlock::Create(llvm_, "settemp.done", currentFn_);
+    builder_.CreateCondBr(builder_.CreateIsNull(value), done, dispose);
+    builder_.SetInsertPoint(dispose);
+    emitDisposeAndReclaim(value);
+    builder_.CreateBr(done);
+    builder_.SetInsertPoint(done);
 }
 
 bool Emitter::callIndexerSetter(const ast::IndexExpr& ix,
@@ -12423,7 +12434,7 @@ bool Emitter::lowerPropertySetValue(const ast::Expr& target, llvm::Value* v,
     auto emitUnboundOwnedTempDispose = [&] {
         if (setter->setterParamMod != "owned" && valueExpr && !valueWrapped &&
             isFreshOwnedClassProducer(valueExpr))
-            emitDisposeAndReclaim(v);
+            disposeSetterTemporary(v);
     };
     // CLASS-OWNED PROPERTY gate (§9/§9.7): only release the producer on the
     // CLASS path. Records' setter bodies plain-store, so the callee never
