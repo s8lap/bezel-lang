@@ -4941,9 +4941,12 @@ const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
     const ast::Expr* e = peelTopCastBang(&init);
     // A method group (`h.Dispose`) has no value type and is no read.
     const sema::TypeRef* read = e ? ctx_.exprType(*e) : nullptr;
-    if (!read || read->kind != sema::TypeRef::Kind::Named ||
-        !isBorrowableOwnedSinkType(read))
-        return nullptr;
+    const char* moveOnlyKind = nullptr;
+    const bool lends = common::isMoveOnlyValueType(read, ctx_, moveOnlyKind)
+                           ? lendsStorage(init)
+                           : read && read->kind == sema::TypeRef::Kind::Named &&
+                                 isBorrowableOwnedSinkType(read);
+    if (!lends) return nullptr;
     while (e) {
         if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(e))
             return id;
@@ -4963,8 +4966,12 @@ const ast::IdentifierExpr* MethodOwnership::receiverSourcedReadRoot(
                     peelTopCastBang(ix->target.get()));
                 array && isBorrowBearingInlineArray(t))
                 return array;
-            if (!t || t->kind != sema::TypeRef::Kind::Named ||
-                (!t->declaration && !isOwningTypeNameHead(t->headName())))
+            // The slots of an owning inline array are its own (§15.1.1).
+            if (!t || (!(t->kind == sema::TypeRef::Kind::InlineArray &&
+                         t->arrayOwned) &&
+                       (t->kind != sema::TypeRef::Kind::Named ||
+                        (!t->declaration &&
+                         !isOwningTypeNameHead(t->headName())))))
                 return nullptr;
             e = peelTopCastBang(ix->target.get());
         } else if (const auto* call = dynamic_cast<const ast::CallExpr*>(e)) {
@@ -13511,11 +13518,22 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
                               objectTypedOwnedRootBorrowSource(rhs) != nullptr;
         const bool arrayGate =
             !baseGate && isBorrowableOwnedSinkType(ctx_.exprType(rhs));
-        // A bare read of a move-only value moves (§15.3), and one of a match
-        // binding borrows. #11225
+        // A storage read of a move-only value lends it, and so does a name bound
+        // to one. A bare read of any other name moves (§15.3). #11560
         const char* moveOnlyKind = nullptr;
-        if (common::isMoveOnlyValueType(ctx_.exprType(rhs), ctx_, moveOnlyKind))
-            return matchBindingSource(ctx_.exprSymbol(*shape1Core));
+        if (common::isMoveOnlyValueType(ctx_.exprType(rhs), ctx_, moveOnlyKind)) {
+            if (storageReadLocal(rhs)) {
+                const auto lent = states_.find(ctx_.exprSymbol(*shape1Core));
+                return lent == states_.end() ? nullptr : heldSource(lent->second);
+            }
+            if (sema::Symbol* source =
+                    matchBindingSource(ctx_.exprSymbol(*shape1Core)))
+                return source;
+            const ast::IdentifierExpr* root =
+                lendsStorage(rhs) ? identifierRootThroughCastBang(rhs) : nullptr;
+            return root && root != shape1Core ? borrowSourceForExpr(*root)
+                                              : nullptr;
+        }
         if (baseGate || arrayGate) {
             if (const ast::IdentifierExpr* root =
                     identifierRootThroughCastBang(rhs)) {
