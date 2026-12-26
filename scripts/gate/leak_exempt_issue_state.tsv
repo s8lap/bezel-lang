@@ -7,15 +7,15 @@
 # indistinguishable from staleness. See that script's own header, and
 # sanitizer_leak_exempt.txt's header, for the full rationale.
 #
-# asof: 2026-12-18 (gh issue view <n> --json state, this run)
+# asof: 2026-12-26 (gh issue view <n> --json state, this run)
 #
 # issue	state
-3541	OPEN
 4717	OPEN
 4980	OPEN
 5059	OPEN
 7005	OPEN
 8327	OPEN
+8484	OPEN
 8589	OPEN
 8881	OPEN
 9111	OPEN
@@ -34,3 +34,5 @@
 9950	OPEN
 9951	OPEN
 10776	OPEN
+11063	OPEN
+11607	OPEN
