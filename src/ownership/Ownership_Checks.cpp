@@ -7261,7 +7261,7 @@ void MethodOwnership::collectLambdaIdentifiers(
 void MethodOwnership::checkTransitiveCapturesDisposed(
     const ast::LambdaExpr& lam,
     std::set<const ast::LambdaExpr*>& visited,
-    SourceLocation invokeLoc, bool passed, bool atFormation) {
+    SourceLocation invokeLoc, bool passed) {
     if (!visited.insert(&lam).second) return;  // already visited
 
     std::vector<const ast::IdentifierExpr*> caps;
@@ -7303,11 +7303,9 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
                            std::string("explicit Dispose() of `") +
                                std::string(id->name) + "` was here");
             }
-        } else if (st.disposedOnSomePath && !atFormation &&
+        } else if (st.disposedOnSomePath &&
                    (st.state == OwnershipState::Owned ||
                     st.state == OwnershipState::Borrowed)) {
-            // Not where the call stands in the body of a closure that is only
-            // formed here: that closure's own invocation is the use.
             // §39.3: "under a conditional kill of the variable every one of them"
             // (the uses) "is §36.3's error".
             reportOnce(
@@ -7329,8 +7327,7 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
         // Recurse: if this capture is itself a function-typed local holding
         // a closure, check ITS captures transitively.
         if (const ast::LambdaExpr* inner = lambdaLiteralOfFunctionLocal(capSym))
-            checkTransitiveCapturesDisposed(*inner, visited, invokeLoc, passed,
-                                            atFormation);
+            checkTransitiveCapturesDisposed(*inner, visited, invokeLoc, passed);
     }
 }
 
@@ -7343,6 +7340,9 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
     const ast::Expr& call, const ast::Expr* callee,
     const std::vector<ast::CallArgument>& args) {
     if (isDeferredActivationCallResult(call)) return;
+    // A choice case stores its payload, as a record its component (§35.4).
+    if (callee && dynamic_cast<const sema::ChoiceCaseSymbol*>(ctx_.exprSymbol(*callee)))
+        return;
     const auto* construction = dynamic_cast<const ast::NewExpr*>(&call);
     const CalleeFormals formals = construction
                                       ? resolveCtorParams(*construction, ctx_)
@@ -8471,13 +8471,14 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         //   x.Dispose();                         // disposed AFTER creation
         //   _ := c();                            // reads disposed x at invoke
         //
-        // The #4399 transitive extension removes the `!insideLambda` guard and
-        // uses checkTransitiveCapturesDisposed so the check fires inside a
-        // lambda body as well, transitively examining captures of nested closures:
+        // checkTransitiveCapturesDisposed examines the captures of nested closures
+        // too (#4399):
         //   var inner := lambda(): int => r.Get();
         //   var outer := lambda(): int => inner();  // outer invokes inner
         //   r.Dispose();
         //   _ := outer();  // outer() -> inner() -> reads disposed r
+        // A call in the body of a closure that is only formed here is not checked:
+        // the use is where that closure is invoked or passed (§39.3).
         if (call->callee) {
             if (const auto* calleeId =
                     dynamic_cast<const ast::IdentifierExpr*>(call->callee.get())) {
@@ -8493,9 +8494,9 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                         if (const ast::LambdaExpr* calleeLam =
                                 lambdaLiteralOfFunctionLocal(ls)) {
                             std::set<const ast::LambdaExpr*> visited;
-                            checkTransitiveCapturesDisposed(
-                                *calleeLam, visited, call->span.begin,
-                                /*passed=*/false, /*atFormation=*/insideLambda);
+                            if (!insideLambda)
+                                checkTransitiveCapturesDisposed(
+                                    *calleeLam, visited, call->span.begin);
                         } else if (scopedLambdaLocalInit_.count(ls)) {
                             // A reassigned lambda local: see above.
                         } else {

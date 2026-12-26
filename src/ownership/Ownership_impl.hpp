@@ -4342,8 +4342,7 @@ private:
     void checkTransitiveCapturesDisposed(
         const ast::LambdaExpr& lam,
         std::set<const ast::LambdaExpr*>& visited,
-        SourceLocation invokeLoc = {}, bool passed = false,
-        bool atFormation = false);
+        SourceLocation invokeLoc = {}, bool passed = false);
     // §39.3: the same for a closure passed to a call-bounded parameter, which the
     // callee may invoke before it returns.
     void checkPassedClosuresOverDisposedCaptures(
