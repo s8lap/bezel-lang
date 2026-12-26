@@ -195,3 +195,68 @@ BEZEL_TEST(record_static_return_sources_3054,
                                "borrows an argument that is a temporary"),
                     std::string());
 }
+
+// Announcement table: a function argument contributes what the value captures.
+BEZEL_TEST(record_static_return_sources_3054,
+           lambda_argument_lends_what_it_captures_spec_36_5) {
+    const auto over = [](const std::string& body) {
+        return program("static method Call(f: () -> W): W => f();\n"
+                       "  static method Mk(): W var c := new C(); " +
+                           body + " end Mk;",
+                       "");
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"returned", over("return Call(lambda(): W => new W(1, c));")},
+             {"held", over("var r := Call(lambda(): W => new W(1, c)); return r;")},
+             {"outer local",
+              program("static method Call(f: () -> W): W => f();",
+                      "var o: W? := null; do var c := new C(); "
+                      "o := Call(lambda(): W => new W(1, c)); end; "
+                      "Console.WriteLine(o is null);")}},
+            "borrow of `c`"),
+        std::string());
+}
+
+// A reassigned parameter lends its new value, not the caller's argument.
+BEZEL_TEST(record_static_return_sources_3054,
+           reassigned_parameter_lends_its_new_value_spec_36_6) {
+    const auto over = [](const std::string& body) {
+        return program("static method Mk(c: C, n: int): W var d := new C(); " + body +
+                           " end Mk;",
+                       "");
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"straight line", over("c := d; return new W(1, c);")},
+             {"on one path", over("if n > 1 then c := d; end; return new W(1, c);")},
+             {"over the back edge",
+              over("for var i in 0..<n do if i = 1 then return new W(1, c); end; "
+                   "c := d; end; return new W(1, null);")},
+             {"held", over("c := d; var w := new W(1, c); return w;")}},
+            "borrow of `d`"),
+        std::string());
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"span", program("static method Mk(s: ArraySpan<int>): ArraySpan<int> "
+                              "var d: Array<int> := [1, 2]; s := d.AsSpan(); "
+                              "return s.Slice(1); end Mk;",
+                              "")},
+             {"span through `!`",
+              program("static method Mk(): ArraySpan<int> var d: Array<int>? := "
+                      "[1, 2]; return d!.AsSpan(); end Mk;",
+                      "")}},
+            "views `d`"),
+        std::string());
+}
+
+BEZEL_TEST(record_static_return_sources_3054,
+           result_used_after_its_source_is_disposed_spec_39_3) {
+    BEZEL_EXPECT_EQ(
+        notRefused({{"record", program("", "var c := new C(); var w := Wrap(c); "
+                                           "c.Dispose(); Console.WriteLine(w.K);")},
+                    {"choice", program("", "var c := new C(); var q := Pick(Q.A(c)); "
+                                           "c.Dispose(); Console.WriteLine(Read(q));")}},
+                   "after a dominating explicit Dispose() of `c`"),
+        std::string());
+}

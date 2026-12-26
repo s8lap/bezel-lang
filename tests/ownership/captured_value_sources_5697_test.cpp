@@ -122,3 +122,42 @@ BEZEL_TEST(captured_value_sources_5697, scoped_holder_freezes_the_source_spec_40
                 "a capture-bearing closure is not admitted here"),
         std::string());
 }
+
+// The value may be a local, or a member of a local that holds it.
+BEZEL_TEST(captured_value_sources_5697, invocation_of_a_held_value_spec_39_1) {
+    const auto held = [](const std::string& body) {
+        return R"(module M;
+public class C public X: int := 5; end C;
+public record W(V: C?);
+public choice Q A(v: C), B; end Q;
+public class Hf
+  public scoped Fn: () -> W;
+  public constructor(scoped f: () -> W) Fn := f; end constructor;
+end Hf;
+public class Program
+  static method F(): )" + body + R"( end F;
+  public static method Main(): int
+    var r := F();
+    return 0;
+  end Main;
+end Program;
+)";
+    };
+    const std::string lambda = "W var c := new C(); var f := lambda(): W => new W(c); ";
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"held result", held(lambda + "var r := f(); return r;")},
+             {"held choice",
+              held("Q var c := new C(); var f := lambda(): Q => Q.A(c); "
+                   "var r := f(); return r;")},
+             {"through another lambda",
+              held(lambda + "var g := lambda(): W => f(); var r := g(); return r;")}},
+            "borrow of `c`"),
+        std::string());
+    BEZEL_EXPECT_EQ(
+        notRefused({{"function field",
+                     held("W var c := new C(); using var h := new Hf(lambda(): W => "
+                          "new W(c)); return h.Fn();")}},
+                   "borrow of `h`"),
+        std::string());
+}

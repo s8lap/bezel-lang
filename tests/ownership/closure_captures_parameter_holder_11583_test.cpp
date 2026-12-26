@@ -114,3 +114,30 @@ BEZEL_TEST(closure_captures_parameter_holder_11583,
             kParameter),
         std::string());
 }
+
+BEZEL_TEST(closure_captures_parameter_holder_11583,
+           type_parameter_capture_is_judged_per_instantiation_spec_36_5) {
+    const auto at = [](const std::string& site) {
+        return R"(module M;
+public class C public N: int := 5; end C;
+public choice Opt<T> Some(V: T), None; end Opt;
+public class Keep<T>
+  public F: (() -> bool)? := null;
+  public method Put(o: Opt<T>) F := lambda(): bool => (case o of Some(v) => true, None => false); end Put;
+end Keep;
+public class Outer<U> public owned K: Keep<U> := new Keep<U>(); end Outer;
+public class Program
+  public static method Main(): int
+    using var plain := new Outer<int>();
+    using var x := new )" + site + R"(();
+    return 0;
+  end Main;
+end Program;
+)";
+    };
+    BEZEL_EXPECT_EQ(
+        notRefused({{"named", at("Keep<C>")}, {"through another type", at("Outer<C>")}},
+                   "at this instantiation, a closure formed in `Keep.Put` keeps a "
+                   "borrow past the call"),
+        std::string());
+}

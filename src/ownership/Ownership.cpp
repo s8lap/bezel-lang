@@ -634,6 +634,13 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // `collectLocalDepths`, whose depths name this frame's locals. Only the
     // report mode consults the result, so the scan is gated on it.
     if (ctx_.reportTrustAdmissions()) collectEscapingLocals(body);
+    // fix #6296 (§39.1 *Provenance* clause 1): close the capture-source sets of
+    // function-typed locals over the least fixpoint the clause names, so that a
+    // closure capturing another closure carries that closure's sources. The pass
+    // reads only the syntax. It runs ahead of the collectors below, which ask what
+    // the result of a function value carries (clause 4), and of the dataflow. See
+    // the pass's own comment for the termination argument.
+    collectCaptureSourceFixpoint(body);
     // §28.3 (v0.180) consume-site freeze: precompute per-local read-use offsets
     // and loop-body extents so the transfer functions can query borrow liveness
     // at each consume site (`move` / `owned`-arg / drop-on-overwrite). Runs once,
@@ -647,15 +654,6 @@ void MethodOwnership::run(const std::vector<std::unique_ptr<ast::Stmt>>& body,
     // construction roots are already collected and the transitive resolution
     // reaches the scope-bound source. // per §35.5, §9.7 (v0.220)
     collectCaseArmBorrowSources(body);
-    // fix #6296 (§28.3 *Provenance* clause 1, v0.338): close the capture-source
-    // sets of function-typed locals over the LEAST FIXPOINT the clause names, so
-    // a closure capturing another closure carries that closure's sources. Runs
-    // AFTER the collectors above so a borrow-bearing local's provenance is
-    // already in place, and BEFORE the dataflow so every consumer
-    // (borrowSourceForExpr's Shape 3, checkClosureEscapesOnReturn's capture
-    // loop) reads one complete, order-independent answer. See the pass's own
-    // comment for the termination argument. // per §28.3, v0.338
-    collectCaptureSourceFixpoint(body);
     // §28.14 (v0.175, #808): scoped callback parameters. Record the enclosing
     // method's parameter symbols (distinguishes real captures from lambda-
     // internal params), then run the three syntactic pre-passes: call-site
@@ -25560,9 +25558,16 @@ bool checkOwnership(const ast::SourceFile& src, sema::SemaContext& ctx) {
     // site was recorded (a record never instantiated admits at no site).
     std::vector<GenericReceiverCaptureObligation> sinkObligations;
     std::vector<GenericReceiverCaptureObligation> admissionObligations;
+    std::vector<GenericReceiverCaptureObligation> parameterObligations;
     for (GenericReceiverCaptureObligation& o : obligations)
-        (o.scopedAdmission ? admissionObligations : sinkObligations)
+        (o.parameterType     ? parameterObligations
+         : o.scopedAdmission ? admissionObligations
+                             : sinkObligations)
             .push_back(std::move(o));
+    if (!parameterObligations.empty()) {
+        MethodOwnership mo(ctx, nullptr);
+        mo.checkGenericParameterCaptureInstantiations(parameterObligations, sites);
+    }
     if (!sinkObligations.empty() && !sites.empty()) {
         MethodOwnership mo(ctx, nullptr);
         mo.checkGenericReceiverCaptureInstantiations(sinkObligations, sites);

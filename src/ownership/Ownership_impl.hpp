@@ -64,6 +64,10 @@ struct GenericReceiverCaptureObligation {
     // no borrow. Joined by checkGenericScopedAdmissionInstantiations; `what`
     // is unused.
     bool scopedAdmission = false;
+    // §36.5 clause 4: the type, over `record`'s type parameters, of a plain
+    // parameter that the closure captures in place of the receiver. Whether it
+    // holds a borrow is counted per instantiation.
+    sema::TypeRef* parameterType = nullptr;
 };
 // The collector checkOwnership installs for the duration of one pass (null
 // outside one: a MethodOwnership run elsewhere records nothing).
@@ -852,6 +856,9 @@ public:
     // of an obligated record (directly, or through a chain of generic types
     // whose parameter it is substituted by) whose receiver holds a borrow
     // is rejected at that site.
+    void checkGenericParameterCaptureInstantiations(
+        const std::vector<GenericReceiverCaptureObligation>& obligations,
+        const std::vector<sema::RecordedTypeInstantiation>& sites);
     void checkGenericReceiverCaptureInstantiations(
         const std::vector<GenericReceiverCaptureObligation>& obligations,
         const std::vector<sema::RecordedTypeInstantiation>& sites);
@@ -1655,7 +1662,8 @@ public:
     const ast::IdentifierExpr* methodReferenceCapture(const ast::Expr& value,
                                                      std::string& why);
     // The no-temporary-source rule of §9.7 at one field or payload slot.
-    bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg);
+    bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg,
+                                bool isCallArgument = false);
     // Does a call that borrows `argument` borrow a temporary, and is the record,
     // span or choice `e` the result of a call that does?
     bool lendsTemporary(const ast::Expr& argument);
@@ -5096,6 +5104,12 @@ private:
                                                const ast::Expr& producer,
                                                std::uint32_t reassignOffset);
     // Record `as` in `borrowRebinds_`, or in the innermost loop being scanned.
+    // `c := d;` on a plain parameter, which then lends what the value lends. The
+    // stores of each parameter, with the offsets between which each one counts.
+    void noteParameterStore(const ast::IdentifierExpr& target,
+                            const ast::Expr& value, bool onEveryPath = true);
+    std::unordered_map<const sema::Symbol*, std::vector<RecordBorrowSource>>
+        parameterStoreSources_;
     void noteBorrowRebind(const ast::AssignmentStmt& as);
     // §28.3: collect the identifier-root source symbols the borrow-bearing
     // producer `e` carries (the initializer chain root, or every arg root of a
@@ -6517,6 +6531,10 @@ private:
     // holds, itself included, or null (§39.1, provenance clause 1). A record, span,
     // choice or token local counts for every value it is assigned.
     sema::Symbol* capturedParameterBorrow(sema::Symbol* sym);
+    // Whether a value of `type` holds a borrow at every instantiation of the body,
+    // and whether it holds one at some (§3.6 rule 2).
+    bool holdsBorrowAtEveryInstantiation(sema::TypeRef* type) const;
+    bool holdsBorrowAtSomeInstantiation(const sema::TypeRef* type) const;
     // Visit each binding that a function value `value` yields captures, with the
     // identifier that names it at the sink: in a lambda, as the receiver of a
     // method reference, or through a function-typed local.
@@ -6750,6 +6768,9 @@ private:
     // sendability, disposal-codegen, and lint paths consult), so a value-like or
     // owning choice is correctly NOT flagged here. // per §35.4, §9.7 (v0.220)
     bool isBorrowBearingChoice(const sema::TypeRef* rt) const;
+    // The same with a payload of an unbound type parameter not counted: §9.7 reads
+    // no bullet at the declaration, only at each instantiation.
+    bool isBorrowBearingChoiceHere(const sema::TypeRef* rt) const;
 
     // §9.7's COLLECTION bullet / §28.11 *Value-copy members* (fix #6468,
     // v0.338) — the CONSTRUCTION channel of the same store rule that
