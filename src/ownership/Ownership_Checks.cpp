@@ -20,6 +20,7 @@
 #include "common/BuiltinRegistry.hpp"  // #1985: isBuiltinExceptionName
 #include "common/DisposalKind.hpp"     // #7406: isRuntimeManagedValue
 #include "common/OwnershipFacts.hpp"  // #1801: bare-type-parameter source set
+#include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName (#11530)
 #include "sema/BuiltinPropertyRead.hpp"  // isPropertyRead (#7146)
 #include "sema/IfaceBound.hpp"
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
@@ -29163,16 +29164,39 @@ bool MethodOwnership::fieldTypeIsBorrowCarrying(const sema::TypeRef* ft) const {
             // carries a borrow. The value-type builtins (DateTime / TimeSpan /
             // Guid / CancellationToken) and `string` are not heap collections and
             // are excluded by name.
-            if (ft->astNode && ft->astNode->name &&
-                !ft->astNode->name->parts.empty()) {
-                std::string_view h = ft->astNode->name->parts.back();
-                if (h == "Array" || h == "OwningArray" || h == "Dictionary" ||
-                    h == "OwningDictionary" || h == "List" || h == "LinkedList" ||
-                    h == "OwningLinkedList" || h == "Set" || h == "OwningSet" ||
-                    h == "Stack" || h == "OwningStack" || h == "Queue" ||
-                    h == "OwningQueue" || h == "OwningBuffer")
-                    return true;
-            }
+            //
+            // fix #11530 (§9.7 / §28.3 / §15.4 / §2.8.3 rule 4, v0.377): the
+            // name is read from WHICHEVER shape carries it. An IMPORTED field's
+            // type is reconstructed from the dependency's metadata (§2.5), and
+            // a reconstructed TypeRef has NO `astNode` — the loader carries the
+            // type's name in `importedName` instead (ModuleLoader.cpp's
+            // `Loader::convert` / `bindNamed`). The `astNode`-only read below
+            // therefore answered "not borrow-carrying" for EVERY imported
+            // field of a builtin collection type, so §9.7's "a borrow-bearing
+            // record may not be constructed from a temporary bound to one of
+            // its borrow-carrying fields" never fired across the module
+            // boundary: `new ImportedBag([10, 20, 30])` compiled (and the
+            // literal was then LOST — the record's field kept its §7.9
+            // default), where the one-module twin is REFUSED.
+            //
+            // §2.8.3 rule 4 makes the cross-module half binding: "the program
+            // types the same way whichever artifact declared the type".
+            //
+            // The name is read through `sema::namedTypeSimpleName` — the ONE
+            // reader of a Named TypeRef's simple name (declaration name /
+            // imported name / alias-resolved head / syntactic head), so this
+            // predicate asks the same question of a local and an imported
+            // field type. The collection-name SET is unchanged: §9.7's
+            // borrow-carrying field kinds are a closed list, and the fix
+            // restores the imported half of the SAME list rather than
+            // introducing a second one.
+            const std::string_view h = sema::namedTypeSimpleName(ft);
+            if (h == "Array" || h == "OwningArray" || h == "Dictionary" ||
+                h == "OwningDictionary" || h == "List" || h == "LinkedList" ||
+                h == "OwningLinkedList" || h == "Set" || h == "OwningSet" ||
+                h == "Stack" || h == "OwningStack" || h == "Queue" ||
+                h == "OwningQueue" || h == "OwningBuffer")
+                return true;
             return false;
         }
         case sema::TypeRef::Kind::InlineArray:
