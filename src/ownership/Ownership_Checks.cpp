@@ -9379,7 +9379,8 @@ bool isBuiltinSpanTypeRef(const sema::TypeRef* rt) {
 }  // namespace
 
 bool MethodOwnership::isBorrowBearingRecord(const sema::TypeRef* rt) const {
-    return common::isBorrowBearingRecord(rt, ctx_);
+    return common::isCancellationTokenType(rt) ||
+           common::isBorrowBearingRecord(rt, ctx_);
 }
 
 // §9.7, the static-field bullet: does a value of type `t` hold a reference of
@@ -9441,9 +9442,21 @@ bool MethodOwnership::typeHoldsReference(
 }
 
 // §9.7: see the header.
-bool MethodOwnership::isNullSourceExpr(const ast::Expr& e) const {
+bool MethodOwnership::isNullSourceExpr(const ast::Expr& e) {
     if (dynamic_cast<const ast::NullLiteralExpr*>(&e)) return true;
+    if (dynamic_cast<const ast::ConditionalExpr*>(&e) ||
+        dynamic_cast<const ast::CaseExpr*>(&e)) {
+        bool all = true;
+        forEachValueArm(e, [&](const ast::Expr& arm) {
+            all = all && isNullSourceExpr(arm);
+        });
+        return all;
+    }
     const sema::TypeRef* type = ctx_.exprType(e);
+    // The token's default is `CancellationToken.None`.
+    if (const auto* d = dynamic_cast<const ast::DefaultExpr*>(&e))
+        return common::isCancellationTokenType(
+            d->type ? ctx_.resolvedType(*d->type) : type);
     const std::vector<ast::CallArgument>* args = nullptr;
     CalleeFormals formals;
     if (const auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&e)) {
@@ -9960,7 +9973,10 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
                                        /*spanForm=*/typeIsSpan);
                                });
     }
-    if (!typeIsSpan) return;  // a user record → not the span gap
+    // `src.Token` views its source the same way (§30.8).
+    if (!typeIsSpan && (!common::isCancellationTokenType(rt) ||
+                        dynamic_cast<const ast::IdentifierExpr*>(&e)))
+        return;
     const ast::IdentifierExpr* projRoot = identifierRoot(e);
     // fix #4428 (§9.7, v0.301): the parameter arm. Today, `local.AsSpan()` /
     // `local[i]` with `local` a tracked owned local is rejected; with `local`
@@ -21535,6 +21551,7 @@ void MethodOwnership::checkRefOutLocationOutlivesCall(
     for (const ast::CallArgument& a : call.args) {
         RefOutLocation loc = refOutLocationFor(a);
         if (loc.kind == RefOutLocation::Kind::None) continue;
+        loc.argument = &a;
         locations.push_back(loc);
     }
     if (locations.empty()) return;
@@ -21554,7 +21571,8 @@ void MethodOwnership::checkRefOutLocationOutlivesCall(
     };
 
     auto checkOne = [&](const ast::Expr* srcExpr, const std::string& role,
-                        const std::string& srcName) {
+                        const std::string& srcName,
+                        const ast::CallArgument* ownLocation = nullptr) {
         if (!srcExpr) return;
         sema::Symbol* src =
             ownedLocalBorrowSource(*srcExpr, OwnedSourceKinds::LocalOnly);
@@ -21565,6 +21583,7 @@ void MethodOwnership::checkRefOutLocationOutlivesCall(
         if (alreadyReported(src)) return;
 
         for (const RefOutLocation& loc : locations) {
+            if (ownLocation && loc.argument == ownLocation) continue;
             if (lambdaReadsParameterInPlace(call, loc.sym, src)) continue;
             bool escapes = (loc.kind == RefOutLocation::Kind::Escapes);
             if (!escapes) {
@@ -21626,10 +21645,8 @@ void MethodOwnership::checkRefOutLocationOutlivesCall(
         // An `owned` argument transfers ownership (§28.8) and a `scoped` one is
         // admitted only by §28.14's storage-bounded rule; neither is a
         // "plain parameter" source in §28.3's count. `out owned` likewise.
-        const bool isSource =
-            (m.empty() || m == "ref" || m == "out" || m == "out var" ||
-             m == "out using var");
-        if (!isSource) continue;
+        // What an `out` location held before the call is not one either.
+        if (!m.empty() && m != "ref") continue;
         // The argument's own name is the concrete source spelling for the
         // diagnostic; an unnamed expression falls back to a generic phrase.
         std::string nm;
@@ -21638,7 +21655,7 @@ void MethodOwnership::checkRefOutLocationOutlivesCall(
             nm = std::string(id->name);
         else
             nm = std::string("the argument");
-        checkOne(a.value.get(), "argument", nm);
+        checkOne(a.value.get(), "argument", nm, m == "ref" ? &a : nullptr);
     }
 }
 
@@ -23631,7 +23648,8 @@ bool MethodOwnership::argHoldsNoBorrow(const ast::Expr& arg) const {
         }
     }
     if (t->kind != sema::TypeRef::Kind::Named || !t->declaration) return false;
-    if (isBuiltinSpanTypeRef(t)) return false;
+    if (isBuiltinSpanTypeRef(t) || common::isCancellationTokenType(t))
+        return false;
     const sema::TypeSymbol* ts = t->declaration;
     if (ts->isValueBuiltin) return true;
     if (ts->kind == ast::TypeDeclKind::Enum) return true;
@@ -34531,7 +34549,8 @@ std::vector<const ast::Stmt*> stmtPtrs(
 }  // namespace
 
 bool MethodOwnership::isBorrowBearingRecordOrSpan(const sema::TypeRef* rt) const {
-    return common::isBorrowBearingRecordOrSpan(rt, ctx_);
+    return common::isCancellationTokenType(rt) ||
+           common::isBorrowBearingRecordOrSpan(rt, ctx_);
 }
 
 // Forward declaration: choiceHoldsBorrows (defined just below
@@ -34682,7 +34701,7 @@ void MethodOwnership::checkAsyncSignatureBorrowBearing(
             // IReadOnlySpan<TElement> — the spec says a value declared at
             // IReadOnlySpan<TElement> is read as holding borrows under every
             // rule keyed on a value that holds borrows.
-            if (!isBorrowBearingRecordOrSpan(rt) &&
+            if (!common::isBorrowBearingRecordOrSpan(rt, ctx_) &&
                 !common::isIReadOnlySpanType(rt))
                 continue;
             report(
@@ -34721,7 +34740,7 @@ void MethodOwnership::checkAsyncSignatureBorrowBearing(
             // fix #5659 (§9.7 / §30.1, proposal 0146, v0.315): also check for
             // IReadOnlySpan<TElement> — the spec says a value declared at
             // IReadOnlySpan<TElement> is read as holding borrows.
-            else if (isBorrowBearingRecordOrSpan(resRt) ||
+            else if (common::isBorrowBearingRecordOrSpan(resRt, ctx_) ||
                      common::isIReadOnlySpanType(resRt))
                 report(
                     Severity::Error, resultNode->span.begin,
@@ -35901,7 +35920,8 @@ void MethodOwnership::walkSuspStmts(
                         ? ls->declType
                         : (ld->initializer ? ctx_.exprType(*ld->initializer)
                                            : nullptr);
-                if (!ld->isUsing && isBorrowBearingRecordOrSpan(lt)) {
+                if (!ld->isUsing &&
+                    common::isBorrowBearingRecordOrSpan(lt, ctx_)) {
                     SuspCandidate c;
                     c.name = ld->name;
                     c.frameResident =
@@ -35987,7 +36007,7 @@ void MethodOwnership::walkSuspStmts(
                     ls->declType
                         ? ls->declType
                         : (lc->value ? ctx_.exprType(*lc->value) : nullptr);
-                if (isBorrowBearingRecordOrSpan(lt)) {
+                if (common::isBorrowBearingRecordOrSpan(lt, ctx_)) {
                     SuspCandidate c;
                     c.name = lc->name;
                     c.frameResident =

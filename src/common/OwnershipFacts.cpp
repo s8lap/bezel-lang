@@ -2091,6 +2091,16 @@ bool isBuiltinSpanViewType(const sema::TypeRef* rt) {
            n == "ArraySpan" || n == "ReadOnlyArraySpan";
 }
 
+bool isCancellationTokenType(const sema::TypeRef* rt) {
+    if (!rt || rt->kind != sema::TypeRef::Kind::Named ||
+        rt->isResolvedTypeParam())
+        return false;
+    if (rt->declaration)
+        return rt->declaration->isValueBuiltin &&
+               rt->declaration->name == "CancellationToken";
+    return borrowSpanNameHead(rt) == "CancellationToken";
+}
+
 bool recordFieldIsBorrowCarrying(const sema::TypeRef* ft,
                                  sema::SemaContext& ctx,
                                  const RecordSubstEnv* env) {

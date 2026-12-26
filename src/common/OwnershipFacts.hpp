@@ -1038,6 +1038,9 @@ bool isBorrowBearingRecordOrSpan(const sema::TypeRef* rt,
 // on it.  // per §2.7 rule 1, §4.14, §4.15, §9.7, v0.377
 bool isBuiltinSpanViewType(const sema::TypeRef* rt);
 
+// `CancellationToken` (stdlib §6.1), a record that borrows its source (§30.8).
+bool isCancellationTokenType(const sema::TypeRef* rt);
+
 // §4.16 (v0.307, issue #4751): the `IReadOnlySpan<TElement>` INTERFACE — the
 // unifying read-only surface for every concrete span type (stdlib §4.16).
 // `isBorrowBearingRecordOrSpan` is a declaration-based predicate and does not

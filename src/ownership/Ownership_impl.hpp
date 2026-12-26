@@ -4681,6 +4681,7 @@ private:
         enum class Kind { None, Local, Escapes };
         Kind kind = Kind::None;
         sema::Symbol* sym = nullptr;
+        const ast::CallArgument* argument = nullptr;
     };
     RefOutLocation refOutLocationFor(const ast::CallArgument& arg);
 
@@ -6672,7 +6673,7 @@ private:
     // construction)? "A null-source value holds no reference of any kind", at
     // any depth. A value read back from a local, a parameter or a field is not
     // recognised.
-    bool isNullSourceExpr(const ast::Expr& e) const;
+    bool isNullSourceExpr(const ast::Expr& e);
     bool typeHoldsReference(
         const sema::TypeRef* t, const common::RecordSubstEnv* env,
         std::unordered_set<const sema::TypeSymbol*>& path) const;
