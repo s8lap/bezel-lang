@@ -13207,6 +13207,41 @@ MethodSymbol* ExprTC::findBinaryOperator(const ast::BinaryExpr& be) {
             ctx_.setExprType(const_cast<ast::Expr*>(operand), at);
             return Quality::Converting;
         }
+        // fix #11475 (§25.2 *Restrictions and resolution*, §22.6, §15.1.2,
+        // v0.377): a parameter whose type is NEITHER a named type nor a
+        // primitive — an INLINE ARRAY (§15.1.2) or a FUNCTION type — was
+        // never a candidate, so an operator declaring such a parameter was
+        // unreachable: `b + q` was refused with "operator `+` is not defined
+        // for type `Bag`" where the METHOD twin with the same parameter was
+        // accepted (§22.6's rule, which the method path applies).
+        //
+        // §25.2 draws the candidate set from "the `operator <op>` overloads
+        // declared on the static types of both operands" with no exclusion of
+        // a parameter that is an inline array, and "Parameters match operands
+        // in order" is §22.6's rule — the rule the METHOD path applies. So
+        // the operator path's grader falls back to the METHOD path's own
+        // argument grader (`gradeArgumentCell`, the same one a call with the
+        // same parameter uses) for the parameter kinds its own arms do not
+        // cover. §5.1's conversions and §15.4's collection-literal typing
+        // come with it.
+        //
+        // `Kind::Unit` is NOT covered: §3.5 (#2819) rejects a unit operand
+        // outright, and admitting a `()`-typed parameter here would open the
+        // operator path to a form §3.5's gate must keep refusing.
+        // `Kind::Error` is no type at all (resolution failed; the cascade
+        // diagnostic is already reported), so it stays inapplicable.
+        if (pt->kind == TypeRef::Kind::InlineArray ||
+            pt->kind == TypeRef::Kind::Function) {
+            if (at->kind == TypeRef::Kind::Error)
+                return Quality::Inapplicable;
+            switch (gradeArgumentCell(operand, at, pt, /*isRefOut=*/false,
+                                      /*isGenericCandidate=*/false)) {
+                case CellGrade::Exact: return Quality::Exact;
+                case CellGrade::Convert: return Quality::Converting;
+                case CellGrade::Unknown: return Quality::Unranked;
+                case CellGrade::NotApplicable: return Quality::Inapplicable;
+            }
+        }
         return Quality::Inapplicable;
     };
     struct Ranked {
