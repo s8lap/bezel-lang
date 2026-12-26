@@ -15194,7 +15194,13 @@ void ExprTC::typeBinaryRules(const ast::BinaryExpr& be,
     // only returns true for operator overloads now (not bare Equals/GetHashCode
     // — see #1249).  Positional records, enums, and eligible body records are
     // unaffected.
-    if (op == "=" || op == "<>") {
+    // §7.4: `x = null` and `x <> null` are "a null test in either spelling" of
+    // `x is null`, which compares no value.
+    const auto isNull = [](const ast::Expr* e) {
+        return dynamic_cast<const ast::NullLiteralExpr*>(e) != nullptr;
+    };
+    if ((op == "=" || op == "<>") && !isNull(be.left.get()) &&
+        !isNull(be.right.get())) {
         for (const ast::Expr* operand : {be.left.get(), be.right.get()}) {
             TypeSymbol* ts = memberTargetType(operand);
             if (ts && ts->kind == ast::TypeDeclKind::Record &&
