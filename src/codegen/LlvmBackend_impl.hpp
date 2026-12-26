@@ -22560,6 +22560,64 @@ private:
     llvm::Value* materializeCollectionLiteralForArg(
         const ast::CollectionLiteralExpr* cl, const sema::TypeRef* collTy);
 
+    // fix #11531 / #11532 (§15.4 / §22.5 / §22.7 / §22.8 / §22.10, v0.377):
+    // lower a COLLECTION LITERAL at a TARGET TYPE — the ONE construction every
+    // argument position shares.
+    //
+    // §15.4: "A collection literal has no standalone type. It is well-typed
+    // only in a context that provides the target type" — and the target type
+    // at an argument position is the PARAMETER's type (§22.5 / §22.6), at a
+    // `base(...)` / `this(...)` chain the chained-to constructor's formal
+    // type (§12.8 / §22.7), at the §22.10 inheritance clause's base call the
+    // base constructor's formal type (§22.10 / §22.8 step 1), and at a §22.8
+    // step 0 positional slot the parameter's declared type (§22.10). Every
+    // one of those positions CONSTRUCTS the literal at that type; none of
+    // them may leave the literal's value unset (a null value, or a slot that
+    // keeps its zero default).
+    //
+    // The INLINE-ARRAY target is a §15.1 VALUE type: the aggregate is built
+    // IN PLACE (`lowerInlineArrayLiteralAt`), element by element into a stack
+    // slot and loaded BY VALUE — a different construction from the heap
+    // collectors' `ptr`. The heap-collection targets go through
+    // `materializeCollectionLiteralForArg` (a fresh owned production, §36.4).
+    //
+    // `aggTy` is the aggregate's LLVM type when the caller knows it — the
+    // FIELD SLOT's own type, which for a generic base is the base's layout at
+    // its instantiation (§14.1). Null asks for `lowerTypeRef(targetTy)`.
+    //
+    // Returns null when the target type is not a collection-literal target
+    // (§15.4 admits only the types it lists), or when the literal could not
+    // be built at it.
+    llvm::Value* lowerCollectionLiteralAtTarget(
+        const ast::CollectionLiteralExpr* cl,
+        const sema::TypeRef* targetTy,
+        llvm::Type* aggTy);
+
+    // fix #11531 / #11532 (§15.4 / §15.1 / §22.5 / §22.10, v0.377): build a
+    // COLLECTION LITERAL at an INLINE-ARRAY target — the §15.1 value-type
+    // construction, stated ONCE.
+    //
+    // The aggregate is zeroed FIRST (§15.4 requires exactly N elements, but
+    // sema checks that only at the local-declaration position, so a SHORTER
+    // literal can still reach here and its tail holds the zero default), then
+    // one store per element, the loop bounded by the DECLARED extent, and the
+    // aggregate is loaded BY VALUE. The element conversion is the one the
+    // explicit-argument arm uses (`inlineArraySlotValue` → §5.1 / §7.2) and
+    // an element of INTERFACE type is boxed (§8.6).
+    //
+    // `targetTy` is the target type (the parameter's declared type), already
+    // resolved: its `arrayElement` types the literal's elements (§15.4). The
+    // literal's ELEMENTS are the CALLER'S expressions (§22.5), so the caller
+    // must have the caller's substitution installed.
+    //
+    // Returns null when the aggregate's extent could not be resolved (#4514:
+    // an extent that is neither an AST literal nor a folded `arraySizeValue >=
+    // 0` lowers to the bare `i32` placeholder, not an array).
+    llvm::Value* lowerInlineArrayLiteralAt(
+        const ast::CollectionLiteralExpr* cl,
+        const sema::TypeRef* targetTy,
+        llvm::Type* aggTy);
+
     // fix #2957 (§15.4.1, v0.240): materialize a sequence-literal `[…]` against a
     // USER-defined target type that opts into the literal protocol by declaring a
     // static `FromCollectionLiteral` factory (§15.4.1). Two recognized signatures:
@@ -27984,9 +28042,17 @@ private:
     // under the constructed type's substitution) and, for a non-`owned`
     // parameter, registers the unbound-temporary scope-exit disposal (the
     // #7042 rule). Null when `e` is not a literal or `fldTy` is null.
+    //
+    // fix #11531 (§15.4 / §15.1 / §22.8 step 0 / §22.10, v0.377): the target
+    // may be an INLINE ARRAY — a §15.1 value type, built IN PLACE — so the
+    // literal is no longer confined to the heap-collection targets.
+    // `aggTy` is the aggregate's LLVM type (the FIELD SLOT's own type, which
+    // for a generic base is the base's layout at its instantiation, §14.1);
+    // null asks for `lowerTypeRef(fldTy)`.
     llvm::Value* lowerPositionalSlotLiteral(const ast::Expr& e,
                                             const sema::FieldSymbol* fs,
-                                            const sema::TypeRef* fldTy);
+                                            const sema::TypeRef* fldTy,
+                                            llvm::Type* aggTy);
 
     // fix #3777 (§22.5 / §22.10 / §22.8 step 0, v0.286): the ONE §22.5 default
     // materialization for a §22.10 positional parameter — the LOCAL `:= Expr`

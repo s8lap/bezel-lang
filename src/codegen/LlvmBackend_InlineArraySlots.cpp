@@ -266,6 +266,104 @@ llvm::Value* Emitter::inlineArraySlotValue(llvm::Value* v,
     return v;
 }
 
+// fix #11531 / #11532 (§15.4 / §15.1 / §22.5 / §22.10, v0.377): build a
+// COLLECTION LITERAL at an INLINE-ARRAY target — the §15.1 value-type
+// construction, stated ONCE.
+//
+// §15.4: "A collection literal has no standalone type. It is well-typed only
+// in a context that provides the target type" — and §15.1 makes an inline
+// array `[N]T` a VALUE type: the aggregate is built IN PLACE (element by
+// element into a stack slot, loaded BY VALUE), which is a different
+// construction from the heap collectors' `ptr`. Before this helper the
+// construction was written out at each position that admits an inline-array
+// target — the explicit call argument (`buildOrderedArgs`), the §22.10
+// positional slot (`storePrimaryCtorPositionalArgs`), the §22.5 default, the
+// imported formal and the `return` — and the positions that did NOT have a
+// copy of their own (the §22.8 step 0 base slot, the §22.10 inheritance
+// clause's base call and the `base(...)` / `this(...)` chain argument) had no
+// construction at all: the literal lowered to null (the #1386 ICE) or the
+// slot kept its zero default.
+//
+// The aggregate is zeroed FIRST (§15.4 requires exactly N elements, but sema
+// checks that only at the local-declaration position, so a SHORTER literal
+// can still reach here and its tail holds the zero default), then one store
+// per element, the loop bounded by the DECLARED extent (an OVER-long literal
+// cannot write past the aggregate), and the aggregate is loaded BY VALUE.
+//
+// `targetTy` is the target type (the parameter's declared type), already
+// resolved: its `arrayElement` types the literal's elements (§15.4). The
+// literal's ELEMENTS are the CALLER'S expressions (§22.5), so the caller
+// must have the caller's substitution installed.
+//
+// `aggTy` is the aggregate's LLVM type — the FIELD SLOT's own type when the
+// caller stores into a slot (a generic base's slot is laid out at its
+// instantiation, §14.1); null asks for `lowerTypeRef(targetTy)`.
+//
+// Returns null when the aggregate's extent could not be resolved (#4514: an
+// extent that is neither an AST literal nor a folded `arraySizeValue >= 0`
+// lowers to the bare `i32` placeholder, not an array).
+llvm::Value* Emitter::lowerInlineArrayLiteralAt(
+        const ast::CollectionLiteralExpr* cl,
+        const sema::TypeRef* targetTy,
+        llvm::Type* aggTy) {
+    if (!cl || !targetTy) return nullptr;
+    if (!aggTy) aggTy = lowerTypeRef(targetTy);
+    auto* aty = llvm::dyn_cast<llvm::ArrayType>(aggTy);
+    if (!aty) return nullptr;
+    llvm::AllocaInst* slot = entryAlloca(aty);
+    builder_.CreateStore(llvm::ConstantAggregateZero::get(aty), slot);
+    llvm::Type* elTy = aty->getElementType();
+    for (std::size_t k = 0; k < cl->elements.size() && k < aty->getNumElements();
+         ++k) {
+        if (!cl->elements[k]) continue;
+        llvm::Value* ev =
+            lowerCollectionElementAtTargetType(*cl->elements[k],
+                                               targetTy->arrayElement);
+        if (!ev) {
+            // §3.2 / §15.1 / §17.11: a UNIT-typed element is not a lowering
+            // failure — `lowerExpr` returns null for it (#3421's convention).
+            // The shared unit-typed-element decision (#3712) answers it.
+            ev = lowerCollectionLiteralElementOrUnitNull(*cl->elements[k],
+                                                         elTy);
+        }
+        if (!ev) {
+            // #1386: ICE — lowerExpr returned null for an inline-array
+            // element; the expression kind is not yet handled by codegen.
+            ctx_.diagnostics().report(
+                Severity::Error, cl->elements[k]->span.begin,
+                "internal: lowerExpr returned null for inline-array element "
+                "in a collection literal — #1386");
+            continue;
+        }
+        // fix #10761 (§5.1 / §15.4 / §15.1, v0.361): the ONE element
+        // conversion (see lowerLocalDecl's inline-array literal arm, #10620).
+        ev = inlineArraySlotValue(ev, targetTy->arrayElement,
+                                   cl->elements[k].get());
+        if (ev->getType() != elTy && ev->getType()->isIntegerTy() &&
+            elTy->isIntegerTy()) {
+            unsigned eb = ev->getType()->getIntegerBitWidth();
+            unsigned db = elTy->getIntegerBitWidth();
+            ev = db > eb ? builder_.CreateSExt(ev, elTy)
+                         : builder_.CreateTrunc(ev, elTy);
+        }
+        // §8.6: a VALUE-typed element stored where an INTERFACE is expected
+        // is boxed — the field-initializer arm's own conversion (#4317 /
+        // #4427). A no-op for a CLASS element (already a bare pointer) and
+        // for any non-Object/interface element type.
+        ev = boxForTarget(ev, targetTy->arrayElement, cl->elements[k].get());
+        // §15.1: an element of NULLABLE-VALUE type (`[3]int?`) occupies the
+        // tagged `{hasValue, T}` slot, so the element is wrapped into it —
+        // the explicit-argument arm's own conversion (#1382).
+        builder_.CreateStore(
+            coerceToNullableSlot(elTy, ev),
+            builder_.CreateGEP(aty, slot,
+                               {builder_.getInt32(0),
+                                builder_.getInt32(static_cast<unsigned>(k))}));
+    }
+    return inlineArrayLiteralLeaving(cl, builder_.CreateLoad(aty, slot),
+                                     targetTy);
+}
+
 llvm::Value* Emitter::inlineArrayLiteralLeaving(const ast::Expr* lit,
                                                 llvm::Value* arr,
                                                 const sema::TypeRef* arrTy) {

@@ -11241,6 +11241,39 @@ llvm::Value* Emitter::materializeCollectionLiteralForArg(
     return materializeHeapCollectionLiteral(cl, collTy);
 }
 
+// fix #11531 / #11532 (§15.4 / §15.1 / §22.5 / §22.7 / §22.8 / §22.10,
+// v0.377): lower a COLLECTION LITERAL at a TARGET TYPE — the ONE
+// construction every argument position shares.
+//
+// §15.4: "A collection literal has no standalone type. It is well-typed only
+// in a context that provides the target type" — and the target type at an
+// argument position is the PARAMETER's type (§22.5 / §22.6), at a `base(...)`
+// / `this(...)` chain the chained-to constructor's formal type (§12.8 /
+// §22.7), at the §22.10 inheritance clause's base call the base
+// constructor's formal type (§22.10 / §22.8 step 1), and at a §22.8 step 0
+// positional slot the parameter's declared type (§22.10).
+//
+// The INLINE-ARRAY target is a §15.1 VALUE type and is built IN PLACE
+// (`lowerInlineArrayLiteralAt`); the heap-collection targets are built by
+// `materializeCollectionLiteralForArg` (a fresh owned production, §36.4).
+//
+// Returns null when the target type is not a collection-literal target (§15.4
+// admits only the types it lists), or when the literal could not be built at
+// it — the caller then declines, as it does for any other unlowerable
+// expression.
+llvm::Value* Emitter::lowerCollectionLiteralAtTarget(
+        const ast::CollectionLiteralExpr* cl,
+        const sema::TypeRef* targetTy,
+        llvm::Type* aggTy) {
+    if (!cl || !targetTy) return nullptr;
+    // §15.4: the dictionary literal form `[k: v, …]` targets only the
+    // built-in Dictionary families, so an inline-array target takes the
+    // SEQUENCE form only.
+    if (targetTy->kind == sema::TypeRef::Kind::InlineArray && !cl->isDict)
+        return lowerInlineArrayLiteralAt(cl, targetTy, aggTy);
+    return materializeCollectionLiteralForArg(cl, targetTy);
+}
+
 // fix #10554 / #10559 (§22.5 / §15.4 / §15.1 / §28.3, v0.361): the ONE
 // materialization of a COLLECTION LITERAL against an IMPORTED formal's
 // declared type — the shared body of the §22.5 METHOD-parameter default
