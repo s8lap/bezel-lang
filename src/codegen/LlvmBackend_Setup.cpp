@@ -12613,6 +12613,63 @@ void Emitter::emitChainCall(const ast::CallExpr* call, bool isThis,
             }
         } else {
             v = lowerExpr(*a.value);
+            // fix #11347 / #11532 (§15.4 / §15.1 / §22.5 / §22.7, v0.377):
+            // a COLLECTION LITERAL names no type of its own (§15.4): it is
+            // CONSTRUCTED at the parameter's type. The ordinary call-argument
+            // path does that (`buildOrderedArgs`); this chain path did not, so
+            // `lowerExpr` returned null for the literal and the program was
+            // REFUSED with the #1386 ICE ("lowerExpr returned null for
+            // base-constructor argument") — issue #11347, for every literal
+            // kind §15.4 admits.
+            //
+            // The construction is the ONE the argument positions share
+            // (`lowerCollectionLiteralAtTarget`): an INLINE-ARRAY target is a
+            // §15.1 value type, built IN PLACE, and a heap-collection target
+            // is a fresh owned production (§36.4).
+            //
+            // §37.6: at a PLAIN (borrowing) formal the fresh collection stays
+            // the CALLER's — an unbound owned temporary, released once at
+            // scope exit (the rule the borrow-parameter literal arm of
+            // `buildOrderedArgs` follows). An `owned` formal takes it (§22.3
+            // / §38.2) and the callee discharges it.
+            if (!v) {
+                if (auto* lit =
+                        dynamic_cast<const ast::CollectionLiteralExpr*>(
+                            a.value.get())) {
+                    const sema::TypeRef* fty =
+                        formalType(static_cast<std::size_t>(pi));
+                    llvm::Type* calleeFormalTy = nullptr;
+                    if (calleeFn &&
+                        static_cast<std::size_t>(pi) + 1 <
+                            calleeFn->getFunctionType()->getNumParams())
+                        calleeFormalTy = calleeFn->getFunctionType()
+                                             ->getParamType(
+                                                 static_cast<unsigned>(pi) + 1);
+                    v = lowerCollectionLiteralAtTarget(
+                        lit, fty,
+                        fty && fty->kind ==
+                                    sema::TypeRef::Kind::InlineArray
+                            ? calleeFormalTy
+                            : nullptr);
+                    if (v && fty &&
+                        fty->kind != sema::TypeRef::Kind::InlineArray &&
+                        formalMod != "owned") {
+                        // The registration channel is the chain site's own:
+                        // the leading `base(...)` / `this(...)` chain call runs
+                        // BEFORE the constructor body's root dispose scope
+                        // exists, so the discharge is queued on
+                        // `pendingChainOutDisposals_` and drained into the
+                        // ROOT scope by the first `lowerScopedBlock` — the
+                        // SAME channel #10616's fresh class producer uses.
+                        std::vector<Disposal>& sink =
+                            chainOutsideScopes ? pendingChainOutDisposals_
+                                               : disposeStack_.back();
+                        llvm::AllocaInst* slot = allocCleanupSlot();
+                        builder_.CreateStore(v, slot);
+                        sink.push_back(buildCollectionTempDisposal(slot, fty));
+                    }
+                }
+            }
             // fix #3433 (§4.7 / §22.7, v0.283): a unit-typed argument has NO
             // lowered value — `()` lowers to LLVM `void`, so `lowerExpr`
             // returns null for it — and the chain target's signature still has
@@ -14068,6 +14125,78 @@ void Emitter::emitImplicitBase(const sema::TypeSymbol* cls, llvm::Value* obj,
                         if (!a.value) { ok = false; break; }
                         llvm::Value* v = lowerExpr(*a.value);
                         const std::size_t fi = formalForArg(i);
+                        // fix #11532 (§15.4 / §15.1 / §22.5 / §22.8 step 1 /
+                        // §22.10, v0.377): a COLLECTION LITERAL names no type of
+                        // its own (§15.4): it is CONSTRUCTED at the
+                        // parameter's type. The ordinary call-argument path
+                        // does that (`buildOrderedArgs`); this clause's base
+                        // call did not, so `lowerExpr` returned null for the
+                        // literal and the program was REFUSED with the #1386
+                        // ICE ("lowerExpr returned null for positional
+                        // base-constructor argument") — issue #11532, for
+                        // every literal kind §15.4 admits.
+                        //
+                        // The construction is the ONE the argument positions
+                        // share (`lowerCollectionLiteralAtTarget`): an
+                        // INLINE-ARRAY target is a §15.1 value type, built IN
+                        // PLACE, and a heap-collection target is a fresh owned
+                        // production (§36.4).
+                        //
+                        // §37.6: at a PLAIN (borrowing) formal the fresh
+                        // collection stays the CALLER's — an unbound owned
+                        // temporary, released once at scope exit (the rule the
+                        // borrow-parameter literal arm of `buildOrderedArgs`
+                        // follows). An `owned` formal takes it (§22.3 /
+                        // §38.2) and the callee discharges it.
+                        if (!v) {
+                            if (auto* lit =
+                                    dynamic_cast<const ast::CollectionLiteralExpr*>(
+                                        a.value.get())) {
+                                const sema::TypeRef* fty =
+                                    fi < bt->params.size()
+                                        ? paramTypeOf(bt->params[fi])
+                                        : nullptr;
+                                if (fty && baseInst)
+                                    fty = types_->substitute(
+                                        fty, baseInst->semaTypes);
+                                llvm::Type* calleeFormalTy =
+                                    bce.fn->getFunctionType()->getParamType(
+                                        fi + 1);
+                                v = lowerCollectionLiteralAtTarget(
+                                    lit, fty,
+                                    fty && fty->kind ==
+                                                sema::TypeRef::Kind::InlineArray
+                                        ? calleeFormalTy
+                                        : nullptr);
+                                std::string_view formalMod;
+                                if (fi < bt->params.size())
+                                    if (auto* ps =
+                                            dynamic_cast<sema::ParameterSymbol*>(
+                                                bt->params[fi]))
+                                        formalMod = ps->modifier;
+                                if (v && fty &&
+                                    fty->kind !=
+                                        sema::TypeRef::Kind::InlineArray &&
+                                    formalMod != "owned") {
+                                    // The clause's arguments are lowered in
+                                    // this frame, before the constructor's
+                                    // first scope: what they leave to dispose
+                                    // (§37.6) is released after the base call,
+                                    // as for `base(...)` — the clause site's own
+                                    // root cleanup scope.
+                                    std::vector<Disposal>& sink =
+                                        disposeStack_.empty()
+                                            ? pendingChainOutDisposals_
+                                            : disposeStack_.back();
+                                    llvm::AllocaInst* slot =
+                                        allocCleanupSlot();
+                                    builder_.CreateStore(v, slot);
+                                    sink.push_back(
+                                        buildCollectionTempDisposal(slot,
+                                                                    fty));
+                                }
+                            }
+                        }
                         // fix #3433 (§4.7 / §22.8 / §11.1, v0.283): the
                         // inheritance-clause face of the same gap — see the
                         // `base(...)` site in emitChainCall above. §11.1's
