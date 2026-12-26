@@ -2037,6 +2037,7 @@ private:
         std::uint32_t first = UINT32_MAX;
         std::uint32_t second = 0;
         std::uint32_t begin = 0;  // where the loop statement starts
+        std::uint32_t end = 0;    // and where it ends
         std::vector<const ast::Node*> decls;
         // issue #9678: the pre-scan met an expression / statement kind it
         // does not walk inside this body, so a read of a holder could have
@@ -2048,6 +2049,7 @@ private:
         std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>>
             rebinds;
         unsigned baseDepth = 0;
+        unsigned baseTry = 0;  // the `try` statements around the loop
     };
     std::vector<LoopBodyScan> loopBodySpans_;
     // §39.2: "some path from the site reaches a later use of it". No path leads
@@ -2055,16 +2057,31 @@ private:
     // and before `unreachedUntil`: the other arms, or everything after an arm
     // that returns or throws.
     struct ArmLeft {
-        std::uint32_t begin;
-        std::uint32_t end;
-        std::uint32_t unreachedUntil;
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
+        std::uint32_t unreachedUntil = 0;
+        // Where the innermost loop starts, if every path through the arm leaves it.
+        std::uint32_t leftLoop = UINT32_MAX;
+        // The assignments that every path through the arm reaches.
+        std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
     };
     std::vector<ArmLeft> armsLeft_;
+    struct ArmScan {
+        unsigned depth;
+        std::unordered_map<const sema::Symbol*, std::vector<BorrowRebind>> rebinds;
+    };
+    std::vector<ArmScan> borrowArms_;  // the arms being scanned, innermost last
+    std::vector<std::uint32_t> borrowJumps_;  // every `break` and `continue`
+    // Whether no iteration of the loop that starts at `loop` follows `offset`.
+    bool leavesLoopAfter(std::uint32_t offset, std::uint32_t loop) const;
     unsigned borrowUseTryDepth_ = 0;
     // The body of a `for` and what its iterable borrows (§29.2, §39.2).
     struct LoopSource {
         std::uint32_t begin;
         std::uint32_t end;
+        // Where the loop starts, if leaving it uses the source no more: an inline
+        // array has no enumerator to dispose. UINT32_MAX for any other source.
+        std::uint32_t freeAtExit;
         std::vector<const sema::Symbol*> sources;
     };
     std::vector<LoopSource> loopSources_;
@@ -2077,6 +2094,11 @@ private:
     // an element, and whether the scan is inside such a stored value.
     std::unordered_set<const sema::Symbol*> borrowStoredOut_;
     unsigned borrowStoreDepth_ = 0;
+    // The same for the operands of a call that may keep them (`mayStoreOperand`).
+    std::unordered_set<const sema::Symbol*> borrowGivenAway_;
+    unsigned borrowGivenDepth_ = 0;
+    // The locals that a lambda body reads.
+    std::unordered_set<const sema::Symbol*> borrowCaptured_;
     // The locals that may take a borrow from each local, by an initializer, an
     // assignment, a pattern or a loop, and the ones that take the value that is
     // being scanned.
@@ -6981,11 +7003,9 @@ private:
     void noteStoredValues(sema::LocalSymbol* local, const ast::Expr& value);
     void noteStoredValues(const ast::AssignmentStmt& as);
     void noteStoredValues(const ast::CallExpr& call);
-    // Whether a call may store an argument in its receiver or in another argument:
-    // a storing member of a built-in collection, or a method, a constructor
-    // (`callee` is null) or a function value that is given an object to keep it in.
-    bool mayStoreArgument(const ast::Expr* callee,
-                          const std::vector<ast::CallArgument>& args) const;
+    // Whether `e` is a call, a construction, an operator or an indexer read that may
+    // store one of its operands: it is also given an object to keep it in.
+    bool mayStoreOperand(const ast::Expr& e) const;
     // `copied`: `element` is a sequence whose elements are stored, one by one.
     void addStoredValue(const ast::Expr& collection, const ast::Expr& element,
                         bool copied = false);
