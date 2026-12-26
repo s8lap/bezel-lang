@@ -12476,6 +12476,8 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             slot || targetIsOwnedField(*as.target))
             handleOwnedFieldAssignment(as, /*borrowAlreadyFlagged=*/false,
                                        slot);
+        // fix #9269 (§6.6, §9.7, §37.3): and what `:=` refuses of a fresh value.
+        refuseStoreFromTemporary(as, /*borrowAlreadyFlagged=*/false);
         // The same at the slot or the property that `:=` gives an owned value.
         if ((indexerSetterTakesOwned(*as.target) ||
              propertySetterTakesOwned(*as.target)) &&
