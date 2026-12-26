@@ -6600,6 +6600,20 @@ void MethodOwnership::collectReturnBorrowRoots(
         if (co->right) collectReturnBorrowRoots(*co->right, opHow, out);
         return;
     }
+    // fix #8836 (§36.4, the `if`/`case` row, K7.2, v0.377): an unmarked name
+    // written as an arm "remains a borrow arm", so each arm is a source, as each
+    // `??` operand is. A mixed pair of arms is K7.3's error, reported already.
+    if (armMeetReported_.count(&e)) return;
+    if (auto* cond = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (cond->thenValue) collectReturnBorrowRoots(*cond->thenValue, how, out);
+        if (cond->elseValue) collectReturnBorrowRoots(*cond->elseValue, how, out);
+        return;
+    }
+    if (auto* ce = dynamic_cast<const ast::CaseExpr*>(&e)) {
+        for (const auto& arm : ce->arms)
+            if (arm.exprBody) collectReturnBorrowRoots(*arm.exprBody, how, out);
+        return;
+    }
     if (auto* bx = dynamic_cast<const ast::BindExpr*>(&e)) {
         // A binding atom is the value of its body — not a new derivation.
         if (bx->body) collectReturnBorrowRoots(*bx->body, how, out);
@@ -12578,6 +12592,16 @@ sema::Symbol* MethodOwnership::objectTypedOwnedRootBorrowSource(
     return sym;
 }
 
+sema::Symbol* MethodOwnership::shorterLivedSource(sema::Symbol* a,
+                                                  sema::Symbol* b) const {
+    if (!a || !b) return a ? a : b;
+    const auto depth = [&](const sema::Symbol* s) {
+        const auto it = localDepth_.find(s->decl);
+        return it == localDepth_.end() ? -1 : it->second;
+    };
+    return depth(b) > depth(a) ? b : a;
+}
+
 sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
     // §31.1 (issue #392) — a re-borrow of a catch-bound exception variable.
     // `var b := ex;` binds `b` to the in-flight exception's borrow; the source
@@ -12668,16 +12692,29 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
     // fix #4948 (§28.3 K7.2/K2.2, v0.307): `a ?? b` borrows "the union of
     // the arms' source sets" — either operand may be the value selected (a
     // `(a ?? b)!` / `as` wrapper is peeled first, as above). This
-    // function reports ONE source, so it reports the first escape-relevant one
-    // the operands carry (left, then right), which is exactly what the
-    // store/return escape checks consuming it need: `var b := (x as W) ?? g;`
-    // and `_items.Add((x as W) ?? g)` re-borrow `x` whenever `x` is selected.
+    // function reports ONE source, the operand's whose scope ends first
+    // (`shorterLivedSource`), which is what the store and return escape checks
+    // need: `var b := (x as W) ?? g;` and `_items.Add((x as W) ?? g)` re-borrow
+    // `x` whenever `x` is selected.
     if (const auto* co =
             dynamic_cast<const ast::BinaryExpr*>(peelTopCastBang(&rhs));
         co && co->op == "??") {
-        if (co->left)
-            if (sema::Symbol* s = borrowSourceForExpr(*co->left)) return s;
-        return co->right ? borrowSourceForExpr(*co->right) : nullptr;
+        return shorterLivedSource(
+            co->left ? borrowSourceForExpr(*co->left) : nullptr,
+            co->right ? borrowSourceForExpr(*co->right) : nullptr);
+    }
+    // fix #8885 (§36.4, the `if`/`case` and binding-atom rows, K7.2, v0.377): the
+    // arms of an `if` or `case` expression keep their sources as those of `??`
+    // do, and an atom is classified as its body is.
+    if (const ast::Expr* join = peelTopCastBang(&rhs);
+        dynamic_cast<const ast::ConditionalExpr*>(join) ||
+        dynamic_cast<const ast::CaseExpr*>(join) ||
+        common::peelBindAtomToBody(join) != join) {
+        sema::Symbol* source = nullptr;
+        forEachValueArm(*join, [&](const ast::Expr& arm) {
+            source = shorterLivedSource(source, borrowSourceForExpr(arm));
+        });
+        return source;
     }
     // fix #5225 (§28.3 returns table source 1 `this`, K2.2, v0.313): a call
     // whose resolved callee returns only receiver-sourced borrows (`return
@@ -18922,6 +18959,7 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
     if (!rt) rt = ctx_.exprType(dest);
     if (!rt || rt->kind != sema::TypeRef::Kind::Named || rt->declaration)
         return false;
+    bool owningLiteral = false;
     {
         std::string_view head;
         if (!rt->aliasResolvedHead.empty())
@@ -18944,6 +18982,9 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
             head == "OwningStack" || head == "OwningQueue" ||
             head == "OwningLinkedList" || head == "OwningSlotMap";
         if (!collectionFamily) return false;
+        owningLiteral = head.starts_with("Owning") &&
+                        dynamic_cast<const ast::CollectionLiteralExpr*>(
+                            lookThroughForceUnwrap(&rhs));
     }
 
     // §28.11 / §9.7: a copy whose elements carry no borrow is a copy and
@@ -19049,6 +19090,9 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
         const OwnedSourceKinds kinds =
             destOutlivesFrame ? OwnedSourceKinds::LocalOrOwnedParam
                               : OwnedSourceKinds::LocalOnly;
+        // A borrow in a slot of an owning literal is refused as one (§15.4), and
+        // that error stands for the escape too. #8885
+        if (owningLiteral && storesProvenBorrow(*v)) continue;
         sema::Symbol* src = ownedLocalBorrowSource(*v, kinds);
         if (!src && scope == EscapeScope::LambdaBody)
             src = enclosingFrameOwnedLocalBorrowSource(*v, kinds);
@@ -19637,6 +19681,14 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
                             return false;
                 }
             }
+            // fix #8885: the same for an `if`, a `case` and a binding atom, and
+            // for arms that K7.3 has reported as mixed.
+            if ((dynamic_cast<const ast::ConditionalExpr*>(core) ||
+                 dynamic_cast<const ast::CaseExpr*>(core) ||
+                 common::peelBindAtomToBody(core) != core) &&
+                (ownedLocationSourceIsBorrow(*as.value) ||
+                 armMeetReported_.count(core)))
+                return false;
         }
     }
 

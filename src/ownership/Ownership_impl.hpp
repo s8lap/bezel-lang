@@ -4990,6 +4990,9 @@ private:
     // flagged. Conservative: returns null when it cannot prove an owned
     // source, so it never manufactures a false escape.
     sema::Symbol* borrowSourceForExpr(const ast::Expr& rhs);
+    // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
+    // reports one: the one whose scope ends first bounds the value.
+    sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b) const;
 
     // §28.3 (v0.180) consume-site freeze pre-pass. Walk the method body once,
     // recording every READ-use of a local into borrowUseOffsets_ and the extent
