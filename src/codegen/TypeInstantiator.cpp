@@ -64,6 +64,36 @@ const sema::TypeRef* TypeInstantiator::substitute(
         copy->arrayElement = const_cast<sema::TypeRef*>(sub);
         return adopt(std::move(copy));
     }
+    if (t->kind == sema::TypeRef::Kind::Function) {
+        // §27.1: a function type names type parameters in its return slot and
+        // in its parameter slots, so the substitution reaches them too: a
+        // member declared `Fn: () -> R` in `RF<R>` is the GENERIC declaration,
+        // and at a receiver that binds `R` the call's type is the
+        // instantiation (`() -> string`), not the generic one.
+        bool changed = false;
+        sema::TypeRef* newReturn = t->funcReturn;
+        if (t->funcReturn) {
+            const sema::TypeRef* sub = substitute(t->funcReturn, map);
+            newReturn = const_cast<sema::TypeRef*>(sub);
+            if (sub != t->funcReturn) changed = true;
+        }
+        std::vector<sema::TypeRef::FuncParam> newParams;
+        newParams.reserve(t->funcParams.size());
+        for (const auto& p : t->funcParams) {
+            sema::TypeRef::FuncParam np = p;
+            if (p.type) {
+                const sema::TypeRef* sub = substitute(p.type, map);
+                np.type = const_cast<sema::TypeRef*>(sub);
+                if (sub != p.type) changed = true;
+            }
+            newParams.push_back(std::move(np));
+        }
+        if (!changed) return t;
+        auto copy = std::make_unique<sema::TypeRef>(*t);
+        copy->funcReturn = newReturn;
+        copy->funcParams = std::move(newParams);
+        return adopt(std::move(copy));
+    }
     return t;
 }
 

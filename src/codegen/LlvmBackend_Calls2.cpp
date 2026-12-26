@@ -12669,9 +12669,52 @@ sema::MethodSymbol* Emitter::findStaticInterfaceImplementation(
     return nullptr;
 }
 
+// §14.1 / §2.5 (fix #711): is `arg` a BARE generic-parameter reference (as
+// opposed to a concrete or constructed type)? Locally that is a single-part
+// Named ref with no declaration; an IMPORTED base ref has no astNode at all and
+// carries the name on `importedName` (ModuleLoader::convert, §2.5/#495).
+static bool isBareTypeParamRef(const sema::TypeRef* arg) {
+    return arg && arg->kind == sema::TypeRef::Kind::Named && !arg->declaration &&
+           ((arg->astNode && arg->astNode->name &&
+             arg->astNode->name->parts.size() == 1) ||
+            (!arg->astNode && !arg->importedName.empty()));
+}
+
+// §14.1: does this FUNCTION type name a type PARAMETER? A member declared
+// `Fn: () -> R` is the GENERIC declaration; the call site uses its
+// instantiation, whose return does not lower to the i32 placeholder.
+static bool functionTypeNamesTypeParam(const sema::TypeRef* ft) {
+    if (!ft || ft->kind != sema::TypeRef::Kind::Function) return false;
+    if (isBareTypeParamRef(ft->funcReturn)) return true;
+    for (const auto& p : ft->funcParams)
+        if (isBareTypeParamRef(p.type)) return true;
+    return false;
+}
+
 llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     LegacyOwnership legacyStr(*this, RcKind::String);  // #9543 P0.4
     if (!call.callee) return nullptr;
+    // §14.1: the function type a MEMBER's call site uses. A member declared
+    // `Fn: () -> R` in `RF<R>` is the GENERIC declaration; the RECEIVER binds
+    // that parameter (`r: RF<string>`), so the call's type is the
+    // instantiation (`() -> string`) — the generic one's return lowers to the
+    // i32 placeholder, and a call that kept it produced an i32 where the
+    // closure returns a pointer (#11485).
+    auto memberFnTypeAtReceiver = [&](const sema::TypeRef* declared,
+                                       const ast::Expr* callee,
+                                       const sema::TypeSymbol* owner)
+                                       -> const sema::TypeRef* {
+        if (!declared || declared->kind != sema::TypeRef::Kind::Function)
+            return declared;
+        if (!functionTypeNamesTypeParam(declared)) return declared;
+        const ast::Expr* recv = nullptr;
+        if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(callee))
+            recv = ma->target.get();
+        if (!recv) return declared;
+        const auto bindings = receiverFormalBindings(recv, owner, nullptr);
+        if (bindings.empty()) return declared;
+        return types_->substitute(declared, bindings);
+    };
     // fix #7600 (§22.5, v0.350): the written-order pre-pass runs BEFORE every
     // arm. Several built-in arms (static `string.Repeat`, `StringBuilder`
     // Insert / Remove / Replace) sit above the old position of this pre-pass
@@ -14626,36 +14669,42 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         llvm::Type* retTy = rt->funcReturn
                                 ? lowerTypeRef(rt->funcReturn)
                                 : llvm::Type::getVoidTy(llvm_);
-        // CG-generic: if return type is i32 (unresolved generic param C),
+        // §14.1: is the function type's return a type PARAMETER that the
+        // ACTIVE substitution does NOT bind? A bound parameter has a KNOWN
+        // shape (`lowerTypeRef` above resolved it); an unbound one is the
+        // ERASED TEMPLATE's, whose shape is unknown here. The test is NOT
+        // "the return lowers to i32": `T := int` lowers to i32 exactly like
+        // the placeholder of an unbound one, and reading that i32 as
+        // "unresolved" made the call's result a POINTER where the callee
+        // returns an int (#11485).
+        const bool retParamUnbound =
+            isBareTypeParamRef(rt->funcReturn) &&
+            substLlFind(rt->funcReturn) == subst_.llvmTypes().end();
+        // CG-generic: if the return type is an unresolved generic param C,
         // try to resolve via the callee's localGenericSubst_.  This handles
         // the case of a generic method returning a function type (B)->C where
         // C is a type parameter — the local variable's stored substitution
         // maps C to the concrete type (e.g. f64 for Curried<…,double>).
-        if (retTy == i32() && rt->funcReturn) {
-            auto* fr = rt->funcReturn;
-            if (fr->kind == sema::TypeRef::Kind::Named && !fr->declaration &&
-                fr->astNode && fr->astNode->name &&
-                fr->astNode->name->parts.size() == 1) {
-                std::string_view paramName = fr->headName();
-                // Look up in the callee's localGenericSubst_.
-                sema::Symbol* calleeSym2 = ctx_.exprSymbol(*call.callee);
-                const ast::Node* decl = nullptr;
-                if (auto* loc = dynamic_cast<sema::LocalSymbol*>(calleeSym2))
-                    decl = loc->decl;
-                if (decl) {
-                    auto lit = localGenericSubst_.find(decl);
-                    if (lit != localGenericSubst_.end()) {
-                        auto sit = lit->second.find(paramName);
-                        if (sit != lit->second.end() && sit->second != i32())
-                            retTy = sit->second;
-                    }
-                }
-                // Also try current subst_.
-                if (retTy == i32()) {
-                    auto sit = subst_.llvmTypes().find(paramName);
-                    if (sit != subst_.llvmTypes().end() && sit->second != i32())
+        if (retParamUnbound) {
+            std::string_view paramName = rt->funcReturn->headName();
+            // Look up in the callee's localGenericSubst_.
+            sema::Symbol* calleeSym2 = ctx_.exprSymbol(*call.callee);
+            const ast::Node* decl = nullptr;
+            if (auto* loc = dynamic_cast<sema::LocalSymbol*>(calleeSym2))
+                decl = loc->decl;
+            if (decl) {
+                auto lit = localGenericSubst_.find(decl);
+                if (lit != localGenericSubst_.end()) {
+                    auto sit = lit->second.find(paramName);
+                    if (sit != lit->second.end() && sit->second != i32())
                         retTy = sit->second;
                 }
+            }
+            // Also try current subst_.
+            if (retTy == i32()) {
+                auto sit = subst_.llvmTypes().find(paramName);
+                if (sit != subst_.llvmTypes().end() && sit->second != i32())
+                    retTy = sit->second;
             }
         }
         std::vector<llvm::Type*> allArgTys;
@@ -14907,21 +14956,19 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // AND its type parameter name matches at least one of the param type
         // parameter names — this ensures '(T)->T' upgrades but '(S)->A' does not
         // (different type params mean S=string doesn't imply A=string).
-        if (retTy == i32() && !args.empty() &&
-            rt->funcReturn &&
-            rt->funcReturn->kind == sema::TypeRef::Kind::Named &&
-            !rt->funcReturn->declaration &&
-            rt->funcReturn->astNode && rt->funcReturn->astNode->name &&
-            rt->funcReturn->astNode->name->parts.size() == 1) {
+        //
+        // §14.1: "unresolved" is the substitution's answer, not the LLVM
+        // type's, so the guess is made for an UNBOUND parameter alone: for a
+        // bound one it turned the call's result into a pointer where the
+        // callee returns an int, and the caller's `ret` then carried that
+        // pointer into an int-typed function (#11485).
+        if (retParamUnbound && !args.empty()) {
             std::string_view retParamName = rt->funcReturn->headName();
             // Check if any param has the same type parameter name.
             bool retMatchesParam = false;
             for (const auto& fp : rt->funcParams) {
                 if (!fp.type) continue;
-                if (fp.type->kind == sema::TypeRef::Kind::Named &&
-                    !fp.type->declaration && fp.type->astNode &&
-                    fp.type->astNode->name &&
-                    fp.type->astNode->name->parts.size() == 1 &&
+                if (isBareTypeParamRef(fp.type) &&
                     fp.type->headName() == retParamName) {
                     retMatchesParam = true; break;
                 }
@@ -15179,7 +15226,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // because the declared type already IS the function type; the generic
         // case needs the call-site substituted type — `ctx_.exprType(*call.callee)`
         // — which sema has already substituted via §14.1 (D13 / #361).
-        sema::TypeRef* rt = nullptr;
+        const sema::TypeRef* rt = nullptr;
         if (auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl)) {
             if (fd->type) rt = ctx_.resolvedType(*fd->type);
         } else if (fs->posParam && fs->posParam->type) {
@@ -15226,6 +15273,15 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                 sub && sub->kind == sema::TypeRef::Kind::Function)
                 rt = sub;
         }
+        // §14.1: the declared type of a field that names a type PARAMETER is
+        // the GENERIC one (`() -> R`); the RECEIVER binds that parameter
+        // (`r: RF<string>`), so the call's type is the instantiation
+        // (`() -> string`) — the generic one's return lowers to the i32
+        // placeholder, and a call that kept it produced an i32 where the
+        // closure returns a pointer (#11485).
+        if (rt && rt->kind == sema::TypeRef::Kind::Function &&
+            functionTypeNamesTypeParam(rt))
+            rt = memberFnTypeAtReceiver(rt, call.callee.get(), fs->parent);
         if (rt && rt->kind == sema::TypeRef::Kind::Function) {
             llvm::Value* closurePtr = lowerExpr(*call.callee);
             // fix #9096 (§28.9 / §27.5 / §28.3.11, v0.359): the callee is
@@ -15301,7 +15357,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // it never enters this arm's dispatch.
     if (auto* ps = dynamic_cast<sema::PropertySymbol*>(calleeSym)) {
         if (!ps->isIndexer) {
-            sema::TypeRef* rt = nullptr;
+            const sema::TypeRef* rt = nullptr;
             if (auto* pd = dynamic_cast<const ast::PropertyDecl*>(ps->decl)) {
                 if (pd->type) rt = ctx_.resolvedType(*pd->type);
             } else if (importedMemberTypeAdmitsClosureDispatch(ps->parent)) {
@@ -15324,6 +15380,13 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
                     sub && sub->kind == sema::TypeRef::Kind::Function)
                     rt = sub;
             }
+            // §14.1: a property whose type names a type PARAMETER is the
+            // GENERIC declaration; the receiver binds that parameter, so the
+            // call's type is the instantiation (the FieldSymbol arm's twin).
+            if (rt && rt->kind == sema::TypeRef::Kind::Function &&
+                functionTypeNamesTypeParam(rt))
+                rt = memberFnTypeAtReceiver(rt, call.callee.get(),
+                                            ps->parent);
             if (rt && rt->kind == sema::TypeRef::Kind::Function) {
                 llvm::Value* closurePtr = lowerExpr(*call.callee);
                 // fix #8763 (follow-up, §27.5 / §28.9, v0.359): the DIRECT
@@ -24729,17 +24792,6 @@ void Emitter::restoreCtorBareTParamCarriers(
     subst_.unscopedWrite().semaTypes = calleeSemaTy;
     restoreBareTParamNullableCarriers(params, mine, args);
     subst_.unscopedWrite().semaTypes = std::move(savedSemaTy);
-}
-
-// §14.1 / §2.5 (fix #711): is `arg` a BARE generic-parameter reference (as
-// opposed to a concrete or constructed type)? Locally that is a single-part
-// Named ref with no declaration; an IMPORTED base ref has no astNode at all and
-// carries the name on `importedName` (ModuleLoader::convert, §2.5/#495).
-static bool isBareTypeParamRef(const sema::TypeRef* arg) {
-    return arg && arg->kind == sema::TypeRef::Kind::Named && !arg->declaration &&
-           ((arg->astNode && arg->astNode->name &&
-             arg->astNode->name->parts.size() == 1) ||
-            (!arg->astNode && !arg->importedName.empty()));
 }
 
 // fix #10813 (§14.1 / §12.1, v0.363): is this type argument a CONCRETE type
