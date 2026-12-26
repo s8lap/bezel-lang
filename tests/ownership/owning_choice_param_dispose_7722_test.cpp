@@ -805,7 +805,8 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
 // every shape here today; if a later change rejects one (§15.3 *Parameter
 // passing*, v0.359: "The caller's argument expression is in moved-from state
 // after the call"), that shape leaves this row with the flip. #11225 rejects a
-// payload binding kept past the call (`Take49`) or returned (`PeekP`): both left.
+// payload binding kept past the call (`Take49`) or returned (`PeekP`): both left. So
+// did `ArmTake`, which read a payload in its arm after moving the choice into a call.
 // RED under the wrong fix 9fbdc5699 (heap-use-after-free; lane r42-f35-7722
 // probes f33 / f39 / f42 / f48 / f49 / f52 / f46b / f47b / g02 / g04 / g08).
 BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
@@ -849,12 +850,6 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "    return n; "
         "  end M48; "
         "  public static method Take52(p: OChoice): int return p.Describe(); end Take52; "
-        "  public static method TakeG(p: OChoice): int return p.Describe(); end TakeG; "
-        "  public static method ArmTake(o: OChoice): int "
-        "    var t := 0; "
-        "    case o of Text(var r) => do t := TakeG(o); t := t + r.V; end, Empty => do end end case; "
-        "    return t; "
-        "  end ArmTake; "
         "  public static method ArmStore(o: OChoice, h: Hold): int "
         "    case o of Text(var r) => do h.Bor := r; end, Empty => do end end case; "
         "    return 1; "
@@ -893,8 +888,6 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
         "      var a46 := OChoice.Text(new Res()); "
         "      var r46 := pk.PeekR(a46); "
         "      if r46 <> null then tot := tot + r46!.V; end if; "
-        "      var b1 := OChoice.Text(new Res()); "
-        "      tot := tot + ArmTake(b1); "
         "      var b2 := OChoice.Text(new Res()); "
         "      tot := tot + ArmStore(b2, hd); "
         "      if hd.Bor <> null then tot := tot + hd.Bor!.V; end if; "
@@ -912,7 +905,7 @@ BEZEL_TEST(ownership_owning_choice_param_dispose_7722,
     BEZEL_EXPECT_TRUE(r.ran);
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_TRUE(r.stdoutText.find("A=200") != std::string::npos);
-    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "over=0 tot=14800");
+    BEZEL_EXPECT_EQ(lastNonEmptyLine(r.stdoutText), "over=0 tot=12400");
     BEZEL_EXPECT_FALSE(
         bezel::test::diagnosticMessageContains(r, "sanitizer fired"));
 }

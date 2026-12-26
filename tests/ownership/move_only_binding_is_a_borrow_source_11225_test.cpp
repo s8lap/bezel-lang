@@ -66,7 +66,11 @@ BEZEL_TEST(move_only_binding_is_a_borrow_source_11225,
               program("var q: P := P.One(new R(1)); var s: R? := null; case "
                       "q of One(var v) => do s := v; end, Nil => "
                       "Console.WriteLine(0) end case; q := P.Nil; "
-                      "Console.WriteLine(s!.N);")}},
+                      "Console.WriteLine(s!.N);")},
+             {"payload in its arm",
+              program("var q: P := P.One(new R(1)); case q of One(var v) => "
+                      "do q := P.One(new R(2)); Console.WriteLine(v.N); end, Nil => "
+                      "Console.WriteLine(0) end case;")}},
             "is still live"),
         std::string{});
 }

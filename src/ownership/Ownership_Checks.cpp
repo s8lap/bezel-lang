@@ -17751,6 +17751,19 @@ void MethodOwnership::noteStorageReadLocal(const ast::LocalDecl& ld) {
         borrowOnlyMoveOnlyArmBindings_[s] = b;
 }
 
+// `h.F := h.F` leaves the value where it is: the store disposes nothing when the old
+// and the new value are one (§38.3), and `h` holds what it held.
+static bool isSameMemberPath(const ast::Expr& a, const ast::Expr& b) {
+    auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&a);
+    auto* mb = dynamic_cast<const ast::MemberAccessExpr*>(&b);
+    if (ma && mb)
+        return ma->member == mb->member && ma->target && mb->target &&
+               isSameMemberPath(*ma->target, *mb->target);
+    auto* ia = dynamic_cast<const ast::IdentifierExpr*>(&a);
+    auto* ib = dynamic_cast<const ast::IdentifierExpr*>(&b);
+    return ia && ib && ia->name == ib->name;
+}
+
 // §36.3's state match, for a move-only target: a borrowed-state local takes a
 // borrow (or `null`), an owned location takes an owned value. #11477
 void MethodOwnership::noteStorageReadStore(const ast::AssignmentStmt& as) {
@@ -17815,22 +17828,9 @@ void MethodOwnership::noteStorageReadStore(const ast::AssignmentStmt& as) {
         borrowOnlyMoveOnlyArmBindings_[loc] = b;
         return;
     }
-    // `h.F := h.F` leaves the value where it is: the store disposes nothing
-    // when the old and the new value are one (§38.3).
-    auto samePath = [&](auto&& self, const ast::Expr& a,
-                        const ast::Expr& b) -> bool {
-        auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(&a);
-        auto* mb = dynamic_cast<const ast::MemberAccessExpr*>(&b);
-        if (ma && mb)
-            return ma->member == mb->member && ma->target && mb->target &&
-                   self(self, *ma->target, *mb->target);
-        auto* ia = dynamic_cast<const ast::IdentifierExpr*>(&a);
-        auto* ib = dynamic_cast<const ast::IdentifierExpr*>(&b);
-        return ia && ib && ia->name == ib->name;
-    };
     // (An owning inline array's store has no such guard and stays refused.)
     if (ctx_.exprType(*v)->kind != sema::TypeRef::Kind::InlineArray &&
-        samePath(samePath, *as.target, *v))
+        isSameMemberPath(*as.target, *v))
         return;
     reportStorageReadConsume(*as.value, "an assignment");
 }
@@ -20340,6 +20340,10 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
                                              EscapeScope scope) {
     if (as.op != ":=") return false;
     if (!as.target || !as.value) return false;
+    const char* kind = nullptr;
+    if (common::isMoveOnlyValueType(ctx_.exprType(*as.value), ctx_, kind) &&
+        isSameMemberPath(*as.target, *as.value))
+        return false;
 
     // Identify the kind of escaping destination, and the diagnostic flavour.
     // Three destinations outlive a method-scope local:
@@ -24437,7 +24441,10 @@ bool MethodOwnership::declaredInLoopBody(const sema::Symbol* sym,
     if (!sym || !sym->decl) return false;
     for (const ast::Node* d : lr.decls)
         if (d == sym->decl) return true;
-    return false;
+    // A pattern in the body binds its names in each iteration (§19.3).
+    const std::uint32_t at = sym->decl->span.begin.offset;
+    return dynamic_cast<const ast::Pattern*>(sym->decl) && at > lr.begin &&
+           at <= lr.second;
 }
 
 // issue #9678: the pre-scan met a node it does not walk — every loop body
@@ -26483,6 +26490,28 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                    "` is still live — its later use would read freed memory "
                    "(consume-site freeze, §28.3/§28.7/§30.14 v0.180)");
         return;  // one freeze diagnostic per consume site
+    }
+    // §35.5: a match binding borrows from what the scrutinee names.
+    const sema::Symbol* payload = nullptr;
+    for (const auto& [binding, scrutinee] : matchBindingScrutinee_) {
+        const auto* const local = dynamic_cast<const sema::LocalSymbol*>(binding);
+        if (local && local->declType && binding->decl &&
+            binding->decl->span.begin.offset < consumeLoc.offset &&
+            (!payload || binding->decl->span.begin.offset <
+                             payload->decl->span.begin.offset) &&
+            mayCarryBorrowInSlot(local->declType) &&
+            matchBindingSource(binding) == consumed &&
+            borrowHolderUsedAfter(binding, consumeLoc.offset, consumed))
+            payload = binding;
+    }
+    if (payload) {
+        report(Severity::Error, consumeLoc,
+               "cannot consume `" + std::string(consumedName) +
+                   "` here: the borrow held by the match binding `" +
+                   std::string(payload->name) +
+                   "` is still live — its later use would read freed memory "
+                   "(consume-site freeze, §39.2, §35.5, v0.377)");
+        return;
     }
     // §28.10 "`using var` initialized from a borrow" (#7406, v0.350): the
     // `using var` PINS the borrow's source — "the borrow stays live until the
