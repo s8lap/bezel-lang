@@ -18150,7 +18150,15 @@ void MethodOwnership::checkThrowOperandNotBorrowed(const ast::Expr& operand) {
                  (ot->declaration->kind == ast::TypeDeclKind::Class &&
                   !ot->declaration->isValueBuiltin))))
         return;
-    if (!ownedArgSourceIsBorrow(operand)) return;
+    // §36.4 (K7): an arm that names an owned binding without `move` is a borrow
+    // of it. `throw e` itself announces the transfer of a bare name. #7919
+    const ast::Expr* join = peelTopCastBang(&operand);
+    const auto* coalesce = dynamic_cast<const ast::BinaryExpr*>(join);
+    const bool lendsAnArm = (dynamic_cast<const ast::ConditionalExpr*>(join) ||
+                             dynamic_cast<const ast::CaseExpr*>(join) ||
+                             (coalesce && coalesce->op == "??")) &&
+                            storesProvenBorrow(operand);
+    if (!lendsAnArm && !ownedArgSourceIsBorrow(operand)) return;
     // fix #8860 (§31.1 *The throw operand*, v0.359): `reportOnce`, not
     // `report` — TWO INDEPENDENT analyses reach the same operand of a LAMBDA
     // BODY and both ask this predicate, so the SAME diagnostic was printed
