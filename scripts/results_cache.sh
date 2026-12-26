@@ -246,12 +246,20 @@ cmd_commit() {
     echo "dropped $n ($why)"
     return 1
   fi
-  for p in "$stage"/*/*.pass; do
-    hk="$(basename "$(dirname "$p")")"
+  # One `mv` for each key, not one for each row: a whole area has 30000 rows.
+  for p in "$stage"/*/; do
+    hk="$(basename "$p")"
     [[ "$hk" =~ ^[0-9a-f]{64}$ ]] || continue
-    dest="$DIR/v1/$hk/$(basename "$p")"
-    [ -e "${dest%.pass}.poison" ] && continue   # poisoned stays poisoned
-    mkdir -p "$DIR/v1/$hk" && mv -f -- "$p" "$dest" && promoted=$((promoted + 1))
+    dest="$DIR/v1/$hk"
+    mkdir -p "$dest" || continue
+    for ch in "$dest"/*.poison; do   # poisoned stays poisoned
+      [ -e "$ch" ] || continue
+      ch="${ch##*/}"; rm -f -- "$p${ch%.poison}.pass"
+    done
+    n="$(find "$p" -maxdepth 1 -name '*.pass' | wc -l)"
+    [ "$n" -gt 0 ] || continue
+    find "$p" -maxdepth 1 -name '*.pass' -exec mv -f -t "$dest" -- {} + &&
+      promoted=$((promoted + n))
   done
   rm -rf -- "$stage"
   echo "promoted $promoted"
