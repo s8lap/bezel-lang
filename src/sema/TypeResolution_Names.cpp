@@ -3688,6 +3688,21 @@ TypeRef* Resolver::resolveType(const ast::Type& t, Scope* scope) {
                         "an inline-array size overflows: " +
                         sema::constDivOverflowFaultText());
                     ref->arraySizeFaultReported = true;
+                } else if (findConstArithOverflowInScope(*sz, scope)) {
+                    // fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the size's
+                    // `+`, `-` or `*` overflows — its mathematical result has
+                    // no 64-bit representation. The fold declines it (the
+                    // host's signed arithmetic is undefined on an overflow,
+                    // and the overflow is an evaluation fault), so without
+                    // this probe the size would silently degrade to codegen's
+                    // scalar fallback. As with the faults above, an
+                    // inline-array SIZE expression is not visited by ExprTC,
+                    // so this is the only place the fault can be reported.
+                    ctx_.diagnostics().report(
+                        Severity::Error, sz->span.begin,
+                        "an inline-array size overflows: " +
+                        sema::constArithOverflowFaultText());
+                    ref->arraySizeFaultReported = true;
                 }
             }
             break;
@@ -4132,6 +4147,20 @@ bool Resolver::findConstDivOverflowInScope(const ast::Expr& e, Scope* scope) {
             return resolveConstIdentInScope(name, d, scope);
         };
     return sema::containsConstDivOverflow(e, resolve);
+}
+
+// fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the sibling probe for the
+// ARITHMETIC overflow — a `+`, `-` or `*` whose exact mathematical result
+// has no 64-bit representation. The fold declines it (the host's signed
+// arithmetic is undefined on an overflow, and the overflow is an evaluation
+// fault), so this probe finds it.
+bool Resolver::findConstArithOverflowInScope(const ast::Expr& e,
+                                              Scope* scope) {
+    std::function<std::optional<long long>(std::string_view, int)> resolve =
+        [this, scope](std::string_view name, int d) {
+            return resolveConstIdentInScope(name, d, scope);
+        };
+    return sema::containsConstArithOverflow(e, resolve);
 }
 
 // fix #4188 (§27.8, v0.298): see the declaration comment in

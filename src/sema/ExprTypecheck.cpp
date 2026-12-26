@@ -29763,6 +29763,23 @@ void ExprTC::foldLocalConstArraySize(TypeRef* declType) {
             "an inline-array size overflows: " +
                 constDivOverflowFaultText());
         declType->arraySizeFaultReported = true;
+    } else if (!declType->arraySizeFaultReported &&
+               containsConstArithOverflow(*declType->arraySize, resolve, 0,
+                                          nullptr, &decider)) {
+        // fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the size's `+`, `-` or
+        // `*` overflows — its mathematical result has no 64-bit
+        // representation. The fold declines it (the host's signed arithmetic
+        // is undefined on an overflow, and the overflow is an evaluation
+        // fault), so without this probe the size would silently degrade to
+        // codegen's scalar fallback. As with the division above, this is the
+        // only place that can report it: the local const's size is folded
+        // HERE, and an inline-array SIZE expression is not visited by the
+        // expression pass.
+        ctx_.diagnostics().report(
+            Severity::Error, declType->arraySize->span.begin,
+            "an inline-array size overflows: " +
+                constArithOverflowFaultText());
+        declType->arraySizeFaultReported = true;
     }
 }
 

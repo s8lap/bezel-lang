@@ -66,6 +66,95 @@ PrimitiveType floatLiteralType(std::string_view text) {
     return PrimitiveType::Double;
 }
 
+// fix #11499 (§5.1 / §6.2, v0.377): §5.1's implicit-conversion table over the
+// integer primitives. §6.2's promotion — "the smaller-range operand is
+// implicitly promoted to the larger type using §5.1" — is decided by it, and
+// §6.2's constant-across-signedness clause applies exactly where this table
+// relates the two types by NO conversion in either direction.
+bool intImplicitlyConvertsTo(PrimitiveType from, PrimitiveType to) {
+    using P = PrimitiveType;
+    if (from == to) return true;
+    switch (from) {
+        case P::SByte:
+            return to == P::Short || to == P::Int || to == P::Long;
+        case P::Byte:
+            return to == P::Short || to == P::UShort || to == P::Int ||
+                   to == P::UInt || to == P::Long || to == P::ULong;
+        case P::Short:
+            return to == P::Int || to == P::Long;
+        case P::UShort:
+            return to == P::Int || to == P::UInt || to == P::Long ||
+                   to == P::ULong;
+        case P::Int:
+            return to == P::Long;
+        case P::UInt:
+            return to == P::Long || to == P::ULong;
+        default:
+            return false;  // `long` and `ulong`: no integer conversion
+    }
+}
+
+// fix #11499 (§4.2 / §5.1, v0.377): the range of an integer primitive, as
+// (lo, hi). §5.1's constant narrowing — "an expression of integer type that
+// is a compile-time constant implicitly converts to any integer type whose
+// range contains its value" — and §6.2's constant-across-signedness clause
+// ("the first whose value fits the other operand's type converts") both ask
+// what a type can hold.
+struct IntRange {
+    __int128 lo = 0;
+    __int128 hi = 0;
+};
+
+IntRange intTypeRange(PrimitiveType p) {
+    using P = PrimitiveType;
+    switch (p) {
+        case P::Byte:   return {0, 255};
+        case P::SByte:  return {-128, 127};
+        case P::Short:  return {-32768, 32767};
+        case P::UShort: return {0, 65535};
+        case P::Int:    return {-2147483648LL, 2147483647LL};
+        case P::UInt:   return {0, 4294967295LL};
+        case P::Long:   return {static_cast<__int128>(INT64_MIN),
+                                static_cast<__int128>(INT64_MAX)};
+        default:        return {0, static_cast<__int128>(UINT64_MAX)};  // ULong
+    }
+}
+
+// §6.2: one operand of a binary arithmetic operation over constants — its
+// type, its value, and the SPELLING class §6.2's constant-across-signedness
+// clause ranks its candidate operands by ("the unsuffixed literal — `int`-
+// typed, the one spelling that states no width — is tried first, then a
+// suffixed literal, then a named `const`").
+struct ArithOperand {
+    std::optional<PrimitiveType> type;
+    std::optional<__int128> value;
+    // 0 = an unsuffixed integer literal, 1 = a suffixed literal, 2 = a named
+    // `const` (a reference).
+    int rank = 2;
+};
+
+// §6.2: the spelling class of an operand — see `ArithOperand::rank`. A unary
+// `-` or `+` over an integer literal is that literal's spelling: the sign
+// states no width.
+int constOperandSpellingRank(const ast::Expr& e) {
+    const ast::Expr* cur = &e;
+    for (int depth = 0; depth < 4 && cur; ++depth) {
+        if (auto* il = dynamic_cast<const ast::IntLiteralExpr*>(cur)) {
+            const std::string_view text = il->text;
+            if (!text.empty()) {
+                const char c = text.back();
+                if (c == 'L' || c == 'l' || c == 'U' || c == 'u') return 1;
+            }
+            return 0;  // an unsuffixed literal
+        }
+        auto* u = dynamic_cast<const ast::UnaryExpr*>(cur);
+        if (!u || !u->operand) break;
+        if (u->op != "-" && u->op != "+") break;
+        cur = u->operand.get();
+    }
+    return 2;      // a named `const` (a reference)
+}
+
 // §6.2: the type a binary arithmetic or bitwise operation has over two
 // operand types. The floats promote in the order decimal > double > float;
 // two integers keep the wider one, and a mixed-signedness pair is the
@@ -86,6 +175,56 @@ std::optional<PrimitiveType> arithmeticResultType(
     if (intPrimitiveUnsigned(*left) != intPrimitiveUnsigned(*right))
         return std::nullopt;  // §6.2's signedness case — not decidable here
     return lw >= rw ? *left : *right;
+}
+
+// fix #11499 (§6.2, v0.377): the VALUE-aware reading of §6.2's result type,
+// used ONLY by the overflow check.
+//
+// The shape-only reading above cannot decide §6.2's mixed-signedness case:
+// the clause that decides it — "Where §5.1's table relates the operand types
+// by no conversion in either direction — `int` beside `uint` or `ulong`,
+// `long` beside `ulong` — and an operand is an integer compile-time
+// constant, that constant converts to the other operand's type by §5.1's
+// constant narrowing when its value fits that type, and the operation is
+// performed at that type" — asks for the operands' VALUES.
+//
+// §6.2's first paragraph decides the pairs §5.1's table relates BY a
+// conversion: the smaller-range operand is promoted to the larger type.
+std::optional<PrimitiveType> arithmeticResultTypeOf(
+    const ArithOperand& left, const ArithOperand& right) {
+    using P = PrimitiveType;
+    if (!left.type || !right.type) return std::nullopt;
+    const P lt = *left.type, rt = *right.type;
+    if (lt == P::Decimal || rt == P::Decimal) {
+        if (lt == P::Decimal && rt == P::Decimal) return P::Decimal;
+        return std::nullopt;  // §6.2: `double` beside `decimal` is an error
+    }
+    if (lt == P::Double || rt == P::Double) return P::Double;
+    if (lt == P::Float || rt == P::Float) return P::Float;
+    if (intPrimitiveWidth(lt) == 0 || intPrimitiveWidth(rt) == 0)
+        return std::nullopt;  // not an integer operand
+    if (lt == rt) return lt;
+    // §6.2's promotion: the smaller-range operand is promoted to the larger
+    // type where §5.1's table provides the conversion.
+    if (intImplicitlyConvertsTo(lt, rt)) return rt;
+    if (intImplicitlyConvertsTo(rt, lt)) return lt;
+    // §6.2's constant-across-signedness clause — the pairs §5.1's table
+    // relates by no conversion in either direction. The candidates are ordered
+    // by their spelling: the unsuffixed literal first, then a suffixed
+    // literal, then a named `const`, the left operand first between two of
+    // one kind; the FIRST whose value fits the other operand's type converts,
+    // and the other keeps its type.
+    if (!left.value || !right.value) return std::nullopt;
+    const ArithOperand* first = &left;
+    const ArithOperand* second = &right;
+    if (first->rank > second->rank) std::swap(first, second);
+    const IntRange secondRange = intTypeRange(*second->type);
+    if (*first->value >= secondRange.lo && *first->value <= secondRange.hi)
+        return second->type;  // the first converts; the second keeps its type
+    const IntRange firstRange = intTypeRange(*first->type);
+    if (*second->value >= firstRange.lo && *second->value <= firstRange.hi)
+        return first->type;   // the second converts
+    return std::nullopt;       // no common type — §6.2's compile error
 }
 
 }  // namespace
@@ -239,6 +378,116 @@ static long long truncateShiftFoldToLeftWidth(
     return truncated;
 }
 
+// fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the value of a constant
+// operand, read from the folder's 64-bit carrier. The carrier holds a 64-bit
+// PATTERN; an UNSIGNED operand's value is the unsigned reading of that
+// pattern, a signed one's the signed reading. An operand whose type is not
+// known is read as signed — the historical reading, which is what the
+// carrier held before.
+__int128 constOperandValue(std::optional<PrimitiveType> type, long long carrier) {
+    if (type && intPrimitiveUnsigned(*type))
+        return static_cast<__int128>(static_cast<unsigned long long>(carrier));
+    return static_cast<__int128>(carrier);
+}
+
+// fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the EXACT mathematical result
+// of a `+`, `-` or `*` node over two constant operands, and whether that
+// result has a representation in the folder's 64-bit carrier.
+//
+// The host's signed `long long` arithmetic is UNDEFINED on an overflow — and
+// the overflow is an EVALUATION FAULT: §6.1 "an operation whose mathematical
+// result is not representable in the result type raises OverflowException",
+// and §17.14 "an evaluation fault … is a compile error at the constant
+// expression, never a deferred runtime fault". So the folder computes the
+// result EXACTLY and DECLINES a result the carrier cannot hold: a faulting
+// expression has no value to carry, and the caller reports the fault.
+//
+// The carrier is 64 bits wide, so the test is whether the exact result has a
+// 64-bit representation AT ALL — not whether it fits the result type's own
+// (narrower) range. A narrow overflow (`2147483647 + 1` at `int`) is the
+// DECLARATION's range check's business (§6.1 / Appendix C.11), which reports
+// it against the declared type with the exact value; the narrow types' own
+// range is not the folder's to decide, and the value the folder carries for
+// them is exact.
+struct ExactArith {
+    bool overflows = false;                    // no 64-bit representation
+    unsigned long long bits = 0;               // the low 64 bits of the result
+    std::optional<PrimitiveType> resultType;   // §6.2's result type
+};
+
+ExactArith exactArithResult(std::string_view op, const ast::Expr& left,
+                             const ast::Expr& right, long long leftValue,
+                             long long rightValue,
+                             const ConstRefTypeResolver* typeOfRef) {
+    ExactArith out;
+    const ConstRefTypeResolver noRefs = [](const ast::Expr&) {
+        return std::optional<PrimitiveType>();
+    };
+    const ConstRefTypeResolver& resolver = typeOfRef ? *typeOfRef : noRefs;
+    ArithOperand l, r;
+    l.type = constantExprType(left, resolver);
+    r.type = constantExprType(right, resolver);
+    l.value = constOperandValue(l.type, leftValue);
+    r.value = constOperandValue(r.type, rightValue);
+    l.rank = constOperandSpellingRank(left);
+    r.rank = constOperandSpellingRank(right);
+    out.resultType = arithmeticResultTypeOf(l, r);
+    const __int128 a = l.value ? *l.value : static_cast<__int128>(leftValue);
+    const __int128 b = r.value ? *r.value : static_cast<__int128>(rightValue);
+    // The exact result as a signed MAGNITUDE, so that the product of two
+    // 64-bit magnitudes — which needs 128 bits — cannot overflow the
+    // intermediate (`__int128` holds a signed 127-bit magnitude).
+    const unsigned __int128 ma = a < 0
+        ? static_cast<unsigned __int128>(-a)
+        : static_cast<unsigned __int128>(a);
+    const unsigned __int128 mb = b < 0
+        ? static_cast<unsigned __int128>(-b)
+        : static_cast<unsigned __int128>(b);
+    bool negative = false;
+    unsigned __int128 magnitude = 0;
+    if (op == "+") {
+        const __int128 sum = a + b;  // |a|, |b| <= 2^64: the sum fits
+        negative = sum < 0;
+        magnitude = sum < 0 ? static_cast<unsigned __int128>(-sum)
+                            : static_cast<unsigned __int128>(sum);
+    } else if (op == "-") {
+        const __int128 diff = a - b;  // |a|, |b| <= 2^64: the difference fits
+        negative = diff < 0;
+        magnitude = diff < 0 ? static_cast<unsigned __int128>(-diff)
+                             : static_cast<unsigned __int128>(diff);
+    } else {
+        magnitude = ma * mb;  // <= (2^64 - 1)^2: fits an unsigned __int128
+        negative = (a < 0) != (b < 0);
+    }
+    // The low 64 bits of the exact result — the value the folder carries.
+    // (The unsigned reading of an operand differs from the signed one by
+    // 2^64, so these are the bits the host's wrapping arithmetic left
+    // behind: `+`, `-` and `*` agree modulo 2^64 whichever way the operands
+    // are read.)
+    out.bits = negative
+        ? static_cast<unsigned long long>(
+              0ULL - static_cast<unsigned long long>(magnitude))
+        : static_cast<unsigned long long>(magnitude);
+    // The carrier's range: the RESULT TYPE's signedness picks it — an
+    // unsigned result is a 64-bit pattern, a signed one a 64-bit value. The
+    // result type is undecided (§6.2's mixed-signedness case with no common
+    // type, or an operand whose type is not known): the fold then keeps the
+    // historical value, and the type checker reports the type error.
+    if (!out.resultType) return out;
+    if (intPrimitiveUnsigned(*out.resultType)) {
+        out.overflows = negative || magnitude > static_cast<unsigned __int128>(
+                                                   UINT64_MAX);
+    } else {
+        // A signed 64-bit carrier holds [-2^63, 2^63): the magnitude 2^63 is
+        // representable only as the negative value.
+        const unsigned __int128 limit =
+            negative ? (static_cast<unsigned __int128>(1) << 63)
+                     : (static_cast<unsigned __int128>(INT64_MAX));
+        out.overflows = magnitude > limit;
+    }
+    return out;
+}
+
 std::optional<long long> foldIntConst(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
@@ -362,9 +611,24 @@ std::optional<long long> foldIntConst(
         auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
                               resolveMemberAccess, typeOfRef, decider);
         if (!l || !r) return std::nullopt;
-        if (b->op == "+") return *l + *r;
-        if (b->op == "-") return *l - *r;
-        if (b->op == "*") return *l * *r;
+        // fix #11499 (§6.1 / §6.2 / §17.14, v0.377): `+`, `-` and `*` are
+        // checked for overflow (§6.1), and the check is done in `__int128`:
+        // the host's signed `long long` arithmetic is UNDEFINED on an
+        // overflow, so the old `*l + *r` was both a wrong value and UB. The
+        // exact result is computed here and the fold DECLINES a result the
+        // 64-bit carrier cannot hold — a faulting expression has no value to
+        // carry, and the caller reports the fault at the constant expression
+        // (§17.14: "a compile error at the constant expression, never a
+        // deferred runtime fault").
+        if (b->op == "+" || b->op == "-" || b->op == "*") {
+            const ExactArith exact = exactArithResult(
+                b->op, *b->left, *b->right, *l, *r, typeOfRef);
+            if (exact.overflows) return std::nullopt;  // §6.1's fault
+            // The carrier keeps the 64-bit PATTERN of the exact result (the
+            // same bits the host's arithmetic left behind, but computed
+            // without the undefined behaviour).
+            return static_cast<long long>(exact.bits);
+        }
         // fix #11461 (§6.1 / §17.14, v0.377): the ONE integer division whose
         // mathematical result is not representable — `long.MinValue / -1` is
         // 2^63 — OVERFLOWS, so it is an evaluation fault: "a compile error at
@@ -736,6 +1000,85 @@ std::string constDivOverflowFaultText() {
            "`long` value divided by `-1` is 2^63 — and a constant expression "
            "that faults is a compile error at the constant expression "
            "(§6.1 / §17.14)";
+}
+
+// fix #11499 (§6.1 / §17.14, v0.377): the sibling of `containsConstDivByZero`
+// for the ARITHMETIC overflow — a `+`, `-` or `*` whose exact mathematical
+// result has no 64-bit representation (§6.1's checked arithmetic: "an
+// operation whose mathematical result is not representable in the result type
+// raises OverflowException"). The folder DECLINES such a node (a faulting
+// expression has no value to carry), so the site that folded the expression
+// asks this probe to tell the fault from "not a constant".
+//
+// `resolveIdent` must be the SAME resolver passed to the sibling
+// `foldIntConst` call, so both walks see consistent const values.
+bool containsConstArithOverflow(
+    const ast::Expr& e,
+    const std::function<std::optional<long long>(std::string_view, int)>&
+        resolveIdent,
+    int depth,
+    const ConstRefTypeResolver* typeOfRef,
+    const ConstIfDecider* decider) {
+    if (depth > 64) return false;  // cyclic / runaway const reference
+    if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+        if (!b->left || !b->right) return false;
+        if (b->op == "+" || b->op == "-" || b->op == "*") {
+            const auto l = foldIntConst(*b->left, resolveIdent, depth + 1,
+                                        nullptr, typeOfRef, decider);
+            const auto r = foldIntConst(*b->right, resolveIdent, depth + 1,
+                                        nullptr, typeOfRef, decider);
+            if (l && r) {
+                const ExactArith exact = exactArithResult(
+                    b->op, *b->left, *b->right, *l, *r, typeOfRef);
+                if (exact.overflows) return true;
+            }
+        }
+        // An operand that short-circuiting skips contributes no fault
+        // (§17.14).
+        if (decider && (b->op == "and" || b->op == "or")) {
+            const std::optional<bool> left = (*decider)(*b->left, depth + 1);
+            if (left && *left == (b->op == "or"))
+                return containsConstArithOverflow(*b->left, resolveIdent,
+                                                  depth + 1, typeOfRef, decider);
+        }
+        return containsConstArithOverflow(*b->left, resolveIdent, depth + 1,
+                                          typeOfRef, decider) ||
+               containsConstArithOverflow(*b->right, resolveIdent, depth + 1,
+                                          typeOfRef, decider);
+    }
+    if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
+        return u->operand &&
+               containsConstArithOverflow(*u->operand, resolveIdent, depth + 1,
+                                          typeOfRef, decider);
+    // fix #11445 (§17.14 / §20, v0.377): the `if` expression — only the
+    // SELECTED branch is evaluated, so only its fault is this expression's
+    // fault. The DECISION is the typed folder's (see `ConstIfDecider`), the
+    // same folder the value fold follows.
+    if (auto* c = dynamic_cast<const ast::ConditionalExpr*>(&e)) {
+        if (!c->condition || !c->thenValue || !c->elseValue) return false;
+        if (containsConstArithOverflow(*c->condition, resolveIdent, depth + 1,
+                                       typeOfRef, decider))
+            return true;
+        if (!decider) return false;  // no typed folder: no branch is selected
+        const std::optional<bool> cond = (*decider)(*c->condition, depth + 1);
+        if (!cond) return false;     // undecided: no branch is selected
+        return containsConstArithOverflow(*cond ? *c->thenValue : *c->elseValue,
+                                          resolveIdent, depth + 1, typeOfRef,
+                                          decider);
+    }
+    return false;
+}
+
+// fix #11499 (§6.1 / §17.14, v0.377): the ONE diagnostic text for the
+// arithmetic-overflow fault, shared by the sites that report it — the
+// inline-array size, in the resolver (a member/module const's size) and in
+// ExprTC (a local const's size, which the resolver could not fold because
+// the local was not bound yet). One spelling of one decision.
+std::string constArithOverflowFaultText() {
+    return "the operation's result is not representable — its mathematical "
+           "result does not fit the 64-bit range of its type — and a constant "
+           "expression that faults is a compile error at the constant "
+           "expression (§6.1 / §17.14)";
 }
 
 // per §6.5 (v0.242, #3045). The eight integer-family primitives are the only

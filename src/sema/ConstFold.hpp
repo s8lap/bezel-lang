@@ -204,6 +204,34 @@ bool containsConstDivOverflow(
 // because the local was not bound yet). One spelling of one decision.
 std::string constDivOverflowFaultText();
 
+// fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the sibling probe for the
+// ARITHMETIC overflow — a `+`, `-` or `*` whose exact mathematical result
+// has no 64-bit representation. §6.1's checked arithmetic: "an operation
+// whose mathematical result is not representable in the result type raises
+// OverflowException" — and at compile time that fault is the compile error
+// §17.14 names, reported AT the constant expression.
+//
+// The constant folder DECLINES such a node (a faulting expression has no
+// value to carry), so the site that folded the expression asks this probe to
+// tell the fault from "not a constant" — the same shape as the sibling
+// `containsConstDivOverflow`.
+//
+// `resolveIdent` should be the SAME resolver passed to the sibling
+// `foldIntConst` call, so both walks see consistent const values.
+bool containsConstArithOverflow(
+    const ast::Expr& e,
+    const std::function<std::optional<long long>(std::string_view, int)>&
+        resolveIdent,
+    int depth = 0,
+    const ConstRefTypeResolver* typeOfRef = nullptr,
+    const ConstIfDecider* decider = nullptr);
+
+// fix #11499 (§6.1 / §17.14, v0.377): the ONE diagnostic text for the
+// arithmetic-overflow fault, shared by the sites that report it (the
+// inline-array size — in the resolver for a member/module const's size, and
+// in ExprTC for a local const's size). One spelling of one decision.
+std::string constArithOverflowFaultText();
+
 // per §6.5 (v0.242, #3045): the shift count's DOMAIN is `0 .. width−1`, where
 // width is the bit width of the **left (shifted) operand's type** — 8 for
 // `byte`/`sbyte`, 16 for `short`/`ushort`, 32 for `int`/`uint`, 64 for

@@ -1699,6 +1699,16 @@ private:
     // the fold sees.
     bool findConstDivOverflowInScope(const ast::Expr& e, Scope* scope);
 
+    // fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the third fault probe
+    // paired with `foldIntConstExpr` — for an ARITHMETIC overflow, a `+`,
+    // `-` or `*` whose exact mathematical result has no 64-bit
+    // representation. The fold computes the result in `__int128` (the
+    // host's signed arithmetic is undefined on an overflow) and declines the
+    // faulting node, so this probe finds it. Same identifier resolution
+    // (`resolveConstIdentInScope`), so the walk sees the same const values
+    // the fold sees.
+    bool findConstArithOverflowInScope(const ast::Expr& e, Scope* scope);
+
     void resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref);
 
     // fix #4764 (§27.8, v0.307): the alias-transparency arm of resolveNamed
