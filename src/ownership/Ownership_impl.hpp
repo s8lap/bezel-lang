@@ -4307,7 +4307,8 @@ private:
     void checkTransitiveCapturesDisposed(
         const ast::LambdaExpr& lam,
         std::set<const ast::LambdaExpr*>& visited,
-        SourceLocation invokeLoc = {});
+        SourceLocation invokeLoc = {}, bool passed = false,
+        bool atFormation = false);
     // §28.2 (v0.357), #7435: the lambda literal a function-typed local names
     // when it is invoked — its own initializer (`scopedLambdaLocalInit_`), or
     // the literal a chain of plain copies (`var g := h;`, `const g := h;`)

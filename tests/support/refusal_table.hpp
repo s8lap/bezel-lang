@@ -19,7 +19,7 @@ namespace bezel::test {
 inline std::string notRefused(
     const std::vector<std::pair<std::string, std::string>>& programs,
     const std::string& needle) {
-    static const std::regex errorLine(":[0-9]+:[0-9]+: (?!warning:|note:|explicit Dispose)");
+    static const std::regex errorLine(":[0-9]+:[0-9]+: (?!warning:|note:|explicit Dispose|the closure is )");
     std::string out;
     for (const auto& [label, source] : programs) {
         const auto r = runAot(source);
@@ -50,7 +50,7 @@ inline std::string notRefused(
 inline std::string notRefusedChecked(
     const std::vector<std::pair<std::string, std::string>>& programs,
     const std::string& needle) {
-    static const std::regex errorLine(":[0-9]+:[0-9]+: (?!warning:|note:|explicit Dispose)");
+    static const std::regex errorLine(":[0-9]+:[0-9]+: (?!warning:|note:|explicit Dispose|the closure is )");
     std::string out;
     for (const auto& [label, source] : programs) {
         const auto r = runAotChecked(source);
@@ -75,7 +75,7 @@ inline std::string notRefusedChecked(
 inline std::string notRefusedModules(
     const std::vector<ModuleSource>& modules, const std::string& entry,
     const std::string& needle) {
-    static const std::regex errorLine(":[0-9]+:[0-9]+: (?!warning:|note:|explicit Dispose)");
+    static const std::regex errorLine(":[0-9]+:[0-9]+: (?!warning:|note:|explicit Dispose|the closure is )");
     const auto r = runAotModulesChecked(modules, entry);
     int errors = 0;
     bool matched = false;

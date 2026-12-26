@@ -7213,7 +7213,7 @@ void MethodOwnership::collectLambdaIdentifiers(
 void MethodOwnership::checkTransitiveCapturesDisposed(
     const ast::LambdaExpr& lam,
     std::set<const ast::LambdaExpr*>& visited,
-    SourceLocation invokeLoc) {
+    SourceLocation invokeLoc, bool passed, bool atFormation) {
     if (!visited.insert(&lam).second) return;  // already visited
 
     std::vector<const ast::IdentifierExpr*> caps;
@@ -7248,17 +7248,41 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
             if (dominatedUse) {
                 if (invokeLoc.line != 0)
                     reportOnce(Severity::Note, invokeLoc,
-                               "the closure is invoked here");
+                               passed ? "the closure is passed here"
+                                      : "the closure is invoked here");
                 if (st.explicitDisposeLoc.line != 0)
                     reportOnce(Severity::Note, st.explicitDisposeLoc,
                            std::string("explicit Dispose() of `") +
                                std::string(id->name) + "` was here");
             }
+        } else if (st.disposedOnSomePath && !atFormation &&
+                   (st.state == OwnershipState::Owned ||
+                    st.state == OwnershipState::Borrowed)) {
+            // Not where the call stands in the body of a closure that is only
+            // formed here: that closure's own invocation is the use.
+            // §39.3: "under a conditional kill of the variable every one of them"
+            // (the uses) "is §36.3's error".
+            reportOnce(
+                Severity::Error, id->span.begin,
+                std::string("closure captures `") + std::string(id->name) +
+                    "`, which may have already been disposed on another branch, "
+                    "and " +
+                    (passed ? "a call it is passed to may invoke it"
+                            : "is invoked") +
+                    " here — a closure reads a captured variable when it is "
+                    "invoked (§39.3, §36.3): invoke the closure on the branch "
+                    "that keeps `" +
+                    std::string(id->name) + "`");
+            if (invokeLoc.line != 0)
+                reportOnce(Severity::Note, invokeLoc,
+                           passed ? "the closure is passed here"
+                                  : "the closure is invoked here");
         }
         // Recurse: if this capture is itself a function-typed local holding
         // a closure, check ITS captures transitively.
         if (const ast::LambdaExpr* inner = lambdaLiteralOfFunctionLocal(capSym))
-            checkTransitiveCapturesDisposed(*inner, visited, invokeLoc);
+            checkTransitiveCapturesDisposed(*inner, visited, invokeLoc, passed,
+                                            atFormation);
     }
 }
 
@@ -8300,7 +8324,8 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                                 lambdaLiteralOfFunctionLocal(ls)) {
                             std::set<const ast::LambdaExpr*> visited;
                             checkTransitiveCapturesDisposed(
-                                *calleeLam, visited, call->span.begin);
+                                *calleeLam, visited, call->span.begin,
+                                /*passed=*/false, /*atFormation=*/insideLambda);
                         } else if (scopedLambdaLocalInit_.count(ls)) {
                             // A reassigned lambda local: see above.
                         } else {
