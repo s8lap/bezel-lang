@@ -28,6 +28,7 @@
 #include "sema/FfiBufferTypes.hpp"  // fix #8069: isFfiBufferType — the ONE FFI-boundary-buffer head reader (§32.5 / §32.6, v0.376)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
 #include "sema/FrozenArrayElement.hpp"  // §4.19 FrozenArray<T> element restriction — #9238
+#include "sema/FunctionValueNamedArg.hpp"  // §27.1 / §27.7: the named-argument refusal at a call through a function-typed value (#11505)
 #include "sema/IfaceBound.hpp"  // fix #10112: the §14.2 bound a call's member was read at
                                    // vocabulary predicate (fix #7333)
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
@@ -21335,21 +21336,23 @@ void ExprTC::typeCall(const ast::CallExpr& ce) {
             // through `checkArgsAgainstParams` above and honors the named
             // form per §22.5 — this branch is reached only when the callee
             // symbol is NOT a method/constructor.)
-            for (const auto& a : ce.args) {
-                if (a.name.empty()) continue;
-                ctx_.diagnostics().report(
-                    Severity::Error,
-                    a.value ? a.value->span.begin : ce.span.begin,
-                    "the named-argument form `" + std::string(a.name) +
-                        " := \xE2\x80\xA6` is not admitted at a function-value "
-                        "call site \xE2\x80\x94 calls are positional: a "
-                        "function-type's parameter names are "
-                        "declaration-internal, not caller-bindable API "
-                        "surface (\xC2\xA7""27.1). Drop the `" +
-                        std::string(a.name) +
-                        " := ` prefix and pass the argument positionally "
-                        "(\xC2\xA7""27.1)");
-            }
+            //
+            // fix #11505 (§27.1 / §27.7, v0.377): the CHECK now lives in
+            // `sema::rejectNamedArgsAtFunctionValueCall`
+            // (sema/FunctionValueNamedArg.hpp) — ONE check for BOTH call
+            // forms. §27.1 says the rule holds "at the plain invocation form
+            // and at the null-conditional form `e?(…)` over a nullable
+            // function type (§27.2, §27.7) alike", and §27.7 states it for
+            // the two forms ("Both forms are positional"), but the
+            // null-conditional form is a DIFFERENT AST node
+            // (`ast::NullCondCallExpr`) and never reached this loop: the
+            // named argument at `g?(x := 1)` was ACCEPTED and the name
+            // dropped by the codegen layer — the same silent wrong-value
+            // the plain form had. The shared helper keeps the TEXT of the
+            // diagnostic identical for the two forms, so they cannot drift
+            // apart.
+            sema::rejectNamedArgsAtFunctionValueCall(ctx_, ce.callee.get(),
+                                                      ce.args, ce.span.begin);
             // fix #9984 / #10876 / #10877 (§27.1 / §22.3 / §5.1, v0.377): the
             // rules for a call through a function-typed VALUE — the arity, the
             // call-site `ref`/`out` MARKER, §22.3's *Exact referent type* and

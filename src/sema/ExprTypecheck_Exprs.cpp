@@ -5,6 +5,7 @@
 #include "sema/EnumValues.hpp"  // enumHasZeroConstant — §17.11 default(E) (#3044)
 #include "sema/DictionaryElem.hpp"  // dictionaryEntryElementType — §4.8's `DictionaryEntry<K, V>` element type (#10196)
 #include "sema/Formattability.hpp"  // §2.18/§18.5: the shared format-spec
+#include "sema/FunctionValueNamedArg.hpp"  // §27.1 / §27.7: the named-argument refusal at a call through a function-typed value (#11505)
                                    // vocabulary predicate (fix #7333)
 #include "sema/IfaceBound.hpp"
 #include "sema/GenericParams.hpp"  // genericParamCount / genericParamNameAt — #3143
@@ -22311,6 +22312,29 @@ void ExprTC::visitChildren(const ast::Expr& e) {
                                 ctx_, ft->funcReturn))
                             ctx_.setExprType(&e, r);
             }
+            // fix #11505 (§27.1 / §27.7, v0.377): the NULL-CONDITIONAL
+            // invocation form is positional too. §27.1 says the rule holds
+            // "at the plain invocation form and at the null-conditional form
+            // `e?(…)` over a nullable function type (§27.2, §27.7) alike",
+            // and §27.7 states it for the two forms ("Both forms are
+            // positional: the named-argument form is not admitted at a call
+            // through a function-typed value (§27.1)"). This node is a
+            // DIFFERENT AST node from the plain `ast::CallExpr`, so the
+            // plain form's check never reached it: `g?(x := 1)` was
+            // ACCEPTED, and the codegen layer bound the argument by its
+            // textual POSITION and dropped the name — the same silent
+            // wrong-value the plain form had (#4085).
+            //
+            // ONE check for BOTH forms: the shared helper
+            // (`sema::rejectNamedArgsAtFunctionValueCall`,
+            // sema/FunctionValueNamedArg.hpp) builds the diagnostic text
+            // too, so the two forms cannot drift apart.
+            //
+            // NOT the `?.` MEMBER call (`obj?.M(a := 1)`): that is a plain
+            // `ast::CallExpr` whose callee is a `ast::NullCondMemberExpr`
+            // naming a METHOD, and §22.5's named form binds there.
+            sema::rejectNamedArgsAtFunctionValueCall(ctx_, nc->callee.get(),
+                                                      nc->args, nc->span.begin);
         }
     } else if (auto* ix = dynamic_cast<const ast::IndexExpr*>(&e)) {
         if (ix->target) visitExpr(*ix->target);
