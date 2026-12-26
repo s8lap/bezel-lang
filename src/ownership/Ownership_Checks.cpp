@@ -12725,6 +12725,45 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
         if (const ast::Expr& root = common::builderFluentRoot(*top, ctx_);
             &root != top)
             return borrowSourceForExpr(root);
+    // fix #7642 (§36.6, §36.5 *The sources an argument contributes*, v0.377): the
+    // result of a static call without `owned` borrows "what each plain argument
+    // contributes"; a `ref`, `out`, `scoped` or `owned` one is not plain.
+    if (const auto* call =
+            dynamic_cast<const ast::CallExpr*>(peelTopCastBang(&rhs));
+        call && ctx_.exprType(*call) &&
+        isBorrowableOwnedSinkType(ctx_.exprType(*call))) {
+        const ast::MethodDecl* md = common::calleeMethodDecl(*call, ctx_);
+        bool isStatic = false;
+        bool isAsync = false;
+        if (md)
+            for (std::string_view mod : md->modifiers) {
+                isStatic |= mod == "static";
+                isAsync |= mod == "async";
+            }
+        // A declared return of a bare type parameter counts fewer arguments
+        // (announcement table, row 5).
+        const sema::TypeRef* declared =
+            md && md->returnType ? ctx_.resolvedType(*md->returnType) : nullptr;
+        const bool bareTypeParam = declared && declared->isResolvedTypeParam();
+        if (isStatic && !isAsync && !bareTypeParam && !md->returnOwned) {
+            sema::Symbol* source = nullptr;
+            for (std::size_t i = 0; i < call->args.size(); ++i) {
+                const ast::CallArgument& arg = call->args[i];
+                if (arg.isDiscard || !arg.value) continue;
+                const ast::Param* formal = nullptr;
+                if (arg.name.empty()) {
+                    if (i < md->params.size()) formal = &md->params[i];
+                } else {
+                    for (const ast::Param& p : md->params)
+                        if (p.name == arg.name) formal = &p;
+                }
+                if (!formal || !formal->modifier.empty()) continue;
+                source = shorterLivedSource(source,
+                                            borrowSourceForExpr(*arg.value));
+            }
+            return source;
+        }
+    }
     // fix #5225 (§28.3 returns table source 1 `this`, K2.2, v0.313): a call
     // whose resolved callee returns only receiver-sourced borrows (`return
     // this;` / a receiver-rooted field read) yields a borrow whose source is
