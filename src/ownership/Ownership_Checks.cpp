@@ -24564,6 +24564,14 @@ void MethodOwnership::collectBorrowUsesStmt(const ast::Stmt& s) {
         if (fs->withExpr) recordBorrowUseExpr(*fs->withExpr);
         collectBorrowUses(fs->body);
         closeLoopScan();
+        // §29.2: the loop holds its source until it ends.
+        if (fs->iterable && !argHoldsNoBorrow(*fs->iterable) &&
+            (isFrameValue(*fs->iterable) ||
+             !common::producesFreshOwnedValue(*fs->iterable, ctx_))) {
+            LoopSource loop{fs->iterable->span.end.offset, fs->span.end.offset, {}};
+            collectRecordBorrowRoots(*fs->iterable, nullptr, loop.sources);
+            loopSources_.push_back(std::move(loop));
+        }
         --borrowUseCondDepth_;
         return;
     }
@@ -24664,6 +24672,42 @@ bool MethodOwnership::argHoldsNoBorrow(const ast::Expr& arg) const {
     return false;
 }
 
+bool MethodOwnership::isFrameValue(const ast::Expr& value) const {
+    if (!isDeferredActivationCallResult(value)) return false;
+    // *Pending tasks* reads a task (§39.2).
+    const sema::TypeRef* type = ctx_.exprType(value);
+    return !common::isTaskFamilyHead(type->declaration ? type->declaration->name
+                                     : type->astNode   ? type->headName()
+                                                       : type->importedName);
+}
+
+bool MethodOwnership::forEachFramePart(
+    const ast::Expr& value,
+    const std::function<void(const ast::Expr&)>& fn) const {
+    if (const auto* moved = dynamic_cast<const ast::UnaryExpr*>(&value);
+        moved && moved->op == "move" && moved->operand &&
+        isFrameValue(*moved->operand)) {
+        fn(*moved->operand);
+        return true;
+    }
+    const auto* made = dynamic_cast<const ast::CallExpr*>(&value);
+    if (!made || !isFrameValue(value) || isFunctionValueCall(*made)) return false;
+    const ast::CallExpr& call = *made;
+    if (const auto* callee =
+            dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+        callee && callee->target &&
+        !dynamic_cast<const sema::TypeSymbol*>(ctx_.exprSymbol(*callee->target)))
+        fn(*callee->target);
+    const CalleeFormals formals = resolveCalleeParams(call.callee.get(), ctx_);
+    for (std::size_t i = 0; i < call.args.size(); ++i) {
+        const ast::CallArgument& arg = call.args[i];
+        if (arg.value && !arg.isDiscard && arg.modifier.empty() &&
+            boundModifier(call.args, i, formals).empty())
+            fn(*arg.value);
+    }
+    return true;
+}
+
 void MethodOwnership::collectRecordBorrowRoots(
     const ast::Expr& e, const sema::Symbol* self,
     std::vector<const sema::Symbol*>& srcs) {
@@ -24726,6 +24770,22 @@ void MethodOwnership::collectRecordBorrowRoots(
             if (assign.value) collect(*assign.value);
         return;
     }
+    // A moved frame keeps the sources it was bound with (§39.2 *Frame locals*).
+    if (const auto* moved = dynamic_cast<const ast::UnaryExpr*>(value);
+        moved && moved->op == "move" && moved->operand &&
+        isFrameValue(*moved->operand)) {
+        if (const auto* id =
+                dynamic_cast<const ast::IdentifierExpr*>(moved->operand.get())) {
+            const auto held =
+                recordBorrowLocalSource_.find(ctx_.exprSymbol(*id));
+            if (held != recordBorrowLocalSource_.end())
+                for (const RecordBorrowSource& kept : held->second)
+                    if (kept.source != self) srcs.push_back(kept.source);
+        }
+        return;
+    }
+    // An enumerator carries what its call's receiver and plain arguments do (§39.4).
+    if (forEachFramePart(*value, collect)) return;
     if (forEachLentArgument(*value, collect)) return;
     // An inline array carries what its elements do (§15.1.2).
     if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(value)) {
@@ -25132,7 +25192,7 @@ void MethodOwnership::collectRecordBorrowSource(const ast::Node& ld) {
     sema::LocalSymbol* lsym = findLocalSymbol(ld);
     if (!lsym) return;
     if (!isBorrowBearingRecordOrSpan(rt) && !isBorrowBearingChoice(rt) &&
-        !isBorrowBearingInlineArray(lsym->declType))
+        !isBorrowBearingInlineArray(lsym->declType) && !isFrameValue(*init))
         return;
     std::vector<const sema::Symbol*> srcs;
     collectRecordBorrowRoots(*init, lsym, srcs);
@@ -25140,6 +25200,7 @@ void MethodOwnership::collectRecordBorrowSource(const ast::Node& ld) {
     // §28.3 (#1741): the declaration opens each source's view window at the
     // initializer offset and leaves it open (until = MAX) until a later
     // straight-line reassignment retires it.
+    if (isFrameValue(*init)) heldFrameLocals_.insert(lsym);
     const std::uint32_t from = init->span.begin.offset;
     std::vector<RecordBorrowSource>& entries = recordBorrowLocalSource_[lsym];
     for (const sema::Symbol* src : srcs)
@@ -25515,7 +25576,8 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
     const auto* const local = dynamic_cast<const sema::LocalSymbol*>(lsym);
     const bool borrowBearing =
         isBorrowBearingRecordOrSpan(rt) || isBorrowBearingChoiceHere(rt) ||
-        (local && isBorrowBearingInlineArray(local->declType));
+        (local && isBorrowBearingInlineArray(local->declType)) ||
+        isFrameValue(producer);
 
     std::vector<const sema::Symbol*> newSrcs;
     if (borrowBearing)
@@ -25924,6 +25986,21 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
                    "v0.350)");
         return;
     }
+    // §39.2 *Frame locals*: a `for` holds what it iterates until it ends.
+    for (const LoopSource& loop : loopSources_)
+        if (consumeLoc.offset > loop.begin && consumeLoc.offset < loop.end &&
+            std::any_of(loop.sources.begin(), loop.sources.end(),
+                        [&](const sema::Symbol* source) {
+                            return source == consumed ||
+                                   recordBorrowAliasesConsumed(source, consumed);
+                        })) {
+            report(Severity::Error, consumeLoc,
+                   "cannot consume `" + std::string(consumedName) +
+                       "` here: the enclosing `for` iterates over it, so its "
+                       "borrow is still live until the loop ends (§39.2 *Frame "
+                       "locals*, §29.2; consume it after the loop)");
+            return;
+        }
     // §28.3 (v0.186, #1726): a live local of borrow-bearing-record type (a span,
     // canonically) counts as a live local borrow of every carried borrow's
     // source — the rule stdlib §4.19's FrozenArray<T>.From(owned buf)
@@ -25941,9 +26018,28 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         if (recLocal == consumed) continue;
         auto win = recordBorrowConsumedWindow(recLocal, consumed);
         if (!win) continue;
-        if (!borrowHolderUsedAfterInWindow(recLocal, consumeLoc.offset,
-                                           win->first, win->second, consumed))
-            continue;
+        // A frame's own disposal is a use, its automatic one included (§39.2).
+        const auto frame = states_.find(const_cast<sema::Symbol*>(recLocal));
+        const auto scope = usingPinScopeEnd_.find(recLocal->decl);
+        const bool disposedLater =
+            heldFrameLocals_.count(recLocal) && frame != states_.end() &&
+            frame->second.state == OwnershipState::Owned &&
+            scope != usingPinScopeEnd_.end() &&
+            consumeLoc.offset < scope->second.offset &&
+            consumeLoc.offset >= win->first && consumeLoc.offset < win->second;
+        const bool usedLater = borrowHolderUsedAfterInWindow(
+            recLocal, consumeLoc.offset, win->first, win->second, consumed);
+        if (!usedLater && !disposedLater) continue;
+        if (!usedLater) {
+            const std::string name(recLocal->name);
+            report(Severity::Error, consumeLoc,
+                   "cannot consume `" + std::string(consumedName) +
+                       "` here: `" + name +
+                       "` is an enumerator or a query over it that is disposed at "
+                       "the end of its scope, and that disposal may read it (§39.2 "
+                       "*Frame locals*; call `" + name + ".Dispose()` first)");
+            return;
+        }
         report(Severity::Error, consumeLoc,
                std::string("cannot consume `") + std::string(consumedName) +
                    "` here: the borrow held by `" + std::string(recLocal->name) +
@@ -37531,7 +37627,7 @@ bool MethodOwnership::builtinScopedCallbackFormal(const ast::Expr* callee,
 
 namespace {
 // #7406 (§28.10 *`using var` initialized from a borrow*, v0.350): stamp the
-// END of one statement list as the scope end of every `using var` declared
+// END of one statement list as the scope end of every `var` declared
 // DIRECTLY in it (a nested list stamps its own). The end is the last
 // statement's `span.end` — every point of the using-var's lexical scope lies
 // before it, and no point after the list does — or the construct's own end
@@ -37560,10 +37656,10 @@ void stampUsingPinScopeEnds(
     if (end && end->offset > listEnd.offset) listEnd = *end;
     if (blocks && any) blocks->push_back({listBegin, listEnd.offset});
     for (const auto& s : list)
-        // LOCALDECL-ONLY: only a `using var` is stamped, and `isUsing` exists
-        // on `LocalDecl` alone; §21.1's `const` is never `using` (§28.10).
+        // LOCALDECL-ONLY: §21.1's `const` is never `using` and holds no owned
+        // enumerator.
         if (auto* ld = dynamic_cast<const ast::LocalDecl*>(s.get()))
-            if (ld->isUsing) out[ld] = listEnd;
+            out[ld] = listEnd;
 }
 }  // namespace
 

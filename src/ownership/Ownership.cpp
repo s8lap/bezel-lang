@@ -13181,7 +13181,11 @@ void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
             // live borrow of it dangles across the overwrite exactly as it
             // does for a state-Owned local, and the class-instance twin is
             // rejected on this channel. // per §28.3.9, §28.7, stdlib §9.6
-            if (st.state == OwnershipState::Owned ||
+            // A collection literal is an owned value too (§36.4), whatever state
+            // its stores left the local in.
+            if (st.state == OwnershipState::Owned || st.ownsCollectionLiteral ||
+                (st.state == OwnershipState::Poisoned &&
+                 isOwnedCollectionLiteralLocal(sym)) ||
                 isFreshOwnedArrayMaterializerLocal(ctx_.exprSymbol(*id)))
                 checkConsumeFreeze(id->name, as.target->span.begin, ctx_.exprSymbol(*id));
             // fix #6609 (§28.3 bullet 1, v0.339): a SELF-ASSIGNMENT into an

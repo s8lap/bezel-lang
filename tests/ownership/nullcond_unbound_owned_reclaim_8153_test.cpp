@@ -298,11 +298,8 @@ BEZEL_TEST(ownership_nullcond_unbound_owned_reclaim_8153,
 //     fix #8165 (§28.3.9, §28.7, v0.355) enforces that freeze for these
 //     locals: the alias, `?.`, `.ToCharArray()`, `??`, `.ToArray()` and
 //     returned-borrow rows are now COMPILE ERRORS naming the live holder —
-//     the diagnostic the class-instance twin draws. The iteration row (q36)
-//     is still admitted: its class-instance twin (an `OwningArray<Item>`
-//     reassigned inside a `for` over it) is admitted too, so it is a
-//     class-agnostic gap in the `for`-source freeze, outside #8165; it keeps
-//     its must-not-UAF oracle.
+//     the diagnostic the class-instance twin draws. The iteration row (q36) is
+//     refused too since #5698: the loop holds what it iterates (§29.2, §39.2).
 // ===========================================================================
 
 // The reviewer's p25: a `var b := a` alias of a `.Split` local.
@@ -316,12 +313,14 @@ BEZEL_TEST(ownership_nullcond_unbound_owned_reclaim_8153,
 
 // The reviewer's q36: a reassignment inside a `for` over the local.
 BEZEL_TEST(ownership_nullcond_unbound_owned_reclaim_8153,
-           spec_28_7_reassignment_inside_iteration_is_not_freed_under_it) {
-    expectClean(runAotCheckedLenient(prog(
-                    "      var a := t.Split(\",\"); "
-                    "      for var x in a do k := k + x.Length; a := t.Split(\";\"); end for; "
-                    "      k := k + a.Count; ")),
-                "600\n");
+           reassignment_inside_iteration_is_rejected_spec_39_2) {
+    const bezel::test::JitResult r = runAotCheckedLenient(prog(
+        "      var a := t.Split(\",\"); "
+        "      for var x in a do k := k + x.Length; a := t.Split(\";\"); end for; "
+        "      k := k + a.Count; "));
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(diagnosticMessageContains(
+        r, "cannot consume `a` here: the enclosing `for` iterates over it"));
 }
 
 // The reviewer's q40: a borrow returned by an instance method over the local.

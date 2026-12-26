@@ -2049,6 +2049,13 @@ private:
         unsigned baseDepth = 0;
     };
     std::vector<LoopBodyScan> loopBodySpans_;
+    // The body of a `for` and what its iterable borrows (§29.2, §39.2).
+    struct LoopSource {
+        std::uint32_t begin;
+        std::uint32_t end;
+        std::vector<const sema::Symbol*> sources;
+    };
+    std::vector<LoopSource> loopSources_;
     // issue #9678: the locals with at least one recorded read that is NOT a
     // plain primitive-typed field projection (`b.N` with an `int` result),
     // or that sits inside a lambda body (a capture). Such a read can carry the
@@ -5140,6 +5147,12 @@ private:
     void noteBorrowRebind(const ast::AssignmentStmt& as);
     void noteBorrowRebind(const ast::IdentifierExpr& target,
                           const ast::Expr& value);
+    // An enumerator, an enumerable or a lazy query (§39.4).
+    bool isFrameValue(const ast::Expr& value) const;
+    // Calls `fn` on each part whose borrows such a value, made by a call or moved
+    // from a local, carries.
+    bool forEachFramePart(const ast::Expr& value,
+                          const std::function<void(const ast::Expr&)>& fn) const;
     // §28.3: collect the identifier-root source symbols the borrow-bearing
     // producer `e` carries (the initializer chain root, or every arg root of a
     // `new Rec(...)`) into `srcs`, excluding the local `self` itself (a
@@ -9051,6 +9064,8 @@ private:
     // (#7441) — the diagnostic's wording only. // per §28.2, §28.3.9
     std::unordered_set<const sema::Symbol*> heldBorrowSpanHolders_;
     std::unordered_set<const sema::Symbol*> heldBorrowMemberHolders_;
+    // The locals declared with a call whose value is a frame.
+    std::unordered_set<const sema::Symbol*> heldFrameLocals_;
     // The scrutinee that a whole-value arm binding (`case a.F of var v => …`)
     // borrows from. An arm binding has no entry in `states_`. // per §39.3
     std::unordered_map<const sema::Symbol*, const ast::Expr*>

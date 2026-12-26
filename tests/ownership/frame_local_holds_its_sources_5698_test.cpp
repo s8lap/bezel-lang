@@ -1,0 +1,129 @@
+// Issue #5698 — an enumerator or a lazy query reads the collection it was made over each time
+// it advances, and nothing kept that collection alive.
+//
+// §39.2, *Frame locals*: a local that holds such a value carries the borrows of the call
+// that made it, and its own disposal is a use. §29.2: a `for` holds what it iterates until
+// the loop ends. #11418: a query over a local, or whose callback reads one, may not leave
+// its scope (§39.4).
+#include <string>
+
+#include "support/aot_support.hpp"
+#include "support/refusal_table.hpp"
+#include "test_harness.hpp"
+
+using bezel::test::notRefused;
+
+namespace {
+
+std::string program(const std::string& body, const std::string& members = "") {
+    return R"(module M;
+import System;
+import System.Collections.Generic;
+import System.Collections.Linq;
+public class R
+  public N: int;
+  public constructor(n: int) N := n; end constructor;
+  public method Get(): int => N;
+  public method Me(): R => this;
+  destructor N := -9; end destructor;
+end R;
+public class S
+  public static method EA(xs: Array<int>): IEnumerable<int>
+    for var i in 0..<xs.Count do yield return xs[i]; end;
+  end EA;
+  public static method Each(s: ArraySpan<int>): IEnumerable<int>
+    for var i in 0..<s.Length do yield return s[i]; end;
+  end Each;
+  public static method Take(owned xs: Array<int>) xs.Dispose(); end Take;
+  public static method Eat(owned xs: OwningArray<R>) xs.Dispose(); end Eat;
+  public static method Over(xs: OwningArray<R>): IEnumerable<int>
+    for var x in xs do yield return x.N; end;
+  end Over;
+end S;
+)" + members + R"(
+public class Program
+  public static method Run(c: bool): int
+    )" + body + R"(
+    return 0;
+  end Run;
+  public static method Main(): int => Run(true);
+end Program;
+)";
+}
+
+}  // namespace
+
+BEZEL_TEST(frame_local_holds_its_sources_5698,
+           consume_before_the_frame_is_read_is_refused_spec_39_2) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"iterator over a span",
+              program("var xs: Array<int> := [1, 2]; var it := "
+                      "S.Each(xs.AsSpan()); S.Take(move xs); for var x in "
+                      "it do Console.WriteLine(x); end;")},
+             {"selected iterator",
+              program("var xs: Array<int> := [1, 2]; var it := (if c then "
+                      "S.EA(xs) else S.EA(xs)); S.Take(move xs); for var x "
+                      "in it do Console.WriteLine(x); end;")},
+             {"iterator from a method reference",
+              program("var xs: Array<int> := [1, 2]; var f := S.EA; var it "
+                      ":= f(xs); S.Take(move xs); for var x in it do "
+                      "Console.WriteLine(x); end;")},
+             {"moved iterator",
+              program("var xs: Array<int> := [1, 2]; var it := S.EA(xs); "
+                      "var jt := move it; S.Take(move xs); for var x in jt "
+                      "do Console.WriteLine(x); end;")},
+             {"query",
+              program("var b := new OwningArray<R>(); b.Add(new R(1)); var "
+                      "it := b.Where(lambda(r: R) => true); S.Eat(move b); "
+                      "for var x in it do Console.WriteLine(x.N); end;")},
+             {"view in a loop",
+              program("var xs: Array<int> := [1, 2]; var v: "
+                      "IReadOnlyCollection<int> := xs; for var x in v do xs "
+                      ":= [5, 6, 7]; end;")}},
+            "is still live"),
+        std::string{});
+}
+
+BEZEL_TEST(frame_local_holds_its_sources_5698,
+           returned_query_over_a_local_is_refused_spec_39_4) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"captured local",
+              program("S.Take(new U().Q([1, 2]).ToArray());",
+                      "public class U public method Q(xs: Array<int>): "
+                      "owned IEnumerable<int> var a := new Array<int>(); "
+                      "var q := xs.Where(lambda(k: int) => a.Contains(k)); "
+                      "return q; end Q; end U;")},
+             {"receiver",
+              program("S.Take(new U().Q().ToArray());",
+                      "public class U public method Q(): owned "
+                      "IEnumerable<int> var a := new Array<int>(); var q := "
+                      "a.Where(lambda(k: int) => k > 0); return q; end Q; "
+                      "end U;")}},
+            "carries a borrow of `a`"),
+        std::string{});
+}
+
+BEZEL_TEST(frame_local_holds_its_sources_5698,
+           loop_source_replaced_in_the_body_is_refused_spec_29_2) {
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"iterator",
+              program("var xs: Array<int> := [1, 2]; for var x in S.EA(xs) "
+                      "do xs := [5, 6, 7]; Console.WriteLine(x); end;")},
+             {"array",
+              program("var xs: Array<int> := [1, 2]; for var x in xs do xs "
+                      ":= [5, 6, 7]; Console.WriteLine(x); end;")},
+             {"query",
+              program("var xs: Array<int> := [1, 2]; for var x in "
+                      "xs.Where(lambda(k: int) => k > 0) do xs := [5, 6, "
+                      "7]; Console.WriteLine(x); end;")},
+             {"field of the source",
+              program("var u := new U(); for var x in u.L do u := new U(); "
+                      "Console.WriteLine(x); end;",
+                      "public class U public owned L: Array<int> := [1, 2]; "
+                      "end U;")}},
+            "the enclosing `for` iterates over it"),
+        std::string{});
+}
