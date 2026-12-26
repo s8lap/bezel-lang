@@ -166,13 +166,26 @@ bool fitsConstIntRange(long long v, PrimitiveType p);
 // (the default) keeps the historical behaviour: the probe does not look into
 // an `if` expression's branches at all, so no branch's fault is charged to
 // the expression.
+//
+// fix #11497 (§15.1 / §17.14, v0.377): an optional `requireProvenZero`
+// narrows the conservative reading to the PROVEN one: the probe then reports
+// a division by zero only when the divisor's value FOLDS TO ZERO, and an
+// unfoldable divisor is not reported at all. The conservative reading — "we
+// cannot prove the divisor non-zero, so we report a possible division by
+// zero" — is right for a `const` INITIALIZER (the rule there is about the
+// initializer's fold), but wrong for an inline-array SIZE: at the resolver's
+// stage a size's operands may name a LOCAL const, which is not bound yet
+// (the local const's size is folded by ExprTC, later), so the conservative
+// reading would report a division by zero for a size that is perfectly well
+// formed.
 bool containsConstDivByZero(
     const ast::Expr& e,
     const std::function<std::optional<long long>(std::string_view, int)>&
         resolveIdent,
     int depth = 0,
     const ConstRefTypeResolver* typeOfRef = nullptr,
-    const ConstIfDecider* decider = nullptr);
+    const ConstIfDecider* decider = nullptr,
+    bool requireProvenZero = false);
 
 // fix #11461 (§6.1 / §17.14, v0.377): the sibling of `containsConstDivByZero`
 // for the ONE integer division whose quotient is not representable —
@@ -203,6 +216,14 @@ bool containsConstDivOverflow(
 // in ExprTC for a local const's size, which the resolver could not fold
 // because the local was not bound yet). One spelling of one decision.
 std::string constDivOverflowFaultText();
+
+// fix #11497 (§15.1 / §17.14, v0.377): the ONE diagnostic text for the
+// division-by-zero fault AT AN INLINE-ARRAY SIZE, shared by the sites that
+// report it (the resolver — a member/module const's size, a field's or a
+// parameter's size — and ExprTC, for a local const's size, which the
+// resolver could not fold because the local was not bound yet). One spelling
+// of one decision.
+std::string constSizeDivByZeroFaultText();
 
 // fix #11499 (§6.1 / §6.2 / §17.14, v0.377): the sibling probe for the
 // ARITHMETIC overflow — a `+`, `-` or `*` whose exact mathematical result

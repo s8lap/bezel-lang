@@ -5588,7 +5588,16 @@ private:
     // local `const` initializer, to give the specific div/mod-by-zero
     // diagnostic instead of silently accepting the expression (which then
     // compiled and deferred the fault to a runtime DivideByZeroException).
-    bool localConstDivByZeroTC(const ast::Expr& e);
+    //
+    // fix #11497 (§15.1 / §17.14, v0.377): `requireProvenZero` narrows the
+    // reading to the PROVEN one — only a divisor that FOLDS TO ZERO is
+    // reported. The conservative reading (an unfoldable divisor is reported
+    // as a possible division by zero) is the local `const` INITIALIZER's,
+    // where the rule is about the initializer's fold; for an inline-array
+    // SIZE it would report a division by zero for a size that merely names a
+    // constant this pass has not bound yet.
+    bool localConstDivByZeroTC(const ast::Expr& e,
+                               bool requireProvenZero = false);
 
     // §6.5 / §17.14 (v0.242, #3045): the shift count's domain is
     // `0 .. width−1` of the LEFT (shifted) operand's type — the operand's own

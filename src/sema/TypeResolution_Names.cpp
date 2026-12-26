@@ -3703,6 +3703,21 @@ TypeRef* Resolver::resolveType(const ast::Type& t, Scope* scope) {
                         "an inline-array size overflows: " +
                         sema::constArithOverflowFaultText());
                     ref->arraySizeFaultReported = true;
+                } else if (findConstDivByZeroInScope(*sz, scope)) {
+                    // fix #11497 (§15.1 / §17.14, v0.377): the size divides
+                    // by zero — an evaluation fault, so a compile error at the
+                    // size expression (§17.14), never a deferred runtime
+                    // fault and never an LLVM-internal complaint about the
+                    // index arithmetic. The fold declines it (the divisor is
+                    // zero), so without this probe the size would silently
+                    // degrade to codegen's scalar fallback: a local's
+                    // reached LLVM as a malformed GEP ("Invalid indices for
+                    // GEP pointer type!"), and a field's was given ONE
+                    // element instead of the size's.
+                    ctx_.diagnostics().report(
+                        Severity::Error, sz->span.begin,
+                        sema::constSizeDivByZeroFaultText());
+                    ref->arraySizeFaultReported = true;
                 }
             }
             break;
@@ -4054,42 +4069,16 @@ std::optional<long long> Resolver::resolveConstIdentInScope(
     auto resolve = [this, scope](std::string_view n, int dd) {
         return resolveConstIdentInScope(n, dd, scope);
     };
-    for (TypeSymbol* ts = currentOuterType_; ts;) {
-        for (Symbol* m : ts->members)
-            if (auto* cms = dynamic_cast<ConstMemberSymbol*>(m))
-                if (cms->name == name) {
-                    // fix #3230 (§17.14 / §15.1 / §22.12; family M11 of
-                    // umbrella #3152): an IMPORTED class-level const has
-                    // no AST ConstDecl (the symbol is reconstructed from
-                    // dependency metadata, fix #328's reconstruction), so
-                    // the AST path's `cd->value` is unevaluable and the
-                    // fold would silently return nullopt — leaving
-                    // `arraySizeValue` at -1, the §5.1 narrowing
-                    // unchecked, and the case-pattern range ungated. Fall
-                    // back to the typed value the loader populated
-                    // (parseImportedConstIntText in ModuleLoader.cpp).
-                    // The `if (cd) /` `if (cd->value)` pair is wrapped
-                    // here in braces (not as a chained `else if`) so the
-                    // `else` binds to the OUTER `if (auto* cd = ...)`,
-                    // not to `if (cd->value)` — otherwise the imported
-                    // case (`cd == nullptr`) would fall off the chain
-                    // with no diagnostic and no fold. // per §17.14
-                    if (auto* cd = dynamic_cast<const ast::ConstDecl*>(
-                            cms->decl)) {
-                        if (cd->value)
-                            return foldIntConst(*cd->value, resolve, d + 1);
-                    } else if (cms->intValue) {
-                        return *cms->intValue;
-                    }
-                }
-        TypeSymbol* nb = nullptr;
-        for (TypeSymbol* base : ts->baseTypes)
-            if (base && base->kind == ast::TypeDeclKind::Class) {
-                nb = base;
-                break;
-            }
-        ts = nb;
-    }
+    // The class-level const of the ENCLOSING type (or of its class base
+    // chain) — the ONE reader, shared with the QUALIFIED spelling
+    // (`resolveQualifiedConstMember`), so the two spellings of a class-level
+    // const cannot read it differently.
+    bool found = false;
+    if (auto v = resolveConstMemberInType(currentOuterType_, name, d, scope,
+                                          &found))
+        return v;
+    if (found) return std::nullopt;  // found, but its value does not fold
+
     // #4591: AST-ONLY on purpose — unlike the currentOuterType_ walk above,
     // this arm can never observe a `ConstMemberSymbol` at all (imported OR
     // local), so it needs no `cms->intValue` fallback of its own. Per §2.7
@@ -4118,13 +4107,145 @@ std::optional<long long> Resolver::resolveConstIdentInScope(
     return std::nullopt;
 }
 
+// fix #11497 (§15.1 / §17.14 / §22.12, v0.377): the ONE class-level const
+// READER — the value of the member const `name` of `ts` or of its class base
+// chain.
+//
+// WHY A SHARED READER. A class-level const's value lives in TWO carriers: the
+// AST initializer (a LOCAL const) and the typed value the loader populated (an
+// IMPORTED const, which has no AST at all). Reading the AST carrier is the
+// class-3 seam the imported-symbol ratchet counts
+// (scripts/check_imported_symbol_reads.py): for an imported symbol the AST is
+// null, so the read must be paired with the typed-value fallback — #3230's
+// shape. Keeping that pair at ONE site means the BARE spelling (a name in the
+// enclosing type) and the QUALIFIED spelling (`K.N`, another class's const)
+// cannot read a class-level const differently, and the file's class-3 count
+// does not rise.
+//
+// `found` says whether the const was FOUND — the value may still be
+// unevaluable (a const whose initializer does not fold). The walk stops at a
+// FOUND const (the base chain is not searched for another const of the same
+// name), and CONTINUES past a const that is found but has no value.
+std::optional<long long> Resolver::resolveConstMemberInType(
+    TypeSymbol* ts, std::string_view name, int d, Scope* scope, bool* found) {
+    if (found) *found = false;
+    auto resolve = [this, scope](std::string_view n, int dd) {
+        return resolveConstIdentInScope(n, dd, scope);
+    };
+    for (; ts;) {
+        for (Symbol* m : ts->members)
+            if (auto* cms = dynamic_cast<ConstMemberSymbol*>(m))
+                if (cms->name == name) {
+                    // fix #3230 (§17.14 / §15.1 / §22.12; family M11 of
+                    // umbrella #3152): an IMPORTED class-level const has
+                    // no AST ConstDecl (the symbol is reconstructed from
+                    // dependency metadata, fix #328's reconstruction), so
+                    // the AST path's `cd->value` is unevaluable and the
+                    // fold would silently return nullopt — leaving
+                    // `arraySizeValue` at -1, the §5.1 narrowing
+                    // unchecked, and the case-pattern range ungated. Fall
+                    // back to the typed value the loader populated
+                    // (parseImportedConstIntText in ModuleLoader.cpp).
+                    // The `if (cd) /` `if (cd->value)` pair is wrapped
+                    // here in braces (not as a chained `else if`) so the
+                    // `else` binds to the OUTER `if (auto* cd = ...)`,
+                    // not to `if (cd->value)` — otherwise the imported
+                    // case (`cd == nullptr`) would fall off the chain
+                    // with no diagnostic and no fold. // per §17.14
+                    if (auto* cd = dynamic_cast<const ast::ConstDecl*>(
+                            cms->decl)) {
+                        if (cd->value) {
+                            if (found) *found = true;
+                            return foldIntConst(*cd->value, resolve, d + 1);
+                        }
+                    } else if (cms->intValue) {
+                        if (found) *found = true;
+                        return *cms->intValue;
+                    }
+                }
+        TypeSymbol* nb = nullptr;
+        for (TypeSymbol* base : ts->baseTypes)
+            if (base && base->kind == ast::TypeDeclKind::Class) {
+                nb = base;
+                break;
+            }
+        ts = nb;
+    }
+    return std::nullopt;
+}
+
 std::optional<long long> Resolver::foldIntConstExpr(const ast::Expr& e,
                                                     Scope* scope, int depth) {
     std::function<std::optional<long long>(std::string_view, int)> resolve =
         [this, scope](std::string_view name, int d) {
             return resolveConstIdentInScope(name, d, scope);
         };
-    return foldIntConst(e, resolve, depth);
+    // fix #11497 (§15.1 / §17.14 / §22.12, v0.377): a QUALIFIED class-level
+    // const — `K.N` — is a `const` reference like any other (§2.7 rule 1 /
+    // §22.12), so a constant expression may name one. The shared folder's
+    // member-access arm asks the caller to resolve it, so an inline-array
+    // SIZE can name a const of another class the way it names one of its own.
+    std::function<std::optional<long long>(
+        const ast::Expr& base, std::string_view member, bool& errorSeen)>
+        resolveMember = [this, scope](const ast::Expr& base,
+                                      std::string_view member,
+                                      bool& errorSeen) {
+            // The callback's contract is the enum-value one: nullopt with
+            // `errorSeen` set means "an error was already reported". This
+            // resolver reports nothing, so the flag stays clear.
+            (void)errorSeen;
+            return resolveQualifiedConstMember(base, member, scope);
+        };
+    return foldIntConst(e, resolve, depth, resolveMember);
+}
+
+// fix #11497 (§15.1 / §17.14 / §22.12, v0.377): the value of a QUALIFIED
+// class-level const — `K.N` — for a constant expression that needs it.
+//
+// §15.1's Size: "N must be a constant expression of integer type (§17.14):
+// integer literals, `const` references, and arithmetic on these (e.g.
+// `[BufferSize * 2]byte`) are the common forms." A `const` reference of the
+// QUALIFIED spelling is a `const` reference like any other (§2.7 rule 1,
+// §22.12), so a size may name one.
+//
+// MEASURED: `var a: [K.N]int` (K.N a class-level const = 4) did not fold —
+// the shared folder's member-access arm had no resolver here — so the size
+// stayed unfolded: a LOCAL's reached LLVM as a malformed GEP ("Invalid
+// indices for GEP pointer type!"), and a FIELD's `[K.N]int` was silently
+// given ONE element instead of four.
+std::optional<long long> Resolver::resolveQualifiedConstMember(
+    const ast::Expr& base, std::string_view member, Scope* scope) {
+    // The base must be a type name.
+    const auto* head = dynamic_cast<const ast::IdentifierExpr*>(&base);
+    if (!head) return std::nullopt;
+    // The type: the current module's own types (§2.7 rule 1), then the
+    // imported modules' exported types (§2.7 rule 2).
+    TypeSymbol* owner = nullptr;
+    for (TypeSymbol* ts : selfModuleTypes_)
+        if (ts && ts->name == head->name) {
+            owner = ts;
+            break;
+        }
+    if (!owner)
+        for (const std::string& modName : sourceImports_) {
+            const auto* exported = ctx_.importedTypesOf(modName);
+            if (!exported) continue;
+            for (TypeSymbol* ts : *exported)
+                if (ts && ts->name == head->name) {
+                    owner = ts;
+                    break;
+                }
+            if (owner) break;
+        }
+    if (!owner) return std::nullopt;
+    // The member: a class-level const of that type (§22.12) — read by the
+    // ONE shared reader, the same one a BARE name uses, so the two
+    // spellings of a class-level const cannot differ (and the file's
+    // class-3 read count does not rise).
+    bool found = false;
+    if (auto v = resolveConstMemberInType(owner, member, 1, scope, &found))
+        return v;
+    return std::nullopt;
 }
 
 // §6.5 / §17.14 (v0.242, #3045) — see the declaration. Shares
@@ -4161,6 +4282,26 @@ bool Resolver::findConstArithOverflowInScope(const ast::Expr& e,
             return resolveConstIdentInScope(name, d, scope);
         };
     return sema::containsConstArithOverflow(e, resolve);
+}
+
+// fix #11497 (§15.1 / §17.14, v0.377): the sibling probe for the
+// DIVISION BY ZERO at an inline-array size. The fold declines a division by
+// zero (the divisor is zero), so without this probe the size would silently
+// degrade to codegen's scalar fallback — a malformed GEP for a local, and a
+// wrongly sized array for a field.
+//
+// The PROVEN reading (`requireProvenZero`): a divisor that FOLDS TO ZERO is
+// a fault; a divisor that cannot be folded yet is not. At the resolver's
+// stage a size's operands may name a LOCAL const, which is not bound yet
+// (ExprTC folds those sizes later), so the conservative reading would
+// report a division by zero for a size that is perfectly well formed.
+bool Resolver::findConstDivByZeroInScope(const ast::Expr& e, Scope* scope) {
+    std::function<std::optional<long long>(std::string_view, int)> resolve =
+        [this, scope](std::string_view name, int d) {
+            return resolveConstIdentInScope(name, d, scope);
+        };
+    return sema::containsConstDivByZero(e, resolve, 0, nullptr, nullptr,
+                                         /*requireProvenZero=*/true);
 }
 
 // fix #4188 (§27.8, v0.298): see the declaration comment in

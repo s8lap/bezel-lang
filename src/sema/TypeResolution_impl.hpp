@@ -1670,6 +1670,21 @@ private:
     std::optional<long long> resolveConstIdentInScope(std::string_view name,
                                                        int d, Scope* scope);
 
+    // fix #11497 (§15.1 / §17.14 / §22.12, v0.377): the ONE class-level const
+    // READER — the value of the member const `name` of `ts` or of its class
+    // base chain. It is the shared half of `resolveConstIdentInScope` (the
+    // BARE spelling) and `resolveQualifiedConstMember` (the QUALIFIED
+    // spelling, `K.N`), so the two spellings of a class-level const cannot
+    // read it differently — and the AST-carrier read (the class-3 seam the
+    // imported-symbol ratchet counts) stays at ONE site in this file.
+    // `found` says whether the const was FOUND; its value may still be
+    // unevaluable (an initializer that does not fold). The walk stops at a
+    // FOUND const and CONTINUES past one that is found but has no value.
+    std::optional<long long> resolveConstMemberInType(TypeSymbol* ts,
+                                                      std::string_view name,
+                                                      int d, Scope* scope,
+                                                      bool* found = nullptr);
+
     // §15.1 (issue #734): fold an inline-array size `N` to a compile-time
     // integer. N must be a compile-time integer expression: integer literals,
     // `const` declarations whose value is itself an int-const expression, and
@@ -1708,6 +1723,30 @@ private:
     // (`resolveConstIdentInScope`), so the walk sees the same const values
     // the fold sees.
     bool findConstArithOverflowInScope(const ast::Expr& e, Scope* scope);
+
+    // fix #11497 (§15.1 / §17.14, v0.377): the fourth fault probe paired
+    // with `foldIntConstExpr` — for a DIVISION BY ZERO at an inline-array
+    // size. The fold declines a division by zero (the divisor is zero), so
+    // this probe finds the fault. The PROVEN reading: only a divisor that
+    // FOLDS TO ZERO is reported — at the resolver's stage a size's operands
+    // may name a local const, which is not bound yet (ExprTC folds those
+    // sizes later), so the conservative reading would report a division by
+    // zero for a well-formed size. Same identifier resolution
+    // (`resolveConstIdentInScope`), so the walk sees the same const values
+    // the fold sees.
+    bool findConstDivByZeroInScope(const ast::Expr& e, Scope* scope);
+
+    // fix #11497 (§15.1 / §17.14 / §22.12, v0.377): the value of a
+    // QUALIFIED class-level const — `K.N` — for a constant expression that
+    // needs it. §15.1's Size admits a `const` reference as the size, and a
+    // qualified `const` reference is a `const` reference like any other
+    // (§2.7 rule 1 / §22.12), so an inline-array size may name one. The
+    // shared folder's member-access arm asks its caller to resolve it, and
+    // this is the resolver's answer: the type is the current module's own
+    // type of that name (§2.7 rule 1) or an imported module's exported one
+    // (§2.7 rule 2); the member is that type's class-level const (§22.12).
+    std::optional<long long> resolveQualifiedConstMember(
+        const ast::Expr& base, std::string_view member, Scope* scope);
 
     void resolveNamed(const ast::Type& t, Scope* scope, TypeRef& ref);
 

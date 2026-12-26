@@ -29601,7 +29601,8 @@ std::optional<bool> ExprTC::foldBoolConstTC(const ast::Expr& e, int depth) {
 // matching foldIntConstExprTC's own self-contained style) so a local const's
 // unfoldable initializer can be diagnosed specifically as a division/modulo
 // by zero rather than silently accepted as "not a foldable constant".
-bool ExprTC::localConstDivByZeroTC(const ast::Expr& e) {
+bool ExprTC::localConstDivByZeroTC(const ast::Expr& e,
+                                   bool requireProvenZero) {
     // fix #3617: was a third copy of the resolver, missing #3230's imported arm
     // — so `10 / Z` with an IMPORTED `Z := 0` folded to nullopt, no `/`-by-zero
     // node was found, and the const initializer was silently accepted. See
@@ -29617,7 +29618,8 @@ bool ExprTC::localConstDivByZeroTC(const ast::Expr& e) {
     // The types tell a `double` divisor, which never faults (§6.3).
     const ConstIfDecider decider = ifDecider();
     const ConstRefTypeResolver typeOfRef = constRefType();
-    return containsConstDivByZero(e, resolve, 0, &typeOfRef, &decider);
+    return containsConstDivByZero(e, resolve, 0, &typeOfRef, &decider,
+                                  requireProvenZero);
 }
 
 // §6.5 / §17.14 (v0.242, #3045) — see the declaration for the rule. Reports
@@ -29779,6 +29781,25 @@ void ExprTC::foldLocalConstArraySize(TypeRef* declType) {
             Severity::Error, declType->arraySize->span.begin,
             "an inline-array size overflows: " +
                 constArithOverflowFaultText());
+        declType->arraySizeFaultReported = true;
+    } else if (!declType->arraySizeFaultReported &&
+               localConstDivByZeroTC(*declType->arraySize,
+                                     /*requireProvenZero=*/true)) {
+        // fix #11497 (§15.1 / §17.14, v0.377): the size divides by zero — an
+        // evaluation fault, so a compile error at the size expression
+        // (§17.14), never a deferred runtime fault and never an
+        // LLVM-internal complaint about the index arithmetic. The fold
+        // declines it (the divisor is zero), so without this probe the size
+        // would silently degrade to codegen's scalar fallback: the local's
+        // reached LLVM as a malformed GEP ("Invalid indices for GEP pointer
+        // type!").
+        //
+        // The PROVEN reading (`requireProvenZero`): only a divisor that
+        // FOLDS TO ZERO is reported — a divisor this pass cannot fold (a
+        // constant not yet bound) is not a fault it can prove.
+        ctx_.diagnostics().report(
+            Severity::Error, declType->arraySize->span.begin,
+            constSizeDivByZeroFaultText());
         declType->arraySizeFaultReported = true;
     }
 }

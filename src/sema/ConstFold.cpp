@@ -850,7 +850,8 @@ bool containsConstDivByZero(
         resolveIdent,
     int depth,
     const ConstRefTypeResolver* typeOfRef,
-    const ConstIfDecider* decider) {
+    const ConstIfDecider* decider,
+    bool requireProvenZero) {
     if (depth > 64) return false;  // cyclic / runaway const reference
     if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
         if (!b->left || !b->right) return false;
@@ -883,7 +884,16 @@ bool containsConstDivByZero(
                 // imported const, or a non-integer const), we cannot prove the
                 // divisor is non-zero at compile time, so we conservatively report
                 // division-by-zero rather than silently accepting the const.
-                if (!r || *r == 0) return true;
+                //
+                // fix #11497 (§15.1 / §17.14, v0.377): the PROVEN reading —
+                // report only a divisor that FOLDS TO ZERO. The conservative
+                // reading is the `const` INITIALIZER's, where the rule is about
+                // the initializer's fold; for an inline-array SIZE it would
+                // report a division by zero for a size that merely names a
+                // constant not bound yet (a local const, folded later by
+                // ExprTC).
+                if (r && *r == 0) return true;
+                if (!r && !requireProvenZero) return true;
             }
         }
         // An operand that short-circuiting skips contributes no fault (§17.14).
@@ -891,17 +901,18 @@ bool containsConstDivByZero(
             const std::optional<bool> left = (*decider)(*b->left, depth + 1);
             if (left && *left == (b->op == "or"))
                 return containsConstDivByZero(*b->left, resolveIdent, depth + 1,
-                                             typeOfRef, decider);
+                                             typeOfRef, decider,
+                                             requireProvenZero);
         }
         return containsConstDivByZero(*b->left, resolveIdent, depth + 1,
-                                     typeOfRef, decider) ||
+                                     typeOfRef, decider, requireProvenZero) ||
                containsConstDivByZero(*b->right, resolveIdent, depth + 1,
-                                     typeOfRef, decider);
+                                     typeOfRef, decider, requireProvenZero);
     }
     if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e))
         return u->operand &&
                containsConstDivByZero(*u->operand, resolveIdent, depth + 1,
-                                      typeOfRef, decider);
+                                      typeOfRef, decider, requireProvenZero);
     // fix #11445 (§17.14 / §20, v0.377): the `if` expression.
     //
     // §20's Evaluation: "Conditions are evaluated in textual order; the first
@@ -936,16 +947,34 @@ bool containsConstDivByZero(
         if (!c->condition || !c->thenValue || !c->elseValue) return false;
         // The condition is EVALUATED — its fault is the expression's fault.
         if (containsConstDivByZero(*c->condition, resolveIdent, depth + 1,
-                                   typeOfRef, decider))
+                                   typeOfRef, decider, requireProvenZero))
             return true;
         if (!decider) return false;  // no typed folder: no branch is selected
         const std::optional<bool> cond = (*decider)(*c->condition, depth + 1);
         if (!cond) return false;     // undecided: no branch is selected
         return containsConstDivByZero(*cond ? *c->thenValue : *c->elseValue,
                                       resolveIdent, depth + 1, typeOfRef,
-                                      decider);
+                                      decider, requireProvenZero);
     }
     return false;
+}
+
+// fix #11497 (§15.1 / §17.14, v0.377): the ONE diagnostic text for the
+// division-by-zero fault AT AN INLINE-ARRAY SIZE, shared by the sites that
+// report it — the resolver (a member/module const's size, a field's or a
+// parameter's size) and ExprTC (a local const's size, which the resolver
+// could not fold because the local was not bound yet). One spelling of one
+// decision.
+//
+// §15.1's Size: "N must be a constant expression of integer type (§17.14) …
+// N must be greater than zero; `[0]T` is a compile error." §17.14's
+// Evaluation: "An evaluation fault — integer or `decimal` overflow, division
+// or `mod` by zero, a shift count outside the §6.5 domain — is a compile
+// error at the constant expression, never a deferred runtime fault".
+std::string constSizeDivByZeroFaultText() {
+    return "an inline-array size contains a division or modulo by zero — a "
+           "size must fold to a representable compile-time-constant value "
+           "(§15.1 / §17.14)";
 }
 
 // fix #11461 (§6.1 / §17.14, v0.377): the sibling of containsConstDivByZero
