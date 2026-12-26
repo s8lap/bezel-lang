@@ -940,6 +940,37 @@ bool isEventSubscribeCall(const ast::CallExpr& call,
 bool isBuiltinOwnedStaticFactoryCall(const ast::CallExpr& call,
                                      const sema::SemaContext& ctx);
 
+// fix-forward #9711 (§28.3.7, §28.3.4 *Producers* "Any call", v0.360): does
+// the BUILTIN member call `call` return a BORROW by its stdlib declaration? A
+// POSITIVE list: each name below is declared with an unmarked (non-`owned`)
+// element-typed return at every stdlib declaration it names, so its result is
+// a borrow of an element the receiver (or an argument) keeps owning. Anything
+// not listed is not classified a borrow here — an unlisted builtin may be an
+// `owned` production (`string.ToCharArray()`, declared `owned` in stdlib
+// §9.6; `Stream.ReadAll()`, declared `owned` in §7.1), and `move` of it is
+// the sanctioned transfer. Leaving an unlisted borrow-returning builtin out under-rejects,
+// exactly as before #9711; listing an owned one would over-reject.
+//   stdlib §4.8 / §4.9 / §4.17 `GetOrNull(key: K): V?` (Dictionary,
+//     OwningDictionary, SortedDictionary); §4.21 `OwningSlotMap<T>`
+//     `GetOrNull(handle): T?` and `Get(handle): T` ("borrow of the stored
+//     value"); §2.16 `Shared<T>.Get(): T` ("borrow of the underlying value").
+//   stdlib §4.8 `Dictionary<K,V>.GetOrAdd(key, factory): V` and §4.9
+//     `OwningDictionary<K,V>.GetOrAdd(key, factory: (K) -> owned V): V;
+//     // returns borrow` ("the call returns a borrow of the now-stored value").
+//   stdlib §4.11 `Peek(): T` on Stack / OwningStack / Queue / OwningQueue
+//     ("borrow of top/front element"), and `Pop(): T` / `Dequeue(): T` on the
+//     BORROWING `Stack<T>` / `Queue<T>` only (the owning twins declare
+//     `owned T`, so they are gated out by the receiver head).
+//   stdlib §5 `First` / `FirstOrNull` / `Last` / `LastOrNull` / `Single` /
+//     `SingleOrNull` (`(): T`, `(predicate): T`), `ElementAt(index): T`,
+//     `ElementAtOrNull(index): T?`; §5.1 `Min(): T` / `Max(): T` /
+//     `MinOrNull(): T?` / `MaxOrNull(): T?`; §5 selector `Min<U>/Max<U>`
+//     (`: U`); §2.2 `Math.Min<T>/Max<T>(a, b): T`.
+// Builtin only: a callee that sema resolved to ANY symbol (a user method, a
+// function-typed field) is not one of these and is classified elsewhere.
+bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
+                                  const sema::SemaContext& ctx);
+
 // §28.3 "Factory methods and sourceless returns" / Appendix C.3 (fix #1499): a
 // STATIC method returning a plain class/interface type with NO `owned`
 // annotation has no STRUCTURAL borrow source — a static call has no receiver —

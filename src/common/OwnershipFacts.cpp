@@ -1321,6 +1321,43 @@ bool isFreshOwnedArrayMaterializerCall(const ast::CallExpr& call,
     return head == "Array";
 }
 
+bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
+                                  const sema::SemaContext& ctx) {
+    const ast::Expr* target = nullptr;
+    std::string_view m;
+    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get())) {
+        target = ma->target.get();
+        m = ma->member;
+    } else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
+                   call.callee.get())) {
+        target = ncm->target.get();
+        m = ncm->member;
+    }
+    if (!target) return false;
+    if (ctx.exprSymbol(*call.callee)) return false;
+    if (m == "GetOrNull" || m == "GetOrAdd" || m == "Get" || m == "Peek" ||
+        m == "First" ||
+        m == "FirstOrNull" || m == "Last" || m == "LastOrNull" ||
+        m == "Single" || m == "SingleOrNull" || m == "ElementAt" ||
+        m == "ElementAtOrNull" || m == "Min" || m == "Max" ||
+        m == "MinOrNull" || m == "MaxOrNull")
+        return true;
+    if (m == "Pop" || m == "Dequeue") {
+        // Receiver head, alias-resolved (#1462), as `checkDrainOnTemporary`.
+        std::string_view rcn;
+        if (const sema::TypeRef* rt = ctx.exprType(*target)) {
+            if (!rt->aliasResolvedHead.empty())
+                rcn = rt->aliasResolvedHead;
+            else if (rt->astNode && rt->astNode->name &&
+                     !rt->astNode->name->parts.empty())
+                rcn = rt->headName();
+        }
+        return (m == "Pop" && rcn == "Stack") ||
+               (m == "Dequeue" && rcn == "Queue");
+    }
+    return false;
+}
+
 // §28.8 / §28.3 *Producers* / stdlib §6.1, §7.3, §7.4, §8.1, §4.19 (fix #5284).
 // See the header for the full recognition argument. // per §28.8, §28.3, §2.3,
 // §2.7, stdlib §4.19/§6.1/§7.3/§7.4/§8.1

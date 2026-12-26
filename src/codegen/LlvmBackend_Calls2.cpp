@@ -11997,9 +11997,8 @@ bool Emitter::functionTypeReturnsOwned(const sema::TypeRef* fnTy) {
         fnTy->funcReturn->kind != sema::TypeRef::Kind::Named)
         return false;
     const std::string_view head = fnTy->funcReturn->headName();
-    return common::isTaskFamilyHead(head) ||
-           common::isIterableInterfaceHead(head) ||
-           common::isOwningTypeHead(head);
+    // No other head announces ownership (§36.6): `() -> OwningArray<T>` lends.
+    return common::isTaskFamilyHead(head) || common::isIterableInterfaceHead(head);
 }
 
 // The declaration carries the contract (fix #10153, #11436; §14.1).
@@ -15942,11 +15941,10 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // non-mint-announcing type — the function type's own `owned`
             // return marker), rows 2/3 (a mint-announcing declared slot: the
             // `Task`-family and the eight iterable-family heads — calls
-            // mint), and the owning-wrapper/owning-collection heads, which
-            // §28.3's producers classify Owned. Every other slot is row 4's
-            // borrow — including a bare type parameter (row 5) and a value
-            // type (row 7) — and the result is never owned, so no disposal
-            // is registered for it.
+            // mint). Every other slot is row 4's borrow — including an owning
+            // collection (fix #8609, §36.6), a bare type parameter (row 5) and
+            // a value type (row 7) — and the result is never owned, so no
+            // disposal is registered for it.
             //
             // A chain call whose result is a BORROW and is not bound to a
             // local is an unbound temporary, and §28.3.11 disposes an
@@ -15955,14 +15953,7 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
             // borrowed one is not disposed at all: the caller does not own
             // the referent. So the whole registration is skipped for a
             // borrow, and the value is simply left alone.
-            bool chainResultOwned = calleeTy->funcReturnOwned;
-            if (!chainResultOwned && calleeTy->funcReturn &&
-                calleeTy->funcReturn->kind == sema::TypeRef::Kind::Named) {
-                const std::string_view head = calleeTy->funcReturn->headName();
-                chainResultOwned = common::isTaskFamilyHead(head) ||
-                                   common::isIterableInterfaceHead(head) ||
-                                   common::isOwningTypeHead(head);
-            }
+            const bool chainResultOwned = functionTypeReturnsOwned(calleeTy);
             // fix #4239 (§27.5 / §28.9, v0.300): when the chain-call result is
             // a class/record type, store through the local's OWN slot and register
             // scope-end disposal.  lowerLocalDecl wires the slot to us via

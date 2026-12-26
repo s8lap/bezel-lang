@@ -7492,6 +7492,12 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
                         common::isIterableInterfaceHead(
                             calleeTy->funcReturn->headName()))
                         return OwnershipState::Owned;
+                    // fix #8609 (§36.6): `() -> OwningArray<T>` announces no
+                    // ownership, so its call lends.
+                    if (calleeTy->funcReturn &&
+                        calleeTy->funcReturn->kind ==
+                            sema::TypeRef::Kind::Named)
+                        return OwnershipState::Borrowed;
                 }
             }
         }
@@ -7540,6 +7546,11 @@ OwnershipState MethodOwnership::producerState(const ast::Expr& e) {
         // registerUsingDisposal and for the §21.1 const-rejection and the
         // borrow-pin in usingVarSourceIsBorrow — those are unaffected.
         // // per §28.3 row 2, stdlib §4.5 / §4.13 v0.307, #4795
+        //
+        // fix #8609 (§36.6; stdlib §2.16, §4, §5): an element read, such as
+        // `Shared<T>.Get()` or `First()`, lends a value of whatever type `T` is.
+        if (common::isBuiltinBorrowReturningCall(*ce, ctx_))
+            return OwnershipState::Borrowed;
         if (const sema::TypeRef* retTy = ctx_.exprType(e)) {
             if (retTy->kind == sema::TypeRef::Kind::Named &&
                 retTy->astNode && retTy->astNode->name &&
@@ -10328,71 +10339,6 @@ bool MethodOwnership::initIsElementReadBorrow(const ast::Expr& init) const {
     return isBorrowableOwnedSinkType(ctx_.exprType(*ix));
 }
 
-// fix-forward #9711 (§28.3.7, §28.3.4 *Producers* "Any call", v0.360): does
-// the BUILTIN member call `call` return a BORROW by its stdlib declaration? A
-// POSITIVE list: each name below is declared with an unmarked (non-`owned`)
-// element-typed return at every stdlib declaration it names, so its result is
-// a borrow of an element the receiver (or an argument) keeps owning. Anything
-// not listed is not classified a borrow here — an unlisted builtin may be an
-// `owned` production (`string.ToCharArray()`, declared `owned` in stdlib
-// §9.6; `Stream.ReadAll()`, declared `owned` in §7.1), and `move` of it is
-// the sanctioned transfer. Leaving an unlisted borrow-returning builtin out under-rejects,
-// exactly as before #9711; listing an owned one would over-reject.
-//   stdlib §4.8 / §4.9 / §4.17 `GetOrNull(key: K): V?` (Dictionary,
-//     OwningDictionary, SortedDictionary); §4.21 `OwningSlotMap<T>`
-//     `GetOrNull(handle): T?` and `Get(handle): T` ("borrow of the stored
-//     value"); §2.16 `Shared<T>.Get(): T` ("borrow of the underlying value").
-//   stdlib §4.8 `Dictionary<K,V>.GetOrAdd(key, factory): V` and §4.9
-//     `OwningDictionary<K,V>.GetOrAdd(key, factory: (K) -> owned V): V;
-//     // returns borrow` ("the call returns a borrow of the now-stored value").
-//   stdlib §4.11 `Peek(): T` on Stack / OwningStack / Queue / OwningQueue
-//     ("borrow of top/front element"), and `Pop(): T` / `Dequeue(): T` on the
-//     BORROWING `Stack<T>` / `Queue<T>` only (the owning twins declare
-//     `owned T`, so they are gated out by the receiver head).
-//   stdlib §5 `First` / `FirstOrNull` / `Last` / `LastOrNull` / `Single` /
-//     `SingleOrNull` (`(): T`, `(predicate): T`), `ElementAt(index): T`,
-//     `ElementAtOrNull(index): T?`; §5.1 `Min(): T` / `Max(): T` /
-//     `MinOrNull(): T?` / `MaxOrNull(): T?`; §5 selector `Min<U>/Max<U>`
-//     (`: U`); §2.2 `Math.Min<T>/Max<T>(a, b): T`.
-// Builtin only: a callee that sema resolved to ANY symbol (a user method, a
-// function-typed field) is not one of these and is classified elsewhere.
-static bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
-                                         const sema::SemaContext& ctx) {
-    const ast::Expr* target = nullptr;
-    std::string_view m;
-    if (auto* ma = dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get())) {
-        target = ma->target.get();
-        m = ma->member;
-    } else if (auto* ncm = dynamic_cast<const ast::NullCondMemberExpr*>(
-                   call.callee.get())) {
-        target = ncm->target.get();
-        m = ncm->member;
-    }
-    if (!target) return false;
-    if (ctx.exprSymbol(*call.callee)) return false;
-    if (m == "GetOrNull" || m == "GetOrAdd" || m == "Get" || m == "Peek" ||
-        m == "First" ||
-        m == "FirstOrNull" || m == "Last" || m == "LastOrNull" ||
-        m == "Single" || m == "SingleOrNull" || m == "ElementAt" ||
-        m == "ElementAtOrNull" || m == "Min" || m == "Max" ||
-        m == "MinOrNull" || m == "MaxOrNull")
-        return true;
-    if (m == "Pop" || m == "Dequeue") {
-        // Receiver head, alias-resolved (#1462), as `checkDrainOnTemporary`.
-        std::string_view rcn;
-        if (const sema::TypeRef* rt = ctx.exprType(*target)) {
-            if (!rt->aliasResolvedHead.empty())
-                rcn = rt->aliasResolvedHead;
-            else if (rt->astNode && rt->astNode->name &&
-                     !rt->astNode->name->parts.empty())
-                rcn = rt->headName();
-        }
-        return (m == "Pop" && rcn == "Stack") ||
-               (m == "Dequeue" && rcn == "Queue");
-    }
-    return false;
-}
-
 // fix #9695 (§28.3.4 *Producers* "Any call", §28.3.5 row 4, §28.6, stdlib
 // §2.16 `Shared<T>.Get()`, v0.360): the BUILTIN face of #9550. True when
 // `call` is a builtin member call the stdlib declares a borrow
@@ -10403,7 +10349,7 @@ static bool isBuiltinBorrowReturningCall(const ast::CallExpr& call,
 bool MethodOwnership::builtinCallResultIsStdlibBorrow(
     const ast::CallExpr& call) const {
     if (common::calleeMethodDecl(call, ctx_)) return false;
-    return isBuiltinBorrowReturningCall(call, ctx_);
+    return common::isBuiltinBorrowReturningCall(call, ctx_);
 }
 
 // fix #9722 (§28.3.7, §28.8, v0.360): a local bound from `init` holds a borrow
@@ -10432,7 +10378,7 @@ bool MethodOwnership::initIsMoveBorrowBinding(const ast::Expr& init) {
         // incomplete. The dataflow and result-type gates stay as extra
         // narrowing.
         if (common::calleeMethodDecl(*call, ctx_)) return false;
-        if (!isBuiltinBorrowReturningCall(*call, ctx_)) return false;
+        if (!common::isBuiltinBorrowReturningCall(*call, ctx_)) return false;
         if (producerState(*call) != OwnershipState::Borrowed) return false;
         return isBorrowableOwnedSinkType(ctx_.exprType(*call));
     }
