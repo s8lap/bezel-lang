@@ -83,4 +83,16 @@ BEZEL_TEST(cancellation_token_borrow_11183, outer_token_spec_9_7) {
                                    ");")}},
             "carries a borrow of `s`, which is disposed first"),
         std::string());
+    BEZEL_EXPECT_EQ(
+        notRefused(
+            {{"dictionary slot",
+              program("", "var d := new Dictionary<int, CancellationToken>(); do "
+                          "using var s := new CancellationTokenSource(); "
+                          "d[1] := s.Token; end;")},
+             {"out parameter",
+              program("static method Mk(out t: CancellationToken) using var s := new "
+                      "CancellationTokenSource(); t := s.Token; end Mk;",
+                      "")}},
+            "borrow of `s`"),
+        std::string());
 }

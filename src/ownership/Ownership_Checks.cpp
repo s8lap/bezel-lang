@@ -6543,6 +6543,20 @@ void MethodOwnership::checkBorrowEscapesOnReturn(const ast::Expr& e) {
     // handleReturn's bare-identifier path, which rejects the `using var` form
     // and discharges an owned local — never a borrow escape here.
     if (isBangOverBareIdentifier(e)) return;
+    // A borrow read out of a record or choice of this method, `Wrap(c).V`.
+    const auto reportCarriedByValue = [&] {
+        const auto* top = dynamic_cast<const ast::UnaryExpr*>(peelTopCastBang(&e));
+        if (returnOwned_ || (top && top->op == "await")) return;
+        for (sema::Symbol* source : borrowSourcesForExpr(e).all)
+            if (isEscapeBoundLocal(source)) {
+                report(Severity::Error, e.span.begin,
+                       "returned value is a borrow of `" +
+                           std::string(source->name) +
+                           "`, which is disposed at scope end (§36.4, v0.377); "
+                           "bind the source in the caller's scope");
+                return;
+            }
+    };
     // fix #4948 (§28.3 K7.2/K2.2, v0.307): `a ?? b` FANS OUT, at the top or
     // anywhere in the chain (`((x as W) ?? g).Self()`) — the result borrows
     // "the union of the arms' source sets", so every operand's root is a
@@ -6551,7 +6565,10 @@ void MethodOwnership::checkBorrowEscapesOnReturn(const ast::Expr& e) {
     // never a deriving member/call/index/`as` step) — see the loop below.
     std::vector<std::pair<const ast::IdentifierExpr*, int>> roots;
     collectReturnBorrowRoots(e, kRootTop, roots);
-    if (roots.empty()) return;
+    if (roots.empty()) {
+        if (returnedExprMayBorrow(e)) reportCarriedByValue();
+        return;
+    }
     // A value-typed return is a copy, not a borrow of the local — it
     // cannot outlive its source (§28.3: a borrowed local "may not be
     // returned from a method at all unless ... value-typed returns ...";
@@ -6702,6 +6719,7 @@ void MethodOwnership::checkBorrowEscapesOnReturn(const ast::Expr& e) {
         break;
     }
     }
+    if (reported.empty() && !coalesceIsOwnedProducer) reportCarriedByValue();
 }
 
 // fix #7107 (§28.3.8, §28.2, v0.357): see the declaration.
@@ -9467,6 +9485,20 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
     const auto* ne = dynamic_cast<const ast::NewExpr*>(&e);
     const sema::TypeRef* rt =
         ne && ne->type ? ctx_.resolvedType(*ne->type) : ctx_.exprType(e);
+    if (const auto* literal = dynamic_cast<const ast::CollectionLiteralExpr*>(&e)) {
+        // Each element is copied into a slot that leaves with the collection.
+        for (const auto& element : literal->elements)
+            if (const sema::Symbol* source =
+                    element ? carriedBorrowSourceOfValueExpr(*element) : nullptr) {
+                report(Severity::Error, element->span.begin,
+                       "returned collection holds a value that carries a borrow of "
+                       "`" + std::string(source->name) +
+                           "`, which is disposed when this method returns (§9.7; "
+                           "bind the source in the caller's scope instead)");
+                return;
+            }
+        return;
+    }
     if (!isBorrowBearingRecordOrSpan(rt) && !isBorrowBearingChoice(rt)) return;
     // A builtin span view (no user Record decl) vs a user borrow-bearing
     // record — selects the diagnostic wording and the projection-branch gate.
@@ -9591,6 +9623,12 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
         }
     };
 
+    const auto isLocalHoldingBorrows = [&](const sema::Symbol* s) {
+        const auto* local = dynamic_cast<const sema::LocalSymbol*>(s);
+        return local && (isBorrowBearingRecordOrSpan(local->declType) ||
+                         isBorrowBearingChoice(local->declType));
+    };
+
     // Every source `value` carries, whatever form it takes (K7.2).
     const auto reportCarriedRoots = [&](const ast::Expr& value) -> bool {
         if (argHoldsNoBorrow(value)) return false;
@@ -9606,7 +9644,7 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
         };
         for (const sema::Symbol* root : roots)
             if (reportSource(const_cast<sema::Symbol*>(root)) ||
-                anyCarriedSourceLiveAt(root, e.span.begin.offset, reportSource))
+                anyCarriedSourceLiveAt(root, e.span.end.offset, reportSource))
                 return true;
         return false;
     };
@@ -9794,6 +9832,7 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
             reportCarriedRoots(e);
             return;
         }
+        if (builtValueReadFrom(e) && reportCarriedRoots(e)) return;
         // fix #4811 (§9.7, v0.330): a CallExpr whose callee is a member-access
         // expression — e.g. `return local.AsSpan()` — carries the borrow in the
         // RECEIVER, not in any argument, so the argument scan below (which is
@@ -9821,6 +9860,8 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
                 } else if (isEscapeBoundLocal(s)) {
                     reportCarriedSource(s, e.span.begin,
                                         /*spanForm=*/typeIsSpan);
+                    return;
+                } else if (isLocalHoldingBorrows(s) && reportCarriedRoots(e)) {
                     return;
                 }
             }
@@ -9904,7 +9945,8 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
         dynamic_cast<const ast::ConditionalExpr*>(value) ||
         dynamic_cast<const ast::CaseExpr*>(value) ||
         dynamic_cast<const ast::WithExpr*>(value) ||
-        common::peelBindAtomToBody(value) != value) {
+        common::peelBindAtomToBody(value) != value ||
+        forEachLentArgument(*value, [](const ast::Expr&) {})) {
         reportCarriedRoots(*value);
         return;
     }
@@ -9918,11 +9960,17 @@ void MethodOwnership::checkRecordBorrowEscapesOnReturn(const ast::Expr& e) {
                                        /*spanForm=*/typeIsSpan);
                                });
     }
+    const ast::IdentifierExpr* projRoot = identifierRoot(*value);
+    // A record read out of a record or choice carries what its holder does.
+    if (!typeIsSpan && !dynamic_cast<const ast::IdentifierExpr*>(value) &&
+        (builtValueReadFrom(*value) ||
+         isLocalHoldingBorrows(rootSymbol(projRoot))) &&
+        reportCarriedRoots(*value))
+        return;
     // `src.Token` views its source the same way (§30.8).
     if (!typeIsSpan && (!common::isCancellationTokenType(rt) ||
                         dynamic_cast<const ast::IdentifierExpr*>(&e)))
         return;
-    const ast::IdentifierExpr* projRoot = identifierRoot(e);
     // fix #4428 (§9.7, v0.301): the parameter arm. Today, `local.AsSpan()` /
     // `local[i]` with `local` a tracked owned local is rejected; with `local`
     // a plain parameter (`s.Slice(1)` returning a span view of `s`) it slips
@@ -12427,8 +12475,23 @@ sema::Symbol* MethodOwnership::objectTypedOwnedRootBorrowSource(
 // fix #7642 (§36.6 clause 3, §36.5 *The sources an argument contributes*,
 // v0.377): see the header.
 bool MethodOwnership::forEachLentArgument(
-    const ast::CallExpr& call,
+    const ast::Expr& value,
     const std::function<void(const ast::Expr&)>& fn) const {
+    const auto* binary = dynamic_cast<const ast::BinaryExpr*>(&value);
+    const auto* unary = dynamic_cast<const ast::UnaryExpr*>(&value);
+    if (binary || unary) {
+        const auto* op =
+            dynamic_cast<const sema::MethodSymbol*>(ctx_.exprSymbol(value));
+        if (!op || sema::methodReturnsOwned(*op, ctx_)) return false;
+        for (const ast::Expr* operand :
+             {binary ? binary->left.get() : unary->operand.get(),
+              binary ? binary->right.get() : nullptr})
+            if (operand) fn(*operand);
+        return true;
+    }
+    const auto* called = dynamic_cast<const ast::CallExpr*>(&value);
+    if (!called) return false;
+    const ast::CallExpr& call = *called;
     const ast::MethodDecl* md = common::calleeMethodDecl(call, ctx_);
     if (!md || md->returnOwned) return false;
     bool isStatic = false;
@@ -12451,6 +12514,32 @@ bool MethodOwnership::forEachLentArgument(
         fn(*arg.value);
     }
     return true;
+}
+
+const ast::Expr* MethodOwnership::builtValueReadFrom(const ast::Expr& e) const {
+    const ast::Expr* link = peelTopCastBang(&e);
+    for (bool below = false;; below = true) {
+        const ast::Expr* next = nullptr;
+        if (const auto* member = dynamic_cast<const ast::MemberAccessExpr*>(link))
+            next = member->target.get();
+        else if (const auto* nullable =
+                     dynamic_cast<const ast::NullCondMemberExpr*>(link))
+            next = nullable->target.get();
+        else if (const auto* index = dynamic_cast<const ast::IndexExpr*>(link))
+            next = index->target.get();
+        else if (const auto* call = dynamic_cast<const ast::CallExpr*>(link);
+                 call && call->callee && !isFunctionValueCall(*call) &&
+                 !dynamic_cast<const sema::ChoiceCaseSymbol*>(
+                     ctx_.exprSymbol(*call->callee)) &&
+                 !forEachLentArgument(*call, [](const ast::Expr&) {}))
+            next = call->callee.get();
+        if (!next) {
+            return below && !dynamic_cast<const ast::IdentifierExpr*>(link)
+                       ? link
+                       : nullptr;
+        }
+        link = peelTopCastBang(next);
+    }
 }
 
 bool MethodOwnership::isFunctionValueCall(const ast::CallExpr& call) const {
@@ -12638,6 +12727,23 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
             }))
             return source;
     }
+    // Announcement table, row 5: what a call with a bare-type-parameter return
+    // borrows, read through a local that is a borrow itself.
+    if (const auto* call =
+            dynamic_cast<const ast::CallExpr*>(peelTopCastBang(&rhs)))
+        if (const BareBorrowCallInfo bare = analyzeBareBorrowCall(*call);
+            bare.recognized) {
+            sema::Symbol* source = nullptr;
+            for (sema::Symbol* lent : bare.sources) {
+                const auto st = states_.find(lent);
+                const bool borrows = st != states_.end() &&
+                                     st->second.state == OwnershipState::Borrowed;
+                source = shorterLivedSource(
+                    source, borrows ? heldSource(st->second)
+                                    : (isEscapeBoundLocal(lent) ? lent : nullptr));
+            }
+            if (source) return source;
+        }
     // fix #5225 (§28.3 returns table source 1 `this`, K2.2, v0.313): a call
     // whose resolved callee returns only receiver-sourced borrows (`return
     // this;` / a receiver-rooted field read) yields a borrow whose source is
@@ -12712,6 +12818,11 @@ sema::Symbol* MethodOwnership::borrowSourceForExpr(const ast::Expr& rhs) {
     // source), so the store-escape and return-escape checks that consume this
     // source now see them.
     const ast::Expr* shape1Core = peelTopCastBang(&rhs);
+    // A reference read out of a value built in place borrows what the value does.
+    if (returnedExprMayBorrow(rhs))
+        if (const ast::Expr* built = builtValueReadFrom(rhs))
+            if (sema::Symbol* source = carriedBorrowSourceOfValueExpr(*built))
+                return source;
     // fix #8832 (§28.3 *Provenance* clause 6 + the local-scope bullet, v0.359):
     // a bare read of a FUNCTION-typed local carries the set the flow analysis
     // traces it to — `var f := lambda() => a.Count; g := f;` gives `g` the
@@ -13468,17 +13579,14 @@ sema::Symbol* MethodOwnership::ownedLocalBorrowSource(const ast::Expr& rhs,
     // source that is still a live owned scope-bound local — treat it as a
     // borrow store of that source, so the callers (checkBorrowStoreEscape /
     // checkCollectionBorrowStoreEscape) diagnose it exactly as they do a plain
-    // re-borrow store. Restricted to a bare identifier holder whose type is NOT
-    // a borrow-bearing record/span (those keep their existing type-based store
-    // handling untouched — the record predicate never matches a class bare-T
-    // result anyway). // per §28.3, §28.9, v0.194
-    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&rhs);
-    if (!id) return nullptr;
-    if (isBorrowBearingRecordOrSpan(ctx_.exprType(rhs))) return nullptr;
-    sema::Symbol* holder = ctx_.exprSymbol(*id);
-    if (!holder) return nullptr;
-    sema::Symbol* carried =
-        carriedEscapeBoundSourceLiveAt(holder, id->span.begin.offset);
+    // re-borrow store. A record, span or choice value carries its sources
+    // whatever form it is written in (§9.7).
+    sema::Symbol* carried = carriedBorrowSourceOfValueExpr(rhs);
+    if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&rhs);
+        id && !carried)
+        if (const sema::Symbol* holder = ctx_.exprSymbol(*id))
+            carried =
+                carriedEscapeBoundSourceLiveAt(holder, id->span.begin.offset);
     if (!carried) return nullptr;
     if (dynamic_cast<sema::LocalSymbol*>(carried)) return carried;
     // fix #3746: the same kind filter on the bare-T / record-provenance leg, so
@@ -21955,7 +22063,12 @@ bool MethodOwnership::checkIndexerSetBorrowStoreEscape(
     if (indexerSetterTakesOwned(*as.target) ||
         targetIsOwningInlineArraySlot(*as.target))
         return false;
-    if (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration)
+    // The slots of a plain inline array hold copies of record values and borrows,
+    // as those of a borrowing collection do (§15.1).
+    const bool inlineArray =
+        tt && tt->kind == sema::TypeRef::Kind::InlineArray && !tt->arrayOwned;
+    if (!inlineArray &&
+        (!tt || tt->kind != sema::TypeRef::Kind::Named || tt->declaration))
         return false;
     // fix #2773 (B1) / stdlib §4.18 (v0.286): kept symmetric with
     // `checkCollectionBorrowStoreEscape`'s whitelist above (per issue #3428's
@@ -21965,9 +22078,9 @@ bool MethodOwnership::checkIndexerSetBorrowStoreEscape(
     // resolves to either — the entry costs nothing and keeps the two sinks'
     // classification of "the borrowing family" from silently diverging.
     const bool borrowingFamily =
-        cn == "Array" || cn == "Dictionary" || cn == "SortedDictionary" ||
-        cn == "Set" || cn == "SortedSet" || cn == "Stack" || cn == "Queue" ||
-        cn == "LinkedList";
+        inlineArray || cn == "Array" || cn == "Dictionary" ||
+        cn == "SortedDictionary" || cn == "Set" || cn == "SortedSet" ||
+        cn == "Stack" || cn == "Queue" || cn == "LinkedList";
     if (!borrowingFamily) return false;
 
     // §15.4 fresh-store error (v0.346; the v0.243 warning promoted) — the indexer-set half of the shared
@@ -21976,7 +22089,7 @@ bool MethodOwnership::checkIndexerSetBorrowStoreEscape(
     // authority). Emitted before the scope-comparison rejection below, which it
     // neither gates nor is gated by: the error fires on the argument's
     // FRESHNESS, the rejection on a named source's SCOPE, and no expression is
-    // both.
+    // both. An inline array is no collection of that family.
     //
     // KEY AND VALUE ALIKE (#3395). §15.4's store-position list is one clause —
     // "`Add`/`Insert` and the indexer-set, **key and value positions alike**" —
@@ -22001,7 +22114,7 @@ bool MethodOwnership::checkIndexerSetBorrowStoreEscape(
     // on a **borrowing-family** collection" for the value position, and the
     // storing-call sink excludes it identically — the two sinks stay
     // symmetric there. // per §15.4, §28.11
-    {
+    if (!inlineArray) {
         const ast::IdentifierExpr* warnRoot = identifierRoot(*ix->target);
         const std::string recvNameForWarn =
             warnRoot ? std::string(warnRoot->name) : std::string("it");
@@ -23731,7 +23844,19 @@ void MethodOwnership::collectRecordBorrowRoots(
         dynamic_cast<const ast::ConditionalExpr*>(value) ||
         dynamic_cast<const ast::CaseExpr*>(value) ||
         common::peelBindAtomToBody(value) != value) {
+        const std::size_t before = srcs.size();
         forEachValueArm(*value, collect);
+        // A clause's binding carries what its initializer does (K8.5).
+        for (const auto* atom = dynamic_cast<const ast::BindExpr*>(value); atom;
+             atom = dynamic_cast<const ast::BindExpr*>(atom->body.get()))
+            for (auto clause = atom->clauses.rbegin();
+                 clause != atom->clauses.rend(); ++clause)
+                if ((*clause)->initializer &&
+                    std::any_of(srcs.begin() + before, srcs.end(),
+                                [&](const sema::Symbol* source) {
+                                    return source->decl == clause->get();
+                                }))
+                    collect(*(*clause)->initializer);
         return;
     }
     if (const auto* with = dynamic_cast<const ast::WithExpr*>(value)) {
@@ -23740,9 +23865,7 @@ void MethodOwnership::collectRecordBorrowRoots(
             if (assign.value) collect(*assign.value);
         return;
     }
-    if (const auto* call = dynamic_cast<const ast::CallExpr*>(value);
-        call && forEachLentArgument(*call, collect))
-        return;
+    if (forEachLentArgument(*value, collect)) return;
     // A function value's result carries what the value captures and what each
     // argument contributes (provenance clause 4; announcement table).
     if (const auto* call = dynamic_cast<const ast::CallExpr*>(value);
@@ -23788,7 +23911,10 @@ void MethodOwnership::collectRecordBorrowRoots(
         for (const ast::CallArgument& a : ce->args)
             if (a.value) collect(*a.value);
     } else {
-        addRoot(e);
+        if (const ast::Expr* built = builtValueReadFrom(*value))
+            collect(*built);
+        else
+            addRoot(e);
     }
 }
 
@@ -24318,7 +24444,8 @@ void MethodOwnership::recollectRecordBorrowSourceOnReassign(
     const bool wasTracked = it != recordBorrowLocalSource_.end();
 
     const sema::TypeRef* rt = ctx_.exprType(producer);
-    const bool borrowBearing = isBorrowBearingRecordOrSpan(rt);
+    const bool borrowBearing =
+        isBorrowBearingRecordOrSpan(rt) || isBorrowBearingChoice(rt);
 
     std::vector<const sema::Symbol*> newSrcs;
     if (borrowBearing)
@@ -29458,11 +29585,8 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
     forEachValueArm(*peelTopCastBang(&arg), [&](const ast::Expr& arm) {
         const ast::Expr* value = peelTopCastBang(&arm);
         // What a static method lends is a temporary only where an argument is.
-        const auto* call = dynamic_cast<const ast::CallExpr*>(value);
-        if (call && forEachLentArgument(*call, [&](const ast::Expr& lent) {
-                temporary |=
-                    dynamic_cast<const ast::CollectionLiteralExpr*>(&lent) ||
-                    bindsTemporaryToBorrow(ctx_.exprType(lent), lent);
+        if (forEachLentArgument(*value, [&](const ast::Expr& lent) {
+                temporary |= lendsTemporary(lent);
             }))
             return;
         const sema::TypeRef* own = ctx_.exprType(*value);
@@ -29470,10 +29594,50 @@ bool MethodOwnership::bindsTemporaryToBorrow(const sema::TypeRef* slot,
             reference && own && own->kind != sema::TypeRef::Kind::Error &&
             !dynamic_cast<const ast::CollectionLiteralExpr*>(value) &&
             !isObject(own) && !sema::isLendingReferenceType(own);
-        temporary |=
-            !boxed && exprIsTemporary(*value) && !isNullSourceExpr(*value);
+        // A record or choice value is copied, its borrows with it: a
+        // construction in place answers for its own arguments.
+        const ast::Expr& lender = lendingReceiver(*value);
+        const sema::TypeRef* lenderType = ctx_.exprType(lender);
+        const bool copied = isBorrowBearingRecordOrSpan(lenderType) ||
+                            isBorrowBearingChoice(lenderType);
+        temporary |= !boxed && !copied && exprIsTemporary(lender) &&
+                     !isNullSourceExpr(*value);
     });
     return temporary;
+}
+
+bool MethodOwnership::lendsTemporary(const ast::Expr& argument) {
+    return dynamic_cast<const ast::CollectionLiteralExpr*>(&argument) ||
+           bindsTemporaryToBorrow(ctx_.exprType(argument), argument);
+}
+
+bool MethodOwnership::carriesTemporaryArgument(const ast::Expr& e) {
+    const sema::TypeRef* type = ctx_.exprType(e);
+    if (!isBorrowBearingRecordOrSpan(type) && !isBorrowBearingChoice(type))
+        return false;
+    bool temporary = false;
+    forEachValueArm(*peelTopCastBang(&e), [&](const ast::Expr& arm) {
+        forEachLentArgument(*peelTopCastBang(&arm), [&](const ast::Expr& lent) {
+            temporary |= lendsTemporary(lent);
+        });
+    });
+    return temporary;
+}
+
+const ast::Expr& MethodOwnership::lendingReceiver(const ast::Expr& e) const {
+    const ast::Expr* value = &e;
+    while (const auto* call = dynamic_cast<const ast::CallExpr*>(value)) {
+        const auto* member =
+            dynamic_cast<const ast::MemberAccessExpr*>(call->callee.get());
+        if (!member || !member->target || isFunctionValueCall(*call) ||
+            common::producesFreshOwnedValue(*call, ctx_) ||
+            dynamic_cast<const sema::TypeSymbol*>(
+                ctx_.exprSymbol(*member->target)) ||
+            !ctx_.exprType(*member->target))
+            break;
+        value = peelTopCastBang(member->target.get());
+    }
+    return *value;
 }
 
 // #1066 / §9.7 (v0.153): a temporary (non-place) expression. See header.

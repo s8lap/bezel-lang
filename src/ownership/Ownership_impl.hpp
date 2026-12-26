@@ -1656,9 +1656,16 @@ public:
                                                      std::string& why);
     // The no-temporary-source rule of §9.7 at one field or payload slot.
     bool bindsTemporaryToBorrow(const sema::TypeRef* slot, const ast::Expr& arg);
+    // Does a call that borrows `argument` borrow a temporary, and is the record,
+    // span or choice `e` the result of a call that does?
+    bool lendsTemporary(const ast::Expr& argument);
+    bool carriesTemporaryArgument(const ast::Expr& e);
     // True when `e` is a temporary (not a named place — identifier / member
     // access / index slot — whose storage can outlive the construction).
     bool exprIsTemporary(const ast::Expr& e) const;
+    // The receiver that a chain of instance calls lends (§36.5), or `e` itself: a
+    // call that mints or returns `owned` lends nothing.
+    const ast::Expr& lendingReceiver(const ast::Expr& e) const;
     bool rhsIsVacuousBorrowPin(const ast::Expr& e) const;
     bool rhsIsDisposableClassType(const sema::TypeRef* rt);
     // §28.9 (v0.237) trivial-dispose discharge-warning exemption (#2654):
@@ -4983,14 +4990,17 @@ private:
     // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
     // reports one: the one whose scope ends first bounds the value.
     sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b);
+    // The value built in place that a chain of reads `e` starts from: `Wrap(c)` for
+    // `Wrap(c).V`. Null for a chain that starts from a name.
+    const ast::Expr* builtValueReadFrom(const ast::Expr& e) const;
     // Does `call` invoke a function value, not a method?
     bool isFunctionValueCall(const ast::CallExpr& call) const;
-    // Visit the plain arguments of a static call whose result borrows what each of
-    // them contributes: no `ref`, `out`, `scoped` or `owned` one. False for any
-    // other call, and for a declared return of a bare type parameter, which counts
-    // fewer arguments (announcement table, row 5).
+    // Visit the plain arguments of a static call or a declared operator whose result
+    // borrows what each of them contributes: no `ref`, `out`, `scoped` or `owned`
+    // one. False for any other expression, and for a declared return of a bare type
+    // parameter, which counts fewer arguments (announcement table, row 5).
     bool forEachLentArgument(
-        const ast::CallExpr& call,
+        const ast::Expr& value,
         const std::function<void(const ast::Expr&)>& fn) const;
     // Every source the value of `rhs` can borrow from (K7.2): the answer of
     // `borrowSourceForExpr`, and the other ones.

@@ -72,7 +72,7 @@ Programs perField(const std::string& members, const std::string& body) {
 
 std::string construct(const std::string& body) {
     return R"(module M;
-public class C public X: int := 5; end C;
+public class C public X: int := 5; public method Me(): C => this; end C;
 public record W(V: C?);
 public record O(V: Object?);
 public record N(W: W);
@@ -187,8 +187,9 @@ BEZEL_TEST(record_builtin_class_field_10886,
     var coalesced := new W(e ?? c);
     e := d;
     var asserted := new W(e!);
+    var chained := new W(c.Me().Me());
     using var h := new H();
-    Console.WriteLine($"{arm.V!.X} {coalesced.V!.X} {asserted.V!.X}");
+    Console.WriteLine($"{arm.V!.X} {coalesced.V!.X} {asserted.V!.X} {chained.V!.X}");
     Console.WriteLine($"{h.F.W.V is null} {Read(Q.A(null))} {Read(Q.A(c))}");)"));
-    BEZEL_EXPECT_EQ(r.stdoutText, "6 5 6\nTrue True False\n");
+    BEZEL_EXPECT_EQ(r.stdoutText, "6 5 6 5\nTrue True False\n");
 }
