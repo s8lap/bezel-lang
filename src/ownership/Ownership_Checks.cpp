@@ -4993,8 +4993,10 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     hit->second.heldBorrows.clear();
     hit->second.heldBorrowsInRecord = false;
     // The holder borrows; it does not own. (An Owned-state local — a `new`,
-    // a marked transfer — is a source, not a holder.)
-    if (hit->second.state != OwnershipState::Borrowed) return;
+    // a marked transfer — is a source, not a holder. The `using var` of a function
+    // value is recorded as owned.)
+    if (hit->second.state != OwnershipState::Borrowed && !isFunctionTyped(*holder))
+        return;
     // §28.2: "a holder re-bound to the variable's new value (`b := a;` after
     // `a := new …;`) takes a fresh borrow". A holder that is an assignment
     // target ANYWHERE in the body (an `out` / `ref` argument and a lambda body
@@ -25622,7 +25624,7 @@ void MethodOwnership::checkConsumeFreeze(std::string_view consumedName,
         // the holder, directly or through the closure it names, before an
         // assignment gives the holder another value (§39.2).
         const bool live =
-            st.implicitDischarge ||
+            (st.implicitDischarge && !isFunctionTyped(*holder)) ||
             borrowHolderUsedAfter(holder, consumeLoc.offset, consumed);
         if (!live) continue;
         report(Severity::Error, consumeLoc,

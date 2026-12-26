@@ -168,6 +168,12 @@ inline bool formalIsMoveOnlyValued(const ast::Type* declTy,
     return false;
 }
 
+inline bool isFunctionTyped(const sema::Symbol& sym) {
+    const auto* local = dynamic_cast<const sema::LocalSymbol*>(&sym);
+    return local && local->declType &&
+           local->declType->kind == sema::TypeRef::Kind::Function;
+}
+
 // §22.10 / §22.3 / §2.5 (#1627, #2659, #3176): a resolved CALLEE's formal list,
 // abstracted over every source one can have — a local `ast::Param` vector (a
 // user constructor, a method, an `operator`, a class primary constructor's

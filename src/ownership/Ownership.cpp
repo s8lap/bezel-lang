@@ -4401,8 +4401,10 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
         // `var` alias / borrow-bearing record local borrows. A `using var` is
         // the pin holder (#7893) or an owner; an `owned`-marked initializer
         // makes an owner. // per §28.2
-        if (!ld->isUsing && !ld->initializerHasOwnedMarker && ld->initializer)
-            bindHeldBorrows(findLocalSymbol(*ld), ld->initializer.get());
+        if (sema::Symbol* const local = findLocalSymbol(*ld);
+            local && (!ld->isUsing || isFunctionTyped(*local)) &&
+            !ld->initializerHasOwnedMarker && ld->initializer)
+            bindHeldBorrows(local, ld->initializer.get());
         return;
     }
     // §21.1 v0.201 (#2049): a `const` LOCAL is NEVER-OWNED — the binding takes
@@ -11131,7 +11133,9 @@ void MethodOwnership::handleLocalDecl(const ast::LocalDecl& ld,
                 for (sema::Symbol* s : borrowSourcesForExpr(*ld.initializer).all)
                     states_[lsym].addSource(s);
             }
-            if (!ld.isUsing) {
+            // A function value is runtime-managed (§37.8), so its `using var` pins
+            // nothing (§37.4), and it holds its borrows as a `var` does.
+            if (!ld.isUsing || isFunctionTyped(*lsym)) {
                 const BorrowSources from = borrowSourcesForExpr(*ld.initializer);
                 if (from.nearest) setBorrowSources(states_[lsym], from, lsym);
                 // fix #4603 (§28.11, v0.330): element-borrow use-after-removal
@@ -18307,8 +18311,10 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         // body exactly as in a method body ("The rule is uniform across body
         // kinds", §28.3.10). Without the bind no lambda-body local was ever a
         // holder, so `var y := x; _ := x; return y.tag;` compiled. // per §28.2
-        if (!ld->isUsing && !ld->initializerHasOwnedMarker && ld->initializer)
-            bindHeldBorrows(findLocalSymbol(*ld), ld->initializer.get());
+        if (sema::Symbol* const local = findLocalSymbol(*ld);
+            local && (!ld->isUsing || isFunctionTyped(*local)) &&
+            !ld->initializerHasOwnedMarker && ld->initializer)
+            bindHeldBorrows(local, ld->initializer.get());
         return;
     }
     if (auto* lc = dynamic_cast<const ast::LocalConstDecl*>(&s)) {
