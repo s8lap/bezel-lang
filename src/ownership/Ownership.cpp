@@ -3777,6 +3777,8 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
     // visitStmt on the CaseStmt never runs from processBlock on this entry
     // block — processBlock fires the K8 mark directly off the back-pointer.
     if (block.caseScrutinee) {
+        if (!suppressDiag_)
+            scanCapturedOwnedConsumeExpr(*block.caseScrutinee, /*insideLambda=*/false);
         checkRead(*block.caseScrutinee, /*selfTarget=*/false);
         // K8 full-expression boundary mark (#1795). Mirrors what
         // visitStmt's CaseStmt arm used to do before the structural arm-
@@ -3873,6 +3875,8 @@ void MethodOwnership::processBlock(const flow::CFGBlock& block) {
         // downgrade the precise ERROR to §28.2's WARNING, ACCEPTING a
         // program that must be rejected (exactly #3941's/#3979's shape).
         // // per §28.3 K1.3/K3.4, §28.2, v0.294, #3941, #3971, #3977
+        if (fs->iterable && !suppressDiag_)
+            scanCapturedOwnedConsumeExpr(*fs->iterable, /*insideLambda=*/false);
         if (fs->iterable && !isTopLevelConsumingForm(*fs->iterable))
             checkRead(*fs->iterable, /*selfTarget=*/false);
         if (fs->withExpr && !isTopLevelConsumingForm(*fs->withExpr))

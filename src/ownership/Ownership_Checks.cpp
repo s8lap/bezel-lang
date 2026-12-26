@@ -23,6 +23,7 @@
 #include "sema/BuiltinInterfaceAncestors.hpp"  // namedTypeSimpleName (#11530)
 #include "sema/BuiltinPropertyRead.hpp"  // isPropertyRead (#7146)
 #include "sema/IfaceBound.hpp"
+#include "sema/LinqStdlibOverloads.hpp"
 #include "sema/NestedTypeWalk.hpp"  // isNestedWithin (§11.6)
 #include "sema/TypeInstantiationSites.hpp"  // fix #6767
 #include "sema/ScopedReceiverRequirement.hpp"  // fix #9293 fix-forward 2
@@ -5435,6 +5436,7 @@ void MethodOwnership::checkInvokedBorrowHolder(const ast::CallExpr& call) {
 void MethodOwnership::checkInvokedClosureOverDisposedCapture(
         const ast::CallExpr& call) {
     if (lambdaPrepassStmtDepth_ == 0) return;
+    checkPassedClosuresOverDisposedCaptures(call, call.callee.get(), call.args);
     const auto* calleeId =
         dynamic_cast<const ast::IdentifierExpr*>(call.callee.get());
     if (!calleeId) return;
@@ -7286,6 +7288,59 @@ void MethodOwnership::checkTransitiveCapturesDisposed(
     }
 }
 
+// §39.3: "Passing such a closure — a local that holds it, or a lambda literal
+// written as the argument — after the kill, with no such reassignment between them,
+// is a use of the variable too, where the parameter is call-bounded (§40.1) and the
+// call is neither to an `async` method nor one that mints a deferred-activation
+// frame".
+void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
+    const ast::Expr& call, const ast::Expr* callee,
+    const std::vector<ast::CallArgument>& args) {
+    if (isDeferredActivationCallResult(call)) return;
+    const auto* construction = dynamic_cast<const ast::NewExpr*>(&call);
+    const CalleeFormals formals = construction
+                                      ? resolveCtorParams(*construction, ctx_)
+                                      : calleeOrChainFormals(callee, args);
+    const sema::TypeRef* const calleeType = callee ? ctx_.exprType(*callee) : nullptr;
+    const auto* const member = dynamic_cast<const ast::MemberAccessExpr*>(callee);
+    const auto isCallBounded = [&](std::size_t arg) {
+        if (formals.valid()) {
+            // A primary constructor keeps its function-typed argument in a field.
+            const std::size_t formal = boundParamIndex(args, arg, formals);
+            if (formals.primaryCtor || formal >= formals.size() ||
+                !formals.modifier(formal).empty())
+                return false;
+            const sema::TypeRef* type =
+                formals.declType(formal) ? ctx_.resolvedType(*formals.declType(formal))
+                                         : formals.resolvedType(formal);
+            return type && type->kind == sema::TypeRef::Kind::Function;
+        }
+        if (calleeType && calleeType->kind == sema::TypeRef::Kind::Function)
+            return arg < calleeType->funcParams.size() &&
+                   calleeType->funcParams[arg].modifier.empty() &&
+                   calleeType->funcParams[arg].type &&
+                   calleeType->funcParams[arg].type->kind ==
+                       sema::TypeRef::Kind::Function;
+        // A query that runs before it returns, `xs.Any(f)` (stdlib §5).
+        return member && !ctx_.exprSymbol(*callee) &&
+               sema::stdlibLinqCallbackLookup(member->member, args.size(), arg);
+    };
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (!args[i].value) continue;
+        const ast::Expr& value = *peelTopCastBang(args[i].value.get());
+        const auto* literal = dynamic_cast<const ast::LambdaExpr*>(&value);
+        if (!literal) {
+            const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&value);
+            if (!id) continue;
+            literal = lambdaLiteralOfFunctionLocal(ctx_.exprSymbol(*id));
+        }
+        if (!literal || !isCallBounded(i)) continue;
+        std::set<const ast::LambdaExpr*> visited;
+        checkTransitiveCapturesDisposed(*literal, visited, value.span.begin,
+                                        /*passed=*/true);
+    }
+}
+
 // §28.2 (v0.357), #7435: see the declaration.
 const ast::LambdaExpr* MethodOwnership::lambdaLiteralOfFunctionLocal(
         sema::Symbol* sym) const {
@@ -8345,6 +8400,10 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 }
             }
         }
+        if (!insideLambda) {
+            checkPassedClosuresOverDisposedCaptures(*call, call->callee.get(),
+                                                    call->args);
+        }
         for (const auto& a : call->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
         return;
@@ -8376,6 +8435,9 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
                 reportOutOwnedStoresInCaptured(nc->args, formals,
                                                nc->callee.get());
             }
+        }
+        if (!insideLambda) {
+            checkPassedClosuresOverDisposedCaptures(*nc, nc->callee.get(), nc->args);
         }
         if (nc->callee) scanCapturedOwnedConsumeExpr(*nc->callee, insideLambda);
         for (const auto& a : nc->args)
@@ -8435,6 +8497,9 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
             reportCapturedOwnedConsumeInLiteralArgs(ne->args, ctorParams);
             reportOutOwnedStoresInCaptured(ne->args, ctorParams,
                                            /*callee=*/nullptr);
+        }
+        if (!insideLambda) {
+            checkPassedClosuresOverDisposedCaptures(*ne, nullptr, ne->args);
         }
         for (const auto& a : ne->args)
             if (a.value) scanCapturedOwnedConsumeExpr(*a.value, insideLambda);
@@ -8591,8 +8656,19 @@ void MethodOwnership::scanCapturedOwnedConsumeExpr(const ast::Expr& e,
         }
         return;
     }
-    // Literals, identifiers, default/typeof/nameof, ranges, units: no
-    // sub-expression carries a captured-owned consume.
+    if (const auto* range = dynamic_cast<const ast::RangeExpr*>(&e)) {
+        for (const ast::Expr* part : {range->lo.get(), range->hi.get(), range->step.get()})
+            if (part) scanCapturedOwnedConsumeExpr(*part, insideLambda);
+        return;
+    }
+    if (const auto* atom = dynamic_cast<const ast::BindExpr*>(&e)) {
+        for (const auto& clause : atom->clauses)
+            if (clause) scanCapturedOwnedConsumeStmt(*clause, insideLambda);
+        if (atom->body) scanCapturedOwnedConsumeExpr(*atom->body, insideLambda);
+        return;
+    }
+    // Literals, identifiers, default/typeof/nameof, units: no sub-expression
+    // carries a captured-owned consume.
 }
 
 void MethodOwnership::scanCapturedOwnedConsumeStmt(const ast::Stmt& s,
