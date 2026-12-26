@@ -4408,11 +4408,13 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
             noteStoredValues(findLocalSymbol(*ld), *ld->initializer);
         // §28.2 (v0.357) holder rule, #7435 / #7441: record what a plain
         // `var` alias / borrow-bearing record local borrows. A `using var` is
-        // the pin holder (#7893) or an owner; an `owned`-marked initializer
-        // makes an owner. // per §28.2
+        // the pin holder (#7893) or an owner, whose function or frame value
+        // holds borrows all the same; an `owned`-marked initializer makes an
+        // owner. // per §39.3
         if (sema::Symbol* const local = findLocalSymbol(*ld);
-            local && (!ld->isUsing || isFunctionTyped(*local)) &&
-            !ld->initializerHasOwnedMarker && ld->initializer)
+            local && !ld->initializerHasOwnedMarker && ld->initializer &&
+            (!ld->isUsing || isFunctionTyped(*local) ||
+             isFrameValue(*ld->initializer)))
             bindHeldBorrows(local, ld->initializer.get());
         return;
     }
@@ -18337,8 +18339,9 @@ void MethodOwnership::applyUsingVarBorrowPinInLambdaStmt(const ast::Stmt& s) {
         // kinds", §28.3.10). Without the bind no lambda-body local was ever a
         // holder, so `var y := x; _ := x; return y.tag;` compiled. // per §28.2
         if (sema::Symbol* const local = findLocalSymbol(*ld);
-            local && (!ld->isUsing || isFunctionTyped(*local)) &&
-            !ld->initializerHasOwnedMarker && ld->initializer)
+            local && !ld->initializerHasOwnedMarker && ld->initializer &&
+            (!ld->isUsing || isFunctionTyped(*local) ||
+             isFrameValue(*ld->initializer)))
             bindHeldBorrows(local, ld->initializer.get());
         return;
     }

@@ -66,7 +66,11 @@ BEZEL_TEST(frame_use_after_source_disposal_7441,
              {"iterator",
               program("var b := new OwningArray<R>(); b.Add(new R(1)); var "
                       "it := S.Over(b); b.Dispose(); for var x in it do "
-                      "Console.WriteLine(x); end;")}},
+                      "Console.WriteLine(x); end;")},
+             {"query in a `using var`",
+              program("var b := new OwningArray<R>(); b.Add(new R(1)); using "
+                      "var q := b.Where(lambda(r: R) => true); b.Dispose(); "
+                      "Console.WriteLine(q.Count());")}},
             "after a dominating explicit Dispose() of `b`"),
         std::string{});
 }
