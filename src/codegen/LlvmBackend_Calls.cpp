@@ -16,6 +16,7 @@
                                     // overload lookup — "the overload whose parameter IS
                                     // the declaring type" (§14.2 rule 2 / §22.6)
                                                         // — the CLASS element's self-typed `CompareTo`
+#include "codegen/AbsDecimal.hpp"  // fix #11555: the ONE `Abs` path for a `decimal`, shared with the instance spelling
 #include "sema/BuiltinValueTypes.hpp"  // isStdlibGuidType — §2.6's built-in Guid
                                        // value record (fix #8237; the SAME
                                        // predicate sema's §4.4 gate consults)
@@ -21752,22 +21753,13 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                         rejectNonDecimalMathResult("Abs");
                         return nullptr;
                     }
-                    llvm::Value* cmp = emitDecCmp(
-                        arg, llvm::Constant::getNullValue(arg->getType()));
-                    if (!cmp) return refuseMathComparison();
-                    llvm::Value* isNeg = builder_.CreateICmpSLT(
-                        cmp, llvm::ConstantInt::get(cmp->getType(), 0));
-                    llvm::AllocaInst* slot = entryAlloca(arg->getType());
-                    llvm::AllocaInst* out = entryAlloca(arg->getType());
-                    builder_.CreateStore(arg, slot);
-                    auto* negFn = runtime_.declare("bz_decimal_neg",
-                                                   llvm::Type::getVoidTy(llvm_),
-                                                   {ptrTy(), ptrTy()});
-                    builder_.CreateCall(negFn, {slot, out});
-                    llvm::Value* neg = builder_.CreateLoad(arg->getType(), out,
-                                                           "abs.dec.neg");
-                    return builder_.CreateSelect(isNeg, neg, arg,
-                                                 "abs.dec.result");
+                    // fix #11555 (§4.4, §6.4, v0.377): the absolute value of a
+                    // `decimal` is the runtime's — the ONE path both spellings
+                    // of `Abs` use (`codegen/AbsDecimal.hpp`), so the static
+                    // and the instance spelling cannot drift apart.
+                    return absDecimalValue(
+                        builder_, runtime_, arg,
+                        [&](llvm::Type* ty) { return entryAlloca(ty); });
                 }
                 // Abs for int/long — check MinValue first (#1231 / §6.1):
                 // |int.MinValue| and |long.MinValue| are not representable as

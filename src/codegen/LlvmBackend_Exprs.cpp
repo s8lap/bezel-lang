@@ -13,6 +13,7 @@
                                     // path's `d.Contains(e)` both read it
 #include "codegen/LlvmBackend_ValueShapedMRef.hpp"  // fix #9442: the ONE §27.6 value-shaped method-reference predicate (capture ownership + escape walk)
 #include "codegen/LlvmBackend_NullCondMRef.hpp"  // fix #10431: the ONE `?.` §27.6 method-reference receiver gate (formation + producer admission)
+#include "codegen/AbsDecimal.hpp"  // fix #11555: the ONE `Abs` path for a `decimal`, shared with the static spelling
 #include "common/OwnershipFacts.hpp"  // fix #3189: calleeReturnsOwned — the M2 owned-return channel
 #include "common/BuiltinRegistry.hpp"  // fix #7286 fix-forward: builtinParamIsNonNullable — the §7 gate's own registry
 #include "sema/IfaceBound.hpp"
@@ -4565,6 +4566,17 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                     // representable, so §6.1 raises nothing).
                                     // The sign-select below compares SIGNEDLY.
                                     return recv;
+                                } else if (recv->getType() ==
+                                           runtimeTypes_.decimalStructType()) {
+                                    // fix #11555 (§4.4, §6.4, v0.377): a `decimal`
+                                    // is a STRUCT, so the integer compare and
+                                    // negation below are malformed IR for it.
+                                    // The absolute value is the runtime's — the
+                                    // ONE path `Math.Abs(decimal)` uses too
+                                    // (`codegen/AbsDecimal.hpp`).
+                                    return absDecimalValue(
+                                        builder_, runtime_, recv,
+                                        [&](llvm::Type* ty) { return entryAlloca(ty); });
                                 } else {
                                     // fix #11495 (§6.1, v0.377): the MinValue
                                     // guard the STATIC spelling (`Math.Abs`,
