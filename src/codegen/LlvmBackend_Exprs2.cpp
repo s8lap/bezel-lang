@@ -19007,8 +19007,52 @@ llvm::Value* Emitter::buildRecordValue(
         }
 
         if (mappingOk) {
-            for (std::size_t i = 0; i < posFields.size(); ++i) {
-                if (!fieldArg[i] || !fieldArg[i]->value) return nullptr;
+            // fix #11502 (§22.5, v0.377): THE ARGUMENTS ARE EVALUATED IN
+            // CALL-SITE TEXTUAL ORDER — left to right as written — and only
+            // then bound to the fields.
+            //
+            // §22.5, verbatim: "A call's supplied argument expressions are
+            // evaluated in call-site textual order — left to right as written,
+            // for positional and named arguments alike; naming an argument
+            // changes which parameter it binds to, never when it runs
+            // (`M(b := Next(), a := Next())` evaluates the `b` expression
+            // first)". The same section's binding rule covers "a call, a `new`
+            // expression, and a record construction alike".
+            //
+            // THE DEFECT (measured on the base, dded908d0). This arm walked
+            // the RECORD's fields in DECLARATION order and lowered each
+            // field's argument where it found it, so the arguments ran in
+            // declaration order: `new R(B := Next(), A := Next())` ran `A`'s
+            // expression first and printed `2,1,2` where §22.5 requires
+            // `2,2,1` (the `B` expression is written first, so it runs first
+            // and takes 1; the `A` expression runs second and takes 2). The
+            // VALUES were right — the binding was right — only the ORDER was
+            // wrong, so the defect was silent.
+            //
+            // THE SHAPE. The sibling paths already do this: an ordinary call
+            // (`buildOrderedArgs`, this file's `Assign.cpp`) walks the
+            // ARGUMENTS in written order, lowers each one there, and binds
+            // the results to the formals afterwards — which is why the same
+            // named arguments on a method call evaluate in the written order
+            // (the control row in the issue's table). This arm now walks the
+            // arguments in written order too, and does each one's field work
+            // at its own position: `fieldOfArg` is the INVERSE of the
+            // `fieldArg` map above (which field each written argument binds
+            // to), so the binding is unchanged and only the ORDER of the work
+            // changes.
+            //
+            // A POSITIONAL construction is unaffected: its `fieldArg` is the
+            // identity map, so the walk order is the one it already had.
+            std::vector<std::size_t> fieldOfArg(args.size(), 0);
+            for (std::size_t fi = 0; fi < posFields.size(); ++fi) {
+                if (!fieldArg[fi]) return nullptr;
+                fieldOfArg[static_cast<std::size_t>(fieldArg[fi] - args.data())] =
+                    fi;
+            }
+            for (std::size_t ai = 0; ai < args.size(); ++ai) {
+                const std::size_t i = fieldOfArg[ai];
+                const ast::CallArgument* arg = &args[ai];
+                if (!arg->value) return nullptr;
                 // §9.1 / §15.4 (#1129): an INLINE-ARRAY field whose positional
                 // argument is a collection literal `[e1, e2, …]` must be built IN
                 // PLACE. A CollectionLiteralExpr is not a general expression value
@@ -19023,7 +19067,7 @@ llvm::Value* Emitter::buildRecordValue(
                     if (fit != fieldIndex_.end()) {
                         llvm::Type* fty0 = st->getElementType(fit->second);
                         auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(
-                            fieldArg[i]->value.get());
+                            arg->value.get());
                         if (cl && !cl->isDict) {
                             if (auto* aty =
                                     llvm::dyn_cast<llvm::ArrayType>(fty0)) {
@@ -19107,9 +19151,9 @@ llvm::Value* Emitter::buildRecordValue(
                 auto recSemaTy = subst_.semaTypes();
                 subst_.unscopedWrite().llvmTypes = argSubst;
                 subst_.unscopedWrite().semaTypes = argSemaTy;
-                const ManagedValue vMv = lowerFnValue(*fieldArg[i]->value);
+                const ManagedValue vMv = lowerFnValue(*arg->value);
                 llvm::Value* v = vMv.value();
-                protoRecordAdopt(vMv, fieldArg[i]->value.get());  // #9543
+                protoRecordAdopt(vMv, arg->value.get());  // #9543
                 subst_.unscopedWrite().llvmTypes = std::move(recSubst);
                 subst_.unscopedWrite().semaTypes = std::move(recSemaTy);
                 // narrow #8386 (§9.7, §28.9, v0.357): a string the `return`
@@ -19123,7 +19167,7 @@ llvm::Value* Emitter::buildRecordValue(
                 if (v && v->getType()->isPointerTy() &&
                     !returnedRecordStringArgsToRetain_.empty() &&
                     returnedRecordStringArgsToRetain_.erase(
-                        fieldArg[i]->value.get()) != 0) {
+                        arg->value.get()) != 0) {
                     refs_->emitStringRetain(v);
                     retainedStr = v;
                 }
@@ -19154,12 +19198,12 @@ llvm::Value* Emitter::buildRecordValue(
                 // `v` unchanged for it, and vice versa) — the order cannot
                 // change any outcome, only the reading. Both are gated on `!v`,
                 // so a field that DID lower a value is untouched.
-                if (!v) v = unitValueForTarget(v, fty, fieldArg[i]->value.get());
-                if (!v) v = boxForTarget(v, fty, fieldArg[i]->value.get());
+                if (!v) v = unitValueForTarget(v, fty, arg->value.get());
+                if (!v) v = boxForTarget(v, fty, arg->value.get());
                 if (!v) return nullptr;
                 // fix #5978 (§8.1, v0.338): a function value placed in an
                 // `Object` field takes the cell's object view.
-                v = fnValForObjectTarget(v, fty, fieldArg[i]->value.get());
+                v = fnValForObjectTarget(v, fty, arg->value.get());
                 // CG-nullable: a NULLABLE VALUE field (int?, bool?, …, and a
                 // nullable enum — issue #364) stores the tagged struct {i8
                 // hasValue; T value}, never a bare T. Wrap a plain value
@@ -19174,13 +19218,13 @@ llvm::Value* Emitter::buildRecordValue(
                 // field wrong.)
                 // The conversion to the slot is `convertToDeclaredType`'s
                 // (§5.1).
-                v = convertToDeclaredType(v, fty, fieldArg[i]->value.get());
+                v = convertToDeclaredType(v, fty, arg->value.get());
                 // fix #11458 (§9.1, §29.11, v0.377): as at a primary
                 // constructor's parameter.
                 std::vector<llvm::AllocaInst*> ownedWraps;
                 v = wrapEnumerableArg(
                     v, types_->substitute(fty, subst_.semaTypes()), "",
-                    fieldArg[i]->value.get(), ownedWraps);
+                    arg->value.get(), ownedWraps);
                 auto idxIt = fieldIndex_.find(posFields[i]);
                 if (idxIt == fieldIndex_.end()) return nullptr;
                 // §5/§6/§9.1: widen/narrow a numeric positional argument to the
@@ -19194,7 +19238,7 @@ llvm::Value* Emitter::buildRecordValue(
                 // above and for already-matching types.
                 llvm::Type* fieldLlvmTy = st->getElementType(idxIt->second);
                 v = coerceNumericToType(
-                    v, fieldLlvmTy, isUnsignedTargetExpr(*fieldArg[i]->value));
+                    v, fieldLlvmTy, isUnsignedTargetExpr(*arg->value));
                 builder_.CreateStore(
                     v, builder_.CreateStructGEP(st, slot, idxIt->second));
                 // narrow #8386: the declaration form parks the reference taken

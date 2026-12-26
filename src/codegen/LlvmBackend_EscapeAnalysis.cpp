@@ -25185,11 +25185,44 @@ bool Emitter::isFreshRecordConstructionOfExactType(
     }
     for (std::size_t i = 0; i < ne->args.size(); ++i) {
         const ast::CallArgument& arg = ne->args[i];
-        if (!arg.name.empty() || !arg.modifier.empty() || arg.isDiscard ||
-            !arg.value)
+        if (!arg.modifier.empty() || arg.isDiscard || !arg.value)
             return false;
+        // fix #11502 (§22.5 / §9.7 / §37.8, v0.377): a NAMED argument binds
+        // the field of that NAME (§22.5: "naming an argument changes which
+        // parameter it binds to"), so the pairing below is by NAME, not by
+        // position.
+        //
+        // WHY THIS MATTERS HERE. The proof is what admits a record local for
+        // the scope-end `recordStringFields` release — the walk that gives
+        // back the +1 each string component carried at construction
+        // (§37.8). A named argument used to DECLINE the whole proof, so
+        // `var r := new R(A := F(), B := G())` (F, G producing fresh
+        // strings) never registered that release and leaked both strings:
+        // MEASURED on the base (dded908d0), the named spelling leaked
+        // 14655 B in 798 allocations over 200 constructions under ASan, while
+        // the byte-identical POSITIONAL spelling (`new R(F(), G())`) leaked
+        // NOTHING. The pairing was the only difference — this loop walked
+        // `posFields[i]` for `ne->args[i]`, which is right only for the
+        // positional spelling.
+        //
+        // The requirements below are unchanged: each argument is still read
+        // against ITS field's declared type, and the STRING arm's "+1
+        // producer or literal" requirement still applies to the argument
+        // that binds that field. A name that matches no positional field
+        // declines (sema rejects that call, so this is a guard, not a
+        // path).
+        const sema::Symbol* posField = nullptr;
+        if (arg.name.empty()) {
+            if (i >= posFields.size()) return false;
+            posField = posFields[i];
+        } else {
+            for (const sema::Symbol* f : posFields) {
+                if (f->name == arg.name) { posField = f; break; }
+            }
+            if (!posField) return false;
+        }
         const sema::TypeRef* fty =
-            sema::storageComponentType(posFields[i], ctx_);
+            sema::storageComponentType(posField, ctx_);
         if (!fty) return false;
         // fix #7841 (fourth pass, §26.7, §28.9, v0.355): with `this`
         // admitted, the receiver may appear ONLY as the bare `this` of a
