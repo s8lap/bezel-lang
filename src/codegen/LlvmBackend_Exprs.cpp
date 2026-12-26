@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/AbsGuard.hpp"  // fix #11495: the ONE `Abs` MinValue guard, shared with the static spelling
 #include "codegen/BuiltinExceptionReceiver.hpp"  // fix #8415: the READ-site built-in exception receiver recognizer
 #include "codegen/ExprQueries.hpp"  // fix #7114 round 2: indexExprInReceiverChain
 #include "codegen/ManagedValueDefect.hpp"
@@ -4556,6 +4557,44 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                         module_.get(), llvm::Intrinsic::fabs, {recv->getType()});
                                     return builder_.CreateCall(fn, {recv}, "fabs");
                                 } else {
+                                    // fix #11495 (§6.1, v0.377): the MinValue
+                                    // guard the STATIC spelling (`Math.Abs`,
+                                    // LlvmBackend_Calls.cpp) has and this one
+                                    // lacked. The absolute value of a SIGNED
+                                    // integer type's minimum is not
+                                    // representable in that type, so §6.1's
+                                    // checked-arithmetic rule makes the
+                                    // operation an `OverflowException` — the
+                                    // same verdict the static spelling gives
+                                    // for the same value.
+                                    //
+                                    // MEASURED (base `5b51dbbaa`): `x.Abs()`
+                                    // at `long.MinValue` returned
+                                    // `-9223372036854775808` and exited 0,
+                                    // where `Math.Abs(x)` raised
+                                    // `System.OverflowException`.
+                                    //
+                                    // The guard is the ONE shared predicate
+                                    // (`codegen/AbsGuard.hpp`), so the two
+                                    // spellings of one operation cannot drift
+                                    // apart again.
+                                    //
+                                    // The SIGNED integer types only: an
+                                    // unsigned operand has no negative
+                                    // minimum, and its bit pattern would make
+                                    // the condition fire on a value that is
+                                    // perfectly representable.
+                                    using P = sema::PrimitiveType;
+                                    const bool isSignedInt =
+                                        tt->primitive == P::SByte ||
+                                        tt->primitive == P::Short ||
+                                        tt->primitive == P::Int ||
+                                        tt->primitive == P::Long;
+                                    if (isSignedInt)
+                                        if (auto* isMin =
+                                                absIsMinValue(builder_, recv))
+                                            emitGuardThrow(isMin,
+                                                           "OverflowException");
                                     llvm::Value* isNeg = builder_.CreateICmpSLT(
                                         recv, llvm::ConstantInt::get(recv->getType(), 0));
                                     return builder_.CreateSelect(isNeg, builder_.CreateNeg(recv), recv, "abs");

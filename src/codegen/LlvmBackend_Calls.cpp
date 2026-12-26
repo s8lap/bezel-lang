@@ -1,4 +1,5 @@
 #include "codegen/LlvmBackend_impl.hpp"
+#include "codegen/AbsGuard.hpp"  // fix #11495: the ONE `Abs` MinValue guard, shared with the instance spelling
 #include "codegen/RefCounting.hpp"
 #include "codegen/TypeIdentity.hpp"
 #include "codegen/TypeInstantiator.hpp"
@@ -21773,13 +21774,16 @@ llvm::Value* Emitter::tryLowerBuiltinClassCall(const ast::CallExpr& call) {
                 // int/long respectively, so raise OverflowException per the
                 // checked-arithmetic rule (same as integer overflow in §6.1).
                 {
-                    bool isL = arg->getType()->isIntegerTy(64);
-                    int64_t minV = isL ? INT64_MIN : INT32_MIN;
-                    llvm::Value* minConst = llvm::ConstantInt::getSigned(
-                        arg->getType(), minV);
-                    llvm::Value* isMin = builder_.CreateICmpEQ(
-                        arg, minConst, "abs.ismin");
-                    emitGuardThrow(isMin, "OverflowException");
+                    // fix #11495 (§6.1, v0.377): the guard is the ONE shared
+                    // predicate (`codegen/AbsGuard.hpp`), used by the INSTANCE
+                    // spelling too (`x.Abs()`, LlvmBackend_Exprs.cpp) — the
+                    // two spellings of one operation must not drift apart.
+                    // The verdict here is unchanged: the operand is an `int`
+                    // or a `long` (stdlib §2.2 declares no other overload),
+                    // so the signed minimum of its width is the one this
+                    // guard names.
+                    if (auto* isMin = absIsMinValue(builder_, arg))
+                        emitGuardThrow(isMin, "OverflowException");
                 }
                 llvm::Value* neg = builder_.CreateNeg(arg, "abs.neg");
                 llvm::Value* isNeg = builder_.CreateICmpSLT(
