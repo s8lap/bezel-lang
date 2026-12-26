@@ -4550,12 +4550,21 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 return builder_.CreateNot(builder_.CreateOr(isNaN, isInf), "isfinite");
                             }
                             if (ma->member == "Abs") {
-                                llvm::Value* recv = lowerExpr(*ma->target);
+                                // §7.4: a narrowed `T?` is read as a `T`.
+                                llvm::Value* recv = unwrapNarrowedNullableOperand(
+                                    lowerExpr(*ma->target), ma->target.get());
                                 if (!recv) return nullptr;
                                 if (recv->getType()->isFloatingPointTy()) {
                                     auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
                                         module_.get(), llvm::Intrinsic::fabs, {recv->getType()});
                                     return builder_.CreateCall(fn, {recv}, "fabs");
+                                } else if (isUnsignedPrim(tt->primitive)) {
+                                    // fix #11554 (§6.1, v0.377): an UNSIGNED value
+                                    // is never negative, so its absolute value
+                                    // is the value itself (and it is
+                                    // representable, so §6.1 raises nothing).
+                                    // The sign-select below compares SIGNEDLY.
+                                    return recv;
                                 } else {
                                     // fix #11495 (§6.1, v0.377): the MinValue
                                     // guard the STATIC spelling (`Math.Abs`,
