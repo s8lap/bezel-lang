@@ -6,6 +6,7 @@
 //! cites: 7.1
 //! expect: run
 //! stdout: 300
+//! issue: 9857
 //! notes: Harvested from the #9797 review (r43-rev-c232-9797, probe p09_subclass_loop; green on the
 //!   base too, so a control for the TextReader? carrier). The subclass overrides both abstract
 //!   members of TextReader (stdlib 7.4). Use returns 1 for a non-null reader, -1 for null.
