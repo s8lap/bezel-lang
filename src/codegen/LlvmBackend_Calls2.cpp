@@ -10519,26 +10519,14 @@ static bool importedMemberTypeAdmitsClosureDispatch(
 // is idempotent. Only a formal whose callee disposes it on the throw edge is
 // swept here: the `owned` spelling, the one `registerUnwindOwnedParam` enrolls.
 //
-// The call-site form is sound only when EVERY function the call can reach at
-// run time takes the value onto its own unwind edge before anything in it can
-// throw. The caller cannot know that about a function it does not see, so the
-// form is an allow-list (`calleeEntryMayThrow` below): the call must be
-// statically bound to a local block-bodied method whose entry cannot throw
-// once its static initialization is hoisted here. Everything else keeps the
-// post-dispatch sweep alone, which is the pre-#7538 behaviour for that shape.
-// Two measured consequences of deciding on anything other than the emitted
-// target (both r37-rev-l3d, base clean, fix 3200 bytes leaked in 200
-// allocations): a §11.8 `T.Take(move s)` whose witness is an arrow body or
-// whose type's initializer fails (the AST symbol is the interface's abstract
-// member, the emitted target is the witness), and an interface call whose
-// arrow-bodied implementation lives in a module that imports this one. The
-// design that makes the zero-store unconditional is callee-side, every body
-// enrolling its `owned` parameters at entry (issue #7707 for arrow bodies);
-// this allow-list is what is sound until then.
+// The callee owns the value from its entry (§38.4): a block body, an arrow body
+// (#7707) and a lambda each enroll their `owned` parameters in their root scope,
+// so the mark is right whichever body a dispatched call reaches. What can throw
+// ahead of that scope keeps the caller's value where the caller can see it
+// (`calleeEntryMayThrow` below); static initialization is hoisted here instead.
 void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
                                               bool atCallSite,
                                               sema::MethodSymbol* callee,
-                                              bool baseQualified,
                                               bool admitPlainMoveOnly) {
     if (!call.callee) return;
     // fix #6182 (§35.3 + §15.3 *Parameter passing*, v0.338): a CASE
@@ -10596,38 +10584,17 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
     auto calleeEntryMayThrow = [&]() -> bool {
         if (entryMayThrow >= 0) return entryMayThrow != 0;
         entryMayThrow = 1;
-        // A call that DISPATCHES (an interface member, or a `virtual` /
-        // `override` / `abstract` class member, reached through a slot) runs
-        // whichever implementation the receiver carries at run time. Whether
-        // that body enrolls `src` on its throw edge depends on the body (a
-        // block body does, an arrow body does not: #7707) and on its own
-        // prologue, and the set of bodies is open: a module that imports this
-        // one can implement the interface or override the member. So the
-        // caller keeps its value and the post-dispatch sweep alone. MEASURED
-        // (r37-rev-l3d, `in/xmod`): module L calling `t.Take(move s)` through
-        // its interface, module M implementing it with a throwing arrow body,
-        // base clean, call-site zero-store 3200 bytes leaked in 200
-        // allocations. The predicate is the one `emitMethodCall` routes by.
-        if (methodCallDispatchesDynamically(ms, baseQualified)) return true;
-        // An IMPORTED callee's prologue was compiled by its own module and is
-        // not readable here (#7617 is the imported shape of this issue).
-        if (ctx_.isImported(ms)) return true;
         if (!ms->inheritedRequiresClauses.empty()) return true;
-        // SEAM-ACCESSOR: the null arm IS the imported answer (no clauses to
-        // read, so the entry is assumed to throw and the caller keeps its
-        // disposal); a local callee's clauses are read off its declaration.
+        // SEAM-ACCESSOR: an imported method, or an interface member, has no clauses
+        // to read here. Its body enrolls the parameter as any body does (§38.4), so
+        // the argument is marked; only a `requires` that fails there leaks it.
         auto* md = dynamic_cast<const ast::MethodDecl*>(ms->decl);
-        if (!md) return true;
+        if (!md) {
+            entryMayThrow = 0;
+            return false;
+        }
         for (const auto& c : md->contractClauses)
             if (c.kind == ast::ContractClause::Kind::Requires) return true;
-        // Only a BLOCK body enrolls its `owned` parameters for unwind
-        // disposal (its root scope, `lowerScopedBlock`). An expression body
-        // (`Take(owned src: OChoice): int => Boom()`) never does (#7707), so
-        // on a throw from it nothing in the callee disposes `src`, the same
-        // position as an entry throw. MEASURED: static, instance, `?.` and
-        // §11.8-witness arrow bodies that throw each went from clean to 3200
-        // bytes leaked in 200 allocations with the call-site zero-store.
-        if (md->bodyKind != ast::MethodBodyKind::Block) return true;
         // fix #7538 (§22.13, v0.350: "Once initialization begins for a type,
         // all of its static fields are initialized before any of its methods
         // can run on behalf of an outside observer"): a STATIC callee's entry
@@ -10913,24 +10880,15 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
         // `b.M()` borrows, and a fresh producer owns nothing to give up;
         // `markOwningChoiceMovedFromCore` declines both.
         //
-        // An if-expression argument is NOT marked at a METHOD formal, though
-        // §20 makes its selected branch a move here as well: a method does
-        // not yet dispose a by-value-move choice parameter it leaves
-        // unconsumed (#6168 — the bare-identifier argument above already
-        // leaks through such a callee), so marking would turn today's
-        // caller-side disposal of `Take((if c then w else E))` into that
-        // leak. It follows #6168's callee half.
-        //
-        // fix #7722: that reasoning was about a callee that does NOT dispose
-        // the parameter. With the callee-side arm (the callee now disposes
-        // the value it received), the caller's source must be marked
-        // moved-from on this shape too — otherwise the caller's scope-end
-        // disposal and the callee's own disposal both fire on the selected
-        // branch's value: a double free. The mark's ConditionalExpr arm
-        // (§20 *Ownership*: the selected branch moves) is the guarded
-        // zero-store, so the untaken branch keeps its value.
-        if (!plainMoveOnlyFormal &&
-            dynamic_cast<const ast::ConditionalExpr*>(a.value.get()))
+        // Nor is a selected value (§20: an if-expression, a `case`, an atom) at a
+        // plain formal whose callee does not dispose it: the caller still does.
+        // Where the callee disposes it, an `owned` formal or an admitted plain one,
+        // the caller's own disposal of the selected binding would be a second one.
+        const auto* argument = a.value.get();
+        if (!plainMoveOnlyFormal && ps->modifier != "owned" &&
+            (dynamic_cast<const ast::ConditionalExpr*>(argument) ||
+             dynamic_cast<const ast::CaseExpr*>(argument) ||
+             dynamic_cast<const ast::BindExpr*>(argument)))
             continue;
         // The entry-throws guard keeps the caller's value when the callee
         // might not dispose it (an entry that raises before the callee's root
@@ -14662,6 +14620,22 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
         // argument is evaluated, so a wrapper handed to an `owned` formal is
         // the callee's from here on — drop the caller's unwind-only entry.
         if (!diverged_) dischargeOwnedArgWraps(closureOwnedWraps);
+        // The callee disposes what its `owned` formals take, on either edge
+        // (§38.4), so the named choice an argument moved leaves its slot here. An
+        // `async` or iterator body does not dispose it yet (#7904), so a value that
+        // may name one leaves the disposal with the caller.
+        const sema::TypeRef* made = resolveTypeParamRef(rt->funcReturn);
+        const std::string_view head =
+            made && made->kind == sema::TypeRef::Kind::Named ? made->headName()
+                                                             : std::string_view{};
+        const bool mayMakeFrame = common::isTaskFamilyHead(head) ||
+                                  common::isIterFormatEnumerableHead(head) ||
+                                  common::isIterFormatEnumeratorHead(head);
+        for (std::size_t pi = 0; !diverged_ && !mayMakeFrame &&
+                                 pi < call.args.size() && pi < rt->funcParams.size();
+             ++pi)
+            if (rt->funcParams[pi].modifier == "owned")
+                markOwningChoiceArgMovedFrom(call.args[pi].value.get());
         // Build function type: (ptr env, user_params...) -> ret.
         // Use the actual argument LLVM types where the declared type resolves
         // to i32 (unresolved generic param T) — e.g. (T)->T with T=string
@@ -22524,8 +22498,8 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // fix #7538: the caller's owning-choice argument slots are zeroed HERE, at
     // the "call about to run" point, so the store dominates the callee's throw
     // edge (see `markMoveOnlyChoiceArgsMovedFrom`). Handed the `ms` the call
-    // below is handed (the §11.8 redirect above may have replaced the AST's),
-    // and `baseQualified`, so it decides on the function the call emits.
+    // below is handed (the §11.8 redirect above may have replaced the AST's), so
+    // it decides on the function the call emits.
     //
     // fix #7722 (§15.3 *Parameter passing*, §28.1 clause 1, v0.359): this is
     // the ordinary path's PRE-call mark for the PLAIN spelling of a move-only
@@ -22536,7 +22510,6 @@ llvm::Value* Emitter::lowerCallDispatch(const ast::CallExpr& call) {
     // callee's unwind disposal both fire (a heap-use-after-free).
     if (!diverged_)
         markMoveOnlyChoiceArgsMovedFrom(call, /*atCallSite=*/true, ms,
-                                        baseQualified,
                                         /*admitPlainMoveOnly=*/true);
     llvm::Value* result = emitMethodCall(ms, args, baseQualified, &argExprs,
                                          call.span.begin, thisReceiver,
@@ -31942,6 +31915,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
         // return-slot mints below and are discharged just before the return.
         K8BoundaryHold k8ArrowHold(*this, ci.exprBody);
         if (!rv) rv = lowerExpr(*ci.exprBody);
+        if (rv) markReturnedOwningChoice(ci.exprBody);
         // Mirror emitMethodBody's `=> expr` handling: a diverging expr (e.g.
         // `=> throw E`) already terminated the block; otherwise box a value-typed
         // result returned through an Object/interface return type (§8.6).
@@ -37538,7 +37512,6 @@ llvm::Value* Emitter::lowerNullCondCall(const ast::CallExpr& call,
     // to it as to any other `?.` call.
     if (!diverged_)
         markMoveOnlyChoiceArgsMovedFrom(call, /*atCallSite=*/true, ms,
-                                        /*baseQualified=*/false,
                                         /*admitPlainMoveOnly=*/true);
     // fix #10136 (§11.1 / §11.2 / §7.5, v0.361): hand the receiver's
     // type (and its instantiation) to the itable dispatch — the SAME hand-off

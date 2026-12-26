@@ -6566,7 +6566,13 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             // fix #8970 (§28.3.10, v0.359): an `owned` parameter the ownership
             // pass flagged as NEVER discharged by this closure body — the
             // closure's twin of the method's auto-dropped `owned` parameter.
-            if (par && par->modifier == "owned" && par->autoDropAtScopeEnd)
+            // One of an owning choice type is enrolled whatever the body does with
+            // it: a path that moves it clears its slot (§38.4, #7904).
+            if (par && par->modifier == "owned" &&
+                (par->autoDropAtScopeEnd ||
+                 isOwningChoiceTypeRef(par->declType
+                                           ? ctx_.resolvedType(*par->declType)
+                                           : par->resolvedDeclType)))
                 lambdaOwnedParams.push_back({psym, slot});
         }
     }
@@ -7651,6 +7657,8 @@ llvm::Value* Emitter::lowerLambda(const ast::LambdaExpr& lam) {
             v = (retTy->isVoidTy() || !exprBodyValueReturnsOwned)
                     ? lowerExpr(*lam.exprBody)
                     : lowerChainCallHandedOff(lam.exprBody.get());
+        if (v)
+            markReturnedOwningChoice(lam.exprBody.get());
         if (!terminatorOrNull(builder_.GetInsertBlock())) {
             // fix #10481 (§28.9 / §15.1, v0.361): the expression body is the
             // lambda's `return <exprBody>;` — the ReturnStmt arm's call.
@@ -20287,6 +20295,12 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
     // every later arm (§19.4, v0.362: "Arms are evaluated in textual
     // order"), so the regions nest (`CleanupTestChain`).
     CleanupTestChain armsRegions(*this);
+    // The selected arm's value moves, as a selected branch's does (§20).
+    llvm::AllocaInst* selectedArm = nullptr;
+    if (isOwningChoiceTypeRef(ctx_.exprType(ce))) {
+        selectedArm = entryAlloca(i32());
+        owningChoiceConditionalSelected_[&ce] = {currentFn_, selectedArm};
+    }
     for (const auto& arm : ce.arms) {
         armsRegions.afterBody();
         if (arm.bodyKind != ast::CaseArmBodyKind::Expression ||
@@ -20459,6 +20473,10 @@ llvm::Value* Emitter::lowerCaseExpr(const ast::CaseExpr& ce) {
         // so an owned chain-call result in it takes an entry-block `ccres.slot`
         // (see the CG60 arm of `lowerCallDispatch`; #9270's mechanism).
         ++conditionalOperandDepth_;
+        if (selectedArm)
+            builder_.CreateStore(
+                builder_.getInt32(static_cast<int>(&arm - ce.arms.data())),
+                selectedArm);
         llvm::Value* v = lowerExpr(*arm.exprBody);
         --conditionalOperandDepth_;
         // Take this arm's entries off again, and drop the binding through the
@@ -24184,17 +24202,10 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     // longer dominates. So the selection is kept in an entry-block flag the
     // mark can load from anywhere in the function. Only an owning-choice
     // result records one: no other type has a mark that reads it.
-    if (cond->getType() == i1()) {
-        const sema::TypeRef* ct = resolveTypeParamRef(ctx_.exprType(c));
-        if (ct && ct->kind == sema::TypeRef::Kind::Named && ct->declaration &&
-            ct->declaration->kind == ast::TypeDeclKind::Choice) {
-            auto verdict = common::classifyChoiceType(ct, ctx_);
-            if (verdict && *verdict == common::ChoiceClassification::Owning) {
-                llvm::AllocaInst* flag = entryAlloca(i1());
-                builder_.CreateStore(cond, flag);
-                owningChoiceConditionalSelected_[&c] = {currentFn_, flag};
-            }
-        }
+    if (cond->getType() == i1() && isOwningChoiceTypeRef(ctx_.exprType(c))) {
+        llvm::AllocaInst* flag = entryAlloca(i1());
+        builder_.CreateStore(cond, flag);
+        owningChoiceConditionalSelected_[&c] = {currentFn_, flag};
     }
 
     // §20 / §5.1: the conditional's result type is the §20 common type of

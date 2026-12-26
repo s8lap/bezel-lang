@@ -6900,60 +6900,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     }
                 }
             }
-            // fix #7537 (§15.3 *Return* + *Parameter passing*, §28.1 clause 1,
-            // §35.4, v0.350): `return p;` where `p` is a by-value-move
-            // PARAMETER of an owning-classified choice. §15.3: "returning a
-            // move-only value transfers it to the caller", and a move-only
-            // parameter is a by-value-move binding the callee owns, so the
-            // returned value leaves the parameter moved-from. The lookup above
-            // sees a LocalSymbol only, so the parameter kept its scope-end
-            // active-case disposal (`registerUnwindOwnedParam`'s owning-choice
-            // arm) and freed the payload before `ret`: the caller then read and
-            // disposed a freed block (heap-use-after-free, measured on the
-            // `owned` spelling at r30-c1 342da591).
-            //
-            // The parameter is zero-stored rather than erased from
-            // `disposeStack_`: the store runs on THIS return's path only, so a
-            // sibling path that does not return the parameter still disposes
-            // it, and the null-guarded pass reads the zeroed slot and disposes
-            // nothing here. The value `v` was read out of the slot above. The
-            // core declines every non-owning-choice parameter (an owned class
-            // parameter keeps its own unwind-only discharge), and also takes
-            // `return move p;` and an if-expression whose selected branch is
-            // `p` (§20 *Ownership*: the selected branch moves, under the
-            // selection flag `lowerConditional` recorded).
-            //
-            // fix #7890 (§15.3 *Return*, §17.8, §20 *Ownership*, v0.357): a
-            // LOCAL named by an if-expression branch — `return (if c then o
-            // else C.Empty);`, `o!` included — is the same selected-branch
-            // move. `retSlot` above covers only the bare `return o;` (it
-            // erases the local's disposal outright, which is right when the
-            // local is returned on every path through this statement); under
-            // an if-expression the local leaves only on the selected path, so
-            // it takes the core's guarded zero-store instead. MEASURED at
-            // r30-c1 46219d9ba: heap-use-after-free on
-            // `return (if c then o! else OC.Empty);` over a local `o`.
-            auto namesParam = [&](auto&& self, const ast::Expr* e,
-                                  bool underConditional) -> bool {
-                if (!e) return false;
-                if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
-                    return underConditional &&
-                           self(self, pb->operand.get(), underConditional);
-                if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
-                    return u->op == "move" &&
-                           self(self, u->operand.get(), underConditional);
-                if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e))
-                    return self(self, ce->thenValue.get(), true) ||
-                           self(self, ce->elseValue.get(), true);
-                auto* pid = dynamic_cast<const ast::IdentifierExpr*>(e);
-                if (!pid) return false;
-                sema::Symbol* psym = ctx_.exprSymbol(*pid);
-                if (dynamic_cast<sema::ParameterSymbol*>(psym)) return true;
-                return underConditional &&
-                       dynamic_cast<sema::LocalSymbol*>(psym) != nullptr;
-            };
-            if (namesParam(namesParam, retCore, false))
-                markOwningChoiceArgMovedFrom(retCore);
+            markReturnedOwningChoice(rs->value.get());
         }
         // fix #9718 (§27.5 / §28.9, v0.360): `return r;` of a CLOSURE local a
         // lambda captured (its envdtors release the content, as for any captured

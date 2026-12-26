@@ -4131,12 +4131,6 @@ private:
         // is statically known to be an owning choice via the
         // payload-marker walk).
         bool owningChoice = false;
-        // An arrow body's `owned` parameter of an owning choice type, dropped
-        // on a normal return only. When the body throws, the CALLER disposes
-        // the value: `markMoveOnlyChoiceArgsMovedFrom`'s call-site form
-        // excludes an arrow callee, so the caller's slot is still live
-        // (§37.5, #7538, #7707).
-        bool choiceKeptByCallerOnUnwind = false;
         // §35.4 (#2045 stage 3): the choice TypeSymbol whose owning-
         // classified payload fields the active-case disposal switch must
         // traverse. Set together with `owningChoice = true`. Used by the
@@ -23463,6 +23457,8 @@ private:
     // zero-store core below; `targetLd == nullptr` means "no target to
     // suppress a self-assignment against".
     void markOwningChoiceArgMovedFrom(const ast::Expr* srcExpr);
+    // The mark for the value that a `return`, or an expression body, hands over.
+    void markReturnedOwningChoice(const ast::Expr* value);
     // The zero-store core both forms above reach. `targetLd == nullptr` means
     // "no target local" (the call-argument form), which skips only the
     // self-assignment exclusion. // per §15.3, §28.7
@@ -23474,6 +23470,9 @@ private:
     void markOwningChoiceMovedFromCore(const ast::LocalDecl* targetLd,
                                        const ast::Expr* srcExpr,
                                        llvm::Value* guard = nullptr);
+    // Whether `type`, under the active instantiation, is a choice that owns a
+    // payload (§35.4).
+    bool isOwningChoiceTypeRef(const sema::TypeRef* type);
     // fix #6182 (§20 *Ownership*, v0.338): which branch an if-expression of
     // owning-choice type selected, as an entry-block `i1` flag written by
     // `lowerConditional` — "the **selected** branch's value moves", so the
@@ -23485,7 +23484,8 @@ private:
         llvm::Function* fn = nullptr;
         llvm::AllocaInst* flag = nullptr;
     };
-    std::unordered_map<const ast::ConditionalExpr*, SelectedBranchFlag>
+    // A `case` expression records the index of the arm it selected, as an `i32`.
+    std::unordered_map<const ast::Expr*, SelectedBranchFlag>
         owningChoiceConditionalSelected_;
     // fix #5436 (§15.3 *Parameter passing*, v0.315): the call-argument sweep —
     // every argument whose bound FORMAL is a by-value-move parameter of an
@@ -23503,7 +23503,6 @@ private:
     void markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
                                          bool atCallSite = false,
                                          sema::MethodSymbol* callee = nullptr,
-                                         bool baseQualified = false,
                                          bool admitPlainMoveOnly = false);
     // fix #7722 (§15.3, §28.1 clause 1, §28.3, v0.359): the ONE predicate both
     // the callee (`registerUnwindOwnedParam`) and the call site's pre-call

@@ -10967,6 +10967,87 @@ void Emitter::markOwningChoiceArgMovedFrom(const ast::Expr* srcExpr) {
     markOwningChoiceMovedFromCore(/*targetLd=*/nullptr, srcExpr);
 }
 
+// fix #7537 (§15.3 *Return* + *Parameter passing*, §28.1 clause 1,
+// §35.4, v0.350): `return p;` where `p` is a by-value-move
+// PARAMETER of an owning-classified choice. §15.3: "returning a
+// move-only value transfers it to the caller", and a move-only
+// parameter is a by-value-move binding the callee owns, so the
+// returned value leaves the parameter moved-from. The lookup above
+// sees a LocalSymbol only, so the parameter kept its scope-end
+// active-case disposal (`registerUnwindOwnedParam`'s owning-choice
+// arm) and freed the payload before `ret`: the caller then read and
+// disposed a freed block (heap-use-after-free, measured on the
+// `owned` spelling at r30-c1 342da591).
+//
+// The parameter is zero-stored rather than erased from
+// `disposeStack_`: the store runs on THIS return's path only, so a
+// sibling path that does not return the parameter still disposes
+// it, and the null-guarded pass reads the zeroed slot and disposes
+// nothing here. The value `v` was read out of the slot above. The
+// core declines every non-owning-choice parameter (an owned class
+// parameter keeps its own unwind-only discharge), and also takes
+// `return move p;` and an if-expression whose selected branch is
+// `p` (§20 *Ownership*: the selected branch moves, under the
+// selection flag `lowerConditional` recorded).
+//
+// fix #7890 (§15.3 *Return*, §17.8, §20 *Ownership*, v0.357): a
+// LOCAL named by an if-expression branch — `return (if c then o
+// else C.Empty);`, `o!` included — is the same selected-branch
+// move. `retSlot` above covers only the bare `return o;` (it
+// erases the local's disposal outright, which is right when the
+// local is returned on every path through this statement); under
+// an if-expression the local leaves only on the selected path, so
+// it takes the core's guarded zero-store instead. MEASURED at
+// r30-c1 46219d9ba: heap-use-after-free on
+// `return (if c then o! else OC.Empty);` over a local `o`.
+//
+// `=> p` is the same return (§22.2), and so is a lambda's expression body. #7904
+void Emitter::markReturnedOwningChoice(const ast::Expr* value) {
+    const ast::Expr* retCore = value;
+    while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(retCore)) {
+        if (!pb->operand) break;
+        retCore = pb->operand.get();
+    }
+    if (!retCore || diverged_) return;
+    auto namesParam = [&](auto&& self, const ast::Expr* e,
+                          bool underConditional) -> bool {
+        if (!e) return false;
+        if (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(e))
+            return underConditional &&
+                   self(self, pb->operand.get(), underConditional);
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return u->op == "move" &&
+                   self(self, u->operand.get(), underConditional);
+        if (auto* ce = dynamic_cast<const ast::ConditionalExpr*>(e))
+            return self(self, ce->thenValue.get(), true) ||
+                   self(self, ce->elseValue.get(), true);
+        if (auto* atom = dynamic_cast<const ast::BindExpr*>(e))
+            return self(self, atom->body.get(), true);
+        if (auto* choice = dynamic_cast<const ast::CaseExpr*>(e))
+            return std::any_of(choice->arms.begin(), choice->arms.end(),
+                               [&](const ast::CaseArm& arm) {
+                                   return self(self, arm.exprBody.get(), true);
+                               });
+        auto* pid = dynamic_cast<const ast::IdentifierExpr*>(e);
+        if (!pid) return false;
+        sema::Symbol* psym = ctx_.exprSymbol(*pid);
+        if (dynamic_cast<sema::ParameterSymbol*>(psym)) return true;
+        return underConditional &&
+               dynamic_cast<sema::LocalSymbol*>(psym) != nullptr;
+    };
+    if (namesParam(namesParam, retCore, false))
+        markOwningChoiceArgMovedFrom(retCore);
+}
+
+bool Emitter::isOwningChoiceTypeRef(const sema::TypeRef* type) {
+    type = resolveTypeParamRef(type);
+    if (!type || type->kind != sema::TypeRef::Kind::Named || !type->declaration ||
+        type->declaration->kind != ast::TypeDeclKind::Choice)
+        return false;
+    const auto verdict = common::classifyChoiceType(type, ctx_);
+    return verdict && *verdict == common::ChoiceClassification::Owning;
+}
+
 void Emitter::markOwningChoiceMovedFromCore(const ast::LocalDecl* targetLd,
                                             const ast::Expr* srcExpr,
                                             llvm::Value* guard) {
@@ -11038,6 +11119,25 @@ void Emitter::markOwningChoiceMovedFromCore(const ast::LocalDecl* targetLd,
                                       thenGuard);
         markOwningChoiceMovedFromCore(targetLd, peelBranch(ce->elseValue.get()),
                                       elseGuard);
+        return;
+    }
+    // An atom's body and the selected arm of a `case` are the value itself.
+    if (auto* atom = dynamic_cast<const ast::BindExpr*>(srcExpr))
+        return markOwningChoiceMovedFromCore(targetLd, atom->body.get(), guard);
+    if (auto* choice = dynamic_cast<const ast::CaseExpr*>(srcExpr)) {
+        const auto selected = owningChoiceConditionalSelected_.find(choice);
+        if (selected == owningChoiceConditionalSelected_.end() ||
+            selected->second.fn != currentFn_)
+            return;
+        llvm::Value* index =
+            builder_.CreateLoad(i32(), selected->second.flag, "ocmv.arm");
+        for (std::size_t i = 0; i < choice->arms.size(); ++i) {
+            llvm::Value* taken = builder_.CreateICmpEQ(
+                index, builder_.getInt32(static_cast<int>(i)), "ocmv.taken");
+            markOwningChoiceMovedFromCore(
+                targetLd, choice->arms[i].exprBody.get(),
+                guard ? builder_.CreateAnd(guard, taken) : taken);
+        }
         return;
     }
     // THE SOURCE must be a bare identifier naming a DIFFERENT local. A bare
@@ -16534,7 +16634,6 @@ void Emitter::emitDisposals(const std::vector<Disposal>& scope, bool isUnwind) {
         // slot value is whatever the active case holds at scope end, and
         // disposing it is the SOLE path for those payloads.
         if (it->owningChoice) {
-            if (isUnwind && it->choiceKeptByCallerOnUnwind) continue;
             // fix #4552 / §35.5 (v0.306): an `unwindOnly` owning-choice entry
             // is a case-scrutinee temporary whose NORMAL-edge disposal is
             // emitted at the construct's completion (lowerCaseStmt); this

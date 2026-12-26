@@ -8217,6 +8217,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
                     ? lowerExpr(*ci.exprBody)
                     : lowerChainCallHandedOff(ci.exprBody);
         takeOwningReturnReferences(ci.exprBody, v);
+        if (v) markReturnedOwningChoice(ci.exprBody);
         // #9543 step F1: the body's value with its cleanup's handle.
         ManagedValue arrowMv = followManaged(ManagedValue{}, v);
         expectedFunctionType_ = savedArrowLambdaTarget;
@@ -15509,9 +15510,6 @@ void Emitter::registerPendingOwnedParams(bool arrowBody) {
             continue;
         registerUnwindOwnedParam(psym, slot);
     }
-    if (arrowBody)
-        for (Disposal& d : disposeStack_.front())
-            if (d.owningChoice) d.choiceKeptByCallerOnUnwind = true;
 }
 
 bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& body,

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ast/Node.hpp"
+#include "common/AwaitScan.hpp"
 #include "common/BuiltinRegistry.hpp"  // #1414 stage 3: builtin name registry
 #include "sema/Sendability.hpp"        // stdlibValueHolds
 #include "common/DisposalKind.hpp"   // §28.9/§28.10: the shared disposal anchor
@@ -23864,6 +23865,18 @@ void checkMember(const ast::Member& m, sema::SemaContext& ctx,
 
 // The per-member dataflow (and structural) checks; `checkMember` below adds the
 // state-free structural scan on top.
+// The body of a lambda in a member initializer is analysed as the same lambda in a
+// method body is, so that its `owned` parameter is disposed there too (§38.4).
+static void analyzeInitializerLambdas(const ast::Expr& init, sema::SemaContext& ctx,
+                                      const ast::TypeDecl* enclosingType) {
+    common::forEachSyncSubExpr(&init, [&](const ast::Expr& e) {
+        if (!dynamic_cast<const ast::LambdaExpr*>(&e)) return;
+        MethodOwnership mo(ctx, enclosingType);
+        const ExprBodyAsBlock block(e, /*returnsValue=*/false);
+        mo.run(block.stmts, {});
+    });
+}
+
 static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
                             const ast::TypeDecl* enclosingType,
                             const ast::ExtensionDecl* enclosingExtension) {
@@ -24217,6 +24230,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // the K8 boundary is the CONSTRUCT's, and the static initializer is
             // the construct's own scope. // per §28.3 K8
             mo.markCaseExprOwnedScrutineeInExpr(*fd->initializer);
+            analyzeInitializerLambdas(*fd->initializer, ctx, enclosingType);
         }
     } else if (auto* nt = dynamic_cast<const ast::NestedTypeMember*>(&m)) {
         if (nt->decl) {
@@ -24276,6 +24290,7 @@ static void checkMemberFlow(const ast::Member& m, sema::SemaContext& ctx,
             // boundary for it, exactly as the field-initializer arm does. // per
             // §28.3 K8
             mo.markCaseExprOwnedScrutineeInExpr(*pd->autoInitializer);
+            analyzeInitializerLambdas(*pd->autoInitializer, ctx, enclosingType);
         }
         // #926 / §28.6 (v0.153): a property/indexer GETTER may not return a
         // freshly-produced owned value (a getter is a borrow-producing position).
