@@ -70,11 +70,12 @@ using bezel::test::runAotChecked;
 // for that span field's arg. `N` stays untouched (still skipped — its arg
 // is the value `s.Count`, not a borrow source). // per §9.7 v0.301; callee-
 // side reportIfParameterRoot in Ownership_Checks.cpp's NewExpr arg scan.
+// `View` is an instance method in each row: since #3054 a static one may lend `p`.
 BEZEL_TEST(record_direct_new_non_borrow_arg_2150,
            span_field_plus_int_from_local_length_rejected_9_7_v301) {
     std::string src =
         "module M; record Holder(S: ArraySpan<int>, N: int); class C "
-        "  public static method View(p: Array<int>): Holder "
+        "  public method View(p: Array<int>): Holder "
         "    var s := new Array<int>(); s.Add(11); "
         "    return new Holder(p.AsSpan(), s.Count); "
         "  end View; "
@@ -96,7 +97,7 @@ BEZEL_TEST(record_direct_new_non_borrow_arg_2150,
            int_from_local_length_plus_span_field_rejected_9_7_v301) {
     std::string src =
         "module M; record Holder(N: int, S: ArraySpan<int>); class C "
-        "  public static method View(p: Array<int>): Holder "
+        "  public method View(p: Array<int>): Holder "
         "    var s := new Array<int>(); s.Add(11); s.Add(13); "
         "    return new Holder(s.Count, p.AsSpan()); "
         "  end View; "
@@ -117,7 +118,7 @@ BEZEL_TEST(record_direct_new_non_borrow_arg_2150,
            generic_value_field_plus_span_rejected_9_7_v301) {
     std::string src =
         "module M; record Holder<T>(V: T, S: ArraySpan<int>); class C "
-        "  public static method View(p: Array<int>): Holder<int> "
+        "  public method View(p: Array<int>): Holder<int> "
         "    var s := new Array<int>(); s.Add(11); s.Add(13); s.Add(17); "
         "    return new Holder<int>(s.Count, p.AsSpan()); "
         "  end View; "

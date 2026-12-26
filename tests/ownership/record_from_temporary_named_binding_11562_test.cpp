@@ -213,6 +213,7 @@ BEZEL_TEST(record_from_temporary_named_binding_11562,
 // borrow-carrying field `S` was left unbound and never checked. The named
 // spelling of the same shape (`new Holder(N := 1, S := p.AsSpan())`) was
 // already rejected on the base — the verdict must not follow the spelling.
+// `Make` is an instance method: since #3054 a static one may lend `p` (§9.7).
 // ---------------------------------------------------------------------------
 BEZEL_TEST(record_from_temporary_named_binding_11562,
            mixed_call_positional_borrow_escape_rejected_9_7) {
@@ -221,7 +222,7 @@ BEZEL_TEST(record_from_temporary_named_binding_11562,
         "import System; "
         "public record Holder(S: ArraySpan<int>, N: int); "
         "public class Program "
-        "  public static method Make(p: Array<int>): Holder "
+        "  public method Make(p: Array<int>): Holder "
         "    return new Holder(p.AsSpan(), N := 1); "
         "  end Make; "
         "  public static method Main(): int "

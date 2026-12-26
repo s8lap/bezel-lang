@@ -58,7 +58,8 @@ bool hasError(const std::string& src, const std::string& needle) {
 // source set at all, so a caller has nothing but the receiver to re-establish
 // and a parameter-sourced record return would hand back a borrow no call
 // site could bound" — so the program is REJECTED on the `S` field's arg.
-// Renamed and re-polarized below; the pre-#2150 false-reject on `s` (a
+// `View` is an instance method in each row: since #3054 a static one may lend
+// `p` (§9.7). Renamed and re-polarized below; the pre-#2150 false-reject on `s` (a
 // pre-existing bug pinned by the test name) is no longer reproducible either
 // way, because the test's parameter arm was the original false-accept.
 // // per §9.7, §22.5, v0.301.
@@ -68,7 +69,7 @@ BEZEL_TEST(named_arg_walker_2268, span_field_param_rooted_rejected_9_7_v301) {
         "module M; "
         "record Holder(S: ArraySpan<int>, N: int); "
         "class C "
-        "  public static method View(p: Array<int>): Holder "
+        "  public method View(p: Array<int>): Holder "
         "    var s := new Array<int>(); s.Add(11); "
         "    return new Holder(N := s.Count, S := p.AsSpan()); "
         "  end View; "
@@ -135,7 +136,7 @@ BEZEL_TEST(named_arg_walker_2268, declaration_order_named_args_rejected_9_7_v301
         "module M; "
         "record Holder(S: ArraySpan<int>, N: int); "
         "class C "
-        "  public static method View(p: Array<int>): Holder "
+        "  public method View(p: Array<int>): Holder "
         "    var s := new Array<int>(); s.Add(11); "
         "    return new Holder(S := p.AsSpan(), N := s.Count); "
         "  end View; "
@@ -157,7 +158,7 @@ BEZEL_TEST(named_arg_walker_2268, positional_args_rejected_9_7_v301) {
         "module M; "
         "record Holder(S: ArraySpan<int>, N: int); "
         "class C "
-        "  public static method View(p: Array<int>): Holder "
+        "  public method View(p: Array<int>): Holder "
         "    var s := new Array<int>(); s.Add(11); "
         "    return new Holder(p.AsSpan(), s.Count); "
         "  end View; "

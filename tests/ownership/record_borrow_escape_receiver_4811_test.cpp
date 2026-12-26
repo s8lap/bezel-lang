@@ -82,16 +82,15 @@ BEZEL_TEST(record_borrow_escape_receiver_4811,
     BEZEL_EXPECT_TRUE(hasErrorMessage(r, kSpanCitation));
 }
 
-// A PLAIN PARAMETER receiver. §9.7's closing text names this case explicitly
-// and gives the reason the record return differs from a reference return: "a
-// record type announces no source set at all, so a caller has nothing but the
-// receiver to re-establish". The receiver walk is what reaches it — the argument
-// list of `s.Slice(1)` is `(1)`, a literal.
+// A PLAIN PARAMETER receiver, in an instance member: §9.7 refuses the return,
+// since "the callers of such a member count its receiver alone". The receiver
+// walk is what reaches it — the argument list of `s.Slice(1)` is `(1)`, a
+// literal.
 BEZEL_TEST(record_borrow_escape_receiver_4811,
            member_call_receiver_plain_parameter_rejected_9_7) {
     auto r = parseAndCheckOwnership(
         "module M; class C "
-        "  public static method Trim(s: ReadOnlySpan<byte>): ReadOnlySpan<byte> "
+        "  public method Trim(s: ReadOnlySpan<byte>): ReadOnlySpan<byte> "
         "    return s.Slice(1); "
         "  end Trim; end C;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());

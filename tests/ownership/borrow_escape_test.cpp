@@ -589,10 +589,11 @@ BEZEL_TEST(own_escape, return_span_of_using_var_array_diagnosed) {
 // could bound" (v0.301). The receiver-sourced (`this._buf.AsSpan()`)
 // counterpart stays accepted — the `this`-rooted arm is the §9.7 ADMITTED
 // return shape. // per §9.7, §4.14, §4.15, v0.301.
+// `View` is an instance method: since #3054 a static one may lend `a` (§9.7).
 BEZEL_TEST(own_escape, return_span_of_param_array_rejected_9_7_v301) {
     auto r = parseAndCheckOwnership(
         "module M; class C "
-        "  public static method View(a: Array<int>): ArraySpan<int> "
+        "  public method View(a: Array<int>): ArraySpan<int> "
         "    return a.AsSpan(); "
         "  end View; end C;");
     BEZEL_EXPECT_TRUE(r.diagnostics.hasErrors());

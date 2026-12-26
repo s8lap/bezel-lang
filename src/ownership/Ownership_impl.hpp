@@ -4408,6 +4408,11 @@ private:
     // §28.3, §28.9, §9.7, v0.194
     sema::Symbol* carriedEscapeBoundSourceLiveAt(const sema::Symbol* holder,
                                                  std::uint32_t atOffset) const;
+    // The walk under it: does `fn` hold of a source that `holder` carries, at any
+    // number of hops, at `atOffset`?
+    bool anyCarriedSourceLiveAt(
+        const sema::Symbol* holder, std::uint32_t atOffset,
+        const std::function<bool(sema::Symbol*)>& fn) const;
 
     // §9.7 / stdlib §4.14 / §4.15 (v0.307): given an expression whose STATIC
     // TYPE is a borrow-bearing record or a builtin span view, return the live
@@ -4971,6 +4976,13 @@ private:
     // K7.2 carries the union of the sources over a join, and `borrowSourceForExpr`
     // reports one: the one whose scope ends first bounds the value.
     sema::Symbol* shorterLivedSource(sema::Symbol* a, sema::Symbol* b);
+    // Visit the plain arguments of a static call whose result borrows what each of
+    // them contributes: no `ref`, `out`, `scoped` or `owned` one. False for any
+    // other call, and for a declared return of a bare type parameter, which counts
+    // fewer arguments (announcement table, row 5).
+    bool forEachLentArgument(
+        const ast::CallExpr& call,
+        const std::function<void(const ast::Expr&)>& fn) const;
     // Every source the value of `rhs` can borrow from (K7.2): the answer of
     // `borrowSourceForExpr`, and the other ones.
     struct BorrowSources {

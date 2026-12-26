@@ -308,18 +308,19 @@ BEZEL_TEST(span_field_store_1251, span_local_call_and_param_rooted_return_accept
 }
 
 // fix #4428 (§9.7, v0.301): the `Head` leg from the pre-#4428 control is now
-// the regression test for the parameter-rooted return rejection. A static
-// method `Head(a: Array<int>): ArraySpan<int> { return a.AsSpan(0, 1); }` is
+// the regression test for the parameter-rooted return rejection. An
+// instance method `Head(a: Array<int>): ArraySpan<int> { return a.AsSpan(0, 1); }` is
 // rejected — `a` is a plain parameter of the returning method, the returned
 // span is a borrow (§4.14/§4.15) of its backing `a`, and the call site has
 // no way to re-establish a parameter-sourced borrow against its own actuals.
+// (Since #3054 a static method may lend `a`.)
 // // per §9.7, §4.14, §4.15; callee-side reportIfParameterRoot in
 // Ownership_Checks.cpp's projection branch.
 BEZEL_TEST(span_field_store_1251, param_rooted_return_rejected_9_7_v301) {
     auto r = parseAndCheckOwnership(
         "module M; "
         "class C "
-        "  static method Head(a: Array<int>): ArraySpan<int> "
+        "  method Head(a: Array<int>): ArraySpan<int> "
         "    return a.AsSpan(0, 1); "
         "  end Head; "
         "end C;");

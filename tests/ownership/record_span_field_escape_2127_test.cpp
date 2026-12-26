@@ -140,16 +140,18 @@ BEZEL_TEST(record_span_field_escape_2127, readonly_span_field_in_frame_accepted)
 // span local `s`, not at the parameter `a`, and `s` carries the borrow's
 // provenance through the §28.3 / §9.7 transitivity walk so the call-site
 // freeze re-establishes the parameter-sourced borrow at the binding site.
+// `View` is an instance method: since #3054 a static one may lend `a`.
 // // per §9.7 v0.301; the callee-side rejection is reportIfParameterRoot.
 BEZEL_TEST(record_span_field_escape_2127, param_sourced_direct_returned_rejected_9_7_v301) {
     std::string src =
         "module M; record Holder(S: ArraySpan<int>); class C "
-        "  public static method View(a: Array<int>): Holder "
+        "  public method View(a: Array<int>): Holder "
         "    return new Holder(a.AsSpan()); "
         "  end View; "
         "  public static method Main(): int "
         "    var arr := new Array<int>(); arr.Add(5); "
-        "    var h := C.View(arr); "
+        "    using var c := new C(); "
+        "    var h := c.View(arr); "
         "    return h.S[0]; "
         "  end Main; "
         "end C;";
