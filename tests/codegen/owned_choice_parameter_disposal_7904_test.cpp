@@ -64,6 +64,16 @@ public class X
     if k mod 4 < 2 then p := Pick.One(new Item()); end;
     return 1;
   end Renew;
+  public static method Keep(owned p: Pick, k: int): int
+    p := p;
+    p := (if k mod 2 = 0 then p else Pick.Nil);
+    return 1;
+  end Keep;
+  public static method From(owned p: Pick): int
+    var q := Pick.One(new Item());
+    p := q;
+    return 1;
+  end From;
 end X;
 public class Holder
   public constructor() end constructor;
@@ -151,7 +161,7 @@ BEZEL_TEST(owned_choice_parameter_disposal_7904,
 BEZEL_TEST(owned_choice_parameter_disposal_7904,
            overwritten_parameter_drops_its_value_spec_38_3) {
     std::string wrong;
-    for (const std::string callee : {"X.Reset(#)", "X.Renew(#, i)"})
+    for (const std::string callee : {"X.Reset(#)", "X.Renew(#, i)", "X.Keep(#, i)", "X.From(#)"})
         for (const std::string value :
              {"move p", "Pick.One(new Item())", "(if i mod 2 = 0 then p else Pick.Nil)"}) {
             std::string call = callee;

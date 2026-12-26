@@ -10891,6 +10891,18 @@ void Emitter::markMoveOnlyChoiceArgsMovedFrom(const ast::CallExpr& call,
              dynamic_cast<const ast::BinaryExpr*>(argument) ||
              dynamic_cast<const ast::BindExpr*>(argument)))
             continue;
+        // Nor is `l ?? r` at an `async` method or an iterator, whose body does not
+        // dispose its parameter yet (#7904).
+        if (dynamic_cast<const ast::BinaryExpr*>(argument)) {
+            const sema::TypeRef* made = sema::methodReturnResolvedType(*ms, ctx_);
+            const std::string_view head =
+                made && made->kind == sema::TypeRef::Kind::Named ? made->headName()
+                                                                 : std::string_view{};
+            if (common::isTaskFamilyHead(head) ||
+                common::isIterFormatEnumerableHead(head) ||
+                common::isIterFormatEnumeratorHead(head))
+                continue;
+        }
         // The entry-throws guard keeps the caller's value when the callee
         // might not dispose it (an entry that raises before the callee's root
         // scope opens: an arrow body, a dynamic dispatch, an imported callee, a

@@ -23409,7 +23409,8 @@ private:
     // plain local identifier, exactly as the class sibling does).
     void disposeDisplacedOwningChoiceLocal(const ast::Expr* target,
                                            llvm::Value* addr,
-                                           const ast::Expr* rhsExpr);
+                                           const ast::Expr* rhsExpr,
+                                           bool live);  // not moved-from
 
     // fix #4566 / §15.3 *Local-to-local assignment* + §28.7 *Moved-from and
     // null* (v0.306): the MOVE half of an owning-choice local-to-local

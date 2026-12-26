@@ -3416,9 +3416,9 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // Same §28.7 moved-from suppression as the class sibling,
                     // and the same position in the sequence (RHS already
                     // lowered into `rhs`; the store is emitted below).
-                    if (!as->lhsMovedFromAtStore)
-                        disposeDisplacedOwningChoiceLocal(as->target.get(), addr,
-                                                          as->value.get());
+                    disposeDisplacedOwningChoiceLocal(as->target.get(), addr,
+                                                      as->value.get(),
+                                                      !as->lhsMovedFromAtStore);
                     // fix #5421 (§28.7 / §28.9, v0.315): drop-on-overwrite for
                     // collection locals. disposeDisplacedOwnedClassLocal explicitly
                     // declines collection locals (unwindOwnedLocalClass returns nullptr

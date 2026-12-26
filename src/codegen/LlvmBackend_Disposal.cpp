@@ -10764,7 +10764,8 @@ void Emitter::emitOwningChoiceLocationDisposal(llvm::Value* addr,
 // inside `emitOwningChoiceLocationDisposal`.
 void Emitter::disposeDisplacedOwningChoiceLocal(const ast::Expr* target,
                                                 llvm::Value* addr,
-                                                const ast::Expr* rhsExpr) {
+                                                const ast::Expr* rhsExpr,
+                                                bool live) {
     if (!addr || !target) return;
     if (emittingDisposerBody_) return;  // disposer locals: field pass owns them
     auto* id = dynamic_cast<const ast::IdentifierExpr*>(target);
@@ -10776,8 +10777,13 @@ void Emitter::disposeDisplacedOwningChoiceLocal(const ast::Expr* target,
         if (slot == paramSlots_.end()) return;
         for (const auto& scope : disposeStack_)
             for (const Disposal& d : scope)
-                if (d.owningChoice && d.slot == slot->second && d.owningChoiceRef)
-                    return emitOwningChoiceLocationDisposal(addr, d.owningChoiceRef);
+                if (d.owningChoice && d.slot == slot->second && d.owningChoiceRef) {
+                    // The bindings that the value was moved out of are left empty
+                    // first, this one included, so `p := p;` drops nothing.
+                    markOwningChoiceArgMovedFrom(expr_queries::peelMoveAndBang(rhsExpr));
+                    if (live) emitOwningChoiceLocationDisposal(addr, d.owningChoiceRef);
+                    return;
+                }
         return;
     }
     auto* loc = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id));
@@ -10811,6 +10817,9 @@ void Emitter::disposeDisplacedOwningChoiceLocal(const ast::Expr* target,
     // §3.6 rule 2 + §35.4: classification is per-instantiation.
     auto verdict = common::classifyChoiceType(rt, ctx_);
     if (!verdict || *verdict != common::ChoiceClassification::Owning) return;
+    if (!live) return;
+    // As for a parameter above: `o := o ?? E;` drops nothing where it keeps `o`.
+    markOwningChoiceArgMovedFrom(expr_queries::peelMoveAndBang(rhsExpr));
     emitOwningChoiceLocationDisposal(addr, rt);
 }
 

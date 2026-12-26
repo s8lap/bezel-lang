@@ -6369,6 +6369,9 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                 const ast::CallArgument& a = ne->args[i];
                 if (!a.value) continue;
                 const ast::Expr* source = a.value.get();
+                // `l ?? r` at a plain parameter, which the constructor does not
+                // dispose: the caller still disposes both.
+                bool taken = !dynamic_cast<const ast::BinaryExpr*>(source);
                 if (cs) {
                     std::size_t pi = cs->params.size();
                     if (a.name.empty()) {
@@ -6387,10 +6390,12 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                 ps->modifier == "out owned" ||
                                 ps->modifier == "scoped")
                                 continue;
-                            else if (ps->modifier == "owned")
+                            else if (ps->modifier == "owned") {
                                 source = expr_queries::peelMoveAndBang(source);
+                                taken = true;
+                            }
                 }
-                markOwningChoiceArgMovedFrom(source);
+                if (taken) markOwningChoiceArgMovedFrom(source);
             }
         }
         return made;
