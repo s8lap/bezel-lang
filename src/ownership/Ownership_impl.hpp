@@ -4321,6 +4321,7 @@ private:
         const ast::Expr& call, const ast::Expr* callee,
         const std::vector<ast::CallArgument>& args);
     void checkArgumentConsumeFreeze(const std::vector<ast::CallArgument>& args);
+    sema::Symbol* disposedCaptureOf(const ast::Expr& value) const;
     // §28.2 (v0.357), #7435: the lambda literal a function-typed local names
     // when it is invoked — its own initializer (`scopedLambdaLocalInit_`), or
     // the literal a chain of plain copies (`var g := h;`, `const g := h;`)

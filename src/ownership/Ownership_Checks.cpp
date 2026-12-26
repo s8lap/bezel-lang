@@ -7314,6 +7314,36 @@ void MethodOwnership::checkPassedClosuresOverDisposedCaptures(
     }
 }
 
+// The explicitly disposed local or `owned` parameter that a function value captures.
+// Its storage still ends with its scope (§37.1), so a closure over it that leaves the
+// scope dangles as it does over a live one (§39.1, the sink rule).
+sema::Symbol* MethodOwnership::disposedCaptureOf(const ast::Expr& value) const {
+    const auto literalOf = [&](const ast::Expr& e) {
+        const ast::Expr* const read = peelTopCastBang(&e);
+        const auto* name = dynamic_cast<const ast::IdentifierExpr*>(read);
+        return name ? lambdaLiteralOfFunctionLocal(ctx_.exprSymbol(*name))
+                    : dynamic_cast<const ast::LambdaExpr*>(read);
+    };
+    std::vector<const ast::LambdaExpr*> closures{literalOf(value)};
+    for (std::size_t i = 0; i < closures.size(); ++i) {
+        if (!closures[i] || std::find(closures.begin(), closures.begin() + i,
+                                      closures[i]) != closures.begin() + i)
+            continue;
+        std::vector<const ast::IdentifierExpr*> captures;
+        collectLambdaIdentifiers(*closures[i], captures);
+        for (const ast::IdentifierExpr* capture : captures) {
+            sema::Symbol* const sym = ctx_.exprSymbol(*capture);
+            const auto state = states_.find(sym);
+            if (state != states_.end() &&
+                state->second.state == OwnershipState::Disposed &&
+                state->second.explicitlyDisposed && !state->second.awaitSpent)
+                return sym;
+            closures.push_back(literalOf(*capture));
+        }
+    }
+    return nullptr;
+}
+
 // §39.2: "A borrow of the consumed binding passed as an argument or operand
 // evaluated before a consuming argument of the same call" is live at that argument,
 // "its use being the call itself": `Sink(x, move x)`, `Sink(x.Child(), move x)`.
@@ -13840,7 +13870,17 @@ void MethodOwnership::checkIndirectEscapeOnReturn(const ast::Expr& e) {
         auto it = states_.find(sym);
         if (it != states_.end()) st = &it->second;
     }
-    if (!st || !st->source) return;
+    if (!st) return;
+    if (!st->source) {
+        if (const sema::Symbol* const disposed = disposedCaptureOf(e))
+            report(Severity::Error, id->span.begin,
+                   "returned `" + std::string(id->name) + "` is a closure capturing `" +
+                       std::string(disposed->name) +
+                       "`, which was explicitly disposed before this return, and "
+                       "whose storage ends with this scope (§39.1, the sink rule) — "
+                       "copy the data that the closure needs before the disposal");
+        return;
+    }
     // The source must still be a live scope-bound obligation at the return
     // point: an owned scope-bound local (§28.3 / §9.7) or a catch-bound
     // exception variable (§31.1, issue #392). If an owned source was already
@@ -14008,6 +14048,10 @@ sema::Symbol* MethodOwnership::ownedLocalBorrowSource(const ast::Expr& rhs,
             return src;
         return nullptr;
     }
+    if (sema::Symbol* const disposed = disposedCaptureOf(rhs);
+        disposed && (dynamic_cast<sema::LocalSymbol*>(disposed) ||
+                     kinds == OwnedSourceKinds::LocalOrOwnedParam))
+        return disposed;
     // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S2): a bare-T call
     // result holder (`var m := Pick(a, b);`) carries its union borrow in
     // recordBorrowLocalSource_, not in states_.source, so borrowSourceForExpr
