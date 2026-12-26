@@ -35,6 +35,7 @@
 
 #include <string>
 
+#include "support/aot_result_asserts.hpp"
 #include "support/aot_support.hpp"
 #include "test_harness.hpp"
 
@@ -450,6 +451,15 @@ void expectOutNoUaf(const std::string& src, const std::string& want) {
     BEZEL_EXPECT_EQ(r.stdoutText, want);
 }
 
+// §29.2, §39.2 (#5698): the loop holds the table that its query reads, here `e`, so
+// the body may not replace it.
+void expectReassignmentRefused(const std::string& src) {
+    const JitResult r = runAotChecked(src);
+    BEZEL_EXPECT_FALSE(r.ran);
+    BEZEL_EXPECT_TRUE(bezel::test::diagnosticMessageContains(
+        r, "cannot consume `e` here: the enclosing `for` iterates over it"));
+}
+
 }  // namespace
 
 
@@ -458,7 +468,7 @@ void expectOutNoUaf(const std::string& src, const std::string& want) {
 // that table dies while the groupings still hold copies of its Keys.
 BEZEL_TEST(dict_keys_view_lazy_operator_9376,
            stdlib_5_groupby_over_selectmany_inner_keys_view_captured_table_reassigned_9376) {
-    expectOutNoUaf(R"(module Conf;
+    expectReassignmentRefused(R"(module Conf;
 public class Program
   public static method Main()
     for var j in 0..<200 do
@@ -475,13 +485,13 @@ public class Program
     end;
   end Main;
 end Program;
-)", "2\nx1\nx1\n3\ny22\ny22\n");
+)");
 }
 
 // Review probe n22: the same with OrderBy, whose sorted buffer holds the copies.
 BEZEL_TEST(dict_keys_view_lazy_operator_9376,
            stdlib_5_orderby_over_selectmany_inner_keys_view_captured_table_reassigned_9376) {
-    expectOutNoUaf(R"(module Conf;
+    expectReassignmentRefused(R"(module Conf;
 public class Program
   public static method Main()
     for var j in 0..<200 do
@@ -497,7 +507,7 @@ public class Program
     end;
   end Main;
 end Program;
-)", "x1\nx1\ny22\ny22\n");
+)");
 }
 
 // Review probe n23: inner tables owned by an OwningDictionary; `outer.Clear()`
@@ -575,7 +585,7 @@ end Program;
 // second table has been reassigned (stdlib §5: first occurrences, `beta` once).
 BEZEL_TEST(dict_keys_view_lazy_operator_9376,
            stdlib_5_union_other_keys_view_table_reassigned_mid_iteration_9376) {
-    expectOutNoUaf(R"(module Conf;
+    expectReassignmentRefused(R"(module Conf;
 public class Program
   public static method Main()
     for var j in 0..<200 do
@@ -591,13 +601,13 @@ public class Program
     end;
   end Main;
 end Program;
-)", "alpha\nbeta\nx1\ny22\n");
+)");
 }
 
 // The same Union feeding OrderBy.
 BEZEL_TEST(dict_keys_view_lazy_operator_9376,
            stdlib_5_orderby_over_union_other_keys_view_table_reassigned_9376) {
-    expectOutNoUaf(R"(module Conf;
+    expectReassignmentRefused(R"(module Conf;
 public class Program
   public static method Main()
     for var j in 0..<200 do
@@ -613,13 +623,13 @@ public class Program
     end;
   end Main;
 end Program;
-)", "alpha\nbeta\nx1\ny22\n");
+)");
 }
 
 // `Except` compares each later element against the second source's copied Keys.
 BEZEL_TEST(dict_keys_view_lazy_operator_9376,
            stdlib_5_except_other_keys_view_table_reassigned_mid_iteration_9376) {
-    expectOutNoUaf(R"(module Conf;
+    expectReassignmentRefused(R"(module Conf;
 public class Program
   public static method Main()
     for var j in 0..<200 do
@@ -635,5 +645,5 @@ public class Program
     end;
   end Main;
 end Program;
-)", "alpha\n");
+)");
 }

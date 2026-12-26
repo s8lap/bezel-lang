@@ -2036,6 +2036,7 @@ private:
     struct LoopBodyScan {
         std::uint32_t first = UINT32_MAX;
         std::uint32_t second = 0;
+        std::uint32_t begin = 0;  // where the loop statement starts
         std::vector<const ast::Node*> decls;
         // issue #9678: the pre-scan met an expression / statement kind it
         // does not walk inside this body, so a read of a holder could have
@@ -2049,6 +2050,17 @@ private:
         unsigned baseDepth = 0;
     };
     std::vector<LoopBodyScan> loopBodySpans_;
+    // §39.2: "some path from the site reaches a later use of it". No path leads
+    // from [begin, end], the body of an `if` or `case` arm, to a use after `end`
+    // and before `unreachedUntil`: the other arms, or everything after an arm
+    // that returns or throws.
+    struct ArmLeft {
+        std::uint32_t begin;
+        std::uint32_t end;
+        std::uint32_t unreachedUntil;
+    };
+    std::vector<ArmLeft> armsLeft_;
+    unsigned borrowUseTryDepth_ = 0;
     // The body of a `for` and what its iterable borrows (§29.2, §39.2).
     struct LoopSource {
         std::uint32_t begin;
@@ -2056,13 +2068,23 @@ private:
         std::vector<const sema::Symbol*> sources;
     };
     std::vector<LoopSource> loopSources_;
-    // issue #9678: the locals with at least one recorded read that is NOT a
-    // plain primitive-typed field projection (`b.N` with an `int` result),
-    // or that sits inside a lambda body (a capture). Such a read can carry the
-    // holder's borrow somewhere that outlives its iteration, so the holder is
-    // not confined to the iteration. Same lifetime as borrowUseOffsets_.
-    // // per §28.3.9, §28.11
-    std::unordered_set<const sema::Symbol*> borrowWideUse_;
+    // The recorded reads of each local that can carry its borrow somewhere else:
+    // all but a read of a value with no borrow in it (`b.N` with an `int` result,
+    // `b = null`), and every read inside a lambda body, a capture (#9678).
+    std::unordered_map<const sema::Symbol*, std::unordered_set<std::uint32_t>>
+        borrowWideUses_;
+    // The locals with a read that stores the borrow in a collection, a field or
+    // an element, and whether the scan is inside such a stored value.
+    std::unordered_set<const sema::Symbol*> borrowStoredOut_;
+    unsigned borrowStoreDepth_ = 0;
+    // The locals that may take a borrow from each local, by an initializer, an
+    // assignment, a pattern or a loop, and the ones that take the value that is
+    // being scanned.
+    std::unordered_map<const sema::Symbol*, std::unordered_set<const sema::Symbol*>>
+        borrowFlows_;
+    std::vector<const sema::Symbol*> borrowTakers_;
+    // Where the value of `a := v;` ends, by the offset of `a`.
+    std::unordered_map<std::uint32_t, std::uint32_t> assignedValueEnds_;
     // issue #9678: > 0 while recordBorrowUseExpr is inside a lambda body.
     unsigned borrowLambdaDepth_ = 0;
     // Transient stack of the loop bodies currently being scanned by
@@ -5083,6 +5105,10 @@ private:
     // dataflow. Called once at the start of run(). // per §28.3
     void collectBorrowUses(const std::vector<std::unique_ptr<ast::Stmt>>& body);
     void collectBorrowUsesStmt(const ast::Stmt& s);
+    // The body of one arm of an `if` or a `case` whose arms end at `armsEnd`.
+    void collectBorrowUsesOfArm(
+        const std::vector<std::unique_ptr<ast::Stmt>>& body,
+        std::uint32_t armsEnd);
     void recordBorrowUseCaseParts(const ast::Expr* scrutinee,
                                   const std::vector<ast::CaseArm>& arms,
                                   std::uint32_t attributeOffset);
@@ -5156,6 +5182,9 @@ private:
     // from a local, carries.
     bool forEachFramePart(const ast::Expr& value,
                           const std::function<void(const ast::Expr&)>& fn) const;
+    // A function value read out of a field, a property, an element or a method's
+    // result: runtime-managed, and no borrow of what it was read from.
+    bool isStoredFunctionRead(const ast::Expr& value) const;
     // §28.3: collect the identifier-root source symbols the borrow-bearing
     // producer `e` carries (the initializer chain root, or every arg root of a
     // `new Rec(...)`) into `srcs`, excluding the local `self` itself (a
@@ -5779,13 +5808,27 @@ private:
     // The same for an expression that its statement always evaluates. The call it
     // makes last is `borrowUseStatementCall_`: its `out` arguments are assigned
     // whenever the statement completes.
-    void recordBorrowUseStatementExpr(const ast::Expr& e);
+    // `taker` is the local that takes the value, if one does.
+    void recordBorrowUseStatementExpr(const ast::Expr& e,
+                                      const sema::Symbol* taker = nullptr);
+    void recordBorrowUseTaken(const ast::Expr& value, const sema::Symbol* taker,
+                              std::uint32_t attributeOffset = 0);
+    // The local that `declaration` binds, looked up only inside a loop.
+    const sema::Symbol* borrowTakerOf(const ast::Node& declaration);
+    // Note where a read of `s` that may carry its borrow puts it.
+    void noteBorrowFlow(sema::Symbol* s);
+    // Whether the borrow of `holder`, a local of the loop body `lr`, is still there
+    // when the next iteration binds `holder` afresh: it was stored, or a local from
+    // outside the loop took it and is read later. // per §39.2
+    bool borrowOutlivesIteration(const sema::Symbol* holder, const LoopBodyScan& lr,
+                                 std::uint32_t consumeOffset,
+                                 const sema::Symbol* consumed) const;
     const ast::CallExpr* borrowUseStatementCall_ = nullptr;
     const ast::CallExpr* borrowUseExprStmtCall_ = nullptr;
     // Extend every loop currently on loopScanStack_ to include `off`. // per §28.3
     void noteLoopScanOffset(std::uint32_t off);
     // Start and finish the scan of one loop. // per §39.2
-    void openLoopScan();
+    void openLoopScan(const ast::Stmt& loop);
     void closeLoopScan();
     // issue #8988: record `decl` — the declaration node of a local declared
     // inside the loop body currently being scanned — as a PER-ITERATION
@@ -6917,6 +6960,11 @@ private:
     void noteStoredValues(sema::LocalSymbol* local, const ast::Expr& value);
     void noteStoredValues(const ast::AssignmentStmt& as);
     void noteStoredValues(const ast::CallExpr& call);
+    // Whether a call may store an argument in its receiver or in another argument:
+    // a storing member of a built-in collection, or a method, a constructor
+    // (`callee` is null) or a function value that is given an object to keep it in.
+    bool mayStoreArgument(const ast::Expr* callee,
+                          const std::vector<ast::CallArgument>& args) const;
     // `copied`: `element` is a sequence whose elements are stored, one by one.
     void addStoredValue(const ast::Expr& collection, const ast::Expr& element,
                         bool copied = false);
