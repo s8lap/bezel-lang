@@ -8170,6 +8170,7 @@ void Emitter::emitFunctionBody(sema::MethodSymbol* ms, llvm::Function* fn) {
                 cl, currentReturnTypeNode_
                         ? ctx_.resolvedType(*currentReturnTypeNode_)
                         : nullptr);
+        handOverInlineElements(ci.exprBody);  // #11478
         // fix #9138 (§28.3.11 *Unbound owned temporaries*, v0.359): the arrow
         // body IS a `return <exprBody>;` — the same return position as the
         // block-bodied face (LlvmBackend_Stmts.cpp's ReturnStmt arm, which
@@ -10405,7 +10406,8 @@ void Emitter::emitConstructorBody(sema::ConstructorSymbol* cs,
     if (!isThis)
         emitOwnFieldInit(type, currentThis_, classStruct(type));
 
-    bool terminated = lowerScopedBlock(body, startIdx);
+    bool terminated = lowerScopedBlock(body, startIdx, nullptr,
+                                       /*constructorBody=*/true);
     // §22.16 (v0.203, #2053) Slice 4b: a ctor body that falls off its end is
     // a normal-completion path — route it through the armed ensures epilogue
     // (if any) so the postconditions evaluate before the implicit ret-void.
@@ -15491,7 +15493,8 @@ llvm::Value* Emitter::lowerCollectionLiteralElementOrUnitNull(
 
 bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& body,
                                std::size_t startIdx,
-                               const std::vector<Disposal>* scopeDisposals) {
+                               const std::vector<Disposal>* scopeDisposals,
+                               bool constructorBody) {
     disposeStack_.emplace_back();
     // fix #9094 (§35.5 *The owning match*, §27.5, v0.359): the disposals the
     // CALLER wants ON THIS SCOPE (the owning match's transferred payload
@@ -15567,6 +15570,17 @@ bool Emitter::lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& bo
     for (std::size_t i = startIdx; i < body.size(); ++i) {
         if (body[i] && lowerStmt(*body[i])) { terminated = true; break; }
     }
+    // #11478: the constructor completed, so its object disposes the arrays that
+    // the body stored in its fields. A constructor that throws does not dispose
+    // them, so until here the bindings kept their elements.
+    if (!terminated && constructorBody)
+        for (const auto& s : body)
+            if (const auto* as =
+                    dynamic_cast<const ast::AssignmentStmt*>(s.get());
+                as && as->op == ":=" &&
+                inlineArrayTargetDisposes(*as->target,
+                                          /*atConstructorEnd=*/true))
+                handOverInlineElements(as->value.get());
     if (!terminated) emitDisposals(disposeStack_.back());
     disposeStack_.pop_back();
     return terminated;

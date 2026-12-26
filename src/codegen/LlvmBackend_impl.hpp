@@ -23188,7 +23188,8 @@ private:
     // scope's exit).
     bool lowerScopedBlock(const std::vector<std::unique_ptr<ast::Stmt>>& body,
                           std::size_t startIdx = 0,
-                          const std::vector<Disposal>* scopeDisposals = nullptr);
+                          const std::vector<Disposal>* scopeDisposals = nullptr,
+                          bool constructorBody = false);
 
     // §27.5 / #754: lower a for-loop body. If the loop variable is captured by a
     // closure anywhere in the body, first pre-box it into a fresh per-iteration
@@ -25504,6 +25505,17 @@ private:
     // column). Call AFTER the literal is materialized into its collection.
     void nullOwningLiteralConsumedSlots(
         const ast::CollectionLiteralExpr* cl);
+    // fix #11478: the same for the literal of an owning inline array, called
+    // where the array gets an owner that disposes its slots.
+    void handOverInlineElements(const ast::Expr* value);
+    // Does the holder that `target` names dispose the slots of the owning
+    // inline array stored there? A declared field of an object does (§9.4), and
+    // so does a local that is never transferred (§15.3).
+    // A constructor that throws leaves its object's arrays alone, so a field of
+    // the object it constructs counts only `atConstructorEnd`, and nothing else
+    // does then.
+    bool inlineArrayTargetDisposes(const ast::Expr& target,
+                                   bool atConstructorEnd = false);
 
     // fix #8080 (§9.8 / §9.2 / §22.8 / §23.1, v0.377): the ONE list of a
     // record's MEMBER INITIALIZERS — the normal construction's preamble loop,

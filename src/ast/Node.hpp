@@ -203,6 +203,9 @@ struct LocalDecl : Stmt {
     // reassignment. The class path needs no flag; its locals are never
     // disposed implicitly.
     bool bindsStorageRead = false;
+    // #11478: set by the ownership pass on a move-only local that a whole-value
+    // store reaches. It may no longer hold the array of its initializer.
+    bool moveOnlyValueStored = false;
     // §28.3 v0.190 SB-01 (#1872): set by the ownership pass on a plain
     // (non-`using`) local whose CALL initializer producerState classifies
     // BORROWED because the call BORROWS an existing frame owned elsewhere —
@@ -1473,6 +1476,11 @@ struct CollectionLiteralExpr : Expr {
     // classification (`owningSlotConsumes`) and codegen's nulling cannot
     // disagree.
     std::vector<bool> elementsConsumed;
+    // #11478 (§15.4, v0.377): the same record for the literal of an owning
+    // inline array, sized only for such a literal. Codegen nulls the bindings
+    // where the array has another owner that disposes its slots, and leaves
+    // them to dispose the elements everywhere else.
+    std::vector<bool> inlineElementsTaken;
 };
 
 // A.7 `LambdaExpr ::= "async"? "lambda" "(" LambdaParams? ")" (":" Type)?

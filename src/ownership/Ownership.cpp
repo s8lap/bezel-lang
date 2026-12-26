@@ -2660,6 +2660,8 @@ bool sameState(const BlockState& a, const BlockState& b) {
         if (la.implicitDischarge != it->second.implicitDischarge) return false;
         // #11056: a loan that arrives round a back edge changes an answer.
         if (la.holdsLoan != it->second.holdsLoan) return false;
+        if (la.takenByInlineLiteral != it->second.takenByInlineLiteral)
+            return false;  // #11478
         // §28.2 (#7435): the holder facts DO feed a later decision (the use
         // check), and a "not disposed" arriving round a back edge can need a
         // pass more than the states do — so they take part in convergence.
@@ -8373,6 +8375,7 @@ bool MethodOwnership::storeLeavesLoan(const ast::Expr& value) {
 void MethodOwnership::adoptStoredValue(LocalOwnership& local,
                                        const ast::Expr& value) {
     local.state = producerState(value);
+    local.takenByInlineLiteral = false;  // #11478
     local.holdsLoan = local.state == OwnershipState::Borrowed &&
                       storeLeavesLoan(value);
 }
@@ -8991,7 +8994,35 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
                         "` was already moved out at this point (§28.3)");
                 return;
             }
+            const bool inlineSlot = i < lit.inlineElementsTaken.size();
+            // §37.4 A5: a `using var` "cannot be moved out of". #11478
+            if (const auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+                inlineSlot && ls && ls->isUsing && isOwnedTrackedLocal(sym)) {
+                markMovedByName(id.name, id.span.begin, &id);
+                return;
+            }
             if (!owningLiteralSlotConsumesBinding(sym)) return;
+            // fix #11478 (§15.1.1, §15.4, F.1 K3.1, v0.377): the literal of
+            // an owning inline array takes the binding too. Its state stays
+            // Owned, because a receiver that does not dispose the array leaves
+            // the disposal with the binding.
+            if (inlineSlot) {
+                const_cast<ast::CollectionLiteralExpr&>(lit)
+                    .inlineElementsTaken[i] = true;
+                consumedHere.insert(sym);
+                if (LocalOwnership* st = lookupStateFor(id);
+                    st && !owningLiteralStateMarked_.count(&id)) {
+                    if (st->takenByInlineLiteral)
+                        reportOnce(Severity::Error, id.span.begin,
+                                   std::string("owned value in `") +
+                                       std::string(id.name) +
+                                       "` was already moved out at this point "
+                                       "(§28.3)");
+                    st->takenByInlineLiteral = true;
+                }
+                owningLiteralStateMarked_.insert(&id);
+                return;
+            }
             // The AST record is IDEMPOTENT — the flag persists across the
             // ownership pass's fixpoint passes and is read by CODEGEN. The
             // STATE marking is NOT idempotent, and must not be: the pass
@@ -9023,7 +9054,8 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
             consumedHere.insert(sym);
             if (!owningLiteralStateMarked_.insert(el).second) return;
             markMovedByName(id.name, id.span.begin, &id);
-        });
+        },
+        /*nameInlineElements=*/true);
 }
 
 // fix #9460 / fix #9687 (§28.3's consume table K3.1 / §15.4 / §28.11,
@@ -9044,12 +9076,12 @@ void MethodOwnership::recordOwningLiteralElementConsumes(
 void MethodOwnership::forEachOwningLiteralSlotBinding(
     const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
     const std::function<void(const ast::CollectionLiteralExpr&, std::size_t,
-                             const ast::IdentifierExpr*, sema::Symbol*)>& fn) {
+                             const ast::IdentifierExpr*, sema::Symbol*)>& fn,
+    bool nameInlineElements) {
     if (!targetTy) return;
     // fix #11263 (§15.1.1, v0.376): the literal of an owning inline array
     // fills owned slots too. Its elements are handed over without their
-    // bindings: no consume of a named binding is recorded for that literal,
-    // so only the borrow refusal reads them.
+    // bindings, except to the consume record, which asks for them (#11478).
     const bool inlineOwned =
         targetTy->kind == sema::TypeRef::Kind::InlineArray &&
         targetTy->arrayOwned;
@@ -9057,6 +9089,9 @@ void MethodOwnership::forEachOwningLiteralSlotBinding(
         (targetTy->kind != sema::TypeRef::Kind::Named ||
          !common::isOwningPrefixedName(targetTy->headName())))
         return;
+    if (inlineOwned && nameInlineElements)
+        const_cast<ast::CollectionLiteralExpr&>(cl).inlineElementsTaken.resize(
+            cl.elements.size(), false);
     const sema::TypeRef* elementSlot =
         inlineOwned ? targetTy->arrayElement : nullptr;
     if (!inlineOwned && !targetTy->genericArgs.empty()) {
@@ -9073,12 +9108,15 @@ void MethodOwnership::forEachOwningLiteralSlotBinding(
         if (auto* nested =
                 dynamic_cast<const ast::CollectionLiteralExpr*>(el)) {
             if (elementSlot)
-                forEachOwningLiteralSlotBinding(*nested, elementSlot, fn);
+                forEachOwningLiteralSlotBinding(*nested, elementSlot, fn,
+                                                nameInlineElements);
             continue;
         }
         const auto* id =
-            inlineOwned ? nullptr
-                        : dynamic_cast<const ast::IdentifierExpr*>(el);
+            inlineOwned && !nameInlineElements
+                ? nullptr
+                : dynamic_cast<const ast::IdentifierExpr*>(
+                      inlineOwned ? lookThroughForceUnwrap(el) : el);  // §17.8
         sema::Symbol* sym = id ? ctx_.exprSymbol(*id) : nullptr;
         if (id && !sym) continue;
         fn(cl, i, id, sym);
@@ -14151,6 +14189,7 @@ void MethodOwnership::handleMarkedOwnedAssignment(const ast::AssignmentStmt& as)
     tst->state = OwnershipState::Owned;
     tst->obligationOrigin = &as;
     tst->maybeConsumed = false;
+    tst->takenByInlineLiteral = false;  // #11478
     tst->awaitSpent = false;
     tst->source.reset();
     // §28.7 / §28.3 (#1625): a polymorphic-null target (`var y: T? := null;`) that

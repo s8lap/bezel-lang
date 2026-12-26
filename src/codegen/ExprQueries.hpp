@@ -26,6 +26,18 @@ const sema::TypeRef::FuncParam* functionValueParam(const ast::CallExpr& call,
                                                    std::size_t pos,
                                                    const sema::SemaContext& ctx);
 
+// §15.3: who disposes the slots of an owning inline array passed at parameter
+// `idx` of `callee`, a member of `declarer`. `Callee`: its frame does, on every
+// exit. `OnReturn`: a constructor that has returned disposed them or stored them in a
+// field of its object; one that throws may have done neither (a field
+// initializer or a chained constructor runs before the parameter is enrolled).
+// `Unproven`: none of these is certain.
+enum class InlineArrayArgOwner { Unproven, Callee, OnReturn };
+InlineArrayArgOwner inlineArrayArgOwner(const ast::Member& callee,
+                                        const sema::TypeSymbol* declarer,
+                                        std::size_t idx,
+                                        const sema::SemaContext& ctx);
+
 // The constructor that `creation` calls: the one that sema resolved (§22.6),
 // or by the number of arguments when sema left the choice open. `created` is
 // the type constructed.

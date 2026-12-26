@@ -1618,6 +1618,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                                             et, elemTemps[i]),
                                         gep);
                                 }
+                                if (inlineArrayTargetDisposes(*as->target))
+                                    handOverInlineElements(cl);  // #11478
                                 return false;  // handled
                             }
                         } else if (aaddr) {
@@ -2733,6 +2735,8 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                 lowerOwningInlineArrayReassign(
                     *as->target, addr, elemTy,
                     /*skipDisposal=*/as->wholeValueLhsMovedFrom);
+                if (as->op == ":=" && inlineArrayTargetDisposes(*as->target))
+                    handOverInlineElements(as->value.get());  // #11478
                 // fix #2778 / §28.6 / §29.7 (v0.NNN): a CLASS field or
                 // auto-property typed as the pure (declaration-less)
                 // `IEnumerable<T>` interface (built-in iterator format —
@@ -4676,6 +4680,11 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
         // K8 flush of the operand is held past it and emitted on each edge
         // just before that edge's cleanups (`flushHeldK8RecvTemps` below).
         K8BoundaryHold k8ReturnHold(*this, rs->value.get());
+        // #11478: `return x;` gives the array to the caller. The read of `x`
+        // cannot throw, so its elements are handed over here.
+        if (dynamic_cast<const ast::IdentifierExpr*>(
+                expr_queries::peelPostfixBang(rs->value.get())))
+            handOverInlineElements(rs->value.get());
         // fix #9622 (§27.3 *Admission at a target-typed non-call position*,
         // §27.1.1, §5.1, v0.360): a lambda LITERAL returned against a declared
         // function-typed return type is at a target-typed position — "a
@@ -4812,6 +4821,7 @@ bool Emitter::lowerStmt(const ast::Stmt& s) {
                     // `ptr`, the wrong type) and the #3712 / #4317 / #1386
                     // element handling are unchanged, verbatim, beside it.
                     v = lowerReturnCollectionLiteral(cl, rrt);
+                    handOverInlineElements(cl);  // #11478
                 }
             }
             // narrow #8386 (§9.7, §28.9, v0.357): `return new E(f[0], n);`

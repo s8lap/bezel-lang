@@ -2351,6 +2351,10 @@ struct MoveOnlyArrayTransferWalker {
     // arrays) and a DISQUALIFICATION for the #4602 walk (whose consumer is
     // not type-filtered). See that arm for the full argument.
     bool cdFreeEligibilityWalk = false;
+    // #11478: set `*watchedTransferred` when the parameter declared with the
+    // type node `watchedParam` is transferred.
+    const ast::Type* watchedParam = nullptr;
+    bool* watchedTransferred = nullptr;
 
     // #747 verify (LENS 2): a store into an owned slot `a[i] := rhs` whose rhs is
     // NOT a fresh-owned value (`new`), a `move`, or `null` may ALIAS another owner
@@ -2394,6 +2398,8 @@ struct MoveOnlyArrayTransferWalker {
                 // distinct objects, so the two key spaces in this set never
                 // collide.
                 out.insert(static_cast<const void*>(ps));
+                if (watchedParam && ps->declType == watchedParam)
+                    *watchedTransferred = true;
             }
             return;
         }
@@ -2653,8 +2659,129 @@ struct MoveOnlyArrayTransferWalker {
     }
 };
 
+// Can code that throws run between the call of this member and the enrollment
+// of its parameters for disposal? A static initializer (§22.13) can, and for a
+// constructor a field initializer or a chained constructor (§22.8). True when
+// in doubt: a base class and a primary constructor count as such code.
+bool runsCodeBeforeEnrollingParams(const sema::TypeSymbol& declarer,
+                                   const ast::MethodDecl* md,
+                                   const ast::ConstructorDecl* cd) {
+    const auto isStatic = [](const std::vector<std::string_view>& modifiers) {
+        return std::find(modifiers.begin(), modifiers.end(), "static") !=
+               modifiers.end();
+    };
+    if (md && !isStatic(md->modifiers)) return false;
+    // SEAM-ACCESSOR: the member has a body here, so its class is of this
+    // module; a class without a declaration answers "in doubt".
+    const auto* td = dynamic_cast<const ast::TypeDecl*>(declarer.decl);
+    if (!td || !td->baseTypes.empty() || td->hasPositionalFields ||
+        !td->positionalFields.empty())
+        return true;
+    if (cd && !cd->body.empty())
+        if (const auto* es =
+                dynamic_cast<const ast::ExpressionStmt*>(cd->body[0].get()))
+            if (const auto* call =
+                    dynamic_cast<const ast::CallExpr*>(es->expr.get()))
+                if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+                        call->callee.get());
+                    id && id->name == "this")
+                    return true;
+    for (const auto& m : td->members) {
+        if (const auto* fd = dynamic_cast<const ast::FieldDecl*>(m.get())) {
+            const ast::Expr* init = fd->initializer.get();
+            if (init && (cd || isStatic(fd->modifiers)) &&
+                !dynamic_cast<const ast::IntLiteralExpr*>(init) &&
+                !dynamic_cast<const ast::BoolLiteralExpr*>(init) &&
+                !dynamic_cast<const ast::StringLiteralExpr*>(init) &&
+                !dynamic_cast<const ast::NullLiteralExpr*>(init))
+                return true;
+        } else if (const auto* c = dynamic_cast<const ast::ConstructorDecl*>(
+                       m.get())) {
+            if (c->isStatic) return true;
+        } else if (const auto* p =
+                       dynamic_cast<const ast::PropertyDecl*>(m.get())) {
+            if (cd || isStatic(p->modifiers)) return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
+expr_queries::InlineArrayArgOwner expr_queries::inlineArrayArgOwner(
+        const ast::Member& callee, const sema::TypeSymbol* declarer,
+        std::size_t idx, const sema::SemaContext& ctx) {
+    // The members of a generic class do not all dispose such a parameter.
+    if (!declarer || declarer->kind != ast::TypeDeclKind::Class ||
+        sema::genericParamCount(declarer) != 0)
+        return InlineArrayArgOwner::Unproven;
+    const auto* md = dynamic_cast<const ast::MethodDecl*>(&callee);
+    const auto* cd = dynamic_cast<const ast::ConstructorDecl*>(&callee);
+    if (!md && !cd) return InlineArrayArgOwner::Unproven;
+    const std::vector<ast::Param>& params = md ? md->params : cd->params;
+    if (idx >= params.size() || !params[idx].type)
+        return InlineArrayArgOwner::Unproven;
+    const ast::Param& p = params[idx];
+    const sema::TypeRef* pt = ctx.resolvedType(*p.type);
+    if (!pt || pt->kind != sema::TypeRef::Kind::InlineArray || !pt->arrayOwned)
+        return InlineArrayArgOwner::Unproven;
+    if (!p.modifier.empty() && p.modifier != "owned")
+        return InlineArrayArgOwner::Unproven;
+    // An arrow body, an async method, a generic method and a method called
+    // through a slot do not all dispose such a parameter.
+    if (md) {
+        if (md->bodyKind != ast::MethodBodyKind::Block ||
+            !md->genericParams.empty() || !md->contractClauses.empty())
+            return InlineArrayArgOwner::Unproven;
+        for (std::string_view m : md->modifiers)
+            if (m != "static") return InlineArrayArgOwner::Unproven;
+    } else if (cd->isStatic || !cd->contractClauses.empty()) {
+        return InlineArrayArgOwner::Unproven;
+    }
+    std::unordered_set<const void*> transferred;
+    bool moved = false;
+    MoveOnlyArrayTransferWalker w{ctx, transferred};
+    w.watchedParam = p.type.get();
+    w.watchedTransferred = &moved;
+    bool stored = false;
+    bool straight = true;  // no statement so far that can leave the body
+    for (const auto& s : md ? md->stmts : cd->body) {
+        moved = false;
+        w.stmt(s.get());
+        const auto* as = dynamic_cast<const ast::AssignmentStmt*>(s.get());
+        if (moved) {
+            if (!cd || stored || !straight || !as || as->op != ":=" ||
+                !dynamic_cast<const ast::IdentifierExpr*>(
+                    peelPostfixBang(as->value.get())))
+                return InlineArrayArgOwner::Unproven;
+            const auto* fs = dynamic_cast<const sema::FieldSymbol*>(
+                ctx.exprSymbol(*as->target));
+            if (!fs) return InlineArrayArgOwner::Unproven;
+            // SEAM-ACCESSOR: a field of an imported base class has no
+            // declaration and answers "unproven".
+            const auto* fd = dynamic_cast<const ast::FieldDecl*>(fs->decl);
+            if (!fd || !fd->type || !fs->parent ||
+                std::find(fd->modifiers.begin(), fd->modifiers.end(),
+                          "static") != fd->modifiers.end() ||
+                fs->parent->kind != ast::TypeDeclKind::Class)
+                return InlineArrayArgOwner::Unproven;
+            // A field `V: T` never disposes its value (#11477).
+            const sema::TypeRef* ft = ctx.resolvedType(*fd->type);
+            if (!ft || ft->kind != sema::TypeRef::Kind::InlineArray ||
+                !ft->arrayOwned)
+                return InlineArrayArgOwner::Unproven;
+            stored = true;
+        }
+        straight = straight &&
+                   (as || dynamic_cast<const ast::LocalDecl*>(s.get()) ||
+                    dynamic_cast<const ast::LocalConstDecl*>(s.get()) ||
+                    dynamic_cast<const ast::ExpressionStmt*>(s.get()));
+    }
+    if (stored || runsCodeBeforeEnrollingParams(*declarer, md, cd))
+        return cd ? InlineArrayArgOwner::OnReturn
+                  : InlineArrayArgOwner::Unproven;
+    return InlineArrayArgOwner::Callee;
+}
 
 void Emitter::collectMoveOnlyArrayTransferred(
         const std::vector<std::unique_ptr<ast::Stmt>>& body) {

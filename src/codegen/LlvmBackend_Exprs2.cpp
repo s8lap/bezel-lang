@@ -1,3 +1,4 @@
+#include "codegen/ExprQueries.hpp"
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/PrimaryCtorSlots.hpp"
@@ -16743,6 +16744,18 @@ llvm::Value* Emitter::lowerNew(const ast::NewExpr& ne) {
                     // here on the throw edge.
                     emitNewPendingCheck(obj);
                     unwindTarget_ = savedClArgUnwind;
+                    // #11478: the constructor returned, so it disposed the
+                    // arrays it was given or stored them in its object.
+                    for (std::size_t ai = 0; ai < ne.args.size(); ++ai) {
+                        std::size_t pi = ai;
+                        if (!ne.args[ai].name.empty())
+                            for (pi = 0; pi < cd->params.size() &&
+                                         cd->params[pi].name != ne.args[ai].name;)
+                                ++pi;
+                        if (expr_queries::inlineArrayArgOwner(*cd, t, pi, ctx_) ==
+                            expr_queries::InlineArrayArgOwner::OnReturn)
+                            handOverInlineElements(ne.args[ai].value.get());
+                    }
                     // fix #5262: normal-edge release of the string pins.
                     // fix-forward #5262-ff: the throw edge no longer leaks
                     // them — `stringPinArgUnwindCleanup` above drops the same

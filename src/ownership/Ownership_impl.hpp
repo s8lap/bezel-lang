@@ -5807,7 +5807,8 @@ private:
         const ast::CollectionLiteralExpr& cl, const sema::TypeRef* targetTy,
         const std::function<void(const ast::CollectionLiteralExpr&,
                                  std::size_t, const ast::IdentifierExpr*,
-                                 sema::Symbol*)>& fn);
+                                 sema::Symbol*)>& fn,
+        bool nameInlineElements = false);
     // fix #9460 / fix #9687 (§28.3's consume table K3.1, v0.360): the
     // ELIGIBILITY half — an `owned` parameter or a plain-`var` tracked owned
     // local, which an owning slot consumes when read unmarked.

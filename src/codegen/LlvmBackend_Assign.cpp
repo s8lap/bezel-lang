@@ -1,3 +1,4 @@
+#include "codegen/ExprQueries.hpp"
 #include "codegen/LlvmBackend_impl.hpp"
 #include "codegen/OwningReturnFaces.hpp"
 #include "codegen/EnumeratorDispatch.hpp"
@@ -22699,6 +22700,16 @@ bool Emitter::buildOrderedArgs(const std::vector<ast::Param>& params,
         // parameters). per §29.8 / §30.1
         nullStateMachineOwnedParamCapture(srcExpr);
     }
+    if (argBoxCallee) {  // #11478
+        const auto* md = dynamic_cast<const ast::MethodDecl*>(argBoxCallee);
+        if (!md || !containsYield(md->stmts))
+            for (std::size_t i = 0; i < params.size(); ++i)
+                if (orderedExprs[i] &&
+                    expr_queries::inlineArrayArgOwner(*argBoxCallee, declarer, i,
+                                                      ctx_) ==
+                        expr_queries::InlineArrayArgOwner::Callee)
+                    handOverInlineElements(orderedExprs[i]);
+    }
     return true;
 }
 
@@ -26380,6 +26391,77 @@ void Emitter::nullTransferredOwnedLocalSlot(const ast::Expr* argValue) {
     nullStateMachineOwnedParamCapture(id);
 }
 
+
+// fix #11478 (§9.4, §15.3, v0.377): see the declaration.
+bool Emitter::inlineArrayTargetDisposes(const ast::Expr& target,
+                                        bool atConstructorEnd) {
+    const sema::Symbol* sym = ctx_.exprSymbol(target);
+    if (const auto* fs = dynamic_cast<const sema::FieldSymbol*>(sym)) {
+        const auto* m = dynamic_cast<const ast::MemberAccessExpr*>(&target);
+        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+            m ? m->target.get() : &target);
+        const bool ownField = id && (!m || id->name == "this");
+        if (atConstructorEnd != (ownField && !currentMethod_)) return false;
+        const sema::TypeRef* ft = owningInlineArrayFieldType(fs);
+        // An imported generic class does not dispose its `[N owned]T` (#11477).
+        return fs->parent && fs->parent->kind == ast::TypeDeclKind::Class &&
+               !isStaticField(fs) && ft &&
+               (fs->decl || !ft->arrayElement ||
+                !ft->arrayElement->isResolvedTypeParam());
+    }
+    const auto* ls = dynamic_cast<const sema::LocalSymbol*>(sym);
+    const ast::Node* decl = ls ? ls->decl : nullptr;
+    // LOCALDECL-ONLY: a `const` is no assignment target (§21.1).
+    const auto* ld = dynamic_cast<const ast::LocalDecl*>(decl);
+    return ld && !atConstructorEnd && !ld->bindsStorageRead &&
+           !emittingDisposerBody_ &&
+           currentFn_ == moveOnlyArrayTransferredFn_ &&
+           !moveOnlyArrayTransferred_.count(static_cast<const void*>(ld));
+}
+
+// fix #11478 (§15.1.1, §15.4, F.1 K3.1, v0.377): `value`, an owning inline
+// array, now has an owner that disposes its slots. Null the binding of every
+// element that its literal took, so the owner's disposal is the only one. A
+// local holds the elements of its initializer's literal. Not called where the
+// receiver may leave the slots alone: there the bindings dispose the elements.
+void Emitter::handOverInlineElements(const ast::Expr* value) {
+    for (;;) {
+        value = expr_queries::peelPostfixBang(value);
+        if (const auto* u = dynamic_cast<const ast::UnaryExpr*>(value);
+            u && u->op == "move") {
+            value = u->operand.get();
+            continue;
+        }
+        const auto* id = dynamic_cast<const ast::IdentifierExpr*>(value);
+        if (!id) break;
+        const auto* ls =
+            dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id));
+        const ast::Node* decl = ls ? ls->decl : nullptr;
+        // LOCALDECL-ONLY: a `const` array is not disposed at its scope end,
+        // so its elements stay with their bindings.
+        const auto* ld = dynamic_cast<const ast::LocalDecl*>(decl);
+        if (!ld || ld->bindsStorageRead || !ld->initializer) return;
+        // After `x := [c]` the bindings of the first literal are not `x`'s.
+        if (ld->moveOnlyValueStored) return;
+        value = ld->initializer.get();
+    }
+    const auto* cl = dynamic_cast<const ast::CollectionLiteralExpr*>(value);
+    if (!cl) return;
+    for (std::size_t i = 0; i < cl->inlineElementsTaken.size(); ++i) {
+        const ast::Expr* el = cl->elements[i].get();
+        if (!cl->inlineElementsTaken[i]) {
+            if (dynamic_cast<const ast::CollectionLiteralExpr*>(el))
+                handOverInlineElements(el);
+            continue;
+        }
+        // Only an object is disposed through the slot (§36.2 clause 3).
+        const sema::TypeRef* et = resolveTypeParamRef(ctx_.exprType(*el));
+        if (et && et->kind == sema::TypeRef::Kind::Named && et->declaration &&
+            (et->declaration->kind == ast::TypeDeclKind::Class ||
+             et->declaration->kind == ast::TypeDeclKind::Interface))
+            nullTransferredOwnedLocalSlot(expr_queries::peelPostfixBang(el));
+    }
+}
 
 // fix #9460 (§28.3's consume table K3.1 / §28.3.4's owned-local-read row /
 // §15.4 / §28.11, v0.360): null the slot of every element an OWNING-family

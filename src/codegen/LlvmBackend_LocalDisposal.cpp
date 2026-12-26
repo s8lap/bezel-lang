@@ -8381,6 +8381,7 @@ bool Emitter::registerInlineOwnedArrayDisposal(const ast::LocalDecl* ld) {
     d.inlineOwnedArray = true;
     d.inlineSlotCount = static_cast<unsigned>(arrTy->getNumElements());
     disposeStack_.back().push_back(d);
+    handOverInlineElements(ld->initializer.get());  // #11478
     return true;
 }
 

@@ -31829,6 +31829,7 @@ llvm::Function* Emitter::buildSpecializedMethodFn(
                 ci.exprBody))
             rv = lowerReturnCollectionLiteral(
                 cl, ci.returnType ? ctx_.resolvedType(*ci.returnType) : nullptr);
+        handOverInlineElements(ci.exprBody);  // #11478
         // fix #9864 (§28.3.11 *The return slot*, K8, v0.360): emitMethodBody's
         // arrow-face hold — the body's unbound temporaries outlive the
         // return-slot mints below and are discharged just before the return.

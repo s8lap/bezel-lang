@@ -5395,7 +5395,10 @@ void MethodOwnership::checkRead(const ast::Expr& e, bool selfTarget) {
             if (!suppressDiag_) st->state = OwnershipState::Poisoned;
             return;
         }
-        if (st->state == OwnershipState::MovedFrom) {
+        // The element that the literal took is not a later read. #11478
+        if (st->state == OwnershipState::MovedFrom ||
+            (st->takenByInlineLiteral &&
+             !owningLiteralStateMarked_.count(id))) {
             report(
                 Severity::Error, id->span.begin,
                 std::string("owned value in `") + std::string(id->name) +
@@ -16935,6 +16938,10 @@ void MethodOwnership::noteStorageReadStore(const ast::AssignmentStmt& as) {
     const char* kind = nullptr;
     if (!common::isMoveOnlyValueType(ctx_.exprType(*as.target), ctx_, kind))
         return;
+    if (auto* ls = dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*as.target)))
+        // LOCALDECL-ONLY: a `const` local is not an assignment target (§21.1).
+        if (auto* ld = dynamic_cast<const ast::LocalDecl*>(ls->decl))
+            const_cast<ast::LocalDecl*>(ld)->moveOnlyValueStored = true;
     const ast::Expr* v = as.value.get();
     while (auto* pb = dynamic_cast<const ast::PostfixBangExpr*>(v)) {
         if (!pb->operand) return;
@@ -22201,6 +22208,8 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
         auto it = other.find(sym);
         if (it == other.end()) continue;
         const LocalOwnership& o = it->second;
+        st.takenByInlineLiteral =
+            st.takenByInlineLiteral && o.takenByInlineLiteral;  // #11478
         // §28.2 (v0.357) holder rule, #7435 / #7441: "every value in the
         // holder's source set (K2.2) has been so disposed ON EVERY PATH to the
         // use". The two incoming paths must agree on WHAT the holder borrows
@@ -25087,6 +25096,12 @@ void MethodOwnership::markMovedByName(std::string_view name, SourceLocation loc,
     // binding's current value exists is a data race across a domain boundary and
     // a use-after-free within one — reject before marking the binding moved-from.
     checkConsumeFreeze(name, loc, stKey);
+    if (st->takenByInlineLiteral) {  // #11478
+        reportOnce(Severity::Error, loc,
+                   std::string("owned value in `") + std::string(name) +
+                       "` was already moved out at this point (§28.3)");
+        return;
+    }
     st->state = OwnershipState::MovedFrom;
     // §29.8 (#945): record the discharge so the iterator owned-param auto-dispose
     // check skips a parameter the body moves out on some path.
@@ -25283,6 +25298,7 @@ void MethodOwnership::markOwnedByName(std::string_view name, SourceLocation loc,
     // clear any maybe-consumed marker from a prior mixed join.
     st->maybeConsumed = false;
     st->awaitSpent = false;  // #1869: fresh owned value — not an await-spend
+    st->takenByInlineLiteral = false;  // #11478
     (void)loc;
 }
 

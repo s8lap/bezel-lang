@@ -145,6 +145,10 @@ struct LocalOwnership {
     // an owned literal" makes the alias-source gate fire, and §28.6 rejects
     // a dispose through a borrow on every path where the local is not the
     // owner anyway.
+    // #11478 (F.1 K3.1, v0.377): an owning inline-array literal took the
+    // value on every path here. A later read is an error; the scope-end
+    // disposal stays registered, and the slot is null where the array took it.
+    bool takenByInlineLiteral = false;
     bool ownsCollectionLiteral = false;
     // fix #11056 (§36.3, §36.4, v0.376): true when, on some path to here, the
     // value stored in this local is a borrow for certain
