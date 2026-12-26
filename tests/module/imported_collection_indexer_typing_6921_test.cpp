@@ -59,9 +59,9 @@ constexpr const char* kLib6921 =
     "    var v := new Array<int>(); v.Add(5); v.Add(6); v.Add(7); "
     "    return v; "
     "  end AI; "
-    "  public static method AD(): owned Dictionary<int, Array<int>> "
-    "    var v := new Dictionary<int, Array<int>>(); "
-    "    var a := new Array<int>(); a.Add(1); a.Add(2); v[1] := a; "
+    "  public static method AD(): owned OwningDictionary<int, Array<int>> "
+    "    var v := new OwningDictionary<int, Array<int>>(); "
+    "    var a := new Array<int>(); a.Add(1); a.Add(2); v.Add(1, move a); "
     "    return v; "
     "  end AD; "
     "end M6921;";
@@ -158,7 +158,7 @@ BEZEL_TEST(imported_collection_indexer_typing_6921,
 }
 
 // stdlib §4.8 + §4.4: the indexer element of an imported
-// `Dictionary<int, Array<int>>` is an `Array<int>`, whose `Count` is an `int`.
+// `OwningDictionary<int, Array<int>>` is an `Array<int>`, whose `Count` is an `int`.
 // Typing the element (this fix's IndexExpr arm) is what brings `x[1].Count`
 // to the `.Count` arm, so both halves are needed for the row.
 BEZEL_TEST(imported_collection_indexer_typing_6921,

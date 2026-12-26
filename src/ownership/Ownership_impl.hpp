@@ -6823,6 +6823,25 @@ private:
     std::vector<const ast::Expr*> collectionCopyPlacedValues(
         const ast::Expr& e) const;
 
+    // §41.1 *Storing a borrow*, clause 2: a borrow of a binding of this body may
+    // not be stored in a collection that escapes the method. The sources of the
+    // elements that a collection value holds, read where the value is built or
+    // copied, or from the local that holds the collection.
+    void collectStoredSources(const ast::Expr& value,
+                              std::vector<sema::Symbol*>& out, bool copied);
+    void collectElementSources(const ast::Expr& element,
+                               std::vector<sema::Symbol*>& out);
+    bool mayCarryBorrowInSlot(const sema::TypeRef* type) const;
+    void noteStoredValues(sema::LocalSymbol* local, const ast::Expr& value);
+    void noteStoredValues(const ast::AssignmentStmt& as);
+    void noteStoredValues(const ast::CallExpr& call);
+    // `copied`: `element` is a sequence whose elements are stored, one by one.
+    void addStoredValue(const ast::Expr& collection, const ast::Expr& element,
+                        bool copied = false);
+    // `destination` is the type of the slot that `value` leaves to.
+    bool checkStoredValuesLeave(const ast::Expr& value, std::string_view how,
+                                const sema::TypeRef* destination);
+
     // §30.1 (v0.179, #1438): an `async` method / async iterator may not declare
     // a parameter, result, or (for an async iterator) element type that is a
     // borrow-bearing record (isBorrowBearingRecordOrSpan). An async method

@@ -3438,6 +3438,7 @@ void MethodOwnership::handleDischarge(const ast::Expr& e) {
         // method on a borrowing collection.
         checkRefOutLocationOutlivesCall(*call);
         lendToRefOutLocations(*call);
+        noteStoredValues(*call);
         // §28.4 / §28.5 (#1230): explicit `.Dispose()` of an owned field of
         // THIS object inside a destructor body double-frees: the compiler-
         // generated Dispose() runs the destructor body first and then
@@ -18861,6 +18862,16 @@ sema::LocalSymbol* MethodOwnership::freshBuiltinClassLocalStoreSource(
     return nullptr;
 }
 
+// The name of a built-in collection type, or nothing.
+static std::string_view builtinCollectionHead(const sema::TypeRef* type) {
+    if (!type || type->kind != sema::TypeRef::Kind::Named || type->declaration)
+        return {};
+    const std::string_view head = type->headName();
+    return isBorrowingFamilyCollectionHead(head) || head.starts_with("Owning")
+               ? head
+               : std::string_view{};
+}
+
 // fix #6468 (§15.4 / §28.11 *Value-copy members*, v0.338): recognize the
 // construction forms and return the element expressions each places into its
 // destination. See the declaration comment (Ownership_impl.hpp) for the spec
@@ -18955,6 +18966,20 @@ MethodOwnership::collectionCopyPlacedValues(const ast::Expr& e) const {
             }
         }
     }
+    // `OwningBuffer<T>`'s `init` "at a value-typed `T`" places what it returns
+    // (§41.1 *Value-copy members*, shape (i)).
+    if (const auto* built = dynamic_cast<const ast::NewExpr*>(&e)) {
+        if (built->type && built->args.size() == 2 && built->args[1].value &&
+            builtinCollectionHead(ctx_.resolvedType(*built->type)) ==
+                "OwningBuffer") {
+            const ast::Expr* init = built->args[1].value.get();
+            if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(init);
+                lambda && lambda->exprBody)
+                init = lambda->exprBody.get();
+            out.push_back(init);
+        }
+        return out;
+    }
     const auto* call = dynamic_cast<const ast::CallExpr*>(&e);
     if (!call) return out;
     // §28.11's shape-(i) materializers: `ToArray` (§15.1), `Sorted`,
@@ -18988,6 +19013,224 @@ MethodOwnership::collectionCopyPlacedValues(const ast::Expr& e) const {
         return out;
     }
     return out;
+}
+
+bool MethodOwnership::mayCarryBorrowInSlot(const sema::TypeRef* type) const {
+    return type && (type->kind == sema::TypeRef::Kind::Function ||
+                    isBorrowableOwnedSinkType(type) ||
+                    isBorrowBearingRecordOrSpan(type) ||
+                    isBorrowBearingChoice(type));
+}
+
+void MethodOwnership::collectElementSources(const ast::Expr& element,
+                                            std::vector<sema::Symbol*>& out) {
+    // An element of a borrowing collection inside another one: what that
+    // collection borrows is not tracked, and the outer one does not own it.
+    if (const auto* read = dynamic_cast<const ast::IndexExpr*>(
+            lookThroughForceUnwrap(&element));
+        read && read->target &&
+        !dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(read->target.get())) &&
+        isBorrowingFamilyCollectionHead(
+            builtinCollectionHead(ctx_.exprType(*read->target))))
+        return;
+    if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+            lookThroughForceUnwrap(&element)))
+        if (const auto* var =
+                dynamic_cast<const sema::LocalSymbol*>(ctx_.exprSymbol(*id)))
+            if (const auto* loop = dynamic_cast<const ast::ForStmt*>(var->decl);
+                loop && loop->iterable)
+                collectStoredSources(*loop->iterable, out, true);
+    BorrowSources sources = borrowSourcesForExpr(element);
+    if (sema::Symbol* carried = carriedBorrowSourceOfValueExpr(element))
+        sources.all.push_back(carried);
+    const bool readsElement =
+        builtinCollectionHead(ctx_.exprType(element)).empty();
+    for (sema::Symbol* source : sources.all) {
+        // "The collection is a transit point, not a source": what is read out of
+        // one borrows what was stored in it.
+        const auto* local = dynamic_cast<const sema::LocalSymbol*>(source);
+        const std::string_view head =
+            local ? builtinCollectionHead(local->declType) : std::string_view{};
+        if (!readsElement || !isBorrowingFamilyCollectionHead(head)) {
+            out.push_back(source);
+            continue;
+        }
+        if (const auto held = states_.find(source); held != states_.end())
+            out.insert(out.end(), held->second.storedSources.begin(),
+                       held->second.storedSources.end());
+    }
+}
+
+void MethodOwnership::collectStoredSources(const ast::Expr& value,
+                                           std::vector<sema::Symbol*>& out,
+                                           bool copied) {
+    forEachValueArm(value, [&](const ast::Expr& arm) {
+        if (const auto* id = dynamic_cast<const ast::IdentifierExpr*>(&arm)) {
+            sema::Symbol* sym = ctx_.exprSymbol(*id);
+            // An owning collection is the source of its elements in a copy.
+            if (copied &&
+                builtinCollectionHead(ctx_.exprType(*id))
+                    .starts_with("Owning"))
+                out.push_back(sym);
+            if (const auto held = states_.find(sym); held != states_.end())
+                out.insert(out.end(), held->second.storedSources.begin(),
+                           held->second.storedSources.end());
+        } else if (const auto* marked =
+                       dynamic_cast<const ast::UnaryExpr*>(&arm)) {
+            if (marked->op == "move" && marked->operand)
+                collectStoredSources(*marked->operand, out, copied);
+        } else if (const auto* literal =
+                       dynamic_cast<const ast::CollectionLiteralExpr*>(&arm)) {
+            for (const ast::Expr* placed : collectionCopyPlacedValues(*literal))
+                collectElementSources(*placed, out);
+        } else if (const auto* slice =
+                       dynamic_cast<const ast::IndexExpr*>(&arm)) {
+            if (common::isBuiltinArrayRangeSliceIndex(*slice, ctx_) &&
+                slice->target)
+                collectStoredSources(*slice->target, out, true);
+        } else if (const auto* call =
+                       dynamic_cast<const ast::CallExpr*>(&arm)) {
+            // A copy, or a query over the values that it copies in the end.
+            if (!common::isBuiltinOwnedMaterializerCall(*call, ctx_) &&
+                !(isDeferredActivationCallResult(*call) &&
+                  !ctx_.exprSymbol(*call->callee)))
+                return;
+            const sema::TypeRef* type = ctx_.exprType(*call);
+            if (!type || std::none_of(type->genericArgs.begin(),
+                                      type->genericArgs.end(),
+                                      [&](const sema::TypeRef* arg) {
+                                          return mayCarryBorrowInSlot(arg);
+                                      }))
+                return;
+            if (const auto* callee = dynamic_cast<const ast::MemberAccessExpr*>(
+                    call->callee.get());
+                callee && callee->target)
+                collectStoredSources(*callee->target, out, true);
+            for (const ast::CallArgument& arg : call->args)
+                if (arg.value && arg.modifier.empty())
+                    collectStoredSources(*arg.value, out, true);
+        } else if (const auto* built = dynamic_cast<const ast::NewExpr*>(&arm)) {
+            // `Array<T>(size, fill)`, `Set<T>(items)`, `OwningBuffer<T>(size,
+            // init)` over a value type: §41.1's *Value-copy members*, shape (i).
+            const sema::TypeRef* type =
+                built->type ? ctx_.resolvedType(*built->type) : nullptr;
+            const std::string_view head = builtinCollectionHead(type);
+            if (head.empty() || type->genericArgs.empty()) return;
+            const sema::TypeRef* element = type->genericArgs.front();
+            if (head == "OwningBuffer" ? !(isBorrowBearingRecordOrSpan(element) ||
+                                           isBorrowBearingChoice(element))
+                                       : !isBorrowingFamilyCollectionHead(head))
+                return;
+            for (const ast::CallArgument& arg : built->args) {
+                if (!arg.value) continue;
+                if (!builtinCollectionHead(ctx_.exprType(*arg.value)).empty())
+                    collectStoredSources(*arg.value, out, true);
+                else
+                    collectElementSources(*arg.value, out);
+            }
+        }
+    });
+}
+
+void MethodOwnership::noteStoredValues(sema::LocalSymbol* local,
+                                       const ast::Expr& value) {
+    const std::string_view head =
+        local ? builtinCollectionHead(local->declType) : std::string_view{};
+    if (!isBorrowingFamilyCollectionHead(head) && head != "OwningBuffer") return;
+    std::vector<sema::Symbol*> stored;
+    collectStoredSources(value, stored, false);
+    const auto held = states_.find(local);
+    if (held == states_.end() && stored.empty()) return;
+    LocalOwnership& st =
+        held != states_.end()
+            ? held->second
+            : states_.emplace(local, LocalOwnership{OwnershipState::Borrowed})
+                  .first->second;
+    st.storedSources.clear();
+    for (sema::Symbol* source : stored) st.addStoredSource(source);
+}
+
+void MethodOwnership::addStoredValue(const ast::Expr& collection,
+                                     const ast::Expr& element, bool copied) {
+    const auto* id = dynamic_cast<const ast::IdentifierExpr*>(
+        lookThroughForceUnwrap(&collection));
+    auto* local =
+        id ? dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)) : nullptr;
+    if (!local ||
+        !isBorrowingFamilyCollectionHead(
+            builtinCollectionHead(local->declType)) ||
+        std::none_of(local->declType->genericArgs.begin(),
+                     local->declType->genericArgs.end(),
+                     [&](const sema::TypeRef* slot) {
+                         return mayCarryBorrowInSlot(slot);
+                     }))
+        return;
+    std::vector<sema::Symbol*> stored;
+    if (copied || !builtinCollectionHead(ctx_.exprType(element)).empty())
+        collectStoredSources(element, stored, true);
+    if (!copied) collectElementSources(element, stored);
+    if (stored.empty()) return;
+    LocalOwnership& st =
+        states_.try_emplace(local, LocalOwnership{OwnershipState::Borrowed})
+            .first->second;
+    for (sema::Symbol* source : stored) st.addStoredSource(source);
+}
+
+void MethodOwnership::noteStoredValues(const ast::AssignmentStmt& as) {
+    if (as.op != ":=" || !as.target || !as.value) return;
+    if (const auto* slot = dynamic_cast<const ast::IndexExpr*>(as.target.get())) {
+        if (!slot->target) return;
+        for (const ast::CallArgument& key : slot->indices)
+            if (key.value) addStoredValue(*slot->target, *key.value);
+        addStoredValue(*slot->target, *as.value);
+    } else if (const auto* id =
+                   dynamic_cast<const ast::IdentifierExpr*>(as.target.get())) {
+        noteStoredValues(dynamic_cast<sema::LocalSymbol*>(ctx_.exprSymbol(*id)),
+                         *as.value);
+    }
+}
+
+void MethodOwnership::noteStoredValues(const ast::CallExpr& call) {
+    const auto* callee =
+        dynamic_cast<const ast::MemberAccessExpr*>(call.callee.get());
+    if (!callee || !callee->target) return;
+    // These two take the elements of their argument, not the argument.
+    const bool copied =
+        callee->member == "AddRange" || callee->member == "UnionWith";
+    if (!copied && !isBorrowingCollectionElementStoreMember(callee->member))
+        return;
+    for (const ast::CallArgument& arg : call.args)
+        if (arg.value) addStoredValue(*callee->target, *arg.value, copied);
+}
+
+bool MethodOwnership::checkStoredValuesLeave(const ast::Expr& value,
+                                             std::string_view how,
+                                             const sema::TypeRef* destination) {
+    // An owning collection takes its elements over (§15.4).
+    const std::string_view head = builtinCollectionHead(destination);
+    if ((head.starts_with("Owning") && head != "OwningBuffer") ||
+        (destination && destination->arrayOwned))
+        return false;
+    std::vector<sema::Symbol*> stored;
+    collectStoredSources(value, stored, false);
+    for (sema::Symbol* source : stored) {
+        // The caller owns what an `out owned` parameter holds.
+        const auto* parameter = dynamic_cast<const sema::ParameterSymbol*>(source);
+        if (parameter && parameter->modifier == "out owned") continue;
+        if (isEscapeBoundLocal(source)) {
+            report(Severity::Error, value.span.begin,
+                   std::string(how) + " collection holds a borrow of `" +
+                       std::string(source->name) +
+                       "`, which is disposed at the end of its scope: a borrow "
+                       "of a binding of this body may not be stored in a "
+                       "collection that outlives its scope (§41.1, v0.377; bind "
+                       "the source in the caller's scope, or use an owning "
+                       "collection)");
+            return true;
+        }
+    }
+    return false;
 }
 
 // fix #6468 (§9.7's collection bullet / §28.11, v0.338): the store rule at a
@@ -19076,7 +19319,8 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
             head == "LinkedList" || head == "OwningArray" ||
             head == "OwningDictionary" || head == "OwningSet" ||
             head == "OwningStack" || head == "OwningQueue" ||
-            head == "OwningLinkedList" || head == "OwningSlotMap";
+            head == "OwningLinkedList" || head == "OwningSlotMap" ||
+            head == "OwningBuffer";
         if (!collectionFamily) return false;
         owningLiteral = head.starts_with("Owning") &&
                         dynamic_cast<const ast::CollectionLiteralExpr*>(
@@ -19094,6 +19338,9 @@ bool MethodOwnership::checkCollectionCopyStoreEscape(
     for (const ast::Expr* v : placed) {
         if (!v) continue;
         const sema::TypeRef* vt = ctx_.exprType(*v);
+        if (vt && vt->kind == sema::TypeRef::Kind::Function &&
+            dynamic_cast<const ast::NewExpr*>(&rhs))
+            vt = vt->funcReturn;  // what an `init` function returns
         if (!vt) continue;
         const bool holdsBorrows =
             isBorrowBearingRecord(vt) || isBorrowBearingChoice(vt) ||
@@ -19724,6 +19971,13 @@ bool MethodOwnership::checkBorrowStoreEscape(const ast::AssignmentStmt& as,
     // rejected with the §28.3 / §28.9 diagnostic (reworded to be honest about
     // `move` being no remedy on a captured owned binding — see below).
     // // per §28.3, §28.8, §28.9, v0.286
+    if (dest != Dest::None && scope == EscapeScope::Method &&
+        !dynamic_cast<const ast::CollectionLiteralExpr*>(as.value.get()) &&
+        (checkCollectionCopyStoreEscape(*as.value, *as.target,
+                                        /*destOutlivesFrame=*/true,
+                                        /*targetLocal=*/nullptr, scope) ||
+         checkStoredValuesLeave(*as.value, "stored", ctx_.exprType(*as.target))))
+        return true;
     if (dest == Dest::Field && targetIsOwnedField(*as.target) &&
         scope != EscapeScope::LambdaBody) {
         // fix #5144 / §17.8 (v0.309): the RHS may be a postfix-null-forgiving
@@ -22457,12 +22711,17 @@ void MethodOwnership::joinInto(std::unordered_map<sema::Symbol*, LocalOwnership>
             bool inRecord = false;
             // K7.2: what the value borrows from on either path.
             std::vector<sema::Symbol*> sources;
+            std::vector<sema::Symbol*> stored;
             ~HeldBorrowJoin() {
+                for (sema::Symbol* s : stored) st.addStoredSource(s);
                 for (sema::Symbol* s : sources) st.addSource(s);
                 st.heldBorrowsInRecord = !merged.empty() && inRecord;
                 st.heldBorrows = std::move(merged);
             }
-        } heldBorrowJoin{st, {}, false, {}};
+        } heldBorrowJoin{st, {}, false, {}, o.storedSources};
+        heldBorrowJoin.stored.insert(heldBorrowJoin.stored.end(),
+                                     st.storedSources.begin(),
+                                     st.storedSources.end());
         for (const LocalOwnership* side : {&std::as_const(st), &o}) {
             if (side->source)
                 heldBorrowJoin.sources.push_back(side->source->sym);

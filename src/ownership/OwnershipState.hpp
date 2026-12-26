@@ -83,6 +83,15 @@ struct LocalOwnership {
     void addSource(sema::Symbol* sym) {
         if (sym && !borrowsFrom(sym)) otherSources.push_back(sym);
     }
+    // The bindings that the elements stored in a collection borrow from (§41.1,
+    // *Storing a borrow*). The collection is a transit point and no source, so
+    // they bound only where the collection itself goes.
+    std::vector<sema::Symbol*> storedSources;
+    void addStoredSource(sema::Symbol* sym) {
+        if (sym && std::find(storedSources.begin(), storedSources.end(), sym) ==
+                       storedSources.end())
+            storedSources.push_back(sym);
+    }
     void clearSources() {
         source.reset();
         otherSources.clear();

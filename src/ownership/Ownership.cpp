@@ -2344,6 +2344,8 @@ bool sameState(const BlockState& a, const BlockState& b) {
             if (ha[i].source != hb[i].source ||
                 ha[i].disposed != hb[i].disposed)
                 return false;
+        if (la.storedSources.size() != it->second.storedSources.size())
+            return false;
         // K7.2: a source that arrives round a back edge freezes a consume.
         for (sema::Symbol* s : la.otherSources)
             if (!it->second.borrowsFrom(s)) return false;
@@ -4381,6 +4383,8 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
     if (!suppressDiag_) checkCapturedOwnedConsumeInStmt(s);
     if (auto* ld = dynamic_cast<const ast::LocalDecl*>(&s)) {
         handleLocalDecl(*ld);
+        if (ld->initializer)
+            noteStoredValues(findLocalSymbol(*ld), *ld->initializer);
         // §28.2 (v0.357) holder rule, #7435 / #7441: record what a plain
         // `var` alias / borrow-bearing record local borrows. A `using var` is
         // the pin holder (#7893) or an owner; an `owned`-marked initializer
@@ -5305,6 +5309,7 @@ void MethodOwnership::visitStmt(const ast::Stmt& s) {
     if (auto* as = dynamic_cast<const ast::AssignmentStmt*>(&s)) {
         checkRedundantMoveOnOwnedFieldStore(*as);
         handleAssignment(*as);
+        noteStoredValues(*as);
         // fix #9865 (§28.3.8 provenance clause 1, v0.360): a lambda's borrow
         // write into this captured local outlives the enclosing assignment.
         reimposeLambdaBorrowCapture(*as);
@@ -14671,6 +14676,9 @@ void MethodOwnership::handleReturn(const ast::Expr& e) {
     // nodes so every construction site in the return expression is checked.
     checkRecordAndWithFromTemporaryRecursive(e);
     checkIndirectEscapeOnReturn(e);       // §28.9/§9.7 indirect-via-local
+    if (ctx_.diagnostics().diagnostics().size() == diagsBeforeReturn)
+        checkStoredValuesLeave(
+            e, "returned", returnType_ ? ctx_.resolvedType(*returnType_) : nullptr);
     // §28.3 *Bare-type-parameter returns* (v0.194, #1801 S3): `return
     // Identity(new C());` launders a fresh owned temporary out through the borrow
     // result — the temporary bounds the result to the full expression, so
