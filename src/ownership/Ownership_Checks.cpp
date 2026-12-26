@@ -4762,6 +4762,10 @@ void MethodOwnership::checkUseThroughDisposedBorrowHolder(
             msg += "is a bound method reference that captured that value as "
                    "its receiver when it was formed (§27.6), before the "
                    "disposal, and the disposal reaches this use on every path";
+        else if (heldBorrowFrameHolders_.count(sym))
+            msg += "is an enumerator or a query that reads that value when it is "
+                   "enumerated (§39.2 *Frame locals*), and the disposal reaches "
+                   "this use on every path";
         else if (heldBorrowSpanHolders_.count(sym))
             msg += "is a span over that value (§28.3), taken before the "
                    "disposal, and the disposal reaches this use on every path";
@@ -5002,7 +5006,8 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     // The holder borrows; it does not own. (An Owned-state local — a `new`,
     // a marked transfer — is a source, not a holder. The `using var` of a function
     // value is recorded as owned.)
-    if (hit->second.state != OwnershipState::Borrowed && !isFunctionTyped(*holder))
+    if (hit->second.state != OwnershipState::Borrowed &&
+        !isFunctionTyped(*holder) && !isFrameValue(*init))
         return;
     // §28.2: "a holder re-bound to the variable's new value (`b := a;` after
     // `a := new …;`) takes a fresh borrow". A holder that is an assignment
@@ -5016,6 +5021,7 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     bool inClosure = false;
     bool inSpan = false;
     bool inMember = false;
+    bool inFrame = false;
     const auto choiceConstruction = [&](const ast::Expr& value) {
         const auto* call = dynamic_cast<const ast::CallExpr*>(&value);
         return call && call->callee &&
@@ -5043,6 +5049,45 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
             return true;
         return !usingPinTypeHoldsBorrow(ctx_.exprType(value));
     };
+    // A frame reads a variable that its callback captured at each step, so one
+    // that is assigned anywhere is not named.
+    const std::function<bool(const ast::Expr&)> nameFrameSourcesOf =
+        [&](const ast::Expr& value) {
+            const ast::Expr* part = peelTopCastBang(&value);
+            bool named = true;
+            if (forEachFramePart(*part, [&](const ast::Expr& inner) {
+                    named = named && nameFrameSourcesOf(inner);
+                }))
+                return named;
+            if (const auto* mref = boundMethodReferenceOverLocal(part))
+                return collectHeldBorrowsOfLocalRead(*mref, out);
+            if (const auto* lambda = dynamic_cast<const ast::LambdaExpr*>(part)) {
+                std::vector<const ast::IdentifierExpr*> names;
+                collectLambdaIdentifiers(*lambda, names);
+                const auto* own = ctx_.lambdaParams(lambda);
+                for (const ast::IdentifierExpr* id : names) {
+                    sema::Symbol* sym = ctx_.exprSymbol(*id);
+                    if (own && std::find(own->begin(), own->end(), sym) != own->end())
+                        continue;
+                    if (sym && sym->decl &&
+                        sym->decl->span.begin.offset >= lambda->span.begin.offset &&
+                        sym->decl->span.begin.offset < lambda->span.end.offset)
+                        continue;
+                    if (dynamic_cast<const sema::TypeSymbol*>(sym) ||
+                        dynamic_cast<const sema::EnumConstantSymbol*>(sym) ||
+                        dynamic_cast<const sema::ChoiceCaseSymbol*>(sym))
+                        continue;
+                    if (!dynamic_cast<const sema::LocalSymbol*>(sym) &&
+                        !dynamic_cast<const sema::ParameterSymbol*>(sym))
+                        return false;
+                    if (scopedAssignedSyms_.count(sym) || !nameHeldBorrowsOf(*id))
+                        return false;
+                }
+                return true;
+            }
+            return !dynamic_cast<const ast::MemberAccessExpr*>(part) &&
+                   nameHeldBorrowsOf(*part);
+        };
     // The record, span or choice that a static method lends from its arguments
     // carries what each of them does (§36.5).
     const auto* const holderLocal = dynamic_cast<const sema::LocalSymbol*>(holder);
@@ -5060,7 +5105,10 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
                                                                   out)
                             : nameHeldBorrowsOf(argument));
             });
-    if (lent) {
+    if (isFrameValue(*init)) {
+        if (!nameFrameSourcesOf(*init)) return;
+        inFrame = true;
+    } else if (lent) {
         if (!lentNamed || heldBorrowMemberStoreRoots_.count(holder)) return;
         inRecord = true;
     } else if (choiceConstruction(*peelTopCastBang(init))) {
@@ -5253,6 +5301,7 @@ void MethodOwnership::bindHeldBorrows(sema::Symbol* holder,
     if (inClosure) heldBorrowClosureHolders_.insert(holder);
     if (inSpan) heldBorrowSpanHolders_.insert(holder);
     if (inMember) heldBorrowMemberHolders_.insert(holder);
+    if (inFrame) heldBorrowFrameHolders_.insert(holder);
     anyHeldBorrows_ = true;
 }
 

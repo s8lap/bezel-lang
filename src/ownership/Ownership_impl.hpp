@@ -9064,6 +9064,7 @@ private:
     // (#7441) — the diagnostic's wording only. // per §28.2, §28.3.9
     std::unordered_set<const sema::Symbol*> heldBorrowSpanHolders_;
     std::unordered_set<const sema::Symbol*> heldBorrowMemberHolders_;
+    std::unordered_set<const sema::Symbol*> heldBorrowFrameHolders_;
     // The locals declared with a call whose value is a frame.
     std::unordered_set<const sema::Symbol*> heldFrameLocals_;
     // The scrutinee that a whole-value arm binding (`case a.F of var v => …`)
