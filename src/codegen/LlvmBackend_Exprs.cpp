@@ -4667,7 +4667,11 @@ llvm::Value* Emitter::lowerExprInner(const ast::Expr& e) {
                                         argTy, /*argNullable=*/false, recv);
                                 };
                                 if (isOfFamily(P::Int) || isOfFamily(P::Double)) {
-                                    llvm::Value* lhs = lowerExpr(*ma->target);
+                                    // §7.4: a narrowed `T?` is read as a `T`.
+                                    llvm::Value* lhs =
+                                        unwrapNarrowedNullableOperand(
+                                            lowerExpr(*ma->target),
+                                            ma->target.get());
                                     llvm::Value* rhs = lowerExpr(arg);
                                     if (!lhs || !rhs) return nullptr;
                                     // §5.1: the argument converts to the

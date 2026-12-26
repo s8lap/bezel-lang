@@ -223,3 +223,26 @@ BEZEL_TEST(codegen_icomparable_string_bound_11550,
     BEZEL_EXPECT_EQ(r.exitCode, 0);
     BEZEL_EXPECT_EQ(r.stdoutText, std::string("-1 1 1\n-1 -1\n"));
 }
+
+// fix #11570 (§7.4): a narrowed `T?` receiver is read as a `T`. It kept its
+// null flag and the compiler stopped with malformed IR.
+BEZEL_TEST(codegen_icomparable_string_bound_11550,
+           numeric_compareto_on_a_narrowed_receiver_11570_spec_7_4) {
+    auto r = runAot(
+        "module M11570; "
+        "import System; "
+        "public class Program "
+        "  public static method Main(): int "
+        "    var n: int? := 4; "
+        "    var m: long? := 5L; "
+        "    var d: double? := 7.5; "
+        "    if n is not null and m is not null and d is not null then "
+        "      Console.WriteLine($\"{n.CompareTo(5)} {m.CompareTo(n)} {d.CompareTo(n)}\"); "
+        "    end if; "
+        "    return 0; "
+        "  end Main; "
+        "end Program;");
+    BEZEL_EXPECT_TRUE(r.ran);
+    BEZEL_EXPECT_EQ(r.exitCode, 0);
+    BEZEL_EXPECT_EQ(r.stdoutText, std::string("-1 1 1\n"));
+}
