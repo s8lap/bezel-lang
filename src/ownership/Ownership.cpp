@@ -12335,6 +12335,16 @@ void MethodOwnership::refuseFreshStoreThatLends(const ast::AssignmentStmt& as) {
                    "method that takes it `owned` (§28.6)");
 }
 
+void MethodOwnership::refuseStoreFromTemporary(const ast::AssignmentStmt& as,
+                                               bool borrowAlreadyFlagged) {
+    if (!as.target || !as.value || (as.op != ":=" && as.op != "??=")) return;
+    if (const auto* built = dynamic_cast<const ast::NewExpr*>(as.value.get()))
+        checkRecordFromTemporary(*built);
+    if (const auto* copy = dynamic_cast<const ast::WithExpr*>(as.value.get()))
+        checkRecordWithFromTemporary(*copy);
+    if (!borrowAlreadyFlagged) refuseFreshStoreThatLends(as);
+}
+
 void MethodOwnership::handleAssignment(const ast::AssignmentStmt& as) {
     // Slice O4: `x := EXPR` where x is a tracked local updates x's
     // state to match the producer of EXPR.
@@ -17064,6 +17074,9 @@ void MethodOwnership::scanLambdaBodyBorrowStores(const ast::Stmt& s) {
                     *as, /*borrowAlreadyFlagged=*/false,
                     /*intoOwningArraySlot=*/
                         targetIsOwningInlineArraySlot(*as->target));
+            // fix #11007 (§9.7, §37.3): nothing would own a fresh value stored in
+            // a plain field or bound in a record.
+            refuseStoreFromTemporary(*as, flagged386);
             // §28.11 indexer-set sink — see fix #3799 above. The check is a
             // no-op on a non-IndexExpr target (it bails in its first guard),
             // so running it on every AssignmentStmt alongside the #3565 call

@@ -4911,6 +4911,12 @@ private:
     // field or through a property that lends: nothing would own the value (§37.3).
     void refuseFreshStoreThatLends(const ast::AssignmentStmt& as);
 
+    // Both refusals of a temporary, that one and a record's (§9.7), for a store
+    // that the dataflow does not reach or that is conditional: in a lambda body,
+    // and `??=`.
+    void refuseStoreFromTemporary(const ast::AssignmentStmt& as,
+                                  bool borrowAlreadyFlagged);
+
     // fix-forward #3575 (§28.5 / §35.4 / §15.3, v0.334): true when `target`
     // resolves to a field whose DECLARED type is a MOVE-ONLY VALUE TYPE — an
     // owning-classified choice, or an owning inline array
