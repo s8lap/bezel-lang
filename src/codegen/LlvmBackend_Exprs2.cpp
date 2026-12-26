@@ -24234,6 +24234,13 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     if (tv && resultTy && !thenDiv)
         tv = coerceNumericToType(tv, resultTy,
                                  isUnsignedTargetExpr(*c.thenValue));
+    // §7.4 / §20: a §7.4-narrowed arm is of its NON-NULLABLE type, so the
+    // value it contributes is the PAYLOAD of the {i8, value} carrier the
+    // binding holds -- not the carrier, which §20's join does not admit
+    // beside a plain value. The carrier is recognised by its SHAPE against
+    // the result type, so any other value is left alone.
+    if (tv && resultTy && !thenDiv)
+        tv = unwrapNarrowedNullable(tv, resultTy);
     llvm::BasicBlock* thenEnd = builder_.GetInsertBlock();
     // (terminator CreateBr(endBB) deferred — emitted after widening below)
 
@@ -24251,6 +24258,9 @@ llvm::Value* Emitter::lowerConditional(const ast::ConditionalExpr& c) {
     if (ev && resultTy && !elseDiv)
         ev = coerceNumericToType(ev, resultTy,
                                  isUnsignedTargetExpr(*c.elseValue));
+    // The else arm is unwrapped like the then arm above (§7.4 / §20).
+    if (ev && resultTy && !elseDiv)
+        ev = unwrapNarrowedNullable(ev, resultTy);
     llvm::BasicBlock* elseEnd = builder_.GetInsertBlock();
     armsRegion.reset();
     // (terminator CreateBr(endBB) deferred — emitted after widening below)
